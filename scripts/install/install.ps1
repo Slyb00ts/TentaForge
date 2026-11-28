@@ -80,7 +80,17 @@ try {
     $Bin = Join-Path $Prefix "bin"
     New-Item -ItemType Directory -Force -Path $Versions, $Bin | Out-Null
     $Dest = Join-Path $Versions $Installed
-    if (Test-Path $Dest) { Remove-Item $Dest -Recurse -Force }
+    if (Test-Path $Dest) {
+        # A running `tenta` keeps its executable locked. Ask before anything is deleted, so a
+        # version in use is left whole, and say so instead of a bare access error.
+        $Live = Join-Path $Dest "tenta.exe"
+        if (Test-Path $Live) {
+            try { [System.IO.File]::Open($Live, 'Open', 'ReadWrite', 'None').Dispose() }
+            catch { Fail "Version $Installed is in use (is 'tenta serve' running?). Stop it and run the installer again." }
+        }
+        try { Remove-Item $Dest -Recurse -Force }
+        catch { Fail "Could not replace $Dest`: $($_.Exception.Message)" }
+    }
     Move-Item $Inner.FullName $Dest
     # A launcher, not a link: a link to a file needs a privilege an ordinary user lacks.
     $Launcher = "@echo off`r`n`"$Dest\tenta.exe`" %*`r`n"

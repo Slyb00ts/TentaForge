@@ -151,7 +151,10 @@ fn embed_ui() {
         built.push(&target);
     }
     built.push(directory);
-    built.push("tenta-ui");
+    // The executable's name on the system the UI was built *for* (a cross build's host may
+    // differ): Windows names it with its suffix.
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    built.push(if windows { "tenta-ui.exe" } else { "tenta-ui" });
     if built.is_file() {
         publish(&built);
     } else {

@@ -19,8 +19,13 @@ use std::process::{Child, Command, Stdio};
 pub(crate) const DEFAULT_UI_BIND: &str = "127.0.0.1:8090";
 /// The environment variable the credential travels in.
 pub(crate) const ENGINE_KEY_ENV: &str = "TENTA_ENGINE_KEY";
-/// The file name looked for beside the running `tenta`.
-const UI_BIN_NAME: &str = "tenta-ui";
+/// The UI executable's name without what the system adds to an executable's name.
+const UI_BIN_STEM: &str = "tenta-ui";
+
+/// The file name looked for beside the running `tenta` (`tenta-ui.exe` on Windows).
+fn ui_bin_name() -> String {
+    format!("{UI_BIN_STEM}{}", std::env::consts::EXE_SUFFIX)
+}
 
 /// What the operator asked of the UI on the command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,7 +56,7 @@ pub(crate) fn discover(
     if let Some(path) = flag {
         return Some(Found::Path(path.to_path_buf()));
     }
-    if let Some(beside) = executable_dir.map(|dir| dir.join(UI_BIN_NAME))
+    if let Some(beside) = executable_dir.map(|dir| dir.join(ui_bin_name()))
         && exists(&beside)
     {
         return Some(Found::Path(beside));
@@ -67,27 +72,38 @@ fn embedded_bytes() -> Option<&'static [u8]> {
 }
 
 /// The per-user directory extracted executables live in: `$XDG_CACHE_HOME/tentaforge/bin`, else
-/// `~/.tentaforge/bin`.
-pub(crate) fn cache_dir(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+/// `~/.tentaforge/bin`, else the system's per-user data directory (`%LOCALAPPDATA%` on Windows,
+/// where a stock session sets neither of the first two) with `tentaforge\bin`.
+pub(crate) fn cache_dir(
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+    local_data: Option<OsString>,
+) -> Option<PathBuf> {
     if let Some(xdg) = xdg.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(xdg).join("tentaforge").join("bin"));
     }
-    home.filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".tentaforge").join("bin"))
+    if let Some(home) = home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home).join(".tentaforge").join("bin"));
+    }
+    local_data
+        .filter(|value| !value.is_empty())
+        .map(|local| PathBuf::from(local).join("tentaforge").join("bin"))
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
     tenta_serving::sha256_of(bytes)
 }
 
-/// `tenta-ui-<first 16 hex digits of the content's SHA-256>`.
+/// `tenta-ui-<first 16 hex digits of the content's SHA-256>`, with the system's suffix of an
+/// executable (`.exe` on Windows, where a file without it is not started as one).
 pub(crate) fn payload_name(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    let mut name = String::from(UI_BIN_NAME);
+    let mut name = String::from(UI_BIN_STEM);
     name.push('-');
     for byte in &digest(bytes)[..8] {
         let _ = write!(name, "{byte:02x}");
     }
+    name.push_str(std::env::consts::EXE_SUFFIX);
     name
 }
 
@@ -154,8 +170,12 @@ pub(crate) fn wants_adhoc_signature(os: &str, arch: &str, has_codesign: bool) ->
 /// Extracts the embedded executable, signing it where the platform needs that. Every failure is
 /// one returned message; none stops serving.
 fn extract_embedded(bytes: &[u8]) -> Result<PathBuf, String> {
-    let dir = cache_dir(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
-        .ok_or("no cache directory ($XDG_CACHE_HOME and $HOME are both unset)")?;
+    let dir = cache_dir(
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+    )
+    .ok_or("no cache directory ($XDG_CACHE_HOME, $HOME and %LOCALAPPDATA% are all unset)")?;
     let has_codesign = Path::new("/usr/bin/codesign").is_file();
     let sign = |path: &Path| {
         if !wants_adhoc_signature(std::env::consts::OS, std::env::consts::ARCH, has_codesign) {
@@ -310,7 +330,9 @@ mod tests {
         );
         assert_eq!(
             discover(None, Some(dir), &exists, true),
-            path("/opt/tenta/tenta-ui")
+            Some(Found::Path(
+                dir.join(format!("tenta-ui{}", std::env::consts::EXE_SUFFIX))
+            ))
         );
         // Nothing beside the executable: the embedded copy, when the build has one.
         assert_eq!(
@@ -327,16 +349,21 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_directory_is_xdg_then_home() {
+    fn the_cache_directory_is_xdg_then_home_then_the_systems_data_directory() {
         assert_eq!(
-            cache_dir(Some("/x".into()), Some("/h".into())),
+            cache_dir(Some("/x".into()), Some("/h".into()), Some("/l".into())),
             Some(PathBuf::from("/x/tentaforge/bin"))
         );
         assert_eq!(
-            cache_dir(Some("".into()), Some("/h".into())),
+            cache_dir(Some("".into()), Some("/h".into()), Some("/l".into())),
             Some(PathBuf::from("/h/.tentaforge/bin"))
         );
-        assert_eq!(cache_dir(None, None), None);
+        // a stock Windows session: neither of the first two
+        assert_eq!(
+            cache_dir(None, Some("".into()), Some("/l".into())),
+            Some(PathBuf::from("/l/tentaforge/bin"))
+        );
+        assert_eq!(cache_dir(None, None, None), None);
     }
 
     #[test]
@@ -353,8 +380,12 @@ mod tests {
         let _cleared = std::fs::remove_dir_all(&dir);
         let payload = b"#!/bin/sh\necho stand-in\n";
         let name = payload_name(payload);
+        // the name is the stem, the hash and the system's suffix of an executable
+        let suffix = std::env::consts::EXE_SUFFIX;
         assert!(
-            name.starts_with("tenta-ui-") && name.len() == "tenta-ui-".len() + 16,
+            name.starts_with("tenta-ui-")
+                && name.ends_with(suffix)
+                && name.len() == "tenta-ui-".len() + 16 + suffix.len(),
             "{name}"
         );
         assert_ne!(name, payload_name(b"other"));
