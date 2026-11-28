@@ -63,6 +63,7 @@ tenta --model <m> [--model <m>] serve
                      [--vram <size|%>] [--ram <size|%>] [--nvme <size|%> [--nvme-dir <dir>]]
                      [--nvme-seal <on|off>]
                      [--ui-bin <path>] [--ui-bind <addr>] [--no-ui]
+                     [--credential-file <file>]
                      [--max-output-tokens <n>]
                      [--framing <f> --chat-template <c>] [--share-prefixes <s>]
                      [--prefix-grid <n>] [--swap-ram <size>] [--max-sequences <n>] [--blend <on|off>]
@@ -629,6 +630,12 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      else the copy built into this binary, extracted to
                      $XDG_CACHE_HOME/tentaforge/bin or ~/.tentaforge/bin); it gets the credential
                      only through $TENTA_ENGINE_KEY
+  --credential-file <file>
+                     the bearer `serve` answers to, read from a file its starter wrote: one line
+                     of 32 to 256 letters, digits and `-._~+/` (then `=` padding). It is not
+                     printed, and it is read at every start, so the file stays; who may read it is
+                     its writer's to set. Without the flag the server mints a bearer and prints it
+                     (`tenta serve credential=`)
   --ui-bind <addr>   where the companion UI listens (default 127.0.0.1:8090)
   --no-ui            do not start the companion UI
   --repeat <n>       counted repeats, the fastest reported (default 5)
@@ -986,6 +993,9 @@ struct Arguments {
     /// a loopback address: a server that bound every interface because nobody said otherwise would
     /// be publishing a model to the network by omission.
     bind: Option<String>,
+    /// The file `serve` reads its credential from (`--credential-file`); `None` mints one and
+    /// prints it.
+    credential_file: Option<PathBuf>,
     /// The companion UI's binary (`--ui-bin`), listen address (`--ui-bind`) and `--no-ui`.
     ui: ui_companion::UiOptions,
     /// **The CPU backend's settings** (`--cpu-simd-level`, `--cpu-participants`, `--cpu-load`),
@@ -2584,11 +2594,11 @@ fn idle_after_line(after: Option<std::time::Duration>) -> String {
 }
 
 /// **The flags that cannot change a cached byte**, left out of a persistent tier's computation
-/// identity: budgets, addresses, the tiers' own paths, the output bound and the sharing policy
+/// identity: budgets, addresses, the tiers' own paths, the credential's file, the output bound and the sharing policy
 /// (a scope is in every entry's root already). These take a value; [`NON_COMPUTING_SWITCHES`]
 /// take none. Every other word of the command line counts, so a flag these lists do not know
 /// empties the persistent cache when it changes rather than risk an entry computed another way.
-const NON_COMPUTING_FLAGS: [&str; 23] = [
+const NON_COMPUTING_FLAGS: [&str; 24] = [
     "--max-sequences",
     "--speech-max-chars",
     "--speech-max-chunks",
@@ -2608,6 +2618,7 @@ const NON_COMPUTING_FLAGS: [&str; 23] = [
     "--swap-ram",
     "--ui-bind",
     "--ui-bin",
+    "--credential-file",
     "--max-output-tokens",
     "--share-prefixes",
     "--diagnostics",
@@ -4204,6 +4215,21 @@ where
                     .as_str(),
                 ));
             }
+            "--credential-file" => {
+                if parser.credential_file.is_some() {
+                    return Err("--credential-file is named once".to_owned());
+                }
+                parser.credential_file = Some(PathBuf::from(
+                    OriginalParserPartial::next_value(
+                        &mut parser.words,
+                        &mut parser.pending_value,
+                        &mut parser.pending_native_word,
+                        &mut parser.first_input_cause,
+                    )?
+                    .ok_or("--credential-file needs a file")?
+                    .as_str(),
+                ));
+            }
             "--ui-bind" => {
                 parser.ui_bind = Some(
                     OriginalParserPartial::next_value(
@@ -4694,6 +4720,12 @@ where
             command.as_str()
         ));
     }
+    if command != Command::Serve && parser.credential_file.is_some() {
+        return Err(format!(
+            "--credential-file is a flag of `serve` and this is `{}`",
+            command.as_str()
+        ));
+    }
     if parser.models.is_empty() && command != Command::Placement {
         return Err("--model is required".to_owned());
     }
@@ -5094,6 +5126,7 @@ where
         against: std::mem::take(&mut parser.against),
         emit: std::mem::take(&mut parser.emit),
         bind: std::mem::take(&mut parser.bind),
+        credential_file: std::mem::take(&mut parser.credential_file),
         ui: ui_companion::UiOptions {
             bin: std::mem::take(&mut parser.ui_bin),
             bind: std::mem::take(&mut parser.ui_bind),
@@ -5511,9 +5544,7 @@ Content-Length: {}
         // **The server is ready once its own warm-up has finished** (AMD, 2026-11-16: a first client seated while the warm-up
         // chat still prefilled shared the card with it, +230 ms on its time to first token): the bearer a client needs is
         // printed here, after the last warm-up answer was read (or failed), and with it the ready line
-        println!(
-            "tenta serve credential={credential} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider"
-        );
+        println!("{}", crate::serve::credential_line(&credential));
         println!("tenta serve ready warm_ups=done");
     });
 }
@@ -8716,10 +8747,7 @@ fn serve_over_http(
     // with a warm-up, the warm-up prints it once its own requests are answered (`warm_up_in_background`), so no client is
     // seated beside the server's own warm-up
     if crate::diagnostics::host_on("no-warmup") {
-        println!(
-            "tenta serve credential={} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider",
-            host.credential()
-        );
+        println!("{}", crate::serve::credential_line(host.credential()));
         println!("tenta serve ready warm_ups=none");
     }
     let _ui = ui_companion::launch(
@@ -8794,10 +8822,7 @@ fn serve_over_http(
             warm_ups = targets.len();
             warm_up_in_background(address, host.credential().to_owned(), targets);
         } else {
-            println!(
-                "tenta serve credential={} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider",
-                host.credential()
-            );
+            println!("{}", crate::serve::credential_line(host.credential()));
             println!("tenta serve ready warm_ups=none");
         }
     }
@@ -19151,9 +19176,10 @@ fn serve_graphs_over_http(
         keep_alive_fields(receiving.keep_alive),
     );
     println!(
-        "tenta serve credential={} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider",
-        front.operator().material()
+        "{}",
+        crate::serve::credential_line(front.operator().material())
     );
+    println!("tenta serve ready warm_ups=none");
     let _ui = ui_companion::launch(
         &arguments.ui,
         &server.address().map_err(serve::refusal_as_io)?.to_string(),
@@ -20470,6 +20496,13 @@ fn main() -> ExitCode {
         eprintln!("tenta: {error}");
         return ExitCode::FAILURE;
     }
+    // **The operator's credential** (`serve --credential-file`), before any server is built.
+    if let Some(file) = &arguments.credential_file
+        && let Err(error) = serve::take_the_written_credential(file)
+    {
+        eprintln!("tenta: {error}");
+        return ExitCode::FAILURE;
+    }
     // **The CPU kernels' settings** (`--cpu-simd-level`, `--cpu-participants`, `--cpu-load`), before
     // any pool starts or a SIMD level is read.
     if let Err(error) = backend::apply_cpu_settings(&arguments.cpu_settings) {
@@ -21653,7 +21686,9 @@ mod tests {
         let read = body
             .find("stream.read_to_end(&mut sink)")
             .expect("the answer read");
-        let credential = body.find("tenta serve credential=").expect("the bearer");
+        let credential = body
+            .find("crate::serve::credential_line(")
+            .expect("the bearer");
         let ready = body
             .find("tenta serve ready warm_ups=done")
             .expect("the ready line");
@@ -21671,7 +21706,7 @@ mod tests {
             .find("if crate::diagnostics::host_on(\"no-warmup\") {")
             .expect("the guard");
         let printed = root
-            .find("tenta serve credential=")
+            .find("crate::serve::credential_line(")
             .expect("the root's bearer");
         assert!(
             guarded < printed && guarded < 200,
@@ -22277,6 +22312,64 @@ mod tests {
             .expect("the output ceiling has a finite nonzero range");
             assert!(refused.contains("--max-output-tokens"), "{refused}");
         }
+    }
+
+    /// **`--credential-file` is `serve`'s, takes a file and is named once.**
+    ///
+    /// **Mutations.** Drop the `serve`-only refusal: `run` takes the flag. Drop the arm's
+    /// named-once check: the second file is taken.
+    #[test]
+    fn the_credential_file_is_a_flag_of_serve_named_once() {
+        let parsed = |words: &[&str]| parsed_arguments(words.iter().copied().map(str::to_owned));
+        let served = parsed(&[
+            "serve",
+            "--model",
+            "fixture.gguf",
+            "--credential-file",
+            "bearer.txt",
+        ])
+        .expect("serve takes the flag");
+        assert_eq!(
+            served.credential_file.as_deref(),
+            Some(std::path::Path::new("bearer.txt"))
+        );
+        let plain = parsed(&["serve", "--model", "fixture.gguf"]).expect("serve without it");
+        assert_eq!(plain.credential_file, None);
+
+        let elsewhere = parsed(&[
+            "run",
+            "--model",
+            "fixture.gguf",
+            "--prompt",
+            "1",
+            "--credential-file",
+            "bearer.txt",
+        ])
+        .err()
+        .expect("run has no socket to answer a bearer on");
+        assert!(
+            elsewhere.contains("--credential-file is a flag of `serve` and this is `run`"),
+            "{elsewhere}"
+        );
+        let twice = parsed(&[
+            "serve",
+            "--model",
+            "fixture.gguf",
+            "--credential-file",
+            "one.txt",
+            "--credential-file",
+            "two.txt",
+        ])
+        .err()
+        .expect("a credential file is named once");
+        assert!(twice.contains("--credential-file is named once"), "{twice}");
+        let missing = parsed(&["serve", "--model", "fixture.gguf", "--credential-file"])
+            .err()
+            .expect("the flag takes a file");
+        assert!(
+            missing.contains("--credential-file needs a file"),
+            "{missing}"
+        );
     }
 
     #[test]

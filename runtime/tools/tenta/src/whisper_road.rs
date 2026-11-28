@@ -249,7 +249,7 @@ fn serve_speech(arguments: &Arguments, model: &mut ExecutorSpeechModel) -> io::R
         .with_speech_uploads(tenta_serving::DEFAULT_SPEECH_UPLOAD_BYTES);
     let mut front = serve::GraphFront::over(Vec::new(), 1)?;
     println!(
-        "tenta serve address={} routes=\"{} {},{} {}\" entry=tenta-serving::ServingEntry::check_credential \
+        "tenta serve address={} routes=\"{} {},{} {},GET /v1/models\" entry=tenta-serving::ServingEntry::check_credential \
          composition=speech models=1 max_upload_bytes={} requests={}",
         server.address().map_err(serve::refusal_as_io)?,
         tenta_serving::TRANSCRIPTIONS_ROUTE.0,
@@ -264,9 +264,10 @@ fn serve_speech(arguments: &Arguments, model: &mut ExecutorSpeechModel) -> io::R
         },
     );
     println!(
-        "tenta serve credential={} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider",
-        front.operator().material()
+        "{}",
+        crate::serve::credential_line(front.operator().material())
     );
+    println!("tenta serve ready warm_ups=none");
     let (mut served, mut refused) = (0_usize, 0_usize);
     let mut models: [&mut dyn SpeechModel; 1] = [model];
     front

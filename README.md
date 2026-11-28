@@ -177,7 +177,10 @@ tenta --model qwen38-27b-mxfp4.gguf run --prompt "Explain RDNA4 in two sentences
 ```
 
 `serve` prints an access token at startup (`tenta serve credential=<token>`) and listens on
-`127.0.0.1:8080`.
+`127.0.0.1:8080`. A program that starts the server can choose the token instead: it writes one line of 32 to 256
+letters, digits and `-._~+/` (with `=` padding at the end) to a file only it can read and passes
+`--credential-file <file>`; that token is never printed. Every server prints `tenta serve ready` once it answers
+requests.
 
 | Route | Purpose |
 | --- | --- |

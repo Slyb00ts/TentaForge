@@ -1136,14 +1136,111 @@ pub struct LocalOperator {
     expires_at_seconds: u64,
 }
 
+/// **The credential the operator wrote for this process** (`--credential-file`), where one was
+/// written: every server this process starts verifies it in place of a minted one.
+static WRITTEN_CREDENTIAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The fewest characters a written credential has: a bearer an operator chose is a secret a client
+/// on the network may guess at, so a short one is refused.
+const WRITTEN_CREDENTIAL_MIN: usize = 32;
+/// The most characters a written credential has (it travels in one request header).
+const WRITTEN_CREDENTIAL_MAX: usize = 256;
+
+/// **Reads the server's credential from the operator's file** (`serve --credential-file <file>`),
+/// once, before any server of this process is built. A service that starts the engine writes the
+/// bearer it will present, so nothing has to read it off this process's standard output, where a
+/// captured log would keep it. The file is read at every start of the process, the restart after
+/// a model was fetched included, so it is a file that stays; who may read it is its writer's to
+/// set.
+///
+/// # Errors
+/// The flag and the file by name where the file cannot be read or does not hold one credential.
+pub fn take_the_written_credential(file: &std::path::Path) -> Result<(), String> {
+    let named =
+        |cause: &dyn std::fmt::Display| format!("--credential-file {}: {cause}", file.display());
+    let text = std::fs::read_to_string(file).map_err(|error| named(&error))?;
+    let material = written_credential(&text).map_err(|cause| named(&cause))?;
+    WRITTEN_CREDENTIAL
+        .set(material.to_owned())
+        .map_err(|_| named(&"a process reads its credential once"))
+}
+
+/// **The one credential a file holds**: one line of [`WRITTEN_CREDENTIAL_MIN`] to
+/// [`WRITTEN_CREDENTIAL_MAX`] characters of a bearer token (RFC 6750's `b64token`: letters, digits
+/// and `-._~+/`, then `=` padding alone), with at most one line end after it, `\n` or `\r\n`.
+/// Anything else is refused, never trimmed into shape: a file with a space or a second line is not
+/// the secret its writer meant.
+fn written_credential(text: &str) -> Result<&str, &'static str> {
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if !(WRITTEN_CREDENTIAL_MIN..=WRITTEN_CREDENTIAL_MAX).contains(&line.len()) {
+        return Err("the file holds one line of 32 to 256 characters");
+    }
+    let token = line.trim_end_matches('=');
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+    {
+        return Err("a credential is one line of letters, digits and `-._~+/`, then `=` alone");
+    }
+    Ok(line)
+}
+
+/// **The line a server says its credential with.** A minted credential is printed, because nothing
+/// else can tell the operator what to present; a written one is the operator's own and is never
+/// printed, so a server whose output is kept has no bearer in it.
+#[must_use]
+pub fn credential_line(material: &str) -> String {
+    credential_line_of(WRITTEN_CREDENTIAL.get().map(String::as_str), material)
+}
+
+/// [`credential_line`] over what was written, for a test.
+fn credential_line_of(written: Option<&str>, material: &str) -> String {
+    if written == Some(material) {
+        "tenta serve credential-file=read note=the-bearer-is-the-operators-file-and-is-not-printed"
+            .to_owned()
+    } else {
+        format!(
+            "tenta serve credential={material} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider"
+        )
+    }
+}
+
+/// Whether two credentials are one, in a time that depends on their lengths alone: a written
+/// credential outlives a process, and a comparison that stopped at the first unequal byte would
+/// tell a client on the network how much of its guess was right.
+fn same_credential(presented: &str, held: &str) -> bool {
+    presented.len() == held.len()
+        && presented
+            .bytes()
+            .zip(held.bytes())
+            .fold(0_u8, |unequal, (one, other)| unequal | (one ^ other))
+            == 0
+}
+
 impl LocalOperator {
-    /// Mints this process's credential.
+    /// This process's credential: the one its operator wrote (`--credential-file`), else a minted
+    /// one.
     pub fn minted(now_seconds: u64) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.subsec_nanos());
+        Self::of(WRITTEN_CREDENTIAL.get().map(String::as_str), now_seconds)
+    }
+
+    /// [`Self::minted`] over what was written.
+    fn of(written: Option<&str>, now_seconds: u64) -> Self {
+        let material = written.map_or_else(
+            || {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.subsec_nanos());
+                format!("tenta-local-{}-{}-{nanos}", std::process::id(), now_seconds)
+            },
+            str::to_owned,
+        );
         Self {
-            material: format!("tenta-local-{}-{}-{nanos}", std::process::id(), now_seconds),
+            material,
             expires_at_seconds: now_seconds.saturating_add(CREDENTIAL_LIFETIME_SECONDS),
         }
     }
@@ -1168,7 +1265,7 @@ impl LocalOperator {
 
 impl CredentialVerifier for LocalOperator {
     fn verify(&self, presented: &PresentedCredential) -> Option<VerifiedIdentity> {
-        if presented.material() != self.material {
+        if !same_credential(presented.material(), &self.material) {
             return None;
         }
         Some(VerifiedIdentity {
@@ -8525,6 +8622,38 @@ pub(crate) struct GraphFront {
     audit: CountingAudit,
 }
 
+/// **A speech or voice server answers `GET /v1/models[/{id}]`** with the names it serves, to a
+/// caller whose credential its entry admitted (`admitted`), in the text server's words
+/// (`ServingHost::answer_models`): a service that asks a server what it serves before it sends
+/// work reads one answer from every kind of server.
+fn answer_speaking_models(
+    mut ask: tenta_serving::ModelsAsk,
+    admitted: ServingResult<()>,
+    served: &[&str],
+    clock: &dyn tenta_serving::SecureClock,
+) -> ServingResult<()> {
+    let created = clock.now().map_or(0, SecureTimestamp::seconds);
+    let answer =
+        admitted.and_then(|()| tenta_serving::models_answer(ask.id.as_deref(), served, created));
+    // A client that went away is not the server's problem.
+    match answer {
+        Ok(body) => {
+            drop(HttpServer::write_models(&mut ask.stream, body, false));
+            Ok(())
+        }
+        Err(refusal) => {
+            drop(write_said_refusal(
+                &mut ask.stream,
+                &refusal,
+                WireDialect::ChatCompletions,
+                false,
+                false,
+            ));
+            Err(refusal)
+        }
+    }
+}
+
 impl GraphFront {
     /// The entry over `models`, each `(name, pins)`, with `seats` requests in flight at most.
     pub fn over(
@@ -8671,6 +8800,11 @@ impl GraphFront {
         {
             return self.serve_speaking_voices(server, &mut **model, requests, report);
         }
+        let served: Vec<String> = models
+            .iter()
+            .map(|model| model.model().to_owned())
+            .collect();
+        let served: Vec<&str> = served.iter().map(String::as_str).collect();
         let mut handled = 0_usize;
         while requests == 0 || handled < requests {
             match server.accept_and_read(&self.clock) {
@@ -8711,19 +8845,14 @@ impl GraphFront {
                     ));
                     report(Err(refusal));
                 }
-                Ok(Some(Arrived::Models(mut ask))) => {
-                    let refusal = ServingRefusal::NoSuchRoute {
-                        method: "GET".to_owned(),
-                        target: "/v1/models".to_owned(),
-                    };
-                    drop(write_said_refusal(
-                        &mut ask.stream,
-                        &refusal,
-                        WireDialect::ChatCompletions,
-                        false,
-                        false,
-                    ));
-                    report(Err(refusal));
+                Ok(Some(Arrived::Models(ask))) => {
+                    let admitted = self.entry.check_credential(
+                        &ask.credential,
+                        &ports,
+                        &self.clock,
+                        &mut self.audit,
+                    );
+                    report(answer_speaking_models(ask, admitted, &served, &self.clock));
                 }
                 Ok(None) => continue,
                 Err(refusal @ ServingRefusal::Transport { at: "accept", .. }) => {
@@ -8830,20 +8959,14 @@ impl GraphFront {
                         ));
                         (report.borrow_mut())(Err(refusal));
                     }
-                    Ok(Some(Arrived::Models(mut ask))) => {
+                    Ok(Some(Arrived::Models(ask))) => {
                         handled.set(handled.get() + 1);
-                        let refusal = ServingRefusal::NoSuchRoute {
-                            method: "GET".to_owned(),
-                            target: "/v1/models".to_owned(),
+                        let admitted = {
+                            let mut guard = entry.borrow_mut();
+                            let (entry, audit) = &mut *guard;
+                            entry.check_credential(&ask.credential, &ports, clock, &mut **audit)
                         };
-                        drop(write_said_refusal(
-                            &mut ask.stream,
-                            &refusal,
-                            WireDialect::ChatCompletions,
-                            false,
-                            false,
-                        ));
-                        (report.borrow_mut())(Err(refusal));
+                        (report.borrow_mut())(answer_speaking_models(ask, admitted, &names, clock));
                     }
                     Ok(None) => {
                         if !block {
@@ -8975,20 +9098,14 @@ impl GraphFront {
                         ));
                         (report.borrow_mut())(Err(refusal));
                     }
-                    Ok(Some(Arrived::Models(mut ask))) => {
+                    Ok(Some(Arrived::Models(ask))) => {
                         handled.set(handled.get() + 1);
-                        let refusal = ServingRefusal::NoSuchRoute {
-                            method: "GET".to_owned(),
-                            target: "/v1/models".to_owned(),
+                        let admitted = {
+                            let mut guard = entry.borrow_mut();
+                            let (entry, audit) = &mut *guard;
+                            entry.check_credential(&ask.credential, &ports, clock, &mut **audit)
                         };
-                        drop(write_said_refusal(
-                            &mut ask.stream,
-                            &refusal,
-                            WireDialect::ChatCompletions,
-                            false,
-                            false,
-                        ));
-                        (report.borrow_mut())(Err(refusal));
+                        (report.borrow_mut())(answer_speaking_models(ask, admitted, &names, clock));
                     }
                     Ok(None) => {
                         if !block {
@@ -13490,6 +13607,222 @@ pub(crate) mod tests {
         let authorization =
             credential.map_or_else(String::new, |c| format!("Authorization: Bearer {c}\r\n"));
         format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{authorization}\r\n")
+    }
+
+    /// A speech model that names itself and is asked nothing: `transcribes` and `voices` pick the
+    /// loop `GraphFront::serve_speaking` runs it on.
+    struct NamedSpeechModel {
+        transcribes: usize,
+        voices: usize,
+    }
+
+    impl tenta_serving::SpeechModel for NamedSpeechModel {
+        fn model(&self) -> &str {
+            "speech-a"
+        }
+
+        fn transcribe(
+            &mut self,
+            _request: &tenta_serving::SpeechRequest<'_>,
+        ) -> ServingResult<tenta_serving::SpeechAnswer> {
+            Err(ServingRefusal::Speech {
+                code: tenta_serving::SpeechCode::ModelNotSpeech,
+            })
+        }
+
+        fn concurrency(&self) -> usize {
+            self.transcribes
+        }
+
+        fn voice_concurrency(&self) -> usize {
+            self.voices
+        }
+    }
+
+    /// **A speech or voice server answers `GET /v1/models` as the text server does, on each of its
+    /// three loops**: the bearer reads the one name served and that name by id, another id is
+    /// `404`, and a caller with no bearer is `401`. A service that starts the engine asks this
+    /// route whether its server is up, whatever the server holds.
+    ///
+    /// **Mutations.** Answer `NoSuchRoute` in `answer_speaking_models`, as the loops did: the
+    /// bearer's list is `404`. Hand it `Ok(())` for `admitted`: the caller with no bearer reads
+    /// the list.
+    #[test]
+    fn a_speech_server_answers_the_models_route_on_every_loop() {
+        a_test_process_serves();
+        for (transcribes, voices) in [(1, 1), (2, 1), (1, 2)] {
+            let server = tenta_serving::HttpServer::bound(
+                "127.0.0.1:0",
+                tenta_serving::HttpLimits::strict(),
+            )
+            .expect("a listener")
+            .with_speech_uploads(tenta_serving::DEFAULT_SPEECH_UPLOAD_BYTES);
+            let address = server.address().expect("the listener's address");
+            let mut front = GraphFront::over(Vec::new(), 1).expect("a front");
+            let credential = front.operator().material().to_owned();
+            let asks = [
+                bare_get("/v1/models", Some(&credential)),
+                bare_get("/v1/models/speech-a", Some(&credential)),
+                bare_get("/v1/models/no-such-model", Some(&credential)),
+                bare_get("/v1/models", None),
+            ];
+            let clients = std::thread::spawn(move || {
+                asks.map(|ask| client(address, ask).join().expect("the client thread"))
+            });
+            let mut model = NamedSpeechModel {
+                transcribes,
+                voices,
+            };
+            let mut models: [&mut dyn tenta_serving::SpeechModel; 1] = [&mut model];
+            let mut reported = Vec::new();
+            front
+                .serve_speaking(&server, &mut models, 4, &mut |result| {
+                    reported.push(result.is_ok());
+                })
+                .expect("the loop");
+            let [list, one, unknown, unauthenticated] = clients.join().expect("the clients");
+            let loop_named = format!("transcribes={transcribes} voices={voices}");
+            assert!(
+                list.starts_with("HTTP/1.1 200 ")
+                    && list.contains("\"object\":\"list\"")
+                    && list.contains("\"id\":\"speech-a\""),
+                "{loop_named}: the bearer reads the served name: {list}"
+            );
+            assert!(
+                one.starts_with("HTTP/1.1 200 ") && one.contains("\"object\":\"model\""),
+                "{loop_named}: the served name by id: {one}"
+            );
+            assert!(
+                unknown.starts_with("HTTP/1.1 404 "),
+                "{loop_named}: a name nobody serves: {unknown}"
+            );
+            assert!(
+                unauthenticated.starts_with("HTTP/1.1 401 ")
+                    && !unauthenticated.contains("speech-a"),
+                "{loop_named}: no bearer, no list: {unauthenticated}"
+            );
+            assert_eq!(reported, [true, true, false, false], "{loop_named}");
+        }
+    }
+
+    /// **A written credential is one line of a bearer token and nothing else.** One line end after
+    /// it is the editor's; a space, a second line, a short or an overlong one is refused rather
+    /// than trimmed into something its writer did not mean.
+    ///
+    /// **Mutations.** Trim the text instead of taking one line end off: the padded file is taken.
+    /// Drop the length bounds: the short one is taken. Take `=` anywhere: `a=b...` is taken.
+    #[test]
+    fn a_written_credential_is_one_line_of_a_bearer_token() {
+        let token = "A1b2-c3._d4~e5+f6/g7h8i9j0k1l2m3==";
+        assert_eq!(token.len(), 34);
+        assert_eq!(written_credential(token), Ok(token));
+        assert_eq!(written_credential(&format!("{token}\n")), Ok(token));
+        assert_eq!(written_credential(&format!("{token}\r\n")), Ok(token));
+        let shortest = "a".repeat(WRITTEN_CREDENTIAL_MIN);
+        let longest = "a".repeat(WRITTEN_CREDENTIAL_MAX);
+        assert_eq!(written_credential(&shortest), Ok(shortest.as_str()));
+        assert_eq!(written_credential(&longest), Ok(longest.as_str()));
+        for refused in [
+            String::new(),
+            "a".repeat(WRITTEN_CREDENTIAL_MIN - 1),
+            "a".repeat(WRITTEN_CREDENTIAL_MAX + 1),
+            format!(" {token}"),
+            format!("{token} \n"),
+            format!("{token}\n\n"),
+            format!("{token}\n{token}\n"),
+            format!("Bearer {token}"),
+            format!("{token}\u{17c}"),
+            format!("{token}\"x"),
+            format!("{token}\r"),
+            format!("{token}\n\r"),
+            format!("a=b{token}"),
+            "=".repeat(WRITTEN_CREDENTIAL_MIN),
+        ] {
+            assert!(
+                written_credential(&refused).is_err(),
+                "refused as a credential: {refused:?}"
+            );
+        }
+    }
+
+    /// **A server verifies the credential its operator wrote and never prints it**; with none
+    /// written it mints one and prints that, the only way its operator learns it.
+    ///
+    /// **Mutations.** Mint in `LocalOperator::of` whatever was written: the written bearer is
+    /// refused. Print the material in `credential_line_of` for a written credential: the line
+    /// holds it. Compare lengths alone in `same_credential`: another bearer of that length passes.
+    #[test]
+    fn a_written_credential_is_verified_and_never_printed() {
+        let written = "0123456789abcdef0123456789abcdef";
+        let operator = LocalOperator::of(Some(written), 1_000);
+        assert_eq!(operator.material(), written);
+        let presents = |material: &str| {
+            operator
+                .verify(&PresentedCredential::presented(material))
+                .is_some()
+        };
+        assert!(presents(written), "the written bearer is the server's");
+        assert!(!presents("0123456789abcdef0123456789abcdeX"));
+        assert!(!presents("0123456789abcdef0123456789abcde"));
+        assert!(!presents(""));
+        let line = credential_line_of(Some(written), operator.material());
+        assert!(
+            line.starts_with("tenta serve credential-file=read ") && !line.contains(written),
+            "a written bearer is not printed: {line}"
+        );
+
+        let minted = LocalOperator::of(None, 1_000);
+        assert!(minted.material().starts_with("tenta-local-"));
+        assert!(
+            minted
+                .verify(&PresentedCredential::presented(minted.material()))
+                .is_some()
+        );
+        assert_eq!(
+            credential_line_of(None, minted.material()),
+            format!(
+                "tenta serve credential={} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider",
+                minted.material()
+            )
+        );
+    }
+
+    /// **Every kind of server says its credential through `credential_line` and then says it is
+    /// ready**: the text server, the graph server and the three speech roads. A road that printed
+    /// the bearer itself would print a written one.
+    ///
+    /// **Mutation.** Print `front.operator().material()` in a road's own `println!`: this fails.
+    #[test]
+    fn every_server_says_its_credential_in_one_place_and_then_that_it_is_ready() {
+        let roads = [
+            ("main.rs", include_str!("main.rs"), 4),
+            ("whisper_road.rs", include_str!("whisper_road.rs"), 1),
+            ("piper_road.rs", include_str!("piper_road.rs"), 1),
+            ("supertonic_road.rs", include_str!("supertonic_road.rs"), 1),
+        ];
+        for (file, source, said) in roads {
+            let production = source
+                .split("\n#[cfg(test)]\nmod ")
+                .next()
+                .unwrap_or(source);
+            assert_eq!(
+                production.matches("crate::serve::credential_line(").count(),
+                said,
+                "{file}: the places a server says its credential"
+            );
+            assert!(
+                !production.contains("serve credential={"),
+                "{file}: a credential is printed by `credential_line` alone"
+            );
+            for (at, _) in production.match_indices("crate::serve::credential_line(") {
+                let after = &production[at..];
+                let ready = after.find("println!(\"tenta serve ready warm_ups=");
+                assert!(
+                    ready.is_some_and(|ready| ready < 200),
+                    "{file}: the ready line follows the credential's"
+                );
+            }
+        }
     }
 
     /// **`GET /v1/stats` answers the contract's shape to the bearer, with no media type, and costs
