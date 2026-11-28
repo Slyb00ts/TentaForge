@@ -29,7 +29,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 fn main() {
     let mut listen = "127.0.0.1:8090".to_owned();
-    let mut db = default_db();
+    let mut db: Option<String> = None;
     let mut tenta_bin: Option<PathBuf> = std::env::var_os("TENTA_BIN").map(PathBuf::from);
     let mut engine: Option<String> = None;
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -51,7 +51,7 @@ fn main() {
                 attached.push((name.to_owned(), path.canonicalize().unwrap_or(path)));
             }
             "--parent-pid" => parent_pid = Some(value().parse().unwrap_or_else(|_| fail("--parent-pid needs a number"))),
-            "--db" => db = value(),
+            "--db" => db = Some(value()),
             "--engine-key" => engine_key = Some(value()),
             "--ui-key" => ui_key = Some(value()),
             "-h" | "--help" => return println!("{USAGE}"),
@@ -70,6 +70,12 @@ fn main() {
         && !bin.is_file() {
             fail(&format!("--tenta-bin {} is not a file", bin.display()));
         }
+    let db = db.unwrap_or_else(|| {
+        db_path(std::env::var_os("HOME"), std::env::var_os("LOCALAPPDATA"))
+            .unwrap_or_else(|| fail("no place for the database: set HOME (or LOCALAPPDATA on Windows), or pass --db"))
+            .to_string_lossy()
+            .into_owned()
+    });
     if let Some(parent) = std::path::Path::new(&db).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(&format!("cannot create {}: {e}", parent.display())));
     }
@@ -98,8 +104,16 @@ fn main() {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
         libc::signal(libc::SIGTERM, on_signal as *const () as usize);
     }
-    // Parent liveness is probed with `kill(pid, 0)`, which Windows lacks: there the companion ends
-    // with its console or by `tenta serve` terminating it.
+    // A companion of `tenta serve` must not outlive it, however it died: `tenta serve` kills it when
+    // serving ends, and a parent killed outright (Task Manager, a crash) is noticed here, on Unix by
+    // probing `kill(pid, 0)` and on Windows by waiting on the parent's process handle. Without this a
+    // dead server's UI keeps its port and the next server's UI cannot listen.
+    #[cfg(windows)]
+    if let Some(pid) = parent_pid {
+        wait_for_the_parent_then_exit(pid);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = parent_pid;
     #[cfg(unix)]
     if let Some(pid) = parent_pid {
         // A companion of `tenta serve` must not outlive it, however it died.
@@ -143,13 +157,86 @@ fn main() {
     }
 }
 
+/// **Exits this process once process `pid` has ended** (Windows): a thread opens the parent with
+/// `SYNCHRONIZE` and waits on its handle, which is signalled when the process ends however it ends.
+/// A parent that cannot be opened (already gone, or a number of no process) ends the UI at once.
+#[cfg(windows)]
+fn wait_for_the_parent_then_exit(pid: i32) {
+    use std::ffi::c_void;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    }
+    let Ok(pid) = u32::try_from(pid) else {
+        fail(&format!("--parent-pid {pid} names no process"));
+    };
+    // SAFETY: `OpenProcess` takes plain values and answers a handle or null.
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) } as usize;
+    if handle == 0 {
+        eprintln!("tenta-ui: the engine process {pid} is gone, exiting");
+        std::process::exit(0);
+    }
+    std::thread::spawn(move || {
+        // SAFETY: the handle was opened above with `SYNCHRONIZE` and is never closed, so it is live for
+        // the wait; the wait ends when the process does.
+        unsafe { WaitForSingleObject(handle as *mut c_void, INFINITE) };
+        eprintln!("tenta-ui: the engine process {pid} is gone, exiting");
+        std::process::exit(0);
+    });
+}
+
 fn discover_tenta() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PATH")
-        && let Some(found) = std::env::split_paths(&path).map(|d| d.join("tenta")).find(|p| p.is_file()) {
-            return Some(found);
-        }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(home.join(".tentaforge/bin/tenta")).filter(|p| p.is_file())
+    tenta_candidates(std::env::var_os("PATH"), std::env::var_os("HOME"), std::env::var_os("LOCALAPPDATA"))
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// The engine's file name on this system (`tenta.exe` on Windows).
+fn tenta_file_name() -> String {
+    format!("tenta{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// **Where the engine may be, in the order it is looked for**: each directory of `PATH`, then
+/// `~/.tentaforge/bin`, then, on Windows, the live version `scripts/install/install.ps1` installed
+/// under its default prefix (`%LOCALAPPDATA%\Programs\TentaForge`). That installer puts only a
+/// launcher (`bin\tenta.cmd`) on `PATH`; the engine itself is `versions\<version>\tenta.exe`, the
+/// version named by the prefix's `install-receipt.json`.
+fn tenta_candidates(
+    path: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    local_data: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let name = tenta_file_name();
+    let mut found: Vec<PathBuf> = path.iter().flat_map(std::env::split_paths).map(|d| d.join(&name)).collect();
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        found.push(PathBuf::from(home).join(".tentaforge").join("bin").join(&name));
+    }
+    if cfg!(windows)
+        && let Some(local) = local_data.filter(|l| !l.is_empty())
+        && let Some(installed) = installed_by_receipt(&PathBuf::from(local).join("Programs").join("TentaForge"))
+    {
+        found.push(installed);
+    }
+    found
+}
+
+/// `<prefix>\versions\<version>\tenta.exe` for the version `install.ps1`'s receipt in `prefix`
+/// names; `None` without a readable receipt. Windows PowerShell 5.1 writes the receipt as UTF-8
+/// with a byte-order mark, which the reader skips.
+fn installed_by_receipt(prefix: &std::path::Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(prefix.join("install-receipt.json")).ok()?;
+    let receipt: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let version = receipt.get("version")?.as_str().filter(|v| is_version_name(v))?;
+    Some(prefix.join("versions").join(version).join(tenta_file_name()))
+}
+
+/// A version as a directory name: dot-separated parts of letters, digits and `-` (`0.4.0`,
+/// `0.5.0-rc1`), so a receipt cannot name a path outside `versions`.
+fn is_version_name(version: &str) -> bool {
+    version.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
 fn default_models_dir() -> Option<PathBuf> {
@@ -159,14 +246,89 @@ fn default_models_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("models")).filter(|p| p.is_dir())
 }
 
-fn default_db() -> String {
-    match std::env::var("HOME") {
-        Ok(home) => format!("{home}/.tentaforge/ui.db"),
-        Err(_) => "tenta-ui.db".to_owned(),
+/// **The database's place, never the current directory**: `~/.tentaforge/ui.db` where `HOME` is
+/// set (as before), else `%LOCALAPPDATA%\tentaforge\ui.db` (Windows outside a Unix shell, the
+/// place `tenta serve` extracts this UI to); `None` with neither, and the UI stops and names them.
+fn db_path(home: Option<std::ffi::OsString>, local_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(home).join(".tentaforge").join("ui.db"));
     }
+    local_data.filter(|l| !l.is_empty()).map(|local| PathBuf::from(local).join("tentaforge").join("ui.db"))
 }
 
 fn fail(message: &str) -> ! {
     eprintln!("tenta-ui: {message}");
     std::process::exit(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(text: &str) -> Option<OsString> {
+        Some(OsString::from(text))
+    }
+
+    /// **The database is under HOME, else LOCALAPPDATA, and never the current directory.**
+    ///
+    /// **Mutations (run):** HOME read after LOCALAPPDATA: the first case answers the local
+    /// directory. An empty HOME taken as set: the third case answers `.tentaforge\ui.db`, a
+    /// relative path. The old fallback to `tenta-ui.db` restored: the `None` cases answer a path.
+    #[test]
+    fn the_database_follows_home_then_local_data_and_never_the_current_directory() {
+        let both = db_path(os("home"), os("local"));
+        assert_eq!(both, Some(PathBuf::from("home").join(".tentaforge").join("ui.db")));
+        let local = db_path(None, os("local"));
+        assert_eq!(local, Some(PathBuf::from("local").join("tentaforge").join("ui.db")));
+        let empty_home = db_path(os(""), os("local"));
+        assert_eq!(empty_home, Some(PathBuf::from("local").join("tentaforge").join("ui.db")));
+        assert_eq!(db_path(None, None), None);
+        assert_eq!(db_path(os(""), os("")), None);
+    }
+
+    /// **The engine is looked for by its system's file name, on PATH, in ~/.tentaforge/bin and,
+    /// on Windows, where install.ps1 put the live version.**
+    ///
+    /// **Mutations (run):** the name without `EXE_SUFFIX`: on Windows every candidate ends in
+    /// `tenta`, not `tenta.exe`. The receipt's byte-order mark not skipped: the receipt written
+    /// as Windows PowerShell 5.1 writes it is not read and the installed engine is not a
+    /// candidate. The receipt's version not checked: `..` names a path outside `versions`.
+    #[test]
+    fn the_engine_is_found_by_its_systems_name_and_the_installers_place() {
+        let name = format!("tenta{}", std::env::consts::EXE_SUFFIX);
+        let path = std::env::join_paths([PathBuf::from("first"), PathBuf::from("second")]).expect("a PATH");
+        let found = tenta_candidates(Some(path), os("home"), None);
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from("first").join(&name),
+                PathBuf::from("second").join(&name),
+                PathBuf::from("home").join(".tentaforge").join("bin").join(&name),
+            ]
+        );
+        assert!(tenta_candidates(None, os(""), None).is_empty(), "an empty HOME names nothing");
+
+        let root = std::env::temp_dir().join(format!("tenta-ui-receipt-{}", std::process::id()));
+        let prefix = root.join("Programs").join("TentaForge");
+        std::fs::create_dir_all(&prefix).expect("a prefix");
+        // as install.ps1 writes it under Windows PowerShell 5.1: UTF-8 with a byte-order mark
+        std::fs::write(prefix.join("install-receipt.json"), "\u{feff}{\"version\": \"0.4.0\", \"target\": \"x86_64-pc-windows-msvc\"}")
+            .expect("a receipt");
+        let installed = prefix.join("versions").join("0.4.0").join(&name);
+        assert_eq!(installed_by_receipt(&prefix), Some(installed.clone()));
+        let with_receipt = tenta_candidates(None, None, Some(root.clone().into_os_string()));
+        if cfg!(windows) {
+            assert_eq!(with_receipt, vec![installed]);
+        } else {
+            assert!(with_receipt.is_empty(), "the Windows installer's place is Windows' alone");
+        }
+        for bad in ["..", "0..4", "../x", r"0.4.0\..", ""] {
+            std::fs::write(prefix.join("install-receipt.json"), format!("{{\"version\": {bad:?}}}")).expect("a receipt");
+            assert_eq!(installed_by_receipt(&prefix), None, "version {bad:?}");
+        }
+        std::fs::remove_file(prefix.join("install-receipt.json")).expect("removed");
+        assert_eq!(installed_by_receipt(&prefix), None, "no receipt, no candidate");
+        std::fs::remove_dir_all(&root).expect("cleaned");
+    }
 }

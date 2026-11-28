@@ -82,12 +82,33 @@ const ARTIFACT_TOKEN_LIFE: Duration = Duration::from_secs(600);
 
 /// `bytes` random bytes as lower-case hex, from the operating system's generator.
 pub fn random_hex(bytes: usize) -> String {
-    use std::io::Read;
     let mut buffer = vec![0_u8; bytes];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut buffer))
-        .expect("the operating system's random source");
+    system_random(&mut buffer).expect("the operating system's random source");
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// **Fills `buffer` from the operating system's generator**: `/dev/urandom` on Unix.
+#[cfg(unix)]
+fn system_random(buffer: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(buffer)
+}
+
+/// **Fills `buffer` from the operating system's generator**: `ProcessPrng` of
+/// `bcryptprimitives.dll` on Windows, the generator Rust's own standard library draws from there.
+#[cfg(windows)]
+fn system_random(buffer: &mut [u8]) -> io::Result<()> {
+    #[link(name = "bcryptprimitives", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn ProcessPrng(data: *mut u8, length: usize) -> i32;
+    }
+    // SAFETY: `ProcessPrng` writes exactly `length` bytes at `data`, which is the whole of the
+    // live, exclusively borrowed `buffer`.
+    if unsafe { ProcessPrng(buffer.as_mut_ptr(), buffer.len()) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other("ProcessPrng answered FALSE"))
+    }
 }
 
 macro_rules! asset {
@@ -767,5 +788,25 @@ fn chat(app: &App, req: &Request, w: TcpStream) -> io::Result<()> {
         Err(EngineError::Status(code, m)) => sse.event("error", &json!({ "kind": "engine_refused", "status": code, "message": m }).to_string()),
         Err(EngineError::Stream(m)) => sse.event("error", &json!({ "kind": "stream", "message": m }).to_string()),
         Ok(_) => sse.event("done", &json!({ "message_id": message_id, "request_id": request_id, "status": status, "stats": stats_json, "artifacts": artifacts_found }).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::{random_hex, system_random};
+
+    /// **A key is the system generator's bytes, on every system this builds for.**
+    ///
+    /// **Mutations (run):** a body that answers `Ok` without writing: the buffer stays zero and
+    /// both draws are equal. A body that writes a constant: the two draws are equal.
+    #[test]
+    fn a_key_is_drawn_from_the_system_generator() {
+        let mut buffer = [0_u8; 4096];
+        system_random(&mut buffer).expect("the system generator");
+        assert!(buffer.iter().any(|&byte| byte != 0), "the generator wrote the buffer");
+        let (first, second) = (random_hex(32), random_hex(32));
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "{first}");
+        assert_ne!(first, second, "two draws differ");
     }
 }
