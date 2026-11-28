@@ -1700,6 +1700,10 @@ impl Exchange for FlagExchange {
         self.pieces
     }
 
+    fn ranks(&self) -> usize {
+        self.ranks
+    }
+
     fn all_reduce(
         &mut self,
         partial: &DeviceBuffer,

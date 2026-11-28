@@ -720,12 +720,27 @@ fn plans_come_from_the_pins_of_the_catalogue() {
         sources_plan_for(converted).expect("one repository").id,
         "qwen3-reranker-0.6b-q8.sources"
     );
-    let mixed = tenta_catalog::by_id("qwen3.8-27b-mxfp4").expect("found");
+    let mixed = tenta_catalog::by_id("qwen3.8-27b-nvfp4").expect("found");
     assert_eq!(
         sources_plan_for(mixed)
             .expect_err("several repositories")
             .name(),
         "no-pin"
+    );
+    // a converted model rebuilt from one published file: that file at its own commit, not the lineage's sources
+    let rebuilt = sources_plan_for(tenta_catalog::by_id("qwen3.8-27b-mxfp4").expect("found"))
+        .expect("one published file");
+    assert_eq!(
+        (rebuilt.repository.as_str(), rebuilt.revision.as_str()),
+        (
+            "magiccodingman/Qwen3.8-27B-MXFP4-MagicQuant-GGUF",
+            "3ae9728099cc03206096d3ffeeb05e8d24b5f62c"
+        )
+    );
+    assert_eq!(rebuilt.files.len(), 1);
+    assert_eq!(
+        (rebuilt.files[0].path.as_str(), rebuilt.files[0].bytes),
+        ("Qwen3.8-27B-Quark-AWQ-MXFP4-native.gguf", 18_892_854_880)
     );
     // a file published as it is served, found on the hub with the profile's length and digest
     let direct =
@@ -751,7 +766,7 @@ fn plans_come_from_the_pins_of_the_catalogue() {
         (PullHost::GithubRelease, 20_219_662)
     );
     // nothing without a pin is planned
-    for id in ["qwen3.8-27b-q4km", "qwen3.6-nvfp4", "qwen3.8-27b-mxfp4"] {
+    for id in ["qwen3.8-27b-q4km", "qwen3.6-nvfp4", "qwen3.8-27b-nvfp4"] {
         let refused = plan_for(tenta_catalog::by_id(id).expect("found")).expect_err(id);
         assert_eq!(refused.name(), "no-pin", "{id}");
     }

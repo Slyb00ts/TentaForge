@@ -1232,6 +1232,30 @@ fn canonicalize_gemma_gguf(
     })
 }
 
+/// **Writes the profile's served file at `output` from what a download fetched into `source`**:
+/// the published file the profile is rebuilt from where it names one
+/// ([`FrozenModelProfile::rebuilt_from`]), else the pinned release of its lineage
+/// ([`convert_pinned_release`]). Either way the report says whether the written bytes are the
+/// profile's pinned identity. A rebuild is written for one conversion: a profile that names a
+/// published file and has no rebuild of its own is refused by name before anything is read.
+pub fn convert_fetched(
+    profile: FrozenModelProfile,
+    source: &Path,
+    output: &Path,
+) -> ServingResult<ConversionReport> {
+    let Some(published) = profile.rebuilt_from() else {
+        return convert_pinned_release(profile, source, output);
+    };
+    match profile.lineage() {
+        Some(lineage) if lineage.transformation == WeightTransformation::QuarkMxfp4Exact => {
+            crate::convert_hybrid::rebuild_quark_mxfp4(profile, lineage, published, source, output)
+        }
+        _ => Err(refused(format!(
+            "{profile:?} names a published file to be rebuilt from and no rebuild is written for it"
+        ))),
+    }
+}
+
 /// Converts the pinned release in `source` into the profile's canonical GGUF at `output`.
 ///
 /// Every source file is proven against the profile's lineage before anything is read for meaning.

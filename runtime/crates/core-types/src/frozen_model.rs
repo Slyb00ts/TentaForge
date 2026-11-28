@@ -36,6 +36,23 @@ const QWEN_38_27B_MXFP4: (u64, [u8; 32]) = (
     hex_digest(b"7446d05a736c74692b02060d53b6422478b63e63a4acba87512b4776c2ff584a"),
 );
 
+/// **The published GGUF of the same Quark export**, the one file a download takes for the converted
+/// file above. It holds the 851 text tensors under llama.cpp's own conversion of the release (and
+/// the multi-token-prediction block 64, which the served file does not carry): 845 are the served
+/// file's bytes, six `ssm_a` vectors differ in one element's last bit because llama.cpp computes
+/// `-exp(A_log)` in single precision, and its metadata words three entries differently. The
+/// rebuild (`tenta_serving::convert::convert_fetched`) undoes exactly those and the result is the
+/// identity above or nothing.
+const QWEN_38_27B_MXFP4_PUBLISHED: PublishedRebuild = PublishedRebuild {
+    repository: "magiccodingman/Qwen3.8-27B-MXFP4-MagicQuant-GGUF",
+    revision: "3ae9728099cc03206096d3ffeeb05e8d24b5f62c",
+    files: &[PinnedSourceFile {
+        path: "Qwen3.8-27B-Quark-AWQ-MXFP4-native.gguf",
+        bytes: 18_892_854_880,
+        sha256: hex_digest(b"1a37c48570811215fa1a9d2a493211293ca375d17287771e85d28642946e88fc"),
+    }],
+};
+
 /// **The Quark export and the `Q4_K_M` GGUF whose metadata and tokenizer it keeps** (TF-P02-095).
 /// The donor is the frozen `Qwen3827BQ4Km` file itself; its tokenizer, merges and chat template
 /// are the export's own, which the conversion checks.
@@ -236,6 +253,18 @@ pub struct WeightLineage {
     pub files: &'static [PinnedSourceFile],
     pub transformation: WeightTransformation,
     pub quality: WeightQualityProfile,
+}
+
+/// **A published file a converted profile's served file is rebuilt from, byte for byte.** A
+/// lineage records how a file was made; where its sources are not all on the hub (a donor GGUF the
+/// project holds, say), a download cannot repeat it. This names one repository, one commit and the
+/// files a download takes instead. The served file is still the lineage's: the rebuild writes the
+/// profile's exact bytes or refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedRebuild {
+    pub repository: &'static str,
+    pub revision: &'static str,
+    pub files: &'static [PinnedSourceFile],
 }
 
 /// **The format a file's matrix products read their activations in** (TF-P02-095 S21).
@@ -1201,6 +1230,47 @@ impl FrozenModelProfile {
             | Self::Qwen3Reranker06BQ5Km
             | Self::Qwen35_08BQ4Km
             | Self::Qwen35_4BQ4Km
+            | Self::Olmoe1b7bQ4Km => None,
+        }
+    }
+
+    /// **The published file a download rebuilds this profile's served file from**, where its
+    /// lineage's own sources are not all on the hub; `None` where the lineage is what a download
+    /// converts, or where the file is admitted as published.
+    #[must_use]
+    pub const fn rebuilt_from(self) -> Option<&'static PublishedRebuild> {
+        match self {
+            Self::Qwen3827BMxfp4 => Some(&QWEN_38_27B_MXFP4_PUBLISHED),
+            Self::BielikQ4Km
+            | Self::Bielik7BQ4Km
+            | Self::Qwen36Nvfp4
+            | Self::Qwen3827BQ4Km
+            | Self::Qwen3827BStockQ4Km
+            | Self::Qwen3827BNvfp4
+            | Self::JinaV5SmallQ5Km
+            | Self::Qwen3Reranker06BQ5Km
+            | Self::JinaV5SmallRetrievalMlx4Bit
+            | Self::JinaV5SmallRetrievalMlx8Bit
+            | Self::JinaV5SmallRetrievalQ8
+            | Self::Qwen3Reranker06BQ8
+            | Self::JinaV5SmallTextMatchingQ8
+            | Self::JinaRerankerV3Q8
+            | Self::JinaRerankerV3MlxQ8
+            | Self::Qwen3Reranker4BQ8
+            | Self::Qwen35_08BQ4Km
+            | Self::Qwen35_4BQ4Km
+            | Self::NemotronEmbed1bQ8
+            | Self::NemotronRerank1bQ8
+            | Self::EmbeddingGemma2Q8
+            | Self::EmbeddingGemma2UdQ4KXl
+            | Self::EmbeddingGemma2UdQ5KXl
+            | Self::EmbeddingGemma2UdQ6KXlQ8Ple
+            | Self::EmbeddingGemma2Bf16Q8
+            | Self::EmbeddingGemma2SafetensorsQ8
+            | Self::EmbeddingGemma2Mlx4Bit
+            | Self::EmbeddingGemma2Mlx5Bit
+            | Self::EmbeddingGemma2Mlx6Bit
+            | Self::EmbeddingGemma2Mlx8Bit
             | Self::Olmoe1b7bQ4Km => None,
         }
     }

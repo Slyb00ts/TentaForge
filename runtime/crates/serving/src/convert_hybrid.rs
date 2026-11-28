@@ -59,6 +59,15 @@
 //! (its channel scale is a row's, and a column move leaves it in place). Rows are independent, so
 //! moving rows is exact, an FP8 row's scale moving with it.
 //!
+//! **The same file from a published GGUF ([`rebuild_quark_mxfp4`]).** The conversion's donor is a
+//! file the project holds, so a download cannot repeat it. A published GGUF of the same export
+//! (llama.cpp's own conversion, pinned by `FrozenModelProfile::rebuilt_from`) holds every text
+//! tensor in the bytes above, but for `ssm_a`, which llama.cpp computes in single precision: the
+//! rebuild takes each element back to the release's 16-bit `A_log` and computes it as above. It
+//! drops the multi-token-prediction block, lays the directory out in the donor's order, keeps the
+//! donor's wording of the three metadata entries the published file words differently, and writes
+//! the same lineage keys, so the result is the conversion's own file, which its digest proves.
+//!
 //! **What is not read.** The vision tower and the MTP head (`mtp.*`) are not text decoding and stay
 //! out of the file. The metadata and the tokenizer are the pinned `Q4_K_M` GGUF's — the same
 //! vocabulary and merges as the release's own `tokenizer.json`, which the conversion checks —
@@ -66,11 +75,11 @@
 //! `chat_template.jinja` (the Quark export's equals the donor's, which the conversion checks).
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use tenta_core_types::WeightLineage;
+use tenta_core_types::{PublishedRebuild, WeightLineage};
 use tenta_model_formats::{
     PlannedTensor, QuantizationType, SafetensorsDtype, WrittenValue, write_gguf,
 };
@@ -1030,9 +1039,560 @@ fn convert(
     })
 }
 
+/// The metadata entries the published GGUF carries and the pinned `Q4_K_M` GGUF, whose metadata the
+/// served file keeps, does not (beside every `general.base_model.` entry).
+const PUBLISHED_ONLY: [&str; 4] = [
+    "general.file_type",
+    "general.quantization_version",
+    "general.finetune",
+    "qwen35.nextn_predict_layers",
+];
+/// `general.name` and the one entry of `general.tags` as the pinned `Q4_K_M` GGUF words them.
+const DONOR_NAME: &str = "Qwen3.8-27B";
+const DONOR_TAG: &str = "image-text-to-text";
+
+/// **The served file's metadata, from the published file's**: its entries in their order without
+/// the ones only it carries, the donor's wording of the name and the tags, the block count without
+/// the multi-token-prediction blocks, then the lineage keys.
+fn rebuilt_metadata(
+    mut metadata: Vec<(String, WrittenValue)>,
+    layers: usize,
+    lineage: &WeightLineage,
+) -> ServingResult<Vec<(String, WrittenValue)>> {
+    metadata.retain(|(key, _)| {
+        !PUBLISHED_ONLY.contains(&key.as_str()) && !key.starts_with("general.base_model.")
+    });
+    let layers = u32::try_from(layers).map_err(|_| refused("a block count past u32"))?;
+    for (key, value) in [
+        ("general.name", WrittenValue::String(DONOR_NAME.to_owned())),
+        (
+            "general.tags",
+            WrittenValue::StringArray(vec![DONOR_TAG.to_owned()]),
+        ),
+        ("qwen35.block_count", WrittenValue::Uint32(layers)),
+    ] {
+        let kept = metadata
+            .iter_mut()
+            .find(|(name, _)| name == key)
+            .ok_or_else(|| refused(format!("the published file declares no {key}")))?;
+        kept.1 = value;
+    }
+    metadata.extend(lineage_metadata(lineage, QUARK_TRANSFORMATION));
+    Ok(metadata)
+}
+
+/// The block a tensor belongs to and its name inside it, or `None` for a tensor of no block.
+fn block_of(name: &str) -> Option<(usize, &str)> {
+    let (block, inside) = name.strip_prefix("blk.")?.split_once('.')?;
+    Some((block.parse().ok()?, inside))
+}
+
+/// **The served file's directory, as indexes into the published one**: the tensors of no block by
+/// name, then every block below `layers` in order, its tensors by name (the donor's order); the
+/// multi-token-prediction blocks at and past `layers` are left out.
+fn text_tensor_order(names: &[&str], layers: usize) -> Vec<usize> {
+    let mut order: Vec<(usize, &str)> = names
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, name)| block_of(name).is_none_or(|(block, _)| block < layers))
+        .collect();
+    order.sort_by_key(|(_, name)| match block_of(name) {
+        None => (0, 0, *name),
+        Some((block, inside)) => (1, block, inside),
+    });
+    order.into_iter().map(|(index, _)| index).collect()
+}
+
+/// The 16-bit value nearest to `value` (ties to even), widened; `None` past the largest.
+fn nearest_bf16(value: f32) -> Option<f32> {
+    let bits = value.to_bits();
+    let rounded = bits.checked_add(0x7fff + ((bits >> 16) & 1))? >> 16;
+    Some(f32::from_bits(rounded << 16)).filter(|rounded| rounded.is_finite())
+}
+
+/// **One `ssm_a` element as the conversion computes it, from the one llama.cpp stored.** The
+/// release holds `A_log` in 16 bits, far coarser than either rounding, so the 16-bit value nearest
+/// to `ln(-ssm_a)` is the release's own; `-exp` of it in `f64`, rounded once, is the conversion's
+/// element. The two computations of one `A_log` differ by a rounding alone: an element further
+/// than one unit in the last place from the published one is refused.
+fn ssm_a_from_published(published: f32) -> Result<f32, String> {
+    if !published.is_finite() || published >= 0.0 {
+        return Err(format!(
+            "an ssm_a element of {published} is not -exp of a number"
+        ));
+    }
+    let a_log = nearest_bf16((-f64::from(published)).ln() as f32)
+        .ok_or_else(|| format!("the A_log of an ssm_a element of {published} has no 16 bits"))?;
+    let value = (-f64::from(a_log).exp()) as f32;
+    if value.to_bits().abs_diff(published.to_bits()) > 1 {
+        return Err(format!(
+            "an ssm_a element of {published} is not -exp of a 16-bit A_log (nearest gives {value})"
+        ));
+    }
+    Ok(value)
+}
+
+/// What a rebuild wrote: its length, its SHA-256 and its tensor count.
+type Rebuilt = (u64, [u8; 32], usize);
+
+/// Rebuilds the served file at `output` from the published GGUF `document` read from `path`.
+fn rebuild_from_document(
+    document: &tenta_model_formats::GgufDocument,
+    path: &Path,
+    lineage: &WeightLineage,
+    output: &Path,
+) -> ServingResult<Rebuilt> {
+    let layers = unsigned(document, "qwen35.block_count")?
+        .checked_sub(unsigned(document, "qwen35.nextn_predict_layers")?)
+        .filter(|layers| *layers > 0)
+        .ok_or_else(|| refused("the published file has no block beside its prediction blocks"))?;
+    let metadata = rebuilt_metadata(retained_gguf_metadata(document)?, layers, lineage)?;
+    let names: Vec<&str> = document
+        .tensors()
+        .iter()
+        .map(|tensor| tensor.name.as_str())
+        .collect();
+    let order = text_tensor_order(&names, layers);
+    let planned: Vec<PlannedTensor> = order
+        .iter()
+        .filter_map(|index| document.tensors().get(*index))
+        .map(|tensor| PlannedTensor {
+            name: tensor.name.clone(),
+            dimensions: tensor.dimensions.clone(),
+            quantization: tensor.quantization,
+        })
+        .collect();
+    let partial = output.with_extension("gguf.partial");
+    let file = File::create(&partial)
+        .map_err(|error| refused(format!("{}: {error}", partial.display())))?;
+    let mut hashing = Hashing {
+        inner: BufWriter::with_capacity(8 << 20, file),
+        hasher: Sha256::new(),
+    };
+    let mut input =
+        File::open(path).map_err(|error| refused(format!("{}: {error}", path.display())))?;
+    // a rebuild that stops leaves nothing behind: the unfinished file is as large as the model
+    let unfinished = |error: String| {
+        drop(std::fs::remove_file(&partial));
+        refused(error)
+    };
+    let written = write_gguf(&mut hashing, &metadata, &planned, |index, buffer| {
+        let source = *order
+            .get(index)
+            .ok_or_else(|| "a tensor index past the plan".to_owned())?;
+        let tensor = document
+            .tensors()
+            .get(source)
+            .ok_or_else(|| "a tensor index past the published directory".to_owned())?;
+        let length = usize::try_from(tensor.byte_len)
+            .map_err(|_| format!("{} is wider than memory", tensor.name))?;
+        buffer
+            .try_reserve_exact(length)
+            .map_err(|_| format!("{}: the allocation was refused", tensor.name))?;
+        buffer.resize(length, 0);
+        let offset = document
+            .data_offset()
+            .checked_add(tensor.relative_offset)
+            .ok_or_else(|| format!("{}: its offset overflows", tensor.name))?;
+        input
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| input.read_exact(buffer))
+            .map_err(|error| format!("{}: {error}", tensor.name))?;
+        let digest: [u8; 32] = Sha256::digest(&*buffer).into();
+        if document.tensor_sha256(source) != Some(digest) {
+            return Err(format!("{} changed after it was first read", tensor.name));
+        }
+        if tensor.name.ends_with(".ssm_a") {
+            if tensor.quantization != QuantizationType::F32 {
+                return Err(format!("{} is not stored as f32", tensor.name));
+            }
+            for element in buffer.as_chunks_mut::<4>().0 {
+                let value = ssm_a_from_published(f32::from_le_bytes(*element))
+                    .map_err(|error| format!("{}: {error}", tensor.name))?;
+                *element = value.to_le_bytes();
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| unfinished(error.to_string()))?;
+    hashing
+        .flush()
+        .map_err(|error| unfinished(format!("{}: {error}", partial.display())))?;
+    let sha256: [u8; 32] = hashing.hasher.finalize().into();
+    std::fs::rename(&partial, output)
+        .map_err(|error| unfinished(format!("{}: {error}", output.display())))?;
+    Ok((written, sha256, planned.len()))
+}
+
+/// Reads the GGUF at `path` whole (its digest and each tensor's are taken as it is read).
+fn read_gguf(
+    path: &Path,
+) -> ServingResult<tenta_model_formats::GgufReadConstruction<std::io::Empty>> {
+    let mut original = tenta_model_formats::GgufReadConstruction::<std::io::Empty>::holding(
+        tenta_model_formats::GgufReadInput::Path {
+            path: path.to_path_buf(),
+        },
+        tenta_model_formats::GgufLimits::default(),
+    );
+    tenta_model_formats::GgufDocument::read(&mut original, None)
+        .map_err(|_| refused(format!("{} could not be read as GGUF", path.display())))?;
+    Ok(original)
+}
+
+/// **The published GGUF of the Quark export rebuilt into the profile's file**; see the module
+/// documentation. `source` holds the one file `published` pins; the report says whether the
+/// written bytes are the profile's identity, and admission accepts nothing else.
+pub fn rebuild_quark_mxfp4(
+    profile: FrozenModelProfile,
+    lineage: &WeightLineage,
+    published: &PublishedRebuild,
+    source: &Path,
+    output: &Path,
+) -> ServingResult<ConversionReport> {
+    let [pinned] = published.files else {
+        return Err(refused("the rebuild reads one published file"));
+    };
+    let path = source.join(pinned.path);
+    let tenta_model_formats::GgufReadOutcome::Ready(ready) = read_gguf(&path)?.into_ready() else {
+        return Err(refused(format!("{} has no completed read", path.display())));
+    };
+    let document = ready.document();
+    if document.file_len() != pinned.bytes || document.sha256() != pinned.sha256 {
+        return Err(refused(format!(
+            "{} is {} bytes with SHA-256 {}; {} at {} pins {} bytes with SHA-256 {}",
+            path.display(),
+            document.file_len(),
+            hex(&document.sha256()),
+            published.repository,
+            published.revision,
+            pinned.bytes,
+            hex(&pinned.sha256)
+        )));
+    }
+    let (bytes, sha256, tensors) = rebuild_from_document(document, &path, lineage, output)?;
+    Ok(ConversionReport {
+        output: output.to_path_buf(),
+        bytes,
+        sha256,
+        tensors,
+        matches_profile: bytes == profile.file_len() && sha256 == profile.sha256(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **`ssm_a` goes back through the release's 16-bit `A_log`.** The six elements of the real
+    /// published file that differ from the converted one (their bits, read from both files) come
+    /// out as the converted file's, an element the two computations agree on stays, and a value
+    /// that is `-exp` of no 16-bit number is refused.
+    #[test]
+    fn a_published_ssm_a_element_is_recomputed_as_the_conversion_computes_it() {
+        for (published, converted) in [
+            (0xc1c1_d280_u32, 0xc1c1_d27f_u32), // blk.1.ssm_a[33]
+            (0xbee1_6e39, 0xbee1_6e38),         // blk.12.ssm_a[6]
+            (0xbf77_1895, 0xbf77_1896),         // blk.18.ssm_a[22]
+            (0xc084_a2e6, 0xc084_a2e5),         // blk.30.ssm_a[20] and blk.48.ssm_a[26]
+            (0xbf68_dcf7, 0xbf68_dcf6),         // blk.52.ssm_a[23]
+            (0xbd26_70e8, 0xbd26_70e8),         // blk.0.ssm_a[0]
+            (0xbdca_c78b, 0xbdca_c78b),         // blk.0.ssm_a[47]
+        ] {
+            assert_eq!(
+                ssm_a_from_published(f32::from_bits(published)).map(f32::to_bits),
+                Ok(converted),
+                "{published:#010x}"
+            );
+        }
+        // ties go to even, and a value between two 16-bit numbers is one of them
+        assert_eq!(nearest_bf16(f32::from_bits(0x3f80_8000)), Some(1.0));
+        assert_eq!(
+            nearest_bf16(f32::from_bits(0x3f81_8000)).map(f32::to_bits),
+            Some(0x3f82_0000)
+        );
+        assert_eq!(nearest_bf16(f32::MAX), None);
+        // -exp of a 16-bit number is never further than a rounding from what llama.cpp stored
+        let between = -f64::from(f32::from_bits(0x3f80_8000)).exp() as f32;
+        assert!(ssm_a_from_published(between).is_err(), "{between}");
+        for not_negative in [0.0, 1.0, f32::NAN, f32::NEG_INFINITY] {
+            assert!(
+                ssm_a_from_published(not_negative).is_err(),
+                "{not_negative}"
+            );
+        }
+    }
+
+    /// **The directory is the donor's order without the prediction block**: the tensors of no
+    /// block by name, then the blocks by number (block 10 after block 2), each block's tensors by
+    /// name, and nothing of a block at or past the main block count.
+    #[test]
+    fn the_rebuilt_directory_is_the_donors_order_without_the_prediction_block() {
+        let published = [
+            "blk.10.ssm_a",
+            "blk.2.ffn_up.weight",
+            "token_embd.weight",
+            "blk.11.nextn.enorm.weight",
+            "blk.2.attn_norm.weight",
+            "output_norm.weight",
+            "blk.0.ssm_out.weight",
+            "output.weight",
+            "blk.11.attn_q.weight",
+        ];
+        let order: Vec<&str> = text_tensor_order(&published, 11)
+            .into_iter()
+            .map(|index| published[index])
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "output.weight",
+                "output_norm.weight",
+                "token_embd.weight",
+                "blk.0.ssm_out.weight",
+                "blk.2.attn_norm.weight",
+                "blk.2.ffn_up.weight",
+                "blk.10.ssm_a",
+            ]
+        );
+    }
+
+    fn written_test_file(path: &Path, blocks: u32, prediction: Option<u32>) -> Vec<u8> {
+        let mut metadata = vec![
+            (
+                "general.architecture".to_owned(),
+                WrittenValue::String("qwen35".to_owned()),
+            ),
+            (
+                "general.name".to_owned(),
+                WrittenValue::String("..".to_owned()),
+            ),
+            (
+                "general.finetune".to_owned(),
+                WrittenValue::String("..".to_owned()),
+            ),
+            (
+                "general.base_model.count".to_owned(),
+                WrittenValue::Uint32(1),
+            ),
+            (
+                "general.tags".to_owned(),
+                WrittenValue::StringArray(vec!["quark".to_owned(), DONOR_TAG.to_owned()]),
+            ),
+            ("general.file_type".to_owned(), WrittenValue::Uint32(38)),
+            (
+                "qwen35.block_count".to_owned(),
+                WrittenValue::Uint32(blocks),
+            ),
+            (
+                "tokenizer.ggml.tokens".to_owned(),
+                WrittenValue::StringArray(vec!["a".to_owned(), "b".to_owned()]),
+            ),
+        ];
+        if let Some(prediction) = prediction {
+            metadata.insert(
+                7,
+                (
+                    "qwen35.nextn_predict_layers".to_owned(),
+                    WrittenValue::Uint32(prediction),
+                ),
+            );
+        }
+        let tensor = |name: &str, dimensions: &[u64], quantization| PlannedTensor {
+            name: name.to_owned(),
+            dimensions: dimensions.to_vec(),
+            quantization,
+        };
+        // llama.cpp's directory order: a block's matrices before its vectors, the head last
+        let planned = vec![
+            tensor("token_embd.weight", &[4, 2], QuantizationType::Bf16),
+            tensor("blk.0.ssm_out.weight", &[32, 2], QuantizationType::Mxfp4),
+            tensor("blk.0.ssm_a", &[2], QuantizationType::F32),
+            tensor("blk.1.ffn_up.weight", &[32, 1], QuantizationType::Mxfp4),
+            tensor("blk.1.attn_norm.weight", &[4], QuantizationType::F32),
+            tensor("blk.2.attn_q.weight", &[4, 2], QuantizationType::Bf16),
+            tensor("output_norm.weight", &[4], QuantizationType::F32),
+        ];
+        let mut stored = Vec::new();
+        let file = File::create(path).expect("the test file");
+        write_gguf(
+            BufWriter::new(file),
+            &metadata,
+            &planned,
+            |index, buffer| {
+                let length = planned[index].byte_len().expect("sized") as usize;
+                if planned[index].name == "blk.0.ssm_a" {
+                    // one element llama.cpp rounds the other way, one both computations agree on
+                    buffer.extend_from_slice(&0xc1c1_d280_u32.to_le_bytes());
+                    buffer.extend_from_slice(&0xbd26_70e8_u32.to_le_bytes());
+                } else {
+                    buffer.extend((0..length).map(|byte| (index * 31 + byte) as u8));
+                }
+                if planned[index].name == "blk.1.ffn_up.weight" {
+                    stored.clone_from(buffer);
+                }
+                Ok(())
+            },
+        )
+        .expect("written");
+        stored
+    }
+
+    /// **A published file is rebuilt tensor for tensor**, on a small file written here in
+    /// llama.cpp's shape (three blocks of which one is the prediction block): the result reads back
+    /// with the donor's metadata wording and the lineage keys, the main blocks' tensors in the
+    /// donor's order with their bytes, `ssm_a` recomputed, and no tensor of the prediction block.
+    #[test]
+    fn a_published_file_is_rebuilt_tensor_for_tensor() {
+        use tenta_model_formats::{GgufReadOutcome, MetadataArray, MetadataValue};
+        let directory =
+            std::env::temp_dir().join(format!("tenta-rebuild-published-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a scratch directory");
+        let published = directory.join("published.gguf");
+        let up = written_test_file(&published, 3, Some(1));
+        let GgufReadOutcome::Ready(source) = read_gguf(&published).expect("read").into_ready()
+        else {
+            panic!("the test file was not read");
+        };
+        let lineage = FrozenModelProfile::Qwen3827BMxfp4
+            .lineage()
+            .expect("the converted profile");
+        let output = directory.join("served.gguf");
+        let (bytes, sha256, tensors) =
+            rebuild_from_document(source.document(), &published, lineage, &output)
+                .expect("rebuilt");
+        let GgufReadOutcome::Ready(served) = read_gguf(&output).expect("read").into_ready() else {
+            panic!("the rebuilt file was not read");
+        };
+        let served = served.document();
+        assert_eq!((served.file_len(), served.sha256()), (bytes, sha256));
+        assert_eq!(tensors, 6);
+        let names: Vec<&str> = served
+            .tensors()
+            .iter()
+            .map(|tensor| tensor.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "output_norm.weight",
+                "token_embd.weight",
+                "blk.0.ssm_a",
+                "blk.0.ssm_out.weight",
+                "blk.1.attn_norm.weight",
+                "blk.1.ffn_up.weight",
+            ]
+        );
+        let bytes_of = |name: &str| {
+            let tensor = served
+                .tensors()
+                .iter()
+                .find(|tensor| tensor.name == name)
+                .expect("in the directory");
+            let all = std::fs::read(&output).expect("the rebuilt file");
+            let start = (served.data_offset() + tensor.relative_offset) as usize;
+            all[start..start + tensor.byte_len as usize].to_vec()
+        };
+        assert_eq!(bytes_of("blk.1.ffn_up.weight"), up);
+        assert_eq!(
+            bytes_of("blk.0.ssm_a"),
+            [0xc1c1_d27f_u32.to_le_bytes(), 0xbd26_70e8_u32.to_le_bytes()].concat()
+        );
+        let keys: Vec<&str> = served
+            .metadata_entries()
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "general.architecture",
+                "general.name",
+                "general.tags",
+                "qwen35.block_count",
+                "tokenizer.ggml.tokens",
+                "tentaforge.lineage.repository",
+                "tentaforge.lineage.revision",
+                "tentaforge.lineage.files",
+                "tentaforge.lineage.transformation",
+                "tentaforge.lineage.quality",
+            ]
+        );
+        assert_eq!(
+            served.metadata("general.name"),
+            Some(&MetadataValue::String(DONOR_NAME.to_owned()))
+        );
+        assert_eq!(
+            served.metadata("qwen35.block_count"),
+            Some(&MetadataValue::Unsigned(2))
+        );
+        match served.array("general.tags") {
+            Some(MetadataArray::String(tags)) => {
+                assert_eq!(tags.len(), 1);
+                assert_eq!(&*tags[0], DONOR_TAG.as_bytes());
+            }
+            other => panic!("general.tags is {other:?}"),
+        }
+        // a file that is only prediction blocks, and one that does not say how many it has: refused,
+        // and the unfinished file of a rebuild that stopped is not left behind
+        for (blocks, prediction) in [(1, Some(1)), (3, None)] {
+            written_test_file(&published, blocks, prediction);
+            let GgufReadOutcome::Ready(source) = read_gguf(&published).expect("read").into_ready()
+            else {
+                panic!("the test file was not read");
+            };
+            let refused = rebuild_from_document(source.document(), &published, lineage, &output);
+            assert!(
+                refused.is_err(),
+                "{blocks} blocks, prediction {prediction:?}"
+            );
+        }
+        std::fs::write(&published, {
+            let mut cut = std::fs::read(&published).expect("the test file");
+            cut.truncate(cut.len() - 8);
+            cut
+        })
+        .expect("cut");
+        written_test_file(&directory.join("whole.gguf"), 3, Some(1));
+        let GgufReadOutcome::Ready(whole) = read_gguf(&directory.join("whole.gguf"))
+            .expect("read")
+            .into_ready()
+        else {
+            panic!("the test file was not read");
+        };
+        // the directory of a whole file over the bytes of a cut one: the last tensor cannot be read
+        let stopped = directory.join("stopped.gguf");
+        assert!(rebuild_from_document(whole.document(), &published, lineage, &stopped).is_err());
+        assert!(!stopped.exists() && !stopped.with_extension("gguf.partial").exists());
+        drop(std::fs::remove_dir_all(&directory));
+    }
+
+    /// **The published file rebuilds the frozen file**: the pinned GGUF under the test-models
+    /// directory comes out as the profile's exact length and SHA-256 (37 GB read and written, so it
+    /// runs when asked).
+    #[test]
+    #[ignore = "reads the 19 GB published file and writes the 18 GB served file"]
+    fn the_published_quark_file_rebuilds_the_frozen_file() {
+        let profile = FrozenModelProfile::Qwen3827BMxfp4;
+        let published = profile.rebuilt_from().expect("a published file");
+        let source = Path::new(tenta_test_models::path("bench"));
+        let output = source.join("qwen38-27b-mxfp4-rebuilt.gguf");
+        let report = rebuild_quark_mxfp4(
+            profile,
+            profile.lineage().expect("a lineage"),
+            published,
+            source,
+            &output,
+        )
+        .expect("rebuilt");
+        drop(std::fs::remove_file(&output));
+        assert_eq!(report.tensors, profile.tensor_count());
+        assert_eq!(
+            (report.bytes, hex(&report.sha256)),
+            (profile.file_len(), hex(&profile.sha256()))
+        );
+        assert!(report.matches_profile);
+    }
 
     /// **A ggml block holds element `j` low and `j + 16` high, the export element `2j` low and
     /// `2j + 1` high**, and the scale byte moves with its block. Every element of a row carries its

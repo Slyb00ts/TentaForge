@@ -807,7 +807,7 @@ fn pull_converted(
             entry.id
         );
     }
-    let report = tenta_serving::convert::convert_pinned_release(profile, &source_dir, &output)
+    let report = tenta_serving::convert::convert_fetched(profile, &source_dir, &output)
         .map_err(|error| PullRefusal::Io(format!("the conversion of {}: {error}", entry.id)))?;
     if !report.matches_profile {
         drop(std::fs::remove_file(&output));

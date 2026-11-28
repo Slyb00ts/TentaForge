@@ -18,7 +18,7 @@
 //! **Completeness is tested**: every [`FrozenModelProfile`] has exactly one entry ([`FrozenModelProfile::ALL`]), ids are plain names and unique, and every
 //! `needs` names an entry. That every pinned drafter is listed, and that no drafter id is a model id, is tested where both are in reach (`tenta models`).
 
-use tenta_core_types::{FrozenModelProfile, PinnedSourceFile, WeightLineage};
+use tenta_core_types::{FrozenModelProfile, PinnedSourceFile, PublishedRebuild, WeightLineage};
 
 /// What a catalogue entry is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,8 +130,9 @@ pub enum Acquire {
     /// Published as it is served: the one file of the entry's [`FrozenModelProfile`] is downloaded from `repository` when it is pinned there. `None`: the
     /// profile pins the file but not where the project got it, so the entry is `Unpinned` until a repository, a revision and a path are recorded.
     Direct(Option<Repository>),
-    /// Served only as a converted file: the project's [`HOSTED`] copy first, and when that is not configured or does not hold it the pinned sources of the
-    /// profile's [`WeightLineage`] are downloaded and converted locally (`convert_pinned_release`), the result checked against the profile's length and digest.
+    /// Served only as a converted file: the project's [`HOSTED`] copy first, and when that is not configured or does not hold it the entry's pinned sources
+    /// ([`ModelEntry::sources`]: the published file of the profile's [`PublishedRebuild`] where it has one, else the files of its [`WeightLineage`]) are downloaded
+    /// and the served file is written from them locally (`convert_fetched`), the result checked against the profile's length and digest.
     HostedThenConvert,
     /// A directory of pinned files (a voice, a vision graph set, a tower); empty `files` is `Unpinned`.
     Bundle(Repository),
@@ -233,10 +234,32 @@ impl ModelEntry {
         }
     }
 
-    /// The pinned source files of a converted entry.
+    /// The published file a download rebuilds the served file from, where the profile names one.
+    #[must_use]
+    pub const fn rebuilt_from(&self) -> Option<&'static PublishedRebuild> {
+        match self.profile {
+            Some(profile) => profile.rebuilt_from(),
+            None => None,
+        }
+    }
+
+    /// **The pinned files a download takes for a converted entry**: the published file its served file is rebuilt from where the profile names one, else the
+    /// sources of its lineage.
     #[must_use]
     pub fn sources(&self) -> &'static [PinnedSourceFile] {
-        self.lineage().map_or(&[], |lineage| lineage.files)
+        match self.rebuilt_from() {
+            Some(published) => published.files,
+            None => self.lineage().map_or(&[], |lineage| lineage.files),
+        }
+    }
+
+    /// The commit [`Self::sources`] are pinned at.
+    #[must_use]
+    pub fn sources_revision(&self) -> Option<&'static str> {
+        match self.rebuilt_from() {
+            Some(published) => Some(published.revision),
+            None => self.lineage().map(|lineage| lineage.revision),
+        }
     }
 
     /// **Whether the entry can be fetched.**
@@ -270,10 +293,14 @@ impl ModelEntry {
         }
     }
 
-    /// The one repository the pinned sources of a converted entry come from, or `None` when its lineage names several (`owner/a (weights); owner/b (metadata)`)
-    /// or a file that is not on the hub: the lineage records one revision, so which repository a file lives in is then not known.
+    /// The one repository [`Self::sources`] come from: the published file's where the profile names one; else the lineage's, or `None` when the lineage names
+    /// several (`owner/a (weights); owner/b (metadata)`) or a file that is not on the hub: the lineage records one revision, so which repository a file lives in is
+    /// then not known.
     #[must_use]
     pub fn sources_repository(&self) -> Option<&'static str> {
+        if let Some(published) = self.rebuilt_from() {
+            return Some(published.repository);
+        }
         let repository = self.lineage()?.repository;
         let single = repository.split_once('/').is_some_and(|(owner, name)| {
             !owner.is_empty()
@@ -306,7 +333,10 @@ impl ModelEntry {
                 Some(repository.name).filter(|name| !name.is_empty())
             }
             Acquire::Direct(None) => None,
-            Acquire::HostedThenConvert => self.lineage().map(|lineage| lineage.repository),
+            // where the download comes from; a lineage of several repositories names them all
+            Acquire::HostedThenConvert => self
+                .sources_repository()
+                .or_else(|| self.lineage().map(|lineage| lineage.repository)),
         }
     }
 }
@@ -1421,6 +1451,15 @@ mod tests {
                     let lineage = entry.lineage().expect("a converted entry has a lineage");
                     assert!(!entry.sources().is_empty(), "{} has no sources", entry.id);
                     assert!(hex(lineage.revision, 40) || lineage.revision.contains(' '));
+                    if entry.pin() == Pin::Pinned {
+                        assert!(
+                            entry
+                                .sources_revision()
+                                .is_some_and(|revision| hex(revision, 40)),
+                            "{}",
+                            entry.id
+                        );
+                    }
                     assert!(entry.disk_bytes() > entry.served_bytes().unwrap_or(0));
                     // pinned exactly when its sources come from one repository
                     assert_eq!(
@@ -1516,8 +1555,31 @@ mod tests {
         assert!(!unpinned.contains(&"scrfd") && !unpinned.contains(&"yolox"));
         assert!(!unpinned.contains(&"whisper-base") && !unpinned.contains(&"supertonic-3"));
         // lineages that name several repositories are not fetched from one: they say so
-        assert!(unpinned.contains(&"qwen3.8-27b-mxfp4"));
         assert!(unpinned.contains(&"qwen3.8-27b-nvfp4"));
+        // unless one published file is pinned to rebuild the served file from: that file is the download, the lineage stays the record of how the file was made
+        let rebuilt = by_id("qwen3.8-27b-mxfp4").expect("found");
+        assert_eq!(rebuilt.pin(), Pin::Pinned);
+        assert_eq!(
+            rebuilt.sources_repository(),
+            Some("magiccodingman/Qwen3.8-27B-MXFP4-MagicQuant-GGUF")
+        );
+        let [published] = rebuilt.sources() else {
+            panic!("one published file");
+        };
+        assert_eq!(published.path, "Qwen3.8-27B-Quark-AWQ-MXFP4-native.gguf");
+        assert_eq!(
+            rebuilt.disk_bytes(),
+            published.bytes + rebuilt.served_bytes().expect("a profile")
+        );
+        let lineage = rebuilt.lineage().expect("a lineage");
+        assert_ne!(rebuilt.sources_revision(), Some(lineage.revision));
+        assert!(lineage.files.len() > 1 && lineage.repository.contains(';'));
+        let converted = by_id("qwen3-reranker-0.6b-q8").expect("found");
+        assert!(converted.rebuilt_from().is_none());
+        assert_eq!(
+            converted.sources_revision(),
+            converted.lineage().map(|lineage| lineage.revision)
+        );
         assert!(unpinned.contains(&"embeddinggemma2-safetensors-q8"));
         assert!(!unpinned.contains(&"qwen3-reranker-0.6b-q8"));
         assert!(!HOSTED.configured());

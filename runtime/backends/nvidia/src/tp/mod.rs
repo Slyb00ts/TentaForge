@@ -2183,6 +2183,312 @@ mod tests {
         fenced(&cards[..2]);
     }
 
+    /// The prompts of the halved-pass card tests: six seats of 1,500 down to 40 tokens, two decode tokens past each.
+    const HALVED_LENGTHS: [usize; 6] = [1500, 1200, 700, 300, 130, 40];
+    const HALVED_DECODES: usize = 2;
+
+    /// Six seats of up to 1,600 positions and passes of [`crate::engine::halved_pass::HALVED_PASS_ROWS`] rows.
+    const HALVED_LIMITS: EngineLimits = EngineLimits {
+        seats: HALVED_LENGTHS.len(),
+        pool_blocks: HALVED_LENGTHS.len() * 100,
+        max_blocks: 100,
+        max_rows: crate::engine::halved_pass::HALVED_PASS_ROWS as usize,
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+
+    /// Seat `seat`'s prompt and decode tokens.
+    fn halved_tokens(seat: usize) -> Vec<u32> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (seat as u64 + 1);
+        (0..HALVED_LENGTHS[seat] + HALVED_DECODES)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                1 + (state % 200_000) as u32
+            })
+            .collect()
+    }
+
+    /// FNV-1a over `bytes`.
+    fn fold(bytes: impl IntoIterator<Item = u8>) -> u64 {
+        bytes
+            .into_iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            })
+    }
+
+    /// Runs the six prompts on `group` from empty seats, in calls of one `chunk`-row chunk, or (`pack`) of the next
+    /// chunk of every seat up to 1,024 rows, then two decode steps of every seat: each seat's last prompt row's logits,
+    /// its two decode rows' logits and its whole recurrent state, folded, and last the logits of every call's head rows
+    /// in call order (a pass's head reads the residual rows its last layer gathered).
+    fn halved_answers(group: &mut ShardedEngine, chunk: usize, pack: bool) -> Vec<[u64; 4]> {
+        let seats = HALVED_LENGTHS.len();
+        let prompts: Vec<Vec<u32>> = (0..seats).map(halved_tokens).collect();
+        for slot in 0..seats {
+            let table: Vec<u32> = (0..HALVED_LIMITS.max_blocks)
+                .map(|b| (slot * HALVED_LIMITS.max_blocks + b) as u32)
+                .collect();
+            group.set_table_row(slot, &table).expect("table row");
+            group.reset_slot(slot).expect("empty seat");
+        }
+        let mut queue: Vec<(usize, usize, usize)> = Vec::new();
+        if pack {
+            for index in 0..HALVED_LENGTHS[0].div_ceil(chunk) {
+                for (slot, &length) in HALVED_LENGTHS.iter().enumerate() {
+                    let first = index * chunk;
+                    if first < length {
+                        queue.push((slot, first, chunk.min(length - first)));
+                    }
+                }
+            }
+        } else {
+            for (slot, &length) in HALVED_LENGTHS.iter().enumerate() {
+                for first in (0..length).step_by(chunk) {
+                    queue.push((slot, first, chunk.min(length - first)));
+                }
+            }
+        }
+        let logits = |group: &ShardedEngine, row: usize| {
+            let row = group.logits(row).expect("logits");
+            assert!(
+                row.iter().all(|value| value.is_finite()),
+                "a row with no number"
+            );
+            fold(row.iter().flat_map(|value| value.to_bits().to_le_bytes()))
+        };
+        let mut answers = vec![[0_u64; 4]; seats];
+        let mut heads_seen = 0xcbf2_9ce4_8422_2325_u64;
+        let mut at = 0;
+        while at < queue.len() {
+            let mut call: Vec<(usize, usize, usize)> = Vec::new();
+            let mut rows = 0;
+            while let Some(&item) = queue.get(at) {
+                if rows + item.2 > HALVED_LIMITS.max_rows
+                    || call.iter().any(|taken| taken.0 == item.0)
+                    || !call.is_empty() && !pack
+                {
+                    break;
+                }
+                rows += item.2;
+                call.push(item);
+                at += 1;
+            }
+            let runs: Vec<crate::engine::MixedRun<'_>> = call
+                .iter()
+                .map(|&(slot, first, width)| crate::engine::MixedRun {
+                    slot: slot as u32,
+                    first: first as u32,
+                    tokens: &prompts[slot][first..first + width],
+                    decode: false,
+                })
+                .collect();
+            let mut end = 0;
+            let heads: Vec<u32> = call
+                .iter()
+                .map(|item| {
+                    end += item.2;
+                    (end - 1) as u32
+                })
+                .collect();
+            group.step_runs(&runs, &heads).expect("a prompt call");
+            for (k, &(slot, first, width)) in call.iter().enumerate() {
+                let row = logits(group, k);
+                heads_seen = fold(
+                    heads_seen
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain(row.to_le_bytes()),
+                );
+                if first + width == HALVED_LENGTHS[slot] {
+                    answers[slot][0] = row;
+                }
+            }
+        }
+        for step in 0..HALVED_DECODES {
+            let tokens: Vec<[u32; 1]> = (0..seats)
+                .map(|slot| [prompts[slot][HALVED_LENGTHS[slot] + step]])
+                .collect();
+            let runs: Vec<crate::engine::MixedRun<'_>> = (0..seats)
+                .map(|slot| crate::engine::MixedRun {
+                    slot: slot as u32,
+                    first: (HALVED_LENGTHS[slot] + step) as u32,
+                    tokens: &tokens[slot],
+                    decode: true,
+                })
+                .collect();
+            let heads: Vec<u32> = (0..seats as u32).collect();
+            group.step_runs(&runs, &heads).expect("a decode call");
+            for (slot, answer) in answers.iter_mut().enumerate() {
+                answer[1 + step] = logits(group, slot);
+            }
+        }
+        for (slot, answer) in answers.iter_mut().enumerate() {
+            answer[3] = fold(group.snapshot_slot(slot).expect("the seat's state"));
+        }
+        answers.push([heads_seen, 0, 0, 0]);
+        answers
+    }
+
+    /// **A group of four answers its passes in halves with the wide passes' bytes.** On four cards (the rule's group of
+    /// sm_86), the six prompts of [`HALVED_LENGTHS`] (eight layers of the 27B MXFP4) run in calls of 1,024 rows (seat 0's
+    /// and seat 1's first 1,024 rows: one seat whose rows lie in both halves) and then packed in chunks of 256 (four seats
+    /// in one pass of 1,024 rows), once on a group whose ranks run those passes in halves and once on a group whose halves were taken
+    /// away: every seat's last prompt row, its two decode rows, its whole recurrent state and every call's head rows hash
+    /// alike, and every rank of the first group ran those three passes in halves.
+    ///
+    /// **Mutation.** Drop the side's wait for a half's products (`hand_to_side`), or the pass's wait for a half's exchange
+    /// before its input products or before its feed-forward products (`wait_side`): the bytes differ. (The wait at the
+    /// pass's end has no mutation that shows: the head's row gather runs on the card's legacy stream, which waits for
+    /// every blocking stream, the side among them.)
+    #[test]
+    #[ignore = "opens cards 1, 3, 4 and 5 (or TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID) and reads the model"]
+    fn a_group_of_four_answers_its_passes_in_halves_with_the_wide_bytes() {
+        let Some(cards) = cards_or_skip(4) else {
+            return;
+        };
+        let driver = Driver::load().expect("libcuda loads");
+        let opened: Vec<Arc<Card>> = cards[..4]
+            .iter()
+            .map(|&o| driver.open(o).expect("open"))
+            .collect();
+        if crate::engine::target_of(&opened[0]).expect("a target") != crate::kernel::Target::Sm86 {
+            eprintln!("SKIPPED: the halves' rule is on for sm_86 only");
+            return;
+        }
+        let path = test_model();
+        let mut answers = Vec::new();
+        for wide in [false, true] {
+            let mut group =
+                ShardedEngine::load(&opened, &path, HALVED_LIMITS, Some(LAYERS)).expect("group");
+            if wide {
+                for rank in &mut group.ranks {
+                    rank.take_halves_away();
+                }
+            }
+            let mut run = halved_answers(&mut group, 1024, false);
+            run.extend(halved_answers(&mut group, 256, true));
+            for (index, rank) in group.ranks.iter().enumerate() {
+                let passes = rank.halved_passes();
+                if wide {
+                    assert_eq!(passes, None, "rank {index}");
+                } else {
+                    // seats 0's and 1's first calls, and the packed call of seats 0 to 3
+                    assert_eq!(passes, Some(3), "rank {index}");
+                }
+            }
+            answers.push(run);
+        }
+        assert_eq!(answers[0], answers[1], "the halves against the wide passes");
+    }
+
+    /// **A rank that stops between a pass's two halves' exchanges fences the group by name, and nothing hangs.** On four
+    /// cards, rank 2 runs no exchange from the first layer's second half's reduce-scatter on (epoch 3: each exchange
+    /// kernel takes the next epoch from 1, and the first half's reduce-scatter and gather ran at 1 and 2): the first pass
+    /// of 1,024 rows returns within the budget with the group fenced and the refusal naming the rank that waited for rank
+    /// 2 at that epoch; every later call refuses at once; the group drops.
+    ///
+    /// **Mutation.** Make the side a non-blocking stream, drop the pass's waits for it and settle a step on the pass's
+    /// stream instead of the card: the call returns a pass before the side's stopped exchange is seen.
+    #[test]
+    #[ignore = "opens cards 1, 3, 4 and 5 (or TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID) and reads the model"]
+    fn a_rank_stopped_between_the_halves_fences_the_group_by_name() {
+        let Some(cards) = cards_or_skip(4) else {
+            return;
+        };
+        let driver = Driver::load().expect("libcuda loads");
+        let opened: Vec<Arc<Card>> = cards[..4]
+            .iter()
+            .map(|&o| driver.open(o).expect("open"))
+            .collect();
+        if crate::engine::target_of(&opened[0]).expect("a target") != crate::kernel::Target::Sm86 {
+            eprintln!("SKIPPED: the halves' rule is on for sm_86 only");
+            return;
+        }
+        let (faulty, epoch) = (2, 3);
+        let budget = Duration::from_millis(300);
+        let path = test_model();
+        let shape = Engine::shape_of(&GgufFile::open(&path).expect("model")).expect("shape");
+        let exchanges = exchange::flag_group_with(
+            &opened,
+            exchange_capacity(&shape, &HALVED_LIMITS),
+            u64::try_from(budget.as_nanos()).unwrap(),
+            Some((faulty, epoch)),
+            exchange::variant(opened.len()),
+            exchange::ExchangeWire::F32,
+        )
+        .expect("exchanges");
+        let mut group = ShardedEngine::load_over(
+            &opened,
+            &path,
+            shape,
+            HALVED_LIMITS,
+            Some(LAYERS),
+            exchanges,
+        )
+        .expect("group");
+        let table: Vec<u32> = (0..HALVED_LIMITS.max_blocks as u32).collect();
+        group.set_table_row(0, &table).expect("table row");
+        group.reset_slot(0).expect("empty seat");
+        let prompt = halved_tokens(0);
+        let rows = crate::engine::halved_pass::HALVED_PASS_ROWS as usize;
+        let run = [crate::engine::MixedRun {
+            slot: 0,
+            first: 0,
+            tokens: &prompt[..rows],
+            decode: false,
+        }];
+        let started = Instant::now();
+        let refused = group
+            .step_runs(&run, &[rows as u32 - 1])
+            .expect_err("the pass of the fault");
+        let took = started.elapsed();
+        eprintln!(
+            "cards {cards:?}: the faulty pass returned after {:.1} ms (budget {budget:?}): {}",
+            took.as_secs_f64() * 1e3,
+            refused.0
+        );
+        assert!(
+            group
+                .ranks
+                .iter()
+                .all(|rank| rank.halved_passes() == Some(1)),
+            "the pass ran in halves"
+        );
+        assert!(
+            took >= budget && took < budget + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(
+            refused.0.starts_with("tensor group fenced: "),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused
+                .0
+                .contains(&format!("waiting for rank {faulty} at its "))
+                && refused.0.contains(&format!("of all-reduce epoch {epoch},")),
+            "{}",
+            refused.0
+        );
+        assert_eq!(group.fenced().as_deref(), Some(refused.0.as_str()));
+        let started = Instant::now();
+        assert_eq!(
+            group.step_runs(&run, &[rows as u32 - 1]),
+            Err(refused.clone())
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a fenced group's refusal waits"
+        );
+        let started = Instant::now();
+        drop(group);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     /// **A group's asynchronous snapshot page is its synchronous page, byte for byte**: at several cuts of seat 0's
     /// prompt, the page every rank queued into its part of one pinned page, with further rows stepped behind the copy
     /// before it is waited for, equals the synchronous page read at the cut; the seat restored from it answers the

@@ -53,7 +53,8 @@ pub use error::{
 };
 pub use frozen_model::{
     ActivationFormat, FrozenModelProfile, PinnedSourceFile, PrecisionLineage,
-    PrecisionQualityProfile, WeightLineage, WeightQualityProfile, WeightTransformation,
+    PrecisionQualityProfile, PublishedRebuild, WeightLineage, WeightQualityProfile,
+    WeightTransformation,
 };
 pub use hash::{AuthorityDomainId, ContentHash, SchemaId};
 pub use identity::{

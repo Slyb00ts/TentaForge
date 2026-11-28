@@ -20,6 +20,7 @@ use std::sync::Arc;
 mod dflash;
 pub(crate) use dflash::RawDraft;
 pub(crate) mod graphs;
+pub(crate) mod halved_pass;
 mod images;
 mod lane;
 mod overlap_probe;
@@ -1181,6 +1182,8 @@ impl S8Products {
 pub(crate) trait Exchange: Send {
     /// The pieces of the canonical eight this rank holds of every split contraction.
     fn pieces(&self) -> u32;
+    /// The ranks of the group.
+    fn ranks(&self) -> usize;
     /// Queues the all-reduce of `elements` f32 of `partial` behind the work queued on `stream` (the card's legacy
     /// stream when `None`).
     ///
@@ -1966,6 +1969,8 @@ pub struct Engine {
     lane_on: bool,
     /// A group rank's `nvidia-tp-overlap-probe` ([`overlap_probe`]), where it was asked.
     overlap_probe: Option<overlap_probe::OverlapProbe>,
+    /// A group rank's side stream for the passes it runs in halves ([`halved_pass`]), where the group's rule is on.
+    halved: Option<halved_pass::HalvedPass>,
     /// The recorded graphs of a decode step's launches (one row a seat) by its rows, at most `max_rows` of them, and
     /// what the next recording may take (none under the kernel profile). A prefill chunk spreads its launches over its
     /// tokens and launches them directly.
@@ -3596,6 +3601,12 @@ impl Engine {
         // a rank of a tensor group records every count and never pads: padding is verified on one card only
         let lane_wanted = graphs_enabled() && exchange.is_none();
         let overlap_probed = exchange.is_some() && crate::diagnostics::tp_overlap_probe_on();
+        let halved = match exchange.as_ref() {
+            Some(group) if halved_pass::halved_pass_rule(target_of(card)?, group.ranks()) => {
+                Some(halved_pass::HalvedPass::new(card)?)
+            }
+            _ => None,
+        };
         let graph_counts = if exchange.is_some() {
             group_warm_counts(&limits)
         } else {
@@ -3668,6 +3679,7 @@ impl Engine {
             } else {
                 None
             },
+            halved,
             graph_set: {
                 let mut set = graphs::DecodeGraphSet::priced(GRAPH_SPARE_COUNTS);
                 let (pinned, spare) = graph_set_budget(false, false, &graph_counts);
@@ -5369,10 +5381,13 @@ impl Engine {
                 .stream
                 .begin_capture()?
                 .ok_or("the capture was skipped: the card's capture gate was not free")?;
-            // a capture records no probe event: the probe opens and reports only on a pass outside a capture
+            // a capture records no probe event (the probe opens and reports only on a pass outside a capture) and
+            // runs no pass in halves
             let probe = engine.overlap_probe.take();
+            let halved = engine.halved.take();
             let launched = engine.launches(m, 1);
             engine.overlap_probe = probe;
+            engine.halved = halved;
             let template = capture.end();
             launched?;
             Ok(template?)
@@ -5470,10 +5485,13 @@ impl Engine {
             return Ok(None);
         };
         self.lane_on = self.lane.is_some() && !self.drafter_pass;
-        // a capture records no probe event: the probe opens and reports only on a pass outside a capture
+        // a capture records no probe event (the probe opens and reports only on a pass outside a capture) and runs no
+        // pass in halves
         let probe = self.overlap_probe.take();
+        let halved = self.halved.take();
         let launched = self.launches(m, 1);
         self.overlap_probe = probe;
+        self.halved = halved;
         self.lane_on = false;
         let template = capture.end();
         launched?;
@@ -6677,6 +6695,18 @@ impl Engine {
         self.exchange.as_ref().map(|exchange| exchange.record())
     }
 
+    /// The passes this rank ran in halves ([`halved_pass`]), `None` where its group's rule is off.
+    #[cfg(test)]
+    pub(crate) fn halved_passes(&self) -> Option<u64> {
+        self.halved.as_ref().map(|halved| halved.passes)
+    }
+
+    /// Takes the halves away from this rank: its every pass runs wide.
+    #[cfg(test)]
+    pub(crate) fn take_halves_away(&mut self) {
+        self.halved = None;
+    }
+
     /// Queues one step's launches on the engine's stream for `m` rows of `per_seat` a seat, reading the rows'
     /// tokens, positions, lengths, seats and block-table rows from the device buffers [`Self::step`] wrote: nothing
     /// a launch takes depends on more than `m` and `per_seat` (the exchange's epoch lives on the card), so a
@@ -6728,6 +6758,7 @@ impl Engine {
             kv,
             state_format,
             overlap_probe,
+            halved,
             ..
         } = self;
         let rope_mode = images.mode();
@@ -6874,25 +6905,28 @@ impl Engine {
                 _ => None,
             }
         };
-        // the BF16 `mma` operands of the quantised activations (sm_86), once for every product that reads them
-        let decode_operands = |k: u32| -> R<()> {
+        // the BF16 `mma` operands of the quantised activations (sm_86) of `rows` rows from row `first` of the codes, once
+        // for every product that reads them
+        let decode_operands = |k: u32, first: u32, rows: u32| -> R<()> {
             if let Gemm::Bf16Mma {
                 decode, xb, xsf, ..
             } = &kernels.gemm
             {
-                let d = mxfp4_gemm_s8::decode_launch_config_pieces(k, m, 1)
+                let d = mxfp4_gemm_s8::decode_launch_config_pieces(k, rows, 1)
                     .map_err(|e| format!("{e:?}"))?;
+                let (row_codes, row_scales) = ((k / 2) as usize, (k / 32) as usize);
+                let (first, count) = (first as usize, rows as usize);
                 decode.launch(
                     d.grid,
                     d.block,
                     0,
                     &[
-                        Arg::Ptr(&qd),
-                        Arg::Ptr(&qs),
+                        Arg::View(&qd.view(first * row_codes, count * row_codes)?),
+                        Arg::View(&qs.view(first * row_scales, count * row_scales)?),
                         Arg::Ptr(xb),
                         Arg::Ptr(xsf),
                         Arg::U32(k),
-                        Arg::U32(m),
+                        Arg::U32(rows),
                     ],
                     Some(cur.get()),
                 )?;
@@ -7017,7 +7051,7 @@ impl Engine {
                     ],
                     Some(cur.get()),
                 )?;
-                decode_operands(k)?;
+                decode_operands(k, 0, m)?;
             }
             Ok(())
         };
@@ -7063,7 +7097,7 @@ impl Engine {
                     Some(cur.get()),
                 )?,
             }
-            decode_operands(w)
+            decode_operands(w, 0, m)
         };
         // the down product's activation codes and scales as the fused feed-forward product writes them, in `act_b`
         // (whose f32 values that path never forms)
@@ -7072,7 +7106,8 @@ impl Engine {
         // (a byte a 32-element block for MXFP4, a byte a 16-element block for NVFP4: the view holds either)
         let silu_scales = act_b.view(silu_bytes, silu_bytes / 8)?;
         // `from_silu`: a block-scaled product reads those codes instead of `qd`/`qs`
-        let product_from = |w: &Mxfp4, out: &DeviceBuffer, from_silu: bool| -> R<()> {
+        let product_from = |w: &Mxfp4, out: &DeviceBuffer, from_silu: bool, rows: u32| -> R<()> {
+            let m = rows;
             if matches!(w.kind, WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K) {
                 if kquant_chained(w.n, m) {
                     // too few tiles to fill the card: the warps of a block share a tile's stages, chained in stage order
@@ -7490,7 +7525,8 @@ impl Engine {
             }
             Ok(())
         };
-        let product_only = |w: &Mxfp4, out: &DeviceBuffer| -> R<()> { product_from(w, out, false) };
+        let product_only =
+            |w: &Mxfp4, out: &DeviceBuffer| -> R<()> { product_from(w, out, false, m) };
         // Products of one input: where every one is the narrow one-group product of a whole contraction (a decode step
         // of up to eight rows on sm_86) they run as one launch of their row tiles, each output the bits of its product
         // alone; otherwise one after another.
@@ -7851,15 +7887,20 @@ impl Engine {
                     && matches!(kernels.gemm, Gemm::Bf16Mma { .. })
             })
             .and_then(|group| group.owned_rows(m));
-        // the owner's residual add of the reduced `partial`, then, before `gain`'s product, its norm and quantiser on
-        // its rows and the gather of the codes; without `gain` (after the last layer) the gather of the rows
+        // the owner's residual add of the reduced `partial` into its rows `[lo, hi)`, then, before `gain`'s product, its
+        // norm and quantiser on them and the gather of the codes of the `rows` rows from row `from` (with `decode`, their
+        // BF16 operands decoded behind it); without `gain` (after the last layer) the gather of those rows; all on `on`
         let by_rows = |group: &mut Box<dyn Exchange>,
                        (lo, hi): (u32, u32),
                        partial: &DeviceBuffer,
-                       gain: Option<&DeviceBuffer>|
+                       gain: Option<&DeviceBuffer>,
+                       on: &crate::driver::Stream,
+                       (from, rows): (u32, u32),
+                       decode: bool|
          -> R<()> {
             let (first, count) = (lo as usize, (hi - lo) as usize);
             let width = hidden as usize;
+            let (from, gathered) = (from as usize, rows as usize);
             if count > 0 {
                 let own_x = rows_of(x, width, first, count)?;
                 let own_sum = rows_of(partial, width, first, count)?;
@@ -7887,7 +7928,7 @@ impl Engine {
                             Arg::U32(hidden),
                             f(eps),
                         ],
-                        Some(stream),
+                        Some(on),
                     )?;
                 } else {
                     let n = (hi - lo) * hidden;
@@ -7901,17 +7942,158 @@ impl Engine {
                             Arg::View(&own_x),
                             Arg::U32(n),
                         ],
-                        Some(stream),
+                        Some(on),
                     )?;
                 }
             }
             match gain {
                 Some(_) => {
-                    group.gather(&[(qd, hidden / 2), (qs, hidden / 32)], m, Some(stream))?;
-                    decode_operands(hidden)
+                    let codes = qd.alias(from * width / 2, gathered * width / 2)?;
+                    let scales = qs.alias(from * width / 32, gathered * width / 32)?;
+                    group.gather(
+                        &[(&codes, hidden / 2), (&scales, hidden / 32)],
+                        rows,
+                        Some(on),
+                    )?;
+                    if decode {
+                        decode_operands(hidden, 0, m)?;
+                    }
+                    Ok(())
                 }
-                None => group.gather(&[(x, 4 * hidden)], m, Some(stream)),
+                None => {
+                    let own = x.alias(4 * from * width, 4 * gathered * width)?;
+                    group.gather(&[(&own, 4 * hidden)], rows, Some(on))
+                }
             }
+        };
+        // A pass in halves ([`halved_pass`]): the two halves' rows `(first, rows)`, the rows this rank owns of a half, and
+        // the side stream. A pass of the widest prompt width by rows whose every product is a decoded MXFP4 one, neither a
+        // verify pass nor a drafter's, the probe not timing it.
+        let take_halves = halved.is_some()
+            && scatter.is_some()
+            && m == halved_pass::HALVED_PASS_ROWS
+            && verify_plan.is_none()
+            && !*drafter_pass
+            && overlap_probe.is_none()
+            && decoded_into().is_some()
+            && kernels.decoded.is_some()
+            && matches!(kernels.silu_quant, Some((WeightKind::Mxfp4, _)))
+            && layer_list.iter().all(|layer| {
+                let out = match &layer.mixer {
+                    Mixer::Delta { out, .. } | Mixer::Attention { out, .. } => out,
+                };
+                mixer_kinds_of(&layer.mixer)
+                    .into_iter()
+                    .chain([
+                        out.kind,
+                        layer.ffn_gate.kind,
+                        layer.ffn_up.kind,
+                        layer.ffn_down.kind,
+                    ])
+                    .all(|kind| kind == WeightKind::Mxfp4)
+            });
+        let owned_half = exchange
+            .as_ref()
+            .filter(|_| take_halves)
+            .and_then(|group| group.owned_rows(m / 2));
+        if owned_half.is_some()
+            && let Some(halved) = halved.as_mut()
+        {
+            halved.passes += 1;
+        }
+        let halves = halved
+            .as_ref()
+            .zip(owned_half)
+            .map(|(halved, owned)| ([(0, m / 2), (m / 2, m / 2)], owned, halved));
+        // a half's products of `list` over its rows, after the decode of its gathered codes `k` wide (`decode`)
+        let half_products = |list: &[(&Mxfp4, &DeviceBuffer)],
+                             (first, rows): (u32, u32),
+                             decode: Option<u32>|
+         -> R<()> {
+            if let Some(k) = decode {
+                decode_operands(k, first, rows)?;
+            }
+            for (w, out) in list {
+                let row = 4 * w.n as usize;
+                let own = out.alias(first as usize * row, rows as usize * row)?;
+                product_from(w, &own, false, rows)?;
+            }
+            Ok(())
+        };
+        // a half's MXFP4 quantiser of its rows of `input` (`k` wide), the codes in the down product's codes area of
+        // `act_b` and the BF16 operands where `quantise` puts them
+        let half_quantise = |input: &DeviceBuffer, k: u32, (first, rows): (u32, u32)| -> R<()> {
+            let ((xb, xsf), decoded) = decoded_into()
+                .zip(kernels.decoded.as_ref())
+                .ok_or("a pass in halves without the decoding quantiser")?;
+            let q = mxfp4_quantize::launch_config(k, rows).map_err(|e| format!("{e:?}"))?;
+            decoded.quant.launch(
+                q.grid,
+                q.block,
+                0,
+                &[
+                    Arg::View(&rows_of(input, k as usize, first as usize, rows as usize)?),
+                    Arg::View(&silu_codes),
+                    Arg::View(&silu_scales),
+                    Arg::Ptr(xb),
+                    Arg::Ptr(xsf),
+                    Arg::U32(k),
+                    Arg::U32(rows),
+                ],
+                Some(stream),
+            )?;
+            Ok(())
+        };
+        // a half's `silu(gate) * up` quantised for the down product (`k` wide), its codes where `half_quantise` puts them
+        let half_silu = |k: u32, (first, rows): (u32, u32)| -> R<()> {
+            let ((xb, xsf), decoded) = decoded_into()
+                .zip(kernels.decoded.as_ref())
+                .ok_or("a pass in halves without the decoding quantiser")?;
+            let q = mxfp4_quantize::launch_config(k, rows).map_err(|e| format!("{e:?}"))?;
+            let (first, count) = (first as usize, rows as usize);
+            decoded.silu_quant.launch(
+                q.grid,
+                q.block,
+                0,
+                &[
+                    Arg::View(&rows_of(gate_b, k as usize, first, count)?),
+                    Arg::View(&rows_of(up_b, k as usize, first, count)?),
+                    Arg::View(&silu_codes),
+                    Arg::View(&silu_scales),
+                    Arg::Ptr(xb),
+                    Arg::Ptr(xsf),
+                    Arg::U32(k),
+                    Arg::U32(rows),
+                ],
+                Some(stream),
+            )?;
+            Ok(())
+        };
+        // a half's exchange on the side, behind its products: the reduce-scatter of its rows of `partial` and `by_rows`
+        // over them (no decode: the pass's stream decodes a half's codes before its products)
+        let half_exchange = |group: &mut Box<dyn Exchange>,
+                             halved: &halved_pass::HalvedPass,
+                             half: usize,
+                             (first, rows): (u32, u32),
+                             (lo, hi): (u32, u32),
+                             partial: &DeviceBuffer,
+                             gain: Option<&DeviceBuffer>|
+         -> R<()> {
+            halved.hand_to_side(stream, half)?;
+            let side = halved.side();
+            let row = 4 * hidden as usize;
+            let own = partial.alias(first as usize * row, rows as usize * row)?;
+            group.reduce_scatter(&own, rows, hidden, Some(side))?;
+            by_rows(
+                group,
+                (first + lo, first + hi),
+                partial,
+                gain,
+                side,
+                (first, rows),
+                false,
+            )?;
+            halved.side_done(half)
         };
         // A lone seat's wide prompt pass keeps the recurrent snapshot (a tensor-group rank its share of it) at each 256-row boundary inside it:
         // (staging, the seat, the pass's first position).
@@ -8035,7 +8217,16 @@ impl Engine {
                         Some(s) => (s.mixed, s.alpha, s.beta),
                         None => (mixed, alpha, beta),
                     };
-                    if fuse_norm || prepared || fp8_bf16_layer {
+                    if let (true, Some((parts, _, halved))) = (prepared, halves) {
+                        for (half, part) in parts.into_iter().enumerate() {
+                            halved.wait_side(stream, half)?;
+                            half_products(
+                                &[(qkv, mixed_b), (gate, &z), (wa, alpha_b), (wb, beta_b)],
+                                part,
+                                Some(hidden),
+                            )?;
+                        }
+                    } else if fuse_norm || prepared || fp8_bf16_layer {
                         // (under `fp8_bf16_layer` the norm wrote the codes and the BF16 row: nothing is left to
                         // quantise or round)
                         products_together(&[
@@ -8381,19 +8572,36 @@ impl Engine {
                         }
                     }
                     delta_index += 1;
-                    linear(&attended, out, &proj)?;
-                    if let Some(group) = exchange.as_mut() {
-                        if scatter.is_some() {
-                            if let Some(probe) = overlap_probe.as_mut() {
-                                probe.mark(
-                                    stream,
-                                    overlap_probe::Boundary::MixerProducts,
-                                    probe_kind,
-                                )?;
+                    if let (Some((parts, owned, halved)), Some(group)) = (halves, exchange.as_mut())
+                    {
+                        for (half, part) in parts.into_iter().enumerate() {
+                            half_quantise(&attended, out.k, part)?;
+                            half_products(&[(out, &proj)], part, None)?;
+                            half_exchange(
+                                group,
+                                halved,
+                                half,
+                                part,
+                                owned,
+                                &proj,
+                                Some(&layer.post_norm),
+                            )?;
+                        }
+                    } else {
+                        linear(&attended, out, &proj)?;
+                        if let Some(group) = exchange.as_mut() {
+                            if scatter.is_some() {
+                                if let Some(probe) = overlap_probe.as_mut() {
+                                    probe.mark(
+                                        stream,
+                                        overlap_probe::Boundary::MixerProducts,
+                                        probe_kind,
+                                    )?;
+                                }
+                                group.reduce_scatter(&proj, m, hidden, Some(stream))?;
+                            } else {
+                                group.all_reduce(&proj, m * hidden, Some(stream))?;
                             }
-                            group.reduce_scatter(&proj, m, hidden, Some(stream))?;
-                        } else {
-                            group.all_reduce(&proj, m * hidden, Some(stream))?;
                         }
                     }
                 }
@@ -8410,7 +8618,16 @@ impl Engine {
                     let attention_ordinal = attention_seen;
                     attention_seen += 1;
                     let own = [k_pool, v_pool, table_d];
-                    if fuse_norm || prepared || fp8_bf16_layer {
+                    if let (true, Some((parts, _, halved))) = (prepared, halves) {
+                        for (half, part) in parts.into_iter().enumerate() {
+                            halved.wait_side(stream, half)?;
+                            half_products(
+                                &[(q, &qfull), (k, &kproj), (v, &vproj)],
+                                part,
+                                Some(hidden),
+                            )?;
+                        }
+                    } else if fuse_norm || prepared || fp8_bf16_layer {
                         // (an attention mixer of E4M3 and BF16 products, which no file has, finds its codes and its
                         // BF16 row written by the norm above, as the delta arm does; `h` is not written then)
                         products_together(&[(q, &qfull), (k, &kproj), (v, &vproj)])?;
@@ -8734,19 +8951,36 @@ impl Engine {
                             Some(stream),
                         )?;
                     }
-                    linear(&attn_gated, out, &proj)?;
-                    if let Some(group) = exchange.as_mut() {
-                        if scatter.is_some() {
-                            if let Some(probe) = overlap_probe.as_mut() {
-                                probe.mark(
-                                    stream,
-                                    overlap_probe::Boundary::MixerProducts,
-                                    probe_kind,
-                                )?;
+                    if let (Some((parts, owned, halved)), Some(group)) = (halves, exchange.as_mut())
+                    {
+                        for (half, part) in parts.into_iter().enumerate() {
+                            half_quantise(&attn_gated, out.k, part)?;
+                            half_products(&[(out, &proj)], part, None)?;
+                            half_exchange(
+                                group,
+                                halved,
+                                half,
+                                part,
+                                owned,
+                                &proj,
+                                Some(&layer.post_norm),
+                            )?;
+                        }
+                    } else {
+                        linear(&attn_gated, out, &proj)?;
+                        if let Some(group) = exchange.as_mut() {
+                            if scatter.is_some() {
+                                if let Some(probe) = overlap_probe.as_mut() {
+                                    probe.mark(
+                                        stream,
+                                        overlap_probe::Boundary::MixerProducts,
+                                        probe_kind,
+                                    )?;
+                                }
+                                group.reduce_scatter(&proj, m, hidden, Some(stream))?;
+                            } else {
+                                group.all_reduce(&proj, m * hidden, Some(stream))?;
                             }
-                            group.reduce_scatter(&proj, m, hidden, Some(stream))?;
-                        } else {
-                            group.all_reduce(&proj, m * hidden, Some(stream))?;
                         }
                     }
                 }
@@ -8754,8 +8988,18 @@ impl Engine {
             // whether the feed-forward's input is the plain norm `h`, its activations not yet quantised
             let mut normed = false;
             let mut quantised = false;
-            if let (Some(rows), Some(group)) = (scatter, exchange.as_mut()) {
-                by_rows(group, rows, &proj, Some(&layer.post_norm))?;
+            if halves.is_some() {
+                // each half's exchange ran behind its output product
+            } else if let (Some(rows), Some(group)) = (scatter, exchange.as_mut()) {
+                by_rows(
+                    group,
+                    rows,
+                    &proj,
+                    Some(&layer.post_norm),
+                    stream,
+                    (0, m),
+                    true,
+                )?;
                 if let Some(probe) = overlap_probe.as_mut() {
                     probe.mark(stream, overlap_probe::Boundary::MixerExchange, probe_kind)?;
                 }
@@ -8784,6 +9028,21 @@ impl Engine {
                     rms(&x, &layer.post_norm, &h, hidden, m)?;
                 }
                 normed = true;
+            }
+            if let (Some((parts, owned, halved)), Some(group)) = (halves, exchange.as_mut()) {
+                let next = layer_list.get(layer_index + 1).map(|next| &next.attn_norm);
+                for (half, part) in parts.into_iter().enumerate() {
+                    halved.wait_side(stream, half)?;
+                    half_products(
+                        &[(&layer.ffn_gate, &gate_b), (&layer.ffn_up, &up_b)],
+                        part,
+                        Some(hidden),
+                    )?;
+                    half_silu(layer.ffn_down.k, part)?;
+                    half_products(&[(&layer.ffn_down, &tmp)], part, None)?;
+                    half_exchange(group, halved, half, part, owned, &tmp, next)?;
+                }
+                continue;
             }
             // `gate`, `up` and the down product's quantiser in one kernel: a block-scaled MXFP4 feed-forward over a
             // pipelined prompt pass (the bits of the products and `mxfp4_silu_quantize_f32`)
@@ -8859,7 +9118,7 @@ impl Engine {
                     ],
                     Some(stream),
                 )?;
-                product_from(&layer.ffn_down, &tmp, true)?;
+                product_from(&layer.ffn_down, &tmp, true, m)?;
             } else if let Some((fused, i)) = fused_ffn {
                 let (gate, up) = (&layer.ffn_gate, &layer.ffn_up);
                 if normed && !quantised {
@@ -8889,7 +9148,7 @@ impl Engine {
                     ],
                     Some(stream),
                 )?;
-                product_from(&layer.ffn_down, &tmp, true)?;
+                product_from(&layer.ffn_down, &tmp, true, m)?;
             } else {
                 if !normed {
                     products_together(&[(&layer.ffn_gate, &gate_b), (&layer.ffn_up, &up_b)])?;
@@ -8966,7 +9225,7 @@ impl Engine {
                                 ],
                                 Some(stream),
                             )?;
-                            decode_operands(layer.ffn_down.k)?;
+                            decode_operands(layer.ffn_down.k, 0, m)?;
                         }
                         product_only(&layer.ffn_down, &tmp)?;
                     }
@@ -8994,7 +9253,7 @@ impl Engine {
                 }
                 group.reduce_scatter(&tmp, m, hidden, Some(stream))?;
                 let next = layer_list.get(layer_index + 1).map(|next| &next.attn_norm);
-                by_rows(group, rows, &tmp, next)?;
+                by_rows(group, rows, &tmp, next, stream, (0, m), true)?;
                 if let Some(probe) = overlap_probe.as_mut() {
                     probe.mark(stream, overlap_probe::Boundary::FfnExchange, probe_kind)?;
                     // the shadow writes `tmp`, `proj`, the cut products' parts and the exchange's inbox, all dead past
@@ -9031,6 +9290,13 @@ impl Engine {
                 pending = Some(&tmp);
             } else {
                 add(&x, &tmp, m * hidden)?;
+            }
+        }
+        if let Some((_, _, halved)) = halves {
+            // the last layer's halves gathered the residual rows on the side (the head's gather on the legacy stream would
+            // wait for them too: this keeps the pass's stream ordered where no head is read)
+            for half in 0..2 {
+                halved.wait_side(stream, half)?;
             }
         }
         if let Some(probe) = overlap_probe.as_mut() {

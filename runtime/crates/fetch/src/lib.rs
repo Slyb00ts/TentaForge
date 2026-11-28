@@ -315,13 +315,14 @@ fn plan_checked(plan: PullPlan) -> Result<PullPlan, PullRefusal> {
     Ok(plan)
 }
 
-/// **The plan that fetches the pinned sources of a converted entry** (the conversion is the caller's next step), whether or not a hosted copy is configured.
+/// **The plan that fetches the pinned sources of a converted entry** ([`ModelEntry::sources`]; writing the served file from them is the caller's next step),
+/// whether or not a hosted copy is configured.
 ///
 /// # Errors
 /// [`PullRefusal::NoPin`] for an entry that is not converted or whose sources are not in one repository.
 pub fn sources_plan_for(entry: &ModelEntry) -> Result<PullPlan, PullRefusal> {
-    let lineage = entry
-        .lineage()
+    let revision = entry
+        .sources_revision()
         .filter(|_| matches!(entry.source, Acquire::HostedThenConvert))
         .ok_or_else(|| PullRefusal::NoPin(format!("{} is not a converted entry", entry.id)))?;
     let repository = entry.sources_repository().ok_or_else(|| {
@@ -333,9 +334,9 @@ pub fn sources_plan_for(entry: &ModelEntry) -> Result<PullPlan, PullRefusal> {
     plan_checked(PullPlan {
         id: format!("{}.sources", entry.id),
         repository: repository.to_owned(),
-        revision: lineage.revision.to_owned(),
-        files: lineage
-            .files
+        revision: revision.to_owned(),
+        files: entry
+            .sources()
             .iter()
             .map(|file| FileSpec {
                 path: file.path.to_owned(),

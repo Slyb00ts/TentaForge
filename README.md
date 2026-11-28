@@ -155,8 +155,8 @@ The model comes first, then the command. `tenta --help` lists every option. With
 engine uses the GPU the machine has: the Apple GPU on a Mac, else an RDNA4 card, else an NVIDIA card.
 
 ```sh
-# Chat on the machine's GPU
-tenta --model qwen38-27b-mxfp4.gguf serve
+# Chat on the machine's GPU (a catalogue id is fetched on first use, a file path is served as it is)
+tenta --model qwen3.8-27b-mxfp4 serve
 
 # One model over two GPUs, tensor parallel
 tenta --model qwen38-27b-mxfp4.gguf serve --devices 0,1 --span tensor
