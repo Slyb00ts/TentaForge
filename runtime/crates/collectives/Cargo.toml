@@ -1,0 +1,32 @@
+[package]
+name = "tenta-collectives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Identities, epochs, content hashes and the refusal vocabulary the tree already agrees about.
+tenta-core-types = { path = "../core-types" }
+# `MoERoutingSpec` and the graph-local identities a collective is named by. This crate consumes the
+# routing semantics the IR already types; it does not define a second spelling of them.
+tenta-ir = { path = "../ir" }
+# `RegisteredSemanticId` — the router score and normalization are registry entries, not an enum.
+tenta-quant = { path = "../quant" }
+# `TF-P02-025`. Fencing, epochs, node identity, the transfer identity a collective carries and the
+# three declarations chapter 30 asks of a refusal. Nothing here re-derives fencing.
+tenta-transport = { path = "../transport" }
+# The one exported canonical encoder in this workspace. `duplicate-type-allowlist.md` records that
+# nine crates hold a `CanonicalWriter` in two incompatible wire formats and that `TF-P02-030` owns
+# the reconciliation; this crate adds a tenth to neither side and binds structurally to the tagged
+# one instead, so a future migration cannot leave these hashes behind.
+tenta-security = { path = "../security" }
+
+[dev-dependencies]
+# The exact CPU reference from P01. `ADR-0002` layer two makes it the only source of truth about
+# numerics, and it is a dev-dependency on purpose: the reference must not become reachable from the
+# runtime path it is the reference for.
+tenta-reference = { path = "../reference" }

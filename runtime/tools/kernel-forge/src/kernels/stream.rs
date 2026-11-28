@@ -1,0 +1,1302 @@
+// =============================================================================
+// File: stream.rs
+// Description: The residual-stream engine's own gfx1201 programs (Qwen3.8-Flash-Next, schedule class 5, ADR-0068, TF-P02-138 F3b): a BF16 matrix product over f32 rows, a grouped root-mean-square norm, an elementwise family (SiLU, the gated-residual read's branch mean, its write and the exchange's write, the sigmoid gate, the broadcast into four branches, the partial rotary, the half-precision key and value append, the addition), the n-gram layer's gate and its dilated convolution, and a dense causal attention over a seat's half-precision cache.
+// Example: kernel-forge stream-norm backends/amd/asm/stream_norm_gfx1201_v1.s
+// =============================================================================
+
+//! **Correct first, each row its own** (TF-P02-138 slice F3b). These programs carry the parts of a
+//! Flash-Next forward that no earlier engine had: the four-branch stream of 10,240 values, its
+//! gated-residual reads and writes, the n-gram layer, and attention with 24 query heads of 256 over
+//! two key heads. Every one computes a row from that row alone, in an order fixed by the row's own
+//! width and position, never by the batch: the product's lane partials and their sum, a norm's
+//! partials and the tree over its eight waves, the attention's absolute 256-position chunks and the
+//! fixed trees over them. So a row has the same bits alone, in any batch and in any pass width.
+//!
+//! **What they are not yet**: the fast forms. The product is one wave an output row over tiles of
+//! four tokens; the attention is one workgroup a row and head. The expert and dense MXFP4 products
+//! are the W4A8 programs (`super::w4a8`), and the Gated DeltaNet walk is the mixed engine's
+//! `delta_rule` and `conv_causal`; these fill in around them.
+
+use crate::asm::Source;
+
+/// Threads of every program here but the convolution's walk: eight waves.
+pub const THREADS: usize = 256;
+/// Output rows one product workgroup answers: a wave each.
+pub const PRODUCT_ROWS: usize = 8;
+/// Tokens one product workgroup carries, in sub-tiles of [`PRODUCT_SUBTILE`].
+pub const PRODUCT_TOKENS: usize = 16;
+const PRODUCT_SUBTILE: usize = 4;
+/// Contraction elements one product step covers: eight BF16 values a lane.
+pub const PRODUCT_STEP: usize = 256;
+/// Local memory of the product: a wave's four tokens' lane partials.
+pub const PRODUCT_GROUP_SEGMENT: usize = PRODUCT_ROWS * PRODUCT_SUBTILE * 32 * 4;
+/// Local memory of the norm and the n-gram gate: a partial a thread, then the eight wave sums.
+pub const NORM_GROUP_SEGMENT: usize = THREADS * 4 + 64;
+/// Positions one attention chunk covers: a thread each for the scores.
+pub const ATTENTION_CHUNK: usize = 256;
+/// Local memory of the attention: the group's queries, its trees, and the weights transposed.
+pub const ATTENTION_GROUP_SEGMENT: usize = 3 * 16 * ATTENTION_CHUNK * 4;
+/// The head width the attention reads (Flash-Next's 256).
+pub const ATTENTION_HEAD: usize = 256;
+/// Elements of one cache position: two key heads then two value heads of [`ATTENTION_HEAD`].
+pub const CACHE_POSITION: usize = 1024;
+/// Rows of the n-gram convolution's history: dilation 3, kernel 4.
+pub const PLE_HISTORY: usize = 9;
+
+/// The elementwise family's operations, the word at `0x20`.
+pub const OP_SILU: u32 = 0;
+pub const OP_MIX: u32 = 1;
+pub const OP_WRITE: u32 = 2;
+pub const OP_WRITE_EXCHANGE: u32 = 3;
+pub const OP_SIGMOID_GATE: u32 = 4;
+pub const OP_BROADCAST: u32 = 5;
+pub const OP_ROTARY: u32 = 6;
+pub const OP_KV_APPEND: u32 = 7;
+pub const OP_ADD: u32 = 8;
+/// The exchange's write with the partials added as they are (`--exchange-precision f32`).
+pub const OP_WRITE_EXCHANGE_F32: u32 = 9;
+/// The copy, `out = a`: a pass's rows staged between host pages and the card's memory in whole
+/// coalesced rows (the n-gram rows read once, a partial written once).
+pub const OP_COPY: u32 = 10;
+
+/// `-log2(e)`: `exp(-x)` as the base-two exponent the hardware has.
+const LOG2E_NEGATED: &str = "0xbfb8aa3b";
+/// The canonical quiet NaN.
+const CANONICAL_NAN: &str = "0x7fc00000";
+const MINUS_INFINITY: &str = "0xff800000";
+
+/// `q = value / divisor`, `r = value mod divisor` on scalars, by the reciprocal `magic`
+/// (`floor((2^32 - 1) / divisor)`) and one correction step, as the W4A8 programs split a workgroup.
+fn split(
+    out: &mut Source,
+    label: &str,
+    value: u32,
+    quotient: u32,
+    remainder: u32,
+    divisor: u32,
+    magic: u32,
+) {
+    out.line(&format!("s_mul_hi_u32 s{quotient}, s{value}, s{magic}"));
+    out.line(&format!("s_mul_i32 s{remainder}, s{quotient}, s{divisor}"));
+    out.line(&format!("s_sub_u32 s{remainder}, s{value}, s{remainder}"));
+    out.line(&format!("s_cmp_ge_u32 s{remainder}, s{divisor}"));
+    out.line(&format!("s_cbranch_scc0 {label}"));
+    out.line(&format!("s_add_u32 s{quotient}, s{quotient}, 1"));
+    out.line(&format!("s_sub_u32 s{remainder}, s{remainder}, s{divisor}"));
+    out.label(label);
+}
+
+fn barrier(out: &mut Source) {
+    out.line("s_wait_dscnt 0x0");
+    out.line("s_barrier_signal -1");
+    out.line("s_barrier_wait -1");
+}
+
+/// `result = sigmoid(value)` = `1 / (1 + 2^(-value * log2 e))`, `scratch` free.
+fn sigmoid(out: &mut Source, result: u32, value: u32, scratch: u32) {
+    out.line(&format!("v_mul_f32 v{scratch}, {LOG2E_NEGATED}, v{value}"));
+    out.line(&format!("v_exp_f32 v{scratch}, v{scratch}"));
+    out.line("s_nop 1");
+    out.line(&format!("v_add_f32 v{scratch}, 1.0, v{scratch}"));
+    out.line(&format!("v_rcp_f32 v{result}, v{scratch}"));
+    out.line("s_nop 1");
+}
+
+/// `result = silu(value)` = `value * sigmoid(value)`, `scratch` and `scratch + 1` free.
+fn silu(out: &mut Source, result: u32, value: u32, scratch: u32) {
+    sigmoid(out, scratch + 1, value, scratch);
+    out.line(&format!("v_mul_f32 v{result}, v{value}, v{}", scratch + 1));
+}
+
+/// **The sum of a value a thread over the workgroup, into `total` on every thread**: each thread's
+/// value at `4 * tid`, each wave's first lane adds its 32 in lane order, every thread adds the eight
+/// wave sums in wave order. `slot` holds `4 * tid`; `v[scratch .. scratch + 10]` free; `exec_save` an
+/// SGPR. The order is the workgroup's, never the batch's.
+fn workgroup_sum(
+    out: &mut Source,
+    total: u32,
+    value: u32,
+    slot: u32,
+    scratch: u32,
+    exec_save: u32,
+) {
+    let (lane, address) = (scratch + 8, scratch + 9);
+    out.line(&format!("ds_store_b32 v{slot}, v{value}"));
+    out.line("s_wait_dscnt 0x0");
+    out.line(&format!("v_and_b32 v{lane}, 31, v0"));
+    out.line(&format!("v_cmp_eq_u32 vcc_lo, 0, v{lane}"));
+    out.line(&format!("s_and_saveexec_b32 s{exec_save}, vcc_lo"));
+    out.line(&format!("v_mov_b32 v{total}, 0"));
+    for quad in 0..8 {
+        out.line(&format!(
+            "ds_load_b128 v[{}:{}], v{slot} offset:{}",
+            scratch,
+            scratch + 3,
+            16 * quad
+        ));
+        out.line("s_wait_dscnt 0x0");
+        for element in 0..4 {
+            out.line(&format!(
+                "v_add_f32 v{total}, v{total}, v{}",
+                scratch + element
+            ));
+        }
+    }
+    out.line(&format!("v_lshrrev_b32 v{address}, 5, v0"));
+    out.line(&format!("v_lshlrev_b32 v{address}, 2, v{address}"));
+    out.line(&format!(
+        "ds_store_b32 v{address}, v{total} offset:{}",
+        THREADS * 4
+    ));
+    out.line(&format!("s_mov_b32 exec_lo, s{exec_save}"));
+    barrier(out);
+    out.line(&format!("v_mov_b32 v{address}, 0"));
+    out.line(&format!(
+        "ds_load_b128 v[{}:{}], v{address} offset:{}",
+        scratch,
+        scratch + 3,
+        THREADS * 4
+    ));
+    out.line(&format!(
+        "ds_load_b128 v[{}:{}], v{address} offset:{}",
+        scratch + 4,
+        scratch + 7,
+        THREADS * 4 + 16
+    ));
+    out.line("s_wait_dscnt 0x0");
+    out.line(&format!("v_mov_b32 v{total}, 0"));
+    for wave in 0..8 {
+        out.line(&format!(
+            "v_add_f32 v{total}, v{total}, v{}",
+            scratch + wave
+        ));
+    }
+    barrier(out);
+}
+
+/// One product step's arithmetic: the eight BF16 weights at `v[weights..+4]` widened into
+/// `v[56..64]`, then each token's eight products at `v[values + 8 t..]` added to its partial in
+/// element order.
+fn product_step(out: &mut Source, weights: u32, values: u32) {
+    for word in 0..4 {
+        out.line(&format!(
+            "v_lshlrev_b32 v{}, 16, v{}",
+            56 + 2 * word,
+            weights + word
+        ));
+        out.line(&format!(
+            "v_and_b32 v{}, 0xffff0000, v{}",
+            57 + 2 * word,
+            weights + word
+        ));
+    }
+    for token in 0..PRODUCT_SUBTILE as u32 {
+        for element in 0..8 {
+            out.line(&format!(
+                "v_fmac_f32 v{}, v{}, v{}",
+                10 + token,
+                56 + element,
+                values + 8 * token + element
+            ));
+        }
+    }
+}
+
+/// **`y[t][o] = Σ_k f32(W[o][k]) · x[t][k]`**: a BF16 matrix (`O × K` row-major, `K` a multiple of
+/// 256) over `f32` rows. One wave an output row, a workgroup eight rows and sixteen tokens in
+/// sub-tiles of four; lane `l` of a step reads `W[o][256 s + 8 l .. + 8]` and each token's same
+/// eight values and adds their products to its own partial in ascending `k`, then each token's 32
+/// lane partials are added in lane order. Kernel arguments: `y`, `W`, `x`, `O`, `K`, `T`, `x`'s and
+/// `y`'s row strides (elements), the token groups `ceil(T / 16)` and their magic.
+#[must_use]
+pub fn product() -> String {
+    let mut out = Source::new(
+        "stream_product_bf16_gfx1201_v1.s",
+        "Project-owned gfx1201 BF16 matrix product over f32 rows (Flash-Next stream engine, TF-P02-138 F3b): one wave an output row over tiles of four tokens, each lane's eight-element steps in ascending k by fused multiply-adds, the 32 lane partials added in lane order; a row's bits are its own in any batch.",
+    );
+    out.comment("s[4:5] y, s[6:7] W, s[8:9] x, s10 O, s11 K, s12 T, s13 x stride, s14 y stride,");
+    out.comment("s15 token groups, s16 their magic");
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_load_dword s16, s[0:1], 0x30");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s17, ttmp9");
+    split(&mut out, ".Lp_split", 17, 18, 19, 15, 16);
+    out.line("v_lshrrev_b32 v9, 5, v0");
+    out.line("v_readfirstlane_b32 s20, v9");
+    out.line("v_and_b32 v1, 31, v0");
+    out.line(&format!(
+        "s_lshl_b32 s21, s18, {}",
+        PRODUCT_ROWS.trailing_zeros()
+    ));
+    out.line("s_add_u32 s21, s21, s20");
+    out.line("s_cmp_ge_u32 s21, s10");
+    out.line("s_cbranch_scc1 .Lp_end");
+    out.comment("the weight row's base: W + 2 o K");
+    out.line("s_mul_i32 s24, s21, s11");
+    out.line("s_mul_hi_u32 s25, s21, s11");
+    out.line("s_add_u32 s24, s24, s24");
+    out.line("s_addc_u32 s25, s25, s25");
+    out.line("s_add_u32 s24, s24, s6");
+    out.line("s_addc_u32 s25, s25, s7");
+    out.line("s_lshr_b32 s26, s11, 8");
+    out.line(&format!(
+        "s_lshl_b32 s22, s19, {}",
+        PRODUCT_TOKENS.trailing_zeros()
+    ));
+    out.line("s_mov_b32 s23, s22");
+    out.line("s_sub_u32 s28, s12, 1");
+    out.comment("this wave's corner of the local memory, and its lanes' slots in it");
+    out.line("s_lshl_b32 s29, s20, 9");
+    out.line("v_lshlrev_b32 v7, 2, v1");
+    out.line("v_add_u32 v7, s29, v7");
+    out.line("v_lshlrev_b32 v8, 7, v1");
+    out.line("v_add_u32 v8, s29, v8");
+    out.label(".Lp_sub");
+    out.line("s_cmp_ge_u32 s23, s12");
+    out.line("s_cbranch_scc1 .Lp_end");
+    out.line("v_lshlrev_b32 v2, 4, v1");
+    out.line("v_lshlrev_b32 v9, 5, v1");
+    for token in 0..PRODUCT_SUBTILE {
+        out.comment(&format!(
+            "token {token} of the sub-tile, the last token standing in past T"
+        ));
+        out.line(&format!("s_add_u32 s30, s23, {token}"));
+        out.line("s_min_u32 s30, s30, s28");
+        out.line("s_mul_i32 s30, s30, s13");
+        out.line("s_lshl_b32 s30, s30, 2");
+        out.line(&format!("v_add_u32 v{}, s30, v9", 3 + token));
+        out.line(&format!("v_mov_b32 v{}, 0", 10 + token));
+    }
+    out.line("s_mov_b32 s27, 0");
+    out.comment(
+        "two steps in flight while two remain (their products added in step order), then one",
+    );
+    out.label(".Lp_step");
+    out.line("s_add_u32 s30, s27, 2");
+    out.line("s_cmp_gt_u32 s30, s26");
+    out.line("s_cbranch_scc1 .Lp_single");
+    for (step, (weights, values)) in [(20_u32, 24_u32), (64, 68)].into_iter().enumerate() {
+        let offset = step * 512;
+        out.line(&format!(
+            "global_load_dwordx4 v[{weights}:{}], v2, s[24:25] offset:{offset}",
+            weights + 3
+        ));
+        for token in 0..PRODUCT_SUBTILE as u32 {
+            let base = values + 8 * token;
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{}, s[8:9] offset:{}",
+                base,
+                base + 3,
+                3 + token,
+                step * 1024
+            ));
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{}, s[8:9] offset:{}",
+                base + 4,
+                base + 7,
+                3 + token,
+                step * 1024 + 16
+            ));
+        }
+    }
+    out.line("s_wait_loadcnt 0x0");
+    for (weights, values) in [(20_u32, 24_u32), (64, 68)] {
+        product_step(&mut out, weights, values);
+    }
+    out.line("v_add_u32 v2, 1024, v2");
+    for token in 0..PRODUCT_SUBTILE {
+        out.line(&format!("v_add_u32 v{0}, 2048, v{0}", 3 + token));
+    }
+    out.line("s_add_u32 s27, s27, 2");
+    out.line("s_branch .Lp_step");
+    out.label(".Lp_single");
+    out.line("s_cmp_lt_u32 s27, s26");
+    out.line("s_cbranch_scc0 .Lp_reduce");
+    out.line("global_load_dwordx4 v[20:23], v2, s[24:25]");
+    for token in 0..PRODUCT_SUBTILE {
+        let base = 24 + 8 * token;
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{}, s[8:9]",
+            base,
+            base + 3,
+            3 + token
+        ));
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{}, s[8:9] offset:16",
+            base + 4,
+            base + 7,
+            3 + token
+        ));
+    }
+    out.line("s_wait_loadcnt 0x0");
+    product_step(&mut out, 20, 24);
+    out.line("v_add_u32 v2, 512, v2");
+    for token in 0..PRODUCT_SUBTILE {
+        out.line(&format!("v_add_u32 v{0}, 1024, v{0}", 3 + token));
+    }
+    out.line("s_add_u32 s27, s27, 1");
+    out.line("s_branch .Lp_single");
+    out.label(".Lp_reduce");
+    out.comment("each token's lane partials, then lane j adds token j's 32 in lane order");
+    for token in 0..PRODUCT_SUBTILE {
+        out.line(&format!(
+            "ds_store_b32 v7, v{} offset:{}",
+            10 + token,
+            128 * token
+        ));
+    }
+    out.line("s_wait_dscnt 0x0");
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {PRODUCT_SUBTILE}, v1"));
+    out.line("s_and_saveexec_b32 s31, vcc_lo");
+    for quad in 0..8 {
+        out.line(&format!(
+            "ds_load_b128 v[{}:{}], v8 offset:{}",
+            24 + 4 * quad,
+            27 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_mov_b32 v14, 0");
+    for lane in 0..32 {
+        out.line(&format!("v_add_f32 v14, v14, v{}", 24 + lane));
+    }
+    out.line("v_add_u32 v9, s23, v1");
+    out.line("v_cmp_gt_u32 vcc_lo, s12, v9");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("v_mul_lo_u32 v9, s14, v9");
+    out.line("v_add_u32 v9, s21, v9");
+    out.line("v_lshlrev_b32 v9, 2, v9");
+    out.line("global_store_dword v9, v14, s[4:5]");
+    out.line("s_mov_b32 exec_lo, s31");
+    out.line(&format!("s_add_u32 s23, s23, {PRODUCT_SUBTILE}"));
+    out.line(&format!("s_add_u32 s30, s22, {PRODUCT_TOKENS}"));
+    out.line("s_cmp_lt_u32 s23, s30");
+    out.line("s_cbranch_scc1 .Lp_sub");
+    out.label(".Lp_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **A grouped root-mean-square norm**: for row `r` and group `g` of `group` elements,
+/// `out = x · (1 / sqrt(mean(x²) + eps)) · w`, the weight `w` indexed by the element within its
+/// group and, when `weight groups` is not one, by the group too (a four-branch stream's own gains).
+/// The weight is the effective one: a zero-centred norm's `1 + w` is formed at load. One workgroup a
+/// row and group. Kernel arguments: `out`, `in`, `w`, `group`, `groups`, `in`'s row and group
+/// strides, `out`'s row and group strides (elements), the weight groups (1 or `groups`), `eps`,
+/// `1 / group`, and the magic of `groups`.
+#[must_use]
+pub fn norm() -> String {
+    let mut out = Source::new(
+        "stream_norm_gfx1201_v1.s",
+        "Project-owned gfx1201 grouped root-mean-square norm (Flash-Next stream engine, TF-P02-138 F3b): one workgroup a row and group, each thread's squares in ascending element order, each wave's lanes added in lane order and the eight wave sums in wave order, then x * (1 / sqrt(sum / n + eps)) * w; a row's bits are its own.",
+    );
+    out.comment("s[4:5] out, s[6:7] in, s[8:9] w, s10 group, s11 groups, s12 in row stride,");
+    out.comment(
+        "s13 in group stride, s14 out row stride, s15 out group stride, s16 weight groups,",
+    );
+    out.comment("s17 eps, s18 1 / group, s19 the magic of groups");
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s20, ttmp9");
+    split(&mut out, ".Ln_split", 20, 21, 22, 11, 19);
+    out.line("s_mul_i32 s23, s21, s12");
+    out.line("s_mul_i32 s24, s22, s13");
+    out.line("s_add_u32 s23, s23, s24");
+    out.line("s_mul_i32 s24, s21, s14");
+    out.line("s_mul_i32 s25, s22, s15");
+    out.line("s_add_u32 s24, s24, s25");
+    out.line("s_cmp_eq_u32 s16, 1");
+    out.line("s_cselect_b32 s25, 0, s22");
+    out.line("s_mul_i32 s25, s25, s10");
+    out.line("s_add_u32 s26, s10, 255");
+    out.line("s_lshr_b32 s26, s26, 8");
+    out.line("v_mov_b32 v2, 0");
+    out.line("v_mov_b32 v3, v0");
+    out.line("s_mov_b32 s27, 0");
+    out.label(".Ln_square");
+    out.line("v_cmp_gt_u32 vcc_lo, s10, v3");
+    out.line("s_and_saveexec_b32 s28, vcc_lo");
+    out.line("v_add_u32 v4, s23, v3");
+    out.line("v_lshlrev_b32 v4, 2, v4");
+    out.line("global_load_dword v5, v4, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_fmac_f32 v2, v5, v5");
+    out.line("s_mov_b32 exec_lo, s28");
+    out.line("v_add_u32 v3, 256, v3");
+    out.line("s_add_u32 s27, s27, 1");
+    out.line("s_cmp_lt_u32 s27, s26");
+    out.line("s_cbranch_scc1 .Ln_square");
+    out.line("v_lshlrev_b32 v6, 2, v0");
+    workgroup_sum(&mut out, 8, 2, 6, 10, 28);
+    out.line("v_mul_f32 v8, s18, v8");
+    out.line("v_add_f32 v8, s17, v8");
+    out.line("v_sqrt_f32 v8, v8");
+    out.line("s_nop 1");
+    out.line("v_rcp_f32 v8, v8");
+    out.line("s_nop 1");
+    out.line("v_mov_b32 v3, v0");
+    out.line("s_mov_b32 s27, 0");
+    out.label(".Ln_scale");
+    out.line("v_cmp_gt_u32 vcc_lo, s10, v3");
+    out.line("s_and_saveexec_b32 s28, vcc_lo");
+    out.line("v_add_u32 v4, s23, v3");
+    out.line("v_lshlrev_b32 v4, 2, v4");
+    out.line("global_load_dword v5, v4, s[6:7]");
+    out.line("v_add_u32 v20, s25, v3");
+    out.line("v_lshlrev_b32 v20, 2, v20");
+    out.line("global_load_dword v21, v20, s[8:9]");
+    out.line("v_add_u32 v22, s24, v3");
+    out.line("v_lshlrev_b32 v22, 2, v22");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_mul_f32 v5, v5, v8");
+    out.line("v_mul_f32 v5, v5, v21");
+    out.line("global_store_dword v22, v5, s[4:5]");
+    out.line("s_mov_b32 exec_lo, s28");
+    out.line("v_add_u32 v3, 256, v3");
+    out.line("s_add_u32 s27, s27, 1");
+    out.line("s_cmp_lt_u32 s27, s26");
+    out.line("s_cbranch_scc1 .Ln_scale");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// `result = bf16(value)` as a binary32: ties to even, every NaN `0x7fc0_0000` (the exchange's
+/// rounding, ADR-0050 amendment of 2026-11-12 §8.3).
+fn round_bf16(out: &mut Source, result: u32, value: u32) {
+    out.line(&format!("v_bfe_u32 v{result}, v{value}, 16, 1"));
+    out.line(&format!(
+        "v_add3_u32 v{result}, v{value}, 0x7fff, v{result}"
+    ));
+    out.line(&format!("v_and_b32 v{result}, 0xffff0000, v{result}"));
+    out.line(&format!("v_cmp_u_f32 vcc_lo, v{value}, v{value}"));
+    out.line(&format!(
+        "v_cndmask_b32_e64 v{result}, v{result}, {CANONICAL_NAN}, vcc_lo"
+    ));
+}
+
+/// **The elementwise family** (one workgroup a row and 256 elements of it; the operation at `0x20`):
+///
+/// - [`OP_SILU`]: `out = silu(a)`;
+/// - [`OP_MIX`]: the gated-residual read's mean, `out = (Σ_b sigmoid(a_b) · c_b) · 1/4` over the
+///   four branches (`width` apart) of the gate `a` and the normed stream `c`;
+/// - [`OP_WRITE`]: the gated-residual write, `R_b = R_b + 2 sigmoid(v_b) · y` with `y` from `a`,
+///   the four `v` of the row at `b + p0`, `R` the output's row, branches `width` apart;
+/// - [`OP_WRITE_EXCHANGE`]: the same with `y = bf16(a) + bf16(c)`, the pair's two partials;
+/// - [`OP_WRITE_EXCHANGE_F32`]: the same with `y = a + c`, the exact exchange;
+/// - [`OP_SIGMOID_GATE`]: `out = a · sigmoid(b[(j / p0) · p1 + j mod p0 + p2])`;
+/// - [`OP_BROADCAST`]: `out_b = a` for the four branches;
+/// - [`OP_ROTARY`]: the rotate-half rotary of the first 64 elements of each head of `a` (head
+///   stride `p0`), in place, at the row's position (`b`, a word a row) from the table `c`
+///   (`[position][32]` cosines then sines);
+/// - [`OP_KV_APPEND`]: the row as half precision into the cache `out` at the row's slot (`b`, a word
+///   a row; `p0` elements a slot);
+/// - [`OP_ADD`]: `out = a + c`;
+/// - [`OP_COPY`]: `out = a`, every bit as read.
+///
+/// Kernel arguments: `out`, `a`, `b`, `c`, the operation, `width`, `rows`, `ceil(width / 256)`, its
+/// magic, the row strides of `a`, `b`, `out` and `c` (elements), `p0`, `p1`, `p2`.
+#[must_use]
+pub fn ops() -> String {
+    let mut out = Source::new(
+        "stream_ops_gfx1201_v1.s",
+        "Project-owned gfx1201 elementwise family of the Flash-Next stream engine (TF-P02-138 F3b): SiLU, the gated-residual read's branch mean, its write and the exchange's write with BF16 partials, the sigmoid gate, the broadcast into four branches, the partial rotate-half rotary, the half-precision cache append, and the addition; one thread an element, a row's bits its own.",
+    );
+    out.comment("s[4:5] out, s[6:7] a, s[8:9] b, s[10:11] c, s12 operation, s13 width, s14 rows,");
+    out.comment("s15 chunks, s16 their magic, s17 a stride, s18 b stride, s19 out stride,");
+    out.comment("s20 c stride, s21 p0, s22 p1, s23 p2");
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
+    out.line("s_load_dwordx4 s[20:23], s[0:1], 0x40");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s26, ttmp9");
+    split(&mut out, ".Lo_split", 26, 27, 28, 15, 16);
+    out.line("s_lshl_b32 s29, s28, 8");
+    out.line("v_add_u32 v1, s29, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s13, v1");
+    out.line("s_and_saveexec_b32 s30, vcc_lo");
+    out.line("s_cbranch_execz .Lo_end");
+    out.line("s_mul_i32 s31, s27, s17");
+    out.line("s_mul_i32 s33, s27, s18");
+    out.line("s_mul_i32 s34, s27, s19");
+    out.line("s_mul_i32 s35, s27, s20");
+    for (op, label) in [
+        (OP_SILU, ".Lo_silu"),
+        (OP_MIX, ".Lo_mix"),
+        (OP_WRITE, ".Lo_write"),
+        (OP_WRITE_EXCHANGE, ".Lo_write"),
+        (OP_WRITE_EXCHANGE_F32, ".Lo_write"),
+        (OP_SIGMOID_GATE, ".Lo_gate"),
+        (OP_BROADCAST, ".Lo_broadcast"),
+        (OP_ROTARY, ".Lo_rotary"),
+        (OP_KV_APPEND, ".Lo_append"),
+        (OP_ADD, ".Lo_add"),
+        (OP_COPY, ".Lo_copy"),
+    ] {
+        out.line(&format!("s_cmp_eq_u32 s12, {op}"));
+        out.line(&format!("s_cbranch_scc1 {label}"));
+    }
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_silu");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    silu(&mut out, 4, 3, 5);
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_store_dword v2, v4, s[4:5]");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_mix");
+    for branch in 0..4 {
+        out.line(&format!("s_mul_i32 s36, s13, {branch}"));
+        out.line("v_add_u32 v2, s31, v1");
+        out.line("v_add_u32 v2, s36, v2");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line("global_load_dword v3, v2, s[6:7]");
+        out.line("v_add_u32 v2, s35, v1");
+        out.line("v_add_u32 v2, s36, v2");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line("global_load_dword v4, v2, s[10:11]");
+        out.line("s_wait_loadcnt 0x0");
+        sigmoid(&mut out, 5, 3, 6);
+        if branch == 0 {
+            out.line("v_mul_f32 v7, v5, v4");
+        } else {
+            out.line("v_mul_f32 v5, v5, v4");
+            out.line("v_add_f32 v7, v7, v5");
+        }
+    }
+    out.line("v_mul_f32 v7, 0x3e800000, v7");
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_store_dword v2, v7, s[4:5]");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_write");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v8, v2, s[6:7]");
+    out.line(&format!("s_cmp_eq_u32 s12, {OP_WRITE_EXCHANGE_F32}"));
+    out.line("s_cbranch_scc1 .Lo_sum");
+    out.line(&format!("s_cmp_eq_u32 s12, {OP_WRITE_EXCHANGE}"));
+    out.line("s_cbranch_scc0 .Lo_plain");
+    out.line("v_add_u32 v2, s35, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v9, v2, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    round_bf16(&mut out, 10, 8);
+    round_bf16(&mut out, 11, 9);
+    out.line("v_add_f32 v8, v10, v11");
+    out.line("s_branch .Lo_plain");
+    out.label(".Lo_sum");
+    out.line("v_add_u32 v2, s35, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v9, v2, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v8, v8, v9");
+    out.label(".Lo_plain");
+    out.line("s_wait_loadcnt 0x0");
+    out.comment("the row's four write pre-activations, as scalars");
+    out.line("s_add_u32 s40, s33, s21");
+    out.line("s_lshl_b32 s40, s40, 2");
+    out.line("s_load_dwordx4 s[36:39], s[8:9], s40");
+    out.line("s_wait_kmcnt 0x0");
+    for branch in 0..4 {
+        out.line(&format!("v_mov_b32 v3, s{}", 36 + branch));
+        sigmoid(&mut out, 4, 3, 5);
+        out.line("v_add_f32 v4, v4, v4");
+        out.line(&format!("s_mul_i32 s41, s13, {branch}"));
+        out.line("v_add_u32 v2, s34, v1");
+        out.line("v_add_u32 v2, s41, v2");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line("global_load_dword v6, v2, s[4:5]");
+        out.line("s_wait_loadcnt 0x0");
+        out.line("v_mul_f32 v7, v4, v8");
+        out.line("v_add_f32 v6, v6, v7");
+        out.line("global_store_dword v2, v6, s[4:5]");
+    }
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_gate");
+    out.divide("v1", "s21", 12, 13, 14);
+    out.line("v_mul_lo_u32 v15, s22, v12");
+    out.line("v_add_u32 v15, v15, v13");
+    out.line("v_add_u32 v15, s23, v15");
+    out.line("v_add_u32 v15, s33, v15");
+    out.line("v_lshlrev_b32 v15, 2, v15");
+    out.line("global_load_dword v3, v15, s[8:9]");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v4, v2, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    sigmoid(&mut out, 5, 3, 6);
+    out.line("v_mul_f32 v4, v4, v5");
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_store_dword v2, v4, s[4:5]");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_broadcast");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    for branch in 0..4 {
+        out.line(&format!("s_mul_i32 s36, s13, {branch}"));
+        out.line("v_add_u32 v2, s34, v1");
+        out.line("v_add_u32 v2, s36, v2");
+        out.line("v_lshlrev_b32 v2, 2, v2");
+        out.line("global_store_dword v2, v3, s[4:5]");
+    }
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_rotary");
+    out.comment("element j is pair i = j mod 32 of head h = j / 32");
+    out.line("s_lshl_b32 s36, s27, 2");
+    out.line("s_load_dword s37, s[8:9], s36");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("v_lshrrev_b32 v2, 5, v1");
+    out.line("v_and_b32 v3, 31, v1");
+    out.line("v_mul_lo_u32 v2, s21, v2");
+    out.line("v_add_u32 v2, s31, v2");
+    out.line("v_add_u32 v2, v3, v2");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v4, v2, s[6:7]");
+    out.line("global_load_dword v5, v2, s[6:7] offset:128");
+    out.line("s_lshl_b32 s38, s37, 6");
+    out.line("v_add_u32 v6, s38, v3");
+    out.line("v_lshlrev_b32 v6, 2, v6");
+    out.line("global_load_dword v7, v6, s[10:11]");
+    out.line("global_load_dword v8, v6, s[10:11] offset:128");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_mul_f32 v9, v4, v7");
+    out.line("v_mul_f32 v10, v5, v8");
+    out.line("v_sub_f32 v9, v9, v10");
+    out.line("v_mul_f32 v11, v5, v7");
+    out.line("v_mul_f32 v12, v4, v8");
+    out.line("v_add_f32 v11, v11, v12");
+    out.line("global_store_dword v2, v9, s[6:7]");
+    out.line("global_store_dword v2, v11, s[6:7] offset:128");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_append");
+    out.line("s_lshl_b32 s36, s27, 2");
+    out.line("s_load_dword s37, s[8:9], s36");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("s_mul_i32 s38, s37, s21");
+    out.line("v_add_u32 v4, s38, v1");
+    out.line("v_lshlrev_b32 v4, 1, v4");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_cvt_f16_f32 v3, v3");
+    out.line("global_store_short v4, v3, s[4:5]");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_add");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("v_add_u32 v2, s35, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v4, v2, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v3, v3, v4");
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_store_dword v2, v3, s[4:5]");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_copy");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_store_dword v2, v3, s[4:5]");
+
+    out.label(".Lo_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **The n-gram layer's gate** (the F0 note §5.2): one workgroup a row; for each branch `b`,
+/// `g = (K̂_b · Q_b) · s` (`s = 1 / sqrt(H)`), `g = sign(g) · sqrt(max(|g|, floor))` (`sign(0) = 0`),
+/// then `u_b = sigmoid(g) · v`. The dot's partials are each thread's in ascending element order and
+/// the workgroup's sum. Kernel arguments: `u`, `K̂`, `Q`, `v`, `H`, the branches, `s`, `floor`.
+#[must_use]
+pub fn ple_gate() -> String {
+    let mut out = Source::new(
+        "stream_ple_gate_gfx1201_v1.s",
+        "Project-owned gfx1201 n-gram gate of Flash-Next (TF-P02-138 F3b): one workgroup a row, each branch's dot of the normed key and the normed stream summed in a fixed order, the signed square root, the sigmoid, and the value scaled into the branch.",
+    );
+    out.comment(
+        "s[4:5] u, s[6:7] K, s[8:9] Q, s[10:11] v, s12 H, s13 branches, s14 1/sqrt(H), s15 floor",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s16, ttmp9");
+    out.line("s_mul_i32 s24, s16, s12");
+    out.line("s_mul_i32 s18, s24, s13");
+    out.line("s_add_u32 s19, s12, 255");
+    out.line("s_lshr_b32 s19, s19, 8");
+    out.line("v_lshlrev_b32 v6, 2, v0");
+    out.line("s_mov_b32 s20, 0");
+    out.label(".Lg_branch");
+    out.line("s_mul_i32 s21, s20, s12");
+    out.line("s_add_u32 s21, s21, s18");
+    out.line("v_mov_b32 v2, 0");
+    out.line("v_mov_b32 v3, v0");
+    out.line("s_mov_b32 s22, 0");
+    out.label(".Lg_dot");
+    out.line("v_cmp_gt_u32 vcc_lo, s12, v3");
+    out.line("s_and_saveexec_b32 s23, vcc_lo");
+    out.line("v_add_u32 v4, s21, v3");
+    out.line("v_lshlrev_b32 v4, 2, v4");
+    out.line("global_load_dword v5, v4, s[6:7]");
+    out.line("global_load_dword v7, v4, s[8:9]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_fmac_f32 v2, v5, v7");
+    out.line("s_mov_b32 exec_lo, s23");
+    out.line("v_add_u32 v3, 256, v3");
+    out.line("s_add_u32 s22, s22, 1");
+    out.line("s_cmp_lt_u32 s22, s19");
+    out.line("s_cbranch_scc1 .Lg_dot");
+    workgroup_sum(&mut out, 8, 2, 6, 10, 23);
+    out.line("v_mul_f32 v8, s14, v8");
+    out.line("v_and_b32 v20, 0x7fffffff, v8");
+    out.line("v_max_f32 v20, s15, v20");
+    out.line("v_sqrt_f32 v20, v20");
+    out.line("s_nop 1");
+    out.line("v_and_b32 v21, 0x80000000, v8");
+    out.line("v_or_b32 v20, v21, v20");
+    out.line("v_cmp_eq_f32 vcc_lo, 0, v8");
+    out.line("v_cndmask_b32_e64 v20, v20, 0, vcc_lo");
+    sigmoid(&mut out, 22, 20, 23);
+    out.line("v_mov_b32 v3, v0");
+    out.line("s_mov_b32 s22, 0");
+    out.label(".Lg_scale");
+    out.line("v_cmp_gt_u32 vcc_lo, s12, v3");
+    out.line("s_and_saveexec_b32 s23, vcc_lo");
+    out.line("v_add_u32 v4, s24, v3");
+    out.line("v_lshlrev_b32 v4, 2, v4");
+    out.line("global_load_dword v5, v4, s[10:11]");
+    out.line("v_add_u32 v4, s21, v3");
+    out.line("v_lshlrev_b32 v4, 2, v4");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_mul_f32 v5, v22, v5");
+    out.line("global_store_dword v4, v5, s[4:5]");
+    out.line("s_mov_b32 exec_lo, s23");
+    out.line("v_add_u32 v3, 256, v3");
+    out.line("s_add_u32 s22, s22, 1");
+    out.line("s_cmp_lt_u32 s22, s19");
+    out.line("s_cbranch_scc1 .Lg_scale");
+    out.line("s_add_u32 s20, s20, 1");
+    out.line("s_cmp_lt_u32 s20, s13");
+    out.line("s_cbranch_scc1 .Lg_branch");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **The n-gram layer's dilated convolution and its addition into the stream** (the F0 note §5.2):
+/// a thread a channel walks the pass's rows in order, its window of the last nine normed rows of
+/// the row's seat in registers (read from the seat's history when the seat changes, written back
+/// when it is left), `c = silu(w0 n[t-9] + w1 n[t-6] + w2 n[t-3] + w3 n[t])` and
+/// `R = R + (u + c)`. The rows of one seat are consecutive and in position order. Kernel arguments:
+/// `R`, `u`, `n`, the weights (`[C][4]`), the history (`[seat][9][C]`), the rows' seats (a word a
+/// row), `T`, `C`.
+#[must_use]
+pub fn ple_conv() -> String {
+    let mut out = Source::new(
+        "stream_ple_conv_gfx1201_v1.s",
+        "Project-owned gfx1201 n-gram convolution of Flash-Next (TF-P02-138 F3b): a thread a channel walks the rows in order with its seat's last nine normed rows in registers, the dilated four-tap sum, its SiLU, and the stream's addition; the window read and written back at a seat's edges.",
+    );
+    out.comment(
+        "s[4:5] R, s[6:7] u, s[8:9] n, s[10:11] w, s[12:13] history, s[14:15] seats, s16 T, s17 C",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_load_dwordx2 s[16:17], s[0:1], 0x30");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_lshl_b32 s18, ttmp9, 8");
+    out.line("v_add_u32 v1, s18, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s17, v1");
+    out.line("s_and_saveexec_b32 s30, vcc_lo");
+    out.line("s_cbranch_execz .Lc_end");
+    out.line("v_lshlrev_b32 v2, 4, v1");
+    out.line("global_load_dwordx4 v[4:7], v2, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_mov_b32 s19, -1");
+    out.line("s_mov_b32 s20, 0");
+    let window = |out: &mut Source, seat: &str, store: bool| {
+        for slot in 0..PLE_HISTORY {
+            out.line(&format!("s_mul_i32 s23, {seat}, {PLE_HISTORY}"));
+            out.line(&format!("s_add_u32 s23, s23, {slot}"));
+            out.line("s_mul_i32 s23, s23, s17");
+            out.line("v_add_u32 v3, s23, v1");
+            out.line("v_lshlrev_b32 v3, 2, v3");
+            if store {
+                out.line(&format!("global_store_dword v3, v{}, s[12:13]", 10 + slot));
+            } else {
+                out.line(&format!("global_load_dword v{}, v3, s[12:13]", 10 + slot));
+            }
+        }
+        if !store {
+            out.line("s_wait_loadcnt 0x0");
+        }
+    };
+    out.label(".Lc_row");
+    out.line("s_cmp_lt_u32 s20, s16");
+    out.line("s_cbranch_scc0 .Lc_finish");
+    out.line("s_lshl_b32 s21, s20, 2");
+    out.line("s_load_dword s22, s[14:15], s21");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_cmp_eq_u32 s22, s19");
+    out.line("s_cbranch_scc1 .Lc_same");
+    out.line("s_cmp_eq_u32 s19, -1");
+    out.line("s_cbranch_scc1 .Lc_load");
+    window(&mut out, "s19", true);
+    out.label(".Lc_load");
+    window(&mut out, "s22", false);
+    out.line("s_mov_b32 s19, s22");
+    out.label(".Lc_same");
+    out.line("s_mul_i32 s24, s20, s17");
+    out.line("v_add_u32 v3, s24, v1");
+    out.line("v_lshlrev_b32 v3, 2, v3");
+    out.line("global_load_dword v20, v3, s[8:9]");
+    out.line("global_load_dword v21, v3, s[6:7]");
+    out.line("global_load_dword v22, v3, s[4:5]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_mul_f32 v23, v4, v10");
+    out.line("v_fmac_f32 v23, v5, v13");
+    out.line("v_fmac_f32 v23, v6, v16");
+    out.line("v_fmac_f32 v23, v7, v20");
+    silu(&mut out, 24, 23, 25);
+    out.line("v_add_f32 v24, v21, v24");
+    out.line("v_add_f32 v22, v22, v24");
+    out.line("global_store_dword v3, v22, s[4:5]");
+    for slot in 0..PLE_HISTORY - 1 {
+        out.line(&format!("v_mov_b32 v{}, v{}", 10 + slot, 11 + slot));
+    }
+    out.line(&format!("v_mov_b32 v{}, v20", 10 + PLE_HISTORY - 1));
+    out.line("s_add_u32 s20, s20, 1");
+    out.line("s_branch .Lc_row");
+    out.label(".Lc_finish");
+    out.line("s_cmp_eq_u32 s19, -1");
+    out.line("s_cbranch_scc1 .Lc_end");
+    window(&mut out, "s19", true);
+    out.line("s_wait_storecnt 0x0");
+    out.label(".Lc_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// The most query heads one key/value head serves in [`attention`] (Flash-Next's 12 a head).
+pub const ATTENTION_GROUP_MOST: usize = 16;
+
+/// **Dense causal attention over a seat's half-precision cache, a key/value head's query heads
+/// together**: one workgroup a row and key/value head, its `G` query heads into local memory, then
+/// the row's positions `0 ..= p` in absolute chunks of 256 (a thread a position, the key read once for
+/// every head): each head's score `(q_h · k_j) · s` (`s = log2 e / sqrt(256)`, the dot in ascending
+/// element order), each head's chunk maximum and tree sum of `2^(score - m)` over the chunk's 256 slots
+/// (fixed trees), the running maximum, total and accumulator rescaled and the chunk's `p_j v_j` added in
+/// position order (the value read once for every head); then `acc / total`. Each head's arithmetic is
+/// the order a head alone would take, so the grouping moves no bit. Kernel arguments: `out` (`[T][heads
+/// · 256]`), the query rows, the layer's cache (`[slot][P]` halves: the key heads, then from `V` the
+/// value heads), the rows' records (the seat's first slot and the position, two words a row), the
+/// key/value heads, `G`, the query's row and head strides (elements), `s`, the key/value heads' magic,
+/// `P` and `V`.
+#[must_use]
+pub fn attention() -> String {
+    let mut out = Source::new(
+        "stream_attention_gfx1201_v1.s",
+        "Project-owned gfx1201 dense causal attention of the Flash-Next stream engine (TF-P02-138 F3b): one workgroup a row and key/value head over a seat's half-precision cache in absolute chunks of 256 positions, the head's query heads together (each key and value read once for all of them), each head's chunk scores, maximum and sum over fixed trees, the running maximum and the accumulator rescaled; a row's bits its own.",
+    );
+    let group_most = ATTENTION_GROUP_MOST as u32;
+    let (acc, m, l, score, p) = (100_u32, 116_u32, 132_u32, 148_u32, 164_u32);
+    let queries = 0_usize;
+    let tree = ATTENTION_GROUP_MOST * ATTENTION_CHUNK * 4;
+    let transposed = 2 * tree;
+    out.comment("s[4:5] out, s[6:7] q, s[8:9] cache, s[10:11] rows, s12 key/value heads, s13 G,");
+    out.comment(
+        "s14 q row stride, s15 q head stride, s16 scale, s17 the key/value heads' magic, s18 a",
+    );
+    out.comment("cache position's halves, s19 where its value heads start");
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s20, ttmp9");
+    split(&mut out, ".La_split", 20, 21, 22, 12, 17);
+    out.comment("s21 the row, s22 the key/value head; its first query head and the row's record");
+    out.line("s_lshl_b32 s25, s21, 3");
+    out.line("s_load_dwordx2 s[26:27], s[10:11], s25");
+    out.line("s_mul_i32 s28, s21, s14");
+    out.line("s_mul_i32 s29, s22, s13");
+    out.line("s_mul_i32 s29, s29, s15");
+    out.line("s_add_u32 s28, s28, s29");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("v_lshlrev_b32 v3, 2, v0");
+    for head in 0..group_most {
+        out.line(&format!("s_cmp_ge_u32 {head}, s13"));
+        out.line("s_cbranch_scc1 .La_qdone");
+        out.line(&format!("s_mul_i32 s29, s15, {head}"));
+        out.line("s_add_u32 s29, s28, s29");
+        out.line("v_add_u32 v1, s29, v0");
+        out.line("v_lshlrev_b32 v1, 2, v1");
+        out.line("global_load_dword v2, v1, s[6:7]");
+        out.line("s_wait_loadcnt 0x0");
+        out.line(&format!(
+            "ds_store_b32 v3, v2 offset:{}",
+            queries + head as usize * ATTENTION_CHUNK * 4
+        ));
+    }
+    out.label(".La_qdone");
+    barrier(&mut out);
+    out.comment("the key head's and the value head's first element in a slot, in halves");
+    out.line(&format!(
+        "s_lshl_b32 s30, s22, {}",
+        ATTENTION_HEAD.trailing_zeros()
+    ));
+    out.line("s_add_u32 s31, s30, s19");
+    out.line("s_lshl_b32 s39, s18, 1");
+    for head in 0..group_most {
+        out.line(&format!("v_mov_b32 v{}, {MINUS_INFINITY}", m + head));
+        out.line(&format!("v_mov_b32 v{}, 0", l + head));
+        out.line(&format!("v_mov_b32 v{}, 0", acc + head));
+    }
+    out.comment("v4: the local memory's first byte, a base no load overwrites");
+    out.line("v_mov_b32 v4, 0");
+    out.line("s_mov_b32 s32, 0");
+    out.label(".La_chunk");
+    out.line("s_cmp_gt_u32 s32, s27");
+    out.line("s_cbranch_scc1 .La_final");
+    out.line("v_add_u32 v7, s32, v0");
+    out.line("v_cmp_ge_u32 vcc_lo, s27, v7");
+    out.line("s_and_saveexec_b32 s33, vcc_lo");
+    out.line("v_add_u32 v8, s26, v7");
+    out.line("v_mul_lo_u32 v8, s18, v8");
+    out.line("v_add_u32 v8, s30, v8");
+    out.line("v_lshlrev_b32 v8, 1, v8");
+    for head in 0..group_most {
+        out.line(&format!("v_mov_b32 v{}, 0", score + head));
+    }
+    out.comment(
+        "v10: the query elements' byte offset of this pair of batches of four groups of eight",
+    );
+    out.line("v_mov_b32 v10, 0");
+    out.line("s_mov_b32 s34, 0");
+    out.label(".La_batch");
+    // two batches of the key's 32 elements in flight (v12.. and v48..), the second loaded while the
+    // first is used; each head's eight query elements loaded while the head before adds its own, in
+    // two banks (v28.. and v64..); every head's score still adds its elements in ascending order
+    for (batch, keys) in [(0_usize, 12_u32), (1, 48)] {
+        for quad in 0..4_u32 {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v8, s[8:9] offset:{}",
+                keys + 4 * quad,
+                keys + 4 * quad + 3,
+                batch * 64 + quad as usize * 16
+            ));
+        }
+    }
+    for (batch, keys) in [(0_usize, 12_u32), (1, 48)] {
+        out.line(if batch == 0 {
+            "s_wait_loadcnt 0x4"
+        } else {
+            "s_wait_loadcnt 0x0"
+        });
+        for quad in 0..4_u32 {
+            for word in 0..4 {
+                let source = keys + 4 * quad + word;
+                out.line(&format!("v_cvt_f32_f16 v{}, v{source}", 36 + 2 * word));
+                out.line(&format!("v_lshrrev_b32 v{}, 16, v{source}", 37 + 2 * word));
+                out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", 37 + 2 * word));
+            }
+            let bank = |head: u32| if head.is_multiple_of(2) { 28_u32 } else { 64 };
+            let query = |out: &mut Source, head: u32| {
+                let at = queries
+                    + head as usize * ATTENTION_CHUNK * 4
+                    + batch * 128
+                    + quad as usize * 32;
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v10 offset:{at}",
+                    bank(head),
+                    bank(head) + 3
+                ));
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v10 offset:{}",
+                    bank(head) + 4,
+                    bank(head) + 7,
+                    at + 16
+                ));
+            };
+            let done = format!(".La_q{batch}{quad}done");
+            query(&mut out, 0);
+            for head in 0..group_most {
+                if head + 1 < group_most {
+                    out.line(&format!("s_cmp_lt_u32 {}, s13", head + 1));
+                    out.line(&format!("s_cbranch_scc0 .La_q{batch}{quad}w{head}"));
+                    query(&mut out, head + 1);
+                    out.line("s_wait_dscnt 0x2");
+                    out.line(&format!("s_branch .La_q{batch}{quad}f{head}"));
+                    out.label(&format!(".La_q{batch}{quad}w{head}"));
+                }
+                out.line("s_wait_dscnt 0x0");
+                if head + 1 < group_most {
+                    out.label(&format!(".La_q{batch}{quad}f{head}"));
+                }
+                for element in 0..8 {
+                    out.line(&format!(
+                        "v_fmac_f32 v{}, v{}, v{}",
+                        score + head,
+                        bank(head) + element,
+                        36 + element
+                    ));
+                }
+                if head + 1 < group_most {
+                    out.line(&format!("s_cmp_le_u32 s13, {}", head + 1));
+                    out.line(&format!("s_cbranch_scc1 {done}"));
+                }
+            }
+            out.label(&done);
+        }
+    }
+    out.line("v_add_u32 v8, 0x80, v8");
+    out.line("v_add_u32 v10, 0x100, v10");
+    out.line("s_add_u32 s34, s34, 1");
+    out.line("s_cmp_lt_u32 s34, 4");
+    out.line("s_cbranch_scc1 .La_batch");
+    for head in 0..group_most {
+        out.line(&format!("v_mul_f32 v{0}, s16, v{0}", score + head));
+    }
+    out.line("s_mov_b32 exec_lo, s33");
+    for head in 0..group_most {
+        out.line(&format!(
+            "v_cndmask_b32_e64 v{0}, {MINUS_INFINITY}, v{0}, vcc_lo",
+            score + head
+        ));
+    }
+    let for_heads = |out: &mut Source, label: &str, body: &dyn Fn(&mut Source, u32)| {
+        for head in 0..group_most {
+            out.line(&format!("s_cmp_ge_u32 {head}, s13"));
+            out.line(&format!("s_cbranch_scc1 {label}"));
+            body(out, head);
+        }
+        out.label(label);
+    };
+    let tree_of = |head: u32| tree + head as usize * ATTENTION_CHUNK * 4;
+    for_heads(&mut out, ".La_s1", &|out, head| {
+        out.line(&format!(
+            "ds_store_b32 v3, v{} offset:{}",
+            score + head,
+            tree_of(head)
+        ));
+    });
+    barrier(&mut out);
+    let reduce = |out: &mut Source, op: &str, name: &str| {
+        let mut stride = ATTENTION_CHUNK / 2;
+        while stride >= 1 {
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, {stride}, v0"));
+            out.line("s_and_saveexec_b32 s35, vcc_lo");
+            // every head's two leaves loaded at once, then every head's sum: the same pairs as
+            // one head at a time
+            for_heads(out, &format!(".La_{name}{stride}l"), &|out, head| {
+                out.line(&format!(
+                    "ds_load_b32 v{}, v3 offset:{}",
+                    12 + 2 * head,
+                    tree_of(head)
+                ));
+                out.line(&format!(
+                    "ds_load_b32 v{}, v3 offset:{}",
+                    13 + 2 * head,
+                    tree_of(head) + stride * 4
+                ));
+            });
+            out.line("s_wait_dscnt 0x0");
+            for_heads(out, &format!(".La_{name}{stride}s"), &|out, head| {
+                out.line(&format!(
+                    "{op} v{0}, v{0}, v{1}",
+                    12 + 2 * head,
+                    13 + 2 * head
+                ));
+                out.line(&format!(
+                    "ds_store_b32 v3, v{} offset:{}",
+                    12 + 2 * head,
+                    tree_of(head)
+                ));
+            });
+            out.line("s_mov_b32 exec_lo, s35");
+            barrier(out);
+            stride /= 2;
+        }
+    };
+    reduce(&mut out, "v_max_f32", "max");
+    out.comment("each head: the new maximum, the rescale, its chunk's weights");
+    for_heads(&mut out, ".La_w", &|out, head| {
+        out.line(&format!("ds_load_b32 v11, v4 offset:{}", tree_of(head)));
+        out.line("s_wait_dscnt 0x0");
+        out.line(&format!("v_max_f32 v14, v{}, v11", m + head));
+        out.line(&format!("v_sub_f32 v15, v{}, v14", m + head));
+        out.line("v_exp_f32 v15, v15");
+        out.line("s_nop 1");
+        out.line(&format!("v_sub_f32 v16, v{}, v14", score + head));
+        out.line("v_exp_f32 v16, v16");
+        out.line("s_nop 1");
+        out.line(&format!("v_mov_b32 v{}, v14", m + head));
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v15", l + head));
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v15", acc + head));
+        out.line(&format!("v_mov_b32 v{}, v16", p + head));
+    });
+    barrier(&mut out);
+    out.comment("each position's weights, a row of the transposed table, and the trees' leaves");
+    out.line(&format!(
+        "v_lshlrev_b32 v9, {}, v0",
+        (ATTENTION_GROUP_MOST * 4).trailing_zeros()
+    ));
+    for_heads(&mut out, ".La_s2", &|out, head| {
+        out.line(&format!(
+            "ds_store_b32 v9, v{} offset:{}",
+            p + head,
+            transposed + head as usize * 4
+        ));
+        out.line(&format!(
+            "ds_store_b32 v3, v{} offset:{}",
+            p + head,
+            tree_of(head)
+        ));
+    });
+    barrier(&mut out);
+    reduce(&mut out, "v_add_f32", "sum");
+    for_heads(&mut out, ".La_l", &|out, head| {
+        out.line(&format!("ds_load_b32 v11, v4 offset:{}", tree_of(head)));
+        out.line("s_wait_dscnt 0x0");
+        out.line(&format!("v_add_f32 v{0}, v{0}, v11", l + head));
+    });
+    barrier(&mut out);
+    out.comment("the chunk's positions: at most 256, at most to the row's own");
+    out.line("s_sub_u32 s35, s27, s32");
+    out.line("s_add_u32 s35, s35, 1");
+    out.line(&format!("s_min_u32 s35, s35, {ATTENTION_CHUNK}"));
+    out.line("s_add_u32 s36, s26, s32");
+    out.line("s_mul_i32 s36, s36, s18");
+    out.line("s_add_u32 s36, s36, s31");
+    out.line("v_add_u32 v17, s36, v0");
+    out.line("v_lshlrev_b32 v17, 1, v17");
+    out.line(&format!("v_mov_b32 v18, {transposed}"));
+    out.line("s_mov_b32 s37, 0");
+    out.comment("eight positions at a time: their values in flight together, each position's weights loaded");
+    out.comment("while the position before adds its own (banks v180.. and v28..), positions in ascending order");
+    out.line("s_lshl_b32 s40, s39, 3");
+    out.label(".La_pv8");
+    out.line("s_add_u32 s36, s37, 8");
+    out.line("s_cmp_gt_u32 s36, s35");
+    out.line("s_cbranch_scc1 .La_pv");
+    out.line("v_mov_b32 v12, v17");
+    for position in 0..8 {
+        out.line(&format!("global_load_u16 v{}, v12, s[8:9]", 20 + position));
+        if position < 7 {
+            out.line("v_add_u32 v12, s39, v12");
+        }
+    }
+    let weights_bank = |position: usize| {
+        if position.is_multiple_of(2) {
+            180_u32
+        } else {
+            28
+        }
+    };
+    let weights = |out: &mut Source, position: usize| {
+        for quad in 0..ATTENTION_GROUP_MOST as u32 / 4 {
+            out.line(&format!(
+                "ds_load_b128 v[{}:{}], v18 offset:{}",
+                weights_bank(position) + 4 * quad,
+                weights_bank(position) + 4 * quad + 3,
+                position * ATTENTION_GROUP_MOST * 4 + 16 * quad as usize
+            ));
+        }
+    };
+    weights(&mut out, 0);
+    for position in 0..8 {
+        if position < 7 {
+            weights(&mut out, position + 1);
+            out.line("s_wait_dscnt 0x4");
+        } else {
+            out.line("s_wait_dscnt 0x0");
+        }
+        out.line(&format!("s_wait_loadcnt 0x{:x}", 7 - position));
+        out.line(&format!("v_cvt_f32_f16 v{0}, v{0}", 20 + position));
+        for_heads(&mut out, &format!(".La_pv8h{position}"), &|out, head| {
+            out.line(&format!(
+                "v_fmac_f32 v{}, v{}, v{}",
+                acc + head,
+                weights_bank(position) + head,
+                20 + position
+            ));
+        });
+    }
+    out.line("v_add_u32 v17, s40, v17");
+    out.line(&format!(
+        "v_add_u32 v18, {}, v18",
+        8 * ATTENTION_GROUP_MOST * 4
+    ));
+    out.line("s_add_u32 s37, s37, 8");
+    out.line("s_branch .La_pv8");
+    out.label(".La_pv");
+    out.line("s_cmp_lt_u32 s37, s35");
+    out.line("s_cbranch_scc0 .La_chunkdone");
+    out.line("global_load_u16 v20, v17, s[8:9]");
+    for quad in 0..ATTENTION_GROUP_MOST as u32 / 4 {
+        out.line(&format!(
+            "ds_load_b128 v[{}:{}], v18 offset:{}",
+            180 + 4 * quad,
+            183 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_cvt_f32_f16 v20, v20");
+    for_heads(&mut out, ".La_pvh", &|out, head| {
+        out.line(&format!("v_fmac_f32 v{}, v{}, v20", acc + head, 180 + head));
+    });
+    out.line("v_add_u32 v17, s39, v17");
+    out.line(&format!("v_add_u32 v18, {}, v18", ATTENTION_GROUP_MOST * 4));
+    out.line("s_add_u32 s37, s37, 1");
+    out.line("s_branch .La_pv");
+    out.label(".La_chunkdone");
+    out.line(&format!("s_add_u32 s32, s32, {ATTENTION_CHUNK}"));
+    barrier(&mut out);
+    out.line("s_branch .La_chunk");
+    out.label(".La_final");
+    out.comment("out[row][(kv head · G + h) · 256 + d] = acc_h / total_h");
+    out.line("s_mul_i32 s38, s21, s12");
+    out.line("s_mul_i32 s38, s38, s13");
+    out.line("s_mul_i32 s40, s22, s13");
+    out.line("s_add_u32 s38, s38, s40");
+    for_heads(&mut out, ".La_out", &|out, head| {
+        out.line(&format!("v_rcp_f32 v{0}, v{0}", l + head));
+        out.line("s_nop 1");
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v{1}", acc + head, l + head));
+        out.line(&format!("s_add_u32 s41, s38, {head}"));
+        out.line(&format!(
+            "s_lshl_b32 s41, s41, {}",
+            ATTENTION_HEAD.trailing_zeros()
+        ));
+        out.line("v_add_u32 v19, s41, v0");
+        out.line("v_lshlrev_b32 v19, 2, v19");
+        out.line(&format!("global_store_dword v19, v{}, s[4:5]", acc + head));
+    });
+    out.line("s_endpgm");
+    out.finish()
+}
+
+#[cfg(test)]
+mod tests;

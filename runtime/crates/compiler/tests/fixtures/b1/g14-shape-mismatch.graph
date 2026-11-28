@@ -1,0 +1,4 @@
+phase high
+node 0 TokenInput - U32 1,4 -
+node 1 TokenEmbedding:Q4K 0 F32 1,5,16 -
+expect-validation ShapeMismatch(NodeId(1))

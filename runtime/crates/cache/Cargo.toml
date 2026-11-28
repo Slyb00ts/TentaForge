@@ -1,0 +1,33 @@
+[package]
+name = "tenta-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["runtime"]
+# Everything above the capacity descriptor: cache classes, keys, tenant namespaces, the radix cache
+# over logical state, entry storage and the contiguous materialisation plan.
+#
+# It is a feature because `capacity` is linked into the execution path and the execution path does
+# not need a state runtime to know how big its cache is. `backends/amd` and `tools/tenta` take this
+# crate with `default-features = false`, so the descriptor costs them nothing.
+runtime = ["dep:sha2", "dep:tenta-core-types", "dep:tenta-state"]
+
+[dependencies]
+sha2 = { workspace = true, optional = true }
+tenta-core-types = { path = "../core-types", optional = true }
+tenta-state = { path = "../state", optional = true }
+
+[dev-dependencies]
+# The in-memory state backend the radix tests fork against, and the recording store the entry
+# crash test interrupts.
+tenta-state = { path = "../state", features = ["fixture"] }
+# The layout and encoding-phase enums a representation specification names, and the event a read
+# lease is held until.
+tenta-device = { path = "../device" }
+tenta-memory = { path = "../memory" }

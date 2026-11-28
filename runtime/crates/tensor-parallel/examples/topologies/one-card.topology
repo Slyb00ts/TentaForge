@@ -1,0 +1,2 @@
+# One R9700 (32 GiB): the one-card road.
+device 0 node=0 target=gfx1201 memory=32GiB

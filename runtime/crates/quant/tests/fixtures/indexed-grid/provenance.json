@@ -1,0 +1,23 @@
+{
+  "inputs": [
+    {
+      "path": "runtime/target/tf-universal-seven-iq-contract-proposed-20261002/manifest.json",
+      "sha256": "c6912988e5905d8f8c57cd7bd4ee075d87c982464fee039fd6389a43c84007ca"
+    },
+    {
+      "path": "runtime/target/tf-original-iq4-independent-readiness-20261002/manifest.json",
+      "sha256": "2ba295130f74f91cf6aaa7507215f42eda7ad2d88c1e974dcafedeb66e61a04d"
+    },
+    {
+      "path": "decisions/ADR-0012-amendment-2026-10-03-indexed-grid-codebooks.md",
+      "sha256": "0520c5d57936c1afafa5c5ad44552eef0b1262a4a158a64e60f0eadeddbfbdaf"
+    },
+    {
+      "path": "evidence/TF-P02-023/seven-iq-schema5-normative-pm-adoption-20261003.json",
+      "sha256": "6f7ead147b56d00f047a97d280b683bba9df67aad0b5dfa9e5b888b7df4716ea"
+    }
+  ],
+  "no_candidate_calls": true,
+  "no_float": true,
+  "no_upstream_algorithm_import": true
+}

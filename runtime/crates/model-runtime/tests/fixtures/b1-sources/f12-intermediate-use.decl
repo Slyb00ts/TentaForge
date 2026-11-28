@@ -1,0 +1,8 @@
+# A Q8_K (intermediate) tensor mapped as a canonical weight.
+format gguf
+artifact primary 1024
+tensor q.weight gguf:Q8K 256 inner 0:0:292
+mapping explicit
+map q.weight q.weight
+expect-registry Ok(1)
+expect-mapping SourceGeometryInvalid("intermediate source is not a canonical weight")

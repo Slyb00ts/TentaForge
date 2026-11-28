@@ -1,0 +1,1274 @@
+// =============================================================================
+// File: model_load.rs
+// Description: The model artifact load protocol (ABI group 13) on the NVIDIA engine: the one
+//              resident profile it computes (`amd-qwen38-mxfp4`), the manifest it admits, and one
+//              load from its first chunk to a sealed arena, written as values over any arena.
+// Example: let admitted = model_load::admit_manifest(&bytes, hash, &snapshot)?;
+// =============================================================================
+
+//! **One profile.** The engine (`crate::engine`) is the Qwen 3.8 hybrid with MXFP4 W4A4 matrices
+//! and a BF16 embedding and head, so the only resident profile this backend admits is
+//! `amd-qwen38-mxfp4` (schedule class 1, the mixed recurrence-and-attention model): resident MXFP4
+//! steps (registry code 95), resident BF16 steps (registry code 71) and F32 constants (fixed code
+//! 0). The capability row is read off that profile's own fixed body, so a bit is set exactly where
+//! a destination of the profile is stored — the same derivation as the Apple backend's.
+//!
+//! **One arena, charged before the first byte** (ADR-0016). A manifest declares every span with
+//! its absolute arena offset, so the arena is one buffer as long as the furthest span reaches. The
+//! caller allocates it before `begin` ([`NvidiaArena`]: a device buffer in production, a `Vec<u8>`
+//! in tests); weights and constants are written straight into it at `span offset + chunk offset`.
+//!
+//! **Verified before it is placed** (ADR-0035). A weights write must start on a leaf of one tensor
+//! and end on a leaf boundary or at the tensor's end; its leaves are hashed, compared with the
+//! write's own `tentaforge-model-chunk`/2 node and with the manifest's leaves for its range, and
+//! only then placed. A metadata or constants write carries the flat `tentaforge-model-chunk`/1
+//! digest of its own bytes, checked before it is placed; the constants tensors are compared with
+//! the manifest leaf by leaf at seal, read back out of the arena. Any refusal of a write
+//! **poisons** the load and releases the arena at once.
+
+// The executor's group 13 words call this module in the next slice; until then only the tests do,
+// and some of what the executor will read (the load's handles, the sealed profile) none yet.
+#![allow(dead_code)]
+
+use crate::engine::EngineShape;
+use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::placement::engine_shape;
+use std::collections::BTreeMap;
+use tenta_core_types::ModelShape;
+use tenta_core_types::encoding_code::{
+    BF16_RESIDENT, MLX_AFFINE_RESIDENT, MXFP4_RESIDENT, REGISTRY_ENCODING_BASE,
+    REGISTRY_ENCODING_WORDS,
+};
+use tenta_device::plugin::repr::{
+    ContentHashRepr, ModelArtifactLoadCapabilityRepr, ModelShapeRepr, ModelSnapshotRepr,
+    ProfileRefRepr, SecurityEnvelope,
+};
+use tenta_execution_artifact::{
+    AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_CONSTANTS, COMPONENT_METADATA,
+    COMPONENT_WEIGHTS, ExecutionManifest, MAX_RESIDENT_PROFILE_METADATA_BYTES, ResidentMetadata,
+    ResidentMetadataContext, ResidentMetadataSource, ResidentProfile, TREE_CHUNK_BYTES, chunk_hash,
+    chunk_leaves, chunk_leaves_parallel, resident_profiles, write_tree_hash,
+};
+
+/// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
+/// recurrence-and-attention schedule.
+pub(crate) const PROFILE_NAMES: [&str; 11] = [
+    "amd-qwen38-mxfp4",
+    "amd-qwen36-nvfp4",
+    "amd-qwen38-mixed",
+    HYBRID_PROFILE_NAME,
+    NVIDIA_DENSE_PROFILE_NAME,
+    "amd-qwen3-dense",
+    "amd-llama-bidirectional",
+    "amd-gemma-embedding2",
+    NVIDIA_WHISPER_PROFILE,
+    NVIDIA_VISION_PROFILE,
+    NVIDIA_VOICE_PROFILE,
+];
+
+/// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
+/// decoder's, and are answered by the `encode` word.
+pub(crate) const ENCODER_PROFILE_NAMES: [&str; 3] = [
+    "amd-qwen3-dense",
+    "amd-llama-bidirectional",
+    "amd-gemma-embedding2",
+];
+
+/// The resident profile of the Whisper engine (ADR-0016 amendment of 2026-10-27): half-precision planes (destination code 2)
+/// and F32 constants, run by the encoder-decoder speech schedule (class 2).
+pub(crate) const NVIDIA_WHISPER_PROFILE: &str = "whisper-encoder-decoder";
+
+/// The schedule class of the encoder-decoder speech schedule.
+pub(crate) const WHISPER_SCHEDULE_CLASS: u32 = 2;
+
+/// The resident profile of the Qwen3-VL vision tower (ADR-0016 amendment of 2026-11-01, ADR-0065): BF16 row-major matrices
+/// (destination code 1) and F32 constants, on the encoder-decoder schedule's class.
+pub(crate) const NVIDIA_VISION_PROFILE: &str = "qwen3vl-vision-tower";
+
+/// The resident profile of a Piper voice (ADR-0016 amendment of 2026-11-01): F32 constants only (no weights span), run
+/// by the voice schedule (class 3) through group 34 (`crate::piper`, `plugin::voice`).
+pub(crate) const NVIDIA_VOICE_PROFILE: &str = "piper-vits";
+
+/// The resident profile of the small hybrid Qwen 3.5 models (ADR-0016 amendment of 2026-10-06): the mixed profile's rows and Q5_K (121).
+pub(crate) const HYBRID_PROFILE_NAME: &str = "qwen35-hybrid";
+
+/// The resident profile of the dense llama engine (Bielik): row-major Q4_K and Q6_K planes, no recurrence.
+pub(crate) const NVIDIA_DENSE_PROFILE_NAME: &str = "amd-dense-native";
+
+/// Resident NVFP4 (fixed code 5) and Q8_0 (fixed code 6).
+pub(crate) const NVFP4_RESIDENT: u32 = 5;
+pub(crate) const Q8_RESIDENT: u32 = 6;
+
+/// **The destination encodings a kernel of this backend reads**, each with the kernels that make
+/// the claim true.
+pub(crate) const COMPUTED_DESTINATIONS: [(u32, &str); 13] = [
+    (
+        0,
+        "F32 constants: the norm rows, taps and recurrence scalars the engine reads",
+    ),
+    (
+        BF16_RESIDENT,
+        "BF16 resident: embedding_gather_bf16_f32 and bf16_gemm (the head)",
+    ),
+    (
+        MXFP4_RESIDENT,
+        "MXFP4 resident: mxfp4_w4a4_gemm over the code and scale arrays",
+    ),
+    (
+        NVFP4_RESIDENT,
+        "NVFP4 resident: nvfp4_w4a4_gemm over the code and E4M3 scale arrays under a tensor scale",
+    ),
+    (
+        3,
+        "Q4_K as ggml's rows: the embedding, read by kquant_q4k_gather_f32",
+    ),
+    (
+        4,
+        "Q6_K as ggml's rows: the head, repacked at load for kquant_q6k_gemm",
+    ),
+    (
+        7,
+        "Q4_K resident: kquant_q4k_gemm over the repacked super-blocks (and the Q4_K embedding gather)",
+    ),
+    (
+        8,
+        "Q6_K resident: kquant_q6k_gemm over the repacked super-blocks (the head)",
+    ),
+    (
+        Q8_RESIDENT,
+        "Q8_0 resident: q8_gemm_s8 (matrices, the head) and embedding_gather_q8_f32 (the embedding)",
+    ),
+    (
+        1,
+        "BF16 row-major as stored (the vision tower's matrices): widened to half precision at the seal for f16_gemm_tiled",
+    ),
+    (
+        2,
+        "Half precision row-major (the Whisper planes): f16_gemm_tiled over the planes repacked tile-major, embedding_gather_f16_f32",
+    ),
+    (
+        tenta_core_types::encoding_code::FP8_CHANNEL_RESIDENT,
+        "FP8 E4M3 channel resident (sm_89 and sm_121a): fp8_quantize_f32 and fp8_gemm_tiled_stages over the code rows under a scale a row",
+    ),
+    (
+        MLX_AFFINE_RESIDENT,
+        "MLX affine resident at 4 and 8 bits, group 64: affine_gemm_f16_tiled (the encoders' matrices) and embedding_gather_affine_f32",
+    ),
+];
+
+/// The schedule class the mixed engine is cut for: the recurrence-and-attention model.
+pub(crate) const MIXED_SCHEDULE_CLASS: u32 = 1;
+
+/// The schedule class of the dense engine.
+pub(crate) const NVIDIA_DENSE_SCHEDULE_CLASS: u32 = 0;
+
+/// The schedule class `profile` runs.
+pub(crate) fn schedule_class_of(profile: &ResidentProfile) -> u32 {
+    if profile.name == NVIDIA_DENSE_PROFILE_NAME {
+        NVIDIA_DENSE_SCHEDULE_CLASS
+    } else if profile.name == NVIDIA_VOICE_PROFILE {
+        tenta_execution_artifact::VOICE_SCHEDULE_CLASS
+    } else if profile.name == NVIDIA_WHISPER_PROFILE || profile.name == NVIDIA_VISION_PROFILE {
+        WHISPER_SCHEDULE_CLASS
+    } else {
+        MIXED_SCHEDULE_CLASS
+    }
+}
+
+/// The weights and constants span ordinals of ADR-0016's arena.
+pub(crate) const WEIGHTS_SPAN_ORDINAL: u32 = 0;
+pub(crate) const CONSTANTS_SPAN_ORDINAL: u32 = 1;
+
+/// The most threads one weights write is hashed on: a 16 MiB write is 16 leaves.
+const MAX_LEAF_HASHERS: usize = 16;
+
+/// Whether a kernel of this backend reads `code` as a destination.
+#[must_use]
+pub(crate) fn computes(code: u32) -> bool {
+    COMPUTED_DESTINATIONS
+        .iter()
+        .any(|(known, _)| *known == code)
+}
+
+/// Whether a kernel of this backend reads `code` as a destination **of the profile named `name`**: the decoders' set, and for
+/// a whole-input encoder profile also Q5_K resident (121), which the encoder unpacks at load (`crate::encoder_kquant`).
+#[must_use]
+pub(crate) fn computes_in(name: &str, code: u32) -> bool {
+    computes(code)
+        || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
+            && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
+}
+
+/// **The destination bits a profile stores**, read off its own fixed body: the F32 constants
+/// (code 0) and every destination of its rows, as fixed-code bits and registry bits.
+fn profile_bits(profile: &ResidentProfile) -> NvidiaResult<(u64, [u64; REGISTRY_ENCODING_WORDS])> {
+    let body = profile
+        .decode_body()
+        .map_err(|error| NvidiaRefusal::NotComputed(error.to_string()))?;
+    let mut fixed = 1_u64;
+    let mut registry = [0; REGISTRY_ENCODING_WORDS];
+    for recipe in &body.recipes {
+        for format in &recipe.formats {
+            let code = format.destination_encoding;
+            if ENCODER_PROFILE_NAMES.contains(&profile.name) && !computes_in(profile.name, code) {
+                continue;
+            }
+            if code < REGISTRY_ENCODING_BASE {
+                fixed |= 1_u64 << code;
+            } else {
+                let ordinal = code - REGISTRY_ENCODING_BASE;
+                let word = registry.get_mut(ordinal as usize / 64).ok_or_else(|| {
+                    NvidiaRefusal::NotComputed(format!("destination encoding {code}"))
+                })?;
+                *word |= 1 << (ordinal % 64);
+            }
+        }
+    }
+    // the NVFP4 release's FP8 channel matrices as released (code 199): the host crosses no bridge on an architecture
+    // with the E4M3 matrix unit (`weight_bridges`), whose products read them
+    if profile.name == "amd-qwen36-nvfp4" {
+        // and its BF16 matrices (the embedding, the recurrence gates) as released, code 71
+        for code in [
+            tenta_core_types::encoding_code::FP8_CHANNEL_RESIDENT,
+            BF16_RESIDENT,
+        ] {
+            let ordinal = code - REGISTRY_ENCODING_BASE;
+            registry[ordinal as usize / 64] |= 1 << (ordinal % 64);
+        }
+    }
+    // the stock Q4_K_M mix stores its embedding (Q4_K) and head (Q6_K) as ggml's rows, codes 3 and 4, beside the
+    // interleaved matrices of its recipe rows
+    // an encoder reads the same two rows for its K-quant embedding (`encoder_kquant` unpacks them like any other K-quant matrix)
+    if profile.name == "amd-qwen38-mixed"
+        || profile.name == NVIDIA_DENSE_PROFILE_NAME
+        || ENCODER_PROFILE_NAMES.contains(&profile.name)
+    {
+        fixed |= (1_u64 << 3) | (1_u64 << 4);
+    }
+    Ok((fixed, registry))
+}
+
+/// The wire reference of one registered profile.
+fn reference_of(profile: &ResidentProfile) -> NvidiaResult<ProfileRefRepr> {
+    let hash = |value| {
+        ContentHashRepr::of(value).map_err(|_| NvidiaRefusal::MalformedStruct("profile hash"))
+    };
+    ProfileRefRepr::new(
+        profile.name,
+        profile.version,
+        hash(&profile.body_hash)?,
+        hash(&profile.schema_ref)?,
+    )
+    .map_err(|_| NvidiaRefusal::MalformedStruct("profile reference"))
+}
+
+/// **The registered profile `reference` names, if this backend computes it.** Refused when the
+/// reference names no registered profile, a profile other than [`PROFILE_NAMES`], a schedule class
+/// other than the mixed one, or a destination no kernel of this backend reads (by code).
+pub(crate) fn computed_profile(
+    reference: &ProfileRefRepr,
+) -> NvidiaResult<&'static ResidentProfile> {
+    let profiles =
+        resident_profiles().map_err(|error| NvidiaRefusal::NotComputed(error.to_string()))?;
+    let profile = profiles
+        .iter()
+        .find(|candidate| reference_of(candidate).is_ok_and(|known| known == *reference))
+        .ok_or_else(|| {
+            NvidiaRefusal::NotComputed(
+                "the profile reference names no registered profile".to_owned(),
+            )
+        })?;
+    if !PROFILE_NAMES.contains(&profile.name) {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "profile {} is not run by the NVIDIA engine, which runs {} only",
+            profile.name,
+            PROFILE_NAMES.join(" and ")
+        )));
+    }
+    let body = profile
+        .decode_body()
+        .map_err(|error| NvidiaRefusal::NotComputed(error.to_string()))?;
+    // an encoder profile lists every format the family is stored in (Q8_0, the affine widths, ...): its row advertises
+    // the ones this backend computes, and a manifest that stores another is refused at admission
+    if !ENCODER_PROFILE_NAMES.contains(&profile.name)
+        && let Some(format) = body
+            .recipes
+            .iter()
+            .flat_map(|recipe| &recipe.formats)
+            .find(|format| !computes_in(profile.name, format.destination_encoding))
+    {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "profile {} stores destination encoding {}, which no kernel of this backend reads",
+            profile.name, format.destination_encoding
+        )));
+    }
+    if body.profile_kind.schedule_class() != schedule_class_of(profile) {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "profile {} runs schedule class {}, and the engine cuts it for class {}",
+            profile.name,
+            body.profile_kind.schedule_class(),
+            schedule_class_of(profile)
+        )));
+    }
+    Ok(profile)
+}
+
+/// **The capability row for one profile**: the fixed and registry destinations of its own body,
+/// the mixed schedule class, ADR-0035's manifest version and the 16 MiB chunk — or the refusal of
+/// [`computed_profile`].
+pub(crate) fn capability_row(
+    reference: &ProfileRefRepr,
+) -> NvidiaResult<ModelArtifactLoadCapabilityRepr> {
+    let profile = computed_profile(reference)?;
+    let (fixed, registry) = profile_bits(profile)?;
+    // ABI 44 group 41: a text decoder (the dense and the mixed schedule, not an encoder) may hold two chained rounds; the
+    // engine of a loaded model that cannot defer a step answers every chained enqueue `BUSY`
+    let chained_tickets = if matches!(
+        schedule_class_of(profile),
+        NVIDIA_DENSE_SCHEDULE_CLASS | MIXED_SCHEDULE_CLASS
+    ) && !ENCODER_PROFILE_NAMES.contains(&profile.name)
+    {
+        2
+    } else {
+        1
+    };
+    Ok(ModelArtifactLoadCapabilityRepr {
+        struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
+        profile: *reference,
+        manifest_version: ModelArtifactLoadCapabilityRepr::MANIFEST_VERSION,
+        supported_encodings: fixed,
+        supported_schedule_classes: 1 << schedule_class_of(profile),
+        max_chunk_bytes: ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES,
+        supported_registry_encodings: registry,
+
+        max_in_flight: chained_tickets,
+        max_in_flight_per_seat: chained_tickets,
+    })
+}
+
+/// A manifest this backend admits, and the arena it needs.
+pub(crate) struct NvidiaAdmittedManifest {
+    pub(crate) manifest: ExecutionManifest,
+    /// The resident profile, or `None` for a drafter image, which has none.
+    pub(crate) profile: Option<&'static ResidentProfile>,
+    /// The bytes from arena offset zero to the furthest span end.
+    pub(crate) arena_bytes: u64,
+}
+
+fn hash_repr(hash: &tenta_core_types::ContentHash) -> NvidiaResult<ContentHashRepr> {
+    ContentHashRepr::of(hash).map_err(|_| NvidiaRefusal::ArtifactHashMismatch)
+}
+
+/// **Admits a manifest before anything is allocated**: decoded by the one codec, its content
+/// address equal to `artifact_hash`, its profile and model snapshot the ones the load declares, its
+/// profile the one this backend computes ([`computed_profile`]), its schedule class the mixed one,
+/// the load's shape one the engine runs, every tensor's encoding computed, both spans present.
+pub(crate) fn admit_manifest(
+    manifest_bytes: &[u8],
+    artifact_hash: ContentHashRepr,
+    snapshot: &ModelSnapshotRepr,
+) -> NvidiaResult<NvidiaAdmittedManifest> {
+    let manifest = ExecutionManifest::decode(manifest_bytes)
+        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+    let address = manifest
+        .content_address()
+        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+    if hash_repr(&address)? != artifact_hash {
+        return Err(NvidiaRefusal::ArtifactHashMismatch);
+    }
+    let declared = snapshot.profile.name().map_err(|_| {
+        NvidiaRefusal::ModelManifest("the load's profile name is unreadable".to_owned())
+    })?;
+    if manifest.profile.name != declared
+        || manifest.profile.version != snapshot.profile.version
+        || hash_repr(&manifest.profile.body_hash)? != snapshot.profile.body_hash
+        || hash_repr(&manifest.profile.schema_ref)? != snapshot.profile.schema_ref
+    {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest and the load declare different resident profiles".to_owned(),
+        ));
+    }
+    let snapshot_hash = snapshot
+        .snapshot_hash
+        .to_hash()
+        .map_err(|_| NvidiaRefusal::ArtifactHashMismatch)?;
+    if manifest.model_snapshot_hash != snapshot_hash {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest names a different model snapshot than the one the load declares"
+                .to_owned(),
+        ));
+    }
+    let profile = computed_profile(&snapshot.profile)?;
+    if manifest.schedule_class != schedule_class_of(profile) {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "the manifest declares schedule class {} and its profile {} runs class {}",
+            manifest.schedule_class,
+            profile.name,
+            schedule_class_of(profile)
+        )));
+    }
+    let voice = profile.name == NVIDIA_VOICE_PROFILE;
+    if voice && snapshot.shape.recurrence_present != 0 {
+        return Err(NvidiaRefusal::NotComputed(
+            "a voice's nominal shape declares no recurrence".to_owned(),
+        ));
+    }
+    let engine = engine_shape(&snapshot.shape)
+        .map_err(|refusal| NvidiaRefusal::NotComputed(refusal.to_string()))?;
+    let recurrence_free = voice
+        || profile.name == NVIDIA_DENSE_PROFILE_NAME
+        || profile.name == NVIDIA_WHISPER_PROFILE
+        || profile.name == NVIDIA_VISION_PROFILE
+        || ENCODER_PROFILE_NAMES.contains(&profile.name);
+    if engine.is_dense() != recurrence_free {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "profile {} and the load's shape disagree on whether the model has a recurrence",
+            profile.name
+        )));
+    }
+    if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
+        !computes_in(profile.name, tensor.encoding)
+            || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
+                && profile.name != NVIDIA_VISION_PROFILE)
+    }) {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "tensor {} names destination encoding {}, which no kernel of this backend reads",
+            tensor.name, tensor.encoding
+        )));
+    }
+    // a voice is F32 constants alone: its weights span is empty and may be absent
+    let spans: &[u32] = if voice {
+        &[CONSTANTS_SPAN_ORDINAL]
+    } else {
+        &[WEIGHTS_SPAN_ORDINAL, CONSTANTS_SPAN_ORDINAL]
+    };
+    if voice
+        && let Some(tensor) = manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.span != CONSTANTS_SPAN_ORDINAL || tensor.encoding != 0)
+    {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "voice tensor {} is not an F32 constant",
+            tensor.name
+        )));
+    }
+    for &ordinal in spans {
+        if !manifest.spans.iter().any(|span| span.ordinal == ordinal) {
+            return Err(NvidiaRefusal::ModelManifest(format!(
+                "the manifest declares no span {ordinal}"
+            )));
+        }
+    }
+    let arena_bytes = manifest
+        .spans
+        .iter()
+        .try_fold(0_u64, |end, span| {
+            span.arena_offset
+                .checked_add(span.length)
+                .map(|span_end| end.max(span_end))
+        })
+        .ok_or_else(|| NvidiaRefusal::ModelManifest("a span ends past u64".to_owned()))?;
+    if arena_bytes == 0 {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest's arena is empty".to_owned(),
+        ));
+    }
+    Ok(NvidiaAdmittedManifest {
+        manifest,
+        profile: Some(profile),
+        arena_bytes,
+    })
+}
+
+/// **Admits the manifest of a DFlash drafter image**: decoded by the one codec, its content address equal to
+/// `artifact_hash`, its profile the drafter profile the snapshot declares (by name, version and both hashes), its model
+/// snapshot the one the load declares, the weights span present and the one tensor an image of the drafter's
+/// destination encoding. Nothing here is a resident profile: the image is read by `crate::engine`'s drafter.
+pub(crate) fn admit_drafter_manifest(
+    manifest_bytes: &[u8],
+    artifact_hash: ContentHashRepr,
+    snapshot: &ModelSnapshotRepr,
+) -> NvidiaResult<NvidiaAdmittedManifest> {
+    let manifest = ExecutionManifest::decode(manifest_bytes)
+        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+    let address = manifest
+        .content_address()
+        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+    if hash_repr(&address)? != artifact_hash {
+        return Err(NvidiaRefusal::ArtifactHashMismatch);
+    }
+    let declared = snapshot.profile.name().map_err(|_| {
+        NvidiaRefusal::ModelManifest("the load's profile name is unreadable".to_owned())
+    })?;
+    let expected = tenta_execution_artifact::dflash_profile_version(snapshot.profile.version)
+        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+    if declared != expected.name
+        || hash_repr(&expected.body_hash)? != snapshot.profile.body_hash
+        || hash_repr(&expected.schema_ref)? != snapshot.profile.schema_ref
+        || manifest.profile.name != expected.name
+        || manifest.profile.version != expected.version
+        || hash_repr(&manifest.profile.body_hash)? != snapshot.profile.body_hash
+        || hash_repr(&manifest.profile.schema_ref)? != snapshot.profile.schema_ref
+    {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest and the load do not declare the drafter profile".to_owned(),
+        ));
+    }
+    let snapshot_hash = snapshot
+        .snapshot_hash
+        .to_hash()
+        .map_err(|_| NvidiaRefusal::ArtifactHashMismatch)?;
+    if manifest.model_snapshot_hash != snapshot_hash {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest names a different model snapshot than the one the load declares"
+                .to_owned(),
+        ));
+    }
+    if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
+        tensor.span == WEIGHTS_SPAN_ORDINAL
+            && tensor.encoding != tenta_execution_artifact::DFLASH_IMAGE_ENCODING
+    }) {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "drafter tensor {} names destination encoding {}",
+            tensor.name, tensor.encoding
+        )));
+    }
+    if !manifest
+        .spans
+        .iter()
+        .any(|span| span.ordinal == WEIGHTS_SPAN_ORDINAL)
+    {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest declares no weights span".to_owned(),
+        ));
+    }
+    let arena_bytes = manifest
+        .spans
+        .iter()
+        .try_fold(0_u64, |end, span| {
+            span.arena_offset
+                .checked_add(span.length)
+                .map(|span_end| end.max(span_end))
+        })
+        .ok_or_else(|| NvidiaRefusal::ModelManifest("a span ends past u64".to_owned()))?;
+    if arena_bytes == 0 {
+        return Err(NvidiaRefusal::ModelManifest(
+            "the manifest's arena is empty".to_owned(),
+        ));
+    }
+    Ok(NvidiaAdmittedManifest {
+        manifest,
+        profile: None,
+        arena_bytes,
+    })
+}
+
+/// **The memory an arena is written into**: a device buffer in production, a `Vec<u8>` in tests.
+/// Offsets are absolute arena offsets; a range past [`NvidiaArena::arena_len`] is refused.
+pub(crate) trait NvidiaArena {
+    /// The bytes the arena holds.
+    fn arena_len(&self) -> u64;
+    /// Writes `bytes` at `offset`.
+    ///
+    /// # Errors
+    /// A range past the arena, or a device refusal.
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> NvidiaResult<()>;
+    /// Reads `destination.len()` bytes at `offset`.
+    ///
+    /// # Errors
+    /// A range past the arena, or a device refusal.
+    fn read_at(&self, offset: u64, destination: &mut [u8]) -> NvidiaResult<()>;
+}
+
+/// The host range `[offset, offset + length)` of a host arena of `len` bytes.
+fn host_range(len: usize, offset: u64, length: usize) -> NvidiaResult<std::ops::Range<usize>> {
+    let start = usize::try_from(offset).map_err(|_| NvidiaRefusal::OutOfRange)?;
+    let end = start
+        .checked_add(length)
+        .filter(|end| *end <= len)
+        .ok_or(NvidiaRefusal::OutOfRange)?;
+    Ok(start..end)
+}
+
+impl NvidiaArena for Vec<u8> {
+    fn arena_len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> NvidiaResult<()> {
+        let range = host_range(self.len(), offset, bytes.len())?;
+        self[range].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, destination: &mut [u8]) -> NvidiaResult<()> {
+        let range = host_range(self.len(), offset, destination.len())?;
+        destination.copy_from_slice(&self[range]);
+        Ok(())
+    }
+}
+
+/// The half-open extents a component has been written over.
+#[derive(Default)]
+struct Written {
+    spans: BTreeMap<u64, u64>,
+}
+
+impl Written {
+    /// Records `[offset, end)`. A second write at a recorded offset replaces the first: losing
+    /// coverage is the safe direction, refused at seal.
+    fn add(&mut self, offset: u64, end: u64) {
+        self.spans.insert(offset, end);
+    }
+
+    /// Whether every byte of `[start, end)` has been written.
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let mut reached = start;
+        for (at, span_end) in &self.spans {
+            if reached >= end {
+                break;
+            }
+            if *at > reached {
+                return false;
+            }
+            reached = reached.max(*span_end);
+        }
+        reached >= end
+    }
+}
+
+/// One model load in progress, from `begin_model_load` to its seal or its abort.
+pub(crate) struct NvidiaModelLoad<A: NvidiaArena> {
+    /// The raw device handle the load belongs to.
+    pub(crate) device: u64,
+    /// The envelope the load was begun under.
+    pub(crate) security: SecurityEnvelope,
+    /// The device incarnation the context named.
+    pub(crate) incarnation: u64,
+    /// The raw workspace handle begun beside it.
+    pub(crate) workspace: u64,
+    snapshot: ModelSnapshotRepr,
+    manifest: ExecutionManifest,
+    profile: Option<&'static ResidentProfile>,
+    metadata: Vec<u8>,
+    metadata_written: Written,
+    constants_written: Written,
+    /// The arena, or `None` once a refusal poisoned the load and released it.
+    arena: Option<A>,
+    /// The arena's length, from the manifest.
+    arena_bytes: u64,
+    /// `(offset, manifest tensor index)` of every weights tensor, ordered by offset.
+    starts: Vec<(u64, usize)>,
+    /// Per manifest tensor, one flag per leaf; empty outside the weights span.
+    verified: Vec<Vec<bool>>,
+    poisoned: bool,
+}
+
+/// A sealed model: its arena, every byte verified, and the metadata that describes it.
+pub(crate) struct NvidiaSealedModel<A: NvidiaArena> {
+    pub(crate) device: u64,
+    /// The envelope the load was begun under: every later call on the model is held to it.
+    pub(crate) security: SecurityEnvelope,
+    /// The arena the engine's weights are read from; dropping it releases it.
+    pub(crate) arena: A,
+    /// The decoded per-model metadata the arena was sealed against: shape, sources, layers.
+    pub(crate) metadata: ResidentMetadata,
+    /// The resident profile the model was admitted under.
+    pub(crate) profile: &'static ResidentProfile,
+    /// The engine shape of the metadata's model shape.
+    pub(crate) shape: EngineShape,
+    /// `(arena offset, length)` of the weights span and of the constants span: where the sources'
+    /// destination offsets start.
+    pub(crate) weights_span: (u64, u64),
+    pub(crate) constants_span: (u64, u64),
+}
+
+impl<A: NvidiaArena> NvidiaSealedModel<A> {
+    /// The metadata record of tensor `name` (sources are sorted by name).
+    pub(crate) fn source(&self, name: &str) -> Option<&ResidentMetadataSource> {
+        source_named(&self.metadata.sources, name)
+    }
+}
+
+/// The record named `name` among sources sorted by name.
+pub(crate) fn source_named<'s>(
+    sources: &'s [ResidentMetadataSource],
+    name: &str,
+) -> Option<&'s ResidentMetadataSource> {
+    sources
+        .binary_search_by(|source| source.name.as_bytes().cmp(name.as_bytes()))
+        .ok()
+        .and_then(|index| sources.get(index))
+}
+
+/// The wire shape of a model shape.
+pub(crate) fn shape_repr(shape: &ModelShape) -> ModelShapeRepr {
+    let recurrence = shape.recurrence;
+    ModelShapeRepr {
+        struct_size: std::mem::size_of::<ModelShapeRepr>(),
+        layers: shape.layers as u64,
+        hidden: shape.hidden as u64,
+        feed_forward: shape.feed_forward as u64,
+        query_heads: shape.query_heads as u64,
+        kv_heads: shape.kv_heads as u64,
+        head_dim: shape.head_dim as u64,
+        kv_elements: shape.kv_elements as u64,
+        rotary_dim: shape.rotary_dim as u64,
+        rope_base_bits: shape.rope_base.to_bits(),
+        epsilon_bits: shape.epsilon.to_bits(),
+        context: shape.context as u64,
+        vocabulary: shape.vocabulary as u64,
+        recurrence_present: u32::from(recurrence.is_some()),
+        recurrence_reserved: 0,
+        recurrence_state: recurrence.map_or(0, |it| it.state as u64),
+        recurrence_key_heads: recurrence.map_or(0, |it| it.key_heads as u64),
+        recurrence_value_heads: recurrence.map_or(0, |it| it.value_heads as u64),
+        recurrence_conv_kernel: recurrence.map_or(0, |it| it.conv_kernel as u64),
+        recurrence_full_attention_interval: recurrence
+            .map_or(0, |it| it.full_attention_interval as u64),
+        moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
+        stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+    }
+}
+
+/// **What the plan can choose for a load's activations**: a whole-input encoder whose every weights tensor is an `f32`
+/// constant or a Q8_0 matrix of whole 64-element stages is read by the integer product; any other tensor (an affine or K-quant matrix) keeps the model on
+/// half-precision activations; every other profile computes its own.
+#[must_use]
+pub(crate) fn activations_of(
+    manifest: &ExecutionManifest,
+    profile: &ResidentProfile,
+) -> crate::plugin::precision::ActivationChoice {
+    if !ENCODER_PROFILE_NAMES.contains(&profile.name) {
+        return crate::plugin::precision::ActivationChoice::Fixed;
+    }
+    crate::plugin::precision::ActivationChoice::Encoder {
+        integer: manifest
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.span == WEIGHTS_SPAN_ORDINAL)
+            .all(|tensor| {
+                tensor.encoding == 0
+                    || (tensor.encoding == Q8_RESIDENT
+                        && tensor
+                            .dimensions
+                            .first()
+                            .is_some_and(|k| k.is_multiple_of(64)))
+            }),
+    }
+}
+
+impl<A: NvidiaArena> NvidiaModelLoad<A> {
+    /// Whether the manifest holds a tensor stored as a K-quant (Q4_K, Q5_K or Q6_K, resident or as ggml's rows).
+    pub(crate) fn has_k_quant_weights(&self) -> bool {
+        self.manifest.tensors.iter().any(|tensor| {
+            matches!(
+                tensor.encoding,
+                3 | 4 | 7 | 8 | tenta_core_types::encoding_code::Q5_K_RESIDENT
+            )
+        })
+    }
+
+    /// **Opens a load** over an admitted manifest and the arena already charged and allocated for
+    /// it. Refused when the arena is shorter than the manifest's.
+    pub(crate) fn begin(
+        device: u64,
+        security: SecurityEnvelope,
+        incarnation: u64,
+        workspace: u64,
+        snapshot: &ModelSnapshotRepr,
+        admitted: NvidiaAdmittedManifest,
+        arena: A,
+    ) -> NvidiaResult<Self> {
+        let NvidiaAdmittedManifest {
+            manifest,
+            profile,
+            arena_bytes,
+        } = admitted;
+        if arena.arena_len() < arena_bytes {
+            return Err(NvidiaRefusal::OutOfRange);
+        }
+        let mut starts: Vec<(u64, usize)> = manifest
+            .tensors
+            .iter()
+            .enumerate()
+            .filter(|(_, tensor)| tensor.span == WEIGHTS_SPAN_ORDINAL)
+            .map(|(index, tensor)| (tensor.offset, index))
+            .collect();
+        starts.sort_unstable();
+        let verified = manifest
+            .tensors
+            .iter()
+            .map(|tensor| {
+                if tensor.span == WEIGHTS_SPAN_ORDINAL {
+                    vec![false; tensor.chunks.len()]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        Ok(Self {
+            device,
+            security,
+            incarnation,
+            workspace,
+            snapshot: *snapshot,
+            manifest,
+            profile,
+            metadata: Vec::new(),
+            metadata_written: Written::default(),
+            constants_written: Written::default(),
+            arena: Some(arena),
+            arena_bytes,
+            starts,
+            verified,
+            poisoned: false,
+        })
+    }
+
+    /// Whether this load is a drafter's (it has no resident profile).
+    #[must_use]
+    pub(crate) const fn is_drafter(&self) -> bool {
+        self.profile.is_none()
+    }
+
+    /// Whether a refusal has made this load unusable.
+    #[must_use]
+    pub(crate) const fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// The arena while the load holds one (a poisoned load holds none).
+    pub(crate) const fn arena(&self) -> Option<&A> {
+        self.arena.as_ref()
+    }
+
+    /// The snapshot the load was begun with.
+    pub(crate) const fn snapshot(&self) -> &ModelSnapshotRepr {
+        &self.snapshot
+    }
+
+    /// The manifest the load was begun with.
+    pub(crate) const fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    /// The arena's length.
+    pub(crate) const fn arena_bytes(&self) -> u64 {
+        self.arena_bytes
+    }
+
+    /// **Poisons the load and releases its arena now**, not when the host aborts.
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.arena = None;
+    }
+
+    /// **Ends the load without a model**: the arena is released.
+    pub(crate) fn abort(mut self) {
+        self.poison();
+    }
+
+    /// The absolute arena offset of a span, and its length.
+    fn span(&self, ordinal: u32) -> NvidiaResult<(u64, u64)> {
+        span_of(&self.manifest, ordinal)
+    }
+
+    /// **Places one chunk of one component.** Every refusal poisons the load.
+    pub(crate) fn write_chunk(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+    ) -> NvidiaResult<()> {
+        if self.poisoned {
+            return Err(NvidiaRefusal::ModelLoadPoisoned);
+        }
+        let outcome = if bytes.is_empty() {
+            Err(NvidiaRefusal::ModelManifest(
+                "an empty model chunk".to_owned(),
+            ))
+        } else if bytes.len() as u64 > ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES {
+            Err(NvidiaRefusal::ModelManifest(format!(
+                "a chunk of {} bytes, past the {}-byte chunk",
+                bytes.len(),
+                ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES
+            )))
+        } else if component == COMPONENT_WEIGHTS {
+            self.write_weights(offset, bytes, hash)
+        } else {
+            self.write_flat(component, offset, bytes, hash)
+        };
+        if outcome.is_err() {
+            self.poison();
+        }
+        outcome
+    }
+
+    /// A metadata or constants write: its flat digest checked, then staged or placed.
+    fn write_flat(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+    ) -> NvidiaResult<()> {
+        let digest =
+            chunk_hash(bytes).map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+        if hash_repr(&digest)? != hash {
+            return Err(NvidiaRefusal::ArtifactHashMismatch);
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| NvidiaRefusal::ModelManifest("a chunk ends past u64".to_owned()))?;
+        match component {
+            COMPONENT_METADATA => {
+                if end > MAX_RESIDENT_PROFILE_METADATA_BYTES as u64 {
+                    return Err(NvidiaRefusal::ModelManifest(format!(
+                        "metadata past its {MAX_RESIDENT_PROFILE_METADATA_BYTES}-byte ceiling"
+                    )));
+                }
+                // Both fit: `end` is at most the 4 MiB ceiling.
+                let (start, end_index) = (offset as usize, end as usize);
+                if self.metadata.len() < end_index {
+                    self.metadata.resize(end_index, 0);
+                }
+                self.metadata[start..end_index].copy_from_slice(bytes);
+                self.metadata_written.add(offset, end);
+                Ok(())
+            }
+            COMPONENT_CONSTANTS => {
+                let (base, length) = self.span(CONSTANTS_SPAN_ORDINAL)?;
+                if end > length {
+                    return Err(NvidiaRefusal::ModelManifest(format!(
+                        "a constants write ends at {end}, past the span's {length} bytes"
+                    )));
+                }
+                self.place(base + offset, bytes)?;
+                self.constants_written.add(offset, end);
+                Ok(())
+            }
+            other => Err(NvidiaRefusal::ModelManifest(format!(
+                "model chunk component {other} is not one of ADR-0012's three"
+            ))),
+        }
+    }
+
+    /// Copies `bytes` into the arena at the absolute `at`.
+    fn place(&mut self, at: u64, bytes: &[u8]) -> NvidiaResult<()> {
+        if at
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > self.arena_bytes)
+        {
+            return Err(NvidiaRefusal::OutOfRange);
+        }
+        self.arena
+            .as_mut()
+            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?
+            .write_at(at, bytes)
+    }
+
+    /// The weights tensor a write of `length` bytes at `offset` belongs to, and its first leaf. The
+    /// write starts on a leaf of one tensor and ends on a leaf boundary or at the tensor's end.
+    fn locate(&self, offset: u64, length: u64) -> NvidiaResult<(usize, usize)> {
+        let position = self.starts.partition_point(|(start, _)| *start <= offset);
+        let index = position
+            .checked_sub(1)
+            .and_then(|at| self.starts.get(at))
+            .map(|(_, index)| *index)
+            .filter(|index| {
+                self.manifest.tensors.get(*index).is_some_and(|tensor| {
+                    tensor
+                        .offset
+                        .checked_add(tensor.length)
+                        .is_some_and(|end| offset < end)
+                })
+            })
+            .ok_or_else(|| {
+                NvidiaRefusal::ModelManifest(format!(
+                    "a weights write at {offset} lies in no tensor of the manifest"
+                ))
+            })?;
+        let tensor = &self.manifest.tensors[index];
+        let relative = offset - tensor.offset;
+        let first = usize::try_from(relative / TREE_CHUNK_BYTES).unwrap_or(usize::MAX);
+        let off_grid = NvidiaRefusal::ModelChunkMismatch {
+            tensor: tensor.name.clone(),
+            leaf: first as u64,
+        };
+        let Some(end) = relative.checked_add(length) else {
+            return Err(off_grid);
+        };
+        if !relative.is_multiple_of(TREE_CHUNK_BYTES)
+            || end > tensor.length
+            || (!end.is_multiple_of(TREE_CHUNK_BYTES) && end != tensor.length)
+        {
+            return Err(off_grid);
+        }
+        Ok((index, first))
+    }
+
+    /// One weights write: located on the leaf grid, its leaves hashed and compared with the write's
+    /// node and the manifest's leaves, and only then placed.
+    fn write_weights(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+    ) -> NvidiaResult<()> {
+        let (index, first) = self.locate(offset, bytes.len() as u64)?;
+        let (base, _) = self.span(WEIGHTS_SPAN_ORDINAL)?;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(MAX_LEAF_HASHERS);
+        let leaves = chunk_leaves_parallel(bytes, threads);
+        let node = write_tree_hash(bytes.len() as u64, &leaves)
+            .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+        if hash_repr(&node)? != hash {
+            return Err(NvidiaRefusal::ArtifactHashMismatch);
+        }
+        let tensor = &self.manifest.tensors[index];
+        if let Some(at) =
+            (0..leaves.len()).find(|at| tensor.chunks.get(first + at) != leaves.get(*at))
+        {
+            return Err(NvidiaRefusal::ModelChunkMismatch {
+                tensor: tensor.name.clone(),
+                leaf: (first + at) as u64,
+            });
+        }
+        self.place(base + offset, bytes)?;
+        if let Some(flags) = self
+            .verified
+            .get_mut(index)
+            .and_then(|flags| flags.get_mut(first..first + leaves.len()))
+        {
+            flags.fill(true);
+        }
+        Ok(())
+    }
+
+    /// The metadata, decoded against the manifest and the load's own snapshot.
+    fn decode_metadata(&self) -> NvidiaResult<ResidentMetadata> {
+        if self.metadata.is_empty() || !self.metadata_written.covers(0, self.metadata.len() as u64)
+        {
+            return Err(NvidiaRefusal::ModelManifest(format!(
+                "the resident metadata is not complete: {} bytes were staged and the written \
+                 extents do not cover them",
+                self.metadata.len()
+            )));
+        }
+        let to_hash = |value: &ContentHashRepr| {
+            value
+                .to_hash()
+                .map_err(|_| NvidiaRefusal::ArtifactHashMismatch)
+        };
+        let admitted_source = AdmittedSourceDescriptor {
+            identity: to_hash(&self.snapshot.source_artifact_hash)?,
+            length: self.snapshot.source_artifact_length,
+        };
+        let expected_snapshot = to_hash(&self.snapshot.snapshot_hash)?;
+        let expected_binding_schema = BindingSchemaExpectation {
+            id: self.manifest.binding_schema_id.clone(),
+            version: self.manifest.binding_schema_version,
+            hash: self.manifest.binding_schema_hash.clone(),
+        };
+        let metadata = ResidentMetadata::decode(
+            &self.metadata,
+            &ResidentMetadataContext {
+                profile: self.profile.ok_or_else(|| {
+                    NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
+                })?,
+                manifest: Some(&self.manifest),
+                admitted_source: &admitted_source,
+                expected_model_snapshot: &expected_snapshot,
+                expected_binding_schema: &expected_binding_schema,
+            },
+        )
+        .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+        if shape_repr(&metadata.shape) != self.snapshot.shape {
+            return Err(NvidiaRefusal::ModelManifest(
+                "the decoded resident metadata shape differs from the load snapshot".to_owned(),
+            ));
+        }
+        if let Some(source) = metadata.sources.iter().find(|source| {
+            !computes_in(
+                self.profile.map_or("", |profile| profile.name),
+                source.destination_encoding,
+            )
+        }) {
+            return Err(NvidiaRefusal::NotComputed(format!(
+                "source {} names destination encoding {}",
+                source.name, source.destination_encoding
+            )));
+        }
+        Ok(metadata)
+    }
+
+    /// Every constants tensor written and equal to the manifest's leaves, read back from the arena.
+    fn check_constants(&self, arena: &A) -> NvidiaResult<()> {
+        let (base, _) = self.span(CONSTANTS_SPAN_ORDINAL)?;
+        for tensor in self
+            .manifest
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.span == CONSTANTS_SPAN_ORDINAL)
+        {
+            let end = tensor.offset.checked_add(tensor.length).ok_or_else(|| {
+                NvidiaRefusal::ModelManifest(format!(
+                    "constants tensor {} ends past u64",
+                    tensor.name
+                ))
+            })?;
+            if !self.constants_written.covers(tensor.offset, end) {
+                return Err(NvidiaRefusal::ModelManifest(format!(
+                    "constants tensor {} was never written over [{}, {end})",
+                    tensor.name, tensor.offset
+                )));
+            }
+            let mut bytes =
+                vec![0_u8; usize::try_from(tensor.length).map_err(|_| NvidiaRefusal::OutOfRange)?];
+            arena.read_at(base + tensor.offset, &mut bytes)?;
+            let leaves = chunk_leaves(&bytes);
+            if let Some(leaf) = (0..tensor.chunks.len().max(leaves.len()))
+                .find(|leaf| leaves.get(*leaf) != tensor.chunks.get(*leaf))
+            {
+                return Err(NvidiaRefusal::ModelChunkMismatch {
+                    tensor: tensor.name.clone(),
+                    leaf: leaf as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The first weights leaf no write verified, by tensor name.
+    fn unverified_leaf(&self) -> Option<(String, usize)> {
+        self.verified
+            .iter()
+            .enumerate()
+            .find_map(|(index, leaves)| {
+                let leaf = leaves.iter().position(|verified| !verified)?;
+                Some((self.manifest.tensors.get(index)?.name.clone(), leaf))
+            })
+    }
+
+    /// **Finishes the load**: every weights leaf verified, every constants tensor written and equal
+    /// to its leaves, the metadata decoded against the manifest and its shape one the engine runs.
+    /// The first point at which anything may read the arena.
+    pub(crate) fn seal(self) -> NvidiaResult<NvidiaSealedModel<A>> {
+        if self.poisoned {
+            return Err(NvidiaRefusal::ModelLoadPoisoned);
+        }
+        if let Some((tensor, leaf)) = self.unverified_leaf() {
+            return Err(NvidiaRefusal::ModelManifest(format!(
+                "weights leaf {leaf} of tensor {tensor} was never written"
+            )));
+        }
+        let metadata = self.decode_metadata()?;
+        let shape = engine_shape(&shape_repr(&metadata.shape))
+            .map_err(|refusal| NvidiaRefusal::NotComputed(refusal.to_string()))?;
+        // a voice's manifest may declare no weights span: an empty one at the arena's start
+        let voice = self
+            .profile
+            .is_some_and(|profile| profile.name == NVIDIA_VOICE_PROFILE);
+        let weights_span = match self.span(WEIGHTS_SPAN_ORDINAL) {
+            Err(_) if voice => (0, 0),
+            other => other?,
+        };
+        let constants_span = self.span(CONSTANTS_SPAN_ORDINAL)?;
+        let arena = self
+            .arena
+            .as_ref()
+            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+        self.check_constants(arena)?;
+        let Self {
+            device,
+            security,
+            arena,
+            profile,
+            ..
+        } = self;
+        Ok(NvidiaSealedModel {
+            device,
+            security,
+            arena: arena.ok_or(NvidiaRefusal::ModelLoadPoisoned)?,
+            metadata,
+            profile: profile.ok_or_else(|| {
+                NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
+            })?,
+            shape,
+            weights_span,
+            constants_span,
+        })
+    }
+}
+
+/// A sealed drafter image: its arena, every byte verified, and the drafter's shape.
+pub(crate) struct SealedDraftImage<A: NvidiaArena> {
+    pub(crate) device: u64,
+    pub(crate) security: SecurityEnvelope,
+    pub(crate) arena: A,
+    pub(crate) shape: tenta_execution_artifact::DFlashShape,
+    /// `(arena offset, length)` of the image.
+    pub(crate) image: (u64, u64),
+}
+
+impl<A: NvidiaArena> NvidiaModelLoad<A> {
+    /// **Finishes a drafter's load**: every weights leaf verified and the shape decoded from the metadata, which the
+    /// drafter profile version must be the one that shape loads under.
+    pub(crate) fn seal_drafter(self) -> NvidiaResult<SealedDraftImage<A>> {
+        if self.poisoned || self.profile.is_some() {
+            return Err(NvidiaRefusal::ModelLoadPoisoned);
+        }
+        if let Some((tensor, leaf)) = self.unverified_leaf() {
+            return Err(NvidiaRefusal::ModelManifest(format!(
+                "weights leaf {leaf} of tensor {tensor} was never written"
+            )));
+        }
+        if self.metadata.is_empty() || !self.metadata_written.covers(0, self.metadata.len() as u64)
+        {
+            return Err(NvidiaRefusal::ModelManifest(
+                "the drafter's shape metadata is not complete".to_owned(),
+            ));
+        }
+        let shape = tenta_execution_artifact::decode_dflash_shape(&self.metadata)
+            .map_err(|error| NvidiaRefusal::ModelManifest(error.to_string()))?;
+        if !tenta_execution_artifact::dflash_profile_fits(&shape, self.manifest.profile.version) {
+            return Err(NvidiaRefusal::ModelManifest(
+                "the drafter's profile version is not the one its shape loads under".to_owned(),
+            ));
+        }
+        let image = self.span(WEIGHTS_SPAN_ORDINAL)?;
+        let Self {
+            device,
+            security,
+            arena,
+            ..
+        } = self;
+        Ok(SealedDraftImage {
+            device,
+            security,
+            arena: arena.ok_or(NvidiaRefusal::ModelLoadPoisoned)?,
+            shape,
+            image,
+        })
+    }
+}
+
+/// The absolute arena offset of span `ordinal` of `manifest`, and its length.
+pub(crate) fn span_of(manifest: &ExecutionManifest, ordinal: u32) -> NvidiaResult<(u64, u64)> {
+    manifest
+        .spans
+        .iter()
+        .find(|span| span.ordinal == ordinal)
+        .map(|span| (span.arena_offset, span.length))
+        .ok_or_else(|| {
+            NvidiaRefusal::ModelManifest(format!("the manifest declares no span {ordinal}"))
+        })
+}
+
+#[cfg(test)]
+#[path = "model_load_tests.rs"]
+mod tests;

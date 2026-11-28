@@ -1,0 +1,640 @@
+// =============================================================================
+// File: graph_device_tests.rs
+// Description: The S3 corpus through `GraphSession` on the Metal plugin, in this process: group 13's graph words and group 21 end to end (the host's admission, the verified weight writes, the seal, `run_graph`), against the oracle's goldens.
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_device -- --ignored --nocapture
+// =============================================================================
+
+//! One GPU process at a time: the device lock and the plugin lock are taken for the whole test.
+//! A case the host's registry or the realization table refuses at load is counted, not run; a case
+//! that runs must equal its golden bit for bit, a Sigmoid result within four ulp, and an expected
+//! subnormal may come back as zero (the Apple GPU flushes subnormals).
+
+use crate::device_tests::DEVICE;
+use crate::executor;
+use crate::graph_tests::s3;
+use crate::hosting;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use tenta_device::plugin::api::BackendCreateInfo;
+use tenta_device::plugin::repr::SecurityEnvelope;
+use tenta_device::plugin::session::{
+    EventRetentionPolicy, TrustedExecutionHost, TrustedSessionTransport,
+};
+use tenta_device::plugin::version::PLUGIN_ABI_VERSION;
+use tenta_device::plugin::{
+    OriginalSourceParent, OriginalSourceParentConstruction, StartupConstruction,
+};
+use tenta_execution_artifact::{OnnxGraphParseLimits, decode_onnx_graph_head};
+use tenta_serving::graph::{GraphSession, HostTensor};
+use tenta_serving::graph_charges::{GraphAccountLimits, GraphCharges};
+
+const SECURITY: SecurityEnvelope = SecurityEnvelope {
+    security_context: 11,
+    tenant: 23,
+};
+const REALIZATION: &str = "apple-gpu";
+const UNREACHED_LIMIT: u64 = 1 << 40;
+
+pub(crate) fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+pub(crate) fn ulps(a: f32, b: f32) -> u64 {
+    let key = |x: f32| {
+        let bits = i64::from(x.to_bits() as i32);
+        if bits < 0 {
+            i64::from(i32::MIN) - bits
+        } else {
+            bits
+        }
+    };
+    key(a).abs_diff(key(b))
+}
+
+/// Opens the Metal plugin behind the typed host, one session over its device, and hands both to
+/// `body`; the device, the row and the backend are closed after it.
+pub(crate) fn with_session(
+    body: impl FnOnce(
+        &mut GraphSession<'_>,
+        &tenta_device::plugin::CurrentSourceOperation<'_, ()>,
+        &Arc<GraphCharges>,
+    ),
+) {
+    with_target(Target::Metal, body);
+}
+
+/// The plugin a session is opened on.
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    Metal,
+    /// The CPU plugin, the oracle for the operations the reference crate does not implement.
+    Cpu,
+}
+
+pub(crate) fn with_cpu_session(
+    body: impl FnOnce(
+        &mut GraphSession<'_>,
+        &tenta_device::plugin::CurrentSourceOperation<'_, ()>,
+        &Arc<GraphCharges>,
+    ),
+) {
+    with_target(Target::Cpu, body);
+}
+
+fn with_target(
+    target: Target,
+    body: impl FnOnce(
+        &mut GraphSession<'_>,
+        &tenta_device::plugin::CurrentSourceOperation<'_, ()>,
+        &Arc<GraphCharges>,
+    ),
+) {
+    let _plugin = executor::plugin_lock();
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let (adapter, physical, security, realization): (
+        Box<dyn TrustedSessionTransport>,
+        u64,
+        SecurityEnvelope,
+        &str,
+    ) = match target {
+        Target::Metal => (
+            Box::new(hosting::in_process_adapter(1).expect("the Apple plugin hosts")),
+            hosting::default_physical_device().expect("a Metal device"),
+            SECURITY,
+            REALIZATION,
+        ),
+        Target::Cpu => {
+            tenta_backend_cpu::host::reset();
+            let world = tenta_backend_cpu::CpuWorld::fixed();
+            (
+                Box::new(
+                    tenta_backend_cpu::hosting::in_process_adapter(1)
+                        .expect("the CPU plugin hosts"),
+                ),
+                world.physical_device,
+                world.security,
+                "cpu",
+            )
+        }
+    };
+    let generation = adapter.generation();
+    let owner = TrustedExecutionHost::from_owned(
+        adapter,
+        generation,
+        EventRetentionPolicy::new(NonZeroUsize::new(4096).expect("nonzero")),
+    )
+    .expect("the session");
+    let execution = owner.execution();
+    let port = owner.model_port();
+    let mut startup = StartupConstruction::holding();
+    startup.acquire_process_entry_channel();
+    let parent: OriginalSourceParent<()> =
+        OriginalSourceParentConstruction::holding(startup, vec![()])
+            .complete_unenforced(&port)
+            .unwrap_or_else(|cause| panic!("the parent: {:?}", cause.cause()));
+    let backend = execution
+        .create(BackendCreateInfo {
+            struct_size: std::mem::size_of::<BackendCreateInfo>(),
+            abi_version: PLUGIN_ABI_VERSION,
+            generation: u32::try_from(generation).expect("a small generation"),
+            security,
+        })
+        .expect("created");
+    let device = execution
+        .open_device(&backend, physical, security)
+        .expect("opened");
+    parent.install_device(&port, &device).expect("installed");
+    parent.publish(&port, &[&device]).expect("published");
+    parent
+        .admit_row(0, &port, &device, security)
+        .expect("the device row");
+    let loan = parent.issue(0).expect("the source loan");
+    let source = loan.current().expect("the operation");
+    let charges = Arc::new(GraphCharges::of_limits(GraphAccountLimits {
+        host: UNREACHED_LIMIT,
+        device: Some(UNREACHED_LIMIT),
+    }));
+    {
+        let mut session = GraphSession::open(
+            &execution,
+            &port,
+            &device,
+            security,
+            realization,
+            Arc::clone(&charges),
+        )
+        .expect("a graph session");
+        body(&mut session, &source, &charges);
+    }
+    assert_eq!(charges.charged(), 0, "every charge came back");
+    assert!(loan.settle().is_ok());
+    parent.retire_row(0).expect("the row retires");
+    execution.close_device(&device).expect("the device closes");
+    execution.destroy(&backend).expect("destroyed");
+    owner.shutdown().expect("the session closes");
+}
+
+#[test]
+#[ignore = "runs the S3 corpus on the Metal device through the plugin words"]
+fn the_s3_cases_through_the_plugin_words() {
+    with_session(|session, source, _charges| {
+        let goldens = String::from_utf8(s3("s3-goldens.txt")).expect("utf8");
+        let (mut ran, mut refused, mut identical, mut near) = (0, 0, 0, 0);
+        let mut wrong = Vec::new();
+        for name in goldens
+            .lines()
+            .filter(|l| l.starts_with("case "))
+            .map(|l| l.split_whitespace().nth(1).expect("a name"))
+        {
+            let head_bytes = s3(&format!("cases/{name}.head"));
+            let profile = crate::graph_host::profile_of(1).expect("profile").0;
+            let (head, _) =
+                decode_onnx_graph_head(&head_bytes, &profile, &OnnxGraphParseLimits::FIXED)
+                    .expect("head");
+            let weights: Vec<Vec<u8>> = (0..head.weight_count)
+                .map(|k| s3(&format!("cases/{name}.w{k}")))
+                .collect();
+            let refs: Vec<&[u8]> = weights.iter().map(Vec::as_slice).collect();
+            let graph = match session.load_head(source, &head_bytes, &refs, 1, 1) {
+                Ok(graph) => graph,
+                Err(failure) => {
+                    eprintln!("{name}: refused at load: {:?}", failure.cause);
+                    refused += 1;
+                    continue;
+                }
+            };
+            let inputs: Vec<HostTensor> = head
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(k, row)| HostTensor {
+                    dtype: row.dtype,
+                    dims: row.max[..row.rank as usize].to_vec(),
+                    bytes: s3(&format!("cases/{name}.in{k}")),
+                })
+                .collect();
+            let views: Vec<_> = inputs
+                .iter()
+                .enumerate()
+                .map(|(k, t)| t.view(u32::try_from(k).expect("port")))
+                .collect();
+            let got = session
+                .run(source, &graph, 0, &views)
+                .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                .outputs;
+            ran += 1;
+            let sigmoid = name.starts_with("sigmoid");
+            let mut ok = true;
+            for (k, output) in got.iter().enumerate() {
+                let want = floats(&s3(&format!("cases/{name}.out{k}")));
+                let have = floats(&output.bytes);
+                assert_eq!(have.len(), want.len(), "{name} out{k}");
+                for (g, w) in have.iter().zip(&want) {
+                    if g.to_bits() == w.to_bits() {
+                        identical += 1;
+                    } else if (sigmoid && ulps(*g, *w) <= 4) || (*g == 0.0 && w.is_subnormal()) {
+                        near += 1;
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                wrong.push(name.to_owned());
+            }
+            session
+                .release(source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+        }
+        eprintln!(
+            "s3 through the plugin on Metal: ran {ran}, refused at load {refused}, identical {identical}, \
+         within 4 ulp or flushed {near}, cases that differ {wrong:?}"
+        );
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!((ran, refused), (41, 11));
+    });
+}
+
+/// The entries of a `TFS3PACK` file: label, head, weights.
+fn unpack(bytes: &[u8]) -> Vec<(String, Vec<u8>, Vec<Vec<u8>>)> {
+    let mut at = 0_usize;
+    let mut take = |n: usize| {
+        let slice = bytes[at..at + n].to_vec();
+        at += n;
+        slice
+    };
+    assert_eq!(take(8), b"TFS3PACK");
+    let count = u32::from_le_bytes(take(4).try_into().expect("u32"));
+    (0..count)
+        .map(|_| {
+            let n = u16::from_le_bytes(take(2).try_into().expect("u16")) as usize;
+            let label = String::from_utf8(take(n)).expect("label");
+            let n = u64::from_le_bytes(take(8).try_into().expect("u64")) as usize;
+            let head = take(n);
+            let weights = u32::from_le_bytes(take(4).try_into().expect("u32"));
+            let weights = (0..weights)
+                .map(|_| {
+                    let n = u64::from_le_bytes(take(8).try_into().expect("u64")) as usize;
+                    take(n)
+                })
+                .collect();
+            (label, head, weights)
+        })
+        .collect()
+}
+
+/// SplitMix64 pixels in 0..256, the S3 corpus's generator shape (any fixed input judges the same).
+fn pixels(seed: u64, count: usize) -> Vec<u8> {
+    let mut state = seed;
+    (0..count)
+        .flat_map(|_| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 11) as f32 / (1_u64 << 53) as f32 * 255.0).to_le_bytes()
+        })
+        .collect()
+}
+
+/// YuNet at 640x640 through the plugin words against the CPU reference: every element bit-equal,
+/// a Sigmoid result within four ulp, a subnormal flushed.
+#[test]
+#[ignore = "runs YuNet on the Metal device through the plugin words"]
+fn yunet_through_the_plugin_words() {
+    let entries = unpack(&s3("graphs/yunet-weights.pack"));
+    let [(_, _, weights)] = entries.as_slice() else {
+        panic!("one YuNet weights entry");
+    };
+    let head_bytes = s3("heads/yunet.bin");
+    let profile = crate::graph_host::profile_of(1).expect("profile").0;
+    let (head, _) =
+        decode_onnx_graph_head(&head_bytes, &profile, &OnnxGraphParseLimits::FIXED).expect("head");
+    let refs: Vec<&[u8]> = weights.iter().map(Vec::as_slice).collect();
+    let input = HostTensor {
+        dtype: tenta_reference::onnx::DTYPE_F32,
+        dims: vec![1, 3, 640, 640],
+        bytes: pixels(1001, 3 * 640 * 640),
+    };
+    let want = tenta_reference::onnx::run_onnx_graph(
+        &head,
+        &refs,
+        &[tenta_reference::onnx::ReferenceTensor {
+            dtype: input.dtype,
+            dims: input.dims.clone(),
+            bytes: input.bytes.clone(),
+        }],
+    )
+    .expect("the reference runs YuNet");
+    with_session(|session, source, _charges| {
+        let graph = session
+            .load_head(source, &head_bytes, &refs, 1, 1)
+            .unwrap_or_else(|f| panic!("{:?}", f.cause));
+        let started = std::time::Instant::now();
+        let got = session
+            .run(source, &graph, 0, &[input.view(0)])
+            .unwrap_or_else(|r| panic!("{r:?}"))
+            .outputs;
+        let wall = started.elapsed();
+        let (mut identical, mut near, mut worst) = (0_u64, 0_u64, 0_u64);
+        let mut bad = 0_u64;
+        let mut worst_scaled = 0.0_f32;
+        for (output, reference) in got.iter().zip(&want) {
+            let (have, expected) = (floats(&output.bytes), floats(&reference.bytes));
+            assert_eq!(have.len(), expected.len());
+            // The pointwise convolutions run on the matrix units, in another order of the sum (Conv
+            // is held to its dot bound, not to the bit), so an element is within 4 ulp, or within
+            // 1e-5 of the output's largest value.
+            let scale = expected.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            for (g, w) in have.iter().zip(&expected) {
+                if g.to_bits() == w.to_bits() {
+                    identical += 1;
+                } else if (*g == 0.0 && w.is_subnormal()) || ulps(*g, *w) <= 4 {
+                    near += 1;
+                    worst = worst.max(ulps(*g, *w));
+                } else if (g - w).abs() <= 1e-5 * scale {
+                    near += 1;
+                    worst_scaled = worst_scaled.max((g - w).abs() / scale);
+                } else {
+                    bad += 1;
+                }
+            }
+        }
+        eprintln!(
+            "yunet on Metal through the plugin: {} outputs, identical {identical}, within 4 ulp or flushed {near} \
+             (worst {worst} ulp, worst scaled {worst_scaled:e}), beyond {bad}; first run {wall:?}",
+            got.len()
+        );
+        assert_eq!(bad, 0);
+        let again = session
+            .run(source, &graph, 0, &[input.view(0)])
+            .unwrap_or_else(|r| panic!("{r:?}"))
+            .outputs;
+        assert!(
+            again.iter().zip(&got).all(|(a, b)| a.bytes == b.bytes),
+            "a second run gives the same bits"
+        );
+        session
+            .release(source, graph)
+            .map_err(|(_, r)| r)
+            .expect("released");
+    });
+}
+
+fn splitmix(seed: u64, count: usize) -> Vec<u64> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        })
+        .collect()
+}
+
+pub(crate) fn signed(seed: u64, count: usize) -> Vec<u8> {
+    splitmix(seed, count)
+        .into_iter()
+        .map(|z| (((z >> 40) as i64 - (1 << 23)) as f32) / 65536.0)
+        .flat_map(f32::to_le_bytes)
+        .collect()
+}
+
+/// The oracle's propagated bounds of a pack's graphs (the S6 baseline), per label.
+fn oracle_bounds(set: &str) -> std::collections::BTreeMap<String, Vec<f32>> {
+    let goldens = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../evidence/TF-P02-080/s6-0-baseline-oracle-20261009/goldens/bounds");
+    let index = std::fs::read_to_string(goldens.join(format!("{set}.index.txt"))).expect("index");
+    let values = floats(&std::fs::read(goldens.join(format!("{set}.preserve.f32"))).expect("f32"));
+    let mut at = 0;
+    let mut bounds = std::collections::BTreeMap::new();
+    for line in index.lines().filter(|l| l.starts_with("graph ")) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(elements) = words[2].strip_prefix("elements=") else {
+            continue;
+        };
+        let elements: usize = elements.parse().expect("count");
+        bounds.insert(words[1].to_owned(), values[at..at + elements].to_vec());
+        at += elements;
+    }
+    bounds
+}
+
+/// The S1/S2 heads and the S2-C21 graphs against the CPU reference: each element bit-equal or
+/// within the oracle's propagated bound. What the realization table does not admit is counted as
+/// refused at load; the test prints both counts and every graph that differs.
+#[test]
+#[ignore = "runs the S1/S2 and C21 packs on the Metal device through the plugin words"]
+fn the_graph_packs_through_the_plugin_words() {
+    for (set, pack, seed_base) in [
+        ("s1s2", "graphs/s1-s2.pack", 200_u64),
+        ("c21", "graphs/c21.pack", 300_u64),
+    ] {
+        let entries = unpack(&s3(pack));
+        let bounds = oracle_bounds(set);
+        let (mut ran, mut refused, mut identical, mut within) = (0_u32, 0_u32, 0_u64, 0_u64);
+        let mut wrong: Vec<String> = Vec::new();
+        let mut why: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+        for batch in entries.chunks(32) {
+            with_session(|session, source, _charges| {
+                for (label, head_bytes, weights) in batch {
+                    let refs: Vec<&[u8]> = weights.iter().map(Vec::as_slice).collect();
+                    let graph = match session.load_head(source, head_bytes, &refs, 1, 1) {
+                        Ok(graph) => graph,
+                        Err(failure) => {
+                            refused += 1;
+                            let text = format!("{:?}", failure.cause);
+                            *why.entry(text.chars().take(70).collect()).or_default() += 1;
+                            continue;
+                        }
+                    };
+                    let (head, _) = decode_onnx_graph_head(
+                        head_bytes,
+                        &crate::graph_host::profile_of(1).expect("profile").0,
+                        &OnnxGraphParseLimits::FIXED,
+                    )
+                    .or_else(|_| {
+                        (2..=7)
+                            .find_map(|v| {
+                                crate::graph_host::profile_of(v).ok().and_then(|(p, _)| {
+                                    decode_onnx_graph_head(
+                                        head_bytes,
+                                        &p,
+                                        &OnnxGraphParseLimits::FIXED,
+                                    )
+                                    .ok()
+                                })
+                            })
+                            .ok_or(())
+                    })
+                    .expect("the head parses");
+                    let inputs: Vec<HostTensor> = head
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(k, row)| {
+                            let dims: Vec<u64> = row.max[..row.rank as usize].to_vec();
+                            let count = dims.iter().product::<u64>() as usize;
+                            HostTensor {
+                                dtype: row.dtype,
+                                bytes: signed(seed_base + k as u64, count),
+                                dims,
+                            }
+                        })
+                        .collect();
+                    let reference: Vec<_> = inputs
+                        .iter()
+                        .map(|t| tenta_reference::onnx::ReferenceTensor {
+                            dtype: t.dtype,
+                            dims: t.dims.clone(),
+                            bytes: t.bytes.clone(),
+                        })
+                        .collect();
+                    let want = tenta_reference::onnx::run_onnx_graph(&head, &refs, &reference)
+                        .unwrap_or_else(|r| panic!("{set} {label}: the reference {r:?}"));
+                    let views: Vec<_> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(k, t)| t.view(u32::try_from(k).expect("port")))
+                        .collect();
+                    let got = session
+                        .run(source, &graph, 0, &views)
+                        .unwrap_or_else(|r| panic!("{set} {label}: {r:?}"))
+                        .outputs;
+                    ran += 1;
+                    let flat_got: Vec<f32> = got.iter().flat_map(|t| floats(&t.bytes)).collect();
+                    let flat_want: Vec<f32> = want.iter().flat_map(|t| floats(&t.bytes)).collect();
+                    let bound = bounds.get(label.as_str());
+                    let mut ok = flat_got.len() == flat_want.len();
+                    for (i, (g, w)) in flat_got.iter().zip(&flat_want).enumerate() {
+                        if g.to_bits() == w.to_bits() {
+                            identical += 1;
+                        } else if bound.is_some_and(|b| (g - w).abs() <= b[i])
+                            || (g.is_nan() && w.is_nan())
+                        {
+                            within += 1;
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if !ok {
+                        wrong.push(label.clone());
+                    }
+                    session
+                        .release(source, graph)
+                        .map_err(|(_, r)| r)
+                        .expect("released");
+                }
+            });
+        }
+        eprintln!(
+            "{set} through the plugin on Metal: {} graphs, ran {ran}, refused at load {refused}, identical elements {identical}, \
+             within the oracle bound {within}, differ: {wrong:?}",
+            entries.len()
+        );
+        for (reason, count) in &why {
+            eprintln!("  refused {count}: {reason}");
+        }
+        assert!(wrong.is_empty(), "{set}: {wrong:?}");
+    }
+}
+
+/// **Two loads of one graph file hold one weights span** (ABI 39, ADR-0013 amendment of
+/// 2026-11-01): the second load takes a reference on the first's span (the host calls
+/// `share_graph_weights` on the match of their span root hashes), both answer the same bits, and the span goes with its last holder whichever is released first.
+#[test]
+#[ignore = "runs S3 cases with weights on the Metal device through the plugin words"]
+fn two_loads_of_one_graph_share_one_weights_span() {
+    with_session(|session, source, charges| {
+        let goldens = String::from_utf8(s3("s3-goldens.txt")).expect("utf8");
+        let (mut shared, mut saved) = (0, 0);
+        for name in goldens
+            .lines()
+            .filter(|l| l.starts_with("case "))
+            .map(|l| l.split_whitespace().nth(1).expect("a name"))
+        {
+            let head_bytes = s3(&format!("cases/{name}.head"));
+            let profile = crate::graph_host::profile_of(1).expect("profile").0;
+            let (head, _) =
+                decode_onnx_graph_head(&head_bytes, &profile, &OnnxGraphParseLimits::FIXED)
+                    .expect("head");
+            if head.weight_count == 0 {
+                continue;
+            }
+            let weights: Vec<Vec<u8>> = (0..head.weight_count)
+                .map(|k| s3(&format!("cases/{name}.w{k}")))
+                .collect();
+            let refs: Vec<&[u8]> = weights.iter().map(Vec::as_slice).collect();
+            let Ok(first) = session.load_head(source, &head_bytes, &refs, 1, 1) else {
+                continue;
+            };
+            let one = charges.charged();
+            let second = session
+                .load_head_beside(source, &head_bytes, &refs, 1, 1, &[&first])
+                .unwrap_or_else(|r| panic!("{name}: {:?}", r.cause));
+            let two = charges.charged();
+            assert!(two <= 2 * one, "{name}: ({one} then {two})");
+            saved += usize::from(two < 2 * one);
+            let inputs: Vec<HostTensor> = head
+                .inputs
+                .iter()
+                .map(|row| HostTensor {
+                    dtype: row.dtype,
+                    dims: row.max[..row.rank as usize].to_vec(),
+                    bytes: s3(&format!("cases/{name}.in{}", 0)),
+                })
+                .collect();
+            if inputs.len() == 1 {
+                let views = [inputs[0].view(0)];
+                let a = session
+                    .run(source, &first, 0, &views)
+                    .expect("first")
+                    .outputs;
+                let b = session
+                    .run(source, &second, 0, &views)
+                    .expect("second")
+                    .outputs;
+                for (x, y) in a.iter().zip(&b) {
+                    assert_eq!(
+                        x.bytes, y.bytes,
+                        "{name}: the shared span answers the same bits"
+                    );
+                }
+            }
+            // The first load goes first: the second still runs on the span and the span goes last.
+            session
+                .release(source, first)
+                .map_err(|(_, r)| r)
+                .expect("released");
+            if inputs.len() == 1 {
+                let views = [inputs[0].view(0)];
+                session
+                    .run(source, &second, 0, &views)
+                    .expect("the span outlives its first holder");
+            }
+            session
+                .release(source, second)
+                .map_err(|(_, r)| r)
+                .expect("released");
+            assert_eq!(charges.charged(), 0, "{name}: every charge came back");
+            shared += 1;
+            if shared == 3 {
+                break;
+            }
+        }
+        assert!(shared > 0, "a case with weights shared its span");
+        eprintln!("shared spans: {shared} cases, {saved} charged less than twice");
+    });
+}

@@ -1,0 +1,44 @@
+[package]
+name = "tenta-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The capacity descriptor, and nothing above it. Cache locality is counted in the blocks
+# `TF-P02-015` defines, so the block size has one source; the radix tree, the entry store and the
+# state runtime under them are not linked, because a scheduler that scores a candidate does not
+# need one.
+tenta-cache = { path = "../cache", default-features = false }
+tenta-core-types = { path = "../core-types" }
+# The isolation declaration an adapter makes, the batch-mutation capabilities it admits, and the
+# topology identities a predicted domain load is charged against.
+tenta-device = { path = "../device" }
+# The batch-mutation protocol and the state read lease an epoch must settle before it is closed.
+tenta-executor = { path = "../executor" }
+# The region a work item names.
+tenta-ir = { path = "../ir" }
+# The event a work item depends on.
+tenta-memory = { path = "../memory" }
+# The one classification of a plan change into a new epoch, a generation bump or neither, and the
+# structural cost unit a candidate is scored in.
+tenta-plan = { path = "../plan" }
+# The element type two grouped requests have to agree on.
+tenta-quant = { path = "../quant" }
+# The committed safe point a stateful preemption lands on, and the five reservations a request
+# holds.
+tenta-request-runtime = { path = "../request-runtime" }
+# The linear admission token, the security context a batch is isolated by, and the one isolation
+# decision this crate calls rather than restates.
+tenta-security = { path = "../security" }
+# The transcode graph that answers whether a guaranteed path to `InUse` exists.
+tenta-state = { path = "../state" }
+
+[dev-dependencies]
+# The shape class a plan variant is specialized for. Only the plan-change table needs one, to build
+# the shape-class change that must classify as a new epoch.
+tenta-tensor = { path = "../tensor" }

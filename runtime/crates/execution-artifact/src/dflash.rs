@@ -1,0 +1,963 @@
+// =============================================================================
+// File: dflash.rs
+// Description: The resident layout of a DFlash block-diffusion drafter (TF-P02-021): its shape,
+//              and where each of its matrices and vectors lies in its one weight image, as a pure
+//              function of that shape, so the host that writes the image and the backend that
+//              reads it compute the same offsets.
+// Example: let layout = DFlashLayout::of(&shape)?; let at = layout.matrix(DFlashMatrix::Query, 2)?;
+// =============================================================================
+
+//! **One image, laid out by its shape.** Every matrix is resident `Q8_0` in the mixed engine's
+//! interleaved layout ([`DFLASH_Q8_STEP_BYTES`]-byte steps of 256 columns, rows in groups of
+//! [`crate::INTERLEAVE_ROWS`]), every vector `f32`, and each starts on a 256-byte boundary. The
+//! published fused matrices are split where the drafter's arithmetic splits them: the context
+//! projection by target layer (its input is five residuals side by side), the attention's input
+//! projection into query, key and value, the MLP's into up and gate, and the shared context
+//! key/value projection into each layer's key and value. A split of an effective matrix is exact.
+//!
+//! **A drafter with a candidate selector** (DFlash 2, TF-P02-095) adds one `Q8_0` matrix, the
+//! selector's hidden projection, and two `BF16` tables, its predecessor and successor codebooks
+//! (`vocabulary × rank`). The tables lie after every tensor the card computes with, past
+//! [`DFlashLayout::device_bytes`]: the selector's path walk reads them on the host, so the image's
+//! tail never needs to be on the card. Such a shape encodes as metadata version 2 under profile
+//! version 2; a shape without a selector keeps the version-1 bytes exactly.
+
+use sha2::{Digest, Sha256};
+use tenta_core_types::{ContentHash, SchemaId};
+
+use crate::{
+    ChunkDigest, ExecutionArtifactRefusal, ExecutionArtifactResult, ExecutionManifest,
+    INTERLEAVE_ROWS, ManifestTensorDescriptor, ProfileDescriptor, RegionDescriptor,
+    SectionDescriptor, SpanDescriptor,
+};
+
+/// Bytes one resident `Q8_0` step of 256 columns of one row occupies: eight half-precision scales
+/// then 256 biased codes.
+pub const DFLASH_Q8_STEP_BYTES: usize = 272;
+/// Columns one step covers.
+pub const DFLASH_Q8_STEP_COLUMNS: usize = 256;
+/// Every tensor of the image starts on a multiple of this.
+pub const DFLASH_ALIGNMENT: usize = 256;
+
+/// **The drafter's shape**: what the converter read from the publisher's configuration and what
+/// the backend's drafter pass is cut for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlashShape {
+    pub model_dim: usize,
+    pub hidden_dim: usize,
+    pub block_size: usize,
+    pub mask_token: u32,
+    pub target_layers: Vec<u32>,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_base: f32,
+    pub epsilon: f32,
+    pub conv_group: usize,
+    /// The attention reaches a key at most this many positions from its query.
+    pub radius: usize,
+    pub vocabulary: u32,
+    /// The DFlash 2 candidate selector, when the drafter proposes through one rather than by the
+    /// greedy choice of each row's logits.
+    pub selector: Option<DFlashSelector>,
+}
+
+/// **A DFlash 2 candidate selector's shape**: each proposal row's `top_k` largest logits are
+/// rescored by a bilinear term of rank `rank` between the previous token's predecessor code, the
+/// row's projected hidden state and each candidate's successor code, and the path is walked
+/// greedily from the anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashSelector {
+    pub rank: usize,
+    pub top_k: usize,
+}
+
+impl DFlashShape {
+    #[must_use]
+    pub fn conv_rows(&self) -> usize {
+        if self.conv_group == 0 {
+            return 0;
+        }
+        4 * (self.model_dim / self.conv_group)
+    }
+
+    /// Whether the mixer and the MLP are each wrapped in a dynamic two-tap convolution (DFlash 2)
+    /// or are plain (the published DFlash, `conv_group` zero).
+    #[must_use]
+    pub fn has_convolutions(&self) -> bool {
+        self.conv_group > 0
+    }
+
+    #[must_use]
+    pub fn kv_width(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+
+    #[must_use]
+    pub fn query_width(&self) -> usize {
+        self.heads * self.head_dim
+    }
+}
+
+/// The matrices of the image. Per layer unless named otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DFlashMatrix {
+    /// The context projection's columns for one target layer: `model_dim × model_dim`. Indexed by
+    /// the target layer's position in [`DFlashShape::target_layers`].
+    Context,
+    /// One drafter layer's context key projection: `kv_width × model_dim`.
+    ContextKey,
+    /// One drafter layer's context value projection: `kv_width × model_dim`.
+    ContextValue,
+    MixerConv,
+    Query,
+    Key,
+    Value,
+    Output,
+    MlpConv,
+    Gate,
+    Up,
+    Down,
+    /// The candidate selector's hidden projection, once: `rank × model_dim`.
+    SelectorProjection,
+}
+
+/// The host tables of a selector image, `BF16 [vocabulary, rank]` each, after
+/// [`DFlashLayout::device_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DFlashTable {
+    PredecessorCodebook,
+    SuccessorCodebook,
+}
+
+/// Where one host table lies, in bytes of the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashPlacedTable {
+    pub offset: usize,
+    pub rows: usize,
+    pub columns: usize,
+}
+
+impl DFlashPlacedTable {
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.rows * self.columns * 2
+    }
+}
+
+/// The vectors of the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DFlashVector {
+    /// The context norm, once.
+    ContextNorm,
+    /// The output norm, once.
+    OutputNorm,
+    PreMixerNorm,
+    PreMlpNorm,
+    QueryNorm,
+    KeyNorm,
+    /// A convolution's static weights, `[model_dim, 2]`.
+    MixerPreConv,
+    MixerPostConv,
+    MlpPreConv,
+    MlpPostConv,
+}
+
+/// Where one matrix lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashPlacedMatrix {
+    pub offset: usize,
+    pub rows: usize,
+    pub columns: usize,
+}
+
+impl DFlashPlacedMatrix {
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.rows * (self.columns / DFLASH_Q8_STEP_COLUMNS) * DFLASH_Q8_STEP_BYTES
+    }
+}
+
+/// Where one vector lies, in `f32` elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlashPlacedVector {
+    pub offset: usize,
+    pub elements: usize,
+}
+
+/// **The whole image's layout**, in the order the converter writes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlashLayout {
+    matrices: Vec<(DFlashMatrix, usize, DFlashPlacedMatrix)>,
+    vectors: Vec<(DFlashVector, usize, DFlashPlacedVector)>,
+    tables: Vec<(DFlashTable, DFlashPlacedTable)>,
+    /// Where the card's part of the image ends: every matrix and vector lies before it.
+    device: usize,
+    total: usize,
+}
+
+fn refused(reason: &str) -> ExecutionArtifactRefusal {
+    ExecutionArtifactRefusal::Invalid {
+        message: format!("DFlash layout: {reason}"),
+    }
+}
+
+impl DFlashLayout {
+    /// Lays the image out for `shape`, refusing a shape the resident products cannot read: every
+    /// matrix's columns a whole number of steps and its rows a whole number of interleave groups.
+    pub fn of(shape: &DFlashShape) -> ExecutionArtifactResult<Self> {
+        let d = shape.model_dim;
+        let shaped = shape.layers > 0
+            && !shape.target_layers.is_empty()
+            && shape.heads > 0
+            && shape.kv_heads > 0
+            && shape.heads.is_multiple_of(shape.kv_heads)
+            && (shape.conv_group == 0 || d.is_multiple_of(shape.conv_group))
+            && [d, shape.hidden_dim, shape.query_width()]
+                .iter()
+                .all(|columns| columns % DFLASH_Q8_STEP_COLUMNS == 0)
+            && [
+                d,
+                shape.hidden_dim,
+                shape.query_width(),
+                shape.kv_width(),
+                shape.conv_rows(),
+            ]
+            .iter()
+            .all(|rows| rows % INTERLEAVE_ROWS == 0);
+        if !shaped {
+            return Err(refused(
+                "the shape is not a whole number of steps and groups",
+            ));
+        }
+        if let Some(selector) = shape.selector {
+            let selectable = selector.rank > 0
+                && selector.rank % INTERLEAVE_ROWS == 0
+                && selector.top_k > 0
+                && selector.top_k <= 64
+                && (selector.top_k as u64) <= u64::from(shape.vocabulary);
+            if !selectable {
+                return Err(refused("the selector is not a whole number of groups"));
+            }
+        }
+        let mut layout = Self {
+            matrices: Vec::new(),
+            vectors: Vec::new(),
+            tables: Vec::new(),
+            device: 0,
+            total: 0,
+        };
+        for index in 0..shape.target_layers.len() {
+            layout.matrix(DFlashMatrix::Context, index, d, d);
+        }
+        layout.vector(DFlashVector::ContextNorm, 0, d);
+        for layer in 0..shape.layers {
+            layout.matrix(DFlashMatrix::ContextKey, layer, shape.kv_width(), d);
+            layout.matrix(DFlashMatrix::ContextValue, layer, shape.kv_width(), d);
+        }
+        layout.vector(DFlashVector::OutputNorm, 0, d);
+        for layer in 0..shape.layers {
+            layout.vector(DFlashVector::PreMixerNorm, layer, d);
+            if shape.has_convolutions() {
+                layout.matrix(DFlashMatrix::MixerConv, layer, shape.conv_rows(), d);
+                layout.vector(DFlashVector::MixerPreConv, layer, 2 * d);
+                layout.vector(DFlashVector::MixerPostConv, layer, 2 * d);
+            }
+            layout.matrix(DFlashMatrix::Query, layer, shape.query_width(), d);
+            layout.matrix(DFlashMatrix::Key, layer, shape.kv_width(), d);
+            layout.matrix(DFlashMatrix::Value, layer, shape.kv_width(), d);
+            layout.vector(DFlashVector::QueryNorm, layer, shape.head_dim);
+            layout.vector(DFlashVector::KeyNorm, layer, shape.head_dim);
+            layout.matrix(DFlashMatrix::Output, layer, d, shape.query_width());
+            layout.vector(DFlashVector::PreMlpNorm, layer, d);
+            if shape.has_convolutions() {
+                layout.matrix(DFlashMatrix::MlpConv, layer, shape.conv_rows(), d);
+                layout.vector(DFlashVector::MlpPreConv, layer, 2 * d);
+                layout.vector(DFlashVector::MlpPostConv, layer, 2 * d);
+            }
+            layout.matrix(DFlashMatrix::Gate, layer, shape.hidden_dim, d);
+            layout.matrix(DFlashMatrix::Up, layer, shape.hidden_dim, d);
+            layout.matrix(DFlashMatrix::Down, layer, d, shape.hidden_dim);
+        }
+        if let Some(selector) = shape.selector {
+            layout.matrix(DFlashMatrix::SelectorProjection, 0, selector.rank, d);
+        }
+        layout.device = layout.align();
+        if let Some(selector) = shape.selector {
+            for table in [
+                DFlashTable::PredecessorCodebook,
+                DFlashTable::SuccessorCodebook,
+            ] {
+                let offset = layout.align();
+                let placed = DFlashPlacedTable {
+                    offset,
+                    rows: shape.vocabulary as usize,
+                    columns: selector.rank,
+                };
+                layout.total += placed.bytes();
+                layout.tables.push((table, placed));
+            }
+        }
+        Ok(layout)
+    }
+
+    fn align(&mut self) -> usize {
+        self.total = self.total.next_multiple_of(DFLASH_ALIGNMENT);
+        self.total
+    }
+
+    fn matrix(&mut self, kind: DFlashMatrix, index: usize, rows: usize, columns: usize) {
+        let offset = self.align();
+        let placed = DFlashPlacedMatrix {
+            offset,
+            rows,
+            columns,
+        };
+        self.total += placed.bytes();
+        self.matrices.push((kind, index, placed));
+    }
+
+    fn vector(&mut self, kind: DFlashVector, index: usize, elements: usize) {
+        let offset = self.align();
+        self.total += elements * 4;
+        self.vectors
+            .push((kind, index, DFlashPlacedVector { offset, elements }));
+    }
+
+    /// The image's length in bytes.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total.next_multiple_of(DFLASH_ALIGNMENT)
+    }
+
+    /// **The length of the image's part the card computes with**: every matrix and vector. Equal
+    /// to [`Self::total_bytes`] for a drafter without a selector; the rest is host tables.
+    #[must_use]
+    pub const fn device_bytes(&self) -> usize {
+        self.device
+    }
+
+    /// Every host table, in writing order.
+    #[must_use]
+    pub fn tables(&self) -> &[(DFlashTable, DFlashPlacedTable)] {
+        &self.tables
+    }
+
+    /// Where host table `kind` lies.
+    pub fn placed_table(&self, kind: DFlashTable) -> ExecutionArtifactResult<DFlashPlacedTable> {
+        self.tables
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, placed)| *placed)
+            .ok_or_else(|| refused("no such table"))
+    }
+
+    /// Every matrix, in writing order.
+    #[must_use]
+    pub fn matrices(&self) -> &[(DFlashMatrix, usize, DFlashPlacedMatrix)] {
+        &self.matrices
+    }
+
+    /// Every vector, in writing order.
+    #[must_use]
+    pub fn vectors(&self) -> &[(DFlashVector, usize, DFlashPlacedVector)] {
+        &self.vectors
+    }
+
+    /// Where matrix `kind` of layer (or target layer) `index` lies.
+    pub fn placed_matrix(
+        &self,
+        kind: DFlashMatrix,
+        index: usize,
+    ) -> ExecutionArtifactResult<DFlashPlacedMatrix> {
+        self.matrices
+            .iter()
+            .find(|(k, i, _)| *k == kind && *i == index)
+            .map(|(_, _, placed)| *placed)
+            .ok_or_else(|| refused("no such matrix"))
+    }
+
+    /// Where vector `kind` of layer `index` lies.
+    pub fn placed_vector(
+        &self,
+        kind: DFlashVector,
+        index: usize,
+    ) -> ExecutionArtifactResult<DFlashPlacedVector> {
+        self.vectors
+            .iter()
+            .find(|(k, i, _)| *k == kind && *i == index)
+            .map(|(_, _, placed)| *placed)
+            .ok_or_else(|| refused("no such vector"))
+    }
+}
+
+/// **The byte offset of one 256-column step of one row** inside a resident matrix: the row's
+/// group of [`INTERLEAVE_ROWS`], then the step, then the row within its group.
+#[must_use]
+pub const fn dflash_q8_step_offset(row: usize, step: usize, steps: usize) -> usize {
+    (row / INTERLEAVE_ROWS) * steps * INTERLEAVE_ROWS * DFLASH_Q8_STEP_BYTES
+        + step * INTERLEAVE_ROWS * DFLASH_Q8_STEP_BYTES
+        + (row % INTERLEAVE_ROWS) * DFLASH_Q8_STEP_BYTES
+}
+
+/// **The drafter's resident profile** (TF-P02-021): the name a load's manifest and snapshot carry
+/// so the backend reads its metadata as a [`DFlashShape`] and its weights as one [`DFlashLayout`]
+/// image, beside the mixed engine (schedule class 1) whose target it drafts for.
+pub const DFLASH_PROFILE_NAME: &str = "amd-dflash-drafter";
+pub const DFLASH_PROFILE_VERSION: u32 = 1;
+/// The profile version of a drafter with a candidate selector (TF-P02-095): the version-1 layout
+/// rule, then the selector projection and the two `BF16` host tables.
+pub const DFLASH_SELECTOR_PROFILE_VERSION: u32 = 2;
+/// The one weights tensor of a drafter manifest: the whole image.
+pub const DFLASH_IMAGE_TENSOR: &str = "dflash.image";
+/// The destination encoding the image declares: resident interleaved `Q8_0`.
+pub const DFLASH_IMAGE_ENCODING: u32 = 6;
+const SHAPE_MAGIC: &[u8; 8] = b"TFDFSH01";
+/// The metadata of a shape with a selector: version 1's fields, then the selector's rank and top k.
+const SELECTOR_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH02";
+/// The most target layers a shape may name.
+const MAX_TARGET_LAYERS: usize = 64;
+
+pub(crate) fn content_hash(
+    schema: &str,
+    version: u32,
+    bytes: &[u8],
+) -> ExecutionArtifactResult<ContentHash> {
+    Ok(ContentHash::new(
+        SchemaId::new(schema, version).map_err(|_| refused("a schema name is invalid"))?,
+        Sha256::digest(bytes).into(),
+    ))
+}
+
+/// **The drafter profile's descriptor**: its name and version, the hash of the layout rule it
+/// names (the step bytes, the interleave and the vector encoding) and its schema reference.
+pub fn dflash_profile() -> ExecutionArtifactResult<ProfileDescriptor> {
+    Ok(ProfileDescriptor {
+        name: DFLASH_PROFILE_NAME.to_owned(),
+        version: DFLASH_PROFILE_VERSION,
+        body_hash: content_hash(
+            "tentaforge-dflash-profile",
+            1,
+            b"amd-dflash-drafter/1: q8_0 interleaved 32 rows, 272-byte steps of 256 columns; f32 vectors; 256-byte alignment",
+        )?,
+        schema_ref: content_hash("tentaforge-profile-schema", 1, DFLASH_PROFILE_NAME.as_bytes())?,
+    })
+}
+
+/// **The profile a drafter of `shape` loads under**: version 1 without a selector, version 2 with
+/// one.
+pub fn dflash_profile_of(shape: &DFlashShape) -> ExecutionArtifactResult<ProfileDescriptor> {
+    dflash_profile_version(if shape.selector.is_none() {
+        DFLASH_PROFILE_VERSION
+    } else {
+        DFLASH_SELECTOR_PROFILE_VERSION
+    })
+}
+
+/// **The drafter profile of one of its two versions**, for a backend that reads the version a load
+/// declares before it has the shape.
+pub fn dflash_profile_version(version: u32) -> ExecutionArtifactResult<ProfileDescriptor> {
+    if version == DFLASH_PROFILE_VERSION {
+        return dflash_profile();
+    }
+    if version != DFLASH_SELECTOR_PROFILE_VERSION {
+        return Err(refused("an unknown drafter profile version"));
+    }
+    Ok(ProfileDescriptor {
+        name: DFLASH_PROFILE_NAME.to_owned(),
+        version: DFLASH_SELECTOR_PROFILE_VERSION,
+        body_hash: content_hash(
+            "tentaforge-dflash-profile",
+            2,
+            b"amd-dflash-drafter/2: amd-dflash-drafter/1, then the q8_0 selector projection; then bf16 predecessor and successor codebooks [vocabulary, rank], host tables past the device part",
+        )?,
+        schema_ref: content_hash("tentaforge-profile-schema", 1, DFLASH_PROFILE_NAME.as_bytes())?,
+    })
+}
+
+/// Whether a profile descriptor names the drafter profile, by name and version.
+#[must_use]
+pub fn is_dflash_profile(name: &str, version: u32) -> bool {
+    name == DFLASH_PROFILE_NAME
+        && (version == DFLASH_PROFILE_VERSION || version == DFLASH_SELECTOR_PROFILE_VERSION)
+}
+
+/// Whether a drafter profile `version` is the one a shape of this kind loads under.
+#[must_use]
+pub fn dflash_profile_fits(shape: &DFlashShape, version: u32) -> bool {
+    version
+        == if shape.selector.is_some() {
+            DFLASH_SELECTOR_PROFILE_VERSION
+        } else {
+            DFLASH_PROFILE_VERSION
+        }
+}
+
+/// **Encodes a drafter shape** as the drafter load's resident metadata: a magic, then every field
+/// little-endian, then the target layers.
+#[must_use]
+pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
+    let mut out = Vec::with_capacity(112 + 4 * shape.target_layers.len());
+    out.extend_from_slice(if shape.selector.is_some() {
+        SELECTOR_SHAPE_MAGIC
+    } else {
+        SHAPE_MAGIC
+    });
+    for value in [
+        shape.model_dim,
+        shape.hidden_dim,
+        shape.block_size,
+        shape.layers,
+        shape.heads,
+        shape.kv_heads,
+        shape.head_dim,
+        shape.conv_group,
+        shape.radius,
+    ] {
+        out.extend_from_slice(&(value as u64).to_le_bytes());
+    }
+    out.extend_from_slice(&shape.mask_token.to_le_bytes());
+    out.extend_from_slice(&shape.vocabulary.to_le_bytes());
+    out.extend_from_slice(&shape.rope_base.to_bits().to_le_bytes());
+    out.extend_from_slice(&shape.epsilon.to_bits().to_le_bytes());
+    out.extend_from_slice(&(shape.target_layers.len() as u32).to_le_bytes());
+    for layer in &shape.target_layers {
+        out.extend_from_slice(&layer.to_le_bytes());
+    }
+    if let Some(selector) = shape.selector {
+        out.extend_from_slice(&(selector.rank as u64).to_le_bytes());
+        out.extend_from_slice(&(selector.top_k as u64).to_le_bytes());
+    }
+    out
+}
+
+/// **Decodes a drafter load's metadata**, refusing anything that is not exactly one encoded shape
+/// whose layout the resident products can read.
+pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape> {
+    let malformed = || refused("the drafter metadata is malformed");
+    let mut at = 0_usize;
+    let mut take = |length: usize| -> ExecutionArtifactResult<&[u8]> {
+        let piece = bytes.get(at..at + length).ok_or_else(malformed)?;
+        at += length;
+        Ok(piece)
+    };
+    let selected = match take(8)? {
+        magic if magic == SHAPE_MAGIC => false,
+        magic if magic == SELECTOR_SHAPE_MAGIC => true,
+        _ => return Err(malformed()),
+    };
+    let mut wide = [0_usize; 9];
+    for value in &mut wide {
+        let word = u64::from_le_bytes(take(8)?.try_into().map_err(|_| malformed())?);
+        *value = usize::try_from(word).map_err(|_| malformed())?;
+    }
+    let mut word = || -> ExecutionArtifactResult<u32> {
+        Ok(u32::from_le_bytes(
+            take(4)?.try_into().map_err(|_| malformed())?,
+        ))
+    };
+    let mask_token = word()?;
+    let vocabulary = word()?;
+    let rope_base = f32::from_bits(word()?);
+    let epsilon = f32::from_bits(word()?);
+    let count = usize::try_from(word()?).map_err(|_| malformed())?;
+    if count == 0 || count > MAX_TARGET_LAYERS {
+        return Err(malformed());
+    }
+    let mut target_layers = Vec::with_capacity(count);
+    for _ in 0..count {
+        target_layers.push(word()?);
+    }
+    let selector = if selected {
+        let mut wide = || -> ExecutionArtifactResult<usize> {
+            let word = u64::from_le_bytes(take(8)?.try_into().map_err(|_| malformed())?);
+            usize::try_from(word).map_err(|_| malformed())
+        };
+        Some(DFlashSelector {
+            rank: wide()?,
+            top_k: wide()?,
+        })
+    } else {
+        None
+    };
+    if at != bytes.len() {
+        return Err(malformed());
+    }
+    let [
+        model_dim,
+        hidden_dim,
+        block_size,
+        layers,
+        heads,
+        kv_heads,
+        head_dim,
+        conv_group,
+        radius,
+    ] = wide;
+    let shape = DFlashShape {
+        model_dim,
+        hidden_dim,
+        block_size,
+        mask_token,
+        target_layers,
+        layers,
+        heads,
+        kv_heads,
+        head_dim,
+        rope_base,
+        epsilon,
+        conv_group,
+        radius,
+        vocabulary,
+        selector,
+    };
+    let sane = shape.block_size >= 2
+        && shape.block_size <= 32
+        && shape.mask_token < shape.vocabulary
+        && rope_base.is_finite()
+        && rope_base > 0.0
+        && epsilon.is_finite()
+        && epsilon > 0.0;
+    if !sane {
+        return Err(malformed());
+    }
+    DFlashLayout::of(&shape)?;
+    Ok(shape)
+}
+
+/// **A drafter load's manifest and metadata**, for `image` laid out for `shape`.
+#[derive(Clone, Debug)]
+pub struct DFlashArtifact {
+    pub manifest: ExecutionManifest,
+    pub metadata: Vec<u8>,
+}
+
+/// The binding a drafter manifest declares: the schema id, version and hash.
+#[derive(Clone, Debug)]
+pub struct DFlashBinding {
+    pub id: String,
+    pub version: u32,
+    pub hash: ContentHash,
+}
+
+/// **Builds a drafter load's manifest**: one weights span holding the image as one tensor whose
+/// ADR-0035 leaves are `leaves`, and a constants span holding the encoded shape as the resident
+/// metadata section.
+pub fn dflash_artifact(
+    shape: &DFlashShape,
+    image_length: u64,
+    leaves: Vec<ChunkDigest>,
+    snapshot_hash: ContentHash,
+    binding: &DFlashBinding,
+) -> ExecutionArtifactResult<DFlashArtifact> {
+    let layout = DFlashLayout::of(shape)?;
+    if image_length != layout.total_bytes() as u64 {
+        return Err(refused("the image is not its layout's length"));
+    }
+    let metadata = encode_dflash_shape(shape);
+    let manifest = image_manifest(&ImageManifest {
+        profile: dflash_profile_of(shape)?,
+        metadata: &metadata,
+        image_length,
+        leaves,
+        snapshot_hash,
+        binding,
+        tensor_name: DFLASH_IMAGE_TENSOR,
+        encoding: DFLASH_IMAGE_ENCODING,
+        provenance: "dflash",
+    })?;
+    Ok(DFlashArtifact { manifest, metadata })
+}
+
+/// What a single-image drafter manifest is built from: shared by every drafter kind whose weights
+/// are one tensor and whose shape is one metadata section (DFlash, MTP).
+pub(crate) struct ImageManifest<'a> {
+    pub profile: ProfileDescriptor,
+    pub metadata: &'a [u8],
+    pub image_length: u64,
+    pub leaves: Vec<ChunkDigest>,
+    pub snapshot_hash: ContentHash,
+    pub binding: &'a DFlashBinding,
+    pub tensor_name: &'a str,
+    pub encoding: u32,
+    pub provenance: &'a str,
+}
+
+/// **Builds the manifest of a one-image drafter**: a weights span holding the image as one tensor
+/// and a constants span holding the metadata as the resident metadata section. The encode at the
+/// end is the validation every reader of the manifest runs.
+pub(crate) fn image_manifest(
+    spec: &ImageManifest<'_>,
+) -> ExecutionArtifactResult<ExecutionManifest> {
+    let image_length = spec.image_length;
+    let metadata = spec.metadata;
+    let placeholder = |schema: &str, version: u32| -> ExecutionArtifactResult<ContentHash> {
+        Ok(ContentHash::new(
+            SchemaId::new(schema, version).map_err(|_| refused("a schema name is invalid"))?,
+            [0; 32],
+        ))
+    };
+    let constants_start = image_length.next_multiple_of(256);
+    let metadata_hash = content_hash("tentaforge-model-section", 1, metadata)?;
+    let manifest = ExecutionManifest {
+        profile: spec.profile.clone(),
+        model_snapshot_hash: spec.snapshot_hash.clone(),
+        binding_schema_id: spec.binding.id.clone(),
+        binding_schema_version: spec.binding.version,
+        binding_schema_hash: spec.binding.hash.clone(),
+        schedule_class: 1,
+        schedule_hash: metadata_hash.clone(),
+        spans: vec![
+            SpanDescriptor {
+                ordinal: 0,
+                kind: 0,
+                arena_offset: 0,
+                length: image_length,
+                alignment: 256,
+                hash: placeholder("tentaforge-model-span", 2)?,
+            },
+            SpanDescriptor {
+                ordinal: 1,
+                kind: 1,
+                arena_offset: constants_start,
+                length: (metadata.len() as u64).next_multiple_of(256),
+                alignment: 256,
+                hash: placeholder("tentaforge-model-span", 2)?,
+            },
+        ],
+        tensors: vec![ManifestTensorDescriptor {
+            role: 0,
+            name: spec.tensor_name.to_owned(),
+            dimensions: vec![image_length],
+            encoding: spec.encoding,
+            span: 0,
+            offset: 0,
+            length: image_length,
+            alignment: 256,
+            chunks: spec.leaves.clone(),
+            hash: placeholder("tentaforge-model-tensor", 2)?,
+            provenance: spec.provenance.to_owned(),
+        }],
+        sections: vec![SectionDescriptor {
+            kind: 1,
+            span: 1,
+            offset: 0,
+            length: metadata.len() as u64,
+            alignment: 8,
+            hash: metadata_hash,
+        }],
+        regions: vec![RegionDescriptor {
+            ordinal: 0,
+            kind: 0,
+            section_start: 0,
+            section_count: 1,
+            state_role: 1,
+            hash: spec.snapshot_hash.clone(),
+        }],
+    }
+    .with_derived_hashes()?;
+    manifest.encode()?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod dflash_layout_tests {
+    use super::*;
+
+    fn mirai() -> DFlashShape {
+        DFlashShape {
+            model_dim: 5120,
+            hidden_dim: 17408,
+            block_size: 16,
+            mask_token: 248_070,
+            target_layers: vec![5, 19, 33, 47, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: None,
+        }
+    }
+
+    fn inco() -> DFlashShape {
+        DFlashShape {
+            block_size: 8,
+            selector: Some(DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            ..mirai()
+        }
+    }
+
+    /// **The version-1 bytes of Mirai's shape are unchanged** (TF-P02-095), byte for byte against
+    /// the SHA-256 of the encoding computed independently (Python `struct.pack`), and its layout has
+    /// no host part.
+    #[test]
+    fn a_shape_without_a_selector_keeps_its_version_one_bytes() {
+        let bytes = encode_dflash_shape(&mirai());
+        assert_eq!(&bytes[..8], b"TFDFSH01");
+        assert_eq!(bytes.len(), 8 + 9 * 8 + 5 * 4 + 5 * 4);
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "30a310c69a3c514a18ad7f8a53c99adb2f81f471c2a570521c8961567cd34044"
+        );
+        let layout = DFlashLayout::of(&mirai()).expect("a layout");
+        assert_eq!(layout.device_bytes(), layout.total_bytes());
+        assert!(layout.tables().is_empty());
+        assert_eq!(
+            dflash_profile_of(&mirai()).expect("v1"),
+            dflash_profile().expect("v1")
+        );
+    }
+
+    /// **A selector shape round-trips as version 2** and lays its codebooks past the card's part.
+    #[test]
+    fn a_selector_shape_round_trips_and_keeps_its_tables_on_the_host() {
+        let shape = inco();
+        let bytes = encode_dflash_shape(&shape);
+        assert_eq!(&bytes[..8], b"TFDFSH02");
+        assert_eq!(decode_dflash_shape(&bytes).expect("decoded"), shape);
+        assert!(decode_dflash_shape(&bytes[..bytes.len() - 8]).is_err());
+        let layout = DFlashLayout::of(&shape).expect("a layout");
+        let projection = layout
+            .placed_matrix(DFlashMatrix::SelectorProjection, 0)
+            .expect("the projection");
+        assert!(projection.offset + projection.bytes() <= layout.device_bytes());
+        let first = layout
+            .placed_table(DFlashTable::PredecessorCodebook)
+            .expect("a table");
+        let second = layout
+            .placed_table(DFlashTable::SuccessorCodebook)
+            .expect("a table");
+        assert_eq!(first.offset, layout.device_bytes());
+        assert_eq!(first.bytes(), 248_320 * 256 * 2);
+        assert_eq!(second.offset, first.offset + first.bytes());
+        assert_eq!(layout.total_bytes(), second.offset + second.bytes());
+        assert!(dflash_profile_fits(&shape, DFLASH_SELECTOR_PROFILE_VERSION));
+        assert!(!dflash_profile_fits(
+            &mirai(),
+            DFLASH_SELECTOR_PROFILE_VERSION
+        ));
+        let mut odd = shape;
+        odd.selector = Some(DFlashSelector {
+            rank: 100,
+            top_k: 16,
+        });
+        assert!(DFlashLayout::of(&odd).is_err());
+    }
+
+    #[test]
+    fn every_tensor_is_aligned_and_none_overlaps() {
+        let layout = DFlashLayout::of(&mirai()).expect("a layout");
+        let mut spans: Vec<(usize, usize)> = layout
+            .matrices()
+            .iter()
+            .map(|(_, _, m)| (m.offset, m.offset + m.bytes()))
+            .chain(
+                layout
+                    .vectors()
+                    .iter()
+                    .map(|(_, _, v)| (v.offset, v.offset + v.elements * 4)),
+            )
+            .collect();
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "{pair:?} overlap");
+        }
+        assert!(spans.iter().all(|(start, _)| start % DFLASH_ALIGNMENT == 0));
+        assert!(spans.last().expect("tensors").1 <= layout.total_bytes());
+        // 5 context column blocks, 10 context key/value matrices and 9 matrices a layer.
+        assert_eq!(layout.matrices().len(), 5 + 10 + 5 * 9);
+        // Each Q8_0 element is 272/256 bytes: about 1.97 GB for the published drafter.
+        assert!(layout.total_bytes() > 1_900_000_000 && layout.total_bytes() < 2_100_000_000);
+    }
+
+    #[test]
+    fn a_shape_the_products_cannot_read_is_refused() {
+        let mut shape = mirai();
+        shape.hidden_dim = 17_400;
+        assert!(DFlashLayout::of(&shape).is_err());
+    }
+
+    #[test]
+    fn a_shape_round_trips_and_a_damaged_one_is_refused() {
+        let shape = mirai();
+        let bytes = encode_dflash_shape(&shape);
+        assert_eq!(decode_dflash_shape(&bytes).expect("decoded"), shape);
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(decode_dflash_shape(&longer).is_err());
+        assert!(decode_dflash_shape(&bytes[..bytes.len() - 1]).is_err());
+        let mut masked = shape.clone();
+        masked.mask_token = masked.vocabulary;
+        assert!(decode_dflash_shape(&encode_dflash_shape(&masked)).is_err());
+    }
+
+    #[test]
+    fn a_drafter_manifest_encodes_and_decodes_whole() {
+        let shape = mirai();
+        let length = DFlashLayout::of(&shape).expect("layout").total_bytes() as u64;
+        let leaves = vec![[7_u8; 32]; crate::chunk_count(length).expect("count")];
+        let hash = |value: u8| {
+            ContentHash::new(
+                SchemaId::new("tentaforge-model-snapshot", 1).expect("id"),
+                [value; 32],
+            )
+        };
+        let artifact = dflash_artifact(
+            &shape,
+            length,
+            leaves,
+            hash(1),
+            &DFlashBinding {
+                id: "draft-v1".to_owned(),
+                version: 1,
+                hash: hash(2),
+            },
+        )
+        .expect("an artifact");
+        let bytes = artifact.manifest.encode().expect("encoded");
+        let decoded = ExecutionManifest::decode(&bytes).expect("decoded");
+        assert_eq!(decoded, artifact.manifest);
+        assert!(is_dflash_profile(
+            &decoded.profile.name,
+            decoded.profile.version
+        ));
+        assert_eq!(
+            decode_dflash_shape(&artifact.metadata).expect("shape"),
+            shape
+        );
+        assert!(
+            dflash_artifact(
+                &shape,
+                length - 256,
+                Vec::new(),
+                hash(1),
+                &DFlashBinding {
+                    id: "draft-v1".to_owned(),
+                    version: 1,
+                    hash: hash(2),
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_step_offset_is_the_interleaved_one() {
+        // Row 33 of a two-step matrix: group 1, then step 1, then row 1 of the group.
+        assert_eq!(
+            dflash_q8_step_offset(33, 1, 2),
+            2 * 32 * 272 + 32 * 272 + 272
+        );
+    }
+}

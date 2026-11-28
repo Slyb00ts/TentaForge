@@ -1,0 +1,627 @@
+// =============================================================================
+// File: slots.rs
+// Description: How many requests a server holds in flight at once, derived from the memory its
+//              model's placement reports describe rather than from an operator's number
+//              (TF-P02-026, dynamic pool phase 1): the largest slot count whose fitted pool still
+//              holds a reference request for every slot, up to an internal ceiling.
+// Example: let fit = slots::fit_slots(ceiling, stop, reference, |slots| pool_at(slots))?;
+// =============================================================================
+
+//! **A slot is not free, so its count is a memory decision.** Each slot a model is cut for costs
+//! card memory before it holds one block of cache: a block-table region, its rows of the decode and
+//! verify buffers, a drafter's ring, and on a hybrid model its recurrent state and verify shadow
+//! (about 300 MiB on one card for Qwen 3.8 27B, the price of some 300 cache blocks). The pool and
+//! the slots share one card, so more slots is less pool. The rule here picks the largest count
+//! `S` whose pool — fitted to what the card has once the weights, the working set of `S` slots and
+//! the drafter of `S` slots are on it — still holds `S` reference requests
+//! ([`reference_blocks`]): concurrency is what the card can serve, not an operator's guess.
+//!
+//! **The ceiling is internal and never an option** ([`SLOT_CEILING`]): 128, the deployment's own
+//! bound on concurrent requests, which every pass the serving shapes over that many requests holds
+//! (TF-P02-026, 128 clients). vLLM's `max_num_seqs` is the same kind of bound.
+//!
+//! **What the count no longer fixes.** A request's window is not the pool divided by the slots: the
+//! pool is shared, a request may hold as much of it as the window allows, and one that cannot be
+//! promised its blocks now waits for them instead of being refused (`tools/tenta`'s serve round).
+
+use std::io;
+
+/// **The most requests a server holds in flight at once, whatever its memory** (TF-P02-026).
+///
+/// One hundred and twenty-eight (TF-P02-026, 128 clients; it was sixty-four, the verify word's
+/// rows a call). Every pass the serving shapes over that many live requests holds them: a plain
+/// batched step carries one row a request and the AMD engines step up to `BATCH_TILE` (256) seats
+/// in one dispatch, and a verify round is cut into [`crate::execute::VERIFY_ROUND_CALLS`] calls of
+/// at most `tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS` rows
+/// ([`crate::execute::SPECULATION_ROUND_MOST_ROWS`]), with every request's share of the round
+/// shaped so that its runs fit them — a request drafts nothing beside sixty-three others. It is
+/// the deployment's hard bound on concurrent requests too (`tools/tenta`'s
+/// `MAX_SEATS_THIS_DEPLOYMENT_ALLOWS`), and not an operator setting: the memory decides below it.
+pub const SLOT_CEILING: usize = 128;
+
+const _: () = assert!(
+    SLOT_CEILING <= crate::execute::SPECULATION_ROUND_MOST_ROWS
+        && crate::execute::SPECULATION_PASS_MOST_ROWS as u64
+            == tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS
+);
+
+/// **Why the slot count stopped where it did**, as the start-up line names it.
+///
+/// **Used only for a backend that declares ABI 41 group 38 `SeatLifecycle` absent** (ADR-0067): a
+/// backend that hands seats out on demand has no count to derive, and a request waits for memory,
+/// not for a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotStop {
+    /// One more slot and the pool would not hold a reference request for every slot.
+    Memory,
+    /// [`SLOT_CEILING`].
+    Ceiling,
+    /// The model's tensor group compresses its exchange, which it does for passes of at most
+    /// [`crate::execute::COMPRESSED_EXCHANGE_PASS_ROWS`] rows: more slots would form wider passes,
+    /// whose exchange is not compressed, and a request's tokens would depend on its neighbours.
+    CompressedExchange,
+    /// The backend answered no working set for one more slot.
+    ModelLimit,
+    /// **The drafter's room** (ADR-0057): one more slot and the drafter's own plan, which is cut for
+    /// the count chosen, would find no room beside the target on its card, and the server would
+    /// serve without it.
+    DrafterRoom,
+    /// **The drafter's room, kept by the operator** (TF-P02-132): as [`Self::DrafterRoom`], where
+    /// keeping the drafter leaves fewer than half the slots the memory serves without it, which by
+    /// default yields to concurrency, and the operator wrote `--drafter on`.
+    DrafterForced,
+    /// **A pool the operator declared** (`--kv-positions`), which the slots' windows together must
+    /// address: the count is raised to cover it ([`SlotFit::covering`]), and requests past what the
+    /// pool holds wait for its blocks.
+    DeclaredPool,
+}
+
+impl SlotStop {
+    /// The word on the start-up line.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Ceiling => "internal-ceiling",
+            Self::CompressedExchange => "compressed-exchange",
+            Self::ModelLimit => "model-limit",
+            Self::DrafterRoom => "drafter-room",
+            Self::DrafterForced => "drafter-forced",
+            Self::DeclaredPool => "declared-pool",
+        }
+    }
+}
+
+/// **The slot count a server derived, and why it stopped there.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotFit {
+    /// How many requests the server holds in flight at once.
+    pub slots: usize,
+    /// Why not one more.
+    pub stop: SlotStop,
+    /// The pool blocks predicted beside `slots` slots.
+    pub pool_blocks: u64,
+    /// The pool blocks predicted beside one slot.
+    pub pool_blocks_at_one: u64,
+    /// The blocks one reference request is promised ([`reference_blocks`]).
+    pub reference_blocks: u64,
+    /// The blocks one request at the whole declared window is promised, which the pool holds too.
+    pub window_blocks: u64,
+    /// The ceiling the search ran under: [`SLOT_CEILING`], or the compressed exchange's width.
+    pub ceiling: usize,
+    /// **Whether the card's pool holds them at the whole declared window**: a reference request a
+    /// slot and one request at the whole window, at `slots`. False on a card too small for one
+    /// whole window beside one slot, which keeps the host allowance it always had and serves the
+    /// window its pool leaves.
+    pub holds: bool,
+}
+
+impl SlotFit {
+    /// **The same fit, with at least as many slots as a declared pool of `pool_blocks` needs for
+    /// every block to lie in some slot's window of `window_blocks`** (the backend cuts no pool
+    /// larger than the slots' windows together), at most `ceiling`.
+    #[must_use]
+    pub fn covering(mut self, pool_blocks: u64, window_blocks: u64) -> Self {
+        let needed = usize::try_from(pool_blocks.div_ceil(window_blocks.max(1)))
+            .unwrap_or(usize::MAX)
+            .min(self.ceiling);
+        if needed > self.slots {
+            self.slots = needed;
+            self.stop = SlotStop::DeclaredPool;
+            self.pool_blocks = pool_blocks;
+        }
+        self
+    }
+
+    /// **The start-up line**: `tenta serve slots=N stopped=<why> ...`, with the figures the count
+    /// was derived from.
+    #[must_use]
+    pub fn line(&self, model: &str) -> String {
+        format!(
+            "tenta serve slots={} stopped={} ceiling={} reference_blocks={} window_blocks={} \
+             predicted_pool_blocks={} predicted_pool_blocks_at_one_slot={} on_card={} \
+             model={model}",
+            self.slots,
+            self.stop.name(),
+            self.ceiling,
+            self.reference_blocks,
+            self.window_blocks,
+            self.pool_blocks,
+            self.pool_blocks_at_one,
+            self.holds,
+        )
+    }
+}
+
+/// The grid unit a reference request's prompt is sized in: a pass wider than it is cut at the
+/// grid to what the pool offers (ABI 34 in-pass snapshots), so no slot has to hold a whole wide
+/// pass and the slot count does not fall with the pass width.
+pub const REFERENCE_CHUNK: usize = 256;
+
+/// **The blocks one reference request is promised**: a prompt of one prefill chunk, an answer of
+/// the server's output ceiling and the padding admission charges (`execute.rs::promise_for`
+/// promises `prompt + max_tokens + 1` and at least `prompt + padding`) — at most the declared
+/// window, because a fitted pool is never cut past every slot's whole window
+/// (`WindowShape::fitted_pool_positions`) — in whole blocks. A server whose window is shorter than
+/// a reference request is sized for its window.
+///
+/// **`padding_cap` is the backend's choice of how much padding a slot is counted for**
+/// (`tenta`'s `backend::reference_padding_cap`): a chunk (the prompt) above [`REFERENCE_CHUNK`] that
+/// is a multiple of it is counted as [`REFERENCE_CHUNK`], and a padding above `padding_cap` that is
+/// a multiple of [`REFERENCE_CHUNK`] is counted as `padding_cap`. With `padding_cap` =
+/// [`REFERENCE_CHUNK`] this is the rule the derivation has always had; `usize::MAX` counts the
+/// whole padding, which is what admission promises a backend whose snapshot store does not
+/// snapshot inside a pass (`execute.rs::promised_padding`): the AMD pair, whose drafter rings had
+/// shrunk the pool to 3,973 blocks beside 79 slots derived for 49-block requests, while admission
+/// promised each 128-160 (one or two of 32 clients waited 13 s for blocks).
+#[must_use]
+pub const fn reference_blocks(
+    window: usize,
+    max_output_tokens: usize,
+    prefill_chunk: usize,
+    padding: usize,
+    block_positions: usize,
+    padding_cap: usize,
+) -> u64 {
+    let prefill_chunk =
+        if prefill_chunk > REFERENCE_CHUNK && prefill_chunk.is_multiple_of(REFERENCE_CHUNK) {
+            REFERENCE_CHUNK
+        } else {
+            prefill_chunk
+        };
+    let padding = if padding > padding_cap && padding.is_multiple_of(REFERENCE_CHUNK) {
+        padding_cap
+    } else {
+        padding
+    };
+    let request = prefill_chunk
+        .saturating_add(max_output_tokens)
+        .saturating_add(1)
+        .saturating_add(padding);
+    let request = if request < window { request } else { window };
+    let block = if block_positions == 0 {
+        1
+    } else {
+        block_positions
+    };
+    request.div_ceil(block) as u64
+}
+
+/// **The positions the pool keeps for one long request beside the slots** (owner decision of
+/// 2026-11-01): the slot count reserves room for one request of this many positions, not for one at
+/// the whole declared window (262,144 on a Qwen 3.8 default), which cost a 24 GB card about five
+/// slots. A request longer than the reserve is promised its blocks when the pool has them and waits
+/// at the head of its queue until then (ADR-0055), instead of having room held for it.
+pub const WHOLE_WINDOW_RESERVE_POSITIONS: usize = 16_384;
+
+/// The reserve in blocks of `block_positions` positions, at most the whole window's `window_blocks`.
+#[must_use]
+pub fn reserve_blocks(block_positions: usize, window_blocks: u64) -> u64 {
+    (WHOLE_WINDOW_RESERVE_POSITIONS.div_ceil(block_positions.max(1)) as u64).min(window_blocks)
+}
+
+/// **The largest slot count in `1..=ceiling` whose pool holds a reference request a slot.**
+///
+/// `pool_at(s)` answers the blocks the pool would hold beside `s` slots — the card less the
+/// weights, the working set the backend reports for `s` slots and the drafter of `s` slots — or
+/// `None` where the backend answers no working set for `s` slots. The pool must also still hold one
+/// request of `reserve_blocks` ([`reserve_blocks`]: [`WHOLE_WINDOW_RESERVE_POSITIONS`], at most the
+/// whole declared window `window_blocks`), so deriving more slots never takes away a long request
+/// the pool held up to that length: on the pair at 262,144 positions a slot costs some 770 blocks,
+/// and the thirty-four slots the reference requests alone allow would leave no room for one such
+/// request. A request past the reserve waits for blocks rather than being refused.
+/// The pool shrinks
+/// as slots grow,
+/// so the search is a bisection over a predicate that holds up to some count and fails past it;
+/// one slot is always the answer when nothing larger holds, because a server holds at least one
+/// request (a pool too small for even that is the served-window rule's refusal, unchanged).
+/// `at_ceiling` names why the ceiling binds when it does.
+///
+/// # Errors
+///
+/// What `pool_at` refuses other than an unanswered count, and a ceiling of zero.
+///
+/// **Only for a backend that declares ABI 41 group 38 `SeatLifecycle` absent** (ADR-0067): every
+/// seat of such a backend is provisioned at load, so the count is a memory decision made here. A
+/// backend that hands seats out on demand never calls it.
+pub fn fit_slots(
+    ceiling: usize,
+    at_ceiling: SlotStop,
+    reference_blocks: u64,
+    window_blocks: u64,
+    reserve_blocks: u64,
+    mut pool_at: impl FnMut(usize) -> io::Result<Option<u64>>,
+) -> io::Result<SlotFit> {
+    if ceiling == 0 {
+        return Err(io::Error::other("a slot ceiling of none"));
+    }
+    let at_one = pool_at(1)?
+        .ok_or_else(|| io::Error::other("the backend answered no working set for one slot"))?;
+    // **One request at the whole window, or at what one slot's pool holds of it**: a card that
+    // cannot hold the declared window even beside one slot serves the narrower window its pool
+    // leaves (the served-window rule), and the slots are counted against that window, not refused
+    // down to one (review M1)
+    let whole = window_blocks.min(reserve_blocks).min(at_one);
+    let holds = |slots: usize, pool: u64| {
+        pool >= (slots as u64).saturating_mul(reference_blocks).max(whole)
+    };
+    let mut fit = SlotFit {
+        slots: 1,
+        stop: SlotStop::Memory,
+        pool_blocks: at_one,
+        pool_blocks_at_one: at_one,
+        reference_blocks,
+        window_blocks,
+        ceiling,
+        holds: false,
+    };
+    if !holds(1, at_one) {
+        if ceiling == 1 {
+            fit.stop = at_ceiling;
+        }
+        return Ok(fit);
+    }
+    fit.holds = at_one >= window_blocks;
+    // `good` holds; everything past `bad` fails; `stop` is why `bad` fails.
+    let mut good = 1;
+    let mut bad = ceiling + 1;
+    let mut stop = at_ceiling;
+    while bad - good > 1 {
+        let probe = good + (bad - good) / 2;
+        match pool_at(probe)? {
+            Some(pool) if holds(probe, pool) => {
+                good = probe;
+                fit.pool_blocks = pool;
+            }
+            Some(_) => {
+                bad = probe;
+                stop = SlotStop::Memory;
+            }
+            None => {
+                bad = probe;
+                stop = SlotStop::ModelLimit;
+            }
+        }
+    }
+    fit.slots = good;
+    fit.stop = stop;
+    Ok(fit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        REFERENCE_CHUNK, SLOT_CEILING, SlotStop, fit_slots, reference_blocks, reserve_blocks,
+    };
+
+    /// A card of `room` blocks where each slot costs `per_slot` blocks of working set.
+    fn card(room: u64, per_slot: u64) -> impl FnMut(usize) -> std::io::Result<Option<u64>> {
+        move |slots| Ok(Some(room.saturating_sub(per_slot * slots as u64)))
+    }
+
+    /// **The count is the largest whose pool holds a reference request a slot**: on a card of
+    /// 32,000 block-equivalents where a slot costs 300 and a request 272, fifty-five slots (55 ×
+    /// 572 = 31,460) and not fifty-six. **Mutation caught:** a search that stops at the first
+    /// failing probe, or that compares the pool with one request rather than one a slot.
+    #[test]
+    fn the_slots_are_the_largest_count_the_pool_serves() {
+        let fit = fit_slots(
+            SLOT_CEILING,
+            SlotStop::Ceiling,
+            272,
+            0,
+            0,
+            card(32_000, 300),
+        )
+        .unwrap();
+        assert_eq!(fit.slots, 55);
+        assert_eq!(fit.stop, SlotStop::Memory);
+        assert_eq!(fit.pool_blocks, 32_000 - 55 * 300);
+        assert_eq!(fit.pool_blocks_at_one, 32_000 - 300);
+        for slots in 1..=SLOT_CEILING {
+            let pool = 32_000_u64.saturating_sub(300 * slots as u64);
+            assert_eq!(pool >= slots as u64 * 272, slots <= 55, "{slots}");
+        }
+    }
+
+    /// **A model whose slots cost nothing stops at the ceiling, and a tight card at one slot.**
+    #[test]
+    fn a_free_slot_stops_at_the_ceiling_and_a_full_card_at_one() {
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 100, 0, 0, card(1 << 20, 1)).unwrap();
+        assert_eq!((fit.slots, fit.stop), (SLOT_CEILING, SlotStop::Ceiling));
+        let fit = fit_slots(
+            32,
+            SlotStop::CompressedExchange,
+            100,
+            0,
+            0,
+            card(1 << 20, 1),
+        )
+        .unwrap();
+        assert_eq!((fit.slots, fit.stop), (32, SlotStop::CompressedExchange));
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 100, 0, 0, card(150, 10)).unwrap();
+        assert_eq!((fit.slots, fit.stop), (1, SlotStop::Memory));
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 100, 0, 0, card(50, 10)).unwrap();
+        assert_eq!(
+            (fit.slots, fit.stop),
+            (1, SlotStop::Memory),
+            "a pool short of one request"
+        );
+    }
+
+    /// **The pool still holds one request at the whole window**: the pair at 262,144 positions,
+    /// 35,396 blocks at one slot and 772 a slot more, keeps 16,401 blocks for one whole-window
+    /// request, which is 25 slots, not the 34 the reference requests alone would give.
+    /// **Mutation caught:** the whole window left out of the predicate.
+    #[test]
+    fn the_pool_keeps_one_whole_window_request() {
+        let card = |slots: usize| Ok(Some(35_396_u64.saturating_sub(772 * (slots as u64 - 1))));
+        let short = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 289, 0, 0, card).unwrap();
+        assert_eq!(short.slots, 34);
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 289, 16_401, 16_401, card).unwrap();
+        assert_eq!((fit.slots, fit.stop), (25, SlotStop::Memory));
+        assert!(
+            fit.pool_blocks >= 16_401 && 35_396 - 772 * 25 < 16_401,
+            "{fit:?}"
+        );
+    }
+
+    /// **A 24 GB card keeps room for 16,384 positions, not the whole default window**: 3,300 blocks at
+    /// one slot, 137 a slot more (a 27B seat: its recurrent state and its share of the pool), 49
+    /// blocks a reference request, a window of 1,750 blocks. Held to the whole window the pool fits
+    /// 12 slots; held to the 1,024 blocks of 16,384 positions, 17.
+    /// **Mutation caught:** the reserve ignored (the whole window used again).
+    #[test]
+    fn a_24_gb_card_reserves_16k_positions_not_the_whole_window() {
+        let card = |slots: usize| Ok(Some(3_300_u64.saturating_sub(137 * (slots as u64 - 1))));
+        assert_eq!(reserve_blocks(16, 16_384), 1_024);
+        assert_eq!(reserve_blocks(16, 100), 100, "never past the window");
+        let old = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 49, 1_750, 1_750, card).unwrap();
+        let new = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 49, 1_750, 1_024, card).unwrap();
+        assert_eq!((old.slots, new.slots), (12, 17), "{old:?} {new:?}");
+        assert!(
+            new.pool_blocks >= 1_024 && 3_300 - 137 * 17 < 1_024 + 137,
+            "{new:?}"
+        );
+    }
+
+    /// **A declared pool the derived slots' windows cannot all address raises the count**: 512
+    /// blocks over windows of 184 needs three slots, though two reference requests are all it holds.
+    #[test]
+    fn a_declared_pool_is_covered_by_the_slots_windows() {
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 184, 184, 184, |_| {
+            Ok(Some(512))
+        })
+        .unwrap();
+        assert_eq!(fit.slots, 2);
+        let covered = fit.covering(512, 184);
+        assert_eq!((covered.slots, covered.stop), (3, SlotStop::DeclaredPool));
+        assert_eq!(
+            fit.covering(300, 184).slots,
+            2,
+            "a pool two windows address keeps the fit"
+        );
+        assert_eq!(
+            fit.covering(1 << 20, 1).slots,
+            SLOT_CEILING,
+            "never past the ceiling"
+        );
+    }
+
+    /// **The start line names the figures the count was derived from.**
+    #[test]
+    fn the_start_line_names_the_fits_figures() {
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 97, 128, 128, |slots| {
+            Ok(Some(
+                (774 + 163 * 9_u64.saturating_sub(slots as u64)).min(1_038),
+            ))
+        })
+        .unwrap();
+        assert_eq!((fit.slots, fit.pool_blocks), (8, 937));
+        assert_eq!(
+            fit.line("q"),
+            "tenta serve slots=8 stopped=memory ceiling=128 reference_blocks=97 window_blocks=128 \
+             predicted_pool_blocks=937 predicted_pool_blocks_at_one_slot=1038 on_card=true model=q"
+        );
+    }
+
+    /// **A count the backend answers no working set for is the model's limit.**
+    #[test]
+    fn an_unanswered_count_is_the_model_limit() {
+        let fit = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 10, 0, 0, |slots| {
+            Ok((slots <= 12).then_some(1_000_000))
+        })
+        .unwrap();
+        assert_eq!((fit.slots, fit.stop), (12, SlotStop::ModelLimit));
+        assert!(fit_slots(SLOT_CEILING, SlotStop::Ceiling, 10, 0, 0, |_| Ok(None)).is_err());
+        assert!(fit_slots(0, SlotStop::Ceiling, 10, 0, 0, card(1, 1)).is_err());
+    }
+
+    /// The rule the derivation had before the AMD change, kept here as the reference the unchanged
+    /// backends are held to (the code `reference_blocks` had before the AMD change).
+    fn the_rule_before(
+        window: usize,
+        max_output_tokens: usize,
+        prefill_chunk: usize,
+        padding: usize,
+        block_positions: usize,
+    ) -> u64 {
+        let chunk = if prefill_chunk > 256 && prefill_chunk.is_multiple_of(256) {
+            256
+        } else {
+            prefill_chunk
+        };
+        let padding = if padding > 256 && padding.is_multiple_of(256) {
+            256
+        } else {
+            padding
+        };
+        let request = (chunk + max_output_tokens + 1 + padding).min(window);
+        request.div_ceil(block_positions.max(1)) as u64
+    }
+
+    /// **A reference request is one chunk of prompt, the output ceiling and the padding, at most
+    /// the window**, in whole blocks.
+    #[test]
+    fn a_reference_request_is_a_chunk_and_the_output_ceiling() {
+        // 256 + 4096 + 1 positions and 256 of padding: 4,609 positions, 289 blocks of sixteen
+        assert_eq!(
+            reference_blocks(262_144, 4_096, 256, 256, 16, REFERENCE_CHUNK),
+            289
+        );
+        // a window shorter than that: the window, which is all a fitted pool cuts a slot
+        assert_eq!(
+            reference_blocks(2_944, 4_096, 256, 256, 16, REFERENCE_CHUNK),
+            2_944 / 16
+        );
+        assert_eq!(
+            reference_blocks(8_192, 4_096, 2_048, 2_048, 16, REFERENCE_CHUNK),
+            289
+        );
+        // a wide pass is sized by its grid: the slot count of a 1,024-row pass equals the 256 one
+        assert_eq!(
+            reference_blocks(262_144, 4_096, 1_024, 1_024, 16, REFERENCE_CHUNK),
+            reference_blocks(262_144, 4_096, 256, 256, 16, REFERENCE_CHUNK)
+        );
+    }
+
+    /// **Every backend but the AMD pair keeps the derivation it had** (CPU, Apple GPU, NVIDIA with
+    /// its grid of 256: all `padding_cap = REFERENCE_CHUNK`): the function is equal to the previous
+    /// rule on every combination of windows, output ceilings, chunks and paddings these servers run,
+    /// the CPU's 256 chunk, the Apple 512-row pass, the NVIDIA 1,024-row pass and the AMD 2,048
+    /// chunk included. **Mutation caught:** any change of the capped rule.
+    #[test]
+    fn the_other_backends_derive_exactly_as_before() {
+        for window in [2_048, 2_944, 8_192, 16_384, 65_536, 262_144] {
+            for output in [128, 256, 1_024, 4_096] {
+                for chunk in [128, 256, 512, 1_024, 2_048] {
+                    for padding in [0, 16, 128, 256, 512, 1_024, 2_048, 2_000] {
+                        for block in [16, 128] {
+                            assert_eq!(
+                                reference_blocks(
+                                    window,
+                                    output,
+                                    chunk,
+                                    padding,
+                                    block,
+                                    REFERENCE_CHUNK
+                                ),
+                                the_rule_before(window, output, chunk, padding, block),
+                                "{window} {output} {chunk} {padding} {block}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// **The AMD pair counts the padding admission promises** (`padding_cap = usize::MAX`): a
+    /// 2,048-token padding makes the reference request 256 + 256 + 1 + 2,048 positions, 161 blocks
+    /// where the window allows it and the window (128 blocks at 2,048 positions) where it does not,
+    /// against the 49 blocks the cap derived. The result is equal, for every input, to the
+    /// derivation of the build that measured it (`86fef0237`: the chunk capped at 256, the padding
+    /// whole). **Mutation caught:** capping the AMD padding, or capping its chunk differently.
+    #[test]
+    fn the_amd_pair_counts_the_whole_padding() {
+        assert_eq!(
+            reference_blocks(2_048, 256, 2_048, 2_048, 16, usize::MAX),
+            128
+        );
+        assert_eq!(
+            reference_blocks(8_192, 256, 2_048, 2_048, 16, usize::MAX),
+            161
+        );
+        assert_eq!(
+            reference_blocks(8_192, 256, 2_048, 2_048, 16, REFERENCE_CHUNK),
+            49
+        );
+        for window in [2_048, 8_192, 16_384, 262_144] {
+            for output in [256, 4_096] {
+                for chunk in [256_usize, 2_048] {
+                    for padding in [256, 2_048, 2_000] {
+                        let chunk_counted = if chunk > 256 && chunk.is_multiple_of(256) {
+                            256
+                        } else {
+                            chunk
+                        };
+                        let request: usize = chunk_counted + output + 1 + padding;
+                        let whole = request.min(window).div_ceil(16) as u64;
+                        assert_eq!(
+                            reference_blocks(window, output, chunk, padding, 16, usize::MAX),
+                            whole,
+                            "{window} {output} {chunk} {padding}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// **The slot count of the AMD pair with the DFlash 2 drafter keeps every measured client
+    /// count seated, and its pool promises them all** (the measured start lines, 2026-11-06): the
+    /// memory-fitted pool is 3,973 blocks at 79 slots and loses a drafter ring of 354 blocks a
+    /// slot (94.37 MB over 266,326 B), and a fitted pool is never cut past every slot's whole
+    /// window. The 49-block reference derived 79 slots and a pool that promises 31 requests of the
+    /// window; the real promise derives fewer slots, at least the 58 the previous binary ran, each
+    /// with its blocks, so 8, 16 and 32 clients are all promised at once.
+    #[test]
+    fn the_amd_pair_slot_count_is_derived_for_the_promised_request() {
+        let window_blocks = 128_u64;
+        let pool_at = |slots: usize| -> std::io::Result<Option<u64>> {
+            let memory = (3_973_i64 + 354 * (79 - slots as i64)).max(0) as u64;
+            Ok(Some(memory.min(slots as u64 * window_blocks)))
+        };
+        let derive = |reference: u64| {
+            fit_slots(
+                SLOT_CEILING,
+                SlotStop::Ceiling,
+                reference,
+                window_blocks,
+                reserve_blocks(16, window_blocks),
+                pool_at,
+            )
+            .unwrap()
+        };
+        let capped = derive(reference_blocks(
+            2_048,
+            256,
+            2_048,
+            2_048,
+            16,
+            REFERENCE_CHUNK,
+        ));
+        assert_eq!(capped.slots, 79, "the cap's derivation");
+        assert!(
+            capped.pool_blocks / window_blocks < 32,
+            "and its pool promises fewer than 32 requests of the window"
+        );
+        let fixed = derive(reference_blocks(2_048, 256, 2_048, 2_048, 16, usize::MAX));
+        assert!((58..=70).contains(&fixed.slots), "{}", fixed.slots);
+        assert!(fixed.pool_blocks >= fixed.slots as u64 * window_blocks);
+        for clients in [8_u64, 16, 32] {
+            assert!(fixed.slots as u64 >= clients);
+            assert!(fixed.pool_blocks >= clients * window_blocks, "{clients}");
+        }
+    }
+}

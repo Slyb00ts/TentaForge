@@ -1,0 +1,1621 @@
+// =============================================================================
+// File: placement.rs
+// Description: What the Metal device is, for placement, before anything is placed on it
+//              (ADR-0039, ABI 14 group 18): one tier of unified memory, from the device and the
+//              kernel — and a refusal for the two figures only a model engine could give.
+// Example: let report = placement::report(&figures)?;
+// =============================================================================
+
+//! **One tier, because there is one memory.** An Apple GPU reads the same memory the CPU does;
+//! a report of two tiers would describe a bus that is not there. ADR-0039 lets a unified backend
+//! say exactly this — one tier, host figures zero.
+//!
+//! **Every figure is the device's or the kernel's.**
+//!
+//! | figure | source |
+//! | --- | --- |
+//! | `device_total` | `recommendedMaxWorkingSetSize` of the `MTLDevice`: the working set Metal recommends for this device, and the total `alloc` enforces |
+//! | `device_free` | the device's baseline less everything its ledger has backed or promised now (ADR-0069 step 2a): the baseline is what the device could give at the first asking in the process (the stricter of `device_total` less `currentAllocatedSize` and the operating system's reclaimable room), with the kernel's free target added and never past `device_total`; it moves by exactly what the backend holds |
+//! | `allocation_granule`, `alignment` | the page the kernel maps memory in (`getpagesize`): `alloc` makes every buffer whole pages, and Metal charges a whole-page buffer exactly its length |
+//! | `driver_headroom` | `vm.vm_page_free_target` pages: the free memory the kernel keeps for itself |
+//! | `block_positions` | [`METAL_BLOCK_POSITIONS`]: the block the Metal engine pages its fp16 cache in |
+//! | `prefill_chunk_positions` (ABI 19) | [`METAL_PROMPT_PASS`]: the longest prompt pass the engine runs in one command buffer |
+//!
+//! **What `device_free` does not see.** It is a baseline moved by the device's ledger alone, so that it counts
+//! exactly what is placed on the device: memory another process takes or gives back after the baseline does not move
+//! it (a figure that moved with every other process could not show what the backend holds, and a Metal buffer just
+//! made has touched no page, so the kernel's counters do not show it yet). What another process takes is seen where
+//! it matters: every admission reads the device's live room at its own decision and refuses by name past it.
+//!
+//! **What a pool block costs** is answered in fp16/fp16 and fp8-e4m3/fp8-e4m3 ([`kv_block_bytes`]):
+//! for a dense shape every layer is cached, for a recurrent one its attention layers. Every other
+//! pair is refused `PlacementUnanswered` (`INVALID`). **The working set of an engine** is every buffer the dense or
+//! the hybrid engine allocates for one seat ([`engine_buffers`], [`working_set`]); more seats, or a
+//! shape no Metal engine runs, are refused the same way.
+
+use crate::refusal::{AppleRefusal, AppleResult};
+pub use tenta_cache::one_budget::PoolMode;
+use tenta_device::plugin::repr::{
+    CacheEncodingRowRepr, KvBlockBytesRepr, ModelShapeRepr, PlacementCapabilitiesRepr,
+    WorkingSetRepr, WorkspacePolicyRepr,
+};
+
+/// **Positions one block of the Metal engine's key-value cache holds**: the engine's paging unit
+/// (`crate::engine`), answered as `block_positions`.
+pub const METAL_BLOCK_POSITIONS: u64 = 16;
+
+/// Checks the whole batch's block demand before any seat or output moves. Decode inside blocks
+/// already held needs no trial table; growth uses the shared table's exact promise accounting.
+#[cfg(any(all(target_os = "macos", feature = "apple-gpu"), test))]
+pub(crate) fn admit_batch_capacity(
+    map: &tenta_cache::capacity::BlockTable,
+    reaches: &[(usize, usize)],
+) -> AppleResult<()> {
+    let refused = |error| AppleRefusal::NotComputed(format!("the seat pool refused: {error}"));
+    let block = map.geometry().block_positions();
+    let mut grows = false;
+    for &(seat, positions) in reaches {
+        grows |= positions.div_ceil(block) > map.held(seat).map_err(refused)?;
+    }
+    if grows {
+        let mut trial = map.clone();
+        for &(seat, positions) in reaches {
+            trial.map_through(seat, positions).map_err(refused)?;
+        }
+    }
+    Ok(())
+}
+
+/// **Whether a batch the pool cannot take now could ever fit** ([`batch_room`]).
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchRoom {
+    /// The pool takes it now.
+    Fits,
+    /// The pool is short of free blocks: room that a release, a truncation or a dropped prefix gives back.
+    Waits,
+    /// Refused for another reason (positions past the seat's window, a seat outside the table): no freed block
+    /// lands it.
+    Never,
+}
+
+/// **[`admit_batch_capacity`]'s answer by kind**: an import's miss is a wait only where the pool itself is short
+/// (`CapacityRefusal::PoolExhausted`); any other refusal of the table is a miss no room cures, and the host forgets
+/// the entry instead of retrying it for ever.
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn batch_room(
+    map: &tenta_cache::capacity::BlockTable,
+    reaches: &[(usize, usize)],
+) -> BatchRoom {
+    use tenta_cache::capacity::CapacityRefusal;
+    let mut trial = map.clone();
+    for &(seat, positions) in reaches {
+        match trial.map_through(seat, positions) {
+            Ok(_) => {}
+            Err(CapacityRefusal::PoolExhausted { .. }) => return BatchRoom::Waits,
+            Err(_) => return BatchRoom::Never,
+        }
+    }
+    BatchRoom::Fits
+}
+
+/// **The longest prompt pass the Metal engine runs in one command buffer** (ABI 19's
+/// `prefill_chunk_positions`): a whole number of blocks. macOS stops a command buffer that holds the
+/// GPU too long, so a longer prompt is cut into passes of this many positions; the cut is a token
+/// count, not a time budget (TF-P02-077, recorded).
+pub const METAL_PROMPT_PASS: u64 = 512;
+
+const _: () = assert!(METAL_PROMPT_PASS.is_multiple_of(METAL_BLOCK_POSITIONS));
+
+/// The grid a reused prefix may end on, declared in the effective plan's prompt-pass entry
+/// (`parameters[1]`; ADR-0052 amendment). The prompt kernels give the same bits for any cut of a
+/// prompt (`chunk_width_does_not_change_the_bits`: 64, 128, 256 and 512, exact and FP8 cache, dense
+/// and hybrid), so a hit equals a miss at this grid; below it the residual prefill stops getting
+/// cheaper.
+pub const METAL_REUSE_GRID: u64 = 128;
+const _: () = assert!(METAL_PROMPT_PASS.is_multiple_of(METAL_REUSE_GRID));
+const _: () = assert!(METAL_REUSE_GRID.is_multiple_of(METAL_BLOCK_POSITIONS));
+
+/// **The cache a pool is cut in**: the pairs of the ABI 19 row — half precision for both keys and
+/// values, and E4M3 for both under a scale a position and key head (ADR-0050 roles 7 and 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CacheKind {
+    #[default]
+    Half,
+    Fp8,
+}
+
+impl CacheKind {
+    /// The ABI 14 tags of the key half and of the value half of the pair.
+    pub(crate) const fn encodings(self) -> (u32, u32) {
+        match self {
+            Self::Half => (
+                KvBlockBytesRepr::ENCODING_FP16,
+                KvBlockBytesRepr::ENCODING_FP16,
+            ),
+            Self::Fp8 => (
+                KvBlockBytesRepr::ENCODING_FP8_E4M3,
+                KvBlockBytesRepr::ENCODING_FP8_E4M3,
+            ),
+        }
+    }
+
+    /// The kind a pair of ABI 14 tags names, or `None` for a pair no pool is cut in.
+    pub(crate) const fn of_pair(key: u32, value: u32) -> Option<Self> {
+        const FP16: u32 = KvBlockBytesRepr::ENCODING_FP16;
+        const FP8: u32 = KvBlockBytesRepr::ENCODING_FP8_E4M3;
+        match (key, value) {
+            (FP16, FP16) => Some(Self::Half),
+            (FP8, FP8) => Some(Self::Fp8),
+            _ => None,
+        }
+    }
+
+    /// Whether a shape's cache row can be held in this kind: FP8 keeps a scale for every key head,
+    /// read as eight codes at a time.
+    pub(crate) const fn holds(self, shape: &ModelShapeRepr) -> bool {
+        match self {
+            Self::Half => true,
+            Self::Fp8 => {
+                shape.head_dim > 0
+                    && shape.head_dim.is_multiple_of(8)
+                    && shape.kv_elements.is_multiple_of(shape.head_dim)
+                    && shape.head_dim <= 256
+            }
+        }
+    }
+
+    /// The paged cache format for key heads of `head_width` elements. Only the seats module asks,
+    /// and it exists on Apple Silicon alone; elsewhere this would be dead code.
+    #[cfg(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn format(self, head_width: u32) -> crate::shape::KvCacheFormat {
+        match self {
+            Self::Half => crate::shape::KvCacheFormat::Half,
+            Self::Fp8 => crate::shape::KvCacheFormat::Fp8 { head_width },
+        }
+    }
+}
+
+/// **ABI 19's cache-encoding row**: fp16 keys beside fp16 values (bit `(1 - 1) * 3 + (1 - 1)` = 0)
+/// and fp8-e4m3 beside fp8-e4m3 (bit `(3 - 1) * 3 + (3 - 1)` = 8): the two pairs the Metal engine's
+/// paged cache holds. A shape whose heads cannot hold the FP8 pair is refused its block bytes.
+#[must_use]
+pub const fn cache_encodings() -> CacheEncodingRowRepr {
+    CacheEncodingRowRepr {
+        struct_size: std::mem::size_of::<CacheEncodingRowRepr>(),
+        pairs: 1 | (1 << 8),
+        reserved: 0,
+    }
+}
+
+/// **What one block of the Metal engine's pool costs**: every cached layer — every layer of a dense
+/// shape, the attention layers of a recurrent one — holds a key and a value of `kv_elements`
+/// values a position, with no slack past the last block (the engine cuts exactly
+/// `blocks × positions` rows). Two bytes a value in half precision; in FP8 one byte a value and a
+/// four-byte scale a position and key head.
+///
+/// # Errors
+///
+/// `PlacementUnanswered` for any pair but fp16/fp16 and fp8-e4m3/fp8-e4m3, for an FP8 pair on a
+/// shape whose heads cannot hold it, and for a recurrent shape with no attention layer.
+pub fn kv_block_bytes(
+    shape: &ModelShapeRepr,
+    key_encoding: u32,
+    value_encoding: u32,
+) -> AppleResult<KvBlockBytesRepr> {
+    let Some(kind) = CacheKind::of_pair(key_encoding, value_encoding) else {
+        return Err(AppleRefusal::PlacementUnanswered(
+            "the Metal engine's cache holds fp16 beside fp16 or fp8-e4m3 beside fp8-e4m3, and no \
+             other pair",
+        ));
+    };
+    if !kind.holds(shape) {
+        return Err(AppleRefusal::PlacementUnanswered(
+            "the shape's key heads cannot hold an fp8-e4m3 cache (a head of a multiple of eight \
+             elements, at most 256)",
+        ));
+    }
+    // **A recurrent shape caches its attention layers alone** (the hybrid engine, `crate::hybrid`):
+    // one in every `full_attention_interval`, as the AMD engine counts them.
+    let cache_layers = if shape.recurrence_present != 0 {
+        hybrid_widths_of(shape)
+            .map(|(_, attention_layers)| attention_layers)
+            .filter(|layers| *layers > 0)
+            .ok_or(AppleRefusal::PlacementUnanswered(
+                "a recurrent shape with no attention layer",
+            ))?
+    } else {
+        shape.layers
+    };
+    let elements = shape.kv_elements;
+    let (key_bytes, value_bytes) = match kind {
+        CacheKind::Half => {
+            let bytes = elements
+                .checked_mul(METAL_BLOCK_POSITIONS)
+                .and_then(|elements| elements.checked_mul(2));
+            (bytes, bytes)
+        }
+        CacheKind::Fp8 => {
+            let bytes = (elements / shape.head_dim.max(1))
+                .checked_mul(4)
+                .and_then(|scales| scales.checked_add(elements))
+                .and_then(|bytes| bytes.checked_mul(METAL_BLOCK_POSITIONS));
+            (bytes, bytes)
+        }
+    };
+    let (Some(key_per_block), Some(value_per_block)) = (
+        key_bytes.filter(|bytes| *bytes > 0 && shape.layers > 0),
+        value_bytes.filter(|bytes| *bytes > 0 && shape.layers > 0),
+    ) else {
+        return Err(AppleRefusal::PlacementUnanswered(
+            "a shape with no layers, no cache row, or a block past 64 bits",
+        ));
+    };
+    Ok(KvBlockBytesRepr {
+        struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+        key_encoding,
+        value_encoding,
+        block_positions: METAL_BLOCK_POSITIONS,
+        cache_layers,
+        key_bytes_per_block: key_per_block,
+        value_bytes_per_block: value_per_block,
+        key_slack_bytes: 0,
+        value_slack_bytes: 0,
+    })
+}
+
+/// The figures one report is made of, read at one moment. `None` where the system did not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MetalPlacementFigures {
+    /// `recommendedMaxWorkingSetSize`, in bytes.
+    pub(crate) working_set: Option<u64>,
+    /// What the report counts as taken of the working set: the working set less the device's free figure, which is
+    /// the device's baseline (taken once for the device in the process) less everything its ledger has backed or
+    /// promised since (`AppleBackend::figures`).
+    pub(crate) allocated: u64,
+    /// The page, in bytes.
+    pub(crate) page: Option<u64>,
+    /// `vm.vm_page_free_target` in bytes.
+    pub(crate) kernel_reserve: Option<u64>,
+}
+
+impl MetalPlacementFigures {
+    /// **The report's free figure** (ADR-0069 step 2a, the CPU's rule): the baseline taken once for the device in the
+    /// process, where the device's room and the kernel's reserve were read, less what the device's ledger has backed
+    /// and promised since. It moves by exactly what the backend holds, and at the baseline `free - driver_headroom` is what the
+    /// next request is held to.
+    #[must_use]
+    pub(crate) fn free(&self) -> u64 {
+        self.working_set.unwrap_or(0).saturating_sub(self.allocated)
+    }
+}
+
+/// **One reading of the kernel's page counters**, in pages, each read once by name from `sysctl`
+/// (ADR-0039 amendment of 2026-10-09). The counters are read one after another, not as one
+/// snapshot; [`reclaimable_room`] saturates where they disagree rather than wrapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsPageCounts {
+    /// `vm.page_free_count`: pages on the free list.
+    pub(crate) free: u64,
+    /// `vm.page_pageable_external_count`: file-backed pages on the pageable queues (active,
+    /// inactive and speculative), which the kernel frees, or writes back, without compressing.
+    pub(crate) pageable_external: u64,
+    /// `vm.page_purgeable_count`: resident unwired pages of volatile purgeable objects, discarded
+    /// without writing.
+    pub(crate) purgeable: u64,
+    /// `vm.page_purgeable_wired_count`: wired pages of such objects, counted separately by the
+    /// kernel; [`reclaimable_room`] subtracts it as a deliberate conservative deduction.
+    pub(crate) purgeable_wired: u64,
+    /// `vm.vm_page_free_target`: the free pages the kernel keeps for itself.
+    pub(crate) free_target: u64,
+}
+
+/// **The room the operating system has for a new host allocation**, in bytes: free pages, plus
+/// pageable file-backed pages, plus unwired volatile purgeable pages, less the kernel's free
+/// target. Wired, compressed and anonymous pages (active or inactive) are never counted: none of
+/// them can be made room of without compressing or swapping.
+///
+/// # Errors
+///
+/// [`AppleRefusal::PlacementUnanswered`] where the page is not a power of two or the counts
+/// overflow sixty-four bits, which no real kernel answers.
+pub(crate) fn reclaimable_room(counts: &OsPageCounts, page: u64) -> AppleResult<u64> {
+    if !page.is_power_of_two() {
+        return Err(AppleRefusal::PlacementUnanswered(
+            "the operating system does not say what page it maps memory in (getpagesize)",
+        ));
+    }
+    let overflow = || {
+        AppleRefusal::PlacementUnanswered(
+            "the operating system's page counts overflow sixty-four bits",
+        )
+    };
+    let purgeable = counts.purgeable.saturating_sub(counts.purgeable_wired);
+    counts
+        .free
+        .checked_add(counts.pageable_external)
+        .and_then(|pages| pages.checked_add(purgeable))
+        .ok_or_else(overflow)?
+        .saturating_sub(counts.free_target)
+        .checked_mul(page)
+        .ok_or_else(overflow)
+}
+
+/// **What one buffer costs**: its bytes rounded up to the page.
+#[must_use]
+pub(crate) fn charged(bytes: u64, page: u64) -> u64 {
+    bytes.div_ceil(page.max(1)).saturating_mul(page.max(1))
+}
+
+/// **The free figure a report answered before `placed` bytes of the ledger's backing were made** (a load's arena
+/// placed whole, in the bytes the ledger charged it: what setting the load's tiers gives back): the baseline less the
+/// holdings with those bytes taken out. Not the report plus the bytes: a report the holdings had brought to nothing
+/// would answer the bytes alone, more than the host had read (2812885f1's defect, the resident layers past the host's
+/// carve).
+pub(crate) const fn free_without(baseline: u64, backed: u64, promised: u64, placed: u64) -> u64 {
+    baseline.saturating_sub(backed.saturating_add(promised).saturating_sub(placed))
+}
+
+/// **Whether `alloc` serves `bytes`, and the length it allocates**: refused when empty, above the
+/// device's `maxBufferLength` or the working set, or — charged in whole pages — above `room`, what the device's ledger
+/// admits now (`MetalDevice::room_now`: the stricter of the working set's free bytes and the operating system's room for
+/// a new allocation, less every promise nothing backs yet). The ledger holds the allocation itself to the same figure
+/// where the buffer is made; this is the refusal by name before anything is asked of the device.
+///
+/// # Errors
+///
+/// `EmptyAllocation`, `AllocationTooLarge`, `OutOfDeviceMemory`, or `PlacementUnanswered` where
+/// the page is unknown.
+pub(crate) fn admit_allocation(
+    bytes: u64,
+    max_buffer_bytes: u64,
+    figures: &MetalPlacementFigures,
+    room: u64,
+) -> AppleResult<usize> {
+    if bytes == 0 {
+        return Err(AppleRefusal::EmptyAllocation);
+    }
+    // No single buffer may exceed the working set either: that is a request the device can never
+    // serve, `INVALID`, and not a full device that may empty, `BUSY`.
+    let maximum = max_buffer_bytes.min(figures.working_set.unwrap_or(0));
+    let length = usize::try_from(bytes)
+        .ok()
+        .filter(|_| bytes <= maximum)
+        .ok_or(AppleRefusal::AllocationTooLarge {
+            requested: bytes,
+            maximum,
+        })?;
+    let page = figures
+        .page
+        .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
+    let charged = charged(bytes, page);
+    if charged > room {
+        return Err(AppleRefusal::OutOfDeviceMemory {
+            charged,
+            free: room,
+        });
+    }
+    Ok(length)
+}
+
+/// **What this device is, for placement**, from the figures.
+///
+/// # Errors
+///
+/// [`AppleRefusal::PlacementUnanswered`], naming the figure the system did not give: no working
+/// set, a page that is not a power of two, or no kernel reserve.
+pub(crate) fn report(figures: &MetalPlacementFigures) -> AppleResult<PlacementCapabilitiesRepr> {
+    let total =
+        figures
+            .working_set
+            .filter(|total| *total > 0)
+            .ok_or(AppleRefusal::PlacementUnanswered(
+                "the device does not say what working set it recommends \
+             (recommendedMaxWorkingSetSize)",
+            ))?;
+    let page = figures.page.filter(|page| page.is_power_of_two()).ok_or(
+        AppleRefusal::PlacementUnanswered(
+            "the operating system does not say what page it maps memory in (getpagesize)",
+        ),
+    )?;
+    let reserve = figures
+        .kernel_reserve
+        .filter(|reserve| *reserve > 0)
+        .ok_or(AppleRefusal::PlacementUnanswered(
+            "the operating system does not say what memory its kernel keeps free \
+             (vm.vm_page_free_target)",
+        ))?;
+    Ok(PlacementCapabilitiesRepr {
+        struct_size: std::mem::size_of::<PlacementCapabilitiesRepr>(),
+        tier_count: PlacementCapabilitiesRepr::ONE_TIER,
+        reserved: 0,
+        device_free: figures.free(),
+        device_total: total,
+        host_free: 0,
+        host_total: 0,
+        allocation_granule: page,
+        alignment: page,
+        driver_headroom: reserve.min(total),
+        block_positions: METAL_BLOCK_POSITIONS,
+        prefill_chunk_positions: METAL_PROMPT_PASS,
+    })
+}
+
+/// **Every buffer the Metal engine allocates for one seat of `positions` positions and passes of at
+/// most `chunk` tokens**, in bytes before page rounding — for a shape with a recurrence the hybrid
+/// engine's list ([`hybrid_engine_buffers`]), otherwise the dense engine's: what `crate::engine::DenseEngine`
+/// allocates when it is cut (the key and value caches of every layer, its norms, the block table
+/// and the two pick buffers) and what one pass allocates while it runs (its working buffers). The staging slots of a
+/// streamed run are the window's, charged with it, and are not here.
+///
+/// # Errors
+///
+/// `PlacementUnanswered` for a shape with no layers or no heads, a recurrence with no attention
+/// interval, and sizes past sixty-four bits.
+pub(crate) fn engine_buffers(
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+) -> AppleResult<Vec<u64>> {
+    let unanswered = || {
+        AppleRefusal::PlacementUnanswered(
+            "a shape no Metal engine runs, or sizes past sixty-four bits",
+        )
+    };
+    if shape.layers == 0 || shape.query_heads == 0 {
+        return Err(unanswered());
+    }
+    if seats == 0 {
+        return Err(unanswered());
+    }
+    if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
+        return crate::encoder_layout::encoder_buffers(shape, seats, positions)
+            .ok_or_else(unanswered);
+    }
+    // **A recurrent shape runs on the hybrid engine** (`crate::hybrid`): its own list.
+    if shape.recurrence_present != 0 {
+        let (widths, attention_layers) = hybrid_widths_of(shape).ok_or_else(unanswered)?;
+        return hybrid_engine_buffers(
+            &widths,
+            (shape.layers, attention_layers),
+            seats,
+            positions,
+            chunk,
+        )
+        .ok_or_else(unanswered);
+    }
+    let (layers, hidden, kv) = (shape.layers, shape.hidden, shape.kv_elements);
+    let blocks = positions.div_ceil(METAL_BLOCK_POSITIONS).max(1);
+    let words = |elements: u64| elements.checked_mul(4).ok_or_else(unanswered);
+    // **The pool cut whole**: every seat's window, shared by the seats (`crate::seats`).
+    let cache = kv
+        .checked_mul(METAL_BLOCK_POSITIONS)
+        .and_then(|bytes| bytes.checked_mul(blocks))
+        .and_then(|bytes| bytes.checked_mul(seats))
+        .and_then(|bytes| bytes.checked_mul(2))
+        .ok_or_else(unanswered)?;
+    let mut buffers = Vec::new();
+    for _ in 0..layers {
+        buffers.extend([cache, cache, words(hidden)?, words(hidden)?]);
+    }
+    buffers.push(words(hidden)?);
+    // Every id's row of the block table, one entry of slack each.
+    buffers.push(block_table_bytes(seats, positions).ok_or_else(unanswered)?);
+    buffers.extend(pick_buffers(seats).ok_or_else(unanswered)?);
+    buffers.extend(dense_pass_scratch_buffers(shape, chunk).ok_or_else(unanswered)?);
+    Ok(buffers)
+}
+
+/// **The most bytes of the split attention's partials an engine keeps from pass to pass** (the memory contract's C1.3,
+/// 2026-11-19): the partials grow with the rows' context (a record a row, query head and chunk of 64 positions), not with
+/// the pass, so they were cut for each pass alone, one allocation a decode step. Kept up to this bound they cover a
+/// decode step of one row to about 21,000 positions of the Qwen 3.8 27B (12,480 B a chunk) and every batch whose rows'
+/// contexts sum to that; a pass that needs more cuts its own for the pass alone, where a step is long enough that an
+/// allocation is no part of it.
+pub(crate) const PASS_PARTIALS_KEPT_BYTES: u64 = 4 << 20;
+
+/// **A role a pass does not use still takes a buffer of one word** (a slot of the pass's set every kernel table
+/// counts by): kept from pass to pass, one page each.
+pub(crate) const PASS_PLACEHOLDER_BYTES: u64 = 4;
+
+/// **The dense pass's scratch, kept from pass to pass** (`crate::engine` `scratch`, the memory contract's C1.3), each role at
+/// the widest pass an engine of prompt passes of at most `chunk` rows runs, in bytes before page rounding: the row roles at
+/// the widest pass ([`pass_rows`]: the prompt pass, or a batched step or verify call wider than it); the last normed rows and
+/// the logits at the widest answer ([`PASS_ANSWER_ROWS`], a function of no seat count: under ABI 50 the word has no slope in
+/// the seats); the tokens and the rotary table; the half copy of the widest product input. Entry `i` is the engine's role `i` up to the rotary table (`14`), then the half copy (`16`), then the split
+/// attention's partials at their kept bound and a placeholder for the W8A8 scratch and the capture
+/// ([`DENSE_PASS_SCRATCH_ROLES`]), each of which a pass that needs it wider cuts for itself alone. `None` for a shape with no heads or
+/// sizes past sixty-four bits.
+pub(crate) fn dense_pass_scratch_buffers(shape: &ModelShapeRepr, chunk: u64) -> Option<Vec<u64>> {
+    let (hidden, ff, kv) = (shape.hidden, shape.feed_forward, shape.kv_elements);
+    let head_width = hidden.checked_div(shape.query_heads)?;
+    let pass = pass_rows(chunk);
+    let rows = |elements: u64| elements.checked_mul(pass)?.checked_mul(4);
+    let mut buffers = Vec::with_capacity(DENSE_PASS_SCRATCH_ROLES.len());
+    for elements in [
+        hidden, hidden, hidden, hidden, kv, kv, hidden, hidden, ff, ff, ff,
+    ] {
+        buffers.push(rows(elements)?);
+    }
+    buffers.push(hidden.checked_mul(PASS_ANSWER_ROWS)?.checked_mul(4)?);
+    buffers.push(
+        shape
+            .vocabulary
+            .checked_mul(PASS_ANSWER_ROWS)?
+            .checked_mul(4)?,
+    );
+    buffers.push(pass.checked_mul(4)?);
+    buffers.push(rows(head_width)?);
+    buffers.push(hidden.max(ff).checked_mul(pass)?.checked_mul(2)?);
+    // the split attention's partials at their kept bound, then the placeholders of the W8A8 scratch and the capture
+    buffers.push(PASS_PARTIALS_KEPT_BYTES);
+    buffers.extend([PASS_PLACEHOLDER_BYTES; 4]);
+    debug_assert_eq!(buffers.len(), DENSE_PASS_SCRATCH_ROLES.len());
+    Some(buffers)
+}
+
+/// **The dense engine's role of each entry of [`dense_pass_scratch_buffers`]**: the eleven row roles, the last normed rows,
+/// the logits, the tokens, the rotary table, the half copy, then the partials (role `15`) and the placeholders of the
+/// W8A8 scratch (`17` to `19`) and the capture (`20`).
+pub(crate) const DENSE_PASS_SCRATCH_ROLES: [usize; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 15, 17, 18, 19, 20,
+];
+
+/// **The block table's bytes for an id bound of `seats`** over a window of `positions`: a row of
+/// the window's blocks and one slack entry an id, a `u32` an entry. One of the two terms of the
+/// working set that grow with the id bound under one budget ([`PoolMode::OneBudget`]).
+pub(crate) fn block_table_bytes(seats: u64, positions: u64) -> Option<u64> {
+    positions
+        .div_ceil(METAL_BLOCK_POSITIONS)
+        .max(1)
+        .checked_add(1)?
+        .checked_mul(seats)?
+        .checked_mul(4)
+}
+
+/// **The bytes of the two tables an id holds, for an id bound of `seats`**, each buffer in whole
+/// `page`s: the block table over a window of `positions` ([`block_table_bytes`]) and the pick
+/// buffers ([`pick_buffers`]). Under one budget ([`PoolMode::OneBudget`]) the dense and hybrid
+/// engines' working set's only term that grows with the id bound: its answer at `seats` ids is its answer at one plus this at
+/// `seats` less this at one.
+#[cfg(test)]
+pub(crate) fn id_bound_table_bytes(seats: u64, positions: u64, page: u64) -> Option<u64> {
+    let picks: u64 = pick_buffers(seats)?
+        .iter()
+        .map(|bytes| charged(*bytes, page))
+        .sum();
+    Some(charged(block_table_bytes(seats, positions)?, page) + picks)
+}
+
+/// **The most rows one pass of an engine cut for `seats` seats picks on the device** (ABI group
+/// 33): a batched step names each seat once, and a verify call holds at most
+/// `SPECULATIVE_VERIFY_MAX_ROWS` rows; a prompt chunk decides one row.
+pub(crate) fn pick_rows_capacity(seats: u64) -> u64 {
+    seats.max(tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS)
+}
+
+/// **The engine's two persistent pick buffers** (`pick_rows_f32`, `sample_rows_f32`), allocated at
+/// the cut: the list of the rows a pass picks (a word a row, then, from an eight-byte boundary, a
+/// `SAMPLE_PARAMS_BYTES` record a row for the sampled ones) and their records
+/// (`PICK_RECORD_BYTES` a row).
+pub(crate) fn pick_buffers(seats: u64) -> Option<[u64; 2]> {
+    let rows = pick_rows_capacity(seats);
+    let words = rows.checked_mul(4)?.checked_next_multiple_of(8)?;
+    Some([
+        words.checked_add(rows.checked_mul(crate::shape::SAMPLE_PARAMS_BYTES as u64)?)?,
+        rows.checked_mul(crate::shape::PICK_RECORD_BYTES as u64)?,
+    ])
+}
+
+/// **The placement ledger of a model on this backend's one memory** (group 16): the device's free
+/// figure when it was opened and now, the arena and the bytes of it a disk tier streams, the
+/// pool's caches, and everything this backend holds on the device. One memory holds the weights and
+/// the cache, so nothing of either is in host memory; the derived figures follow the rules
+/// `PlacementLedgerRepr::admit` holds them to, and there are no queues to retire, park or
+/// freeze.
+#[must_use]
+pub(crate) fn ledger(
+    card_before: u64,
+    card_now: u64,
+    (weights, weights_on_disk): (u64, u64),
+    cache: u64,
+    on_card_total: u64,
+) -> tenta_device::plugin::repr::PlacementLedgerRepr {
+    use tenta_device::plugin::repr::PlacementLedgerRepr as Ledger;
+    let weights_on_card = weights.saturating_sub(weights_on_disk);
+    let card_says = i64::try_from(i128::from(card_before) - i128::from(card_now)).unwrap_or(0);
+    let unaccounted = i64::try_from(i128::from(card_says) - i128::from(on_card_total)).unwrap_or(0);
+    let consistent = weights_on_card
+        .checked_add(cache)
+        .is_some_and(|named| named <= on_card_total);
+    Ledger {
+        struct_size: std::mem::size_of::<Ledger>(),
+        card_before,
+        card_now,
+        weights,
+        weights_on_card,
+        weights_in_host: 0,
+        cache,
+        cache_on_card: cache,
+        cache_in_host: 0,
+        working: on_card_total
+            .saturating_sub(weights_on_card)
+            .saturating_sub(cache),
+        host: 0,
+        on_card_total,
+        card_says,
+        unaccounted,
+        consistent: u32::from(consistent),
+        reserved: 0,
+        live_card: on_card_total,
+        live_host: 0,
+        parked_card: 0,
+        parked_host: 0,
+        parked_units: 0,
+        quarantined_card: 0,
+        quarantined_host: 0,
+        quarantined_units: 0,
+        kernel_owned_card: 0,
+        kernel_owned_host: 0,
+        retired_units: 0,
+        blocking_queues: 0,
+        queue_create_failures: 0,
+        unrung_destroy_failures: 0,
+        frozen_queues: 0,
+        queue_quarantine_kind: Ledger::QUARANTINE_NONE,
+        queue_quarantine_errno: 0,
+        freeze_kind: Ledger::FREEZE_NONE,
+        freeze_errno: 0,
+        freeze_phase: 0,
+        freeze_reserved: 0,
+    }
+}
+
+/// **What a workspace's policy cut** (group 15, TF-P02-077 slice S2): how many seats, how many
+/// positions each may reach, and how many blocks of [`METAL_BLOCK_POSITIONS`] the pool they share
+/// holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SeatPlan {
+    pub(crate) seats: usize,
+    pub(crate) window: usize,
+    pub(crate) pool_blocks: usize,
+    /// The format the pool's key and value caches are cut in.
+    pub(crate) cache: CacheKind,
+    /// **`OneBudget(P)`**: the bytes of one budget over everything a request holds (ABI 50's
+    /// `POOL_ONE_BUDGET`, [`pool_mode`]); `pool_blocks` is then the address range, not memory.
+    /// `None` is every other pool kind's pool.
+    pub(crate) budget: Option<u64>,
+    /// **The cap on the model's own account of the device's budget** (ABI 52, `pool-accounting`'s `parameters[1]`, the
+    /// model's `@budget`): its mapped bytes, pending grants and hold ahead never pass it; zero for none.
+    pub(crate) account_cap: u64,
+    /// **Who the pool's account of the device's ledger is** (the workspace, as the device numbers it): the owner key
+    /// the account is opened with under one budget; zero names none (a test's pool, a pool of seats).
+    pub(crate) owner: u64,
+}
+
+/// **A placement shape from the shape a manifest's metadata carries**, so the working-set words
+/// are asked of the engine's own figures after a load as they were before it.
+#[must_use]
+pub(crate) fn shape_repr(shape: &tenta_core_types::ModelShape) -> ModelShapeRepr {
+    let recurrence = shape.recurrence;
+    ModelShapeRepr {
+        struct_size: std::mem::size_of::<ModelShapeRepr>(),
+        layers: shape.layers as u64,
+        hidden: shape.hidden as u64,
+        feed_forward: shape.feed_forward as u64,
+        query_heads: shape.query_heads as u64,
+        kv_heads: shape.kv_heads as u64,
+        head_dim: shape.head_dim as u64,
+        kv_elements: shape.kv_elements as u64,
+        rotary_dim: shape.rotary_dim as u64,
+        rope_base_bits: shape.rope_base.to_bits(),
+        epsilon_bits: shape.epsilon.to_bits(),
+        context: shape.context as u64,
+        vocabulary: shape.vocabulary as u64,
+        recurrence_present: u32::from(recurrence.is_some()),
+        recurrence_reserved: 0,
+        recurrence_state: recurrence.map_or(0, |it| it.state as u64),
+        recurrence_key_heads: recurrence.map_or(0, |it| it.key_heads as u64),
+        recurrence_value_heads: recurrence.map_or(0, |it| it.value_heads as u64),
+        recurrence_conv_kernel: recurrence.map_or(0, |it| it.conv_kernel as u64),
+        recurrence_full_attention_interval: recurrence
+            .map_or(0, |it| it.full_attention_interval as u64),
+        moe: ::tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
+        stream: ::tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+    }
+}
+
+/// **What a sealed model's workspace is cut into** (group 15, TF-P02-077 slice S2): the policy's
+/// seats and window, and a pool sized by its kind —
+///
+/// - `whole`: every seat's whole window;
+/// - `positions`: that many positions, in whole blocks, at most the whole;
+/// - `fit to the device` or `fit to a budget`: what the one memory has left after the arena, less
+///   the report's headroom and the engine's own buffers with every seat at one block (`working_set`
+///   at [`METAL_BLOCK_POSITIONS`] positions: every seat's recurrent state among them, and those
+///   blocks counted twice, which errs by a block a seat towards a smaller pool), in whole blocks,
+///   at most the whole;
+/// - `one budget` (ABI 50): the whole as an address range, under one budget of `pool_value` bytes
+///   ([`SeatPlan::budget`]) that the dense and hybrid engines cut their caches within and draw every
+///   record from. An encoder cuts its one pass from the range (its caches are in its working set);
+///   the speech, vision and voice engines keep their own seats' buffers as under every other kind.
+///
+/// `free` is the device's free figure read after the arena was placed; `None` refuses a fitted
+/// pool rather than guessing it.
+///
+/// # Errors
+///
+/// `PlacementUnanswered` for a fitted pool with no free figure, a pool that fits no block, or
+/// figures past sixty-four bits.
+pub(crate) fn seat_plan(
+    policy: &WorkspacePolicyRepr,
+    shape: &ModelShapeRepr,
+    free: Option<u64>,
+    headroom: u64,
+    page: u64,
+    cache: CacheKind,
+) -> AppleResult<SeatPlan> {
+    let unanswered = AppleRefusal::PlacementUnanswered;
+    let seats = u64::from(policy.seats).max(1);
+    let window = policy.selected_context.max(1);
+    let window_blocks = window.div_ceil(METAL_BLOCK_POSITIONS);
+    let whole = seats
+        .checked_mul(window_blocks)
+        .ok_or(unanswered("a pool past sixty-four bits"))?;
+    let (key_encoding, value_encoding) = cache.encodings();
+    let blocks = kv_block_bytes(shape, key_encoding, value_encoding)?;
+    let per_block = blocks
+        .key_bytes_per_block
+        .checked_add(blocks.value_bytes_per_block)
+        .and_then(|bytes| bytes.checked_mul(blocks.cache_layers))
+        .ok_or(unanswered("a pool block past sixty-four bits"))?;
+    let fitted = |budget: u64| -> AppleResult<u64> {
+        if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
+            // **An encoder's caches hold one pass whatever the seats** (`pass_pool_blocks`): the
+            // budget holds its whole list, caches included, or no pool fits.
+            let engine = engine_buffers(shape, seats, window, policy.prefill_chunk_tokens)?
+                .into_iter()
+                .try_fold(0_u64, |total, bytes| {
+                    total.checked_add(charged(bytes, page))
+                })
+                .ok_or(unanswered("encoder working size overflow"))?;
+            return Ok(if budget.saturating_sub(headroom) >= engine {
+                crate::encoder_layout::pass_pool_blocks(window).min(whole)
+            } else {
+                0
+            });
+        }
+        let engine = engine_buffers(
+            shape,
+            seats,
+            METAL_BLOCK_POSITIONS,
+            policy.prefill_chunk_tokens,
+        )?
+        .into_iter()
+        .try_fold(0_u64, |sum, bytes| sum.checked_add(charged(bytes, page)))
+        .ok_or(unanswered("working size overflow"))?;
+        let room = budget.saturating_sub(headroom).saturating_sub(engine);
+        Ok((room / per_block.max(1)).min(whole))
+    };
+    let pool = match policy.pool_kind {
+        WorkspacePolicyRepr::POOL_WHOLE => whole,
+        WorkspacePolicyRepr::POOL_POSITIONS => {
+            policy.pool_value.div_ceil(METAL_BLOCK_POSITIONS).min(whole)
+        }
+        WorkspacePolicyRepr::POOL_FIT_DEVICE => {
+            fitted(free.ok_or(unanswered("a fitted pool with no free figure"))?)?
+        }
+        WorkspacePolicyRepr::POOL_FIT_BUDGET => fitted(
+            policy
+                .pool_value
+                .min(free.ok_or(unanswered("a fitted pool with no free figure"))?),
+        )?,
+        // **One budget `P`** (ABI 50): the pool's blocks are an address range, the whole window of
+        // every id, and `P` is what backs them and every record a sequence holds (`budget` below).
+        WorkspacePolicyRepr::POOL_ONE_BUDGET => whole,
+        _ => {
+            return Err(AppleRefusal::MalformedStruct(
+                "WorkspacePolicyRepr: pool kind",
+            ));
+        }
+    };
+    // **A table past the shared ceiling is refused by `BlockTable::pooled`** (an entry the kernels
+    // turn into a 32-bit offset): a fitted pool on a big-memory device (a 0.8B hybrid over half of
+    // 128 GiB is 291,915 blocks) is cut to the largest pool the table can address, 2^17 blocks, two
+    // million positions, in place of refusing the seal.
+    let pool = pool.min(tenta_cache::capacity::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64);
+    if pool == 0 {
+        return Err(unanswered(
+            "the workspace's pool holds no block: the device has no room for one",
+        ));
+    }
+    let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+    Ok(SeatPlan {
+        seats: size(seats)?,
+        window: size(window)?,
+        pool_blocks: size(pool)?,
+        cache,
+        budget: (pool_mode(policy) == PoolMode::OneBudget).then_some(policy.pool_value),
+        account_cap: 0,
+        owner: 0,
+    })
+}
+
+/// **The pool mode a workspace's policy names** (ABI 50): `POOL_ONE_BUDGET` is
+/// [`PoolMode::OneBudget`], every other pool kind [`PoolMode::Seats`], whose answers are byte for
+/// byte what they were.
+#[must_use]
+pub(crate) const fn pool_mode(policy: &WorkspacePolicyRepr) -> PoolMode {
+    if policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET {
+        PoolMode::OneBudget
+    } else {
+        PoolMode::Seats
+    }
+}
+
+/// **A load's accounting is its workspace's** (ABI 50): the plan names `pool-accounting`
+/// (`planned`, [`crate::precision::LoadPrecision::pool_mode`]) exactly when the policy's pool kind
+/// is `POOL_ONE_BUDGET`. Checked where a plan is set and again when the engine is cut, so a load
+/// that set no plan cannot be cut under one budget with the other accounting.
+///
+/// # Errors
+///
+/// `PrecisionRefused` (`INVALID`) for either mismatch.
+pub(crate) fn accounting_is_the_workspaces(
+    planned: PoolMode,
+    policy: &WorkspacePolicyRepr,
+) -> AppleResult<()> {
+    if planned == pool_mode(policy) {
+        return Ok(());
+    }
+    Err(AppleRefusal::PrecisionRefused(format!(
+        "the plan {} the one-budget accounting (pool-accounting) and the workspace's pool kind is {}",
+        if planned == PoolMode::OneBudget {
+            "names"
+        } else {
+            "does not name"
+        },
+        policy.pool_kind
+    )))
+}
+
+/// **One seat's figures and its pool's, read at one instant** (group 15's `get_seat_capacity`
+/// and group 16's words): what the engine answers the executor with, on every platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SeatFigures {
+    /// Positions the seat holds: where its next step stands.
+    pub(crate) held_positions: u64,
+    pub(crate) held_blocks: u64,
+    pub(crate) pool_blocks: u64,
+    pub(crate) free_blocks: u64,
+    /// What the pool's key and value caches occupy, over every layer.
+    pub(crate) cache_bytes: u64,
+    /// The device time of the seat's last step in nanoseconds, or `u64::MAX` before its first.
+    pub(crate) occupancy: u64,
+    /// Whether a step may start before where the seat stands: a dense seat rewinds; a recurrent
+    /// one starts at zero or where it stands.
+    pub(crate) rewinds: bool,
+}
+
+/// **The widths one pass of the hybrid engine (`crate::hybrid`) is sized by**, read from a plan's
+/// shape when the engine is cut, or from the placement word's shape before any load. One type for
+/// both, so the working set this module predicts is the engine's own arithmetic.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HybridWidths {
+    pub(crate) hidden: usize,
+    pub(crate) feed_forward: usize,
+    pub(crate) query_heads: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) rotary_dim: usize,
+    /// Whether `attn_q` answers `[query | gate]` per head (the hybrids) or the query alone.
+    pub(crate) gated: bool,
+    pub(crate) key_heads: usize,
+    pub(crate) value_heads: usize,
+    pub(crate) state: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) vocabulary: usize,
+}
+
+impl HybridWidths {
+    pub(crate) const fn query_rows(&self) -> usize {
+        let rows = self.query_heads * self.head_dim;
+        if self.gated { 2 * rows } else { rows }
+    }
+
+    pub(crate) const fn kv(&self) -> usize {
+        self.kv_heads * self.head_dim
+    }
+
+    pub(crate) const fn attended(&self) -> usize {
+        self.query_heads * self.head_dim
+    }
+
+    /// Query, key and value blocks of one recurrent row: the convolution's channels.
+    pub(crate) const fn channels(&self) -> usize {
+        (2 * self.key_heads + self.value_heads) * self.state
+    }
+
+    /// Value heads by the state width: the recurrence's output row.
+    pub(crate) const fn inner(&self) -> usize {
+        self.value_heads * self.state
+    }
+
+    /// One recurrent layer's state: a square of the state width per value head.
+    pub(crate) const fn state_elements(&self) -> usize {
+        self.value_heads * self.state * self.state
+    }
+
+    /// The convolution window carried across calls: `conv_kernel - 1` rows of every channel.
+    pub(crate) const fn window_elements(&self) -> usize {
+        self.conv_kernel.saturating_sub(1) * self.channels()
+    }
+}
+
+/// Whether a recurrent state of heads this wide is kept in half: the one rule the kernels and the
+/// placement figures share.
+#[must_use]
+pub(crate) const fn recurrent_state_is_half(width: u32) -> bool {
+    width == 128
+}
+
+/// The buffers one hybrid pass allocates by role, each `elements * tokens` of its row.
+pub(crate) const HYBRID_PASS_ROLES: usize = 21;
+
+/// **Elements per token of each hybrid pass buffer**, in the slot order `crate::hybrid` names them:
+/// the hidden state and its spare, the normed row, the projected row; the attention's query
+/// projection, key, value, normalised query and key, and its output; the recurrence's mixed and
+/// convolved rows, `z`, alpha, beta, the rule's output, its norm and its gated form; the
+/// feed-forward's gate, up and activation.
+pub(crate) const fn hybrid_pass_rows(widths: &HybridWidths) -> [usize; HYBRID_PASS_ROLES] {
+    let (hidden, ff, inner, channels) = (
+        widths.hidden,
+        widths.feed_forward,
+        widths.inner(),
+        widths.channels(),
+    );
+    [
+        hidden,
+        hidden,
+        hidden,
+        hidden,
+        widths.query_rows(),
+        widths.kv(),
+        widths.kv(),
+        widths.attended(),
+        widths.kv(),
+        widths.attended(),
+        channels,
+        channels,
+        inner,
+        widths.value_heads,
+        widths.value_heads,
+        inner,
+        inner,
+        inner,
+        ff,
+        ff,
+        ff,
+    ]
+}
+
+/// **The hybrid's vector arena length for a shape**: per attention layer its two norms and the
+/// query and key head norms; per recurrent layer its two norms, the head norm, the convolution taps
+/// of every channel, the decay scales and step biases; and the output norm. The AMD engine's
+/// `mixed_vector_elements`, the same count.
+pub(crate) const fn hybrid_vector_elements(
+    widths: &HybridWidths,
+    layers: usize,
+    attention_layers: usize,
+) -> usize {
+    let full = 2 * widths.hidden + 2 * widths.head_dim;
+    let recurrent = 2 * widths.hidden
+        + widths.state
+        + widths.conv_kernel * widths.channels()
+        + 2 * widths.value_heads;
+    attention_layers * full + layers.saturating_sub(attention_layers) * recurrent + widths.hidden
+}
+
+/// **The recurrent buffers one seat's state is made of**: per recurrent layer its state (in half
+/// where the kernels keep it so, `recurrent_state_is_half`) and its convolution window, in bytes.
+/// The hybrid engine holds one resident set from the cut and cuts one set a seat at `acquire_seat`
+/// for every seat past the first that owns state (81,395,712 bytes a seat on the Qwen 3.8 27B).
+pub(crate) fn hybrid_seat_state_buffers(
+    widths: &HybridWidths,
+    recurrent_layers: u64,
+) -> Option<Vec<u64>> {
+    let word = |elements: usize| u64::try_from(elements).ok()?.checked_mul(4);
+    let state_bytes = if recurrent_state_is_half(u32::try_from(widths.state).ok()?) {
+        u64::try_from(widths.state_elements())
+            .ok()?
+            .checked_mul(2)?
+    } else {
+        word(widths.state_elements())?
+    };
+    let window = word(widths.window_elements())?;
+    let mut buffers = Vec::new();
+    for _ in 0..recurrent_layers {
+        buffers.extend([state_bytes, window]);
+    }
+    Some(buffers)
+}
+
+/// The most rows one seat's verify pass takes on the dense and the hybrid engine (ABI 20
+/// `SPECULATIVE_VERIFY_MAX_TOKENS`).
+pub(crate) const VERIFY_MAX_ROWS: usize = 32;
+
+/// **The most rows one batched step carries**: the serving driver's pass bound, its internal slot ceiling (ADR-0057, 128;
+/// `tenta serve ... pass_bound=128 pass_bound_stop=internal-ceiling`), the widest answer a step reads back.
+pub(crate) const BATCHED_STEP_MOST_ROWS: u64 = 128;
+
+/// **The widest answer a pass reads back**: a batched step of every seat it carries ([`BATCHED_STEP_MOST_ROWS`]) or a verify
+/// call's rows, whatever the prompt pass, a function of no seat count (ABI 50: under one budget the word has no slope in the
+/// seats). The pass scratch's last normed rows and logits are cut for it.
+pub(crate) const PASS_ANSWER_ROWS: u64 = {
+    let verify_rows = tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS;
+    if BATCHED_STEP_MOST_ROWS > verify_rows {
+        BATCHED_STEP_MOST_ROWS
+    } else {
+        verify_rows
+    }
+};
+
+/// **The most rows a pass of an engine whose prompt passes are at most `chunk` rows carries**: a prompt pass, or a batched
+/// step or verify call of up to [`PASS_ANSWER_ROWS`] rows, which the serving driver bounds by its slot ceiling and not by
+/// the prompt pass (an operator choice, multiples of 16 up to 512). The pass scratch's row roles are cut for it.
+pub(crate) const fn pass_rows(chunk: u64) -> u64 {
+    if chunk > PASS_ANSWER_ROWS {
+        chunk
+    } else {
+        PASS_ANSWER_ROWS
+    }
+}
+
+/// **What a seat's verify pass takes on the hybrid engine, at most**: a checkpoint of its recurrent state and window
+/// (`crate::hybrid::HybridEngine::verify_buffers`, the shadow, kept as a spare after its commit), then for each recurrent
+/// layer the pass's convolution input rows and its two gate rows, `VERIFY_MAX_ROWS` rows of each. Those replay rows are
+/// one verify call's, cut for its rows and given back with its last commit (`crate::hybrid` `VerifySaves`); priced here a
+/// seat at the most a seat verifies, a bound the seats' pool kind keeps (under one budget both are records of `P`).
+pub(crate) fn hybrid_verify_buffers(
+    widths: &HybridWidths,
+    recurrent_layers: u64,
+) -> Option<Vec<u64>> {
+    let rows = |elements: usize| {
+        u64::try_from(VERIFY_MAX_ROWS.checked_mul(elements)?)
+            .ok()?
+            .checked_mul(4)
+    };
+    let mut buffers = hybrid_seat_state_buffers(widths, recurrent_layers)?;
+    for _ in 0..recurrent_layers {
+        buffers.extend([
+            rows(widths.channels())?,
+            rows(widths.value_heads)?,
+            rows(widths.value_heads)?,
+        ]);
+    }
+    Some(buffers)
+}
+
+/// **The records one seat takes from the one byte budget `P` on the hybrid engine, as the engine cuts them** (the host's floor
+/// of one budget reads them, the coordinator's ruling of 2026-11-21: a backend's own figure in place of the host's f32
+/// estimate, which priced the 27B's 226 MB at 379 MB): the seat's state (in half where the kernels keep it so) and window,
+/// then where the model `verifies` its checkpoint and replay rows ([`hybrid_verify_buffers`]), each buffer in bytes before the
+/// allocator's rounding. `None` for a shape without a recurrence.
+#[must_use]
+pub fn one_budget_seat_record_buffers(shape: &ModelShapeRepr, verifies: bool) -> Option<Vec<u64>> {
+    let (widths, attention_layers) = hybrid_widths_of(shape)?;
+    let recurrent_layers = shape.layers.checked_sub(attention_layers)?;
+    let mut buffers = hybrid_seat_state_buffers(&widths, recurrent_layers)?;
+    if verifies {
+        buffers.extend(hybrid_verify_buffers(&widths, recurrent_layers)?);
+    }
+    Some(buffers)
+}
+
+/// **Every buffer the hybrid engine allocates for `seats` seats of `positions` positions and passes
+/// of at most `chunk` tokens**, in bytes before page rounding: what `crate::hybrid::HybridEngine`
+/// allocates when it is cut (per attention layer a key and a value cache over the pool cut whole,
+/// per recurrent layer one resident state and window, the others cut as seats are taken; the vector
+/// arena; every seat's row of the block table; the two pick buffers) and what one pass allocates
+/// while it runs. A role the shape does not have still
+/// takes the allocator's floor of one word.
+pub(crate) fn hybrid_engine_buffers(
+    widths: &HybridWidths,
+    (layers, attention_layers): (u64, u64),
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+) -> Option<Vec<u64>> {
+    let word = |elements: usize| u64::try_from(elements).ok()?.checked_mul(4);
+    let recurrent_layers = layers.checked_sub(attention_layers)?;
+    let blocks = positions.div_ceil(METAL_BLOCK_POSITIONS).max(1);
+    let cache = u64::try_from(widths.kv())
+        .ok()?
+        .checked_mul(METAL_BLOCK_POSITIONS)?
+        .checked_mul(blocks)?
+        .checked_mul(seats)?
+        .checked_mul(2)?;
+    let mut buffers = Vec::new();
+    for _ in 0..attention_layers {
+        buffers.extend([cache, cache]);
+    }
+    // **One resident set of recurrent buffers**: the engine cuts a seat's own state when the seat is
+    // taken (`acquire_seat`, `crate::hybrid::HybridEngine::own_state`); the working set prices the
+    // other seats' states apart ([`hybrid_seat_state_buffers`], [`working_set`]).
+    buffers.extend(hybrid_seat_state_buffers(widths, recurrent_layers)?);
+    buffers.push(word(hybrid_vector_elements(
+        widths,
+        usize::try_from(layers).ok()?,
+        usize::try_from(attention_layers).ok()?,
+    ))?);
+    // Every id's row of the block table, one entry of slack each (`tenta_cache::BlockTable`).
+    buffers.push(block_table_bytes(seats, positions)?);
+    buffers.extend(pick_buffers(seats)?);
+    buffers.extend(hybrid_pass_scratch_buffers(widths, chunk)?);
+    Some(buffers)
+}
+
+/// **The hybrid pass's scratch, kept from pass to pass** (`crate::hybrid` `scratch`, the memory contract's C1.3), each role
+/// at the widest pass an engine of prompt passes of at most `chunk` rows runs ([`pass_rows`], [`PASS_ANSWER_ROWS`]), in bytes
+/// before page rounding: what [`hybrid_engine_buffers`] prices for it. A drafter that borrows a role and needs it wider is charged the difference with its own part
+/// (`crate::dspine::dspine_lent_growth_bytes`).
+pub(crate) fn hybrid_pass_scratch_buffers(widths: &HybridWidths, chunk: u64) -> Option<Vec<u64>> {
+    // the row roles at the widest pass; the last normed rows and the logits at the widest answer, a verify
+    // call's rows or a batched step of every seat; the tokens and the rotary table; the half copy of the widest product
+    // input; the post-norm rows the MTP head follows; the split attention's partials up to their kept bound; a placeholder
+    // for the capture, the W8A8 scratch and the image rows, each of which a pass that uses it cuts for itself alone.
+    let word = |elements: usize| u64::try_from(elements).ok()?.checked_mul(4);
+    let pass = pass_rows(chunk);
+    let mut buffers = Vec::new();
+    for elements in hybrid_pass_rows(widths) {
+        buffers.push(word(elements)?.checked_mul(pass)?.max(4));
+    }
+    buffers.push(word(widths.hidden)?.checked_mul(PASS_ANSWER_ROWS)?);
+    buffers.push(word(widths.vocabulary)?.checked_mul(PASS_ANSWER_ROWS)?);
+    buffers.push(pass.checked_mul(4)?);
+    buffers.push(word(widths.rotary_dim)?.checked_mul(pass)?);
+    let widest = widths
+        .hidden
+        .max(widths.feed_forward)
+        .max(widths.inner())
+        .max(widths.query_heads * widths.head_dim);
+    buffers.push(
+        u64::try_from(widest)
+            .ok()?
+            .checked_mul(2)?
+            .checked_mul(pass)?,
+    );
+    buffers.push(word(widths.hidden)?.checked_mul(pass)?);
+    // the split attention's partials at their kept bound, then the placeholders of the capture, the W8A8 scratch and
+    // the image rows
+    buffers.push(PASS_PARTIALS_KEPT_BYTES);
+    buffers.extend([PASS_PLACEHOLDER_BYTES; 6]);
+    Some(buffers)
+}
+
+/// **The hybrid widths of a placement shape that declares a recurrence**, with the attention
+/// layers its interval implies; `None` for a shape without one or with widths past a word.
+fn hybrid_widths_of(shape: &ModelShapeRepr) -> Option<(HybridWidths, u64)> {
+    if shape.recurrence_present == 0 || shape.recurrence_full_attention_interval == 0 {
+        return None;
+    }
+    let size = |value: u64| usize::try_from(value).ok();
+    Some((
+        HybridWidths {
+            hidden: size(shape.hidden)?,
+            feed_forward: size(shape.feed_forward)?,
+            query_heads: size(shape.query_heads)?,
+            kv_heads: size(shape.kv_heads)?,
+            head_dim: size(shape.head_dim)?,
+            rotary_dim: size(shape.rotary_dim)?,
+            gated: true,
+            key_heads: size(shape.recurrence_key_heads)?,
+            value_heads: size(shape.recurrence_value_heads)?,
+            state: size(shape.recurrence_state)?,
+            conv_kernel: size(shape.recurrence_conv_kernel)?,
+            vocabulary: size(shape.vocabulary)?,
+        },
+        shape.layers / shape.recurrence_full_attention_interval,
+    ))
+}
+
+/// **The working set of the Metal engine for a shape under `mode`** (ADR-0039 group 18; ABI 50's
+/// accounting: [`PoolMode::Seats`] for every pool kind but `POOL_ONE_BUDGET`): `seats` ids of `positions`
+/// positions over a pool cut whole, passes of at most `chunk` tokens, every buffer
+/// [`engine_buffers`] names outside its KV cache, charged in whole pages, as `alloc` charges it.
+/// Under [`PoolMode::Seats`] the hybrid engine also prices the states of the seats past the first
+/// ([`hybrid_seat_state_buffers`]) and every seat's verify checkpoint ([`hybrid_verify_buffers`]),
+/// a slope a seat. Under [`PoolMode::OneBudget`] both are records of the pool's one budget (a
+/// state charged at `acquire_seat`, `get_seat_supply`'s `seat_acquire_bytes`; a checkpoint held
+/// from a seat's verify to its commit), and so is the one resident set of recurrent buffers the engine
+/// cuts with its caches (`crate::hybrid::HybridEngine::new`), so nothing grows with `seats` but the two
+/// tables an id holds, priced by name (`id_bound_table_bytes`: the block table and the pick buffers).
+///
+/// **Its parts** (ABI 51, the memory contract's C6): `pass_scratch_bytes` is the pass's kept scratch (the
+/// engine's [`dense_pass_scratch_buffers`], [`hybrid_pass_scratch_buffers`], an encoder's pass buffers),
+/// which the engine cuts with its caches; `code_bytes` the tables (the block table and the pick buffers, an
+/// id bound's) and the vector arena or norms the engine uploads from the plan; no graph or exchange. Under
+/// [`PoolMode::OneBudget`] the parts are the whole charge; under [`PoolMode::Seats`] the hybrid engine's
+/// states and checkpoints, which are no part, are what the host prints as `unattributed`.
+///
+/// # Errors
+///
+/// What [`engine_buffers`] refuses: no seat, and sizes past sixty-four bits.
+pub fn working_set(
+    mode: PoolMode,
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+    page: u64,
+) -> AppleResult<WorkingSetRepr> {
+    working_set_and_parts(mode, shape, seats, positions, chunk, page).map(|(priced, _)| priced)
+}
+
+/// [`working_set`] and the parts the shared model priced it from (the whole charge under [`PoolMode::OneBudget`]).
+fn working_set_and_parts(
+    mode: PoolMode,
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+    page: u64,
+) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
+    let past_sixty_four =
+        || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
+    let buffers = engine_buffers(shape, seats, positions, chunk)?;
+    let cache_layers = kv_block_bytes(
+        shape,
+        KvBlockBytesRepr::ENCODING_FP16,
+        KvBlockBytesRepr::ENCODING_FP16,
+    )?
+    .cache_layers;
+    let encoder = crate::encoder_layout::EncoderFamily::of(shape);
+    let hybrid = shape.recurrence_present != 0 && encoder.is_none();
+    let dense = shape.recurrence_present == 0 && encoder.is_none();
+    let hybrid_widths = if hybrid {
+        Some(hybrid_widths_of(shape).ok_or_else(past_sixty_four)?)
+    } else {
+        None
+    };
+    // the one resident set of recurrent buffers, after the attention caches in the hybrid list
+    let resident = hybrid_widths.as_ref().map_or(0, |(_, attention_layers)| {
+        2 * shape.layers.saturating_sub(*attention_layers)
+    });
+    let working: Vec<u64> = buffers
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, bytes)| {
+            let index = index as u64;
+            let cache = if dense {
+                index < cache_layers * 4 && index % 4 < 2
+            } else {
+                index < cache_layers * 2
+            };
+            // under one budget the resident set is a record of `P`, as every seat's own is
+            let record = mode == PoolMode::OneBudget
+                && hybrid
+                && (cache_layers * 2..cache_layers * 2 + resident).contains(&index);
+            (!cache && !record).then_some(bytes)
+        })
+        .collect();
+    // what the buffers take on the device, each in whole pages as Metal allocates it, and their bytes
+    let sum = |buffers: &[u64]| {
+        buffers
+            .iter()
+            .try_fold(0_u64, |sum, bytes| sum.checked_add(charged(*bytes, page)))
+            .ok_or_else(past_sixty_four)
+    };
+    let raw = |buffers: &[u64]| {
+        buffers
+            .iter()
+            .try_fold(0_u64, |sum, bytes| sum.checked_add(*bytes))
+            .ok_or_else(past_sixty_four)
+    };
+    // the pass's kept scratch closes every engine's list
+    let pass_len = match (&hybrid_widths, encoder) {
+        (Some((widths, _)), _) => hybrid_pass_scratch_buffers(widths, chunk)
+            .ok_or_else(past_sixty_four)?
+            .len(),
+        (None, Some(family)) => family
+            .pass_bytes(
+                usize::try_from(positions.min(crate::encoder_layout::MAX_ENCODER_POSITIONS as u64))
+                    .map_err(|_| past_sixty_four())?,
+            )
+            .ok_or_else(past_sixty_four)?
+            .len(),
+        (None, None) => DENSE_PASS_SCRATCH_ROLES.len(),
+    };
+    let tables_from = if mode == PoolMode::Seats && hybrid {
+        usize::try_from(resident).map_err(|_| past_sixty_four())?
+    } else {
+        0
+    };
+    let tables_to = working
+        .len()
+        .checked_sub(pass_len)
+        .filter(|end| *end >= tables_from)
+        .ok_or_else(past_sixty_four)?;
+    // **the parts the one shared model prices** (ADR-0069 step 7, `tenta_pool_runtime::price`): the tables and the
+    // uploaded vectors or norms as code, the pass's kept scratch, every allocation its own entry, charged in whole pages
+    let parts = tenta_pool_runtime::WorkingParts {
+        code: working[tables_from..tables_to].to_vec(),
+        pass_scratch: working[tables_to..].to_vec(),
+        ..tenta_pool_runtime::WorkingParts::default()
+    };
+    let mut priced = tenta_pool_runtime::price(
+        &parts,
+        tenta_pool_runtime::Pricing::charge(&ApplePricing { page }),
+    )?;
+    // **`bytes` is what the buffers hold, unrounded** (the shared model's is each part page-aligned, which with no
+    // granule past the page is `budgeted` itself, and the host would then charge `bytes` and a granule an allocation
+    // where this backend's charge is `budgeted`, the C6 rule: the review of the adoption)
+    priced.bytes = raw(&working)?;
+    if mode == PoolMode::OneBudget {
+        return Ok((priced, parts));
+    }
+    // **under a pool of seats the hybrid engine's resident set and its seats' states and checkpoints are no part** (the
+    // host prints them as `unattributed`): charged beside the parts, as before
+    let resident = &working[..tables_from];
+    let mut budgeted = priced
+        .budgeted
+        .checked_add(sum(resident)?)
+        .ok_or_else(past_sixty_four)?;
+    let mut bytes = priced.bytes;
+    let mut allocations = priced
+        .allocations
+        .checked_add(resident.len() as u64)
+        .ok_or_else(past_sixty_four)?;
+    // **Every seat past the first cuts its own recurrent state at `acquire_seat`** (TF-P02-104, the
+    // ABI 41 audit of 2026-11-12): the working set prices `seats - 1` of them, a slope a seat, so the
+    // pool is cut beside them and the host's seat probe charges nothing twice (it subtracts what one
+    // more slot's working set already prices).
+    if mode == PoolMode::Seats
+        && let Some((widths, attention_layers)) = &hybrid_widths
+    {
+        let recurrent_layers = shape
+            .layers
+            .checked_sub(*attention_layers)
+            .ok_or_else(past_sixty_four)?;
+        let states =
+            hybrid_seat_state_buffers(widths, recurrent_layers).ok_or_else(past_sixty_four)?;
+        // **Every seat that verifies keeps a checkpoint of its own** (`hybrid_verify_buffers`), the
+        // first included, priced as a slope a seat as AMD prices its verify shadows: the bytes are
+        // held from a seat's first verify until it is retired.
+        let verify = hybrid_verify_buffers(widths, recurrent_layers).ok_or_else(past_sixty_four)?;
+        let slope = |total: u64, a_seat: u64, a_verify: u64| {
+            a_seat
+                .checked_mul(seats.saturating_sub(1))
+                .and_then(|states| total.checked_add(states))
+                .and_then(|total| a_verify.checked_mul(seats)?.checked_add(total))
+                .ok_or_else(past_sixty_four)
+        };
+        budgeted = slope(budgeted, sum(&states)?, sum(&verify)?)?;
+        bytes = slope(bytes, raw(&states)?, raw(&verify)?)?;
+        // the seats' buffers are allocations too: each is charged in whole pages, and the host holds the charge to
+        // the bytes and a granule an allocation
+        allocations = slope(allocations, states.len() as u64, verify.len() as u64)?;
+    }
+    // **`budgeted` is what the allocations take on the device**, every buffer in whole pages as Metal allocates it
+    // (`currentAllocatedSize` grows by exactly that, the C6 card test), so the host charges it and adds no granule an
+    // allocation
+    priced.allocations = allocations;
+    priced.bytes = bytes;
+    priced.budgeted = budgeted;
+    Ok((priced, parts))
+}
+
+/// **The Apple GPU's pricing** (ADR-0069 step 7, `tenta_pool_runtime::Pricing`): every allocation charged in whole
+/// pages (`page`, the system's; Metal allocates a shared buffer in whole pages and `currentAllocatedSize` grows by
+/// exactly that, so the granule is the page too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApplePricing {
+    pub page: u64,
+}
+
+impl ApplePricing {
+    /// **A seat's records of `P` as the host charges them** (`tenta_pool_runtime::Pricing::seat_records`): the state set,
+    /// and with `verifies` its checkpoint and replay rows; `None` for a model without a recurrence.
+    #[must_use]
+    pub fn seat_record_bytes(&self, shape: &ModelShapeRepr, verifies: bool) -> Option<u64> {
+        tenta_pool_runtime::Pricing::seat_records(self, shape).map(|records| records.of(verifies))
+    }
+}
+
+/// **What a working set is asked for** ([`working_set`]'s arguments past the shape).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleQuery {
+    pub mode: PoolMode,
+    pub seats: u64,
+    pub positions: u64,
+    pub chunk: u64,
+}
+
+impl tenta_pool_runtime::Pricing for ApplePricing {
+    type Shape = ModelShapeRepr;
+    type Query = AppleQuery;
+    type Error = AppleRefusal;
+
+    fn charge(&self) -> tenta_pool_runtime::AllocationCharge {
+        tenta_pool_runtime::AllocationCharge {
+            page: self.page.max(1),
+            granule: 1,
+        }
+    }
+
+    /// The parts of [`working_set`] under the one byte budget, where they are the whole charge (`query.mode` is not
+    /// read: under a pool of seats the hybrid engine's states and checkpoints are charged beside the parts).
+    fn parts(
+        &self,
+        shape: &ModelShapeRepr,
+        query: &AppleQuery,
+    ) -> AppleResult<tenta_pool_runtime::WorkingParts> {
+        working_set_and_parts(
+            PoolMode::OneBudget,
+            shape,
+            query.seats,
+            query.positions,
+            query.chunk,
+            self.page,
+        )
+        .map(|(_, parts)| parts)
+    }
+
+    /// **This backend's working set** ([`working_set`]: the shared model's charge, its `bytes` what the buffers hold,
+    /// and under a pool of seats the hybrid engine's states and checkpoints beside the parts).
+    fn working_set(
+        &self,
+        shape: &ModelShapeRepr,
+        query: &AppleQuery,
+    ) -> AppleResult<WorkingSetRepr> {
+        working_set(
+            query.mode,
+            shape,
+            query.seats,
+            query.positions,
+            query.chunk,
+            self.page,
+        )
+    }
+
+    /// **A hybrid seat's records of `P`** ([`one_budget_seat_record_buffers`], each buffer in whole pages): its state set,
+    /// and a verify checkpoint with its replay rows; `None` for a model without a recurrence.
+    fn seat_records(&self, shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::SeatRecords> {
+        let page = self.page.max(1);
+        let charged = |verifies: bool| {
+            one_budget_seat_record_buffers(shape, verifies).map(|buffers| {
+                buffers.iter().fold(0_u64, |sum, bytes| {
+                    sum.saturating_add(bytes.div_ceil(page).saturating_mul(page))
+                })
+            })
+        };
+        let state = charged(false)?;
+        let with_verify = charged(true)?;
+        Some(tenta_pool_runtime::SeatRecords {
+            state,
+            verify: with_verify.saturating_sub(state),
+        })
+    }
+}
+
+#[cfg(test)]
+mod seat_record_tests {
+    use super::*;
+
+    fn qwen38_27b() -> ModelShapeRepr {
+        ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 64,
+            hidden: 5120,
+            feed_forward: 17408,
+            query_heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_elements: 1024,
+            rotary_dim: 64,
+            rope_base_bits: 10_000_000.0_f32.to_bits(),
+            epsilon_bits: 1.0e-6_f32.to_bits(),
+            context: 262_144,
+            vocabulary: 248_320,
+            recurrence_present: 1,
+            recurrence_reserved: 0,
+            recurrence_state: 128,
+            recurrence_key_heads: 16,
+            recurrence_value_heads: 48,
+            recurrence_conv_kernel: 4,
+            recurrence_full_attention_interval: 4,
+            moe: tenta_device::plugin::repr::MoeShapeRepr::NONE,
+            stream: tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        }
+    }
+
+    /// **The shared pricing model answers this backend's working set and seat records** (ADR-0069 step 7): under one
+    /// budget the trait's working set is `working_set`'s, its parts add up to the charge exactly, and the seat records
+    /// are the state set and the checkpoint with its replay rows, each buffer in whole pages, as the host summed them.
+    ///
+    /// **Mutation.** Lump a part's allocations into one entry, or leave the replay rows out of `verify`: this fails.
+    #[test]
+    fn the_shared_pricing_answers_the_working_set_and_the_seat_records() {
+        use tenta_pool_runtime::Pricing as _;
+        let shape = qwen38_27b();
+        let pricing = ApplePricing { page: 16_384 };
+        let query = AppleQuery {
+            mode: PoolMode::OneBudget,
+            seats: 128,
+            positions: 262_144,
+            chunk: 256,
+        };
+        let priced = pricing.working_set(&shape, &query).expect("priced");
+        assert_eq!(
+            priced,
+            working_set(PoolMode::OneBudget, &shape, 128, 262_144, 256, 16_384).expect("a set")
+        );
+        assert_eq!(
+            priced.budgeted,
+            priced.code_bytes + priced.pass_scratch_bytes
+        );
+        // the parts priced by the shared model are the charge; `bytes` stays what the buffers hold, below it
+        let parts = pricing.parts(&shape, &query).expect("parts");
+        let shared = tenta_pool_runtime::price(&parts, pricing.charge()).expect("priced");
+        assert_eq!(
+            (shared.budgeted, shared.allocations),
+            (priced.budgeted, priced.allocations)
+        );
+        assert!(priced.bytes < priced.budgeted, "{priced:?}");
+        let summed = |verifies: bool| {
+            one_budget_seat_record_buffers(&shape, verifies)
+                .expect("buffers")
+                .iter()
+                .map(|bytes| bytes.div_ceil(16_384) * 16_384)
+                .sum::<u64>()
+        };
+        let records = pricing.seat_records(&shape).expect("records");
+        assert_eq!(
+            (records.of(false), records.of(true)),
+            (summed(false), summed(true))
+        );
+    }
+
+    /// **A seat's records are the engine's own buffers** (the host's floor of one budget reads them): on the 27B the state set
+    /// of 48 recurrent layers is 81,395,712 B (a half state of 1,572,864 B and a window of 122,880 B a layer), and a verifying
+    /// seat adds its checkpoint (the same set) and its replay rows (32 rows of 10,240 channels and of the two 48-wide gates, 63,504,384
+    /// B): 226,295,808 B. A dense shape has none.
+    ///
+    /// **Mutation (run).** Leave the checkpoint out, or price the state in `f32`: a figure moves.
+    #[test]
+    fn a_seats_records_are_the_engines_buffers() {
+        let shape = qwen38_27b();
+        let sum = |verifies| -> u64 {
+            one_budget_seat_record_buffers(&shape, verifies)
+                .expect("a hybrid shape")
+                .iter()
+                .sum()
+        };
+        assert_eq!(sum(false), 81_395_712);
+        assert_eq!(sum(true), 81_395_712 * 2 + 63_504_384);
+        let dense = ModelShapeRepr {
+            recurrence_present: 0,
+            ..shape
+        };
+        assert_eq!(one_budget_seat_record_buffers(&dense, true), None);
+    }
+}

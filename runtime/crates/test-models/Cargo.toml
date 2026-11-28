@@ -1,0 +1,13 @@
+[package]
+name = "tenta-test-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# No dependency: this crate is a development edge of every crate whose tests read a model file, and
+# it must add nothing to what they build.
+[dependencies]

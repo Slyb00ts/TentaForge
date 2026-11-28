@@ -1,0 +1,4 @@
+# The pair the serving road runs today: `--devices 0,1 --span tensor`, one tensor group of
+# two over every layer, declared by the operator rather than chosen by the planner.
+machine 0 cards=2 target=gfx1201 memory=32GiB links=peer latency_us=13.6 bytes_per_us=27000
+declare tensor 0,1

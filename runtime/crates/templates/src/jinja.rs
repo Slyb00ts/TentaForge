@@ -1,0 +1,3110 @@
+// =============================================================================
+// File: jinja.rs
+// Description: A closed, enumerated Jinja subset: every construct listed, every name declared,
+//              every loop metered by the sandbox session it is handed.
+// Example: evaluate(source, &scope, session)?  // reachable only from inside Sandbox::run
+// =============================================================================
+
+//! A chat template is a program that arrives with the model, and chapter 20 puts Jinja among the
+//! template forms. The card is blunt about what follows: *"Jinja templates are code. Even a
+//! signed template can loop or allocate without end."* So this module implements a subset
+//! that is **closed and enumerated**, and meters every step of it.
+//!
+//! Closed is the property that matters; small is how the closure is kept checkable. The subset grew
+//! on 2026-08-26 from the six statements Bielik's 209 bytes need to what
+//! `qwen38-27b-Q4_K_M.gguf`'s 8 952 bytes need, and every addition below is here because a
+//! template a model file declares writes it. Nothing was added speculatively, and the rule that
+//! anything outside the list is a refusal rather than text passed through did not move.
+//!
+//! ## The closed set of statements
+//!
+//! | construct | form |
+//! |---|---|
+//! | output | `{{ expr }}` |
+//! | condition | `{% if cond %}` … `{% elif cond %}` … `{% else %}` … `{% endif %}` |
+//! | iteration | `{% for name in expr %}` … `{% endfor %}`, and `{% for k, v in expr %}` |
+//! | binding | `{% set name = expr %}` and `{% set namespace.attribute = expr %}` |
+//! | macro | `{% macro name(param, param=default) %}` … `{% endmacro %}` |
+//! | comment | `{# … #}` |
+//! | whitespace control | `{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}` |
+//!
+//! **Block whitespace is rendered as `transformers` and llama.cpp render a chat template**
+//! (`trim_blocks` and `lstrip_blocks` on): the first newline after a block or comment tag is not
+//! output, and the spaces and tabs before such a tag alone on its line are not either. A template
+//! that writes its tags on lines of their own (OLMoE's) renders the prompt its model was trained
+//! on, not one with a newline a tag.
+//!
+//! `include`, `extends`, `block`, `import`, `call`, `filter`, `with` and `raw` are **not** here, and
+//! a template naming one is [`TemplateRefusal::MalformedSource`] saying so. `{% for %}` has no
+//! `else` arm and no inline `if` filter.
+//!
+//! ## The closed set of expressions
+//!
+//! Precedence, loosest first, which is Jinja's own order:
+//!
+//! 1. `X if C else Y`
+//! 2. `or`
+//! 3. `and`
+//! 4. `not`
+//! 5. `==` `!=` `<` `>` `<=` `>=` `in` `not in` `is` `is not`
+//! 6. `+` `-` (text joins text, a number adds a number, and a mixed pair is a refusal)
+//! 7. `~` (joins the printed form of both sides)
+//! 8. unary `-`
+//! 9. `|` filters
+//! 10. `.name`, `['key']`, `[0]`, `[a:b:c]`, `name(args)`, `.method(args)`
+//!
+//! There is no `*`, `/`, `//`, `%` or `**`; no list or dictionary literal; and the only callable
+//! things are the two named functions below and the macros the template itself defined. A call
+//! whose callee is not a plain name — `a.b.c()` beyond the method set, or an expression that
+//! evaluates to something callable — does not parse.
+//!
+//! | closed set | members | anything else |
+//! |---|---|---|
+//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` | [`TemplateRefusal::UnknownFilter`] |
+//! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `true` `false` | [`TemplateRefusal::UnknownTest`] |
+//! | functions | `namespace` `raise_exception` | [`TemplateRefusal::UnknownCallable`] |
+//! | methods | `startswith` `endswith` | [`TemplateRefusal::UnknownCallable`] |
+//! | `loop` | `index0` `index` `first` `last` `length` `previtem` `nextitem` | [`TemplateRefusal::UnknownVariable`] |
+//!
+//! ## Why an unknown name is still a refusal — and what changed
+//!
+//! Jinja renders an undefined variable as the empty string. That is exactly wrong here: a template
+//! written against a newer environment would render a prompt with a turn missing and nothing would
+//! say so. [`TemplateRefusal::UnknownVariable`] is the answer instead, and **that rule is
+//! unchanged**: a name the environment does not hold is a refusal, and asking `is defined` about it
+//! is a refusal too, because the question is about a name nobody declared.
+//!
+//! What was added is narrower and is a property of the *environment*, not of the language:
+//! [`Value::Unset`]. A name the environment **declares and does not supply** — because the
+//! capability behind it does not exist in this build — answers **any test in the closed set**,
+//! answers `false` to a truth test, and is replaced by `default(…)`. **Every other use of it is
+//! [`TemplateRefusal::OptionalNotSupplied`]**, naming the capability that is missing. Printing it,
+//! joining it, iterating it, indexing it, comparing it and taking an attribute of it are all
+//! refusals, exactly as before.
+//!
+//! A test is included because it is the one construct that cannot produce a prompt with a turn
+//! quietly missing: it yields a decision, not text, and the decision it yields is the one real
+//! Jinja yields for an undefined name — see [`Test::holds_for_unsupplied`]. Restricting it to
+//! `defined` and `undefined` looked stricter and was not: it made every Qwen conversation with a
+//! prior assistant turn unrenderable, because that template asks `message.reasoning_content is
+//! string` before it asks anything else about the turn.
+//!
+//! The distinction is *who decided*. In real Jinja every name is implicitly optional, so a typo and
+//! a capability gap are the same thing. Here only the names
+//! [`crate::template::ConversationTemplate::root_scope`] writes down are optional, each with the
+//! reason it is not supplied; everything else is still refused by name. `ADR-0007` carries the
+//! argument for and against.
+//!
+//! ## Why nothing here can run away
+//!
+//! Every loop in the tokenizer, the parser and the evaluator calls [`SandboxSession::step`]; every
+//! byte of output goes through [`SandboxSession::emit`] or, inside a macro, through
+//! [`SandboxSession::hold`] on a capture buffer; every value bound into a scope is charged to
+//! [`SandboxSession::hold`] and released when the scope pops. [`MAX_NESTING_DEPTH`] is checked
+//! *before* recursing, so a template of ten thousand nested `for` blocks is
+//! [`TemplateRefusal::NestingTooDeep`] and not a stack overflow, and the same is true of
+//! [`MAX_EXPRESSION_DEPTH`] for parentheses and [`MAX_CALL_DEPTH`] for a macro that calls itself.
+//!
+//! ## Why `evaluate` is not public
+//!
+//! It takes a [`SandboxSession`], which cannot be constructed outside `tenta-processors`. The only
+//! way to reach it is [`crate::template::ConversationTemplate::render`], which runs it inside
+//! [`tenta_processors::Sandbox::run`]. That is the unsandboxed path being unrepresentable rather
+//! than merely discouraged; the crate root carries the `compile_fail` doctest that proves it.
+
+use crate::error::{TemplateRefusal, TemplateResult};
+use crate::provenance::Provenance;
+use std::ops::Range;
+use std::rc::Rc;
+use tenta_processors::SandboxSession;
+
+/// The deepest a template may nest blocks. Checked before recursing.
+pub const MAX_NESTING_DEPTH: u32 = 16;
+
+/// The most operands one `+`, `-` or `~` chain may join.
+///
+/// Parsing is not inside the session — the parser takes no [`SandboxSession`], because it runs
+/// before there is anything to meter — so the things it can allocate proportionally to the source
+/// need bounds of their own. Bielik's declared template joins six.
+pub const MAX_CONCATENATION_OPERANDS: usize = 64;
+
+/// The most lexemes one `{{ }}` or `{% %}` body may hold.
+///
+/// The parser's second source-proportional allocation. Qwen's longest expression lexes to under
+/// thirty.
+pub const MAX_EXPRESSION_LEXEMES: usize = 512;
+
+/// The deepest one expression may nest parentheses, calls and subscripts. Checked before recursing.
+pub const MAX_EXPRESSION_DEPTH: u32 = 24;
+
+/// The most macros one template may define.
+pub const MAX_MACROS: usize = 32;
+
+/// The most `namespace()` objects one evaluation may create.
+pub const MAX_NAMESPACES: usize = 64;
+
+/// The deepest a macro may call a macro. Checked before entering the body.
+pub const MAX_CALL_DEPTH: u32 = 8;
+
+/// The most arguments one call may carry.
+pub const MAX_CALL_ARGUMENTS: usize = 16;
+
+/// A value the render environment holds.
+///
+/// A closed set. There is no general "undefined" variant: [`Self::Unset`] is a name the environment
+/// *declared* as not supplied, which is a different fact from a name nobody declared — that one is
+/// still [`TemplateRefusal::UnknownVariable`] and never becomes a value at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Value {
+    /// Text, with the byte ranges of it a client wrote. See [`crate::provenance`]: the ranges ride
+    /// along through every operation so the rendered prompt can say which of its bytes are content.
+    Text(String, Provenance),
+    Number(i64),
+    Bool(bool),
+    List(Vec<Value>),
+    /// A map: each key with the byte ranges of it a client wrote (ADR-0051), and its value. A key
+    /// the template or the environment named carries none; a key of request data
+    /// ([`Self::of`]) is the client's whole, so `items` and `tojson` keep it content.
+    Map(Vec<(String, Provenance, Value)>),
+    /// Jinja's `none`, and the value of a key that exists and holds nothing.
+    None,
+    /// A name the environment declares and does not supply, carrying why it is not supplied.
+    ///
+    /// The only three things a template may do with it: ask `is defined` / `is undefined`, test it
+    /// for truth (it is false), and replace it with `default(…)`. Everything else is
+    /// [`TemplateRefusal::OptionalNotSupplied`].
+    Unset(&'static str),
+    /// A `namespace()` object, as an index into the evaluation's namespace store.
+    ///
+    /// An index rather than a shared cell because a namespace outlives the scope it was created in
+    /// — `{% set ns.flag = false %}` inside a loop has to be visible after the loop — and an index
+    /// keeps that lifetime explicit without interior mutability.
+    Namespace(usize),
+}
+
+impl Value {
+    /// A map whose every key the template or the environment named, none of it a client's.
+    pub(crate) fn template_map(entries: Vec<(String, Value)>) -> Self {
+        Self::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, Provenance::none(), value))
+                .collect(),
+        )
+    }
+
+    /// A request-supplied structured value as a template value.
+    pub(crate) fn of(data: &crate::chat::TemplateData) -> Self {
+        use crate::chat::TemplateData;
+        match data {
+            TemplateData::Text(text) => Self::Text(text.clone(), Provenance::whole(text.len())),
+            TemplateData::Integer(number) => Self::Number(*number),
+            TemplateData::Bool(flag) => Self::Bool(*flag),
+            TemplateData::Null => Self::None,
+            TemplateData::List(items) => Self::List(items.iter().map(Self::of).collect()),
+            TemplateData::Map(entries) => Self::Map(
+                entries
+                    .iter()
+                    .map(|(key, value)| {
+                        (key.clone(), Provenance::whole(key.len()), Self::of(value))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A short name for the kind, for a type-mismatch refusal.
+    const fn kind(&self) -> &'static str {
+        match self {
+            Self::Text(..) => "text",
+            Self::Number(_) => "a number",
+            Self::Bool(_) => "a boolean",
+            Self::List(_) => "a list",
+            Self::Map(_) => "a map",
+            Self::None => "none",
+            Self::Unset(_) => "a declared-optional name that was not supplied",
+            Self::Namespace(_) => "a namespace",
+        }
+    }
+
+    /// How many bytes this value holds, walked without recursion so a deep value cannot overflow
+    /// the stack while being measured.
+    fn byte_size(&self) -> u64 {
+        let mut total = 0_u64;
+        let mut stack = vec![self];
+        while let Some(value) = stack.pop() {
+            match value {
+                Self::Text(text, provenance) => {
+                    total = total
+                        .saturating_add(text.len() as u64)
+                        .saturating_add(provenance.byte_size());
+                }
+                Self::Number(_) => total = total.saturating_add(8),
+                Self::Bool(_) => total = total.saturating_add(1),
+                // A namespace's bytes are charged where the store holds them, not here, or a
+                // namespace passed around would be charged once per copy of the index.
+                Self::None | Self::Unset(_) | Self::Namespace(_) => {}
+                Self::List(items) => {
+                    for item in items {
+                        stack.push(item);
+                    }
+                }
+                Self::Map(entries) => {
+                    for (key, provenance, item) in entries {
+                        total = total
+                            .saturating_add(key.len() as u64)
+                            .saturating_add(provenance.byte_size());
+                        stack.push(item);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Whether this value counts as true in a bare condition.
+    ///
+    /// [`Self::Unset`] is false, which is the one place a declared-optional name reads as a value
+    /// rather than as a refusal. It is what `{% if tools %}` and `{% if loop.previtem %}` need, and
+    /// it is bounded by the environment's own list of optional names — see the module docs.
+    fn is_truthy(&self) -> bool {
+        match self {
+            Self::Text(text, _) => !text.is_empty(),
+            Self::Number(number) => *number != 0,
+            Self::Bool(flag) => *flag,
+            Self::List(items) => !items.is_empty(),
+            Self::Map(entries) => !entries.is_empty(),
+            Self::None | Self::Unset(_) => false,
+            Self::Namespace(_) => true,
+        }
+    }
+
+    /// The text `{{ }}` writes for this value.
+    ///
+    /// A list, a map, a namespace and `none` have no rendering: printing a structure produces a
+    /// shape nobody chose, and the template meant to index into it. An unsupplied optional name has
+    /// none either, and says which capability is missing instead.
+    fn render(&self, path: &str) -> TemplateResult<String> {
+        Ok(self.render_text(path)?.0)
+    }
+
+    /// [`Self::render`] with the provenance of what it writes: a text keeps its own, a number or a
+    /// boolean is the template's.
+    fn render_text(&self, path: &str) -> TemplateResult<(String, Provenance)> {
+        match self {
+            Self::Text(text, provenance) => Ok((text.clone(), provenance.clone())),
+            Self::Number(number) => Ok((number.to_string(), Provenance::none())),
+            Self::Bool(flag) => Ok((
+                if *flag { "true" } else { "false" }.to_owned(),
+                Provenance::none(),
+            )),
+            Self::Unset(reason) => Err(TemplateRefusal::OptionalNotSupplied {
+                path: path.to_owned(),
+                reason,
+            }),
+            Self::List(_) | Self::Map(_) | Self::None | Self::Namespace(_) => {
+                Err(TemplateRefusal::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "something printable",
+                    found: self.kind(),
+                })
+            }
+        }
+    }
+
+    /// The value itself unless it is an unsupplied optional name, which is a refusal.
+    ///
+    /// **This is the gate that keeps [`Self::Unset`] from flowing anywhere.** Every operator,
+    /// filter and subscript calls it before looking at its operand; the three constructs that are
+    /// allowed to see an `Unset` — `is defined`, `is undefined` and `default` — are the three that
+    /// do not.
+    fn used(&self, path: &str) -> TemplateResult<&Self> {
+        match self {
+            Self::Unset(reason) => Err(TemplateRefusal::OptionalNotSupplied {
+                path: path.to_owned(),
+                reason,
+            }),
+            other => Ok(other),
+        }
+    }
+
+    /// This value written as JSON, for the `tojson` filter.
+    fn to_json(&self, path: &str) -> TemplateResult<String> {
+        let mut json = String::new();
+        self.write_json(&mut json, path)?;
+        Ok(json)
+    }
+
+    fn write_json(&self, out: &mut String, path: &str) -> TemplateResult<()> {
+        match self {
+            Self::Text(text, _) => write_json_string(out, text),
+            Self::Number(number) => out.push_str(&number.to_string()),
+            Self::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+            Self::None => out.push_str("null"),
+            Self::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out, path)?;
+                }
+                out.push(']');
+            }
+            Self::Map(entries) => {
+                out.push('{');
+                for (index, (key, _, item)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_json_string(out, key);
+                    out.push(':');
+                    item.write_json(out, path)?;
+                }
+                out.push('}');
+            }
+            Self::Unset(reason) => {
+                return Err(TemplateRefusal::OptionalNotSupplied {
+                    path: path.to_owned(),
+                    reason,
+                });
+            }
+            Self::Namespace(_) => {
+                return Err(TemplateRefusal::TypeMismatch {
+                    path: path.to_owned(),
+                    expected: "something with a JSON encoding",
+                    found: self.kind(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes one JSON string literal, escaping what JSON requires and nothing else.
+fn write_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+// ---- the closed sets ----------------------------------------------------------------------------
+
+/// The closed filter set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filter {
+    Trim,
+    Upper,
+    Lower,
+    Length,
+    /// Replaces an unsupplied optional name with the argument. One of the three constructs that
+    /// may see a [`Value::Unset`], and the only one that consumes it.
+    Default,
+    String,
+    ToJson,
+    Items,
+    /// Identity. There is no autoescaping in this build — a rendered prompt is text handed to a
+    /// tokenizer, not HTML — so `safe` marks nothing and changes nothing. It is in the set because
+    /// a model file's template writes it and refusing it would refuse the template for a no-op.
+    Safe,
+}
+
+impl Filter {
+    const ALL: &'static [(&'static str, Self)] = &[
+        ("trim", Self::Trim),
+        ("upper", Self::Upper),
+        ("lower", Self::Lower),
+        ("length", Self::Length),
+        ("default", Self::Default),
+        ("string", Self::String),
+        ("tojson", Self::ToJson),
+        ("items", Self::Items),
+        ("safe", Self::Safe),
+    ];
+
+    fn parse(name: &str) -> TemplateResult<Self> {
+        Self::ALL
+            .iter()
+            .find(|(spelling, _)| *spelling == name)
+            .map(|(_, filter)| *filter)
+            .ok_or_else(|| TemplateRefusal::UnknownFilter {
+                name: name.to_owned(),
+            })
+    }
+
+    /// How many arguments this filter takes. A call with the wrong count is a refusal.
+    const fn arity(self) -> usize {
+        match self {
+            Self::Default => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// The closed test set: what may follow `is` or `is not`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Test {
+    Defined,
+    Undefined,
+    None,
+    String,
+    Mapping,
+    Iterable,
+    /// Jinja's `sequence`: anything with a length and an item access (a string, a list, a mapping; an unsupplied name too, like `iterable`).
+    Sequence,
+    True,
+    False,
+}
+
+impl Test {
+    const ALL: &'static [(&'static str, Self)] = &[
+        ("defined", Self::Defined),
+        ("undefined", Self::Undefined),
+        ("none", Self::None),
+        ("string", Self::String),
+        ("mapping", Self::Mapping),
+        ("iterable", Self::Iterable),
+        ("sequence", Self::Sequence),
+        ("true", Self::True),
+        ("false", Self::False),
+    ];
+
+    fn parse(name: &str) -> TemplateResult<Self> {
+        Self::ALL
+            .iter()
+            .find(|(spelling, _)| *spelling == name)
+            .map(|(_, test)| *test)
+            .ok_or_else(|| TemplateRefusal::UnknownTest {
+                name: name.to_owned(),
+            })
+    }
+
+    /// What this test answers about a name the environment declared and did not supply.
+    ///
+    /// A test is the one thing a template can do with such a name that produces a decision rather
+    /// than text, so it is the one thing that cannot render a prompt with a turn quietly missing.
+    /// Every answer here is the answer real Jinja gives for its `Undefined`, checked against
+    /// `jinja2` 3.1.6 and recorded in `evidence/TF-P02-022/raw/`. `iterable` is `true` there because
+    /// `Undefined` has an `__iter__` that raises when it runs; the same holds here, one step later
+    /// and by name — iterating an unsupplied optional is
+    /// [`TemplateRefusal::OptionalNotSupplied`], not an empty loop.
+    const fn holds_for_unsupplied(self) -> bool {
+        matches!(self, Self::Undefined | Self::Iterable | Self::Sequence)
+    }
+
+    fn holds(self, value: &Value) -> bool {
+        if let Value::Unset(_) = value {
+            return self.holds_for_unsupplied();
+        }
+        match self {
+            Self::Defined => true,
+            Self::Undefined => false,
+            Self::None => matches!(value, Value::None),
+            Self::String => matches!(value, Value::Text(..)),
+            Self::Mapping => matches!(value, Value::Map(_)),
+            // Jinja counts a string as iterable, and the ordering of a template's own arms is what
+            // separates the two — `content is string` is asked first in every template that asks
+            // both. Answering `false` here would make that ordering matter in the other direction.
+            Self::Iterable | Self::Sequence => {
+                matches!(value, Value::Text(..) | Value::List(_) | Value::Map(_))
+            }
+            Self::True => matches!(value, Value::Bool(true)),
+            Self::False => matches!(value, Value::Bool(false)),
+        }
+    }
+}
+
+/// The closed set of named functions. Macros are the other callables, and they are defined by the
+/// template itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Function {
+    /// Builds a mutable object whose attributes survive the scope they were assigned in.
+    Namespace,
+    /// Ends the rendering with the message the template wrote.
+    RaiseException,
+}
+
+impl Function {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "namespace" => Some(Self::Namespace),
+            "raise_exception" => Some(Self::RaiseException),
+            _ => None,
+        }
+    }
+}
+
+/// The closed set of methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    StartsWith,
+    EndsWith,
+    /// `text.split(separator)`: the pieces between every occurrence of a non-empty separator, as
+    /// Python splits them. A chat template reads a turn's reasoning out of its content this way.
+    Split,
+    /// `text.strip(chars)`, `lstrip`, `rstrip`: the given characters removed from both ends, the
+    /// start or the end; with no argument, whitespace, as Python strips it.
+    Strip,
+    LeftStrip,
+    RightStrip,
+}
+
+impl Method {
+    fn parse(name: &str) -> TemplateResult<Self> {
+        match name {
+            "startswith" => Ok(Self::StartsWith),
+            "endswith" => Ok(Self::EndsWith),
+            "split" => Ok(Self::Split),
+            "strip" => Ok(Self::Strip),
+            "lstrip" => Ok(Self::LeftStrip),
+            "rstrip" => Ok(Self::RightStrip),
+            other => Err(TemplateRefusal::UnknownCallable {
+                name: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// A binary operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryOp {
+    Add,
+    Subtract,
+    /// `~`: joins the printed form of both sides.
+    Join,
+    Equals,
+    NotEquals,
+    Less,
+    Greater,
+    LessOrEqual,
+    GreaterOrEqual,
+    In,
+    NotIn,
+    And,
+    Or,
+}
+
+// ---- the expression tree -------------------------------------------------------------------------
+
+/// One argument of a call: positional, or named as `name=value`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Argument {
+    name: Option<String>,
+    value: Node,
+}
+
+/// One node of an expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Node {
+    Text(String),
+    Number(i64),
+    Bool(bool),
+    None,
+    Name(String),
+    /// A parenthesised comma-separated list. Only ever read as a membership set by `in`.
+    Tuple(Vec<Node>),
+    Attribute {
+        base: Box<Node>,
+        name: String,
+    },
+    Index {
+        base: Box<Node>,
+        key: Box<Node>,
+    },
+    Slice {
+        base: Box<Node>,
+        start: Option<Box<Node>>,
+        stop: Option<Box<Node>>,
+        step: Option<Box<Node>>,
+    },
+    Filtered {
+        base: Box<Node>,
+        filter: Filter,
+        name: String,
+        arguments: Vec<Node>,
+    },
+    /// A call whose callee is a plain name: a function of [`Function`] or a macro.
+    Call {
+        name: String,
+        arguments: Vec<Argument>,
+    },
+    MethodCall {
+        base: Box<Node>,
+        method: Method,
+        arguments: Vec<Node>,
+    },
+    Negate(Box<Node>),
+    Not(Box<Node>),
+    Binary {
+        op: BinaryOp,
+        left: Box<Node>,
+        right: Box<Node>,
+    },
+    Tested {
+        base: Box<Node>,
+        test: Test,
+        negated: bool,
+    },
+    Conditional {
+        then: Box<Node>,
+        condition: Box<Node>,
+        otherwise: Option<Box<Node>>,
+    },
+}
+
+/// One expression together with the source it was written as, for a refusal that has to quote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Expression {
+    root: Node,
+    spelling: String,
+}
+
+/// What a `{% set %}` binds to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SetTarget {
+    Name(String),
+    /// `{% set ns.attribute = … %}`, which only a `namespace()` accepts.
+    Attribute {
+        object: String,
+        attribute: String,
+    },
+}
+
+/// One macro definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MacroDefinition {
+    name: String,
+    parameters: Vec<(String, Option<Expression>)>,
+    body: Rc<Vec<Statement>>,
+}
+
+/// One node of the parsed template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Statement {
+    Text(String),
+    Output(Expression),
+    If {
+        arms: Vec<(Expression, Vec<Statement>)>,
+        otherwise: Option<Vec<Statement>>,
+    },
+    For {
+        names: Vec<String>,
+        iterable: Expression,
+        body: Vec<Statement>,
+    },
+    Set {
+        target: SetTarget,
+        value: Expression,
+    },
+    Macro(MacroDefinition),
+}
+
+/// What a tag opened with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagKind {
+    Output,
+    Statement,
+    Comment,
+}
+
+/// One lexical token of the template text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Token {
+    kind: TokenKind,
+    at: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokenKind {
+    Text(String),
+    Output(String),
+    Statement(String),
+}
+
+/// One lexeme of an expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Lexeme {
+    Name(String),
+    Text(String),
+    Number(i64),
+    Symbol(&'static str),
+}
+
+/// Evaluates one template into the session's output.
+///
+/// `scope` is the root environment. It is a slice rather than a map so the order the caller built
+/// it in is the order a refusal reports, and because the environment is small and fixed.
+/// What it returns is the byte ranges of the session's output that a client wrote — content, as
+/// opposed to the template's own text and markers — in order.
+pub(crate) fn evaluate(
+    source: &str,
+    scope: &[(String, Value)],
+    session: &mut SandboxSession,
+) -> TemplateResult<Vec<Range<usize>>> {
+    let tokens = tokenize(source, session)?;
+    let mut cursor = 0_usize;
+    let statements = parse_block(&tokens, &mut cursor, 0, None, session)?;
+    if cursor != tokens.len() {
+        let at = tokens.get(cursor).map_or(0, |token| token.at);
+        return Err(TemplateRefusal::UnbalancedBlock {
+            at,
+            expected: "a block opener before it",
+        });
+    }
+    for (_, value) in scope {
+        session.hold(value.byte_size())?;
+    }
+    let mut machine = Machine {
+        session,
+        scopes: vec![scope.to_vec()],
+        macros: Vec::new(),
+        namespaces: Vec::new(),
+        capture: Vec::new(),
+        call_depth: 0,
+        content: Provenance::none(),
+    };
+    machine.execute(&statements, 0)?;
+    Ok(machine.content.ranges().to_vec())
+}
+
+// ---- tokenizing ----------------------------------------------------------------------------------
+
+const OPENERS: &[(&str, &str, TagKind)] = &[
+    ("{{", "}}", TagKind::Output),
+    ("{%", "%}", TagKind::Statement),
+    ("{#", "#}", TagKind::Comment),
+];
+
+fn tokenize(source: &str, session: &mut SandboxSession) -> TemplateResult<Vec<Token>> {
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut at = 0_usize;
+    loop {
+        session.step()?;
+        let rest = source.get(at..).ok_or(TemplateRefusal::MalformedSource {
+            at,
+            reason: "stops in the middle of a character",
+        })?;
+        let found = OPENERS
+            .iter()
+            .filter_map(|(open, close, kind)| {
+                rest.find(open).map(|offset| (offset, *open, *close, *kind))
+            })
+            .min_by_key(|(offset, _, _, _)| *offset);
+        let Some((offset, open, close, kind)) = found else {
+            if !rest.is_empty() {
+                tokens.push(Token {
+                    kind: TokenKind::Text(rest.to_owned()),
+                    at,
+                });
+            }
+            break;
+        };
+        let leading = rest.get(..offset).ok_or(TemplateRefusal::MalformedSource {
+            at,
+            reason: "splits a character at a tag boundary",
+        })?;
+        if !leading.is_empty() {
+            tokens.push(Token {
+                kind: TokenKind::Text(leading.to_owned()),
+                at,
+            });
+        }
+        let tag_at = at.saturating_add(offset);
+        let after_open = rest.get(offset.saturating_add(open.len())..).ok_or(
+            TemplateRefusal::MalformedSource {
+                at: tag_at,
+                reason: "opens a tag that the source ends inside of",
+            },
+        )?;
+        let trim_left = after_open.starts_with('-');
+        let body_start = if trim_left { 1 } else { 0 };
+        let inner = after_open
+            .get(body_start..)
+            .ok_or(TemplateRefusal::MalformedSource {
+                at: tag_at,
+                reason: "opens a tag with nothing after it",
+            })?;
+        let end = inner.find(close).ok_or(TemplateRefusal::MalformedSource {
+            at: tag_at,
+            reason: "opens a tag the source never closes",
+        })?;
+        let raw = inner.get(..end).ok_or(TemplateRefusal::MalformedSource {
+            at: tag_at,
+            reason: "splits a character inside a tag",
+        })?;
+        let trim_right = raw.ends_with('-');
+        let body = if trim_right {
+            raw.get(..raw.len().saturating_sub(1))
+                .unwrap_or_default()
+                .trim()
+        } else {
+            raw.trim()
+        };
+
+        if trim_left {
+            trim_previous_text(&mut tokens);
+        } else if kind != TagKind::Output {
+            // `lstrip_blocks`: a block or comment tag alone on its line after spaces and tabs
+            // takes them away
+            let line_start = source
+                .get(..tag_at)
+                .and_then(|before| before.rfind('\n'))
+                .map_or(0, |newline| newline.saturating_add(1));
+            let indent = source.get(line_start..tag_at).unwrap_or_default();
+            if !indent.is_empty() && indent.chars().all(|c| c == ' ' || c == '\t') {
+                strip_previous_indent(&mut tokens, indent.len());
+            }
+        }
+
+        match kind {
+            TagKind::Output => tokens.push(Token {
+                kind: TokenKind::Output(body.to_owned()),
+                at: tag_at,
+            }),
+            TagKind::Statement => tokens.push(Token {
+                kind: TokenKind::Statement(body.to_owned()),
+                at: tag_at,
+            }),
+            TagKind::Comment => {}
+        }
+
+        at = tag_at
+            .saturating_add(open.len())
+            .saturating_add(body_start)
+            .saturating_add(end)
+            .saturating_add(close.len());
+
+        if trim_right {
+            let rest_after = source.get(at..).unwrap_or_default();
+            let trimmed = rest_after.trim_start();
+            at = at.saturating_add(rest_after.len().saturating_sub(trimmed.len()));
+        } else if kind != TagKind::Output {
+            // `trim_blocks`: the first newline after a block or comment tag is not output
+            let rest_after = source.get(at..).unwrap_or_default();
+            if rest_after.starts_with("\r\n") {
+                at = at.saturating_add(2);
+            } else if rest_after.starts_with('\n') {
+                at = at.saturating_add(1);
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+/// Removes the `bytes` of spaces and tabs that end the text token before a block or comment tag
+/// standing alone on its line (`lstrip_blocks`).
+fn strip_previous_indent(tokens: &mut Vec<Token>, bytes: usize) {
+    let Some(last) = tokens.last_mut() else {
+        return;
+    };
+    let TokenKind::Text(text) = &mut last.kind else {
+        return;
+    };
+    let kept = text.len().saturating_sub(bytes);
+    text.truncate(kept);
+    if text.is_empty() {
+        tokens.pop();
+    }
+}
+
+/// Removes the trailing whitespace of the text token before a `{%-` style tag.
+fn trim_previous_text(tokens: &mut Vec<Token>) {
+    let Some(last) = tokens.last_mut() else {
+        return;
+    };
+    let TokenKind::Text(text) = &mut last.kind else {
+        return;
+    };
+    let trimmed = text.trim_end().to_owned();
+    if trimmed.is_empty() {
+        tokens.pop();
+    } else {
+        *text = trimmed;
+    }
+}
+
+// ---- lexing an expression ------------------------------------------------------------------------
+
+/// The two-character symbols, tried before the one-character ones so `==` never lexes as two `=`.
+const LONG_SYMBOLS: &[&str] = &["==", "!=", "<=", ">="];
+const SHORT_SYMBOLS: &[&str] = &[
+    "(", ")", "[", "]", ",", ".", "|", "+", "-", "~", ":", "<", ">", "=",
+];
+
+/// The escapes a quoted literal may hold. Anything else is a refusal, never the character itself.
+const ESCAPES: &[(char, char)] = &[
+    ('n', '\n'),
+    ('t', '\t'),
+    ('r', '\r'),
+    ('\\', '\\'),
+    ('\'', '\''),
+    ('"', '"'),
+];
+
+fn lex(text: &str, at: usize) -> TemplateResult<Vec<Lexeme>> {
+    let mut lexemes: Vec<Lexeme> = Vec::new();
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(lexemes);
+        }
+        if lexemes.len() >= MAX_EXPRESSION_LEXEMES {
+            return Err(TemplateRefusal::MalformedSource {
+                at,
+                reason: "writes a longer expression than this subset reads",
+            });
+        }
+        let first = rest
+            .chars()
+            .next()
+            .ok_or(TemplateRefusal::MalformedSource {
+                at,
+                reason: "writes an expression that ends unexpectedly",
+            })?;
+        if first == '\'' || first == '"' {
+            let (literal, tail) = lex_quoted(rest, first, at)?;
+            lexemes.push(Lexeme::Text(literal));
+            rest = tail;
+            continue;
+        }
+        if first.is_ascii_digit() {
+            let end = rest
+                .find(|character: char| !character.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let digits = rest.get(..end).unwrap_or_default();
+            let number = digits
+                .parse::<i64>()
+                .map_err(|_| TemplateRefusal::MalformedSource {
+                    at,
+                    reason: "writes an integer this build cannot represent",
+                })?;
+            lexemes.push(Lexeme::Number(number));
+            rest = rest.get(end..).unwrap_or_default();
+            continue;
+        }
+        if first.is_ascii_alphabetic() || first == '_' {
+            let end = rest
+                .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+                .unwrap_or(rest.len());
+            let name = rest.get(..end).unwrap_or_default().to_owned();
+            lexemes.push(Lexeme::Name(name));
+            rest = rest.get(end..).unwrap_or_default();
+            continue;
+        }
+        let symbol = LONG_SYMBOLS
+            .iter()
+            .chain(SHORT_SYMBOLS.iter())
+            .find(|candidate| rest.starts_with(**candidate));
+        match symbol {
+            Some(found) => {
+                lexemes.push(Lexeme::Symbol(found));
+                rest = rest.get(found.len()..).unwrap_or_default();
+            }
+            None => {
+                return Err(TemplateRefusal::MalformedSource {
+                    at,
+                    reason: why_this_character_is_not_in_the_subset(first),
+                });
+            }
+        }
+    }
+}
+
+/// Why a character cannot start a lexeme, as precisely as a `&'static str` can say it.
+///
+/// **The generic answer was true of every construct this subset does not have, which made it
+/// useless for the one question an operator actually asks.** A model file's template is not written
+/// against this build, so what is wanted is *which Jinja feature this build has not got*.
+const fn why_this_character_is_not_in_the_subset(character: char) -> &'static str {
+    match character {
+        '*' => {
+            "writes `*`, and this subset has no multiplication, no power and no argument \
+                unpacking"
+        }
+        '/' => "writes `/`, and this subset has no division",
+        '%' => "writes `%`, and this subset has no modulo",
+        '{' => "writes a dictionary literal, which this subset has none of",
+        '}' => "closes a dictionary literal, which this subset has none of",
+        '!' => "writes `!` outside `!=`, and this subset has no other use for it",
+        '&' | '^' => "writes a bitwise operator, which this subset has none of",
+        '@' | '$' | '?' | '#' | ';' | '\\' | '`' => {
+            "writes a character no construct of this subset uses"
+        }
+        _ => "writes a character no construct of this subset uses",
+    }
+}
+
+/// Reads one quoted literal, returning it and what follows.
+fn lex_quoted(text: &str, quote: char, at: usize) -> TemplateResult<(String, &str)> {
+    let mut literal = String::new();
+    let mut characters = text.char_indices();
+    // Consume the opening quote.
+    characters.next();
+    while let Some((index, character)) = characters.next() {
+        if character == quote {
+            let tail = text
+                .get(index.saturating_add(quote.len_utf8())..)
+                .unwrap_or_default();
+            return Ok((literal, tail));
+        }
+        if character != '\\' {
+            literal.push(character);
+            continue;
+        }
+        // **The escape set is closed.** Real Jinja literals carry `\n` and this template's markers
+        // are written with it — `'<|im_start|>system\n'` must be a newline and not two characters —
+        // so the escapes below are read. An escape outside the set is a refusal rather than the
+        // character after the backslash, because guessing produces a prompt nobody wrote.
+        let (_, escaped) = characters.next().ok_or(TemplateRefusal::MalformedSource {
+            at,
+            reason: "ends inside an escape",
+        })?;
+        let resolved = ESCAPES
+            .iter()
+            .find(|(spelling, _)| *spelling == escaped)
+            .map(|(_, value)| *value)
+            .ok_or(TemplateRefusal::MalformedSource {
+                at,
+                reason: "writes an escape outside the set this subset reads — \\n, \\t, \\r, \\\\, \
+                         \\' and \\\"",
+            })?;
+        literal.push(resolved);
+    }
+    Err(TemplateRefusal::MalformedSource {
+        at,
+        reason: "opens a quoted literal it never closes",
+    })
+}
+
+// ---- parsing an expression -----------------------------------------------------------------------
+
+/// A cursor over the lexemes of one expression.
+struct Parser<'a> {
+    lexemes: &'a [Lexeme],
+    cursor: usize,
+    at: usize,
+}
+
+impl<'a> Parser<'a> {
+    const fn new(lexemes: &'a [Lexeme], at: usize) -> Self {
+        Self {
+            lexemes,
+            cursor: 0,
+            at,
+        }
+    }
+
+    fn peek(&self) -> Option<&'a Lexeme> {
+        self.lexemes.get(self.cursor)
+    }
+
+    fn advance(&mut self) -> Option<&'a Lexeme> {
+        let lexeme = self.lexemes.get(self.cursor);
+        if lexeme.is_some() {
+            self.cursor = self.cursor.saturating_add(1);
+        }
+        lexeme
+    }
+
+    fn at_symbol(&self, symbol: &str) -> bool {
+        matches!(self.peek(), Some(Lexeme::Symbol(found)) if *found == symbol)
+    }
+
+    fn at_keyword(&self, keyword: &str) -> bool {
+        matches!(self.peek(), Some(Lexeme::Name(found)) if found == keyword)
+    }
+
+    fn take_symbol(&mut self, symbol: &str) -> bool {
+        if self.at_symbol(symbol) {
+            self.cursor = self.cursor.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_keyword(&mut self, keyword: &str) -> bool {
+        if self.at_keyword(keyword) {
+            self.cursor = self.cursor.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_symbol(&mut self, symbol: &'static str, reason: &'static str) -> TemplateResult<()> {
+        if self.take_symbol(symbol) {
+            Ok(())
+        } else {
+            Err(TemplateRefusal::MalformedSource {
+                at: self.at,
+                reason,
+            })
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.cursor >= self.lexemes.len()
+    }
+
+    fn malformed(&self, reason: &'static str) -> TemplateRefusal {
+        TemplateRefusal::MalformedSource {
+            at: self.at,
+            reason,
+        }
+    }
+}
+
+/// Parses one whole expression from a tag body.
+fn parse_expression(text: &str, at: usize) -> TemplateResult<Expression> {
+    let lexemes = lex(text, at)?;
+    parse_expression_from(&lexemes, text, at)
+}
+
+fn parse_expression_from(
+    lexemes: &[Lexeme],
+    spelling: &str,
+    at: usize,
+) -> TemplateResult<Expression> {
+    if lexemes.is_empty() {
+        return Err(TemplateRefusal::MalformedSource {
+            at,
+            reason: "writes an expression with no term",
+        });
+    }
+    let mut parser = Parser::new(lexemes, at);
+    let root = parse_conditional(&mut parser, 0)?;
+    if !parser.finished() {
+        return Err(parser.malformed(
+            "writes more after the expression than this subset joins into one — an operator or a \
+             construct it has not got",
+        ));
+    }
+    Ok(Expression {
+        root,
+        spelling: spelling.trim().to_owned(),
+    })
+}
+
+/// The bound on how deeply one expression may *re-enter* itself.
+///
+/// **Walking down the precedence ladder is not nesting.** Every expression passes through eleven
+/// levels on its way to a term, so counting those would make the bound a bound on the operator set
+/// rather than on the source. What is counted is the four places where a sub-expression is parsed
+/// from inside another one — a parenthesis, an argument list, a subscript and the `else` of an
+/// inline `if` — plus the two unary operators that recurse into themselves. That is what a
+/// hand-written `((((…))))` grows, and it is what bounds the evaluator's own recursion afterwards.
+fn guard_depth(depth: u32) -> TemplateResult<()> {
+    if depth > MAX_EXPRESSION_DEPTH {
+        return Err(TemplateRefusal::NestingTooDeep {
+            depth,
+            allowed: MAX_EXPRESSION_DEPTH,
+        });
+    }
+    Ok(())
+}
+
+/// `X if C else Y` — the loosest binding of all, as in Jinja.
+fn parse_conditional(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let then = parse_or(parser, depth)?;
+    if !parser.take_keyword("if") {
+        return Ok(then);
+    }
+    let condition = parse_or(parser, depth)?;
+    let otherwise = if parser.take_keyword("else") {
+        Some(Box::new(parse_conditional(
+            parser,
+            depth.saturating_add(1),
+        )?))
+    } else {
+        None
+    };
+    Ok(Node::Conditional {
+        then: Box::new(then),
+        condition: Box::new(condition),
+        otherwise,
+    })
+}
+
+fn parse_or(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let mut left = parse_and(parser, depth)?;
+    let mut joined = 1_usize;
+    while parser.take_keyword("or") {
+        joined = joined.saturating_add(1);
+        if joined > MAX_CONCATENATION_OPERANDS {
+            return Err(parser.malformed("chains more `or` operands than this subset evaluates"));
+        }
+        let right = parse_and(parser, depth)?;
+        left = Node::Binary {
+            op: BinaryOp::Or,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+    }
+    Ok(left)
+}
+
+fn parse_and(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let mut left = parse_not(parser, depth)?;
+    let mut joined = 1_usize;
+    while parser.take_keyword("and") {
+        joined = joined.saturating_add(1);
+        if joined > MAX_CONCATENATION_OPERANDS {
+            return Err(parser.malformed("chains more `and` operands than this subset evaluates"));
+        }
+        let right = parse_not(parser, depth)?;
+        left = Node::Binary {
+            op: BinaryOp::And,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+    }
+    Ok(left)
+}
+
+fn parse_not(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    if parser.take_keyword("not") {
+        return Ok(Node::Not(Box::new(parse_not(
+            parser,
+            depth.saturating_add(1),
+        )?)));
+    }
+    parse_comparison(parser, depth)
+}
+
+/// One comparison. Chaining is refused rather than given a precedence nobody wrote down.
+fn parse_comparison(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let left = parse_additive(parser, depth)?;
+
+    if parser.take_keyword("is") {
+        let negated = parser.take_keyword("not");
+        let Some(Lexeme::Name(name)) = parser.advance() else {
+            return Err(parser.malformed("writes `is` with no test after it"));
+        };
+        let test = Test::parse(name)?;
+        return Ok(Node::Tested {
+            base: Box::new(left),
+            test,
+            negated,
+        });
+    }
+    if parser.take_keyword("in") {
+        let right = parse_additive(parser, depth)?;
+        return Ok(Node::Binary {
+            op: BinaryOp::In,
+            left: Box::new(left),
+            right: Box::new(right),
+        });
+    }
+    if parser.at_keyword("not") {
+        // `not in` is one operator; a bare `not` here would be `a not b`, which is nothing.
+        let saved = parser.cursor;
+        parser.cursor = parser.cursor.saturating_add(1);
+        if parser.take_keyword("in") {
+            let right = parse_additive(parser, depth)?;
+            return Ok(Node::Binary {
+                op: BinaryOp::NotIn,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+        }
+        parser.cursor = saved;
+        return Err(parser.malformed("writes `not` where an operator was expected"));
+    }
+
+    for (symbol, op) in [
+        ("==", BinaryOp::Equals),
+        ("!=", BinaryOp::NotEquals),
+        ("<=", BinaryOp::LessOrEqual),
+        (">=", BinaryOp::GreaterOrEqual),
+        ("<", BinaryOp::Less),
+        (">", BinaryOp::Greater),
+    ] {
+        if parser.take_symbol(symbol) {
+            let right = parse_additive(parser, depth)?;
+            let node = Node::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+            if parser.at_symbol("==")
+                || parser.at_symbol("!=")
+                || parser.at_symbol("<")
+                || parser.at_symbol(">")
+                || parser.at_symbol("<=")
+                || parser.at_symbol(">=")
+            {
+                return Err(parser.malformed(
+                    "chains a comparison, which this subset has no precedence \
+                                      rule for",
+                ));
+            }
+            return Ok(node);
+        }
+    }
+    Ok(left)
+}
+
+fn parse_additive(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let mut left = parse_concat(parser, depth)?;
+    let mut joined = 1_usize;
+    loop {
+        let op = if parser.take_symbol("+") {
+            BinaryOp::Add
+        } else if parser.take_symbol("-") {
+            BinaryOp::Subtract
+        } else {
+            return Ok(left);
+        };
+        joined = joined.saturating_add(1);
+        if joined > MAX_CONCATENATION_OPERANDS {
+            return Err(parser.malformed("joins more operands with `+` than this subset evaluates"));
+        }
+        let right = parse_concat(parser, depth)?;
+        left = Node::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+    }
+}
+
+fn parse_concat(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let mut left = parse_unary(parser, depth)?;
+    let mut joined = 1_usize;
+    while parser.take_symbol("~") {
+        joined = joined.saturating_add(1);
+        if joined > MAX_CONCATENATION_OPERANDS {
+            return Err(parser.malformed("joins more operands with `+` than this subset evaluates"));
+        }
+        let right = parse_unary(parser, depth)?;
+        left = Node::Binary {
+            op: BinaryOp::Join,
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+    }
+    Ok(left)
+}
+
+fn parse_unary(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    if parser.take_symbol("-") {
+        return Ok(Node::Negate(Box::new(parse_unary(
+            parser,
+            depth.saturating_add(1),
+        )?)));
+    }
+    parse_filtered(parser, depth)
+}
+
+fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let mut base = parse_postfix(parser, depth)?;
+    let mut applied = 0_usize;
+    while parser.take_symbol("|") {
+        applied = applied.saturating_add(1);
+        if applied > MAX_CONCATENATION_OPERANDS {
+            return Err(parser.malformed("applies more filters than this subset evaluates"));
+        }
+        let Some(Lexeme::Name(name)) = parser.advance() else {
+            return Err(parser.malformed("writes `|` with no filter name after it"));
+        };
+        let filter = Filter::parse(name)?;
+        let mut arguments = Vec::new();
+        if parser.take_symbol("(") {
+            arguments = parse_positional_arguments(parser, depth.saturating_add(1))?;
+        }
+        if arguments.len() != filter.arity() {
+            return Err(TemplateRefusal::FilterArity {
+                name: name.clone(),
+                given: arguments.len(),
+                expected: filter.arity(),
+            });
+        }
+        base = Node::Filtered {
+            base: Box::new(base),
+            filter,
+            name: name.clone(),
+            arguments,
+        };
+    }
+    Ok(base)
+}
+
+/// The arguments of a filter or a method call, the `(` already consumed.
+fn parse_positional_arguments(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Vec<Node>> {
+    let mut arguments = Vec::new();
+    if parser.take_symbol(")") {
+        return Ok(arguments);
+    }
+    loop {
+        if arguments.len() >= MAX_CALL_ARGUMENTS {
+            return Err(parser.malformed("passes more arguments than this subset evaluates"));
+        }
+        arguments.push(parse_conditional(parser, depth.saturating_add(1))?);
+        if parser.take_symbol(",") {
+            continue;
+        }
+        parser.expect_symbol(")", "opens an argument list it never closes")?;
+        return Ok(arguments);
+    }
+}
+
+fn parse_postfix(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let mut base = parse_primary(parser, depth)?;
+    loop {
+        if parser.take_symbol(".") {
+            let Some(Lexeme::Name(name)) = parser.advance() else {
+                return Err(parser.malformed("writes `.` with no name after it"));
+            };
+            if parser.take_symbol("(") {
+                let method = Method::parse(name)?;
+                let arguments = parse_positional_arguments(parser, depth.saturating_add(1))?;
+                base = Node::MethodCall {
+                    base: Box::new(base),
+                    method,
+                    arguments,
+                };
+            } else {
+                base = Node::Attribute {
+                    base: Box::new(base),
+                    name: name.clone(),
+                };
+            }
+            continue;
+        }
+        if parser.take_symbol("[") {
+            base = parse_subscript(parser, base, depth.saturating_add(1))?;
+            continue;
+        }
+        return Ok(base);
+    }
+}
+
+/// A subscript, the `[` already consumed: `['key']`, `[0]`, or a slice with any part omitted.
+fn parse_subscript(parser: &mut Parser<'_>, base: Node, depth: u32) -> TemplateResult<Node> {
+    let mut parts: Vec<Option<Node>> = Vec::new();
+    let mut current: Option<Node> = None;
+    loop {
+        if parser.take_symbol("]") {
+            parts.push(current);
+            break;
+        }
+        if parser.take_symbol(":") {
+            parts.push(current.take());
+            if parts.len() > 3 {
+                return Err(parser.malformed("writes a slice with more than three parts"));
+            }
+            continue;
+        }
+        if current.is_some() {
+            return Err(parser.malformed("writes a subscript this subset cannot read"));
+        }
+        current = Some(parse_conditional(parser, depth.saturating_add(1))?);
+    }
+    match parts.len() {
+        1 => {
+            let key = parts
+                .into_iter()
+                .next()
+                .flatten()
+                .ok_or_else(|| parser.malformed("subscripts by nothing"))?;
+            Ok(Node::Index {
+                base: Box::new(base),
+                key: Box::new(key),
+            })
+        }
+        2 | 3 => {
+            let mut parts = parts.into_iter();
+            let start = parts.next().flatten().map(Box::new);
+            let stop = parts.next().flatten().map(Box::new);
+            let step = parts.next().flatten().map(Box::new);
+            Ok(Node::Slice {
+                base: Box::new(base),
+                start,
+                stop,
+                step,
+            })
+        }
+        _ => Err(parser.malformed("writes a slice with more than three parts")),
+    }
+}
+
+fn parse_primary(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
+    guard_depth(depth)?;
+    let Some(lexeme) = parser.advance() else {
+        return Err(parser.malformed("writes an expression with no term"));
+    };
+    match lexeme {
+        Lexeme::Text(text) => Ok(Node::Text(text.clone())),
+        Lexeme::Number(number) => Ok(Node::Number(*number)),
+        Lexeme::Name(name) => match name.as_str() {
+            "true" | "True" => Ok(Node::Bool(true)),
+            "false" | "False" => Ok(Node::Bool(false)),
+            "none" | "None" => Ok(Node::None),
+            _ => {
+                if parser.take_symbol("(") {
+                    let arguments = parse_call_arguments(parser, depth.saturating_add(1))?;
+                    Ok(Node::Call {
+                        name: name.clone(),
+                        arguments,
+                    })
+                } else {
+                    Ok(Node::Name(name.clone()))
+                }
+            }
+        },
+        Lexeme::Symbol("(") => {
+            // A parenthesised expression, or a tuple. A tuple is only ever read by `in`.
+            let mut items = vec![parse_conditional(parser, depth.saturating_add(1))?];
+            let mut is_tuple = false;
+            while parser.take_symbol(",") {
+                is_tuple = true;
+                if parser.at_symbol(")") {
+                    break;
+                }
+                if items.len() >= MAX_CALL_ARGUMENTS {
+                    return Err(parser.malformed("writes a longer tuple than this subset reads"));
+                }
+                items.push(parse_conditional(parser, depth.saturating_add(1))?);
+            }
+            parser.expect_symbol(")", "opens a parenthesis it never closes")?;
+            if is_tuple {
+                Ok(Node::Tuple(items))
+            } else {
+                items
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| parser.malformed("writes an empty parenthesis"))
+            }
+        }
+        Lexeme::Symbol("[") => Err(parser
+            .malformed("writes a list literal, and this subset builds no collections of its own")),
+        Lexeme::Symbol(other) => Err(TemplateRefusal::MalformedSource {
+            at: parser.at,
+            reason: why_a_symbol_cannot_start_a_term(other),
+        }),
+    }
+}
+
+const fn why_a_symbol_cannot_start_a_term(symbol: &str) -> &'static str {
+    match symbol.as_bytes() {
+        b"." => "writes `.` where a term was expected",
+        b"|" => "writes `|` where a term was expected",
+        b"," => "writes a bare comma, and this subset has no tuple outside parentheses",
+        b":" => "writes `:` outside a slice, and this subset has no mapping literal",
+        b"=" => "writes `=` outside a `set` or a keyword argument",
+        _ => "writes an operator where a term was expected",
+    }
+}
+
+/// The arguments of a call, the `(` already consumed. Positional first, then `name=value`.
+fn parse_call_arguments(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Vec<Argument>> {
+    let mut arguments: Vec<Argument> = Vec::new();
+    if parser.take_symbol(")") {
+        return Ok(arguments);
+    }
+    loop {
+        if arguments.len() >= MAX_CALL_ARGUMENTS {
+            return Err(parser.malformed("passes more arguments than this subset evaluates"));
+        }
+        // `name=value` is a keyword argument; anything else is positional. The lookahead is two
+        // lexemes and no more, because `a == b` is a comparison and not a binding.
+        let keyword = match (
+            parser.lexemes.get(parser.cursor),
+            parser.lexemes.get(parser.cursor.saturating_add(1)),
+        ) {
+            (Some(Lexeme::Name(name)), Some(Lexeme::Symbol("="))) => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(name) = &keyword {
+            parser.cursor = parser.cursor.saturating_add(2);
+            let value = parse_conditional(parser, depth.saturating_add(1))?;
+            arguments.push(Argument {
+                name: Some(name.clone()),
+                value,
+            });
+        } else {
+            let value = parse_conditional(parser, depth.saturating_add(1))?;
+            if arguments.iter().any(|argument| argument.name.is_some()) {
+                return Err(parser.malformed("writes a positional argument after a named one"));
+            }
+            arguments.push(Argument { name: None, value });
+        }
+        if parser.take_symbol(",") {
+            continue;
+        }
+        parser.expect_symbol(")", "opens an argument list it never closes")?;
+        return Ok(arguments);
+    }
+}
+
+// ---- parsing the template ------------------------------------------------------------------------
+
+/// What keyword ends the block being parsed, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockEnd {
+    EndFor,
+    EndIf,
+    EndMacro,
+    /// An `if` body, which may also end at `elif` or `else`.
+    IfArm,
+}
+
+impl BlockEnd {
+    const fn expected(self) -> &'static str {
+        match self {
+            Self::EndFor => "`{% endfor %}`",
+            Self::EndIf | Self::IfArm => "`{% endif %}`",
+            Self::EndMacro => "`{% endmacro %}`",
+        }
+    }
+
+    fn terminates(self, keyword: &str) -> bool {
+        match self {
+            Self::EndFor => keyword == "endfor",
+            Self::EndIf => keyword == "endif",
+            Self::EndMacro => keyword == "endmacro",
+            Self::IfArm => matches!(keyword, "endif" | "elif" | "else"),
+        }
+    }
+}
+
+fn parse_block(
+    tokens: &[Token],
+    cursor: &mut usize,
+    depth: u32,
+    end: Option<BlockEnd>,
+    session: &mut SandboxSession,
+) -> TemplateResult<Vec<Statement>> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(TemplateRefusal::NestingTooDeep {
+            depth,
+            allowed: MAX_NESTING_DEPTH,
+        });
+    }
+    let mut statements = Vec::new();
+    loop {
+        session.step()?;
+        let Some(token) = tokens.get(*cursor) else {
+            return match end {
+                Some(kind) => Err(TemplateRefusal::UnbalancedBlock {
+                    at: tokens.last().map_or(0, |token| token.at),
+                    expected: kind.expected(),
+                }),
+                None => Ok(statements),
+            };
+        };
+        match &token.kind {
+            TokenKind::Text(text) => {
+                statements.push(Statement::Text(text.clone()));
+                *cursor = cursor.saturating_add(1);
+            }
+            TokenKind::Output(body) => {
+                statements.push(Statement::Output(parse_expression(body, token.at)?));
+                *cursor = cursor.saturating_add(1);
+            }
+            TokenKind::Statement(body) => {
+                let keyword = body.split_whitespace().next().unwrap_or_default();
+                if let Some(kind) = end
+                    && kind.terminates(keyword)
+                {
+                    return Ok(statements);
+                }
+                match keyword {
+                    "for" => {
+                        *cursor = cursor.saturating_add(1);
+                        statements.push(parse_for(body, token.at, tokens, cursor, depth, session)?);
+                    }
+                    "if" => {
+                        *cursor = cursor.saturating_add(1);
+                        statements.push(parse_if(body, token.at, tokens, cursor, depth, session)?);
+                    }
+                    "set" => {
+                        statements.push(parse_set(body, token.at)?);
+                        *cursor = cursor.saturating_add(1);
+                    }
+                    "macro" => {
+                        *cursor = cursor.saturating_add(1);
+                        statements
+                            .push(parse_macro(body, token.at, tokens, cursor, depth, session)?);
+                    }
+                    "endfor" | "endif" | "elif" | "else" | "endmacro" => {
+                        return Err(TemplateRefusal::UnbalancedBlock {
+                            at: token.at,
+                            expected: "a block opener before it",
+                        });
+                    }
+                    _ => {
+                        return Err(TemplateRefusal::MalformedSource {
+                            at: token.at,
+                            reason: "names a statement this build does not have",
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_for(
+    body: &str,
+    at: usize,
+    tokens: &[Token],
+    cursor: &mut usize,
+    depth: u32,
+    session: &mut SandboxSession,
+) -> TemplateResult<Statement> {
+    let lexemes = lex(body, at)?;
+    let mut parser = Parser::new(&lexemes, at);
+    if !parser.take_keyword("for") {
+        return Err(parser.malformed("is not `for <name> in <expression>`"));
+    }
+    let mut names = Vec::new();
+    loop {
+        let Some(Lexeme::Name(name)) = parser.advance() else {
+            return Err(parser.malformed("is not `for <name> in <expression>`"));
+        };
+        names.push(name.clone());
+        if parser.take_symbol(",") {
+            if names.len() >= 2 {
+                return Err(parser.malformed(
+                    "unpacks more than two names in a `for`, and this subset unpacks a pair",
+                ));
+            }
+            continue;
+        }
+        break;
+    }
+    if !parser.take_keyword("in") {
+        return Err(parser.malformed("is not `for <name> in <expression>`"));
+    }
+    let rest = parser.lexemes.get(parser.cursor..).unwrap_or_default();
+    if rest.is_empty() {
+        return Err(parser.malformed("opens a `for` with nothing to iterate"));
+    }
+    // `{% for x in y if cond %}` and `{% for %}…{% else %}` are Jinja and are not here; the
+    // expression parser refuses the first as a trailing `if` with no `else` it can place, and the
+    // block parser refuses the second as an unbalanced `else`.
+    let iterable = parse_expression_from(rest, body, at)?;
+    let inner = parse_block(
+        tokens,
+        cursor,
+        depth.saturating_add(1),
+        Some(BlockEnd::EndFor),
+        session,
+    )?;
+    expect_keyword(tokens, cursor, "endfor", at)?;
+    Ok(Statement::For {
+        names,
+        iterable,
+        body: inner,
+    })
+}
+
+fn parse_if(
+    body: &str,
+    at: usize,
+    tokens: &[Token],
+    cursor: &mut usize,
+    depth: u32,
+    session: &mut SandboxSession,
+) -> TemplateResult<Statement> {
+    let mut arms = Vec::new();
+    let mut otherwise = None;
+    let condition_text = body.strip_prefix("if").unwrap_or_default().trim();
+    if condition_text.is_empty() {
+        return Err(TemplateRefusal::MalformedSource {
+            at,
+            reason: "opens an `if` with no condition",
+        });
+    }
+    let mut condition = parse_expression(condition_text, at)?;
+    loop {
+        session.step()?;
+        let arm = parse_block(
+            tokens,
+            cursor,
+            depth.saturating_add(1),
+            Some(BlockEnd::IfArm),
+            session,
+        )?;
+        arms.push((condition.clone(), arm));
+        let token = tokens
+            .get(*cursor)
+            .ok_or(TemplateRefusal::UnbalancedBlock {
+                at,
+                expected: "`{% endif %}`",
+            })?;
+        let TokenKind::Statement(statement) = &token.kind else {
+            return Err(TemplateRefusal::UnbalancedBlock {
+                at: token.at,
+                expected: "`{% endif %}`",
+            });
+        };
+        let keyword = statement.split_whitespace().next().unwrap_or_default();
+        match keyword {
+            "endif" => {
+                *cursor = cursor.saturating_add(1);
+                return Ok(Statement::If { arms, otherwise });
+            }
+            "elif" => {
+                let text = statement.strip_prefix("elif").unwrap_or_default().trim();
+                if text.is_empty() {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: token.at,
+                        reason: "opens an `elif` with no condition",
+                    });
+                }
+                condition = parse_expression(text, token.at)?;
+                *cursor = cursor.saturating_add(1);
+            }
+            "else" => {
+                if statement.trim() != "else" {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: token.at,
+                        reason: "writes `else` with something after it",
+                    });
+                }
+                *cursor = cursor.saturating_add(1);
+                let body = parse_block(
+                    tokens,
+                    cursor,
+                    depth.saturating_add(1),
+                    Some(BlockEnd::EndIf),
+                    session,
+                )?;
+                expect_keyword(tokens, cursor, "endif", at)?;
+                otherwise = Some(body);
+                return Ok(Statement::If { arms, otherwise });
+            }
+            _ => {
+                return Err(TemplateRefusal::UnbalancedBlock {
+                    at: token.at,
+                    expected: "`{% endif %}`",
+                });
+            }
+        }
+    }
+}
+
+fn parse_set(body: &str, at: usize) -> TemplateResult<Statement> {
+    let lexemes = lex(body, at)?;
+    let mut parser = Parser::new(&lexemes, at);
+    if !parser.take_keyword("set") {
+        return Err(parser.malformed("is not a `set` statement"));
+    }
+    let Some(Lexeme::Name(head)) = parser.advance() else {
+        return Err(parser.malformed("is not `set <name> = <expression>`"));
+    };
+    let target = if parser.take_symbol(".") {
+        let Some(Lexeme::Name(attribute)) = parser.advance() else {
+            return Err(parser.malformed("is not `set <namespace>.<attribute> = <expression>`"));
+        };
+        SetTarget::Attribute {
+            object: head.clone(),
+            attribute: attribute.clone(),
+        }
+    } else {
+        SetTarget::Name(head.clone())
+    };
+    if !parser.take_symbol("=") {
+        return Err(parser.malformed("is not `set <name> = <expression>`"));
+    }
+    let rest = parser.lexemes.get(parser.cursor..).unwrap_or_default();
+    if rest.is_empty() {
+        return Err(parser.malformed("binds a name to nothing"));
+    }
+    Ok(Statement::Set {
+        target,
+        value: parse_expression_from(rest, body, at)?,
+    })
+}
+
+fn parse_macro(
+    body: &str,
+    at: usize,
+    tokens: &[Token],
+    cursor: &mut usize,
+    depth: u32,
+    session: &mut SandboxSession,
+) -> TemplateResult<Statement> {
+    let lexemes = lex(body, at)?;
+    let mut parser = Parser::new(&lexemes, at);
+    if !parser.take_keyword("macro") {
+        return Err(parser.malformed("is not a `macro` statement"));
+    }
+    let Some(Lexeme::Name(name)) = parser.advance() else {
+        return Err(parser.malformed("is not `macro <name>(<parameters>)`"));
+    };
+    let name = name.clone();
+    parser.expect_symbol("(", "is not `macro <name>(<parameters>)`")?;
+    let mut parameters: Vec<(String, Option<Expression>)> = Vec::new();
+    if !parser.take_symbol(")") {
+        loop {
+            if parameters.len() >= MAX_CALL_ARGUMENTS {
+                return Err(parser.malformed("declares more parameters than this subset binds"));
+            }
+            let Some(Lexeme::Name(parameter)) = parser.advance() else {
+                return Err(parser.malformed("declares a macro parameter that is not a name"));
+            };
+            let parameter = parameter.clone();
+            let default = if parser.take_symbol("=") {
+                let start = parser.cursor;
+                let node = parse_conditional(&mut parser, 0)?;
+                let spelling = format!("the default of `{parameter}`");
+                let _ = start;
+                Some(Expression {
+                    root: node,
+                    spelling,
+                })
+            } else {
+                None
+            };
+            parameters.push((parameter, default));
+            if parser.take_symbol(",") {
+                continue;
+            }
+            parser.expect_symbol(")", "opens a parameter list it never closes")?;
+            break;
+        }
+    }
+    if !parser.finished() {
+        return Err(parser.malformed("writes something after a macro's parameter list"));
+    }
+    let inner = parse_block(
+        tokens,
+        cursor,
+        depth.saturating_add(1),
+        Some(BlockEnd::EndMacro),
+        session,
+    )?;
+    expect_keyword(tokens, cursor, "endmacro", at)?;
+    Ok(Statement::Macro(MacroDefinition {
+        name,
+        parameters,
+        body: Rc::new(inner),
+    }))
+}
+
+fn expect_keyword(
+    tokens: &[Token],
+    cursor: &mut usize,
+    keyword: &'static str,
+    at: usize,
+) -> TemplateResult<()> {
+    let expected = match keyword {
+        "endfor" => "`{% endfor %}`",
+        "endmacro" => "`{% endmacro %}`",
+        _ => "`{% endif %}`",
+    };
+    let token = tokens
+        .get(*cursor)
+        .ok_or(TemplateRefusal::UnbalancedBlock { at, expected })?;
+    let TokenKind::Statement(statement) = &token.kind else {
+        return Err(TemplateRefusal::UnbalancedBlock {
+            at: token.at,
+            expected,
+        });
+    };
+    if statement.trim() != keyword {
+        return Err(TemplateRefusal::UnbalancedBlock {
+            at: token.at,
+            expected,
+        });
+    }
+    *cursor = cursor.saturating_add(1);
+    Ok(())
+}
+
+// ---- evaluating -----------------------------------------------------------------------------------
+
+/// The evaluation's mutable state.
+///
+/// One struct rather than eight arguments, because the namespace store, the macro table and the
+/// capture stack all outlive the block being executed and all have to be reachable from an
+/// expression.
+struct Machine<'a> {
+    session: &'a mut SandboxSession,
+    /// Lexical scopes, innermost last. Frame 0 is the template's module scope.
+    scopes: Vec<Vec<(String, Value)>>,
+    macros: Vec<MacroDefinition>,
+    /// The store [`Value::Namespace`] indexes into.
+    namespaces: Vec<Vec<(String, Value)>>,
+    /// Output redirection, innermost last. Non-empty exactly while a macro body is running. Each
+    /// buffer carries the provenance of what was captured into it.
+    capture: Vec<(String, Provenance)>,
+    call_depth: u32,
+    /// The client ranges of the session's output, as absolute offsets into it.
+    content: Provenance,
+}
+
+impl Machine<'_> {
+    /// Writes text to wherever output is going: the session, or the innermost capture buffer.
+    ///
+    /// A captured byte is charged to [`SandboxSession::hold`] rather than to the output budget,
+    /// because it may never reach the output — `{% set x = macro() %}` keeps it as a value. It is
+    /// released when the capture ends. So a macro that emits without bound meets the memory budget
+    /// instead of the output one, and both are declared before the template is read.
+    ///
+    /// `provenance` is the client ranges of `text`; they are recorded at the offset the text lands
+    /// at, so what the session finally holds can be split into the template's text and content.
+    fn emit(&mut self, text: &str, provenance: &Provenance) -> TemplateResult<()> {
+        if self.capture.is_empty() {
+            let offset = self.session.output().len();
+            self.session.emit(text)?;
+            self.content.append(provenance, offset);
+            return Ok(());
+        }
+        self.session
+            .hold((text.len() as u64).saturating_add(provenance.byte_size()))?;
+        if let Some((buffer, captured)) = self.capture.last_mut() {
+            captured.append(provenance, buffer.len());
+            buffer.push_str(text);
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, statements: &[Statement], depth: u32) -> TemplateResult<()> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(TemplateRefusal::NestingTooDeep {
+                depth,
+                allowed: MAX_NESTING_DEPTH,
+            });
+        }
+        for statement in statements {
+            self.session.step()?;
+            match statement {
+                Statement::Text(text) => self.emit(text, &Provenance::none())?,
+                Statement::Output(expression) => {
+                    let value = self.eval(&expression.root, &expression.spelling)?;
+                    let (text, provenance) = value.render_text(&expression.spelling)?;
+                    self.emit(&text, &provenance)?;
+                }
+                Statement::Set { target, value } => self.execute_set(target, value)?,
+                Statement::Macro(definition) => {
+                    if self.macros.len() >= MAX_MACROS {
+                        return Err(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "defines more macros than this subset holds",
+                        });
+                    }
+                    // A redefinition replaces, which is Jinja: the later definition is the one a
+                    // call after it reaches.
+                    if let Some(existing) = self
+                        .macros
+                        .iter_mut()
+                        .find(|held| held.name == definition.name)
+                    {
+                        *existing = definition.clone();
+                    } else {
+                        self.macros.push(definition.clone());
+                    }
+                }
+                Statement::If { arms, otherwise } => {
+                    let mut taken = false;
+                    for (condition, body) in arms {
+                        self.session.step()?;
+                        let value = self.eval(&condition.root, &condition.spelling)?;
+                        if value.is_truthy() {
+                            self.execute(body, depth.saturating_add(1))?;
+                            taken = true;
+                            break;
+                        }
+                    }
+                    if !taken && let Some(body) = otherwise {
+                        self.execute(body, depth.saturating_add(1))?;
+                    }
+                }
+                Statement::For {
+                    names,
+                    iterable,
+                    body,
+                } => self.execute_for(names, iterable, body, depth)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_set(&mut self, target: &SetTarget, value: &Expression) -> TemplateResult<()> {
+        let evaluated = self.eval(&value.root, &value.spelling)?;
+        self.session.hold(evaluated.byte_size())?;
+        match target {
+            SetTarget::Name(name) => {
+                let frame = self
+                    .scopes
+                    .last_mut()
+                    .ok_or(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "binds a name with no scope to bind it in",
+                    })?;
+                frame.push((name.clone(), evaluated));
+                Ok(())
+            }
+            SetTarget::Attribute { object, attribute } => {
+                let holder = self.lookup(object, &value.spelling)?;
+                let Value::Namespace(index) = holder else {
+                    return Err(TemplateRefusal::TypeMismatch {
+                        path: object.clone(),
+                        expected: "a namespace, which is the only thing an attribute is assigned on",
+                        found: holder.kind(),
+                    });
+                };
+                let entries =
+                    self.namespaces
+                        .get_mut(index)
+                        .ok_or(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "assigns to a namespace that no longer exists",
+                        })?;
+                match entries.iter_mut().find(|(key, _)| key == attribute) {
+                    Some((_, held)) => *held = evaluated,
+                    None => entries.push((attribute.clone(), evaluated)),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn execute_for(
+        &mut self,
+        names: &[String],
+        iterable: &Expression,
+        body: &[Statement],
+        depth: u32,
+    ) -> TemplateResult<()> {
+        let value = self.eval(&iterable.root, &iterable.spelling)?;
+        // An unsupplied optional name is not "not a list": it is a capability this build has not
+        // got, and the refusal has to say which one.
+        let value = value.used(&iterable.spelling)?.clone();
+        // **A map iterates its keys, in the map's own order**, as Jinja2 does for a dict and llama.cpp's engine for
+        // an object (Qwen3.5 0.8B's declared template walks a tool call's arguments this way, `for name in
+        // tool_call.arguments`, and a chat with a tool call in its history was refused before any prompt existed).
+        // Each key is text carrying the key's own provenance: a key of request data stays the client's, as `items`
+        // and `tojson` keep it. Unpacking two names over a map's keys is still refused below (a key is no pair).
+        let value = match value {
+            Value::Map(entries) => {
+                let keys = Value::List(
+                    entries
+                        .into_iter()
+                        .map(|(key, provenance, _)| Value::Text(key, provenance))
+                        .collect(),
+                );
+                // the list of keys is a value this loop made: charged to the sandbox as `items` charges its list
+                self.session.hold(keys.byte_size())?;
+                keys
+            }
+            other => other,
+        };
+        let Value::List(items) = value else {
+            return Err(TemplateRefusal::TypeMismatch {
+                path: iterable.spelling.clone(),
+                expected: "a list or a map, which `for` needs",
+                found: value.kind(),
+            });
+        };
+        let length = items.len();
+        for (index, item) in items.iter().enumerate() {
+            self.session.step()?;
+            let previtem = match index.checked_sub(1).and_then(|before| items.get(before)) {
+                Some(before) => before.clone(),
+                None => Value::Unset("the first iteration has no previous item"),
+            };
+            let nextitem = match items.get(index.saturating_add(1)) {
+                Some(after) => after.clone(),
+                None => Value::Unset("the last iteration has no next item"),
+            };
+            let loop_value = Value::template_map(vec![
+                ("index0".to_owned(), Value::Number(index as i64)),
+                (
+                    "index".to_owned(),
+                    Value::Number((index as i64).saturating_add(1)),
+                ),
+                ("first".to_owned(), Value::Bool(index == 0)),
+                (
+                    "last".to_owned(),
+                    Value::Bool(index.saturating_add(1) == length),
+                ),
+                ("length".to_owned(), Value::Number(length as i64)),
+                ("previtem".to_owned(), previtem),
+                ("nextitem".to_owned(), nextitem),
+            ]);
+            let mut frame = vec![("loop".to_owned(), loop_value)];
+            match names {
+                [single] => frame.push((single.clone(), item.clone())),
+                [first, second] => {
+                    let Value::List(pair) = item else {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: iterable.spelling.clone(),
+                            expected: "a list of pairs, which unpacking two names needs",
+                            found: item.kind(),
+                        });
+                    };
+                    let (Some(key), Some(held), 2) = (pair.first(), pair.get(1), pair.len()) else {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: iterable.spelling.clone(),
+                            expected: "a pair, which unpacking two names needs",
+                            found: "a list of another length",
+                        });
+                    };
+                    frame.push((first.clone(), key.clone()));
+                    frame.push((second.clone(), held.clone()));
+                }
+                _ => {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "unpacks a number of names this subset does not bind",
+                    });
+                }
+            }
+            let charged: u64 = frame
+                .iter()
+                .map(|(_, value)| value.byte_size())
+                .fold(0_u64, |total, size| total.saturating_add(size));
+            self.session.hold(charged)?;
+            self.scopes.push(frame);
+            let outcome = self.execute(body, depth.saturating_add(1));
+            self.scopes.pop();
+            self.session.release(charged);
+            outcome?;
+        }
+        Ok(())
+    }
+
+    /// The value one name holds, searching the innermost scope outwards.
+    fn lookup(&mut self, name: &str, spelling: &str) -> TemplateResult<Value> {
+        for frame in self.scopes.iter().rev() {
+            if let Some((_, value)) = frame.iter().rev().find(|(held, _)| held == name) {
+                return Ok(value.clone());
+            }
+        }
+        // **The rule that did not move.** A name the environment does not hold is a refusal, and
+        // `is defined` cannot rescue it: that question is about names the environment declared.
+        let _ = spelling;
+        Err(TemplateRefusal::UnknownVariable {
+            path: name.to_owned(),
+        })
+    }
+
+    fn eval(&mut self, node: &Node, spelling: &str) -> TemplateResult<Value> {
+        self.session.step()?;
+        match node {
+            Node::Text(text) => Ok(Value::Text(text.clone(), Provenance::none())),
+            Node::Number(number) => Ok(Value::Number(*number)),
+            Node::Bool(flag) => Ok(Value::Bool(*flag)),
+            Node::None => Ok(Value::None),
+            Node::Name(name) => self.lookup(name, spelling),
+            Node::Tuple(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.eval(item, spelling)?);
+                }
+                Ok(Value::List(values))
+            }
+            Node::Attribute { base, name } => {
+                let value = self.eval(base, spelling)?;
+                self.attribute(&value, name, spelling)
+            }
+            Node::Index { base, key } => {
+                let value = self.eval(base, spelling)?;
+                let key = self.eval(key, spelling)?;
+                index_value(value.used(spelling)?, key.used(spelling)?, spelling)
+            }
+            Node::Slice {
+                base,
+                start,
+                stop,
+                step,
+            } => {
+                let value = self.eval(base, spelling)?;
+                let start = self.eval_optional_index(start.as_deref(), spelling)?;
+                let stop = self.eval_optional_index(stop.as_deref(), spelling)?;
+                let step = self.eval_optional_index(step.as_deref(), spelling)?;
+                let sliced = slice_value(value.used(spelling)?, start, stop, step, spelling)?;
+                self.session.hold(sliced.byte_size())?;
+                Ok(sliced)
+            }
+            Node::Filtered {
+                base,
+                filter,
+                name,
+                arguments,
+            } => {
+                let value = self.eval(base, spelling)?;
+                let mut evaluated = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    evaluated.push(self.eval(argument, spelling)?);
+                }
+                let _ = name;
+                self.apply_filter(*filter, value, &evaluated, spelling)
+            }
+            Node::Call { name, arguments } => self.call(name, arguments, spelling),
+            Node::MethodCall {
+                base,
+                method,
+                arguments,
+            } => {
+                let value = self.eval(base, spelling)?;
+                let mut evaluated = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    evaluated.push(self.eval(argument, spelling)?);
+                }
+                apply_method(*method, value.used(spelling)?, &evaluated, spelling)
+            }
+            Node::Negate(inner) => {
+                let value = self.eval(inner, spelling)?;
+                match value.used(spelling)? {
+                    Value::Number(number) => number.checked_neg().map(Value::Number).ok_or(
+                        TemplateRefusal::ArithmeticOverflow {
+                            operator: "unary `-`",
+                        },
+                    ),
+                    other => Err(TemplateRefusal::TypeMismatch {
+                        path: spelling.to_owned(),
+                        expected: "a number, which `-` negates",
+                        found: other.kind(),
+                    }),
+                }
+            }
+            Node::Not(inner) => {
+                let value = self.eval(inner, spelling)?;
+                Ok(Value::Bool(!value.is_truthy()))
+            }
+            Node::Tested {
+                base,
+                test,
+                negated,
+            } => {
+                let value = self.eval(base, spelling)?;
+                // A test is the only thing an unsupplied optional name may be asked, because it is
+                // the only thing that yields a decision rather than text. `Test::holds` answers it
+                // the way real Jinja answers it about an undefined name.
+                let holds = test.holds(&value);
+                Ok(Value::Bool(holds != *negated))
+            }
+            Node::Conditional {
+                then,
+                condition,
+                otherwise,
+            } => {
+                let taken = self.eval(condition, spelling)?.is_truthy();
+                if taken {
+                    return self.eval(then, spelling);
+                }
+                match otherwise {
+                    Some(branch) => self.eval(branch, spelling),
+                    // Jinja gives an inline `if` with no `else` an undefined value. There is no such
+                    // value here, and inventing one would be the hole this subset refuses to open.
+                    None => Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "writes an inline `if` with no `else`, which has no value in this \
+                                 subset",
+                    }),
+                }
+            }
+            Node::Binary { op, left, right } => self.eval_binary(*op, left, right, spelling),
+        }
+    }
+
+    fn eval_optional_index(
+        &mut self,
+        node: Option<&Node>,
+        spelling: &str,
+    ) -> TemplateResult<Option<i64>> {
+        let Some(node) = node else {
+            return Ok(None);
+        };
+        let value = self.eval(node, spelling)?;
+        match value.used(spelling)? {
+            Value::Number(number) => Ok(Some(*number)),
+            other => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a number, which a slice bound needs",
+                found: other.kind(),
+            }),
+        }
+    }
+
+    fn eval_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Node,
+        right: &Node,
+        spelling: &str,
+    ) -> TemplateResult<Value> {
+        // `and` and `or` short-circuit, which is what lets `loop.previtem and loop.previtem.role`
+        // be written at all: on the first iteration the left side is unsupplied and the right side
+        // is never evaluated.
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let first = self.eval(left, spelling)?.is_truthy();
+            return match (op, first) {
+                (BinaryOp::And, false) => Ok(Value::Bool(false)),
+                (BinaryOp::Or, true) => Ok(Value::Bool(true)),
+                _ => Ok(Value::Bool(self.eval(right, spelling)?.is_truthy())),
+            };
+        }
+        let left = self.eval(left, spelling)?;
+        let right = self.eval(right, spelling)?;
+        let left = left.used(spelling)?;
+        let right = right.used(spelling)?;
+        match op {
+            BinaryOp::And | BinaryOp::Or => unreachable_binary(spelling),
+            BinaryOp::Add => match (left, right) {
+                (Value::Text(first, first_from), Value::Text(second, second_from)) => {
+                    let bytes = (first.len() as u64).saturating_add(second.len() as u64);
+                    self.session.hold(bytes)?;
+                    let mut joined =
+                        String::with_capacity(first.len().saturating_add(second.len()));
+                    joined.push_str(first);
+                    joined.push_str(second);
+                    let mut provenance = first_from.clone();
+                    provenance.append(second_from, first.len());
+                    self.session.release(bytes);
+                    Ok(Value::Text(joined, provenance))
+                }
+                (Value::Number(first), Value::Number(second)) => first
+                    .checked_add(*second)
+                    .map(Value::Number)
+                    .ok_or(TemplateRefusal::ArithmeticOverflow { operator: "`+`" }),
+                (first, second) => Err(TemplateRefusal::TypeMismatch {
+                    path: spelling.to_owned(),
+                    expected: "two texts or two numbers, which is what `+` joins and adds",
+                    found: if matches!(first, Value::Text(..) | Value::Number(_)) {
+                        second.kind()
+                    } else {
+                        first.kind()
+                    },
+                }),
+            },
+            BinaryOp::Subtract => match (left, right) {
+                (Value::Number(first), Value::Number(second)) => first
+                    .checked_sub(*second)
+                    .map(Value::Number)
+                    .ok_or(TemplateRefusal::ArithmeticOverflow { operator: "`-`" }),
+                (first, second) => Err(TemplateRefusal::TypeMismatch {
+                    path: spelling.to_owned(),
+                    expected: "two numbers, which is what `-` subtracts",
+                    found: if matches!(first, Value::Number(_)) {
+                        second.kind()
+                    } else {
+                        first.kind()
+                    },
+                }),
+            },
+            BinaryOp::Join => {
+                let (first, first_from) = left.render_text(spelling)?;
+                let (second, second_from) = right.render_text(spelling)?;
+                let bytes = (first.len() as u64).saturating_add(second.len() as u64);
+                self.session.hold(bytes)?;
+                let mut joined = String::with_capacity(first.len().saturating_add(second.len()));
+                joined.push_str(&first);
+                joined.push_str(&second);
+                let mut provenance = first_from;
+                provenance.append(&second_from, first.len());
+                self.session.release(bytes);
+                Ok(Value::Text(joined, provenance))
+            }
+            BinaryOp::Equals => Ok(Value::Bool(left == right)),
+            BinaryOp::NotEquals => Ok(Value::Bool(left != right)),
+            BinaryOp::Less
+            | BinaryOp::Greater
+            | BinaryOp::LessOrEqual
+            | BinaryOp::GreaterOrEqual => {
+                let ordering = match (left, right) {
+                    (Value::Number(first), Value::Number(second)) => first.cmp(second),
+                    (Value::Text(first, _), Value::Text(second, _)) => first.cmp(second),
+                    (first, second) => {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.to_owned(),
+                            expected: "two numbers or two texts, which is what this subset orders",
+                            found: if matches!(first, Value::Number(_) | Value::Text(..)) {
+                                second.kind()
+                            } else {
+                                first.kind()
+                            },
+                        });
+                    }
+                };
+                Ok(Value::Bool(match op {
+                    BinaryOp::Less => ordering.is_lt(),
+                    BinaryOp::Greater => ordering.is_gt(),
+                    BinaryOp::LessOrEqual => ordering.is_le(),
+                    _ => ordering.is_ge(),
+                }))
+            }
+            BinaryOp::In => Ok(Value::Bool(contains(right, left, spelling)?)),
+            BinaryOp::NotIn => Ok(Value::Bool(!contains(right, left, spelling)?)),
+        }
+    }
+
+    fn attribute(&mut self, value: &Value, name: &str, spelling: &str) -> TemplateResult<Value> {
+        self.session.step()?;
+        match value.used(spelling)? {
+            Value::Map(entries) => entries
+                .iter()
+                .find(|(key, _, _)| key == name)
+                .map(|(_, _, held)| held.clone())
+                .ok_or_else(|| TemplateRefusal::UnknownVariable {
+                    path: format!("{spelling} — the key `{name}`"),
+                }),
+            Value::Namespace(index) => {
+                let entries =
+                    self.namespaces
+                        .get(*index)
+                        .ok_or(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "reads a namespace that no longer exists",
+                        })?;
+                entries
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, held)| held.clone())
+                    .ok_or_else(|| TemplateRefusal::UnknownVariable {
+                        path: format!("{spelling} — the namespace attribute `{name}`"),
+                    })
+            }
+            other => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a map or a namespace, which a dotted path needs",
+                found: other.kind(),
+            }),
+        }
+    }
+
+    fn apply_filter(
+        &mut self,
+        filter: Filter,
+        value: Value,
+        arguments: &[Value],
+        spelling: &str,
+    ) -> TemplateResult<Value> {
+        self.session.step()?;
+        // `default` is the third and last construct that may see an unsupplied optional name, and
+        // it is the one that consumes it. Every other filter reads the value.
+        if filter == Filter::Default {
+            let replacement = arguments
+                .first()
+                .ok_or(TemplateRefusal::FilterArity {
+                    name: "default".to_owned(),
+                    given: 0,
+                    expected: 1,
+                })?
+                .clone();
+            return Ok(match value {
+                Value::Unset(_) => replacement,
+                held => held,
+            });
+        }
+        let value = value.used(spelling)?.clone();
+        match (filter, value) {
+            (Filter::Safe, held) => Ok(held),
+            (Filter::String, held) => {
+                let (text, provenance) = held.render_text(spelling)?;
+                Ok(Value::Text(text, provenance))
+            }
+            // Escaping moves bytes, so the encoding is a client's as a whole if any text inside the
+            // value was: conservative, and the safe direction (see `crate::provenance`).
+            (Filter::ToJson, held) => {
+                let json = held.to_json(spelling)?;
+                self.session.hold(json.len() as u64)?;
+                let provenance = if held_has_content(&held) {
+                    Provenance::whole(json.len())
+                } else {
+                    Provenance::none()
+                };
+                Ok(Value::Text(json, provenance))
+            }
+            (Filter::Items, Value::Map(entries)) => {
+                let pairs: Vec<Value> = entries
+                    .into_iter()
+                    .map(|(key, provenance, held)| {
+                        Value::List(vec![Value::Text(key, provenance), held])
+                    })
+                    .collect();
+                let list = Value::List(pairs);
+                self.session.hold(list.byte_size())?;
+                Ok(list)
+            }
+            // Rust's white space, which is Python's `str.isspace` less U+001C..U+001F; the
+            // `.strip()` method below removes those four as well. Left as it was deliberately:
+            // widening it could change a template this build already renders for another model.
+            (Filter::Trim, Value::Text(text, provenance)) => {
+                let start = text.len().saturating_sub(text.trim_start().len());
+                let end = start.saturating_add(text.trim().len());
+                Ok(Value::Text(
+                    text.trim().to_owned(),
+                    provenance.within(start, end),
+                ))
+            }
+            // A case change can change a character's length, so the bytes do not stay in place.
+            (Filter::Upper, Value::Text(text, provenance)) => {
+                let upper = text.to_uppercase();
+                let provenance = provenance.derived(upper.len());
+                Ok(Value::Text(upper, provenance))
+            }
+            (Filter::Lower, Value::Text(text, provenance)) => {
+                let lower = text.to_lowercase();
+                let provenance = provenance.derived(lower.len());
+                Ok(Value::Text(lower, provenance))
+            }
+            (Filter::Length, Value::Text(text, _)) => {
+                Ok(Value::Number(text.chars().count() as i64))
+            }
+            (Filter::Length, Value::List(items)) => Ok(Value::Number(items.len() as i64)),
+            (Filter::Length, Value::Map(entries)) => Ok(Value::Number(entries.len() as i64)),
+            (Filter::Trim | Filter::Upper | Filter::Lower, other) => {
+                Err(TemplateRefusal::TypeMismatch {
+                    path: spelling.to_owned(),
+                    expected: "text, which this filter needs",
+                    found: other.kind(),
+                })
+            }
+            (Filter::Items, other) => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "a map, which `items` walks",
+                found: other.kind(),
+            }),
+            (Filter::Length, other) => Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "something with a length",
+                found: other.kind(),
+            }),
+            (Filter::Default, _) => unreachable_binary(spelling),
+        }
+    }
+
+    /// One call: a named function of the closed set, or a macro the template defined.
+    fn call(
+        &mut self,
+        name: &str,
+        arguments: &[Argument],
+        spelling: &str,
+    ) -> TemplateResult<Value> {
+        self.session.step()?;
+        match Function::parse(name) {
+            Some(Function::Namespace) => {
+                let mut entries = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    let Some(key) = argument.name.clone() else {
+                        return Err(TemplateRefusal::MalformedSource {
+                            at: 0,
+                            reason: "passes a positional argument to `namespace`, which takes only \
+                                     named ones",
+                        });
+                    };
+                    let value = self.eval(&argument.value, spelling)?;
+                    entries.push((key, value));
+                }
+                if self.namespaces.len() >= MAX_NAMESPACES {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "creates more namespaces than this subset holds",
+                    });
+                }
+                let charged: u64 = entries
+                    .iter()
+                    .map(|(key, value)| (key.len() as u64).saturating_add(value.byte_size()))
+                    .fold(0_u64, |total, size| total.saturating_add(size));
+                self.session.hold(charged)?;
+                self.namespaces.push(entries);
+                Ok(Value::Namespace(self.namespaces.len().saturating_sub(1)))
+            }
+            Some(Function::RaiseException) => {
+                let Some(argument) = arguments.first() else {
+                    return Err(TemplateRefusal::TemplateRaised {
+                        message: String::new(),
+                    });
+                };
+                if argument.name.is_some() || arguments.len() != 1 {
+                    return Err(TemplateRefusal::MalformedSource {
+                        at: 0,
+                        reason: "calls `raise_exception` with something other than one message",
+                    });
+                }
+                let value = self.eval(&argument.value, spelling)?;
+                Err(TemplateRefusal::TemplateRaised {
+                    message: value.render(spelling)?,
+                })
+            }
+            None => self.call_macro(name, arguments, spelling),
+        }
+    }
+
+    fn call_macro(
+        &mut self,
+        name: &str,
+        arguments: &[Argument],
+        spelling: &str,
+    ) -> TemplateResult<Value> {
+        let Some(definition) = self.macros.iter().find(|held| held.name == name).cloned() else {
+            return Err(TemplateRefusal::UnknownCallable {
+                name: name.to_owned(),
+            });
+        };
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(TemplateRefusal::NestingTooDeep {
+                depth: self.call_depth.saturating_add(1),
+                allowed: MAX_CALL_DEPTH,
+            });
+        }
+
+        // Bind the parameters before anything is redirected, so an argument that refuses does so
+        // with the caller's scope still in place.
+        let mut bound: Vec<(String, Value)> = Vec::with_capacity(definition.parameters.len());
+        let mut positional = arguments.iter().filter(|argument| argument.name.is_none());
+        for (parameter, default) in &definition.parameters {
+            let named = arguments
+                .iter()
+                .find(|argument| argument.name.as_deref() == Some(parameter.as_str()));
+            let value = if let Some(argument) = named {
+                self.eval(&argument.value, spelling)?
+            } else if let Some(argument) = positional.next() {
+                self.eval(&argument.value, spelling)?
+            } else if let Some(expression) = default {
+                self.eval(&expression.root, &expression.spelling)?
+            } else {
+                return Err(TemplateRefusal::MacroArgumentMissing {
+                    macro_name: name.to_owned(),
+                    parameter: parameter.clone(),
+                });
+            };
+            bound.push((parameter.clone(), value));
+        }
+        if positional.next().is_some() {
+            return Err(TemplateRefusal::MacroArgumentMissing {
+                macro_name: name.to_owned(),
+                parameter: "one more than it declares".to_owned(),
+            });
+        }
+        for argument in arguments {
+            if let Some(given) = &argument.name
+                && !definition
+                    .parameters
+                    .iter()
+                    .any(|(parameter, _)| parameter == given)
+            {
+                return Err(TemplateRefusal::MacroArgumentMissing {
+                    macro_name: name.to_owned(),
+                    parameter: given.clone(),
+                });
+            }
+        }
+
+        let charged: u64 = bound
+            .iter()
+            .map(|(key, value)| (key.len() as u64).saturating_add(value.byte_size()))
+            .fold(0_u64, |total, size| total.saturating_add(size));
+        self.session.hold(charged)?;
+
+        // **A macro sees the module scope and its own parameters, and not the caller's locals.**
+        // That is Jinja's rule and it is the one that keeps a macro from reading a name the caller
+        // happened to have. The caller's frames are set aside rather than copied, because frame 0
+        // holds the whole conversation.
+        let saved: Vec<Vec<(String, Value)>> = self.scopes.drain(1..).collect();
+        self.scopes.push(bound);
+        self.capture.push((String::new(), Provenance::none()));
+        self.call_depth = self.call_depth.saturating_add(1);
+
+        let outcome = self.execute(&definition.body, 0);
+
+        self.call_depth = self.call_depth.saturating_sub(1);
+        let (captured, provenance) = self.capture.pop().unwrap_or_default();
+        self.scopes.truncate(1);
+        self.scopes.extend(saved);
+        self.session.release(charged);
+        self.session
+            .release((captured.len() as u64).saturating_add(provenance.byte_size()));
+        outcome?;
+
+        self.session
+            .hold((captured.len() as u64).saturating_add(provenance.byte_size()))?;
+        Ok(Value::Text(captured, provenance))
+    }
+}
+
+/// The arm the type system cannot rule out and the code above never reaches: `and`/`or` and
+/// `default` are handled before their `match` is entered, because both are short-circuiting in a
+/// way the general arm cannot express.
+fn unreachable_binary(spelling: &str) -> TemplateResult<Value> {
+    let _ = spelling;
+    Err(TemplateRefusal::MalformedSource {
+        at: 0,
+        reason: "reaches an operator arm this subset handles elsewhere",
+    })
+}
+
+/// `needle in haystack`.
+fn contains(haystack: &Value, needle: &Value, spelling: &str) -> TemplateResult<bool> {
+    match (haystack, needle) {
+        (Value::Map(entries), Value::Text(key, _)) => {
+            Ok(entries.iter().any(|(held, _, _)| held == key))
+        }
+        (Value::Text(text, _), Value::Text(part, _)) => Ok(text.contains(part.as_str())),
+        (Value::List(items), _) => Ok(items.iter().any(|item| item == needle)),
+        (Value::Map(_) | Value::Text(..), other) => Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "text on the left of `in`, which is what a map key and a substring are",
+            found: other.kind(),
+        }),
+        (other, _) => Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "a list, a map or text on the right of `in`",
+            found: other.kind(),
+        }),
+    }
+}
+
+/// `base[key]`, by quoted key on a map or by integer position on a list.
+fn index_value(base: &Value, key: &Value, spelling: &str) -> TemplateResult<Value> {
+    match (base, key) {
+        (Value::Map(entries), Value::Text(name, _)) => entries
+            .iter()
+            .find(|(held, _, _)| held == name)
+            .map(|(_, _, value)| value.clone())
+            .ok_or_else(|| TemplateRefusal::UnknownVariable {
+                path: format!("{spelling} — the key `{name}`"),
+            }),
+        (Value::List(items), Value::Number(position)) => {
+            let resolved = resolve_position(*position, items.len()).ok_or(
+                TemplateRefusal::IndexOutOfRange {
+                    position: *position,
+                    length: items.len() as u64,
+                },
+            )?;
+            items
+                .get(resolved)
+                .cloned()
+                .ok_or(TemplateRefusal::IndexOutOfRange {
+                    position: *position,
+                    length: items.len() as u64,
+                })
+        }
+        (Value::Map(_) | Value::List(_), other) => Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "a quoted key for a map and an integer for a list",
+            found: other.kind(),
+        }),
+        (other, _) => Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "a map or a list, which is what a subscript reads",
+            found: other.kind(),
+        }),
+    }
+}
+
+/// A Python-style index into a sequence of `length`, or nothing if it is outside.
+fn resolve_position(position: i64, length: usize) -> Option<usize> {
+    let length = i64::try_from(length).ok()?;
+    let resolved = if position < 0 {
+        length.checked_add(position)?
+    } else {
+        position
+    };
+    if resolved < 0 || resolved >= length {
+        return None;
+    }
+    usize::try_from(resolved).ok()
+}
+
+/// `base[start:stop:step]` over a list.
+///
+/// Lists only. Slicing text would be a second set of bounds rules for a value a prompt writes out
+/// verbatim, and no template a model file declares asks for it.
+fn slice_value(
+    base: &Value,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+    spelling: &str,
+) -> TemplateResult<Value> {
+    let Value::List(items) = base else {
+        return Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "a list, which is the only thing this subset slices",
+            found: base.kind(),
+        });
+    };
+    let step = step.unwrap_or(1);
+    if step == 0 {
+        return Err(TemplateRefusal::MalformedSource {
+            at: 0,
+            reason: "slices with a step of zero",
+        });
+    }
+    let length = i64::try_from(items.len()).unwrap_or(i64::MAX);
+    let clamp = |value: i64| -> i64 {
+        let resolved = if value < 0 {
+            value.saturating_add(length)
+        } else {
+            value
+        };
+        resolved.clamp(0, length)
+    };
+    let (first, limit) = if step > 0 {
+        (start.map_or(0, clamp), stop.map_or(length, clamp))
+    } else {
+        (
+            start.map_or(length.saturating_sub(1), |value| {
+                clamp(value).min(length.saturating_sub(1))
+            }),
+            stop.map_or(-1, |value| {
+                if value < 0 {
+                    value.saturating_add(length).max(-1)
+                } else {
+                    value.min(length)
+                }
+            }),
+        )
+    };
+    let mut picked = Vec::new();
+    let mut position = first;
+    while (step > 0 && position < limit) || (step < 0 && position > limit) {
+        if let Ok(index) = usize::try_from(position)
+            && let Some(item) = items.get(index)
+        {
+            picked.push(item.clone());
+        }
+        position = match position.checked_add(step) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+    Ok(Value::List(picked))
+}
+
+fn apply_method(
+    method: Method,
+    value: &Value,
+    arguments: &[Value],
+    spelling: &str,
+) -> TemplateResult<Value> {
+    let Value::Text(text, provenance) = value else {
+        return Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "text, which is the only thing this subset calls a method on",
+            found: value.kind(),
+        });
+    };
+    // The strips take their argument or none; every other method takes exactly one text.
+    let optional = matches!(
+        method,
+        Method::Strip | Method::LeftStrip | Method::RightStrip
+    );
+    if arguments.len() > 1 || (arguments.is_empty() && !optional) {
+        return Err(TemplateRefusal::TypeMismatch {
+            path: spelling.to_owned(),
+            expected: "exactly one argument",
+            found: "another number of them",
+        });
+    }
+    let part = match arguments.first() {
+        Some(Value::Text(part, _)) => Some(part.as_str()),
+        None => None,
+        Some(other) => {
+            return Err(TemplateRefusal::TypeMismatch {
+                path: spelling.to_owned(),
+                expected: "one text argument, which every method of this subset takes",
+                found: other.kind(),
+            });
+        }
+    };
+    // Whitespace as Python's `str.strip()` reads it with no argument: `str.isspace`, which is
+    // Unicode's white space and the four separators U+001C..U+001F that Rust's is not.
+    //
+    // The kept part is a sub-range of the text, so its provenance is the text's over that range.
+    let stripped = |chars: Option<&str>, left: bool, right: bool| -> Value {
+        let removes = |character: char| match chars {
+            Some(set) => set.contains(character),
+            None => character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character),
+        };
+        let mut start = 0_usize;
+        let mut rest = text.as_str();
+        if left {
+            let kept = rest.trim_start_matches(removes);
+            start = rest.len().saturating_sub(kept.len());
+            rest = kept;
+        }
+        if right {
+            rest = rest.trim_end_matches(removes);
+        }
+        let end = start.saturating_add(rest.len());
+        Value::Text(rest.to_owned(), provenance.within(start, end))
+    };
+    Ok(match method {
+        Method::StartsWith => Value::Bool(text.starts_with(part.unwrap_or_default())),
+        Method::EndsWith => Value::Bool(text.ends_with(part.unwrap_or_default())),
+        Method::Split => {
+            let separator = part.unwrap_or_default();
+            if separator.is_empty() {
+                // Python refuses an empty separator; a split on whitespace is not in this subset.
+                return Err(TemplateRefusal::TypeMismatch {
+                    path: spelling.to_owned(),
+                    expected: "a non-empty separator",
+                    found: "an empty one",
+                });
+            }
+            let mut pieces = Vec::new();
+            let mut start = 0_usize;
+            for piece in text.split(separator) {
+                let end = start.saturating_add(piece.len());
+                pieces.push(Value::Text(piece.to_owned(), provenance.within(start, end)));
+                start = end.saturating_add(separator.len());
+            }
+            Value::List(pieces)
+        }
+        Method::Strip => stripped(part, true, true),
+        Method::LeftStrip => stripped(part, true, false),
+        Method::RightStrip => stripped(part, false, true),
+    })
+}
+
+/// Whether any text anywhere inside a value carries a client byte.
+fn held_has_content(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(held) = stack.pop() {
+        match held {
+            Value::Text(_, provenance) => {
+                if !provenance.is_empty() {
+                    return true;
+                }
+            }
+            Value::List(items) => stack.extend(items.iter()),
+            Value::Map(entries) => {
+                for (_, key, item) in entries {
+                    if !key.is_empty() {
+                        return true;
+                    }
+                    stack.push(item);
+                }
+            }
+            Value::Number(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::Unset(_)
+            | Value::Namespace(_) => {}
+        }
+    }
+    false
+}

@@ -1,0 +1,4 @@
+# This machine's pair of R9700s, peer-mapped, the link at the pair's measured figures (one signal
+# hop 13.6 us, 27 GB/s; design note appendix). No pass is measured, so the planner keeps to the
+# smallest group that fits: a model one card holds is two replicas.
+machine 0 cards=2 target=gfx1201 memory=32GiB links=peer latency_us=13.6 bytes_per_us=27000

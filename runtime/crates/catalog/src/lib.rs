@@ -1,0 +1,1591 @@
+// =============================================================================
+// File: lib.rs
+// Description: The catalogue of what a user can download from Hugging Face and serve (TF-P02-137): one entry per model, voice, vision graph or drafter, with the pins that decide whether a file is the right one. Const data, no I/O.
+// Example: let entry = tenta_catalog::by_id("qwen3.5-4b-q4km");
+// =============================================================================
+#![forbid(unsafe_code)]
+
+//! **One source of truth for "what do we serve, and where does it come from".** The served GGUF files are already pinned by
+//! [`FrozenModelProfile`] (exact length and SHA-256, and for a converted file the [`WeightLineage`] of its sources); the drafters by
+//! the drafter catalogue of `tenta-speculative` (listed beside this one by `tenta models`, which is where both are in reach). This crate does not copy those numbers: an entry *points at* its profile and the accessors read them
+//! through, so a pin cannot drift from the file the engine admits. What it adds is what a downloader needs and no profile holds: a user-facing id, the role, how
+//! the file is obtained ([`Acquire`]), where the project's own hosted copy lives ([`HOSTED`]), the licence **as information** (the owner's decision: shown, never
+//! gated) and what else a model needs beside it.
+//!
+//! **An entry that is not pinned is not downloadable.** [`ModelEntry::pin`] answers `Pinned` or `Unpinned(reason)`; the downloader refuses the second by name
+//! (`no-pin`). A pin is added with the review of its numbers, each resolved by downloading the file once with the owner's approval, as the drafter catalogue was.
+//!
+//! **Completeness is tested**: every [`FrozenModelProfile`] has exactly one entry ([`FrozenModelProfile::ALL`]), ids are plain names and unique, and every
+//! `needs` names an entry. That every pinned drafter is listed, and that no drafter id is a model id, is tested where both are in reach (`tenta models`).
+
+use tenta_core_types::{FrozenModelProfile, PinnedSourceFile, WeightLineage};
+
+/// What a catalogue entry is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Chat,
+    Embedding,
+    Rerank,
+    SpeechToText,
+    TextToSpeech,
+    VisionDetect,
+    Ocr,
+    VisionTower,
+}
+
+impl Role {
+    /// The word the CLI and the API use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+            Self::SpeechToText => "speech-to-text",
+            Self::TextToSpeech => "text-to-speech",
+            Self::VisionDetect => "vision-detect",
+            Self::Ocr => "ocr",
+            Self::VisionTower => "vision-tower",
+        }
+    }
+}
+
+/// **The project's own copy of the converted files** (owner decision of 2026-11-02): a repository on the hub that the owner fills with the files the converter
+/// makes. Empty until they are uploaded; the downloader tries it first for an entry whose [`Acquire`] is [`Acquire::HostedThenConvert`] and, while it is empty or
+/// does not hold the file, converts the pinned sources locally. The values are configuration, not pins: the served file's length and digest come from the
+/// profile either way, so a hosted file is verified exactly like a converted one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedCopy {
+    /// `owner/name` on the hub, or empty while nothing is hosted.
+    pub repository: &'static str,
+    /// The exact commit (40 lowercase hexadecimal digits), or empty.
+    pub revision: &'static str,
+}
+
+/// The hosted repository, to be filled when the owner uploads the converted files.
+pub const HOSTED: HostedCopy = HostedCopy {
+    repository: "",
+    revision: "",
+};
+
+impl HostedCopy {
+    /// Whether a hosted copy is configured at all.
+    #[must_use]
+    pub const fn configured(&self) -> bool {
+        !self.repository.is_empty() && !self.revision.is_empty()
+    }
+}
+
+/// One file of a repository, pinned by length and SHA-256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectFile {
+    /// The path inside the repository, `/`-separated.
+    pub path: &'static str,
+    pub bytes: u64,
+    /// Lowercase hexadecimal, 64 digits.
+    pub sha256: &'static str,
+}
+
+/// Where a repository's files are served from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceHost {
+    /// The Hugging Face hub (or the mirror `HF_ENDPOINT` names): `<endpoint>/<name>/resolve/<revision>/<path>`; the user's hub token may be sent here.
+    Hub,
+    /// A GitHub release (owner decision of 2026-11-02, for the two models the census names there): `https://github.com/<name>/releases/download/<revision>/<path>`,
+    /// `revision` the release tag. https only, and **no token is ever sent**.
+    GithubRelease,
+}
+
+/// A file taken out of a downloaded archive, pinned by its own length and SHA-256: the archive is a pinned file of the same repository, the member is found by its
+/// exact name, and the output is written under a name this catalogue chooses (never one the archive names).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtractedFile {
+    /// The pinned archive's path among the repository's files.
+    pub archive: &'static str,
+    /// The member's exact name inside the archive.
+    pub member: &'static str,
+    /// The path of the extracted file inside the entry's directory.
+    pub output: &'static str,
+    pub bytes: u64,
+    /// Lowercase hexadecimal, 64 digits.
+    pub sha256: &'static str,
+}
+
+/// A repository, its exact commit and the files taken from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repository {
+    /// `owner/name` on the hub, or on GitHub for [`SourceHost::GithubRelease`].
+    pub name: &'static str,
+    /// The exact commit, 40 lowercase hexadecimal digits, never a branch or a tag; for a GitHub release the release tag.
+    pub revision: &'static str,
+    pub host: SourceHost,
+    pub files: &'static [DirectFile],
+    /// Files taken out of archives among `files`.
+    pub extract: &'static [ExtractedFile],
+}
+
+/// **How the files of an entry are obtained.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acquire {
+    /// Published as it is served: the one file of the entry's [`FrozenModelProfile`] is downloaded from `repository` when it is pinned there. `None`: the
+    /// profile pins the file but not where the project got it, so the entry is `Unpinned` until a repository, a revision and a path are recorded.
+    Direct(Option<Repository>),
+    /// Served only as a converted file: the project's [`HOSTED`] copy first, and when that is not configured or does not hold it the pinned sources of the
+    /// profile's [`WeightLineage`] are downloaded and converted locally (`convert_pinned_release`), the result checked against the profile's length and digest.
+    HostedThenConvert,
+    /// A directory of pinned files (a voice, a vision graph set, a tower); empty `files` is `Unpinned`.
+    Bundle(Repository),
+}
+
+/// **One thing a user can download.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelEntry {
+    /// The user-facing name: lowercase letters, digits, `.`, `-`, `_`.
+    pub id: &'static str,
+    pub role: Role,
+    /// The model family, for grouping in lists.
+    pub family: &'static str,
+    /// The frozen profile the served file is admitted as, where there is one.
+    pub profile: Option<FrozenModelProfile>,
+    pub source: Acquire,
+    /// The SPDX identifier or the publisher's name for the licence, **as information only**; empty where the tree records none.
+    pub license: &'static str,
+    /// Where the publisher's terms are, when the tree records the repository.
+    pub terms_url: &'static str,
+    /// Whether the hub asks for a token (and an agreement accepted on the user's account) before it serves the files.
+    pub gated: bool,
+    /// Ids of the entries this one needs beside it (a tower for a vision chat model).
+    pub needs: &'static [&'static str],
+    /// A line of free text shown by `info`.
+    pub note: &'static str,
+}
+
+/// Whether the files of an entry can be fetched, and if not why not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    Pinned,
+    /// The reason, as the CLI prints it after `no-pin`.
+    Unpinned(&'static str),
+}
+
+impl ModelEntry {
+    /// **The framing a text request to this entry is served with when the operator wrote none** (owner decision of 2026-11-02, extended to every encoder on
+    /// 2026-11-03): `Some((framing, chat_template))` for every embedding and rerank entry, so text works by id. The Nemotron and EmbeddingGemma 2 files declare
+    /// their begin and end tokens and take `as-model-declares`; the Qwen3-based encoders (Jina v5, the Qwen3 and Jina rerankers) declare their end-of-sequence
+    /// token but not `add_eos_token`, which `as-model-declares` refuses (at the first request), so they take `none-added`. No encoder renders a chat template
+    /// (the host builds the embedding input and the rerank prompt itself), so the template is `none`. `None` for every other entry (a server with no framing
+    /// word reads token ids, as before). An explicit `--framing`, `--chat-template` or `--reasoning` of the operator always wins over this.
+    #[must_use]
+    pub const fn default_framing(&self) -> Option<(&'static str, &'static str)> {
+        const DECLARES_FRAMING: &[&str] = &["nemotron", "embeddinggemma2"];
+        match self.role {
+            Role::Embedding | Role::Rerank => {}
+            _ => return None,
+        }
+        let mut at = 0;
+        while at < DECLARES_FRAMING.len() {
+            if str_eq(DECLARES_FRAMING[at], self.family) {
+                return Some(("as-model-declares", "none"));
+            }
+            at += 1;
+        }
+        Some(("none-added", "none"))
+    }
+
+    /// The name the served file takes in the cache directory.
+    #[must_use]
+    pub fn served_file(&self) -> String {
+        match (self.profile, self.source) {
+            // a file published as it is served keeps the name the hub gives it
+            (Some(_), Acquire::Direct(Some(repository))) => repository
+                .files
+                .first()
+                .map_or_else(String::new, |file| file.path.to_owned()),
+            (Some(_), _) => format!("{}.gguf", self.id),
+            (None, _) => String::new(),
+        }
+    }
+
+    /// The exact length of the served file, from its profile.
+    #[must_use]
+    pub const fn served_bytes(&self) -> Option<u64> {
+        match self.profile {
+            Some(profile) => Some(profile.file_len()),
+            None => None,
+        }
+    }
+
+    /// The exact SHA-256 of the served file, from its profile.
+    #[must_use]
+    pub const fn served_sha256(&self) -> Option<[u8; 32]> {
+        match self.profile {
+            Some(profile) => Some(profile.sha256()),
+            None => None,
+        }
+    }
+
+    /// The lineage of the sources a converted file is made from.
+    #[must_use]
+    pub const fn lineage(&self) -> Option<&'static WeightLineage> {
+        match self.profile {
+            Some(profile) => profile.lineage(),
+            None => None,
+        }
+    }
+
+    /// The pinned source files of a converted entry.
+    #[must_use]
+    pub fn sources(&self) -> &'static [PinnedSourceFile] {
+        self.lineage().map_or(&[], |lineage| lineage.files)
+    }
+
+    /// **Whether the entry can be fetched.**
+    #[must_use]
+    pub fn pin(&self) -> Pin {
+        match self.source {
+            Acquire::Direct(Some(repository)) | Acquire::Bundle(repository) => {
+                if repository.files.is_empty() {
+                    Pin::Unpinned("no file of it is pinned yet")
+                } else {
+                    Pin::Pinned
+                }
+            }
+            Acquire::Direct(None) => Pin::Unpinned(
+                "the profile pins the file but no repository, revision and path are recorded for it",
+            ),
+            Acquire::HostedThenConvert => {
+                if HOSTED.configured() {
+                    // the served file is pinned by its profile: a hosted copy needs no source
+                    Pin::Pinned
+                } else if self.lineage().is_none() || self.profile.is_none() {
+                    Pin::Unpinned("it has no recorded sources to convert")
+                } else if self.sources_repository().is_none() {
+                    Pin::Unpinned(
+                        "its sources come from several repositories and where each file lives is not recorded yet",
+                    )
+                } else {
+                    Pin::Pinned
+                }
+            }
+        }
+    }
+
+    /// The one repository the pinned sources of a converted entry come from, or `None` when its lineage names several (`owner/a (weights); owner/b (metadata)`)
+    /// or a file that is not on the hub: the lineage records one revision, so which repository a file lives in is then not known.
+    #[must_use]
+    pub fn sources_repository(&self) -> Option<&'static str> {
+        let repository = self.lineage()?.repository;
+        let single = repository.split_once('/').is_some_and(|(owner, name)| {
+            !owner.is_empty()
+                && !name.is_empty()
+                && !repository.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';'))
+        });
+        single.then_some(repository)
+    }
+
+    /// **The disk an entry needs at its peak**: the files fetched, plus for a converted entry the output beside the sources.
+    #[must_use]
+    pub fn disk_bytes(&self) -> u64 {
+        match self.source {
+            Acquire::Direct(Some(repository)) | Acquire::Bundle(repository) => {
+                repository.files.iter().map(|file| file.bytes).sum()
+            }
+            Acquire::Direct(None) => self.served_bytes().unwrap_or(0),
+            Acquire::HostedThenConvert => {
+                let sources: u64 = self.sources().iter().map(|file| file.bytes).sum();
+                sources.saturating_add(self.served_bytes().unwrap_or(0))
+            }
+        }
+    }
+
+    /// The repository the entry is taken from, where one is recorded.
+    #[must_use]
+    pub fn repository(&self) -> Option<&'static str> {
+        match self.source {
+            Acquire::Direct(Some(repository)) | Acquire::Bundle(repository) => {
+                Some(repository.name).filter(|name| !name.is_empty())
+            }
+            Acquire::Direct(None) => None,
+            Acquire::HostedThenConvert => self.lineage().map(|lineage| lineage.repository),
+        }
+    }
+}
+
+const fn entry(
+    id: &'static str,
+    role: Role,
+    family: &'static str,
+    profile: FrozenModelProfile,
+    source: Acquire,
+) -> ModelEntry {
+    ModelEntry {
+        id,
+        role,
+        family,
+        profile: Some(profile),
+        source,
+        license: "",
+        terms_url: "",
+        gated: false,
+        needs: &[],
+        note: "",
+    }
+}
+
+/// A converted entry: the hosted copy first, the pinned sources as the fallback.
+const fn converted(
+    id: &'static str,
+    role: Role,
+    family: &'static str,
+    profile: FrozenModelProfile,
+) -> ModelEntry {
+    entry(id, role, family, profile, Acquire::HostedThenConvert)
+}
+
+/// A file published as it is served, whose repository is not recorded in the tree.
+const fn direct(
+    id: &'static str,
+    role: Role,
+    family: &'static str,
+    profile: FrozenModelProfile,
+) -> ModelEntry {
+    entry(id, role, family, profile, Acquire::Direct(None))
+}
+
+/// A file published as it is served, found on the hub: the repository, the commit and the path, whose length and SHA-256 are the profile's.
+const fn direct_from(
+    id: &'static str,
+    role: Role,
+    family: &'static str,
+    profile: FrozenModelProfile,
+    repository: Repository,
+) -> ModelEntry {
+    entry(id, role, family, profile, Acquire::Direct(Some(repository)))
+}
+
+/// `ggml-base.bin` of `ggerganov/whisper.cpp` at the commit of 2026-11-02: the length and SHA-256 are the hub's own (LFS) listing and the first download
+/// (the owner-approved test of TF-P02-137) verified them.
+const WHISPER_BASE: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-base.bin",
+        bytes: 147_951_465,
+        sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+    }],
+};
+
+/// `Bielik-11B-v3.0-Instruct.Q4_K_M.gguf` of `speakleash/Bielik-11B-v3.0-Instruct-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_BIELIK_11B_Q4KM: Repository = Repository {
+    name: "speakleash/Bielik-11B-v3.0-Instruct-GGUF",
+    revision: "518fbbc2e677bf490776e4a98a300a822faca1a2",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "Bielik-11B-v3.0-Instruct.Q4_K_M.gguf",
+        bytes: 6724051584,
+        sha256: "c16841621efe93c7c8ebf1b374709a96276f3741e649f83ed90131a7b5ad23a8",
+    }],
+};
+
+/// `minitron-Bielik-7B-v3.0-Instruct-GGUF.Q4_K_M.gguf` of `speakleash/Bielik-Minitron-7B-v3.0-Instruct-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_BIELIK_7B_Q4KM: Repository = Repository {
+    name: "speakleash/Bielik-Minitron-7B-v3.0-Instruct-GGUF",
+    revision: "8f973025458d5119b688e3b60ee1ca40ffd8313d",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "minitron-Bielik-7B-v3.0-Instruct-GGUF.Q4_K_M.gguf",
+        bytes: 4501556256,
+        sha256: "0c1475426645924970b9ed1383df1ce89c47b991e7b78ce9a12d3fde94455b16",
+    }],
+};
+
+/// `Qwen3.8-27B-Q4_K_M.gguf` of `lmstudio-community/Qwen3.8-27B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_QWEN3_8_27B_STOCK_Q4KM: Repository = Repository {
+    name: "lmstudio-community/Qwen3.8-27B-GGUF",
+    revision: "5a7da681f60570ab5b439a587e912d2e5eddb582",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "Qwen3.8-27B-Q4_K_M.gguf",
+        bytes: 16810714336,
+        sha256: "e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520",
+    }],
+};
+
+/// `Qwen3.5-0.8B-Q4_K_M.gguf` of `unsloth/Qwen3.5-0.8B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_QWEN3_5_0_8B_Q4KM: Repository = Repository {
+    name: "unsloth/Qwen3.5-0.8B-GGUF",
+    revision: "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "Qwen3.5-0.8B-Q4_K_M.gguf",
+        bytes: 532517120,
+        sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+    }],
+};
+
+/// `Qwen3.5-4B-Q4_K_M.gguf` of `unsloth/Qwen3.5-4B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_QWEN3_5_4B_Q4KM: Repository = Repository {
+    name: "unsloth/Qwen3.5-4B-GGUF",
+    revision: "e87f176479d0855a907a41277aca2f8ee7a09523",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "Qwen3.5-4B-Q4_K_M.gguf",
+        bytes: 2740937888,
+        sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    }],
+};
+
+/// `v5-small-retrieval-Q5_K_M.gguf` of `jinaai/jina-embeddings-v5-text-small-retrieval-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_JINA_V5_SMALL_Q5KM: Repository = Repository {
+    name: "jinaai/jina-embeddings-v5-text-small-retrieval-GGUF",
+    revision: "78b0ebcb4c870fdfef409e578b65288b49a4fa90",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "v5-small-retrieval-Q5_K_M.gguf",
+        bytes: 444415360,
+        sha256: "a0780ce70c26a89122ab2dd1e65f5a0cb4180f6654de1878f89b0a97420b1138",
+    }],
+};
+
+/// `embeddinggemma-2-UD-Q4_K_XL.gguf` of `unsloth/embeddinggemma-2-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_EMBEDDINGGEMMA2_UD_Q4KXL: Repository = Repository {
+    name: "unsloth/embeddinggemma-2-GGUF",
+    revision: "031f0d4b35536f69ab3509d4893c923264fcf253",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "embeddinggemma-2-UD-Q4_K_XL.gguf",
+        bytes: 175673856,
+        sha256: "ea905fd08e8061db77a0031cbb5096d459d7cfd2bdd0ad2ba66e483f16719493",
+    }],
+};
+
+/// `embeddinggemma-2-UD-Q5_K_XL.gguf` of `unsloth/embeddinggemma-2-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_EMBEDDINGGEMMA2_UD_Q5KXL: Repository = Repository {
+    name: "unsloth/embeddinggemma-2-GGUF",
+    revision: "031f0d4b35536f69ab3509d4893c923264fcf253",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "embeddinggemma-2-UD-Q5_K_XL.gguf",
+        bytes: 210055680,
+        sha256: "a9d7a3b7eb421113f05e964e10882676f10fff83811b7876d5bb983db7c7ac41",
+    }],
+};
+
+/// `Qwen3-Reranker-0.6B-q5_k_m.gguf` of `Mungert/Qwen3-Reranker-0.6B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
+const PIN_QWEN3_RERANKER_0_6B_Q5KM: Repository = Repository {
+    name: "Mungert/Qwen3-Reranker-0.6B-GGUF",
+    revision: "041387f8ed7ead711b9496b153b682c5b2f5d158",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "Qwen3-Reranker-0.6B-q5_k_m.gguf",
+        bytes: 445856096,
+        sha256: "176f8665e460ffd1d1c6a24c48a8e795441eb7b9df0849d5730bc89a55d61065",
+    }],
+};
+
+const PIN_SUPERTONIC_3: Repository = Repository {
+    name: "Supertone/supertonic-3",
+    revision: "3cadd1ee6394adea1bd021217a0e650ede09a323",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "onnx/duration_predictor.onnx",
+            bytes: 3700147,
+            sha256: "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db",
+        },
+        DirectFile {
+            path: "onnx/text_encoder.onnx",
+            bytes: 36416150,
+            sha256: "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff",
+        },
+        DirectFile {
+            path: "onnx/vector_estimator.onnx",
+            bytes: 256534781,
+            sha256: "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c",
+        },
+        DirectFile {
+            path: "onnx/vocoder.onnx",
+            bytes: 101424195,
+            sha256: "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba",
+        },
+        DirectFile {
+            path: "onnx/tts.json",
+            bytes: 8253,
+            sha256: "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09",
+        },
+        DirectFile {
+            path: "onnx/unicode_indexer.json",
+            bytes: 277676,
+            sha256: "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f",
+        },
+        DirectFile {
+            path: "voice_styles/F1.json",
+            bytes: 292046,
+            sha256: "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2",
+        },
+        DirectFile {
+            path: "voice_styles/M1.json",
+            bytes: 291748,
+            sha256: "e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b",
+        },
+        DirectFile {
+            path: "LICENSE",
+            bytes: 15007,
+            sha256: "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f",
+        },
+        DirectFile {
+            path: "voice_styles/F2.json",
+            bytes: 292423,
+            sha256: "7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6",
+        },
+        DirectFile {
+            path: "voice_styles/F3.json",
+            bytes: 290794,
+            sha256: "12f6ef2573baa2defa1128069cb59f203e3ab67c92af77b42df8a0e3a2f7c6ab",
+        },
+        DirectFile {
+            path: "voice_styles/F4.json",
+            bytes: 291808,
+            sha256: "c2fa764c1225a76dfc3e2c73e8aa4f70d9ee48793860eb34c295fff01c2e032b",
+        },
+        DirectFile {
+            path: "voice_styles/F5.json",
+            bytes: 291479,
+            sha256: "45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d",
+        },
+        DirectFile {
+            path: "voice_styles/M2.json",
+            bytes: 292055,
+            sha256: "b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50",
+        },
+        DirectFile {
+            path: "voice_styles/M3.json",
+            bytes: 290198,
+            sha256: "ea1ac35ccb91b0d7ecad533a2fbd0eec10c91513d8951e3b25fbba99954e159b",
+        },
+        DirectFile {
+            path: "voice_styles/M4.json",
+            bytes: 291522,
+            sha256: "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303",
+        },
+        DirectFile {
+            path: "voice_styles/M5.json",
+            bytes: 291469,
+            sha256: "dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2",
+        },
+    ],
+};
+
+const PIN_YUNET: Repository = Repository {
+    name: "opencv/face_detection_yunet",
+    revision: "3cc26e7f1014a5ee5d74a42acee58bafc9d0a310",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "face_detection_yunet_2023mar.onnx",
+        bytes: 232589,
+        sha256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    }],
+};
+
+const PIN_PPOCR_V5_DETECTION: Repository = Repository {
+    name: "ilaylow/PP_OCRv5_mobile_onnx",
+    revision: "f97b337b3ac256f9dffcac5fc53955082d919d58",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ppocrv5_det.onnx",
+        bytes: 4826518,
+        sha256: "1eb7b4f7ab657ebd1c66d5f79bca7497f29768a2e3c15e52daecbba1a8e4a039",
+    }],
+};
+
+const PIN_PPOCR_V5_RECOGNITION: Repository = Repository {
+    name: "ilaylow/PP_OCRv5_mobile_onnx",
+    revision: "f97b337b3ac256f9dffcac5fc53955082d919d58",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ppocrv5_rec.onnx",
+        bytes: 16562373,
+        sha256: "243a0f06d826761323e9045e9b113ab2c191c3aa50565585e628300b8eda0224",
+    }],
+};
+
+const PIN_YOLOV8N_POSE: Repository = Repository {
+    name: "Xenova/yolov8n-pose",
+    revision: "da4224085e2f6ce4c9ff9b670e28765194619db2",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "onnx/model.onnx",
+        bytes: 13484153,
+        sha256: "04f6d2416266f2aba6c5ba8b26de33ed9eba3279f972ac02e33f9f1366547586",
+    }],
+};
+
+const PIN_YOLO11N_FACE: Repository = Repository {
+    name: "AdamCodd/YOLOv11n-face-detection",
+    revision: "0e97fea5eacb1460b35725c929d813c7095841b5",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "model.onnx",
+        bytes: 10583429,
+        sha256: "2dfe14171f5b76a05f9bcf0dac7f94b7bff4416b1f29eff7c9ef5830f51c5719",
+    }],
+};
+
+const PIN_WHISPER_TINY: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-tiny.bin",
+        bytes: 77691713,
+        sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+    }],
+};
+
+const PIN_WHISPER_SMALL: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-small.bin",
+        bytes: 487601967,
+        sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+    }],
+};
+
+const PIN_WHISPER_MEDIUM: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-medium.bin",
+        bytes: 1533763059,
+        sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+    }],
+};
+
+const PIN_WHISPER_LARGE_V3: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-large-v3.bin",
+        bytes: 3095033483,
+        sha256: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+    }],
+};
+
+const PIN_WHISPER_LARGE_V3_TURBO: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-large-v3-turbo.bin",
+        bytes: 1624555275,
+        sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+    }],
+};
+
+const PIN_QWEN3_8_MMPROJ_Q8: Repository = Repository {
+    name: "ggml-org/Qwen3.8-27B-GGUF",
+    revision: "a316ea527fde32c12487be7574e2db5ac2ad2a7e",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "mmproj-Qwen3.8-27B-Q8_0.gguf",
+        bytes: 629247008,
+        sha256: "2e968a6af97ce35d8971890b257b9b7edabf20ad91450501fa53162a19ee33eb",
+    }],
+};
+
+const PIN_QWEN3_8_MMPROJ_BF16: Repository = Repository {
+    name: "ggml-org/Qwen3.8-27B-GGUF",
+    revision: "a316ea527fde32c12487be7574e2db5ac2ad2a7e",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "mmproj-Qwen3.8-27B-BF16.gguf",
+        bytes: 931145888,
+        sha256: "de2a49866988ea272c43dc2a43ee2662c25725a717ca5b9059ea420a97f53fe8",
+    }],
+};
+
+const PIN_PIPER_EN_US_LJSPEECH_MEDIUM: Repository = Repository {
+    name: "rhasspy/piper-voices",
+    revision: "b4e358ffcb232591bf73a540e70f7de528e4174a",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx",
+            bytes: 63531379,
+            sha256: "6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22",
+        },
+        DirectFile {
+            path: "en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json",
+            bytes: 4972,
+            sha256: "141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860",
+        },
+    ],
+};
+
+const PIN_PIPER_PL_PL_DARKMAN_MEDIUM: Repository = Repository {
+    name: "rhasspy/piper-voices",
+    revision: "b4e358ffcb232591bf73a540e70f7de528e4174a",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "pl/pl_PL/darkman/medium/pl_PL-darkman-medium.onnx",
+            bytes: 63201294,
+            sha256: "db505438a5364e8e2e0242c4324130a873ed660dfbe8d9689cef428ffb1b645f",
+        },
+        DirectFile {
+            path: "pl/pl_PL/darkman/medium/pl_PL-darkman-medium.onnx.json",
+            bytes: 4816,
+            sha256: "70f999f11fa8ad13d3ef779041ee93c9f38be5abdbacdfad42449712fe91c81b",
+        },
+    ],
+};
+
+const PIN_PIPER_DE_DE_THORSTEN_MEDIUM: Repository = Repository {
+    name: "rhasspy/piper-voices",
+    revision: "b4e358ffcb232591bf73a540e70f7de528e4174a",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[
+        DirectFile {
+            path: "de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx",
+            bytes: 63201294,
+            sha256: "7e64762d8e5118bb578f2eea6207e1a35a8e0c30595010b666f983fc87bb7819",
+        },
+        DirectFile {
+            path: "de/de_DE/thorsten/medium/de_DE-thorsten-medium.onnx.json",
+            bytes: 4819,
+            sha256: "974adee790533adb273a1ac88f49027d2a1b8f0f2cf4905954a4791e79264e85",
+        },
+    ],
+};
+
+const PIN_WHISPER_TINY_EN: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-tiny.en.bin",
+        bytes: 77704715,
+        sha256: "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+    }],
+};
+const PIN_WHISPER_BASE_EN: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-base.en.bin",
+        bytes: 147964211,
+        sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+    }],
+};
+const PIN_WHISPER_SMALL_EN: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-small.en.bin",
+        bytes: 487614201,
+        sha256: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
+    }],
+};
+const PIN_WHISPER_MEDIUM_EN: Repository = Repository {
+    name: "ggerganov/whisper.cpp",
+    revision: "5359861c739e955e79d9a303bcbc70fb988958b1",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "ggml-medium.en.bin",
+        bytes: 1533774781,
+        sha256: "cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356",
+    }],
+};
+
+/// `yolox_tiny.onnx` of the YOLOX release `0.1.1rc0` (owner decision of 2026-11-02: GitHub releases are a source for this and for SCRFD); the length and SHA-256 are
+/// the operator census's and equal what the first download gave.
+const PIN_YOLOX: Repository = Repository {
+    name: "Megvii-BaseDetection/YOLOX",
+    revision: "0.1.1rc0",
+    host: SourceHost::GithubRelease,
+    extract: &[],
+    files: &[DirectFile {
+        path: "yolox_tiny.onnx",
+        bytes: 20_219_662,
+        sha256: "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
+    }],
+};
+
+/// `det_500m.onnx` (SCRFD) out of `buffalo_s.zip` of the insightface release `v0.7`: the archive (127,607,557 bytes) is pinned, and so is the member, whose length and
+/// SHA-256 are the operator census's and equal what the first download gave.
+const PIN_SCRFD: Repository = Repository {
+    name: "deepinsight/insightface",
+    revision: "v0.7",
+    host: SourceHost::GithubRelease,
+    files: &[DirectFile {
+        path: "buffalo_s.zip",
+        bytes: 127_607_557,
+        sha256: "d85a87f503f691807cd8bb97128bdf7a0660326cd9cd02657127fa978bab8b5e",
+    }],
+    extract: &[ExtractedFile {
+        archive: "buffalo_s.zip",
+        member: "det_500m.onnx",
+        output: "det_500m.onnx",
+        bytes: 2_524_817,
+        sha256: "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
+    }],
+};
+
+use FrozenModelProfile as P;
+use Role::{Chat, Embedding, Ocr, Rerank, SpeechToText, TextToSpeech, VisionDetect, VisionTower};
+
+/// **The catalogue.** The order is the order `tenta models list` prints.
+///
+/// The licence column is filled only where the tree records one (`THIRD_PARTY_NOTICES.md`, the pinned drafters); an empty licence reads "not recorded" and is
+/// not a claim that there is none. Nothing here is gated by a licence: the field is information.
+pub const CATALOGUE: &[ModelEntry] = &[
+    // chat models, published as served
+    direct_from(
+        "bielik-11b-q4km",
+        Chat,
+        "bielik",
+        P::BielikQ4Km,
+        PIN_BIELIK_11B_Q4KM,
+    ),
+    direct_from(
+        "bielik-7b-q4km",
+        Chat,
+        "bielik",
+        P::Bielik7BQ4Km,
+        PIN_BIELIK_7B_Q4KM,
+    ),
+    direct("qwen3.6-nvfp4", Chat, "qwen3.6", P::Qwen36Nvfp4),
+    direct("qwen3.8-27b-q4km", Chat, "qwen3.8", P::Qwen3827BQ4Km),
+    direct_from(
+        "qwen3.8-27b-stock-q4km",
+        Chat,
+        "qwen3.8",
+        P::Qwen3827BStockQ4Km,
+        PIN_QWEN3_8_27B_STOCK_Q4KM,
+    ),
+    converted("qwen3.8-27b-mxfp4", Chat, "qwen3.8", P::Qwen3827BMxfp4),
+    converted("qwen3.8-27b-nvfp4", Chat, "qwen3.8", P::Qwen3827BNvfp4),
+    direct_from(
+        "qwen3.5-0.8b-q4km",
+        Chat,
+        "qwen3.5",
+        P::Qwen35_08BQ4Km,
+        PIN_QWEN3_5_0_8B_Q4KM,
+    ),
+    direct_from(
+        "qwen3.5-4b-q4km",
+        Chat,
+        "qwen3.5",
+        P::Qwen35_4BQ4Km,
+        PIN_QWEN3_5_4B_Q4KM,
+    ),
+    // OLMoE-1B-7B (ADR-0066): admitted by exact identity; no hub source is pinned yet, so it says so.
+    // It is listed but refused by name at the resident profile until its engines land.
+    direct("olmoe-1b-7b-q4km", Chat, "olmoe", P::Olmoe1b7bQ4Km),
+    // embeddings
+    direct_from(
+        "jina-v5-small-q5km",
+        Embedding,
+        "jina-v5",
+        P::JinaV5SmallQ5Km,
+        PIN_JINA_V5_SMALL_Q5KM,
+    ),
+    converted(
+        "jina-v5-small-retrieval-q8",
+        Embedding,
+        "jina-v5",
+        P::JinaV5SmallRetrievalQ8,
+    ),
+    converted(
+        "jina-v5-small-retrieval-mlx4",
+        Embedding,
+        "jina-v5",
+        P::JinaV5SmallRetrievalMlx4Bit,
+    ),
+    converted(
+        "jina-v5-small-retrieval-mlx8",
+        Embedding,
+        "jina-v5",
+        P::JinaV5SmallRetrievalMlx8Bit,
+    ),
+    converted(
+        "jina-v5-small-text-matching-q8",
+        Embedding,
+        "jina-v5",
+        P::JinaV5SmallTextMatchingQ8,
+    ),
+    converted(
+        "nemotron-embed-1b-q8",
+        Embedding,
+        "nemotron",
+        P::NemotronEmbed1bQ8,
+    ),
+    converted(
+        "embeddinggemma2-q8",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2Q8,
+    ),
+    direct_from(
+        "embeddinggemma2-ud-q4kxl",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2UdQ4KXl,
+        PIN_EMBEDDINGGEMMA2_UD_Q4KXL,
+    ),
+    direct_from(
+        "embeddinggemma2-ud-q5kxl",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2UdQ5KXl,
+        PIN_EMBEDDINGGEMMA2_UD_Q5KXL,
+    ),
+    converted(
+        "embeddinggemma2-ud-q6kxl",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2UdQ6KXlQ8Ple,
+    ),
+    converted(
+        "embeddinggemma2-bf16-q8",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2Bf16Q8,
+    ),
+    converted(
+        "embeddinggemma2-safetensors-q8",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2SafetensorsQ8,
+    ),
+    converted(
+        "embeddinggemma2-mlx4",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2Mlx4Bit,
+    ),
+    converted(
+        "embeddinggemma2-mlx5",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2Mlx5Bit,
+    ),
+    converted(
+        "embeddinggemma2-mlx6",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2Mlx6Bit,
+    ),
+    converted(
+        "embeddinggemma2-mlx8",
+        Embedding,
+        "embeddinggemma2",
+        P::EmbeddingGemma2Mlx8Bit,
+    ),
+    // rerankers
+    direct_from(
+        "qwen3-reranker-0.6b-q5km",
+        Rerank,
+        "qwen3-reranker",
+        P::Qwen3Reranker06BQ5Km,
+        PIN_QWEN3_RERANKER_0_6B_Q5KM,
+    ),
+    converted(
+        "qwen3-reranker-0.6b-q8",
+        Rerank,
+        "qwen3-reranker",
+        P::Qwen3Reranker06BQ8,
+    ),
+    converted(
+        "qwen3-reranker-4b-q8",
+        Rerank,
+        "qwen3-reranker",
+        P::Qwen3Reranker4BQ8,
+    ),
+    converted(
+        "jina-reranker-v3-q8",
+        Rerank,
+        "jina-reranker",
+        P::JinaRerankerV3Q8,
+    ),
+    converted(
+        "jina-reranker-v3-mlx-q8",
+        Rerank,
+        "jina-reranker",
+        P::JinaRerankerV3MlxQ8,
+    ),
+    converted(
+        "nemotron-rerank-1b-q8",
+        Rerank,
+        "nemotron",
+        P::NemotronRerank1bQ8,
+    ),
+    // speech to text: the GGML files of whisper.cpp
+    ModelEntry {
+        id: "whisper-tiny",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_TINY),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+    },
+    ModelEntry {
+        id: "whisper-base",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(WHISPER_BASE),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "ggml-base.bin of whisper.cpp; pinned from the hub's listing at this revision and checked by the first download (TF-P02-137)",
+    },
+    ModelEntry {
+        id: "whisper-small",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_SMALL),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+    },
+    ModelEntry {
+        id: "whisper-medium",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_MEDIUM),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+    },
+    ModelEntry {
+        id: "whisper-large-v3",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_LARGE_V3),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+    },
+    ModelEntry {
+        id: "whisper-large-v3-turbo",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_LARGE_V3_TURBO),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "pinned from the hub's listing at this commit (length and SHA-256 of the LFS file); the first pull verifies it",
+    },
+    ModelEntry {
+        id: "whisper-tiny-en",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_TINY_EN),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "the English-only ggml-tiny.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+    },
+    ModelEntry {
+        id: "whisper-base-en",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_BASE_EN),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "the English-only ggml-base.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+    },
+    ModelEntry {
+        id: "whisper-small-en",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_SMALL_EN),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "the English-only ggml-small.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+    },
+    ModelEntry {
+        id: "whisper-medium-en",
+        role: SpeechToText,
+        family: "whisper",
+        profile: None,
+        source: Acquire::Bundle(PIN_WHISPER_MEDIUM_EN),
+        license: "MIT",
+        terms_url: "https://huggingface.co/ggerganov/whisper.cpp",
+        gated: false,
+        needs: &[],
+        note: "the English-only ggml-medium.en.bin of whisper.cpp, pinned from the hub's listing at this commit",
+    },
+    // text to speech
+    ModelEntry {
+        id: "piper-en_us-ljspeech-medium",
+        role: TextToSpeech,
+        family: "piper",
+        profile: None,
+        source: Acquire::Bundle(PIN_PIPER_EN_US_LJSPEECH_MEDIUM),
+        license: "public domain (LJ Speech)",
+        terms_url: "https://huggingface.co/rhasspy/piper-voices",
+        gated: false,
+        needs: &[],
+        note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+    },
+    ModelEntry {
+        id: "piper-pl_pl-darkman-medium",
+        role: TextToSpeech,
+        family: "piper",
+        profile: None,
+        source: Acquire::Bundle(PIN_PIPER_PL_PL_DARKMAN_MEDIUM),
+        license: "CC0-1.0",
+        terms_url: "https://huggingface.co/rhasspy/piper-voices",
+        gated: false,
+        needs: &[],
+        note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+    },
+    ModelEntry {
+        id: "piper-de_de-thorsten-medium",
+        role: TextToSpeech,
+        family: "piper",
+        profile: None,
+        source: Acquire::Bundle(PIN_PIPER_DE_DE_THORSTEN_MEDIUM),
+        license: "CC0-1.0",
+        terms_url: "https://huggingface.co/rhasspy/piper-voices",
+        gated: false,
+        needs: &[],
+        note: "the voice's .onnx (its digest is the one recorded in THIRD_PARTY_NOTICES.md and equals the hub's) and its .onnx.json (digest of the first download, 2026-11-02; the size equals the hub's)",
+    },
+    ModelEntry {
+        id: "supertonic-3",
+        role: TextToSpeech,
+        family: "supertonic",
+        profile: None,
+        source: Acquire::Bundle(PIN_SUPERTONIC_3),
+        license: "OpenRAIL-M",
+        terms_url: "https://huggingface.co/Supertone/supertonic-3",
+        gated: false,
+        needs: &[],
+        note: "the four graphs (hub LFS digests), the indexer, the configuration, two voice styles (F1, M1) and the LICENSE; the non-LFS files are pinned from the owner-approved download of 2026-11-01 (their sizes equal the hub's) and the first pull verifies them; all ten voice styles are pinned, the other eight from the owner-approved download of 2026-11-02",
+    },
+    // vision
+    ModelEntry {
+        id: "yunet",
+        role: VisionDetect,
+        family: "yunet",
+        profile: None,
+        source: Acquire::Bundle(PIN_YUNET),
+        license: "",
+        terms_url: "https://huggingface.co/opencv/face_detection_yunet",
+        gated: false,
+        needs: &[],
+        note: "the repository's own fixture of the tree is this file (same SHA-256)",
+    },
+    ModelEntry {
+        id: "scrfd",
+        role: VisionDetect,
+        family: "scrfd",
+        profile: None,
+        source: Acquire::Bundle(PIN_SCRFD),
+        license: "",
+        terms_url: "https://github.com/deepinsight/insightface",
+        gated: false,
+        needs: &[],
+        note: "det_500m.onnx out of buffalo_s.zip (insightface release v0.7, a GitHub release); the archive and the member are both pinned and the member is extracted by exact name",
+    },
+    ModelEntry {
+        id: "yolox",
+        role: VisionDetect,
+        family: "yolox",
+        profile: None,
+        source: Acquire::Bundle(PIN_YOLOX),
+        license: "",
+        terms_url: "https://github.com/Megvii-BaseDetection/YOLOX",
+        gated: false,
+        needs: &[],
+        note: "yolox_tiny.onnx of the YOLOX release 0.1.1rc0 (a GitHub release)",
+    },
+    ModelEntry {
+        id: "yolov8n-pose",
+        role: VisionDetect,
+        family: "yolo",
+        profile: None,
+        source: Acquire::Bundle(PIN_YOLOV8N_POSE),
+        license: "",
+        terms_url: "https://huggingface.co/Xenova/yolov8n-pose",
+        gated: false,
+        needs: &[],
+        note: "the model.onnx of the operator census",
+    },
+    ModelEntry {
+        id: "yolo11n-face",
+        role: VisionDetect,
+        family: "yolo",
+        profile: None,
+        source: Acquire::Bundle(PIN_YOLO11N_FACE),
+        license: "",
+        terms_url: "https://huggingface.co/AdamCodd/YOLOv11n-face-detection",
+        gated: false,
+        needs: &[],
+        note: "the model.onnx of the operator census",
+    },
+    ModelEntry {
+        id: "ppocr-v5-detection",
+        role: Ocr,
+        family: "paddleocr",
+        profile: None,
+        source: Acquire::Bundle(PIN_PPOCR_V5_DETECTION),
+        license: "",
+        terms_url: "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx",
+        gated: false,
+        needs: &[],
+        note: "equals the detection file of evidence/TF-P02-080/operator-census-20261004.md",
+    },
+    ModelEntry {
+        id: "ppocr-v5-recognition",
+        role: Ocr,
+        family: "paddleocr",
+        profile: None,
+        source: Acquire::Bundle(PIN_PPOCR_V5_RECOGNITION),
+        license: "",
+        terms_url: "https://huggingface.co/ilaylow/PP_OCRv5_mobile_onnx",
+        gated: false,
+        needs: &[],
+        note: "equals the recognition file of the operator census",
+    },
+    ModelEntry {
+        id: "qwen3.8-mmproj-q8",
+        role: VisionTower,
+        family: "qwen3.8",
+        profile: None,
+        source: Acquire::Bundle(PIN_QWEN3_8_MMPROJ_Q8),
+        license: "",
+        terms_url: "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF",
+        gated: false,
+        needs: &[],
+        note: "the vision tower (mmproj) of Qwen 3.8 27B; its length and SHA-256 are those dumped in evidence/TF-P02-104/mmproj-qwen38-metadata.txt and equal the hub's; image input needs it beside a Qwen 3.8 text model",
+    },
+    ModelEntry {
+        id: "qwen3.8-mmproj-bf16",
+        role: VisionTower,
+        family: "qwen3.8",
+        profile: None,
+        source: Acquire::Bundle(PIN_QWEN3_8_MMPROJ_BF16),
+        license: "",
+        terms_url: "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF",
+        gated: false,
+        needs: &[],
+        note: "the vision tower (mmproj) of Qwen 3.8 27B; its length and SHA-256 are those dumped in evidence/TF-P02-104/mmproj-qwen38-metadata.txt and equal the hub's; image input needs it beside a Qwen 3.8 text model",
+    },
+];
+
+/// The entry an id names.
+#[must_use]
+pub fn by_id(id: &str) -> Option<&'static ModelEntry> {
+    CATALOGUE.iter().find(|entry| entry.id == id)
+}
+
+/// Every id, in list order.
+pub fn ids() -> impl Iterator<Item = &'static str> {
+    CATALOGUE.iter().map(|entry| entry.id)
+}
+
+/// Whether `id` is a plain catalogue name: 1 to 64 characters of lowercase letters, digits, `.`, `-` and `_`, starting with a letter or a digit.
+#[must_use]
+pub fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+        && id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// **Every frozen profile has exactly one entry**, so a new profile without a way to be downloaded fails here.
+    #[test]
+    fn every_profile_has_exactly_one_entry() {
+        for profile in FrozenModelProfile::ALL {
+            let count = CATALOGUE
+                .iter()
+                .filter(|entry| entry.profile == Some(profile))
+                .count();
+            assert_eq!(count, 1, "{profile:?} has {count} entries");
+        }
+        let profiled = CATALOGUE.iter().filter(|e| e.profile.is_some()).count();
+        assert_eq!(profiled, FrozenModelProfile::ALL.len());
+    }
+
+    /// **Ids are plain names and unique.**
+    #[test]
+    fn ids_are_plain_and_unique() {
+        let mut seen = BTreeSet::new();
+        for id in ids() {
+            assert!(is_plain_id(id), "{id:?} is not a plain id");
+            assert!(seen.insert(id), "{id:?} appears twice");
+        }
+        assert!(!is_plain_id(""));
+        assert!(!is_plain_id("../x"));
+        assert!(!is_plain_id("A"));
+        assert!(!is_plain_id("a/b"));
+        assert!(!is_plain_id(".hidden"));
+    }
+
+    /// **A converted entry has the sources its profile records, and every pin is well formed.**
+    #[test]
+    fn pins_are_well_formed() {
+        for entry in CATALOGUE {
+            let hex = |text: &str, digits: usize| {
+                text.len() == digits
+                    && text
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if let Some(profile) = entry.profile {
+                assert!(profile.file_len() > 0, "{} has no length", entry.id);
+                assert_eq!(
+                    entry.served_bytes(),
+                    Some(profile.file_len()),
+                    "{}",
+                    entry.id
+                );
+            }
+            match entry.source {
+                Acquire::HostedThenConvert => {
+                    let lineage = entry.lineage().expect("a converted entry has a lineage");
+                    assert!(!entry.sources().is_empty(), "{} has no sources", entry.id);
+                    assert!(hex(lineage.revision, 40) || lineage.revision.contains(' '));
+                    assert!(entry.disk_bytes() > entry.served_bytes().unwrap_or(0));
+                    // pinned exactly when its sources come from one repository
+                    assert_eq!(
+                        entry.pin() == Pin::Pinned,
+                        entry.sources_repository().is_some(),
+                        "{}",
+                        entry.id
+                    );
+                }
+                Acquire::Direct(Some(repository)) | Acquire::Bundle(repository) => {
+                    if entry.profile.is_some() {
+                        // a file published as it is served: the pin IS the profile's
+                        let [file] = repository.files else {
+                            panic!("{} is one file", entry.id);
+                        };
+                        assert_eq!(Some(file.bytes), entry.served_bytes(), "{}", entry.id);
+                        assert_eq!(
+                            Some(file.sha256.to_owned()),
+                            entry.served_sha256().map(|sha| sha
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>()),
+                            "{}",
+                            entry.id
+                        );
+                    }
+                    if !repository.files.is_empty() {
+                        if repository.host == SourceHost::Hub {
+                            assert!(hex(repository.revision, 40), "{} revision", entry.id);
+                        } else {
+                            assert!(
+                                !repository.revision.is_empty()
+                                    && repository
+                                        .revision
+                                        .bytes()
+                                        .all(|b| b.is_ascii_graphic() && b != b'/')
+                            );
+                        }
+                        for extracted in repository.extract {
+                            assert!(
+                                repository.files.iter().any(|f| f.path == extracted.archive),
+                                "{} archive",
+                                entry.id
+                            );
+                            assert!(hex(extracted.sha256, 64) && extracted.bytes > 0);
+                            assert!(
+                                !extracted.output.starts_with('/')
+                                    && !extracted
+                                        .output
+                                        .split('/')
+                                        .any(|p| p.is_empty() || p == "..")
+                            );
+                        }
+                        for file in repository.files {
+                            assert!(hex(file.sha256, 64), "{} {}", entry.id, file.path);
+                            assert!(file.bytes > 0);
+                            assert!(!file.path.starts_with('/'));
+                            assert!(
+                                !file
+                                    .path
+                                    .split('/')
+                                    .any(|part| part == ".." || part.is_empty())
+                            );
+                        }
+                    }
+                }
+                Acquire::Direct(None) => {
+                    assert!(matches!(entry.pin(), Pin::Unpinned(_)));
+                }
+            }
+        }
+    }
+
+    /// **`needs` names entries that exist.**
+    #[test]
+    fn needs_exist() {
+        for entry in CATALOGUE {
+            for need in entry.needs {
+                assert!(by_id(need).is_some(), "{} needs {need}", entry.id);
+            }
+        }
+    }
+
+    /// **Nothing is downloadable without a pin**, and the hosted copy is unconfigured until the owner fills it.
+    #[test]
+    fn what_is_unpinned_says_so() {
+        let unpinned: Vec<_> = CATALOGUE
+            .iter()
+            .filter(|entry| matches!(entry.pin(), Pin::Unpinned(_)))
+            .map(|entry| entry.id)
+            .collect();
+        assert!(unpinned.contains(&"qwen3.6-nvfp4"));
+        assert!(!unpinned.contains(&"scrfd") && !unpinned.contains(&"yolox"));
+        assert!(!unpinned.contains(&"whisper-base") && !unpinned.contains(&"supertonic-3"));
+        // lineages that name several repositories are not fetched from one: they say so
+        assert!(unpinned.contains(&"qwen3.8-27b-mxfp4"));
+        assert!(unpinned.contains(&"qwen3.8-27b-nvfp4"));
+        assert!(unpinned.contains(&"embeddinggemma2-safetensors-q8"));
+        assert!(!unpinned.contains(&"qwen3-reranker-0.6b-q8"));
+        assert!(!HOSTED.configured());
+        assert!(
+            !CATALOGUE
+                .iter()
+                .any(|entry| entry.id.contains("jarvis")
+                    || entry.note.to_lowercase().contains("jarvis")),
+            "the owner's private voices are in no catalogue"
+        );
+    }
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::{CATALOGUE, Role, by_id};
+
+    /// **Every embedding and rerank entry carries a default framing** (a text request works by id), the Qwen3-based encoders take
+    /// `none-added`, the Nemotron and EmbeddingGemma 2 files take the framing they declare, and no other entry carries one.
+    #[test]
+    fn every_encoder_carries_a_default_framing() {
+        for id in ["jina-v5-small-q5km", "qwen3-reranker-0.6b-q5km"] {
+            assert_eq!(
+                by_id(id).expect("an entry").default_framing(),
+                Some(("none-added", "none")),
+                "{id}"
+            );
+        }
+        let mut encoders = 0;
+        for entry in CATALOGUE {
+            let framing = entry.default_framing();
+            if matches!(entry.role, Role::Embedding | Role::Rerank) {
+                encoders += 1;
+                assert!(framing.is_some(), "{}", entry.id);
+                let declares = matches!(entry.family, "nemotron" | "embeddinggemma2");
+                let expected = if declares {
+                    "as-model-declares"
+                } else {
+                    "none-added"
+                };
+                assert_eq!(framing, Some((expected, "none")), "{}", entry.id);
+            } else {
+                assert_eq!(framing, None, "{}", entry.id);
+            }
+        }
+        assert!(encoders >= 20);
+        for id in [
+            "bielik-7b-q4km",
+            "whisper-tiny",
+            "qwen3.5-4b-q4km",
+            "piper-pl_pl-darkman-medium",
+        ] {
+            assert_eq!(by_id(id).expect("an entry").default_framing(), None, "{id}");
+        }
+    }
+}

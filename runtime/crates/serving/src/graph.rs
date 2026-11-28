@@ -1,0 +1,3662 @@
+// =============================================================================
+// File: graph.rs
+// Description: GraphSession, the one caller of begin_graph_load and run_graph (TF-P02-080 S3,
+//              contract section 10): B1–B3 in the retained construction, the registry's
+//              realization check, the host-tier check before and after the answer with its
+//              charge, the verified weight writes, the seal, the runs and the release.
+// Example: let mut session = GraphSession::open(&execution, &port, &device, security, "cpu", charges)?;
+//          let graph = session.load_onnx(&source, &bytes, Vec::new(), 1, 1)?;
+// =============================================================================
+
+//! **One path.** A graph is loaded and run only through the plugin ABI, over one
+//! typed model port — the plugin in this process or in a worker — so the same session drives
+//! both hosting modes (ADR-0012's hosting equivalence is measured at that seam). S4 wires this
+//! session into `ServingEntry`, HTTP and the CLI with decision B; until then the graph tests drive
+//! it directly, a time-boxed exception to the "everything over `ServingEntry`" rule (decision
+//! S3-5).
+//!
+//! **The host's memory, charged before it is held** (contract 7.1, 7.2): before the call the host
+//! checks what it already knows — the retained document, the charged weights span and the
+//! transport staging — against its [`GraphCharges`] account. After the answer it checks again with
+//! the answered arena and charges the held part, both in one locked step (the confirmation
+//! review's note N-1). A load that does not fit is aborted before any arena exists: the backend
+//! allocates arenas only at the seal (review M-3).
+//!
+//! **Partial results stay** (ADR-0012): a refused load keeps its construction, the steps it
+//! completed and its typed cause. Handles it minted are released before the refusal returns, and
+//! a release that itself fails is recorded as a second cause, the first staying first.
+
+use crate::error::{ServingRefusal, ServingResult};
+use crate::graph_charges::{
+    AccountFault, GraphCharge, GraphCharges, HostTierRefusal, TransientCharge,
+};
+use crate::ports::{GraphModel, GraphPinnedVersions, GraphRun, GraphSeatLease, GraphSeats};
+use crate::tensor_frame::{
+    FrameTensor, MAX_FRAME_MODEL_NAME_BYTES, MAX_TENSORS, TensorFrame, canonical_frame_bound,
+};
+use std::sync::Arc;
+use tenta_core_types::TenantId;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_device::plugin::CurrentSourceOperation;
+use tenta_device::plugin::error::PluginRefusal;
+use tenta_device::plugin::graph::{
+    GRAPH_DTYPE_F32, GRAPH_DTYPE_I64, GraphLoad, GraphOutput, GraphRequest, GraphTensor,
+    graph_signature_hash, graph_snapshot_hash,
+};
+use tenta_device::plugin::graph::{
+    RunGraphSizes, admit_graph_transport, graph_load_host_staging, run_graph_host_bookkeeping,
+    run_graph_host_staging,
+};
+use tenta_device::plugin::groups::GroupFunction;
+use tenta_device::plugin::hosting::HostingMode;
+use tenta_device::plugin::repr::{
+    ContentHashRepr, GraphPortRepr, ProfileRefRepr, SecurityEnvelope,
+};
+use tenta_device::plugin::session::{
+    DeviceFront, ExecutionFront, ModelCall, ModelFront, ModelLoadFront, ModelOperation, ModelPort,
+    WorkspaceFront,
+};
+use tenta_device::plugin::{SourceOperationLoan, Status};
+use tenta_execution_artifact::{
+    ExecutionManifest, ONNX_GRAPH_TRANSPORT_BOUND, OnnxGraphHead, OnnxGraphParseLimits,
+    OnnxGraphPortRow, ProfileDescriptor, TREE_CHUNK_BYTES, chunk_leaves, decode_onnx_graph_head,
+    onnx_graph_body_hash, onnx_graph_dtype_width, onnx_graph_identity, write_tree_hash,
+};
+use tenta_graph::{
+    ConstructionCharge, ConstructionChargeEvent, ConstructionChargeRequest, ConstructionChargeSite,
+    ConstructionInterrupted, ConstructionPhase,
+};
+use tenta_ir::IrRegistry;
+use tenta_ir::onnx_registry::{head_operation_entry, onnx_operation_id, register_onnx_entries};
+use tenta_model_formats::onnx::{OnnxError, OnnxWireScan, ProtoError, ProtoLimits, scan_onnx_wire};
+use tenta_model_runtime::{
+    ModelLoadInterrupted, OnnxGraphAllowance, OnnxGraphConstruction, OnnxGraphPrepareRefusal,
+    build_onnx_graph, onnx_materialization_bound, prepare_onnx_graph,
+};
+use tenta_quant::BackendId;
+use tenta_tensor_processors::{
+    GraphPort, IMAGE_LIMITS, PPOCR_DET, PortElement, PortMismatch, Profile, SCRFD,
+    TensorProcessorRefusal, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
+};
+
+/// **The id the CPU backend's ONNX realizations are registered under** (S4-3), for the binary's
+/// `Backend::realization_id`, which may not reach `tenta-ir` itself (E139).
+pub use tenta_ir::onnx_registry::CPU_BACKEND_ID as CPU_REALIZATION_ID;
+/// The GPU backends' realization ids (TF-P02-080 S6 packet §7), re-exported for the composition
+/// root as the CPU's is.
+pub use tenta_ir::onnx_registry::{
+    AMD_BACKEND_ID as AMD_REALIZATION_ID, APPLE_GPU_BACKEND_ID as APPLE_GPU_REALIZATION_ID,
+    NVIDIA_BACKEND_ID as NVIDIA_REALIZATION_ID,
+};
+
+/// The largest weights write (ADR-0045: 16 MiB per chunk), a whole number of leaves.
+const MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The step a load or a run stopped at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphStep {
+    Prepare,
+    Build,
+    Registry,
+    Capability,
+    HostTier,
+    Begin,
+    /// `share_graph_weights` (ABI 39), between the begin and the first chunk: reached only when a
+    /// live graph on this device has an equal span root hash.
+    Share,
+    /// `set_precision_plan` (ABI 22), between the begin and the first chunk: reached only when the device declares the
+    /// compute-precision group and the session was given a plan.
+    Precision,
+    Recheck,
+    Write,
+    Seal,
+    Run,
+    Release,
+}
+
+/// Why a load, a run or a release was refused.
+#[derive(Debug)]
+pub enum GraphSessionRefusal {
+    /// The reader, the converter or an identity refused the file before B1–B3 ran.
+    Prepare(OnnxGraphPrepareRefusal),
+    /// B1–B3 stopped; the construction holds the cause.
+    Build(ModelLoadInterrupted),
+    /// The head did not parse on the host (a head handed to `load_head`).
+    Head(String),
+    /// A head operation that is not in the registry, or that the backend does not realize.
+    NoRealization { operation: String, backend: String },
+    /// The host's construction budget refused a `GraphLoad` event.
+    Charge(ConstructionInterrupted),
+    /// The backend does not advertise an encoding the manifest names.
+    Encoding { encoding: u32 },
+    /// The host tier cannot hold the load or the run now.
+    HostTier(HostTierRefusal),
+    /// The graph account is closed: it recorded a double release (its first, here), and refuses
+    /// every demand until it is replaced (S4d round 3, F4). Not a capacity refusal: waiting never
+    /// clears it.
+    AccountFaulted(AccountFault),
+    /// A plugin word refused.
+    Plugin {
+        step: GraphStep,
+        refusal: PluginRefusal,
+    },
+    /// A request this session cannot build (a tensor count, a dtype, a shape).
+    Request(&'static str),
+    /// A host step after B1–B3 panicked; the payload is kept in [`GraphLoadFailure::panic`].
+    Panicked { after: Option<GraphStep> },
+    /// The file is one a processor profile is bound to by its SHA-256, and its output ports are
+    /// not the profile's (decision S4-17, processors.md §5).
+    Profile(TensorProcessorRefusal),
+    /// The shared admission refused the head on the host before `begin_graph_load`: a two-tier
+    /// load is admitted against the GPU realization table to compute its pinned staging
+    /// (TF-P02-080 S6 packet §8 rule 3), so an integer value refuses here (decision S6-5).
+    Admission(tenta_schedule::graph::GraphRefusal),
+}
+
+impl GraphSessionRefusal {
+    /// The session's refusal for the account's: a faulted account's is its own,
+    /// [`Self::AccountFaulted`]; any other is the host tier's.
+    #[must_use]
+    pub const fn account(refusal: HostTierRefusal) -> Self {
+        match refusal.fault {
+            Some(fault) => Self::AccountFaulted(fault),
+            None => Self::HostTier(refusal),
+        }
+    }
+}
+
+/// What a refused load keeps (ADR-0012): the construction (for a file), the steps it completed,
+/// the first cause and, when the abort of what it minted failed too, that second cause, together
+/// with the minted handles and the host charge (`held`), which [`GraphSession::retry_abort`]
+/// releases; and a host step's raw panic payload (`panic`).
+///
+/// **The construction is retained custody** (S4d construction review, finding 2). A failure lives
+/// as long as its holder keeps it, so the construction's reservation is converted to retained
+/// custody, which the account counts as held. It is admitted only beside every held graph's worst
+/// run; when it is not, the construction is dropped at once and its reservation given back, and
+/// `released_for_room` records why. A refusal before the construction exists keeps no reservation.
+pub struct GraphLoadFailure<'b, 't> {
+    port: &'t ModelPort,
+    pub construction: Option<Box<OnnxGraphConstruction<'b>>>,
+    pub steps: Vec<GraphStep>,
+    pub cause: GraphSessionRefusal,
+    pub second: Option<GraphSessionRefusal>,
+    pub held: Option<HeldLoad>,
+    pub panic: Option<HostPanic>,
+    /// The account's refusal to retain the construction beside every held graph's worst run: the
+    /// construction was dropped and its reservation given back.
+    pub released_for_room: Option<HostTierRefusal>,
+    /// The load's construction reservation (S4d), retained custody while the construction is
+    /// kept; declared last so it is given back only after the construction is dropped.
+    funding: Option<TransientCharge>,
+}
+
+impl GraphLoadFailure<'_, '_> {
+    /// The bytes of the load's construction reservation this failure still holds as retained
+    /// custody (S4d): given back when the failure, and with it the construction, is dropped.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.funding.as_ref().map_or(0, TransientCharge::bytes)
+    }
+
+    /// Converts the construction's reservation to retained custody, or — when the account cannot
+    /// hold it beside every held graph's worst run — drops the construction and then gives the
+    /// reservation back. Without a construction there is nothing to keep, and the reservation is
+    /// given back at once.
+    fn retain_custody(mut self: Box<Self>) -> Box<Self> {
+        let Some(funding) = self.funding.as_mut() else {
+            return self;
+        };
+        if self.construction.is_none() {
+            self.funding = None;
+            return self;
+        }
+        if let Err(refusal) = funding.retain() {
+            self.construction = None;
+            self.funding = None;
+            self.released_for_room = Some(refusal);
+        }
+        self
+    }
+
+    /// Borrows the original plugin callback panic from its retained session owner.
+    pub fn session_panic(
+        &self,
+    ) -> Result<Option<std::cell::Ref<'_, tenta_device::plugin::RetainedPanic>>, PluginRefusal>
+    {
+        self.port.retained_session_panic()
+    }
+
+    /// Whether the stopped load still holds backend handles (its abort failed or a panic stopped
+    /// it), so [`GraphSession::retry_abort`] is due.
+    #[must_use]
+    pub const fn holds_a_load(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
+impl std::fmt::Debug for GraphLoadFailure<'_, '_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GraphLoadFailure")
+            .field("construction", &self.construction)
+            .field("steps", &self.steps)
+            .field("cause", &self.cause)
+            .field("second", &self.second)
+            .field("held", &self.held)
+            .field("panic", &self.panic)
+            .field("released_for_room", &self.released_for_room)
+            .finish()
+    }
+}
+
+/// A load's original fronts and the host charge, held until a seal or an abort
+/// succeeds.
+#[derive(Debug)]
+pub struct HeldLoad {
+    load: ModelLoadFront,
+    workspace: WorkspaceFront,
+    charge: Option<GraphCharge>,
+}
+
+/// A host step's raw panic payload, kept whole (contract §12). It is lent out only as an opaque
+/// [`tenta_graph::RetainedPanicView`], never as an erased `dyn Any`: a public erased position is
+/// one a `MeasuredPathToken` could inhabit and be recovered from by `downcast` (TF-P02-042).
+pub struct HostPanic {
+    payload: Box<dyn std::any::Any + Send>,
+}
+
+impl HostPanic {
+    fn new(payload: Box<dyn std::any::Any + Send>) -> Self {
+        Self { payload }
+    }
+
+    /// Lends the retained payload out, opaquely.
+    #[must_use]
+    pub fn view(&self) -> tenta_graph::RetainedPanicView<'_> {
+        tenta_graph::RetainedPanicView::new(&*self.payload)
+    }
+}
+
+impl std::fmt::Debug for HostPanic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HostPanic(..)")
+    }
+}
+
+/// A tensor on the host: dtype code, dimensions and little-endian bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostTensor {
+    pub dtype: u32,
+    pub dims: Vec<u64>,
+    pub bytes: Vec<u8>,
+}
+
+impl HostTensor {
+    /// This tensor as the borrowed run input for `port`. A rank past eight keeps its true rank
+    /// and is refused by the port check rather than cut short here.
+    #[must_use]
+    pub fn view(&self, port: u32) -> FrameTensor<'_> {
+        let mut shape = [0_u64; 8];
+        for (slot, extent) in shape.iter_mut().zip(&self.dims) {
+            *slot = *extent;
+        }
+        FrameTensor {
+            port,
+            dtype: self.dtype,
+            rank: u32::try_from(self.dims.len()).unwrap_or(u32::MAX),
+            shape,
+            bytes: &self.bytes,
+        }
+    }
+}
+
+/// A loaded, sealed graph.
+#[derive(Debug)]
+pub struct LoadedGraph {
+    model: ModelFront,
+    workspace: WorkspaceFront,
+    seats: u32,
+    max_requests: u32,
+    inputs: Vec<GraphPortRepr>,
+    outputs: Vec<GraphPortRepr>,
+    arena_bytes_per_seat: u64,
+    charge: Option<GraphCharge>,
+    graph_load: Option<(ConstructionCharge, Option<ConstructionChargeSite>)>,
+    /// Set once the workspace is released, so a release that stopped halfway resumes at the model.
+    workspace_released: bool,
+    /// The processor profile bound to the file by its SHA-256 and checked against the head's
+    /// output ports at load (decision S4-17; S4d step 4). `None` serves raw tensors only.
+    profile: Option<&'static Profile>,
+    /// The load's own `onnx_graph_identity` of the head it sent (S4c2c D2).
+    artifact: ContentHash,
+    /// The snapshot hash `begin_graph_load` carried for this load (S4c2c D2).
+    snapshot: ContentHash,
+    /// The manifest's span root hash (the hash of span ordinal zero): what an equal-root load
+    /// shares its weights with (ABI 39). `None` for a manifest without a span zero.
+    span_root: Option<ContentHash>,
+    /// Whether this load holds a reference on another load's weights span instead of a span of
+    /// its own (`share_graph_weights` answered `OK`).
+    shares_weights: bool,
+    /// What the backend answered to the plan the load requested: one entry per request, what will run (empty when
+    /// no plan was requested or the device does not declare the group).
+    precision: Vec<tenta_device::plugin::repr::PrecisionRoleRepr>,
+}
+
+impl LoadedGraph {
+    /// The backend's answers to the compute-precision plan this load requested (ABI 22).
+    #[must_use]
+    pub fn precision(&self) -> &[tenta_device::plugin::repr::PrecisionRoleRepr] {
+        &self.precision
+    }
+
+    /// The span root hash of this load's weights (ABI 39).
+    #[must_use]
+    pub const fn span_root(&self) -> Option<&ContentHash> {
+        self.span_root.as_ref()
+    }
+
+    /// Whether this load took a reference on the weights span of another load, so the account
+    /// charged its arenas only.
+    #[must_use]
+    pub const fn shares_weights(&self) -> bool {
+        self.shares_weights
+    }
+
+    /// The processor profile the load bound to this file and checked against its ports, if any.
+    #[must_use]
+    pub const fn profile(&self) -> Option<&'static Profile> {
+        self.profile
+    }
+
+    /// What the host's `GraphLoad` phase charged to the construction budget (charge table §2) and
+    /// the last site it charged, for a load from a file; `None` for a head loaded directly.
+    #[must_use]
+    pub const fn graph_load_charge(
+        &self,
+    ) -> Option<(ConstructionCharge, Option<ConstructionChargeSite>)> {
+        self.graph_load
+    }
+
+    /// The backend's activation arena per seat, from the load's answer.
+    #[must_use]
+    pub const fn arena_bytes_per_seat(&self) -> u64 {
+        self.arena_bytes_per_seat
+    }
+
+    /// The bytes the host charged for this load to its host limit (contract 7.1); on a one-tier
+    /// account, everything the load holds.
+    #[must_use]
+    pub fn charged(&self) -> u64 {
+        self.charge.as_ref().map_or(0, GraphCharge::bytes)
+    }
+
+    /// The bytes charged for this load to a two-tier account's device limit (its arenas and its
+    /// span; TF-P02-080 S6 packet §8); zero on a one-tier account.
+    #[must_use]
+    pub fn charged_device(&self) -> u64 {
+        self.charge.as_ref().map_or(0, GraphCharge::device_bytes)
+    }
+
+    /// The original model front the seal answered.
+    #[must_use]
+    pub const fn model(&self) -> &ModelFront {
+        &self.model
+    }
+
+    /// The graph's one workspace.
+    #[must_use]
+    pub const fn workspace(&self) -> &WorkspaceFront {
+        &self.workspace
+    }
+
+    /// Requests per `run_graph` call the load admits.
+    #[must_use]
+    pub const fn max_requests(&self) -> u32 {
+        self.max_requests
+    }
+
+    /// The seats.
+    #[must_use]
+    pub const fn seats(&self) -> u32 {
+        self.seats
+    }
+
+    /// The input ports.
+    #[must_use]
+    pub fn inputs(&self) -> &[GraphPortRepr] {
+        &self.inputs
+    }
+
+    /// The output ports.
+    #[must_use]
+    pub fn outputs(&self) -> &[GraphPortRepr] {
+        &self.outputs
+    }
+
+    /// The model and workspace fronts a run is prepared on, for the transport staging control
+    /// that dispatches a run directly (S4d E2). Absent from a build without the `fixture` feature.
+    #[cfg(feature = "fixture")]
+    #[must_use]
+    pub const fn fronts(&self) -> (&ModelFront, &WorkspaceFront) {
+        (&self.model, &self.workspace)
+    }
+
+    /// The artifact identity this load sent: the head's `onnx_graph_identity`.
+    #[must_use]
+    pub const fn artifact(&self) -> &ContentHash {
+        &self.artifact
+    }
+
+    /// The snapshot hash this load sent to `begin_graph_load`.
+    #[must_use]
+    pub const fn snapshot(&self) -> &ContentHash {
+        &self.snapshot
+    }
+}
+
+/// A stopped load's first cause and, when releasing what it minted failed too, the second.
+type LoadStop = Box<(GraphSessionRefusal, Option<GraphSessionRefusal>)>;
+
+/// A guarded load's stop: the cause, a second cause, and a host step's panic payload.
+type GuardedStop = Box<(
+    GraphSessionRefusal,
+    Option<GraphSessionRefusal>,
+    Option<HostPanic>,
+)>;
+
+/// The session over one opened device.
+pub struct GraphSession<'t> {
+    execution: &'t ExecutionFront,
+    port: &'t ModelPort,
+    device: &'t DeviceFront,
+    security: SecurityEnvelope,
+    backend: BackendId,
+    registry: IrRegistry,
+    charges: Arc<GraphCharges>,
+    /// The load between its `begin_graph_load` answer and its seal or abort.
+    in_flight: Option<HeldLoad>,
+    /// The profile `load_onnx` bound to the file it is loading, read by the load's worst request
+    /// (the task routes' demand is kept free beside held bytes) and moved into the loaded graph.
+    loading_profile: Option<&'static Profile>,
+    /// The compute-precision plan every load of this session requests (empty: none).
+    precision: Vec<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    #[cfg(feature = "fixture")]
+    panic_after: Option<GraphStep>,
+}
+
+fn hash_repr(hash: &ContentHash) -> Result<ContentHashRepr, GraphSessionRefusal> {
+    ContentHashRepr::of(hash).map_err(|_| GraphSessionRefusal::Request("content hash"))
+}
+
+/// The `onnx-graph` v1 profile the S2 producer writes (its `schema_ref` is the S2 table).
+#[cfg(test)]
+fn profile() -> Result<(ProfileDescriptor, ProfileRefRepr), GraphSessionRefusal> {
+    profile_for(1)
+}
+
+/// The `onnx-graph` profile of `version` (1, or 2 with Concat, Mul and Slice; ADR-0045 amendment of 2026-11-01).
+fn profile_for(version: u32) -> Result<(ProfileDescriptor, ProfileRefRepr), GraphSessionRefusal> {
+    let invalid = |_| GraphSessionRefusal::Request("profile");
+    let digest = tenta_device::plugin::conformance::onnx_graph_schema_table_digest(version)
+        .ok_or(GraphSessionRefusal::Request("profile version"))?;
+    let descriptor = ProfileDescriptor {
+        name: tenta_device::plugin::conformance::ONNX_GRAPH_PROFILE_NAME.into(),
+        version,
+        body_hash: onnx_graph_body_hash().map_err(|_| GraphSessionRefusal::Request("body"))?,
+        schema_ref: ContentHash::new(
+            SchemaId::new("onnx-schema-table", version)
+                .map_err(|_| GraphSessionRefusal::Request("id"))?,
+            digest,
+        ),
+    };
+    let repr = ProfileRefRepr::new(
+        &descriptor.name,
+        descriptor.version,
+        hash_repr(&descriptor.body_hash)?,
+        hash_repr(&descriptor.schema_ref)?,
+    )
+    .map_err(invalid)?;
+    Ok((descriptor, repr))
+}
+
+/// The profile version a decoded head belongs to: the version of the schema-table hash it carries.
+fn head_profile_version(head: &OnnxGraphHead) -> u32 {
+    head.schema_table.domain().version()
+}
+
+fn port_repr(row: &OnnxGraphPortRow) -> GraphPortRepr {
+    GraphPortRepr {
+        struct_size: std::mem::size_of::<GraphPortRepr>(),
+        role: row.role,
+        pair: row.pair,
+        dtype: row.dtype,
+        rank: row.rank,
+        min: row.min,
+        max: row.max,
+        symbol: row.symbol,
+        value_dependent: row.value_dependent,
+        reserved: 0,
+    }
+}
+
+const fn round_up(bytes: u64, page: u64) -> Option<u64> {
+    match bytes.checked_add(page - 1) {
+        Some(v) => Some(v / page * page),
+        None => None,
+    }
+}
+
+/// A byte buffer whose start is aligned to 8, so every tensor dtype's element width divides its
+/// address (ADR-0045: every pointer is aligned to the element width). Safe: the aligned window is
+/// found with `align_offset`.
+struct Aligned {
+    storage: Vec<u8>,
+    offset: usize,
+    len: usize,
+}
+
+impl Aligned {
+    fn zeroed(len: usize) -> Self {
+        let storage = vec![0_u8; len + 8];
+        let offset = storage.as_ptr().align_offset(8).min(8);
+        Self {
+            storage,
+            offset,
+            len,
+        }
+    }
+
+    fn of(bytes: &[u8]) -> Self {
+        let mut out = Self::zeroed(bytes.len());
+        out.bytes_mut().copy_from_slice(bytes);
+        out
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.storage
+            .get(self.offset..self.offset + self.len)
+            .unwrap_or_default()
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.storage
+            .get_mut(self.offset..self.offset + self.len)
+            .unwrap_or_default()
+    }
+
+    /// The first `written` bytes as an owned vector; the allocation itself when the window starts at its beginning (an allocator
+    /// aligns a buffer this large to 16), else a copy.
+    fn into_bytes(mut self, written: usize) -> Vec<u8> {
+        if self.offset == 0 {
+            self.storage.truncate(written);
+            if self.storage.capacity() > written + 8 {
+                self.storage.shrink_to_fit();
+            }
+            self.storage
+        } else {
+            self.bytes().get(..written).unwrap_or_default().to_vec()
+        }
+    }
+}
+
+/// **The bound on this crate's own host bookkeeping per tensor of a run**, in bytes: each input's
+/// size entry, copy slot and plugin descriptor; each output's capacity entry, storage slot, plugin
+/// destination, answer entry and answered extents (at most eight `u64`). The unit test
+/// `the_bookkeeping_bound_covers_every_per_tensor_entry` checks it against the real layouts. What
+/// the adapter allocates beneath the port is `tenta-device`'s own exact figure,
+/// `run_graph_host_bookkeeping` (S4d E2 review), not part of this bound.
+pub const RUN_BOOKKEEPING_PER_TENSOR: u64 = 512;
+
+/// What one run allocates on the host while it runs (ADR-0047 §4), from the admitted inputs and
+/// the admitted sizes: every misaligned input's aligned copy (`len + 8`), every output's
+/// storage (`capacity + 8`), every answer copy at its capacity, [`RUN_BOOKKEEPING_PER_TENSOR`]
+/// per tensor, the adapter's own host bookkeeping as `tenta-device` computes it from exact type
+/// sizes (`run_graph_host_bookkeeping`, both modes), and — through a worker — the bridge client's
+/// own staging for the run (S4d E2; nothing in process). `None` when the sum overflows.
+#[must_use]
+pub fn run_transient_bytes(
+    hosting: HostingMode,
+    inputs: &[FrameTensor<'_>],
+    sizes: &RunGraphSizes,
+) -> Option<u64> {
+    let copies = inputs
+        .iter()
+        .filter(|tensor| tensor.bytes.as_ptr().align_offset(8) != 0)
+        .try_fold(0_u64, |total, tensor| {
+            total.checked_add((tensor.bytes.len() as u64).checked_add(8)?)
+        })?;
+    let outputs = sizes.capacities.iter().try_fold(0_u64, |total, capacity| {
+        total.checked_add(capacity.checked_mul(2)?.checked_add(8)?)
+    })?;
+    let tensors = (inputs.len() as u64).checked_add(sizes.capacities.len() as u64)?;
+    let staging = run_graph_host_staging(hosting, std::slice::from_ref(sizes))?.checked_add(
+        run_graph_host_bookkeeping(
+            hosting,
+            sizes.inputs.len(),
+            sizes.capacities.len(),
+            std::slice::from_ref(sizes),
+        )?,
+    )?;
+    copies
+        .checked_add(outputs)?
+        .checked_add(tensors.checked_mul(RUN_BOOKKEEPING_PER_TENSOR)?)?
+        .checked_add(staging)
+}
+
+/// **The worst single request of a graph** (S4d review finding 1, and E4): the received frame
+/// body at its largest ([`frame_body_bound`] with a 256-byte name), every input copied at its
+/// port's maximum (`bytes + 8`, as if misaligned) plus [`run_transient_bytes`]'s outputs,
+/// answers, bookkeeping and — through a worker — bridge staging at the port maxima. A load keeps
+/// this free of held bytes, so every request of an admitted graph — its body and the run grown on
+/// it — fits once the transients around it are given back. The answer frame's serialization
+/// (S4d E3) owns only its response head beside the answer, which this covers. `None` on overflow
+/// or a port without a width.
+#[must_use]
+pub fn worst_run_transient_bytes(
+    hosting: HostingMode,
+    inputs: &[GraphPortRepr],
+    outputs: &[GraphPortRepr],
+) -> Option<u64> {
+    let port_bytes = |port: &GraphPortRepr| {
+        port.max
+            .iter()
+            .take(port.rank as usize)
+            .try_fold(onnx_graph_dtype_width(port.dtype)?, |bytes, extent| {
+                bytes.checked_mul(*extent)
+            })
+    };
+    let input_bytes: Vec<u64> = inputs.iter().map(port_bytes).collect::<Option<_>>()?;
+    let output_bytes: Vec<u64> = outputs.iter().map(port_bytes).collect::<Option<_>>()?;
+    let copies = input_bytes.iter().try_fold(0_u64, |total, bytes| {
+        total.checked_add(bytes.checked_add(8)?)
+    })?;
+    let outputs_total = output_bytes.iter().try_fold(0_u64, |total, bytes| {
+        total.checked_add(bytes.checked_mul(2)?.checked_add(8)?)
+    })?;
+    let tensors = (inputs.len() as u64).checked_add(outputs.len() as u64)?;
+    let sizes = [RunGraphSizes {
+        inputs: input_bytes,
+        capacities: output_bytes,
+    }];
+    let staging = run_graph_host_staging(hosting, &sizes)?.checked_add(
+        run_graph_host_bookkeeping(hosting, inputs.len(), outputs.len(), &sizes)?,
+    )?;
+    let body = frame_body_bound(MAX_FRAME_MODEL_NAME_BYTES, inputs)?;
+    copies
+        .checked_add(outputs_total)?
+        .checked_add(tensors.checked_mul(RUN_BOOKKEEPING_PER_TENSOR)?)?
+        .checked_add(staging)?
+        .checked_add(body)
+}
+
+/// **The largest body any route of a graph receives** (S4d2, PM decision R2): its largest
+/// `/v1/tensors` frame, or the task form bound when a profile is bound and that is larger. A load
+/// keeps one more of these free so a receiving server's second large-body slot is funded. `None`
+/// on overflow.
+#[must_use]
+pub fn largest_route_body(inputs: &[GraphPortRepr], profile: Option<&Profile>) -> Option<u64> {
+    let frame = frame_body_bound(MAX_FRAME_MODEL_NAME_BYTES, inputs)?;
+    Some(match profile {
+        Some(_) => frame.max(VISION_BODY_BOUND),
+        None => frame,
+    })
+}
+
+/// **The detector profiles a load binds by file SHA-256** (decision S4-17; S4d step 4). A file
+/// listed by none of them serves raw tensors only. YuNet runs on every graph backend; YOLOX-tiny joins with
+/// `onnx-graph` version 2 (Concat, Mul and Slice; ADR-0045 amendment of 2026-11-01); the other detector profiles join
+/// when their graphs do.
+pub const DETECTION_PROFILES: &[&Profile] =
+    &[&YUNET, &YOLOX, &SCRFD, &PPOCR_DET, &YOLO_FACE, &YOLO_POSE];
+
+/// **The input symbols a detector file leaves free, bound to the profile's frame side** when a load names no bindings
+/// (`(profile name, symbols)`): SCRFD declares its input `[1,3,?,?]` and its decoder is built for the 640 frame.
+/// A symbol bound to the profile's frame side (`None`) or to a fixed extent.
+type ProfileSymbols = (&'static str, &'static [(&'static str, Option<u64>)]);
+
+/// PP-OCR detection declares `[DynamicDimension.0, 3, DynamicDimension.1, DynamicDimension.2]`: one image, the frame side on
+/// each spatial axis.
+const PROFILE_SYMBOLS: &[ProfileSymbols] = &[
+    ("scrfd-v1", &[("?", None)]),
+    (
+        "ppocr-det-v1",
+        &[
+            ("DynamicDimension.0", Some(1)),
+            ("DynamicDimension.1", None),
+            ("DynamicDimension.2", None),
+        ],
+    ),
+];
+
+/// The transform pin of the recognizer whose graph ends in the device pick (the processor chain of its declaration).
+pub const PICK_TRANSFORM: &str = "tenta-graph-processors/1 ctc-pick-argmax/1";
+
+/// The deployment text of a graph served on the raw tensor route with `seats` workspace seats and `width` requests a run: the configuration pin of a graph
+/// that has no detector profile, and of the recognizer with its pick.
+#[must_use]
+pub fn tensors_deployment(seats: u32, width: u32) -> String {
+    format!("tenta-graph-deployment/1 route=tensors seats={seats} max-requests={width}")
+}
+
+impl GraphDeclaration {
+    /// The declaration of the recognizer whose graph ends in the device pick (`graph_file` answered `true`): a different deployment from the file it came from.
+    ///
+    /// # Errors
+    /// A schema identifier the content-hash vocabulary refuses (not reachable for these names).
+    pub fn pick_recognizer(seats: u32, width: u32) -> ServingResult<Self> {
+        Self::declared(PICK_TRANSFORM, &tensors_deployment(seats, width))
+    }
+}
+
+/// Whether `outputs` are the device pick's: `ctc_pick_ids` (`int64`) then `ctc_pick_values` (`f32`), each `[batch, steps, 1]` (rank 3, the last extent 1).
+fn pick_outputs(outputs: &[GraphPortRepr]) -> bool {
+    matches!(
+        outputs,
+        [ids, values] if ids.dtype == GRAPH_DTYPE_I64
+            && values.dtype == GRAPH_DTYPE_F32
+            && [ids, values].iter().all(|port| port.rank == 3 && port.min[2] == 1 && port.max[2] == 1)
+    )
+}
+
+/// The symbols the recognizer with its pick binds at load: one crop (`DynamicDimension.0`) on the canvas `REC_CANVAS` wide (`DynamicDimension.1`; 1280,
+/// `T = 160` time steps). PP-OCRv5 recognition declares `[DynamicDimension.0, 3, 48, DynamicDimension.1]`; a line wider than its 48-pixel height by
+/// more than 26.7 times is squeezed.
+#[must_use]
+pub fn pick_recognizer_symbols() -> Vec<(String, u64)> {
+    vec![
+        ("DynamicDimension.0".to_owned(), 1),
+        (
+            "DynamicDimension.1".to_owned(),
+            tenta_tensor_processors::REC_CANVAS as u64,
+        ),
+    ]
+}
+
+/// **The bytes a graph file is loaded as**: the pinned recognition model (`PPOCR_REC_SOURCE`) with the CTC pick appended to its graph
+/// ([`tenta_tensor_processors::pick_graph::with_device_pick`]), any other file as it was read. The second answer says whether the pick was appended,
+/// which the deployment declaration pins ([`GraphDeclaration::pick_recognizer`]) and the OCR routes read back ([`GraphModel::ctc_pick_recognizer`]): a
+/// file that is not the pinned recognizer is never one, so a different recognition export is refused by the route that would use it as one, before its request
+/// runs the detector. A backend that cannot run `ArgMax` and `ReduceMax` refuses the load by name.
+///
+/// # Errors
+/// The pinned file is not a model the pick can be appended to (its operator set is outside [`tenta_tensor_processors::pick_graph::PICK_OPSETS`] included).
+pub fn graph_file(file: Vec<u8>) -> ServingResult<(Vec<u8>, bool)> {
+    use sha2::Digest as _;
+    let digest: [u8; 32] = sha2::Sha256::digest(&file).into();
+    if digest != tenta_tensor_processors::PPOCR_REC_SOURCE {
+        return Ok((file, false));
+    }
+    let picked = tenta_tensor_processors::pick_graph::with_device_pick(&file, "fetch_name_0")
+        .map_err(|refusal| ServingRefusal::Processor {
+            rule: refusal.rule(),
+        })?;
+    Ok((picked, true))
+}
+
+/// The most seats, and requests in one `run_graph` call, a graph load may name (the plugin ABI's bound).
+pub const MAX_GRAPH_SEATS: u32 = tenta_device::plugin::graph::GRAPH_MAX_REQUESTS;
+
+/// **The widest load the admission allows of `(seats, max_requests)`** (G1): both are cut to
+/// `GRAPH_WORK_CAP / work_per_request`, at least one. A graph the shared admission does not
+/// plan (an operation outside its table) is left as asked and the backend admits or refuses it as
+/// before. A caller that asks for one seat and one request is never touched.
+fn admitted_width(head: &OnnxGraphHead, seats: u32, max_requests: u32) -> (u32, u32) {
+    if seats <= 1 && max_requests <= 1 {
+        return (seats, max_requests);
+    }
+    let Ok(program) = tenta_schedule::graph::admit(
+        head_profile_version(head),
+        head,
+        &tenta_schedule::graph::GPU_F32_REALIZATIONS,
+        1,
+    ) else {
+        return (seats, max_requests);
+    };
+    let most = tenta_schedule::graph::GRAPH_WORK_CAP / program.work_per_request.max(1);
+    let most = u32::try_from(most).unwrap_or(u32::MAX).max(1);
+    (seats.min(most), max_requests.min(most))
+}
+
+/// **The seats a graph family is loaded with, and the width of its `run_graph` call** (ADR-0047,
+/// G1): `(seats, max_requests)`. A caller may submit up to `max_requests` requests of one graph in
+/// a single call; the seats are the workspace slots that call may be spread over. The family is
+/// told by the file's SHA-256 as the profile bindings are; a file no family lists keeps `(1, 1)`.
+///
+/// NVIDIA: the 3090's measured table, both numbers equal (a call over R requests of one graph gives
+/// 1.16-1.31x per request, memory linear in the seats). The CPU, AMD and Apple GPU backends run a
+/// call's requests one after another, so seats beyond one buy nothing there and are not taken; only
+/// the recognition family, whose lines are many small requests where the per-call host overhead
+/// dominates, is given a wider call. What a seat or a wider call costs is whatever the backend's
+/// load charges the graph account (`tenta graph ... charged=`); no figure is kept here.
+#[must_use]
+pub fn family_seats(bytes: &[u8], realization: &str) -> (u32, u32) {
+    use sha2::Digest as _;
+    family_of_digest(&sha2::Sha256::digest(bytes).into(), realization)
+}
+
+/// [`family_seats`] for a file whose SHA-256 is `digest`.
+fn family_of_digest(digest: &[u8; 32], realization: &str) -> (u32, u32) {
+    let recognition = *digest == tenta_tensor_processors::PPOCR_REC_PICK_SOURCE
+        || *digest == tenta_tensor_processors::PPOCR_REC_SOURCE;
+    if realization != NVIDIA_REALIZATION_ID {
+        return if recognition { (1, 8) } else { (1, 1) };
+    }
+    if recognition {
+        return (8, 8);
+    }
+    match DETECTION_PROFILES
+        .iter()
+        .find(|profile| profile.applies_to(digest))
+        .map(|profile| profile.name)
+    {
+        Some("ppocr-det-v1") => (4, 4),
+        Some("yolox-v1" | "yunet-v1") => (4, 4),
+        _ => (1, 1),
+    }
+}
+
+/// The bindings a load of `bytes` gets from the detector profile that lists its file, if any.
+fn profile_bindings(bytes: &[u8]) -> Vec<(String, u64)> {
+    use sha2::Digest as _;
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    DETECTION_PROFILES
+        .iter()
+        .find(|profile| profile.applies_to(&digest))
+        .and_then(|profile| {
+            let (_, symbols) = PROFILE_SYMBOLS
+                .iter()
+                .find(|(name, _)| *name == profile.name)?;
+            Some(
+                symbols
+                    .iter()
+                    .map(|(symbol, extent)| {
+                        (
+                            (*symbol).to_owned(),
+                            extent.unwrap_or(u64::from(profile.fit.side)),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// **The longest body `/v1/vision/detect` admits**: the largest image file and a bounded
+/// `multipart/form-data` envelope around it (64 KiB: the boundaries, the part headers, the model
+/// name and the two threshold fields).
+pub const VISION_BODY_BOUND: u64 = IMAGE_LIMITS.max_encoded_bytes + (64 << 10);
+
+/// **A profiled graph's worst task request beside its tensor run** (S4d step 4): the body, the
+/// largest decode and input half `image-decode` v1 admits for the profile (a fused JPEG decode or
+/// a whole PNG decode, TF-P02-080 slice D) and its output half. Summed as if all were alive at
+/// once. `None` on overflow.
+#[must_use]
+pub fn vision_worst_bytes(profile: &Profile) -> Option<u64> {
+    VISION_BODY_BOUND
+        .checked_add(IMAGE_LIMITS.worst_input_demand(profile))?
+        .checked_add(profile.answer_demand())
+}
+
+/// **Starts the process-wide CPU worker pool and charges it once to the graph account**
+/// (TF-P02-080 slice C; PM decision 2026-10-13). The JPEG decoder (`/v1/vision/detect`,
+/// `run --image`) and the CPU graph executor (TF-P02-092 CG2) lease from one pool per process,
+/// whose worker stacks and slot table are held for the process's life. It is the process's
+/// memory, not a load's or a backend's, so its owner charges it exactly once: a graph process has
+/// one device and one account (S4d E1), which already funds the decode's transients, and the pool
+/// is charged there as held memory before the first load, with no run headroom of its own. Started
+/// here rather than by the first large image or the first graph run, so the charge precedes every
+/// request and the threads' start-up is no request's latency. Answers the pool (for its counters)
+/// and the charge, which the caller refunds when it closes.
+///
+/// # Errors
+/// The account's refusal when the pool's bytes do not fit (the pool exists by then; the caller
+/// refuses to serve).
+pub fn charge_worker_pool(
+    account: &GraphCharges,
+) -> Result<(&'static tenta_cpu_simd::WorkerPool, GraphCharge), HostTierRefusal> {
+    let pool = tenta_cpu_simd::WorkerPool::global();
+    let charge = account.check_and_charge(pool.held_bytes() as u64, 0)?;
+    Ok((pool, charge))
+}
+
+/// **The processor declaration a deployment pins for a graph** (S4c2a, S4d step 4): `none` for a
+/// raw graph; for a profiled one, `image-decode` v1, its limits and the profile's name and stage
+/// versions, so a changed decoder, limit or stage is a changed processors pin.
+#[must_use]
+pub fn processor_declaration(profile: Option<&Profile>) -> String {
+    match profile {
+        None => "tenta-graph-processors/1 none".to_owned(),
+        Some(profile) => format!(
+            "tenta-graph-processors/1 {} max-encoded={} max-side={} max-pixels={} \
+             max-jpeg-scans={} max-jpeg-metadata-segments={} {} {}",
+            tenta_tensor_processors::IMAGE_DECODE,
+            IMAGE_LIMITS.max_encoded_bytes,
+            IMAGE_LIMITS.max_side,
+            IMAGE_LIMITS.max_pixels,
+            tenta_tensor_processors::MAX_JPEG_SCANS,
+            tenta_tensor_processors::MAX_JPEG_METADATA_SEGMENTS,
+            profile.name,
+            profile.stages.join(" ")
+        ),
+    }
+}
+
+/// The profile bound to `bytes` by its SHA-256, checked against the head's output ports with the
+/// document's own output names; `None` for a file no profile lists.
+fn bound_profile(
+    bytes: &[u8],
+    document: &tenta_model_formats::onnx::ModelDocument<'_>,
+    head: &OnnxGraphHead,
+) -> Result<Option<&'static Profile>, GraphSessionRefusal> {
+    use sha2::Digest as _;
+    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    let Some(profile) = DETECTION_PROFILES
+        .iter()
+        .copied()
+        .find(|profile| profile.applies_to(&digest))
+    else {
+        return Ok(None);
+    };
+    let names = document.graph().outputs();
+    if names.len() != head.outputs.len() {
+        return Err(GraphSessionRefusal::Profile(
+            TensorProcessorRefusal::ProfilePorts {
+                port: profile.ports.len(),
+                mismatch: PortMismatch::Count,
+            },
+        ));
+    }
+    let ports: Vec<GraphPort<'_>> = names
+        .iter()
+        .zip(&head.outputs)
+        .map(|(name, (row, _))| GraphPort {
+            name: name.name(),
+            element: if row.dtype == tenta_device::plugin::graph::GRAPH_DTYPE_F32 {
+                PortElement::F32
+            } else {
+                PortElement::Other
+            },
+            dims: row.max.get(..row.rank as usize).unwrap_or_default(),
+        })
+        .collect();
+    profile
+        .check_ports(&ports)
+        .map_err(GraphSessionRefusal::Profile)?;
+    Ok(Some(profile))
+}
+
+/// **The largest request frame a graph admits, named with a `name_len`-byte name** (S4d E4,
+/// ADR-0047 §2): its prefix, one descriptor per input port and every input at its port's maximum
+/// extents. `/v1/tensors` refuses a longer `Content-Length` for the model before the rest of the
+/// body is read. `None` on overflow, a port without a width or more than 32 inputs.
+#[must_use]
+pub fn frame_body_bound(name_len: usize, inputs: &[GraphPortRepr]) -> Option<u64> {
+    let mut payloads = [0_u64; MAX_TENSORS];
+    for (slot, port) in payloads.iter_mut().zip(inputs) {
+        *slot = port
+            .max
+            .iter()
+            .take(port.rank as usize)
+            .try_fold(onnx_graph_dtype_width(port.dtype)?, |bytes, extent| {
+                bytes.checked_mul(*extent)
+            })?;
+    }
+    if inputs.len() > MAX_TENSORS {
+        return None;
+    }
+    canonical_frame_bound(name_len, payloads.get(..inputs.len())?.iter().copied())
+}
+
+/// **The most protobuf fields one construction may read** (S4d construction review): 128 Ki, twice
+/// the largest structure measured among the inventory's real models (62,260 fields, Piper
+/// `pl_PL-jarvis`). A document whose pre-scan counts more is refused before anything is reserved
+/// or allocated. Raising it is a later PM decision.
+pub const CONSTRUCTION_FIELD_ALLOWANCE: u64 = 128 * 1024;
+
+/// The fixed part of a construction's reservation: 1 MiB.
+pub const CONSTRUCTION_BASE_BYTES: u64 = 1 << 20;
+
+/// The host bytes one funded field may grow to across B1–B3 and the host steps after them:
+/// 1 KiB, 3.8 times the worst measured (271 B per field above the 1 MiB base, over the 798
+/// committed source documents and 22 real models in
+/// `evidence/TF-P02-080/s4d-design-20261009/implementation.md`, part C).
+pub const CONSTRUCTION_BYTES_PER_FIELD: u64 = 1024;
+
+/// **What a document is funded for** (S4d construction review, rounds 2 and 3), scanned before
+/// anything is allocated by [`scan_onnx_wire`]: the wire fields the reader charges — walking only
+/// the fields the reader itself reads as messages, so payload and string bytes are one field
+/// however they parse — and the values B1–B3 may materialize. The scan is never below the reader
+/// on any of the 820 measured documents, and the reader is then held to its `fields` as its limit,
+/// so a scan that ever counted fewer would refuse the load rather than overrun its reservation.
+#[must_use]
+pub fn construction_scan(document: &[u8]) -> OnnxWireScan {
+    scan_onnx_wire(document, ProtoLimits::default().depth)
+}
+
+/// **The limits a load's construction runs under** (S4d construction review). B1–B3 borrow every
+/// raw and external weight from the document; what grows with the input is structure and the
+/// payload bytes they materialize. Each is limited where it is counted, and refuses before the
+/// allocation it guards:
+///
+/// - the reader's wire fields: `fields` (the pre-scan's count);
+/// - the construction budget's objects `4 F + 4096`, text bytes `64 F + 64 Ki` and shape slots
+///   `2 F + 4096`;
+/// - the head: `128 F + 64 Ki` bytes (never above the grammar's cap);
+/// - materialized payload bytes: `materialized`, the bound
+///   [`onnx_materialization_bound`] derives from the pre-scan.
+///
+/// The ratios are those of the measured inventory with room (worst measured per read field:
+/// objects 1.8, text 28, slots 0.6, head 47 bytes); the construction budget's work is not memory
+/// and keeps its own limit.
+#[must_use]
+pub const fn construction_allowance(fields: u64, materialized: u64) -> OnnxGraphAllowance {
+    OnnxGraphAllowance {
+        fields,
+        construction: ConstructionCharge {
+            objects: fields.saturating_mul(4).saturating_add(4096),
+            text_bytes: fields.saturating_mul(64).saturating_add(64 << 10),
+            work: tenta_graph::ConstructionBudget::DEFAULT_LIMITS.work,
+            shape_slots: fields.saturating_mul(2).saturating_add(4096),
+        },
+        head_bytes: fields.saturating_mul(128).saturating_add(64 << 10),
+        materialized_bytes: materialized,
+    }
+}
+
+/// **A load's construction reservation** for `fields` funded fields and `materialized` payload
+/// bytes (S4d construction review): taken before B1–B3 allocate and held until the construction
+/// is dropped, or retained with a failure that keeps it.
+///
+/// `CONSTRUCTION_BASE_BYTES + CONSTRUCTION_BYTES_PER_FIELD × fields + materialized`. The last
+/// term funds the payload bytes B1–B3 hold materialized (enforced to the byte by the
+/// materialization cap); the field term funds the structure — the reader's fields and documents,
+/// the construction's objects, names and shape slots, the head with its check copy and its host
+/// decode — whose every input-scaling count is limited in proportion to `fields`. The weights and
+/// the head are borrowed from the construction by the host steps after it, not copied. The
+/// per-field cost is measured, not derived: the controls
+/// `a_load_never_allocates_beyond_its_reservations` and
+/// `real_models_construct_within_their_reservation` hold it to every committed and inventoried
+/// document.
+#[must_use]
+pub const fn construction_bytes(fields: u64, materialized: u64) -> u64 {
+    CONSTRUCTION_BASE_BYTES
+        .saturating_add(CONSTRUCTION_BYTES_PER_FIELD.saturating_mul(fields))
+        .saturating_add(materialized)
+}
+
+/// [`construction_bytes`] for `document`'s own pre-scan: what [`GraphSession::load_onnx`]
+/// reserves for it.
+#[must_use]
+pub fn construction_transient_bytes(document: &[u8]) -> u64 {
+    let scan = construction_scan(document);
+    construction_bytes(scan.fields, onnx_materialization_bound(&scan))
+}
+
+/// What an answer owns after its run: the written bytes, the answered extents and one entry per
+/// output. The run's reservation shrinks to this once its staging is dropped.
+#[must_use]
+pub fn answer_transient_bytes(outputs: &[HostTensor]) -> u64 {
+    outputs.iter().fold(
+        (outputs.len() as u64).saturating_mul(std::mem::size_of::<HostTensor>() as u64),
+        |total, tensor| {
+            total
+                .saturating_add(tensor.bytes.len() as u64)
+                .saturating_add((tensor.dims.len() as u64).saturating_mul(8))
+        },
+    )
+}
+
+/// **The host bytes of a two-tier graph load** (S6-3, S6-AMD-2): the pinned staging of the fused
+/// dispatch list, the geometry blocks the backend builds on the host, and the backend kind's queue
+/// constant ([`tenta_schedule::graph::backend_queue_host_bytes`]; no ABI field carries it). This is
+/// what the load reserves; on a backend that shares its queue a load that joins a held one is then
+/// charged without the queue ([`GraphCharges::hold_queue`]). `None` on overflow.
+fn two_tier_host_bytes(
+    program: &tenta_schedule::graph::GraphProgram,
+    seats: u32,
+    backend_id: &str,
+) -> Option<u64> {
+    use tenta_schedule::graph as sg;
+    sg::program_host_staging_bytes(program, seats, true)?
+        .checked_add(sg::program_geometry_bytes(program, true)?)?
+        .checked_add(sg::backend_queue_host_bytes(backend_id))
+}
+
+/// **The shared queue a two-tier load of `backend` holds, and its host bytes**: `Some` for a
+/// backend whose graph loads of one security envelope share one queue
+/// ([`tenta_schedule::graph::backend_queue_shared_per_envelope`]: AMD), keyed by the envelope; `None`
+/// for a backend whose loads each own theirs (or have none), which keep the figure in every charge.
+fn shared_queue_of(
+    backend_id: &str,
+    security: SecurityEnvelope,
+) -> Option<(crate::graph_charges::SharedQueueKey, u64)> {
+    use tenta_schedule::graph as sg;
+    sg::backend_queue_shared_per_envelope(backend_id).then(|| {
+        (
+            crate::graph_charges::SharedQueueKey {
+                security_context: security.security_context,
+                tenant: security.tenant,
+            },
+            sg::backend_queue_host_bytes(backend_id),
+        )
+    })
+}
+
+impl<'t> GraphSession<'t> {
+    /// A session over an opened device. `backend` is the plugin's registration id (`cpu`,
+    /// `amd-gfx1201`, `apple-gpu`; contract 2.3); `charges` is the device's one host account.
+    ///
+    /// # Errors
+    /// A backend id that is not one, or a registry that cannot register the ten entries.
+    pub fn open(
+        execution: &'t ExecutionFront,
+        port: &'t ModelPort,
+        device: &'t DeviceFront,
+        security: SecurityEnvelope,
+        backend: &str,
+        charges: Arc<GraphCharges>,
+    ) -> Result<Self, GraphSessionRefusal> {
+        let backend = BackendId::new(backend).map_err(|_| GraphSessionRefusal::NoRealization {
+            operation: String::new(),
+            backend: backend.to_owned(),
+        })?;
+        let mut registry = IrRegistry::with_standard_formats()
+            .map_err(|_| GraphSessionRefusal::Request("registry"))?;
+        register_onnx_entries(&mut registry)
+            .map_err(|_| GraphSessionRefusal::Request("registry"))?;
+        Ok(Self {
+            execution,
+            port,
+            device,
+            security,
+            backend,
+            registry,
+            charges,
+            in_flight: None,
+            loading_profile: None,
+            precision: Vec::new(),
+            #[cfg(feature = "fixture")]
+            panic_after: None,
+        })
+    }
+
+    /// The compute-precision plan (ABI 22) every graph this session loads from now on requests of a backend that
+    /// declares the group: the formats its convolutions multiply their operands in. The backend's answers are kept with
+    /// the loaded graph ([`LoadedGraph::precision`]).
+    pub fn set_precision_plan(&mut self, plan: Vec<tenta_device::plugin::repr::PrecisionRoleRepr>) {
+        self.precision = plan;
+    }
+
+    /// Whether every head operation is a registered entry the backend realizes (contract 2.3).
+    fn check_realizations(&self, head: &OnnxGraphHead) -> Result<(), GraphSessionRefusal> {
+        let profile = head_profile_version(head);
+        for operation in &head.operations {
+            let realized = head_operation_entry(
+                profile,
+                &operation.name,
+                operation.version,
+                &operation.schema,
+            )
+            .and_then(|entry| onnx_operation_id(entry).ok())
+            .and_then(|id| self.registry.resolve_operation(&id).ok())
+            .is_some_and(|semantics| semantics.has_realization_for(&self.backend));
+            if operation.namespace != "onnx" || !realized {
+                return Err(GraphSessionRefusal::NoRealization {
+                    operation: format!(
+                        "{}/{}/{}",
+                        operation.namespace, operation.name, operation.version
+                    ),
+                    backend: self.backend.as_str().to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Loads an ONNX file through B1–B3 and onto the backend (contract §10 step 2).
+    ///
+    /// # Errors
+    /// The first refusal, with everything the load kept.
+    pub fn load_onnx<'b, B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        bytes: &'b [u8],
+        bindings: Vec<(String, u64)>,
+        seats: u32,
+        max_requests: u32,
+    ) -> Result<LoadedGraph, Box<GraphLoadFailure<'b, 't>>> {
+        self.load_onnx_beside(source, bytes, bindings, seats, max_requests, &[])
+    }
+
+    /// [`Self::load_onnx`] beside the graphs already loaded on this device (ABI 39): when one of
+    /// `beside` has the same span root hash as this file's manifest, the plugin declares
+    /// `shared-graph-weights` and the donor was charged by this session's account, the load calls
+    /// `share_graph_weights` between its begin and its first chunk, writes no chunk, and the
+    /// account charges the span once. Every other case loads as [`Self::load_onnx`] does.
+    ///
+    /// # Errors
+    /// The first refusal, with everything the load kept.
+    pub fn load_onnx_beside<'b, B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        bytes: &'b [u8],
+        bindings: Vec<(String, u64)>,
+        seats: u32,
+        max_requests: u32,
+        beside: &[&LoadedGraph],
+    ) -> Result<LoadedGraph, Box<GraphLoadFailure<'b, 't>>> {
+        let bindings = if bindings.is_empty() {
+            profile_bindings(bytes)
+        } else {
+            bindings
+        };
+        // The construction's fields and materializable values, scanned without allocating; past the
+        // field cap the load is refused as the reader would refuse it, before anything is reserved
+        // (S4d construction review).
+        let scan = construction_scan(bytes);
+        let (fields, materialized) = (scan.fields, onnx_materialization_bound(&scan));
+        if fields > CONSTRUCTION_FIELD_ALLOWANCE {
+            return Err(Box::new(GraphLoadFailure {
+                port: self.port,
+                construction: None,
+                steps: Vec::new(),
+                cause: GraphSessionRefusal::Prepare(OnnxGraphPrepareRefusal::Read(
+                    OnnxError::Wire(ProtoError::Limit("fields")),
+                )),
+                second: None,
+                held: None,
+                panic: None,
+                released_for_room: None,
+                funding: None,
+            }));
+        }
+        // The construction's memory is reserved before the first byte of it is allocated (S4d
+        // review finding 2), and held until the construction is dropped: by this function on
+        // success, or by the failure that keeps it.
+        let funding = match self
+            .charges
+            .reserve_transient(construction_bytes(fields, materialized))
+        {
+            Ok(funding) => funding,
+            Err(refusal) => {
+                return Err(Box::new(GraphLoadFailure {
+                    port: self.port,
+                    construction: None,
+                    steps: Vec::new(),
+                    cause: GraphSessionRefusal::account(refusal),
+                    second: None,
+                    held: None,
+                    panic: None,
+                    released_for_room: None,
+                    funding: None,
+                }));
+            }
+        };
+        let mut steps = Vec::new();
+        let allowance = construction_allowance(fields, materialized);
+        let mut construction = match prepare_onnx_graph(bytes, bindings, &allowance) {
+            Ok(construction) => Box::new(construction),
+            Err(refusal) => {
+                // Nothing of the construction is kept: the reservation is given back here.
+                drop(funding);
+                return Err(Box::new(GraphLoadFailure {
+                    port: self.port,
+                    construction: None,
+                    steps,
+                    cause: GraphSessionRefusal::Prepare(refusal),
+                    second: None,
+                    held: None,
+                    panic: None,
+                    released_for_room: None,
+                    funding: None,
+                }));
+            }
+        };
+        steps.push(GraphStep::Prepare);
+        let fail = |construction, steps, cause, funding| {
+            Box::new(GraphLoadFailure {
+                port: self.port,
+                construction: Some(construction),
+                steps,
+                cause,
+                second: None,
+                held: None,
+                panic: None,
+                released_for_room: None,
+                funding: Some(funding),
+            })
+        };
+        if let Err(stop) = build_onnx_graph(&mut construction) {
+            return Err(fail(
+                construction,
+                steps,
+                GraphSessionRefusal::Build(stop),
+                funding,
+            )
+            .retain_custody());
+        }
+        steps.push(GraphStep::Build);
+        // The host steps after B1–B3 (contract §12): a panic among them is caught into the
+        // failure's panic slot, with the construction kept.
+        let host_steps = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<_, GraphSessionRefusal> {
+                self.hook(GraphStep::Build);
+                // The head is decoded from the construction's own bytes; nothing is copied.
+                let head = {
+                    let Some(artifact) = construction.result() else {
+                        return Err(GraphSessionRefusal::Request("no head"));
+                    };
+                    self.decode(artifact.head())?
+                };
+                self.check_realizations(&head)?;
+                // The file's processor profile, by its SHA-256, checked against the head's output
+                // ports before any plugin word (decision S4-17, S4d step 4).
+                let profile = bound_profile(bytes, construction.source().document(), &head)?;
+                // Charge table §2: `ResolveRealization` per head operation, `PlanLoad` once.
+                let before = tenta_graph::ConstructionCharges::usage(construction.body().charges());
+                let backend_len = self.backend.as_str().len() as u64;
+                for (index, operation) in head.operations.iter().enumerate() {
+                    let q = (operation.namespace.len() + operation.name.len()) as u64 + backend_len;
+                    let site = ConstructionChargeSite::new(
+                        ConstructionPhase::GraphLoad,
+                        ConstructionChargeEvent::ResolveRealization,
+                        index as u64,
+                    );
+                    let request = ConstructionChargeRequest::Units(ConstructionCharge {
+                        objects: 2,
+                        text_bytes: q,
+                        work: 1,
+                        shape_slots: 0,
+                    });
+                    construction
+                        .charge_after_build(site, request)
+                        .map_err(GraphSessionRefusal::Charge)?;
+                }
+                let ports = (head.inputs.len() + head.outputs.len()) as u64;
+                let site = ConstructionChargeSite::new(
+                    ConstructionPhase::GraphLoad,
+                    ConstructionChargeEvent::PlanLoad,
+                    0,
+                );
+                let request = ConstructionChargeRequest::Units(ConstructionCharge {
+                    objects: 2,
+                    text_bytes: 0,
+                    work: 1 + ports,
+                    shape_slots: 0,
+                });
+                construction
+                    .charge_after_build(site, request)
+                    .map_err(GraphSessionRefusal::Charge)?;
+                steps.push(GraphStep::Registry);
+                let after = tenta_graph::ConstructionCharges::usage(construction.body().charges());
+                let charged = ConstructionCharge {
+                    objects: after.objects.saturating_sub(before.objects),
+                    text_bytes: after.text_bytes.saturating_sub(before.text_bytes),
+                    work: after.work.saturating_sub(before.work),
+                    shape_slots: after.shape_slots.saturating_sub(before.shape_slots),
+                };
+                let last = construction.body().progress();
+                Ok((head, charged, last, profile))
+            },
+        ));
+        let (head, charged, last, profile) = match host_steps {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(cause)) => {
+                return Err(fail(construction, steps, cause, funding).retain_custody());
+            }
+            Err(payload) => {
+                let after = steps.last().copied();
+                let mut failure = fail(
+                    construction,
+                    steps,
+                    GraphSessionRefusal::Panicked { after },
+                    funding,
+                );
+                failure.panic = Some(HostPanic::new(payload));
+                return Err(failure.retain_custody());
+            }
+        };
+        // **The seats and the call width are upper bounds** (G1): a call over `n` requests must keep
+        // the plan's work, `n` times a request's, within `GRAPH_WORK_CAP` (rule P2, contract 5.3), so the
+        // load asks for the most that the admission result allows of what the caller wanted.
+        let (seats, max_requests) = admitted_width(&head, seats, max_requests);
+        // The plugin steps write the head and the weights from the construction's own bytes (S4d
+        // construction review): the weights are borrowed from the document or materialized once
+        // by B3, never copied again here.
+        let loaded = match construction.result() {
+            Some(artifact) => {
+                let weights: Vec<&[u8]> = artifact.weights().iter().map(AsRef::as_ref).collect();
+                self.loading_profile = profile;
+                self.guarded_load(
+                    source,
+                    artifact.head(),
+                    &head,
+                    &weights,
+                    seats,
+                    max_requests,
+                    beside,
+                    &mut steps,
+                )
+            }
+            None => Err(Box::new((
+                GraphSessionRefusal::Request("no head"),
+                None,
+                None,
+            ))),
+        };
+        self.loading_profile = None;
+        match loaded {
+            Ok(mut graph) => {
+                graph.graph_load = Some((charged, last));
+                Ok(graph)
+            }
+            Err(stop) => {
+                let (cause, second, panic) = *stop;
+                Err(Box::new(GraphLoadFailure {
+                    port: self.port,
+                    construction: Some(construction),
+                    steps,
+                    cause,
+                    second,
+                    held: self.in_flight.take(),
+                    panic,
+                    released_for_room: None,
+                    funding: Some(funding),
+                })
+                .retain_custody())
+            }
+        }
+    }
+
+    /// Loads a head and its weights directly, B1–B3 skipped (control C5: oracle-built heads, the
+    /// integer realizations among them). The registry check still runs.
+    ///
+    /// # Errors
+    /// The first refusal, with the steps the load completed.
+    pub fn load_head<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        head_bytes: &[u8],
+        weights: &[&[u8]],
+        seats: u32,
+        max_requests: u32,
+    ) -> Result<LoadedGraph, Box<GraphLoadFailure<'static, 't>>> {
+        self.load_head_beside(source, head_bytes, weights, seats, max_requests, &[])
+    }
+
+    /// [`Self::load_head`] beside the graphs already loaded on this device; see
+    /// [`Self::load_onnx_beside`].
+    ///
+    /// # Errors
+    /// The first refusal, with the steps the load completed.
+    pub fn load_head_beside<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        head_bytes: &[u8],
+        weights: &[&[u8]],
+        seats: u32,
+        max_requests: u32,
+        beside: &[&LoadedGraph],
+    ) -> Result<LoadedGraph, Box<GraphLoadFailure<'static, 't>>> {
+        let mut steps = Vec::new();
+        let failed = |steps, cause, second, held, panic| {
+            Box::new(GraphLoadFailure {
+                port: self.port,
+                construction: None,
+                steps,
+                cause,
+                second,
+                held,
+                panic,
+                released_for_room: None,
+                funding: None,
+            })
+        };
+        let host_steps = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let head = self.decode(head_bytes)?;
+            self.check_realizations(&head)?;
+            Ok(head)
+        }));
+        let head = match host_steps {
+            Ok(Ok(head)) => head,
+            Ok(Err(cause)) => return Err(failed(Vec::new(), cause, None, None, None)),
+            Err(payload) => {
+                return Err(failed(
+                    Vec::new(),
+                    GraphSessionRefusal::Panicked { after: None },
+                    None,
+                    None,
+                    Some(HostPanic::new(payload)),
+                ));
+            }
+        };
+        steps.push(GraphStep::Registry);
+        match self.guarded_load(
+            source,
+            head_bytes,
+            &head,
+            weights,
+            seats,
+            max_requests,
+            beside,
+            &mut steps,
+        ) {
+            Ok(graph) => Ok(graph),
+            Err(stop) => {
+                let (cause, second, panic) = *stop;
+                let held = self.in_flight.take();
+                Err(failed(steps, cause, second, held, panic))
+            }
+        }
+    }
+
+    /// The plugin steps of a load with a panic caught (contract §12): a panic keeps its payload,
+    /// and the handles minted before it stay with the session (`in_flight`).
+    #[allow(clippy::too_many_arguments)]
+    fn guarded_load<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        head_bytes: &[u8],
+        head: &OnnxGraphHead,
+        weights: &[&[u8]],
+        seats: u32,
+        max_requests: u32,
+        beside: &[&LoadedGraph],
+        steps: &mut Vec<GraphStep>,
+    ) -> Result<LoadedGraph, GuardedStop> {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.load_parsed(
+                source,
+                head_bytes,
+                head,
+                weights,
+                seats,
+                max_requests,
+                beside,
+                steps,
+            )
+        }));
+        match outcome {
+            Ok(Ok(graph)) => Ok(graph),
+            Ok(Err(stop)) => {
+                let (cause, second) = *stop;
+                Err(Box::new((cause, second, None)))
+            }
+            Err(payload) => Err(Box::new((
+                GraphSessionRefusal::Panicked {
+                    after: steps.last().copied(),
+                },
+                None,
+                Some(HostPanic::new(payload)),
+            ))),
+        }
+    }
+
+    /// Decodes a head under the profile its schema-table hash names: version 1 first (every head written before version 2
+    /// decodes there and only there), then version 2. The first refusal is the one reported.
+    fn decode(&self, head_bytes: &[u8]) -> Result<OnnxGraphHead, GraphSessionRefusal> {
+        let mut first = None;
+        for version in tenta_schedule::graph::ONNX_PROFILE_VERSIONS {
+            let (descriptor, _) = profile_for(version)?;
+            match decode_onnx_graph_head(head_bytes, &descriptor, &OnnxGraphParseLimits::FIXED) {
+                Ok((head, _)) => return Ok(head),
+                Err(refusal) => {
+                    first.get_or_insert_with(|| GraphSessionRefusal::Head(refusal.to_string()));
+                }
+            }
+        }
+        Err(first.unwrap_or(GraphSessionRefusal::Request("profile version")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_parsed<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        head_bytes: &[u8],
+        head: &OnnxGraphHead,
+        weights: &[&[u8]],
+        seats: u32,
+        max_requests: u32,
+        beside: &[&LoadedGraph],
+        steps: &mut Vec<GraphStep>,
+    ) -> Result<LoadedGraph, LoadStop> {
+        let plugin =
+            |step, refusal| Box::new((GraphSessionRefusal::Plugin { step, refusal }, None));
+        let port = self.port;
+        let (_, profile_repr) =
+            profile_for(head_profile_version(head)).map_err(|e| Box::new((e, None)))?;
+        // Group 13's row: every manifest encoding must be advertised.
+        let call = port
+            .try_begin_call(ModelOperation::GetModelLoadCapability)
+            .map_err(|refusal| plugin(GraphStep::Capability, refusal))?;
+        let ModelCall::GetModelLoadCapability(call) = call else {
+            return Err(Box::new((
+                GraphSessionRefusal::Request("capability operation"),
+                None,
+            )));
+        };
+        let mut prepared = call
+            .prepare(source, self.security, self.device, profile_repr)
+            .map_err(|refusal| plugin(GraphStep::Capability, refusal))?;
+        prepared
+            .check_authenticated_owner()
+            .map_err(|refusal| plugin(GraphStep::Capability, refusal))?;
+        let capability = prepared.dispatch().settle_with(|answer| {
+            answer.map_err(|refusal| plugin(GraphStep::Capability, refusal))
+        })?;
+        let manifest = ExecutionManifest::decode(&head.manifest)
+            .map_err(|_| Box::new((GraphSessionRefusal::Request("manifest"), None)))?;
+        for tensor in &manifest.tensors {
+            if !capability.advertises(tensor.encoding) {
+                return Err(Box::new((
+                    GraphSessionRefusal::Encoding {
+                        encoding: tensor.encoding,
+                    },
+                    None,
+                )));
+            }
+        }
+        steps.push(GraphStep::Capability);
+        // The host tier before the call: the document, the charged span, the staging.
+        let report = self
+            .execution
+            .placement_capabilities(self.device)
+            .map_err(|refusal| plugin(GraphStep::HostTier, refusal))?;
+        let page = report.allocation_granule.max(1);
+        let span = manifest.spans.first().map_or(0, |span| span.length);
+        let charged_span = round_up(span, page)
+            .ok_or_else(|| Box::new((GraphSessionRefusal::Request("span"), None)))?;
+        // The transport staging is reserved for the whole load (S4-4 revision 4) when there is a
+        // transport: through a worker, the bridge's larger frame of the load — the begin frame
+        // with the head and the port rows, or the largest weights write — as `tenta-device`
+        // computes it (S4d E2). In process the load writes from borrowed bytes and stages nothing
+        // (S4d review finding 6). The guard gives it back when the load returns.
+        let largest_chunk = weights
+            .iter()
+            .map(|bytes| (bytes.len() as u64).min(MAX_WRITE_BYTES))
+            .max()
+            .unwrap_or(0);
+        let staging = graph_load_host_staging(
+            self.execution.hosting(),
+            head_bytes.len() as u64,
+            (head.inputs.len() + head.outputs.len()) as u64,
+            largest_chunk,
+        )
+        .ok_or_else(|| Box::new((GraphSessionRefusal::Request("staging overflows"), None)))?;
+        let _load_transient = self
+            .charges
+            .reserve_transient(staging)
+            .map_err(|refusal| Box::new((GraphSessionRefusal::account(refusal), None)))?;
+        // **A two-tier device's pinned host staging** (TF-P02-080 S6 packet §8 rule 3, decision
+        // S6-3): the backend stages a seat's inputs, outputs and the batch's kernel arguments in
+        // host memory the device reads, which no ABI field reports. The host computes it from the
+        // head with the shared admission, plan and fused rewrite — the backend allocates the same
+        // figure by the same function — and reserves it here, before `begin_graph_load`; the
+        // recheck converts the reservation into the load's held host charge. Admission refuses an
+        // integer value or weight here, before `begin_graph_load` (decision S6-5).
+        let mut pinned_staging = if self.charges.is_two_tier() {
+            let version = head_profile_version(head);
+            let program = tenta_schedule::graph::admit(
+                version,
+                head,
+                &tenta_schedule::graph::GPU_F32_REALIZATIONS,
+                max_requests,
+            )
+            .map_err(|refusal| Box::new((GraphSessionRefusal::Admission(refusal), None)))?;
+            // The GPUs run the fused dispatch list (packet §3); the kernarg page counts it. The
+            // geometry blocks the backend builds on the host for its gather dispatches before they
+            // reach the device (decision (4) of S6-AMD-2) are this side's too, held with the load.
+            let pinned =
+                two_tier_host_bytes(&program, seats, self.backend.as_str()).ok_or_else(|| {
+                    Box::new((
+                        GraphSessionRefusal::Request("pinned staging overflows"),
+                        None,
+                    ))
+                })?;
+            Some(
+                self.charges
+                    .reserve_transient(pinned)
+                    .map_err(|refusal| Box::new((GraphSessionRefusal::account(refusal), None)))?,
+            )
+        } else {
+            None
+        };
+        // The span lives in device memory: on a two-tier account it is checked against the device
+        // limit, on a one-tier account against the one room. A load that a donor will lend its span
+        // (ABI 39) brings no span of its own: the check asks for none, and if the word does not take,
+        // the charge after the begin refuses the full load and aborts it.
+        let span_asked = if self
+            .share_donor(span_root_of(&manifest).as_ref(), beside)
+            .is_some()
+        {
+            0
+        } else {
+            charged_span
+        };
+        self.charges
+            .check_tiers(0, span_asked)
+            .map_err(|refusal| Box::new((GraphSessionRefusal::account(refusal), None)))?;
+        steps.push(GraphStep::HostTier);
+        // begin_graph_load with the head's port rows, byte for byte.
+        let inputs: Vec<GraphPortRepr> = head.inputs.iter().map(port_repr).collect();
+        let outputs: Vec<GraphPortRepr> =
+            head.outputs.iter().map(|(row, _)| port_repr(row)).collect();
+        if inputs
+            .iter()
+            .chain(&outputs)
+            .any(|port| onnx_graph_dtype_width(port.dtype).is_none())
+        {
+            return Err(Box::new((
+                GraphSessionRefusal::Request("a port dtype without a width"),
+                None,
+            )));
+        }
+        // A profiled graph also keeps its worst task request free: the encoded image, its decode,
+        // the profile's input and output halves (S4d step 4). And a receiving server takes a
+        // second large body while the first is decoded or run (S4d2, PM decision R2), so one more
+        // of this graph's largest route bodies is kept free beside them. Two decodes at once can
+        // still contend for the account: that is a refunded `429`, not a capacity refusal.
+        let worst_run = worst_run_transient_bytes(self.execution.hosting(), &inputs, &outputs)
+            .and_then(|run| match self.loading_profile {
+                Some(profile) => run.checked_add(vision_worst_bytes(profile)?),
+                None => Some(run),
+            })
+            .and_then(|run| run.checked_add(largest_route_body(&inputs, self.loading_profile)?))
+            .ok_or_else(|| {
+                Box::new((GraphSessionRefusal::Request("run demand overflows"), None))
+            })?;
+        let artifact = onnx_graph_identity(head_bytes)
+            .map_err(|_| Box::new((GraphSessionRefusal::Request("identity"), None)))?;
+        let identity = hash_repr(&artifact).map_err(|e| Box::new((e, None)))?;
+        let signature = graph_signature_hash(&inputs, &outputs);
+        let length = head_bytes.len() as u64;
+        let snapshot = graph_snapshot_hash(&identity, length, &profile_repr, &signature);
+        let snapshot_pin = snapshot
+            .to_hash()
+            .map_err(|_| Box::new((GraphSessionRefusal::Request("snapshot"), None)))?;
+        let load = GraphLoad {
+            source_artifact_hash: identity,
+            source_artifact_length: length,
+            profile: profile_repr,
+            signature_hash: signature,
+            snapshot_hash: snapshot,
+            seats,
+            max_requests,
+            weights_on_card_kind: tenta_device::plugin::repr::WorkspacePolicyRepr::WEIGHTS_FIT,
+            weights_on_card_value: 0,
+            inputs: &inputs,
+            outputs: &outputs,
+        };
+        let call = port
+            .try_begin_call(ModelOperation::BeginGraphLoad)
+            .map_err(|refusal| plugin(GraphStep::Begin, refusal))?;
+        let ModelCall::BeginGraphLoad(call) = call else {
+            return Err(Box::new((
+                GraphSessionRefusal::Request("begin operation"),
+                None,
+            )));
+        };
+        let mut prepared = call
+            .prepare(
+                source,
+                self.security,
+                self.device,
+                head_bytes,
+                identity,
+                load,
+            )
+            .map_err(|refusal| plugin(GraphStep::Begin, refusal))?;
+        prepared
+            .check_authenticated_owner()
+            .map_err(|refusal| plugin(GraphStep::Begin, refusal))?;
+        let arena = prepared.dispatch().settle_with(|answer| {
+            let answer = answer.map_err(|refusal| plugin(GraphStep::Begin, refusal))?;
+            let arena = answer.arena_bytes_per_seat();
+            let (load, workspace) = answer.split();
+            self.in_flight = Some(HeldLoad {
+                load,
+                workspace,
+                charge: None,
+            });
+            steps.push(GraphStep::Begin);
+            Ok::<_, LoadStop>(arena)
+        })?;
+        let precision = self.request_precision(source, steps)?;
+        // **One weights span for several loads of one graph file** (ABI 39): between the begin and
+        // the first chunk, a live graph of this device with an equal span root hash is asked to
+        // lend its span. A refusal of the word is not an error: the load streams its chunks and is
+        // charged in full, as without the word.
+        let span_root = span_root_of(&manifest);
+        let donor = match self.share_donor(span_root.as_ref(), beside) {
+            Some(donor) => self.share_weights(source, donor, steps)?.then_some(donor),
+            None => None,
+        };
+        let shared = donor.is_some();
+        // **The queue's host bytes once per envelope** (TF-P02-082, ADR-0039 amendment of
+        // 2026-11-02): a backend that runs every graph load of a security envelope on one queue has
+        // them held by the envelope's first live load on this device and joined by the rest. The
+        // pinned reservation above counted them for every load (it cannot know, before the charge,
+        // whether the queue is still held); the charge below gives them back when it joins.
+        let shared_queue = pinned_staging
+            .is_some()
+            .then(|| shared_queue_of(self.backend.as_str(), self.security))
+            .flatten();
+        let funding = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.hook(GraphStep::Begin);
+            // A sharing load is charged its arenas only: the span is the donor's, charged once.
+            let span_here = if shared { 0 } else { charged_span };
+            let held = round_up(arena, page)
+                .and_then(|a| a.checked_mul(u64::from(seats)))
+                .and_then(|a| a.checked_add(span_here))
+                .ok_or(GraphSessionRefusal::Request("demand overflows"))?;
+            // The load's transients are still reserved, so the account checks
+            // `held + transient` here without counting them twice; the headroom is this
+            // graph's worst single run, kept free of held bytes (S4d review finding 1). On a
+            // two-tier account the arenas and the span are the device part, and the pinned
+            // staging reserved before the begin becomes the host part, in one locked step.
+            let mut charge = match pinned_staging.take() {
+                Some(pinned) => pinned
+                    .into_held(held, worst_run)
+                    .map_err(|(refusal, _pinned)| GraphSessionRefusal::account(refusal))?,
+                None => self
+                    .charges
+                    .check_and_charge(held, worst_run)
+                    .map_err(GraphSessionRefusal::account)?,
+            };
+            if let Some((key, queue_bytes)) = shared_queue {
+                // A charge of this account that holds no queue yet: it cannot be refused.
+                let _held = self.charges.hold_queue(&mut charge, key, queue_bytes);
+            }
+            // The span is counted once: this load allocated it, or joins the donor's.
+            let counted = match donor.and_then(|donor| donor.charge.as_ref()) {
+                Some(of_donor) => self
+                    .charges
+                    .span_of(of_donor)
+                    .is_some_and(|span| self.charges.join_span(&mut charge, span)),
+                None => self
+                    .charges
+                    .register_span(&mut charge, charged_span)
+                    .is_some(),
+            };
+            if let Some(in_flight) = self.in_flight.as_mut() {
+                in_flight.charge = Some(charge);
+            }
+            if !counted {
+                // The donor's span left the account between the check and the charge (it cannot
+                // while the donor is borrowed): the load is aborted by the caller of this closure
+                // and refunds what it holds.
+                return Err(GraphSessionRefusal::Request("span account"));
+            }
+            steps.push(GraphStep::Recheck);
+            self.hook(GraphStep::Recheck);
+            Ok::<(), GraphSessionRefusal>(())
+        }));
+        match funding {
+            Ok(Ok(())) => {}
+            Ok(Err(cause)) => {
+                let second = self.abort_in_flight(source);
+                return Err(Box::new((cause, second)));
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+        // The weights, tensor by tensor, at most 16 MiB a write, each with its tree hash. A load
+        // that shares the donor's span needs no chunk: every leaf of its ledger is verified.
+        if !shared && let Err(cause) = self.write_weights(source, head, &manifest, weights) {
+            let second = self.abort_in_flight(source);
+            return Err(Box::new((cause, second)));
+        }
+        steps.push(GraphStep::Write);
+        self.hook(GraphStep::Write);
+        let seal = (|| {
+            let failed = |refusal| GraphSessionRefusal::Plugin {
+                step: GraphStep::Seal,
+                refusal,
+            };
+            let held = self
+                .in_flight
+                .as_ref()
+                .ok_or(GraphSessionRefusal::Request("held load"))?;
+            let call = port
+                .try_begin_call(ModelOperation::SealModel)
+                .map_err(failed)?;
+            let ModelCall::SealModel(call) = call else {
+                return Err(GraphSessionRefusal::Request("seal operation"));
+            };
+            let mut prepared = call
+                .prepare(source, self.security, &held.load, &held.workspace)
+                .map_err(failed)?;
+            prepared.check_authenticated_owner().map_err(failed)?;
+            prepared.dispatch().settle_with(|answer| {
+                let model = answer.map_err(failed)?;
+                let held = self
+                    .in_flight
+                    .take()
+                    .ok_or(GraphSessionRefusal::Request("held load"))?;
+                steps.push(GraphStep::Seal);
+                Ok(LoadedGraph {
+                    model,
+                    workspace: held.workspace,
+                    seats,
+                    max_requests,
+                    inputs,
+                    outputs,
+                    arena_bytes_per_seat: arena,
+                    charge: held.charge,
+                    graph_load: None,
+                    workspace_released: false,
+                    profile: self.loading_profile,
+                    artifact,
+                    snapshot: snapshot_pin,
+                    span_root,
+                    shares_weights: shared,
+                    precision,
+                })
+            })
+        })();
+        match seal {
+            Ok(graph) => Ok(graph),
+            Err(cause) => {
+                let second = self.abort_in_flight(source);
+                Err(Box::new((cause, second)))
+            }
+        }
+    }
+
+    /// The graph of `beside` this load may share a span with: the same span root hash, charged by
+    /// this session's account with a span that is live there, and the plugin declares both
+    /// `tensor-graph` and `shared-graph-weights`. `None` loads as before the word.
+    fn share_donor<'g>(
+        &self,
+        root: Option<&ContentHash>,
+        beside: &[&'g LoadedGraph],
+    ) -> Option<&'g LoadedGraph> {
+        let root = root?;
+        if beside.is_empty() || !self.declares_sharing() {
+            return None;
+        }
+        beside.iter().copied().find(|donor| {
+            donor.span_root.as_ref() == Some(root)
+                && donor
+                    .charge
+                    .as_ref()
+                    .and_then(|charge| self.charges.span_of(charge))
+                    .is_some()
+        })
+    }
+
+    /// Whether the plugin's capability blob declares `shared-graph-weights` (bit 39) beside
+    /// `tensor-graph`. An unreadable blob declares nothing.
+    fn declares_sharing(&self) -> bool {
+        self.execution
+            .capabilities(self.device)
+            .is_ok_and(|blob| sharing_declared(blob.predicates))
+    }
+
+    /// **The compute-precision plan of the load in flight** (ABI 22), between the begin and the first chunk: requested
+    /// where the session holds a plan and the device declares the group, and the backend's answer kept. A required entry
+    /// the backend does not compute aborts the load.
+    fn request_precision<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        steps: &mut Vec<GraphStep>,
+    ) -> Result<Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, LoadStop> {
+        let declared = self.execution.capabilities(self.device).is_ok_and(|blob| {
+            blob.predicates
+                & (1 << tenta_device::plugin::groups::CapabilityPredicate::ComputePrecision.bit())
+                != 0
+        });
+        if self.precision.is_empty() || !declared {
+            return Ok(Vec::new());
+        }
+        let stop = |this: &mut Self, refusal| {
+            let second = this.abort_in_flight(source);
+            Box::new((
+                GraphSessionRefusal::Plugin {
+                    step: GraphStep::Precision,
+                    refusal,
+                },
+                second,
+            ))
+        };
+        let Some(held) = self.in_flight.as_ref() else {
+            return Err(Box::new((GraphSessionRefusal::Request("held load"), None)));
+        };
+        let call = match self.port.try_begin_call(ModelOperation::SetPrecisionPlan) {
+            Ok(ModelCall::SetPrecisionPlan(call)) => call,
+            Ok(_) => {
+                return Err(Box::new((
+                    GraphSessionRefusal::Request("precision operation"),
+                    None,
+                )));
+            }
+            Err(refusal) => return Err(stop(self, refusal)),
+        };
+        let mut prepared = match call.prepare(source, self.security, &held.load, &self.precision) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Err(stop(self, refusal)),
+        };
+        if let Err(refusal) = prepared.check_authenticated_owner() {
+            return Err(stop(self, refusal));
+        }
+        match prepared.dispatch().settle_with(Ok::<_, LoadStop>)? {
+            Ok(answer) => {
+                steps.push(GraphStep::Precision);
+                Ok(answer)
+            }
+            Err(refusal) => Err(stop(self, refusal)),
+        }
+    }
+
+    /// Calls `share_graph_weights` on the in-flight load. `Ok(true)`: the load holds a reference
+    /// on the donor's span. `Ok(false)`: the word did not take (a host refusal before any effect,
+    /// or the plugin's `INVALID` by name, no effect), and the load goes on by chunks. Any other
+    /// refusal ends the load.
+    fn share_weights<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        donor: &LoadedGraph,
+        steps: &mut Vec<GraphStep>,
+    ) -> Result<bool, LoadStop> {
+        let stop = |this: &mut Self, refusal| {
+            let second = this.abort_in_flight(source);
+            Box::new((
+                GraphSessionRefusal::Plugin {
+                    step: GraphStep::Share,
+                    refusal,
+                },
+                second,
+            ))
+        };
+        let Some(held) = self.in_flight.as_ref() else {
+            return Err(Box::new((GraphSessionRefusal::Request("held load"), None)));
+        };
+        let call = match self.port.try_begin_call(ModelOperation::ShareGraphWeights) {
+            Ok(ModelCall::ShareGraphWeights(call)) => call,
+            Ok(_) => {
+                return Err(Box::new((
+                    GraphSessionRefusal::Request("share operation"),
+                    None,
+                )));
+            }
+            Err(_) => return Ok(false),
+        };
+        // A host refusal here has no effect: the donor is not one this load may take.
+        let Ok(mut prepared) = call.prepare(source, self.security, &held.load, &donor.model) else {
+            return Ok(false);
+        };
+        if let Err(refusal) = prepared.check_authenticated_owner() {
+            return Err(stop(self, refusal));
+        }
+        let outcome = prepared.dispatch().settle_with(Ok::<_, LoadStop>);
+        match outcome? {
+            Ok(()) => {
+                steps.push(GraphStep::Share);
+                Ok(true)
+            }
+            Err(refusal) if is_invalid(&refusal) => Ok(false),
+            Err(refusal) => Err(stop(self, refusal)),
+        }
+    }
+
+    /// Aborts the in-flight load. On success its handles are gone and its charge is refunded; on
+    /// failure both stay held by the session, for [`Self::retry_abort`] (contract §10, review L-8):
+    /// the backend may still hold the memory, so nothing is refunded.
+    fn abort_in_flight<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+    ) -> Option<GraphSessionRefusal> {
+        self.in_flight.as_ref()?;
+        let failed = |refusal| GraphSessionRefusal::Plugin {
+            step: GraphStep::Release,
+            refusal,
+        };
+        let port = self.port;
+        let abort = (|| {
+            let held = self
+                .in_flight
+                .as_ref()
+                .ok_or(GraphSessionRefusal::Request("held load"))?;
+            let call = port
+                .try_begin_call(ModelOperation::AbortModelLoad)
+                .map_err(failed)?;
+            let ModelCall::AbortModelLoad(call) = call else {
+                return Err(GraphSessionRefusal::Request("abort operation"));
+            };
+            let mut prepared = call
+                .prepare(source, self.security, &held.load, &held.workspace)
+                .map_err(failed)?;
+            prepared.check_authenticated_owner().map_err(failed)?;
+            prepared.dispatch().settle_with(|answer| {
+                answer.map_err(failed)?;
+                if let Some(held) = self.in_flight.take()
+                    && let Some(charge) = held.charge
+                {
+                    self.charges
+                        .refund(charge)
+                        .map_err(|_| GraphSessionRefusal::Request("a charge of another account"))?;
+                }
+                Ok(())
+            })
+        })();
+        abort.err()
+    }
+
+    /// Retries the abort of a stopped load that still holds its handles (its first abort failed,
+    /// or a panic stopped it). On success the backend's reservation is released, the host charge
+    /// refunded, and the failure holds no load any more.
+    ///
+    /// # Errors
+    /// The abort's refusal; the failure keeps the handles and the charge for another retry.
+    pub fn retry_abort<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        failure: &mut GraphLoadFailure<'_, 't>,
+    ) -> Result<(), GraphSessionRefusal> {
+        let Some(held) = failure.held.take() else {
+            return Ok(());
+        };
+        self.in_flight = Some(held);
+        match self.abort_in_flight(source) {
+            None => Ok(()),
+            Some(refusal) => {
+                failure.held = self.in_flight.take();
+                Err(refusal)
+            }
+        }
+    }
+
+    /// The test hook that panics at a step, for the custody controls. Absent from a build without
+    /// the `fixture` feature.
+    #[cfg(feature = "fixture")]
+    pub fn panic_after(&mut self, step: Option<GraphStep>) {
+        self.panic_after = step;
+    }
+
+    #[cfg(feature = "fixture")]
+    fn hook(&self, step: GraphStep) {
+        if self.panic_after == Some(step) {
+            // The one deliberate unwind: the custody control needs a host step that panics.
+            #[allow(clippy::panic)]
+            {
+                panic!("the custody control's panic after {step:?}");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "fixture"))]
+    #[allow(clippy::unused_self)]
+    const fn hook(&self, _step: GraphStep) {}
+
+    fn write_weights<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        head: &OnnxGraphHead,
+        manifest: &ExecutionManifest,
+        weights: &[&[u8]],
+    ) -> Result<(), GraphSessionRefusal> {
+        if weights.len() != head.weight_count as usize || weights.len() != manifest.tensors.len() {
+            return Err(GraphSessionRefusal::Request("weight count"));
+        }
+        let leaves_per_write = (MAX_WRITE_BYTES / TREE_CHUNK_BYTES) as usize;
+        for (tensor, bytes) in manifest.tensors.iter().zip(weights) {
+            if bytes.len() as u64 != tensor.length {
+                return Err(GraphSessionRefusal::Request("weight length"));
+            }
+            for (index, piece) in bytes
+                .chunks(leaves_per_write * TREE_CHUNK_BYTES as usize)
+                .enumerate()
+            {
+                let offset =
+                    tensor.offset + (index as u64) * (leaves_per_write as u64) * TREE_CHUNK_BYTES;
+                let hash = write_tree_hash(piece.len() as u64, &chunk_leaves(piece))
+                    .map_err(|_| GraphSessionRefusal::Request("chunk hash"))?;
+                let failed = |refusal| GraphSessionRefusal::Plugin {
+                    step: GraphStep::Write,
+                    refusal,
+                };
+                let held = self
+                    .in_flight
+                    .as_ref()
+                    .ok_or(GraphSessionRefusal::Request("held load"))?;
+                let call = self
+                    .port
+                    .try_begin_call(ModelOperation::WriteModelChunk)
+                    .map_err(failed)?;
+                let ModelCall::WriteModelChunk(call) = call else {
+                    return Err(GraphSessionRefusal::Request("write operation"));
+                };
+                let mut prepared = call
+                    .prepare(
+                        source,
+                        self.security,
+                        &held.load,
+                        0,
+                        offset,
+                        piece,
+                        hash_repr(&hash)?,
+                    )
+                    .map_err(failed)?;
+                prepared.check_authenticated_owner().map_err(failed)?;
+                prepared
+                    .dispatch()
+                    .settle_with(|answer| answer.map_err(failed))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Admits `inputs` against the loaded ports and both bridge envelopes, before any tensor or
+    /// output storage exists (S4c2c D3): port position, dtype, rank, extents within their bounds,
+    /// shared symbols, exact payload lengths and output capacities. The port and length checks
+    /// allocate nothing; the envelope check builds the existing per-request size list (one `u64`
+    /// per port).
+    ///
+    /// # Errors
+    /// The first mismatch, as `Request`, or the envelope's refusal.
+    pub fn admit_inputs(
+        graph: &LoadedGraph,
+        inputs: &[FrameTensor<'_>],
+    ) -> Result<RunGraphSizes, GraphSessionRefusal> {
+        if inputs.len() != graph.inputs.len() {
+            return Err(GraphSessionRefusal::Request("input count"));
+        }
+        let mut symbols = [None; 32 * 8];
+        let mut used = 0;
+        for (index, (port, tensor)) in graph.inputs.iter().zip(inputs).enumerate() {
+            let rank = port.rank as usize;
+            if tensor.port as usize != index {
+                return Err(GraphSessionRefusal::Request("input position"));
+            }
+            if tensor.dtype != port.dtype || tensor.rank as usize != rank {
+                return Err(GraphSessionRefusal::Request("input port"));
+            }
+            let dims = tensor
+                .shape
+                .get(..rank)
+                .ok_or(GraphSessionRefusal::Request("input port"))?;
+            let width = onnx_graph_dtype_width(port.dtype)
+                .ok_or(GraphSessionRefusal::Request("input dtype"))?;
+            let length = dims
+                .iter()
+                .enumerate()
+                .try_fold(width, |bytes, (index, extent)| {
+                    let minimum = port
+                        .min
+                        .get(index)
+                        .ok_or(GraphSessionRefusal::Request("input port"))?;
+                    let maximum = port
+                        .max
+                        .get(index)
+                        .ok_or(GraphSessionRefusal::Request("input port"))?;
+                    if !(minimum..=maximum).contains(&extent) {
+                        return Err(GraphSessionRefusal::Request("input extent"));
+                    }
+                    let symbol = *port
+                        .symbol
+                        .get(index)
+                        .ok_or(GraphSessionRefusal::Request("input port"))?;
+                    if symbol != 0 {
+                        if let Some((_, expected)) = symbols
+                            .get(..used)
+                            .ok_or(GraphSessionRefusal::Request("input symbols"))?
+                            .iter()
+                            .flatten()
+                            .find(|(id, _)| *id == symbol)
+                        {
+                            if expected != extent {
+                                return Err(GraphSessionRefusal::Request("input symbol"));
+                            }
+                        } else {
+                            let entry = symbols
+                                .get_mut(used)
+                                .ok_or(GraphSessionRefusal::Request("input symbols"))?;
+                            *entry = Some((symbol, *extent));
+                            used += 1;
+                        }
+                    }
+                    bytes
+                        .checked_mul(*extent)
+                        .ok_or(GraphSessionRefusal::Request("input length"))
+                })?;
+            if tensor.bytes.len() as u64 != length {
+                return Err(GraphSessionRefusal::Request("input length"));
+            }
+        }
+        let capacities: Vec<u64> = graph
+            .outputs
+            .iter()
+            .map(|port| {
+                let width = onnx_graph_dtype_width(port.dtype)
+                    .ok_or(GraphSessionRefusal::Request("output dtype"))?;
+                port.max
+                    .iter()
+                    .take(port.rank as usize)
+                    .try_fold(width, |bytes, extent| bytes.checked_mul(*extent))
+                    .filter(|bytes| usize::try_from(*bytes).is_ok())
+                    .ok_or(GraphSessionRefusal::Request("output capacity"))
+            })
+            .collect::<Result<_, _>>()?;
+        let sizes = RunGraphSizes {
+            inputs: inputs
+                .iter()
+                .map(|tensor| tensor.bytes.len() as u64)
+                .collect(),
+            capacities,
+        };
+        admit_graph_transport(std::slice::from_ref(&sizes), GroupFunction::RunGraph).map_err(
+            |refusal| GraphSessionRefusal::Plugin {
+                step: GraphStep::Run,
+                refusal,
+            },
+        )?;
+        Ok(sizes)
+    }
+
+    /// Runs one request on `slot` (contract §10 step 3): inputs in port order, borrowed (S4c2c
+    /// D3); outputs sized at their ports' max bounds, the answered shapes read back.
+    ///
+    /// An input whose bytes already start on an 8-byte boundary is lent to the plugin as it is;
+    /// only a misaligned one is copied into aligned storage. A canonical frame's payloads are
+    /// 8-aligned relative to its body, so an 8-aligned body is run with zero input copies.
+    ///
+    /// **Funded before it is allocated** (ADR-0047 §4, S4d): once the frame fits the ports, the
+    /// run reserves [`run_transient_bytes`] from the device's account — the aligned copies, the
+    /// output storage at the ports' maxima, the answer's copies at those maxima and the per-tensor
+    /// bookkeeping — before it allocates any of them or begins the call. After the plugin settles,
+    /// the staging is dropped and the reservation shrinks to the answer's own bytes
+    /// ([`answer_transient_bytes`]); the [`GraphRun`] carries it, and it is given back when the
+    /// answer is dropped. A run that does not fit is `HostTier`, before any effect.
+    ///
+    /// # Errors
+    /// A request that does not match the ports, a reservation that does not fit, or the plugin's
+    /// refusal.
+    pub fn run<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        slot: u32,
+        inputs: &[FrameTensor<'_>],
+    ) -> Result<GraphRun, GraphSessionRefusal> {
+        self.run_on(source, graph, slot, inputs, None)
+    }
+
+    /// [`Self::run`] on a received body (S4d E4): when `body` is the reservation that funds the
+    /// frame the inputs borrow from, the run's demand is reserved by **growing** it
+    /// ([`TransientCharge::grow`]) in one locked step, so the body is its base and the account
+    /// classifies a refusal over the whole request; the body's bytes are never in the run's demand.
+    /// `None` reserves the run alone, as [`Self::run`] does.
+    ///
+    /// # Errors
+    /// As [`Self::run`]; a body reserved from another account is `Request` before any effect.
+    pub fn run_on<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        slot: u32,
+        inputs: &[FrameTensor<'_>],
+        body: Option<&TransientCharge>,
+    ) -> Result<GraphRun, GraphSessionRefusal> {
+        let mut runs = self.run_many_on(source, graph, slot, &[(inputs, body)])?;
+        runs.pop()
+            .ok_or(GraphSessionRefusal::Request("answered count"))
+    }
+
+    /// **Several requests of one graph in one `run_graph` call** (ADR-0047, G2): each request is
+    /// admitted against the ports and funded on its own (`body` as in [`Self::run_on`]), the call
+    /// carries all of them on `slot`, and each answer is cut to the extents and bytes its own
+    /// `OK` wrote. The plugin runs the requests as it runs them one at a time, so an answer is
+    /// the one the request has alone. At most [`LoadedGraph::max_requests`] requests.
+    ///
+    /// # Errors
+    /// As [`Self::run`]; any request's refusal refuses the call before any effect, and a plugin
+    /// refusal is the call's.
+    pub fn run_many_on<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        slot: u32,
+        batch: &[(&[FrameTensor<'_>], Option<&TransientCharge>)],
+    ) -> Result<Vec<GraphRun>, GraphSessionRefusal> {
+        let failed = |refusal| GraphSessionRefusal::Plugin {
+            step: GraphStep::Run,
+            refusal,
+        };
+        let started = std::time::Instant::now();
+        if slot >= graph.seats
+            || graph.workspace_released
+            || batch.is_empty()
+            || batch.len() > graph.max_requests as usize
+        {
+            return Err(GraphSessionRefusal::Request("slot"));
+        }
+        let sizes: Vec<RunGraphSizes> = batch
+            .iter()
+            .map(|(inputs, _)| Self::admit_inputs(graph, inputs))
+            .collect::<Result<_, _>>()?;
+        admit_graph_transport(&sizes, GroupFunction::RunGraph).map_err(failed)?;
+        let mut fundings = Vec::with_capacity(batch.len());
+        for ((inputs, body), sizes) in batch.iter().zip(&sizes) {
+            let demand = run_transient_bytes(self.execution.hosting(), inputs, sizes)
+                .ok_or(GraphSessionRefusal::Request("run demand overflows"))?;
+            let funding = match body {
+                Some(body) if !body.is_of(&self.charges) => {
+                    return Err(GraphSessionRefusal::Request(
+                        "a body funded by another account",
+                    ));
+                }
+                Some(body) => body.grow(demand),
+                None => self.charges.reserve_transient(demand),
+            }
+            .map_err(GraphSessionRefusal::account)?;
+            fundings.push(funding);
+        }
+        let call = self
+            .port
+            .try_begin_call(ModelOperation::RunGraph)
+            .map_err(failed)?;
+        let ModelCall::RunGraph(call) = call else {
+            return Err(GraphSessionRefusal::Request("run operation"));
+        };
+        let mut prepared = call
+            .prepare(source, self.security, &graph.model, &graph.workspace, slot)
+            .map_err(failed)?;
+        prepared.check_authenticated_owner().map_err(failed)?;
+        let copies: Vec<Vec<Option<Aligned>>> = batch
+            .iter()
+            .map(|(inputs, _)| {
+                inputs
+                    .iter()
+                    .map(|tensor| {
+                        (tensor.bytes.as_ptr().align_offset(8) != 0)
+                            .then(|| Aligned::of(tensor.bytes))
+                    })
+                    .collect()
+            })
+            .collect();
+        let alignment_copies: Vec<usize> = copies
+            .iter()
+            .map(|copies| copies.iter().flatten().count())
+            .collect();
+        let mut output_storage: Vec<Vec<Aligned>> = sizes
+            .iter()
+            .map(|sizes| {
+                sizes
+                    .capacities
+                    .iter()
+                    .map(|capacity| Aligned::zeroed(*capacity as usize))
+                    .collect()
+            })
+            .collect();
+        let tensors: Vec<Vec<GraphTensor<'_>>> = batch
+            .iter()
+            .zip(&copies)
+            .map(|((inputs, _), copies)| {
+                inputs
+                    .iter()
+                    .zip(copies)
+                    .map(|(tensor, copy)| GraphTensor {
+                        port: tensor.port,
+                        dtype: tensor.dtype,
+                        rank: tensor.rank,
+                        shape: tensor.shape,
+                        bytes: copy.as_ref().map_or(tensor.bytes, Aligned::bytes),
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut outputs: Vec<Vec<GraphOutput<'_>>> = output_storage
+            .iter_mut()
+            .map(|storage| {
+                graph
+                    .outputs
+                    .iter()
+                    .zip(storage.iter_mut())
+                    .enumerate()
+                    .map(|(port, (row, storage))| GraphOutput {
+                        port: port as u32,
+                        dtype: row.dtype,
+                        bytes: storage.bytes_mut(),
+                        rank: 0,
+                        shape: [0; 8],
+                        written: 0,
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut requests: Vec<GraphRequest<'_, '_>> = tensors
+            .iter()
+            .zip(outputs.iter_mut())
+            .map(|(inputs, outputs)| GraphRequest { inputs, outputs })
+            .collect();
+        let count = batch.len();
+        let answered = prepared.dispatch(&mut requests).settle_with(|answer| {
+            if answer.map_err(failed)? as usize != count {
+                return Err(GraphSessionRefusal::Request("answered count"));
+            }
+            Ok(())
+        });
+        drop(requests);
+        answered?;
+        let mut answered = Vec::with_capacity(count);
+        for outputs in &outputs {
+            let mut rows = Vec::with_capacity(outputs.len());
+            for output in outputs {
+                let written = usize::try_from(output.written)
+                    .map_err(|_| GraphSessionRefusal::Request("written"))?;
+                if written > output.bytes.len() {
+                    return Err(GraphSessionRefusal::Request("written"));
+                }
+                let dims: Vec<u64> = output
+                    .shape
+                    .iter()
+                    .take(output.rank as usize)
+                    .copied()
+                    .collect();
+                rows.push((output.dtype, dims, written));
+            }
+            answered.push(rows);
+        }
+        // The staging goes first; only then is its reservation given back (refunds follow the
+        // real owner's drop). `requests` held only borrows and had no drop of its own.
+        drop(outputs);
+        drop(tensors);
+        drop(copies);
+        drop(sizes);
+        let wall = started.elapsed();
+        Ok(answered
+            .into_iter()
+            .zip(output_storage)
+            .zip(alignment_copies)
+            .zip(fundings)
+            .map(|(((rows, storage), alignment_copies), mut funding)| {
+                let answers: Vec<HostTensor> = rows
+                    .into_iter()
+                    .zip(storage)
+                    .map(|((dtype, dims, written), storage)| HostTensor {
+                        dtype,
+                        dims,
+                        bytes: storage.into_bytes(written),
+                    })
+                    .collect();
+                funding.shrink_to(answer_transient_bytes(&answers));
+                GraphRun {
+                    outputs: answers,
+                    alignment_copies,
+                    run_wall: wall,
+                    funding,
+                }
+            })
+            .collect())
+    }
+
+    /// Releases a graph's workspace and model, then refunds its charge.
+    ///
+    /// # Errors
+    /// The plugin's refusal (a `BUSY` while a run holds a slot is returned as it is, not retried:
+    /// retrying is the caller's policy, ADR-0023). The graph is handed back with the refusal.
+    pub fn release<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        mut graph: LoadedGraph,
+    ) -> Result<(), (Box<LoadedGraph>, GraphSessionRefusal)> {
+        let failed = |refusal| GraphSessionRefusal::Plugin {
+            step: GraphStep::Release,
+            refusal,
+        };
+        let release = (|| {
+            if !graph.workspace_released {
+                let call = self
+                    .port
+                    .try_begin_call(ModelOperation::ReleaseWorkspace)
+                    .map_err(failed)?;
+                let ModelCall::ReleaseWorkspace(call) = call else {
+                    return Err(GraphSessionRefusal::Request("workspace release operation"));
+                };
+                let mut prepared = call
+                    .prepare(source, self.security, &graph.workspace)
+                    .map_err(failed)?;
+                prepared.check_authenticated_owner().map_err(failed)?;
+                prepared.dispatch().settle_with(|answer| {
+                    answer.map_err(failed)?;
+                    graph.workspace_released = true;
+                    Ok(())
+                })?;
+            }
+            let call = self
+                .port
+                .try_begin_call(ModelOperation::ReleaseModel)
+                .map_err(failed)?;
+            let ModelCall::ReleaseModel(call) = call else {
+                return Err(GraphSessionRefusal::Request("model release operation"));
+            };
+            let mut prepared = call
+                .prepare(source, self.security, &graph.model)
+                .map_err(failed)?;
+            prepared.check_authenticated_owner().map_err(failed)?;
+            prepared.dispatch().settle_with(|answer| {
+                answer.map_err(failed)?;
+                if let Some(charge) = graph.charge.take() {
+                    self.charges
+                        .refund(charge)
+                        .map_err(|_| GraphSessionRefusal::Request("a charge of another account"))?;
+                }
+                Ok(())
+            })
+        })();
+        release.map_err(|cause| (Box::new(graph), cause))
+    }
+}
+
+/// The fixed run-input view of one frame: at most `MAX_TENSORS` borrowed tensors, no allocation.
+fn frame_inputs<'f>(frame: &TensorFrame<'f>) -> ([FrameTensor<'f>; MAX_TENSORS], usize) {
+    const NONE: FrameTensor<'static> = FrameTensor {
+        port: 0,
+        dtype: 0,
+        rank: 0,
+        shape: [0; 8],
+        bytes: &[],
+    };
+    let mut inputs = [NONE; MAX_TENSORS];
+    let mut count = 0;
+    for (slot, tensor) in inputs.iter_mut().zip(frame.tensors()) {
+        *slot = *tensor;
+        count += 1;
+    }
+    (inputs, count)
+}
+
+/// Whether a capability blob's predicate mask declares `tensor-graph` and `shared-graph-weights`
+/// (ABI 39): the group is present only over both.
+const fn sharing_declared(predicates: u64) -> bool {
+    use tenta_device::plugin::groups::CapabilityPredicate;
+    crate::execute::declares_predicate(predicates, CapabilityPredicate::TensorGraph)
+        && crate::execute::declares_predicate(predicates, CapabilityPredicate::SharedGraphWeights)
+}
+
+/// The hash of the manifest's span ordinal zero, the span root hash `share_graph_weights`
+/// compares (the weights span every graph load declares).
+fn span_root_of(manifest: &ExecutionManifest) -> Option<ContentHash> {
+    manifest
+        .spans
+        .iter()
+        .find(|span| span.ordinal == 0)
+        .map(|span| span.hash.clone())
+}
+
+/// Whether a plugin refusal is the status `INVALID`, as it came in either hosting mode: the
+/// plugin's by-name refusals of `share_graph_weights` (`weights-differ`, `weights-after-write`, ...),
+/// which leave the load as it was.
+const fn is_invalid(refusal: &PluginRefusal) -> bool {
+    matches!(
+        refusal,
+        PluginRefusal::PluginRefused {
+            status: Status::INVALID,
+            ..
+        } | PluginRefusal::Bridged {
+            status: Status::INVALID,
+            ..
+        }
+    )
+}
+
+/// Whether a plugin refusal is the status `BUSY`, as it came in either hosting mode.
+const fn is_busy(refusal: &PluginRefusal) -> bool {
+    matches!(
+        refusal,
+        PluginRefusal::PluginRefused {
+            status: Status::BUSY,
+            ..
+        } | PluginRefusal::Bridged {
+            status: Status::BUSY,
+            ..
+        }
+    )
+}
+
+/// **One loaded graph served behind `ServingEntry`** (ADR-0047 §3, S4c2c D1): the typed session,
+/// the sealed graph, the original source registration it runs under, the catalog identity and
+/// owner it is served as, its pins (D2) and its workspace seats (D5). It is the one
+/// [`GraphModel`] implementation; the entry sees none of its parts.
+pub struct ServedGraph<'t, 's, B> {
+    session: GraphSession<'t>,
+    graph: LoadedGraph,
+    source: &'s SourceOperationLoan<B>,
+    model: String,
+    owner: TenantId,
+    pins: GraphPinnedVersions,
+    seats: Arc<GraphSeats>,
+    /// [`GraphModel::frame_bound`], from the loaded input ports and the served name.
+    frame_bound: u64,
+}
+
+impl<'t, 's, B> ServedGraph<'t, 's, B> {
+    /// Serves `graph`, loaded by `session` under `source`, as the catalog's `model` owned by
+    /// `owner`, with the deployment's declared processor and configuration identities.
+    #[must_use]
+    pub fn new(
+        session: GraphSession<'t>,
+        graph: LoadedGraph,
+        source: &'s SourceOperationLoan<B>,
+        model: &str,
+        owner: TenantId,
+        processors: ContentHash,
+        configuration: ContentHash,
+    ) -> Self {
+        let pins = GraphPinnedVersions::from_loaded(&graph, processors, configuration);
+        let seats = GraphSeats::new(graph.seats);
+        // A graph whose largest frame cannot be named (an overflowing port) admits no body; its
+        // frames would be refused by the port admission anyway.
+        let frame_bound = frame_body_bound(model.len(), &graph.inputs)
+            .map_or(0, |bound| bound.min(ONNX_GRAPH_TRANSPORT_BOUND));
+        Self {
+            session,
+            graph,
+            source,
+            model: model.to_owned(),
+            owner,
+            pins,
+            seats,
+            frame_bound,
+        }
+    }
+
+    /// The loaded graph.
+    #[must_use]
+    pub const fn graph(&self) -> &LoadedGraph {
+        &self.graph
+    }
+
+    /// The graph's workspace seats.
+    #[must_use]
+    pub const fn seats(&self) -> &Arc<GraphSeats> {
+        &self.seats
+    }
+
+    /// The session and the graph back, for their release through the same source.
+    #[must_use]
+    pub fn into_parts(self) -> (GraphSession<'t>, LoadedGraph) {
+        (self.session, self.graph)
+    }
+}
+
+/// **What a graph deployment declares around its graph, as the two pins its catalog entry and its
+/// served graph carry** (S4c2a D2; S4d E6, E8): the processor chain and the deployment's
+/// configuration, each the SHA-256 of its canonical declaration text under its own schema. A
+/// raw-tensor deployment declares no processor; a processor profile's deployment words (E8's
+/// `pixel_format`) are part of the configuration text, so a changed declaration is a changed pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphDeclaration {
+    processors: ContentHash,
+    configuration: ContentHash,
+}
+
+impl GraphDeclaration {
+    /// The pins of `processors` and `configuration`, the canonical declaration texts.
+    ///
+    /// # Errors
+    /// A schema identifier the content-hash vocabulary refuses (not reachable for these names).
+    pub fn declared(processors: &str, configuration: &str) -> ServingResult<Self> {
+        let pin = |schema: &str, text: &str| {
+            use sha2::Digest as _;
+            let schema = SchemaId::new(schema, 1).map_err(|_| ServingRefusal::GraphRunFault {
+                subject: "a graph declaration schema",
+            })?;
+            Ok::<_, ServingRefusal>(ContentHash::new(
+                schema,
+                sha2::Sha256::digest(text.as_bytes()).into(),
+            ))
+        };
+        Ok(Self {
+            processors: pin("graph-processor-declaration", processors)?,
+            configuration: pin("graph-deployment-configuration", configuration)?,
+        })
+    }
+
+    /// The processor chain's pin.
+    #[must_use]
+    pub const fn processors(&self) -> &ContentHash {
+        &self.processors
+    }
+
+    /// The deployment configuration's pin.
+    #[must_use]
+    pub const fn configuration(&self) -> &ContentHash {
+        &self.configuration
+    }
+}
+
+/// Maps a session refusal of an admitted run onto the entry's typed causes, keeping the plugin's
+/// own refusal. An ordinary `BUSY` (the session not terminally fenced, ADR-0023) is retryable.
+fn run_refusal(cause: GraphSessionRefusal, terminal: bool) -> ServingRefusal {
+    match cause {
+        GraphSessionRefusal::Plugin { refusal, .. } if is_busy(&refusal) && !terminal => {
+            ServingRefusal::GraphBusy(refusal)
+        }
+        GraphSessionRefusal::Plugin { refusal, .. } => ServingRefusal::GraphRunRefused(refusal),
+        // After admission the frame already fitted the ports: a `Request` here is the host's or
+        // the plugin's protocol fault (slot, run operation, answered count, written length), not
+        // the client's frame. It is a 500-class fault and the request stays counted.
+        GraphSessionRefusal::Request(subject) => ServingRefusal::GraphRunFault { subject },
+        // The run's transient did not fit beside what the account holds and reserves now: it
+        // clears when another run or load gives its reservation back, and nothing was allocated.
+        // A demand that would not fit even then is never told to retry (S4d review finding 1);
+        // the load-time headroom makes it unreachable for an admitted graph.
+        GraphSessionRefusal::HostTier(refusal) if refusal.exceeds_room() => {
+            ServingRefusal::GraphRunFault {
+                subject: "the run exceeds the graph account",
+            }
+        }
+        GraphSessionRefusal::HostTier(refusal) => ServingRefusal::GraphMemoryBusy(refusal),
+        // A closed account is the host's fault, never retryable (S4d round 3, F4).
+        GraphSessionRefusal::AccountFaulted(fault) => ServingRefusal::GraphAccountFaulted(fault),
+        // Load-time causes; `run` raises none of them. Named rather than wildcarded, and never
+        // told to a client as its own fault.
+        GraphSessionRefusal::Prepare(_)
+        | GraphSessionRefusal::Build(_)
+        | GraphSessionRefusal::Head(_)
+        | GraphSessionRefusal::NoRealization { .. }
+        | GraphSessionRefusal::Charge(_)
+        | GraphSessionRefusal::Encoding { .. }
+        | GraphSessionRefusal::Profile(_)
+        | GraphSessionRefusal::Admission(_)
+        | GraphSessionRefusal::Panicked { .. } => ServingRefusal::GraphModelMismatch {
+            subject: "a load-time cause answered by a run",
+        },
+    }
+}
+
+impl<B> GraphModel for ServedGraph<'_, '_, B> {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn owner(&self) -> TenantId {
+        self.owner
+    }
+
+    fn current_versions(&self) -> &GraphPinnedVersions {
+        &self.pins
+    }
+
+    fn admit_inputs(&self, frame: &TensorFrame<'_>) -> ServingResult<()> {
+        let (inputs, count) = frame_inputs(frame);
+        let inputs = inputs.get(..count).unwrap_or_default();
+        match GraphSession::admit_inputs(&self.graph, inputs) {
+            Ok(_) => Ok(()),
+            Err(GraphSessionRefusal::Request(subject)) => {
+                Err(ServingRefusal::GraphRequest { subject })
+            }
+            Err(GraphSessionRefusal::Plugin { .. }) => Err(ServingRefusal::GraphRequest {
+                subject: "transport envelope",
+            }),
+            Err(other) => Err(run_refusal(other, false)),
+        }
+    }
+
+    fn lease_seat(&mut self) -> ServingResult<GraphSeatLease> {
+        self.seats.lease().ok_or(ServingRefusal::GraphSeatsBusy {
+            seats: self.graph.seats,
+        })
+    }
+
+    fn profile(&self) -> Option<&'static Profile> {
+        self.graph.profile
+    }
+
+    fn ctc_pick_recognizer(&self) -> bool {
+        let declared = GraphDeclaration::pick_recognizer(1, 1)
+            .is_ok_and(|declared| declared.processors() == self.pins.processors());
+        declared && pick_outputs(&self.graph.outputs)
+    }
+
+    fn frame_bound(&self) -> u64 {
+        self.frame_bound
+    }
+
+    fn run(
+        &mut self,
+        seat: &GraphSeatLease,
+        frame: &TensorFrame<'_>,
+        body: Option<&TransientCharge>,
+    ) -> ServingResult<GraphRun> {
+        let mut runs = self.run_many(seat, std::slice::from_ref(frame), &[body])?;
+        runs.pop().ok_or(ServingRefusal::GraphRunFault {
+            subject: "an empty answer",
+        })
+    }
+
+    fn run_width(&self) -> usize {
+        self.graph.max_requests as usize
+    }
+
+    fn run_many(
+        &mut self,
+        seat: &GraphSeatLease,
+        frames: &[TensorFrame<'_>],
+        bodies: &[Option<&TransientCharge>],
+    ) -> ServingResult<Vec<GraphRun>> {
+        if !seat.issued_by(&self.seats) {
+            return Err(ServingRefusal::GraphRunFault {
+                subject: "a seat of another graph",
+            });
+        }
+        let views: Vec<([FrameTensor<'_>; MAX_TENSORS], usize)> =
+            frames.iter().map(frame_inputs).collect();
+        let batch: Vec<(&[FrameTensor<'_>], Option<&TransientCharge>)> = views
+            .iter()
+            .zip(bodies)
+            .map(|((inputs, count), body)| (inputs.get(..*count).unwrap_or_default(), *body))
+            .collect();
+        let current = self.source.current().map_err(ServingRefusal::GraphSource)?;
+        self.session
+            .run_many_on(&current, &self.graph, seat.slot(), &batch)
+            .map_err(|cause| run_refusal(cause, self.session.execution.terminally_fenced()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::Aligned;
+    use super::{GraphSessionRefusal, GraphStep, is_invalid, run_refusal, sharing_declared};
+    use crate::error::ServingRefusal;
+    use tenta_device::plugin::Status;
+    use tenta_device::plugin::error::{PluginRefusal, RefusalCode};
+    use tenta_device::plugin::groups::GroupFunction;
+
+    fn plugin(refusal: PluginRefusal) -> GraphSessionRefusal {
+        GraphSessionRefusal::Plugin {
+            step: GraphStep::Run,
+            refusal,
+        }
+    }
+
+    /// **An output's storage becomes its answer without a copy when the window starts the allocation, and by a copy when it does not; either way
+    /// the answer is the first `written` bytes of the window and no more.**
+    ///
+    /// **Mutation.** Return the whole window, return the allocation past the window's start, or lose the shrink: a case below differs.
+    #[test]
+    #[cfg(unix)]
+    fn an_outputs_storage_becomes_its_answer_bytes() {
+        let mut storage = Aligned::zeroed(64);
+        for (at, byte) in storage.bytes_mut().iter_mut().enumerate() {
+            *byte = at as u8 + 1;
+        }
+        let from = storage.storage.as_ptr();
+        let want: Vec<u8> = (1..=40).collect();
+        let aligned = storage.storage.as_ptr().align_offset(8) == 0;
+        let answer = storage.into_bytes(40);
+        assert_eq!(answer, want);
+        assert!(
+            answer.capacity() <= 48,
+            "the allocation is trimmed to the answer"
+        );
+        if aligned {
+            assert_eq!(
+                answer.as_ptr(),
+                from,
+                "no copy when the window starts the allocation"
+            );
+        }
+        let shifted = Aligned {
+            storage: (0..72).collect(),
+            offset: 3,
+            len: 64,
+        };
+        let answer = shifted.into_bytes(10);
+        assert_eq!(answer, (3..13).collect::<Vec<u8>>());
+        assert_eq!(Aligned::zeroed(16).into_bytes(0), Vec::<u8>::new());
+    }
+
+    /// YuNet's pinned staging (one seat) plus its geometry blocks: the host part without a queue.
+    const YUNET_HOST_PART: u64 = 5_476_800;
+    /// The AMD queue's host bytes: 8 MiB ring, 4 KiB descriptor, 4 KiB signal.
+    const AMD_QUEUE: u64 = (8 << 20) + 8192;
+
+    fn yunet_program() -> tenta_schedule::graph::GraphProgram {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../reference/tests/fixtures/s3-onnx/heads/yunet.bin"
+        ))
+        .expect("the YuNet head");
+        let (descriptor, _) = super::profile().expect("profile");
+        let (head, _) =
+            super::decode_onnx_graph_head(&bytes, &descriptor, &super::OnnxGraphParseLimits::FIXED)
+                .expect("a decoded head");
+        tenta_schedule::graph::admit(1, &head, &tenta_schedule::graph::GPU_F32_REALIZATIONS, 1)
+            .expect("an admitted program")
+    }
+
+    /// **A graph family loads with its table's seats and call width, cut to what the admission
+    /// allows** (G1): NVIDIA takes the measured table (recognition 8, detection 2, YOLOX and YuNet
+    /// 4); the CPU, AMD and Apple GPU keep one seat and widen only the recognition call; a file no
+    /// family lists keeps one of each. The table is an upper bound: a request for more seats than
+    /// `GRAPH_WORK_CAP / work_per_request` is cut to that figure, a request for one is left alone,
+    /// and a head the shared admission does not plan keeps what was asked.
+    ///
+    /// **Mutation.** Take the table for every backend, drop the cut, or cut a (1, 1) load: a figure
+    /// below changes.
+    #[test]
+    fn a_family_loads_with_its_table_cut_to_what_the_admission_allows() {
+        use tenta_tensor_processors::{PPOCR_DET, PPOCR_REC_PICK_SOURCE, YOLOX, YUNET};
+        let nvidia = super::NVIDIA_REALIZATION_ID;
+        assert_eq!(
+            super::family_of_digest(&PPOCR_REC_PICK_SOURCE, nvidia),
+            (8, 8)
+        );
+        assert_eq!(
+            super::family_of_digest(&PPOCR_DET.fingerprints[0], nvidia),
+            (4, 4)
+        );
+        assert_eq!(
+            super::family_of_digest(&YOLOX.fingerprints[0], nvidia),
+            (4, 4)
+        );
+        assert_eq!(
+            super::family_of_digest(&YUNET.fingerprints[0], nvidia),
+            (4, 4)
+        );
+        assert_eq!(super::family_of_digest(&[7; 32], nvidia), (1, 1));
+        for other in [
+            super::CPU_REALIZATION_ID,
+            super::AMD_REALIZATION_ID,
+            super::APPLE_GPU_REALIZATION_ID,
+        ] {
+            assert_eq!(
+                super::family_of_digest(&PPOCR_REC_PICK_SOURCE, other),
+                (1, 8),
+                "{other}"
+            );
+            assert_eq!(
+                super::family_of_digest(&YUNET.fingerprints[0], other),
+                (1, 1),
+                "{other}"
+            );
+        }
+        // the cut, on the YuNet head
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../reference/tests/fixtures/s3-onnx/heads/yunet.bin"
+        ))
+        .expect("the YuNet head");
+        let (descriptor, _) = super::profile().expect("profile");
+        let (head, _) =
+            super::decode_onnx_graph_head(&bytes, &descriptor, &super::OnnxGraphParseLimits::FIXED)
+                .expect("a decoded head");
+        let work = yunet_program().work_per_request;
+        assert!(work > 0);
+        let most = u32::try_from(tenta_schedule::graph::GRAPH_WORK_CAP / work)
+            .unwrap_or(u32::MAX)
+            .max(1);
+        assert_eq!(
+            super::admitted_width(&head, 1, 1),
+            (1, 1),
+            "one is never touched"
+        );
+        assert_eq!(
+            super::admitted_width(&head, 4, 4),
+            (4.min(most), 4.min(most))
+        );
+        assert_eq!(
+            super::admitted_width(&head, u32::MAX, 2),
+            (most, 2.min(most)),
+            "the seats and the width are cut separately"
+        );
+        assert!(
+            u64::from(most) * work <= tenta_schedule::graph::GRAPH_WORK_CAP,
+            "the cut width keeps a call inside the bound"
+        );
+    }
+
+    /// **The queue's host bytes join the two-tier host formula by backend kind** (S6-AMD-2 PM
+    /// decision): an AMD load holds 8 MiB + 8 KiB more than the CPU or Apple figure, which stay at
+    /// the pinned staging and geometry; the reservation refunds whole on release, and a host
+    /// limit one byte under the AMD figure refuses by the host tier naming it.
+    ///
+    /// **Mutation.** Drop the constant, charge it to every backend, share it across envelopes or
+    /// stop sharing it on AMD: a figure below changes.
+    #[test]
+    fn an_amd_load_charges_its_queue_host_bytes_and_refunds_them() {
+        use crate::graph_charges::{GraphAccountLimits, GraphCharges, GraphTier};
+        use std::sync::Arc;
+        let program = yunet_program();
+        let amd = super::two_tier_host_bytes(&program, 1, "amd-gfx1201").expect("figure");
+        assert_eq!(amd, YUNET_HOST_PART + AMD_QUEUE);
+        for other in ["cpu", "apple-gpu"] {
+            assert_eq!(
+                super::two_tier_host_bytes(&program, 1, other),
+                Some(YUNET_HOST_PART),
+                "{other}"
+            );
+        }
+        let limited = |host| {
+            Arc::new(GraphCharges::of_limits(GraphAccountLimits {
+                host,
+                device: Some(1 << 40),
+            }))
+        };
+        // Held and refunded.
+        let charges = limited(amd);
+        let charge = charges.check_and_charge(amd, 0).expect("fits exactly");
+        assert_eq!(charges.charged(), amd);
+        assert!(charges.refund(charge).is_ok());
+        assert_eq!(charges.charged(), 0);
+        // **One queue per envelope** (ADR-0039 amendment of 2026-11-02): eleven AMD loads of one
+        // envelope, as the Supertonic voice makes, hold the queue once; a second envelope holds
+        // its own; the CPU and Apple GPU share nothing, so each of their loads keeps its figure.
+        let envelope = |tenant| super::SecurityEnvelope {
+            security_context: 7,
+            tenant,
+        };
+        assert_eq!(super::shared_queue_of("cpu", envelope(1)), None);
+        assert_eq!(super::shared_queue_of("apple-gpu", envelope(1)), None);
+        let (key, queue) = super::shared_queue_of("amd-gfx1201", envelope(1)).expect("shared");
+        assert_eq!(queue, AMD_QUEUE);
+        let (other_key, _) = super::shared_queue_of("amd-gfx1201", envelope(2)).expect("shared");
+        assert_ne!(key, other_key);
+        let voice = limited(1 << 40);
+        let loads: Vec<_> = (0..11)
+            .map(|_| {
+                let mut charge = voice
+                    .reserve_transient(amd)
+                    .expect("pinned")
+                    .into_held(0, 0)
+                    .map_err(|(refusal, _)| refusal)
+                    .expect("fits");
+                assert!(voice.hold_queue(&mut charge, key, queue));
+                charge
+            })
+            .collect();
+        assert_eq!(voice.charged(), 11 * YUNET_HOST_PART + AMD_QUEUE);
+        assert_eq!(voice.transient(), 0);
+        let mut stranger = voice
+            .reserve_transient(amd)
+            .expect("pinned")
+            .into_held(0, 0)
+            .map_err(|(refusal, _)| refusal)
+            .expect("fits");
+        assert!(voice.hold_queue(&mut stranger, other_key, queue));
+        assert_eq!(voice.charged(), 12 * YUNET_HOST_PART + 2 * AMD_QUEUE);
+        assert!(voice.refund(stranger).is_ok());
+        for charge in loads {
+            assert!(voice.refund(charge).is_ok());
+        }
+        assert_eq!((voice.charged(), voice.fault()), (0, None));
+        // One byte short refuses by name; the CPU figure would have fit.
+        let short = limited(amd - 1);
+        let refusal = short
+            .reserve_transient(amd)
+            .map(drop)
+            .expect_err("too small");
+        assert_eq!(
+            (refusal.tier, refusal.demand, refusal.limit),
+            (GraphTier::Host, amd, amd - 1)
+        );
+        assert!(refusal.exceeds_room());
+        assert_eq!((short.charged(), short.transient()), (0, 0));
+        assert!(short.reserve_transient(YUNET_HOST_PART).is_ok());
+    }
+
+    /// **The worker pool is charged once, as held memory** (slice C): the charge is the
+    /// process-wide pool's held bytes, refunded whole; an account too small for them refuses, and
+    /// a second call finds the same pool (the same bytes, nothing new created).
+    ///
+    /// **Mutations.** Charge nothing, or charge it as a transient: the held figure differs.
+    #[test]
+    fn the_worker_pool_is_charged_once_as_held_memory() {
+        let account = crate::graph_charges::GraphCharges::new(1 << 40);
+        let (pool, charge) = super::charge_worker_pool(&account).expect("fits");
+        let held = pool.held_bytes() as u64;
+        assert!(pool.stats().workers >= 1 && held > 0, "{pool:?}");
+        assert_eq!(account.charged(), held);
+        assert_eq!(account.transient(), 0);
+        assert!(std::ptr::eq(pool, tenta_cpu_simd::WorkerPool::global()));
+        assert!(account.refund(charge).is_ok());
+        assert_eq!(account.charged(), 0);
+        let small = crate::graph_charges::GraphCharges::new(held - 1);
+        let refused = super::charge_worker_pool(&small).expect_err("does not fit");
+        assert!(refused.exceeds_room(), "{refused:?}");
+        assert_eq!(small.charged(), 0);
+    }
+
+    /// **The construction is funded per field and per materialized byte** (S4d construction
+    /// review, rounds 1–3), literally: every derived limit is in proportion to the pre-scanned
+    /// fields; the pre-scan counts the messages the reader reads and not the payload bytes that
+    /// merely parse; the materialized term is the bound of the scanned values; a 110 MB document
+    /// with the largest real structure fits a 1 GiB graph quota beside its own held weights, at
+    /// under a third of the measured envelope it replaces (`8 × document + 16 MiB`); nothing
+    /// overflows.
+    ///
+    /// **Mutation.** Drop the per-field or the materialized term, or let a derived limit drift
+    /// from its ratio: a literal below changes.
+    #[test]
+    fn the_construction_is_funded_per_field_and_per_materialized_byte() {
+        use super::{
+            construction_allowance, construction_bytes, construction_scan,
+            construction_transient_bytes,
+        };
+        let small = construction_allowance(1_000, 5_000);
+        assert_eq!(
+            (small.fields, small.head_bytes, small.materialized_bytes),
+            (1_000, 128_000 + 65_536, 5_000)
+        );
+        assert_eq!(
+            (
+                small.construction.objects,
+                small.construction.text_bytes,
+                small.construction.shape_slots,
+                small.construction.work
+            ),
+            (
+                4_000 + 4_096,
+                64_000 + 65_536,
+                2_000 + 4_096,
+                tenta_graph::ConstructionBudget::DEFAULT_LIMITS.work
+            )
+        );
+        assert_eq!(
+            construction_bytes(1_000, 5_000),
+            1_048_576 + 1_024_000 + 5_000
+        );
+        // The pre-scan counts the document's own fields: a one-field model; a graph holding a
+        // one-field node; an initializer whose four `raw_data` bytes read as two fields are one
+        // field and four raw bytes.
+        assert_eq!(construction_scan(&[0x08, 0x01]).fields, 1);
+        assert_eq!(
+            construction_scan(&[0x3a, 0x04, 0x0a, 0x02, 0x08, 0x01]).fields,
+            3
+        );
+        let raw = construction_scan(&[0x3a, 0x08, 0x2a, 0x06, 0x4a, 0x04, 0x08, 0x01, 0x10, 0x02]);
+        assert_eq!((raw.fields, raw.raw_bytes), (3, 4));
+        assert_eq!(
+            construction_transient_bytes(&[0x08, 0x01]),
+            1_048_576 + 1_024
+        );
+        assert_eq!(
+            construction_transient_bytes(&[
+                0x3a, 0x08, 0x2a, 0x06, 0x4a, 0x04, 0x08, 0x01, 0x10, 0x02
+            ]),
+            1_048_576 + 3 * 1_024 + 4
+        );
+        let document = 110_000_000_u64;
+        let fields = 62_614;
+        assert!(construction_bytes(fields, document) + document < 1 << 30);
+        assert!(8 * document + (16 << 20) > 3 * construction_bytes(fields, document));
+        assert_eq!(construction_bytes(u64::MAX, 0), u64::MAX);
+        assert_eq!(construction_allowance(u64::MAX, 0).head_bytes, u64::MAX);
+    }
+
+    /// A run's reservation refused by contention is retryable; one that could not fit even with
+    /// every transient given back is never told to retry (S4d review finding 1); a faulted
+    /// account's refusal is its own kind (round 3, F4).
+    ///
+    /// **Mutation.** Drop the `exceeds_room` arm: the permanent case answers 429. Map a faulted
+    /// account to `HostTier`: the closed case answers `GraphMemoryBusy`.
+    #[test]
+    fn only_contention_for_run_memory_is_retryable() {
+        use crate::graph_charges::HostTierRefusal;
+        let contended = HostTierRefusal {
+            demand: 10,
+            charged: 95,
+            held: 80,
+            limit: 100,
+            fault: None,
+            tier: crate::graph_charges::GraphTier::Host,
+        };
+        let permanent = HostTierRefusal {
+            demand: 21,
+            charged: 80,
+            held: 80,
+            limit: 100,
+            fault: None,
+            tier: crate::graph_charges::GraphTier::Host,
+        };
+        let busy = run_refusal(GraphSessionRefusal::HostTier(contended), false);
+        assert_eq!(busy, ServingRefusal::GraphMemoryBusy(contended));
+        assert_eq!(
+            (busy.http_status(), busy.retry_after_seconds()),
+            (429, Some(1))
+        );
+        let fault = run_refusal(GraphSessionRefusal::HostTier(permanent), false);
+        assert!(
+            matches!(fault, ServingRefusal::GraphRunFault { .. }),
+            "{fault:?}"
+        );
+        assert_eq!(
+            (fault.http_status(), fault.retry_after_seconds()),
+            (500, None)
+        );
+        // A faulted account's refusal is its own kind, at the session and at the entry (S4d
+        // round 3, F4): never a capacity refusal, never retryable.
+        let double = crate::graph_charges::AccountFault {
+            which: "transient",
+            figure: 20,
+            bytes: 25,
+        };
+        let closed = HostTierRefusal {
+            fault: Some(double),
+            ..contended
+        };
+        assert!(matches!(
+            GraphSessionRefusal::account(closed),
+            GraphSessionRefusal::AccountFaulted(fault) if fault == double
+        ));
+        assert!(matches!(
+            GraphSessionRefusal::account(contended),
+            GraphSessionRefusal::HostTier(refusal) if refusal == contended
+        ));
+        let refused = run_refusal(GraphSessionRefusal::account(closed), false);
+        assert_eq!(refused, ServingRefusal::GraphAccountFaulted(double));
+        assert_eq!(
+            (refused.http_status(), refused.retry_after_seconds()),
+            (500, None)
+        );
+    }
+
+    /// **The outputs of the pick recognizer are `int64` then `f32`, each `[batch, steps, 1]`**; swapped types, another rank, a last extent that is not 1, one output or
+    /// three are not.
+    ///
+    /// **Mutation.** Drop any one clause of `pick_outputs`: the case that clause refuses is accepted.
+    #[test]
+    fn the_pick_outputs_are_int64_then_f32_of_batch_steps_one() {
+        use super::{GRAPH_DTYPE_F32 as F32, GRAPH_DTYPE_I64 as I64, GraphPortRepr, pick_outputs};
+        let port = |dtype: u32, rank: u32, last: u64| {
+            let mut port = GraphPortRepr {
+                struct_size: std::mem::size_of::<GraphPortRepr>(),
+                role: 1,
+                pair: 0,
+                dtype,
+                rank,
+                min: [1; 8],
+                max: [160; 8],
+                symbol: [0; 8],
+                value_dependent: 0,
+                reserved: 0,
+            };
+            port.min[2] = last;
+            port.max[2] = last;
+            port
+        };
+        let (ids, values) = (port(I64, 3, 1), port(F32, 3, 1));
+        assert!(pick_outputs(&[ids, values]));
+        assert!(!pick_outputs(&[values, ids]), "swapped");
+        assert!(!pick_outputs(&[port(I64, 2, 1), values]), "rank of the ids");
+        assert!(!pick_outputs(&[ids, port(F32, 4, 1)]), "rank of the values");
+        assert!(
+            !pick_outputs(&[port(I64, 3, 2), values]),
+            "last extent of the ids"
+        );
+        assert!(
+            !pick_outputs(&[ids, port(F32, 3, 18385)]),
+            "last extent of the values (the softmax)"
+        );
+        assert!(
+            !pick_outputs(&[values]) && !pick_outputs(&[]),
+            "one output or none"
+        );
+        assert!(!pick_outputs(&[ids, values, values]), "three outputs");
+    }
+
+    /// **A file that is not the pinned recognizer is loaded as it was read, and is not the pick recognizer**: a different recognition export (here a
+    /// tiny model) comes back byte for byte with `picked` false, so its deployment is the raw one and `/v1/vision/ocr` refuses it by name.
+    ///
+    /// **Mutation.** Take the digest comparison out of `graph_file`: the stub is handed to `with_device_pick`, which refuses it, and the `expect` fails.
+    #[test]
+    fn a_file_that_is_not_the_pinned_recognizer_is_loaded_as_it_was_read() {
+        let export = vec![0x08, 0x06, 0x3a, 0x02, 0x0a, 0x00];
+        let (bytes, picked) = super::graph_file(export.clone()).expect("any other file");
+        assert_eq!((bytes, picked), (export, false));
+        assert_eq!(
+            super::pick_recognizer_symbols(),
+            [
+                ("DynamicDimension.0".to_owned(), 1),
+                ("DynamicDimension.1".to_owned(), 1280)
+            ]
+        );
+    }
+
+    /// The fixed per-tensor bound of a run's reservation covers the real layouts of every
+    /// per-tensor entry the run allocates (S4d).
+    #[test]
+    fn the_bookkeeping_bound_covers_every_per_tensor_entry() {
+        use super::{Aligned, HostTensor, RUN_BOOKKEEPING_PER_TENSOR};
+        use std::mem::size_of;
+        use tenta_device::plugin::graph::{GraphOutput, GraphTensor};
+        let input =
+            size_of::<u64>() + size_of::<Option<Aligned>>() + size_of::<GraphTensor<'static>>();
+        let output = size_of::<u64>()
+            + size_of::<Aligned>()
+            + size_of::<GraphOutput<'static>>()
+            + size_of::<HostTensor>()
+            + size_of::<[u64; 8]>();
+        assert!(input as u64 <= RUN_BOOKKEEPING_PER_TENSOR, "input {input}");
+        assert!(
+            output as u64 <= RUN_BOOKKEEPING_PER_TENSOR,
+            "output {output}"
+        );
+    }
+
+    /// The run's demand is the sum of its parts, and an overflowing one is `None`.
+    #[test]
+    fn a_run_demand_counts_copies_outputs_answers_and_bookkeeping() {
+        use super::{
+            RUN_BOOKKEEPING_PER_TENSOR, RunGraphSizes, run_graph_host_staging, run_transient_bytes,
+        };
+        use crate::tensor_frame::FrameTensor;
+        use tenta_device::plugin::hosting::HostingMode;
+        let buffer = [0_u8; 48];
+        let offset = buffer.as_ptr().align_offset(8);
+        let aligned = &buffer[offset..offset + 17];
+        let input = |bytes| FrameTensor {
+            port: 0,
+            dtype: 66,
+            rank: 1,
+            shape: [0; 8],
+            bytes,
+        };
+        let sizes = |inputs: &[u64], capacities: &[u64]| RunGraphSizes {
+            inputs: inputs.to_vec(),
+            capacities: capacities.to_vec(),
+        };
+        let here = HostingMode::InProcess;
+        // The adapter's own host bookkeeping, as `tenta-device` derives it from type sizes for
+        // one request of one input and two outputs (S4d E2 review): 720 B in both modes (the
+        // record clone, the ranges and the sizes), plus 656 B of lent descriptors, capacities
+        // and answers in process.
+        let adapter_in_process = 720 + 656;
+        let own = (2 * 100 + 8) + (2 * 4 + 8) + 3 * RUN_BOOKKEEPING_PER_TENSOR + adapter_in_process;
+        assert_eq!(
+            run_transient_bytes(here, &[input(&aligned[..16])], &sizes(&[16], &[100, 4])),
+            Some(own)
+        );
+        // Through a worker the bridge's staging joins it. Request: opcode, seat (72) and count
+        // (84), the request's two counts (16), the input's 84 descriptor bytes and its 16 bytes,
+        // two outputs of 16: 232. Reply at capacity: disposition, answered and count (20), the
+        // request's count (8), two outputs of 84 descriptor bytes and their 104 bytes: 300. The
+        // larger, plus the client's 64 B per request and 96 B per output: 556.
+        assert_eq!(
+            run_transient_bytes(
+                HostingMode::WorkerProcess,
+                &[input(&aligned[..16])],
+                &sizes(&[16], &[100, 4])
+            ),
+            Some(own - adapter_in_process + 720 + 556)
+        );
+        assert_eq!(
+            run_transient_bytes(here, &[input(&aligned[1..17])], &sizes(&[16], &[100])),
+            // One output: 2 ports, 2 ranges, sizes of 2 entries (480 + 48 + 64) and in process
+            // 152 + 104 + 200.
+            Some(
+                (16 + 8)
+                    + (2 * 100 + 8)
+                    + 2 * RUN_BOOKKEEPING_PER_TENSOR
+                    + (2 * 192 + 2 * 24 + 48 + 2 * 8)
+                    + (152 + 104 + 200)
+            ),
+            "a misaligned input adds its aligned copy"
+        );
+        assert_eq!(
+            run_transient_bytes(here, &[], &sizes(&[], &[u64::MAX / 2])),
+            None
+        );
+        // The worst run of an f32 `[4]` input and an f32 `[2]` output carries the same adapter
+        // bookkeeping: 2 ports, 2 ranges and the sizes (384 + 48 + 64) in both modes, and in
+        // process 152 + 104 + 200 more (S4d E2 review).
+        let port = |max: u64| tenta_device::plugin::repr::GraphPortRepr {
+            struct_size: std::mem::size_of::<tenta_device::plugin::repr::GraphPortRepr>(),
+            role: 0,
+            pair: 0,
+            dtype: 66,
+            rank: 1,
+            min: [max, 0, 0, 0, 0, 0, 0, 0],
+            max: [max, 0, 0, 0, 0, 0, 0, 0],
+            symbol: [0; 8],
+            value_dependent: 0,
+            reserved: 0,
+        };
+        // S4d E4: the worst request also holds its received frame, named with the longest name:
+        // a 288-byte prefix, one 88-byte descriptor and the 16-byte payload.
+        let body = 288 + 88 + 16;
+        assert_eq!(
+            super::frame_body_bound(super::MAX_FRAME_MODEL_NAME_BYTES, &[port(4)]),
+            Some(body)
+        );
+        assert_eq!(
+            super::frame_body_bound(5, &[port(4), port(3)]),
+            Some(32 + 8 + 2 * 88 + 16 + 16),
+            "a 25-byte head padded to 32, the count words, and a 12-byte payload padded to 16"
+        );
+        let worst_own = (16 + 8) + (2 * 8 + 8) + 2 * RUN_BOOKKEEPING_PER_TENSOR + body;
+        assert_eq!(
+            super::worst_run_transient_bytes(here, &[port(4)], &[port(2)]),
+            Some(worst_own + 496 + 456)
+        );
+        assert_eq!(
+            super::worst_run_transient_bytes(HostingMode::WorkerProcess, &[port(4)], &[port(2)])
+                .map(|bytes| bytes - worst_own),
+            run_graph_host_staging(HostingMode::WorkerProcess, &[sizes(&[16], &[8])])
+                .map(|staging| staging + 496)
+        );
+    }
+
+    /// **A deployment's declaration is its pins** (S4d E6, E8): the same texts give the same
+    /// pins; a changed processor text or a changed configuration word (a pixel format) changes
+    /// only its own pin; the two pins are hashed under different schemas.
+    #[test]
+    fn a_graph_declaration_pins_its_texts() {
+        use super::GraphDeclaration;
+        let raw = GraphDeclaration::declared("p/1 none", "c/1 seats=1").expect("pins");
+        assert_eq!(
+            raw,
+            GraphDeclaration::declared("p/1 none", "c/1 seats=1").expect("pins")
+        );
+        let rgb =
+            GraphDeclaration::declared("p/1 none", "c/1 seats=1 pixel_format=rgb8").expect("pins");
+        let bgr =
+            GraphDeclaration::declared("p/1 none", "c/1 seats=1 pixel_format=bgr8").expect("pins");
+        assert_eq!(rgb.processors(), raw.processors());
+        assert_ne!(rgb.configuration(), raw.configuration());
+        assert_ne!(rgb.configuration(), bgr.configuration());
+        let same = GraphDeclaration::declared("x", "x").expect("pins");
+        assert_ne!(
+            same.processors(),
+            same.configuration(),
+            "one text, two schemas"
+        );
+        let profiled = GraphDeclaration::declared("p/1 yunet-v1", "c/1 seats=1").expect("pins");
+        assert_ne!(profiled.processors(), raw.processors());
+        assert_eq!(profiled.configuration(), raw.configuration());
+    }
+
+    /// **The word is asked only where both predicates are declared, and only an `INVALID` refusal
+    /// falls back to an unshared load** (ABI 39): a lost device, a panic or a busy plugin ends the
+    /// load.
+    ///
+    /// **Mutation.** Let `sharing_declared` ignore bit 39, or `is_invalid` accept `DEVICE_LOST`:
+    /// an undeclared backend is asked, or a fenced device is streamed to.
+    #[test]
+    fn the_share_word_needs_both_predicates_and_only_invalid_falls_back() {
+        use tenta_device::plugin::groups::CapabilityPredicate;
+        let mask = |predicates: &[CapabilityPredicate]| {
+            predicates
+                .iter()
+                .fold(0_u64, |mask, predicate| mask | (1_u64 << predicate.bit()))
+        };
+        assert!(sharing_declared(mask(&[
+            CapabilityPredicate::TensorGraph,
+            CapabilityPredicate::SharedGraphWeights,
+        ])));
+        assert!(!sharing_declared(mask(&[CapabilityPredicate::TensorGraph])));
+        assert!(!sharing_declared(mask(&[
+            CapabilityPredicate::SharedGraphWeights
+        ])));
+        assert!(!sharing_declared(0));
+        assert!(is_invalid(&PluginRefusal::PluginRefused {
+            function: GroupFunction::ShareGraphWeights,
+            status: Status::INVALID,
+        }));
+        assert!(is_invalid(&PluginRefusal::Bridged {
+            code: RefusalCode(0),
+            status: Status::INVALID,
+        }));
+        for status in [
+            Status::BUSY,
+            Status::DEVICE_LOST,
+            Status::PANIC,
+            Status::DENIED,
+        ] {
+            assert!(!is_invalid(&PluginRefusal::PluginRefused {
+                function: GroupFunction::ShareGraphWeights,
+                status,
+            }));
+        }
+        assert!(!is_invalid(&PluginRefusal::PluginPanicked {
+            function: GroupFunction::ShareGraphWeights,
+        }));
+    }
+
+    /// **ADR-0023 at the graph port**: `BUSY`, in-process or bridged, is retryable only while the
+    /// session is not terminally fenced; any other status, or a terminal `BUSY`, keeps its cause.
+    ///
+    /// **Mutation.** Drop `!terminal` from the first arm: the terminal case becomes `GraphBusy`.
+    #[test]
+    fn only_an_ordinary_busy_is_retryable() {
+        let in_process = PluginRefusal::PluginRefused {
+            function: GroupFunction::RunGraph,
+            status: Status::BUSY,
+        };
+        let bridged = PluginRefusal::Bridged {
+            code: RefusalCode(0),
+            status: Status::BUSY,
+        };
+        let invalid = PluginRefusal::PluginRefused {
+            function: GroupFunction::RunGraph,
+            status: Status::INVALID,
+        };
+        for busy in [in_process, bridged] {
+            assert_eq!(
+                run_refusal(plugin(busy.clone()), false),
+                ServingRefusal::GraphBusy(busy.clone())
+            );
+            assert_eq!(
+                run_refusal(plugin(busy.clone()), true),
+                ServingRefusal::GraphRunRefused(busy)
+            );
+        }
+        assert_eq!(
+            run_refusal(plugin(invalid.clone()), false),
+            ServingRefusal::GraphRunRefused(invalid)
+        );
+        assert_eq!(
+            run_refusal(GraphSessionRefusal::Request("answered count"), false),
+            ServingRefusal::GraphRunFault {
+                subject: "answered count"
+            }
+        );
+        assert_eq!(
+            ServingRefusal::GraphRunFault { subject: "slot" }.http_status(),
+            500
+        );
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "tenta-tokenizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+fixture = []
+
+[dependencies]
+sha2.workspace = true
+# The UTF-8 boundary predicate — how many of these bytes are whole text, and is the rest still
+# arriving or already impossible — which `tenta-request-runtime`'s streaming detokenizer reads too.
+# It was written out in both crates and the two copies disagreed about what a refusal carries; the
+# rule now has one home and this crate maps its answer into its own refusal type.
+tenta-core-types = { path = "../core-types" }
+tenta-model-formats = { path = "../model-formats" }
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }

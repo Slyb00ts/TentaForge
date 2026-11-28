@@ -1,0 +1,39 @@
+[package]
+name = "tenta-model-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+# The frozen model identities. They are constants more than one crate has to agree about — the AMD
+# backend knows the Bielik rotary base and parses no format — so they live in the workspace leaf and
+# this crate holds only what reads a file against them.
+tenta-core-types = { path = "../core-types" }
+
+[features]
+fixture = []
+
+[lib]
+path = "src/lib.rs"
+
+# `format-pair-report` prints tensor names straight out of an untrusted header, and the escaping
+# that stops a name from forging a line of its own output is only worth something if it is tested.
+# Examples carry no test target by default, so this one is asked for explicitly.
+[[example]]
+name = "format-pair-report"
+path = "examples/format-pair-report.rs"
+test = true
+
+# `onnx-census` decodes attribute values from retained wire fields and prints names out of untrusted
+# files; its decoding and escaping are tested like `format-pair-report`'s.
+[[example]]
+name = "onnx-census"
+path = "examples/onnx-census.rs"
+test = true
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }

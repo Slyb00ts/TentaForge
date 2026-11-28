@@ -1,0 +1,2921 @@
+// =============================================================================
+// File: dense.rs
+// Description: The dense llama forward pass (Bielik: GGUF `llama`, Q4_K and Q6_K weights) on one sm_86 card
+//              through this backend's K-quant kernels: resident repacked weights, one shared paged FP16 KV pool
+//              addressed by the block-table rows the caller writes, and a step over any number of rows (decode
+//              rows of many seats, or prefill chunks of consecutive tokens of each seat). Every row's logits are
+//              bit-identical to its single-token step whatever else is in the call (`examples/dense_batch.rs`,
+//              `tests/sm86_dense_step.rs`). A decode step replays the CUDA graph recorded on the first step of
+//              its row count (under the kernel profile every kernel launches directly).
+// Example: let mut engine = LlamaEngine::from_source(&card, &shape, &mut GgufSource(&mut file), EngineLimits { seats: 4, pool_blocks: 64, max_blocks: 16, max_rows: 32, verify_lanes: 0 }, None)?;
+// =============================================================================
+
+//! **The step** (`tenta_reference::bielik::whole_model_logits` is the CPU definition): the Q4_K embedding gather;
+//! per layer `RMSNorm`, the q/k/v products over one quantisation of the normed rows, interleaved rotary on q and k,
+//! the rows' keys and values appended to the pool at their positions, causal grouped-query attention of each row
+//! over its own seat's positions `0..=position` (scale `1 / sqrt(head_dim)`), the output product, the residual,
+//! `RMSNorm`, gate and up over one quantisation, `silu(gate) * up`, the down product, the residual; the output norm
+//! and the untied head. Every product quantises its input rows to int8 (`kquant_gemm`), so the logits differ from
+//! the f32 reference by that quantisation alone.
+//!
+//! **Row invariance.** Every kernel computes a row from that row alone (the products are bit-identical in any
+//! tiling and any batch, the attention reads the row's own table row and length), so a row's logits do not depend
+//! on the other rows of the step, on their order, or on how a prompt is cut into chunks. A prompt pass runs the
+//! head on each seat's last row only.
+//!
+//! **Launches.** q, k and v (and gate and up) are one split product where their K-quant types agree; the residual
+//! add, the norm and the quantisation are one launch, as are `silu(gate) * up` and its quantisation, and a pass's
+//! decode combine and the quantisation of its output; a prompt pass takes the tiled prompt attention and a step of one
+//! or two rows the wide decode attention. Each is the bits of the launches it replaces. The rotary of q and k runs once
+//! a pass and the append of k and v once a round of runs, the hybrid's road ([`crate::engine::pass_attention`]).
+
+use std::sync::Arc;
+
+use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
+use crate::emitter::kernels::attention;
+use crate::emitter::kernels::{
+    elementwise, greedy_pick, kquant_gemm, kv_e4m3, paged_flash, paged_flash_decode,
+    paged_flash_split, rms_norm, rotary,
+};
+use crate::engine::kv_stream::{KvStreamSide, StreamAttention};
+use crate::engine::pass_attention::{KeyAppend, KeyRows, PassAttention, layer_rounds, write_runs};
+use crate::engine::{
+    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, GgufSource, KQuantWeight,
+    StepRow, WeightKind, WeightSource, e, f, fail, flash_decode_allocation, flash_decode_bytes,
+    flash_decode_plan, held, kv_e4m3_width_served, load_kernel, target_of, unserved_attention,
+    zeros as plain_zeros,
+};
+use crate::kernel::Target;
+use crate::loader::{GgufFile, f32_values};
+
+type R<T> = Result<T, EngineError>;
+
+/// The decode graphs a dense engine holds: a step of a row count with no graph records one, and the least recently
+/// replayed is dropped past this many. Not part of the working set's charge.
+const DENSE_GRAPH_COUNTS: usize = 16;
+
+/// **A dense engine's decode graph set**: nothing pins a count and nothing prices it, so a count records only after
+/// [`crate::engine::GRAPH_RECORD_AFTER_STEPS`] eager steps (the hybrid engine's priced set records at first use while a
+/// spare count is free).
+fn dense_graph_set() -> crate::engine::graphs::DecodeGraphSet {
+    crate::engine::graphs::DecodeGraphSet::new(DENSE_GRAPH_COUNTS)
+}
+
+/// The product tilings `(row_tiles, groups)` the engine loads: every one [`kquant_gemm::product_tiling`] answers
+/// and the one-warp tiling of the narrow decode products.
+const DENSE_TILINGS: [(u32, usize); 4] = [(1, 1), (2, 1), (4, 2), (4, 4)];
+
+/// The Q4_K prompt tiling the GB10 takes above [`GB10_PROMPT_ROWS`] tokens: eight row tiles and eight token groups a block, three stages
+/// (the same arithmetic as the default tiling's; 12 % faster on the product, `evidence/TF-P02-105/spark-baselines.md`).
+const GB10_Q4_PROMPT_TILING: (u32, usize) = (8, 8);
+
+/// The prompt product's token count above which a card that loaded [`GB10_Q4_PROMPT_TILING`] uses it.
+const GB10_PROMPT_ROWS: u32 = 128;
+
+/// Blocks of two warps a decode product's grid should have at least before it takes one warp a block (4096 rows
+/// take two: Q4_K 4096 -> 4096 one row 15.9 -> 14.8 us, 8 rows 18.4 -> 15.8 us on an RTX 3090).
+const DENSE_MIN_BLOCKS: u32 = 128;
+
+/// [`DENSE_MIN_BLOCKS`] on an Ada card (compute capability 8.9, 128 multiprocessors on an RTX 4090): the one-warp
+/// tiling also takes the products of up to 800 two-warp blocks (the FFN's, 448), 6.14 -> 5.96 ms for a Bielik 7B
+/// decode step of one row on an RTX 4090 (`evidence/TF-P02-104/README.md`; sm_89 via the sm_86 PTX profile).
+const DENSE_MIN_BLOCKS_ADA: u32 = 800;
+
+/// The [`DENSE_MIN_BLOCKS`] of a card of compute capability `cc`.
+const fn dense_min_blocks(cc: (u32, u32)) -> u32 {
+    if cc.0 == 8 && cc.1 == 9 {
+        DENSE_MIN_BLOCKS_ADA
+    } else {
+        DENSE_MIN_BLOCKS
+    }
+}
+
+/// Decode products narrower than this many 16-row tiles: one of up to sixteen tokens (not split into parts) takes
+/// the chained kernel, a block of [`DENSE_CHAIN_WARPS`] warps sharing a tile's stages for every eight tokens, since
+/// one warp a tile leaves most of the card idle; one of up to 32 tokens otherwise takes two one-group warps a block
+/// (every kernel gives the same bits; Q6_K 4096 -> 1024 on an RTX 3090: one row 12.3 -> 6.4 us, 16 rows 17.9 ->
+/// 10.4 us, 32 rows 23.1 -> 12.8 us; at 256 tiles neither is faster).
+const DENSE_CHAIN_TILES: u32 = 128;
+
+/// The warps a block of a chained product.
+const DENSE_CHAIN_WARPS: u32 = 4;
+
+/// The model's shape: read from the GGUF metadata (`llama.*`) by [`Self::of`], or written from a sealed manifest's
+/// fields. The rotary covers whole heads (`rotary_dim == head_dim`, interleaved pairs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenseShape {
+    pub layers: usize,
+    pub hidden: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub feed_forward: u32,
+    pub vocabulary: u32,
+}
+
+impl DenseShape {
+    /// The shape of the llama model in `file`.
+    ///
+    /// # Errors
+    /// A missing or malformed metadata key, another architecture, or a rotary over part of the head (the engine
+    /// rotates whole heads).
+    pub fn of(file: &GgufFile) -> R<Self> {
+        match file.metadata.get("general.architecture") {
+            Some(crate::loader::MetaValue::Text(a)) if a == "llama" => {}
+            other => {
+                return Err(EngineError(format!(
+                    "the dense engine runs llama models, not {other:?}"
+                )));
+            }
+        }
+        let u =
+            |k: &str| -> R<u32> { u32::try_from(file.unsigned(k).map_err(fail)?).map_err(fail) };
+        let (hidden, q_heads) = (
+            u("llama.embedding_length")?,
+            u("llama.attention.head_count")?,
+        );
+        let head_dim = match u("llama.attention.key_length") {
+            Ok(width) => width,
+            Err(_) if q_heads > 0 => hidden / q_heads,
+            Err(error) => return Err(error),
+        };
+        let shape = Self {
+            layers: u("llama.block_count")? as usize,
+            hidden,
+            q_heads,
+            kv_heads: u("llama.attention.head_count_kv")?,
+            head_dim,
+            rope_base: file.float("llama.rope.freq_base").map_err(fail)?,
+            eps: file
+                .float("llama.attention.layer_norm_rms_epsilon")
+                .map_err(fail)?,
+            feed_forward: u("llama.feed_forward_length")?,
+            vocabulary: u32::try_from(
+                file.tensors
+                    .get("token_embd.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .ok_or_else(|| EngineError("no embedding matrix".into()))?,
+            )
+            .map_err(fail)?,
+        };
+        let rotary = u("llama.rope.dimension_count").unwrap_or(head_dim);
+        if rotary != head_dim {
+            return Err(EngineError(format!(
+                "a rotary of {rotary} over heads of {head_dim} is not a shape the dense engine runs"
+            )));
+        }
+        shape.check()?;
+        Ok(shape)
+    }
+
+    /// Refuses a shape the engine cannot run: no layers, a zero width, or query heads that are not a multiple of
+    /// the key heads.
+    fn check(&self) -> R<()> {
+        if self.layers == 0
+            || self.hidden == 0
+            || self.head_dim == 0
+            || self.feed_forward == 0
+            || self.vocabulary == 0
+            || self.q_heads == 0
+            || self.kv_heads == 0
+            || !self.q_heads.is_multiple_of(self.kv_heads)
+        {
+            return Err(EngineError(format!(
+                "{self:?} is not a shape the dense engine runs: every width is nonzero and the {} query heads are a \
+                 multiple of the {} key heads",
+                self.q_heads, self.kv_heads
+            )));
+        }
+        Ok(())
+    }
+
+    /// Bytes one pool block of one layer costs, keys and values together (f16).
+    #[must_use]
+    pub const fn kv_block_bytes_per_layer(&self) -> u64 {
+        2 * (self.kv_heads * CUDA_POOL_BLOCK_POSITIONS * self.head_dim) as u64 * 2
+    }
+
+    /// Bytes one pool block costs over every layer.
+    #[must_use]
+    pub const fn kv_block_bytes(&self) -> u64 {
+        self.kv_block_bytes_per_layer() * self.layers as u64
+    }
+
+    /// Bytes of the step buffers one row of a step needs (activations, quantised copies, logits).
+    #[must_use]
+    pub const fn row_bytes(&self) -> u64 {
+        let hidden = self.hidden as u64;
+        let attention = (self.q_heads * self.head_dim) as u64;
+        let kv = (self.kv_heads * self.head_dim) as u64;
+        let big = self.feed_forward as u64;
+        let floats = 3 * hidden + 2 * attention + 2 * kv + 2 * big + self.vocabulary as u64;
+        let widest = dense_widest_k(self) as u64;
+        // codes, then the f32 scale and the s32 sum of each 32 codes; the row's five u32 (id, position, length,
+        // pick) and its table row are counted by `working_bytes`
+        floats * 4 + widest + widest / 32 * 8 + 16
+    }
+
+    /// Bytes the engine allocates outside the weights and the KV pool for `limits` on any card: its step buffers
+    /// ([`Self::step_buffer_sizes`] at the widest target's attention workspace), summed.
+    #[must_use]
+    pub fn working_bytes(&self, limits: &EngineLimits) -> u64 {
+        self.step_buffer_sizes(limits, None).iter().sum()
+    }
+
+    /// **The step buffers the build allocates for `limits` on a card of `target`**, each a buffer's bytes in the build's
+    /// order (`LlamaEngine::from_source`'s `DenseBuffers` and rotary tables): the rows' activations, the one-row
+    /// attention's workspace as that card allocates it (`None`: the widest target's, an upper bound), the products'
+    /// codes and scales, the logits, the picks and the rows' words, their block-table rows and the rotary tables. The
+    /// seats' block tables are host memory and are not here.
+    #[must_use]
+    pub fn step_buffer_sizes(&self, limits: &EngineLimits, target: Option<Target>) -> Vec<u64> {
+        let rows = limits.max_rows as u64;
+        let floats = |n: u32| u64::from(n) * 4 * rows;
+        let (attention, kv) = (self.q_heads * self.head_dim, self.kv_heads * self.head_dim);
+        let widest = u64::from(dense_widest_k(self));
+        let flash = target.map_or_else(
+            || flash_decode_bytes(self.head_dim, self.q_heads, self.kv_heads, limits),
+            |target| {
+                flash_decode_allocation(target, self.head_dim, self.q_heads, self.kv_heads, limits)
+            },
+        );
+        let rotary = limits.max_blocks as u64
+            * u64::from(CUDA_POOL_BLOCK_POSITIONS)
+            * (u64::from(self.head_dim) / 2)
+            * 4;
+        vec![
+            floats(self.hidden),
+            floats(self.hidden),
+            floats(attention),
+            floats(kv),
+            floats(kv),
+            floats(attention),
+            flash.max(16),
+            floats(self.hidden),
+            floats(self.feed_forward),
+            floats(self.feed_forward),
+            widest * rows,
+            widest / 32 * 4 * rows,
+            widest / 32 * 4 * rows,
+            floats(self.vocabulary),
+            16 * rows,
+            16 * rows,
+            4 * rows,
+            4 * rows,
+            4 * rows,
+            4 * rows,
+            4 * rows * limits.max_blocks as u64,
+            rotary,
+            rotary,
+        ]
+    }
+}
+
+/// The widest contraction of any product: the feed-forward (or the attention or hidden width if wider).
+const fn dense_widest_k(shape: &DenseShape) -> u32 {
+    let attention = shape.q_heads * shape.head_dim;
+    let mut widest = shape.feed_forward;
+    if shape.hidden > widest {
+        widest = shape.hidden;
+    }
+    if attention > widest {
+        widest = attention;
+    }
+    widest
+}
+
+/// The refusal of an engine whose allocations did not fit the card, naming what the limits declare.
+fn dense_out_of_memory(shape: &DenseShape, limits: &EngineLimits, total: u64) -> String {
+    let pool = limits.pool_blocks as u64 * shape.kv_block_bytes();
+    format!(
+        "the card ran out of memory: these limits declare {} bytes beside the weights ({} step buffers for {} rows, \
+         the rest the rotary and block tables) and {pool} bytes of KV pool for {} blocks; the card holds {total} bytes \
+         in all, and the weights take most of it",
+        shape.working_bytes(limits),
+        limits.max_rows as u64 * shape.row_bytes(),
+        limits.max_rows,
+        limits.pool_blocks
+    )
+}
+
+/// A K-quant matrix resident on the card in the tile-major layout of its product.
+struct KMatrix {
+    data: DeviceBuffer,
+    q6: bool,
+    k: u32,
+    n: u32,
+}
+
+/// A K-quant matrix repacked on the host: whether it is Q6_K, its `k` and `n`, the repacked bytes.
+type Repacked = (bool, u32, u32, Vec<u8>);
+
+/// The ggml rows of the K-quant matrix `name` (`k` elements a row, `n` rows) as `source` answers them, checked
+/// against its kind and its length: `n * k / 256` blocks of 144 (Q4_K) or 210 (Q6_K) bytes.
+fn kquant_rows(source: &mut dyn WeightSource, name: &str) -> R<(bool, KQuantWeight)> {
+    let q6 = match source.kind(name)? {
+        WeightKind::Q4K => false,
+        WeightKind::Q6K => true,
+        other => {
+            return Err(EngineError(format!(
+                "{name} is {other:?}; the dense engine has products for Q4_K and Q6_K"
+            )));
+        }
+    };
+    let weight = source.kquant(name)?;
+    let block = if q6 { 210 } else { 144 };
+    let expected = u64::from(weight.n) * u64::from(weight.k / 256) * block;
+    if !weight.k.is_multiple_of(256) || weight.raw.len() as u64 != expected {
+        return Err(EngineError(format!(
+            "{name} ({} x {}) holds {} bytes, not whole {block}-byte blocks of 256 elements a row",
+            weight.k,
+            weight.n,
+            weight.raw.len()
+        )));
+    }
+    Ok((q6, weight))
+}
+
+/// The K-quant matrix `name` of `source` in the tile-major layout of its product (`kquant_gemm::repack_q4k` or
+/// `repack_q6k` of the ggml rows), with whether it is Q6_K and its `k` and `n`.
+fn kquant_tiles(source: &mut dyn WeightSource, name: &str) -> R<(bool, Vec<u8>, u32, u32)> {
+    let (q6, weight) = kquant_rows(source, name)?;
+    let (k, n) = (weight.k, weight.n);
+    kquant_gemm::product_launch_config(k, n, 1, 2, 1)
+        .map_err(|r| EngineError(format!("{name} ({k} x {n}): {r:?}")))?;
+    let data = if q6 {
+        kquant_gemm::repack_q6k(&weight.raw, n as usize, k as usize)
+    } else {
+        kquant_gemm::repack_q4k(&weight.raw, n as usize, k as usize)
+    };
+    Ok((q6, data, k, n))
+}
+
+fn kmatrix(card: &Arc<Card>, source: &mut dyn WeightSource, name: &str) -> R<KMatrix> {
+    let (q6, data, k, n) = kquant_tiles(source, name)?;
+    Ok(KMatrix {
+        data: held::upload_weight(card, &data)?,
+        q6,
+        k,
+        n,
+    })
+}
+
+/// Matrices over one input whose rows are one product: one [`KMatrix`] of their rows one after another (the
+/// repacked layout is tile-major, so the concatenated bytes are the concatenated matrix) and the parts' widths.
+struct Joined {
+    matrix: KMatrix,
+    parts: Vec<u32>,
+}
+
+/// `parts` (of one `k`) joined in order, each run of one K-quant type into one matrix (at most three parts, the
+/// outputs of a split product).
+fn joined(card: &Arc<Card>, parts: Vec<Repacked>) -> R<Vec<Joined>> {
+    let mut out: Vec<(bool, u32, Vec<u32>, Vec<u8>)> = Vec::new();
+    for (q6, k, n, data) in parts {
+        match out.last_mut() {
+            Some(last) if last.0 == q6 && last.2.len() < 3 => {
+                last.2.push(n);
+                last.3.extend_from_slice(&data);
+            }
+            _ => out.push((q6, k, vec![n], data)),
+        }
+    }
+    out.into_iter()
+        .map(|(q6, k, parts, data)| {
+            Ok(Joined {
+                matrix: KMatrix {
+                    data: held::upload_weight(card, &data)?,
+                    q6,
+                    k,
+                    n: parts.iter().sum(),
+                },
+                parts,
+            })
+        })
+        .collect()
+}
+
+fn norm(
+    card: &Arc<Card>,
+    source: &mut dyn WeightSource,
+    name: &str,
+    width: u32,
+) -> R<DeviceBuffer> {
+    let bytes = source.f32s(name)?;
+    if bytes.len() as u64 != u64::from(width) * 4 {
+        return Err(EngineError(format!("{name} is not {width} f32 values")));
+    }
+    held::upload_weight(card, &bytes)
+}
+
+struct DenseLayer {
+    attn_norm: DeviceBuffer,
+    ffn_norm: DeviceBuffer,
+    /// q, k and v, and gate and up: each product over one quantisation, as few matrices as their types allow.
+    qkv: Vec<Joined>,
+    out: KMatrix,
+    gate_up: Vec<Joined>,
+    down: KMatrix,
+    k_pool: DeviceBuffer,
+    v_pool: DeviceBuffer,
+}
+
+struct DenseKernels {
+    _modules: Vec<Arc<LoadedModule>>,
+    /// `rms_norm_f32` and the quantisation in one launch, without and with the residual added first.
+    rms_quant: Function,
+    add_rms_quant: Function,
+    quant: Function,
+    /// The products by `(row_tiles, groups)`, Q4_K then Q6_K.
+    q4: Vec<((u32, usize), Function)>,
+    q6: Vec<((u32, usize), Function)>,
+    /// The products into parts of several outputs, as `q4` and `q6`.
+    q4_split: Vec<((u32, usize), Function)>,
+    q6_split: Vec<((u32, usize), Function)>,
+    /// The chained products of [`DENSE_CHAIN_WARPS`] warps, Q4_K then Q6_K.
+    q4_chain: Function,
+    q6_chain: Function,
+    gather: Function,
+    gather_last: Function,
+    /// `chain_ids_u32`: a chained step's tokens from the previous ticket's picks.
+    chain_ids: Function,
+    greedy_pick: Function,
+    /// `silu_gate_f32` and the quantisation in one launch.
+    silu_quant: Function,
+    add: Function,
+    /// The rotary of the queries and (an f16 pool's) the keys, once a pass.
+    rotary: Function,
+    /// The append of the rotated keys and the values to an f16 pool, a round's runs of rows.
+    append: Function,
+    /// The tensor-core one-row decode attention over an f16 pool ([`crate::engine::FlashDecode`]).
+    flash_decode: Option<FlashDecode>,
+    /// The tensor-core prompt attention with half probabilities, for heads it is built for (an opt-in precision).
+    prompt_flash: Option<Function>,
+}
+
+/// The kernels of an E4M3 key/value cache ([`LlamaEngine::set_kv_e4m3`]): the keys' rotary with the quantising append
+/// (the same rotation bits as the f16 pool's rotary of the keys), and the attention over its rows.
+struct KvE4m3Kernels {
+    _modules: Vec<Arc<LoadedModule>>,
+    append: Function,
+    /// The tensor-core prompt attention over E4M3 rows (`paged_flash_prompt_e4m3`, which converts with
+    /// `cvt.rn.f16x2.e4m3x2`: the sm_121a profile only), for the half-probability prompt attention.
+    prompt_flash: Option<Function>,
+    /// The tensor-core one-row decode attention over E4M3 rows.
+    flash_decode: Option<FlashDecode>,
+}
+
+impl KvE4m3Kernels {
+    fn load(card: &Arc<Card>, shape: &DenseShape, limits: &EngineLimits) -> R<Self> {
+        let head_dim = shape.head_dim;
+        let t = target_of(card)?;
+        let mut keep = Vec::new();
+        if flash_decode_plan(t, head_dim, shape.q_heads, shape.kv_heads, limits).is_none() {
+            return Err(unserved_attention(head_dim, shape.q_heads, shape.kv_heads));
+        }
+        Ok(Self {
+            append: load_kernel(card, e(kv_e4m3::kv_append_e4m3(t))?, &mut keep)?,
+            prompt_flash: if paged_flash::paged_flash_supports(head_dim) {
+                Some(load_kernel(
+                    card,
+                    e(paged_flash::paged_flash_prompt_e4m3(t, head_dim))?,
+                    &mut keep,
+                )?)
+            } else {
+                None
+            },
+            flash_decode: {
+                flash_decode_plan(t, head_dim, shape.q_heads, shape.kv_heads, limits)
+                    .map(|plan| {
+                        Ok::<_, EngineError>(FlashDecode {
+                            decode: load_kernel(
+                                card,
+                                e(paged_flash_decode::paged_flash_decode_split_e4m3(
+                                    t,
+                                    head_dim,
+                                    plan.accumulate,
+                                ))?,
+                                &mut keep,
+                            )?,
+                            combine: load_kernel(
+                                card,
+                                e(paged_flash_split::paged_flash_combine_f32(t, head_dim))?,
+                                &mut keep,
+                            )?,
+                            combine_gated: None,
+                            combine_quantized: head_dim
+                                .is_multiple_of(32)
+                                .then(|| {
+                                    load_kernel(
+                                        card,
+                                        e(paged_flash_split::paged_flash_combine_quantize_f32(
+                                            t, head_dim,
+                                        ))?,
+                                        &mut keep,
+                                    )
+                                })
+                                .transpose()?,
+                            prompt_tiles: Some(load_kernel(
+                                card,
+                                e(paged_flash_split::paged_flash_prompt_split_e4m3(
+                                    t,
+                                    head_dim,
+                                    plan.accumulate,
+                                ))?,
+                                &mut keep,
+                            )?),
+                            plan,
+                        })
+                    })
+                    .transpose()?
+            },
+            _modules: keep,
+        })
+    }
+}
+
+struct DenseBuffers {
+    x: DeviceBuffer,
+    h_last: DeviceBuffer,
+    q: DeviceBuffer,
+    kproj: DeviceBuffer,
+    vproj: DeviceBuffer,
+    attn_out: DeviceBuffer,
+    /// The records of the one-row tensor-core decode attention.
+    flash_work: DeviceBuffer,
+    proj: DeviceBuffer,
+    gate_b: DeviceBuffer,
+    up_b: DeviceBuffer,
+    xq: DeviceBuffer,
+    xd: DeviceBuffer,
+    xa: DeviceBuffer,
+    logits: DeviceBuffer,
+    /// The pick records of the pick kernels, two slots: a chained ticket alternates them, every other step uses the
+    /// slot [`LlamaEngine::pick_slot`] names.
+    picked: [DeviceBuffer; 2],
+    ids: DeviceBuffer,
+    /// The row of the previous ticket's picks each row of a chained step reads its token from.
+    chain_src: DeviceBuffer,
+    pos: DeviceBuffer,
+    lens: DeviceBuffer,
+    table: DeviceBuffer,
+}
+
+/// **A key or value pool of `bytes`**: allocated whole, or in the one-budget mode reserved whole in address space with
+/// nothing mapped; [`LlamaEngine::set_table_row`] maps the blocks a row names.
+fn dense_pool(
+    card: &Arc<Card>,
+    bytes: usize,
+    block_bytes: usize,
+    one_budget: bool,
+    maps: &mut Vec<crate::driver::GrowableBuffer>,
+) -> R<DeviceBuffer> {
+    if !one_budget {
+        return plain_zeros(card, bytes);
+    }
+    let pool = crate::engine::reserve_pool(card, bytes, block_bytes)?;
+    let view = pool.buffer();
+    maps.push(pool);
+    Ok(view)
+}
+
+/// **The attention of a dense engine of `shape` on `card` at `limits`** a streamed history is read by.
+const fn dense_attention<'a>(
+    card: &'a Arc<Card>,
+    shape: &DenseShape,
+    limits: &'a EngineLimits,
+) -> StreamAttention<'a> {
+    StreamAttention {
+        card,
+        kv_heads: shape.kv_heads,
+        q_heads: shape.q_heads,
+        head_dim: shape.head_dim,
+        limits,
+    }
+}
+
+/// The resident dense model, the shared KV pool and the step buffers on one card.
+pub struct LlamaEngine {
+    /// The card's transfer jobs (group 44), first so they drop (their stream waited) before any pool they name.
+    transfer: crate::engine::transfer::TransferJobs,
+    /// The streamed key/value history, the hybrid engine's one member ([`KvStreamSide`]): nothing streamed until the
+    /// engine streams the blocks past its pool.
+    kv: KvStreamSide,
+    /// **The card's account the pools' maps are charged to** ([`Self::attach_ledger`]): the streaming rings are charged to
+    /// it too.
+    ledger: Option<Arc<tenta_cache::device_ledger::Account>>,
+    card: Arc<Card>,
+    shape: DenseShape,
+    limits: EngineLimits,
+    kernels: DenseKernels,
+    layers: Vec<DenseLayer>,
+    /// The ggml Q4_K embedding table as stored (the gather reads it row by row).
+    embedding: DeviceBuffer,
+    head: KMatrix,
+    output_norm: DeviceBuffer,
+    cos: DeviceBuffer,
+    sin: DeviceBuffer,
+    tables: Vec<u8>,
+    /// Rows a seat had in the last step: above one only each seat's last row has logits.
+    last_per_seat: usize,
+    buffers: DenseBuffers,
+    /// The stream every launch of a step is queued on (blocking, so ordered against the legacy stream's copies).
+    stream: Stream,
+    /// The pinned regions a step's row uploads are staged through, alternating by step.
+    row_staging: std::sync::Mutex<crate::row_staging::RowStaging>,
+    /// The slot of `buffers.picked` and of `pick_staging` the next pick kernel writes and the next read takes.
+    pick_slot: usize,
+    /// The token sources of the chained step being queued (set only for the length of [`Self::submit_greedy`]).
+    chain: Option<crate::engine::ChainPlan>,
+    /// The page-locked host buffers the pick records are copied into, one for each pick slot.
+    pick_staging: [crate::driver::PinnedBuffer; 2],
+    /// The [`dense_min_blocks`] of the card.
+    min_blocks: u32,
+    /// Whether a prompt pass takes the half-probability tensor-core attention (the `attention-qk`/`attention-pv` plan roles
+    /// in half precision) instead of the exact one.
+    half_prompt: bool,
+    /// The position of the first row of each seat of the step in flight.
+    pass_firsts: Vec<u32>,
+    /// The E4M3 cache's kernels where the pools hold E4M3 rows ([`kv_e4m3`], the scale after each row), else the f16 pool.
+    kv_e4m3: Option<KvE4m3Kernels>,
+    /// The recorded graphs of a decode step's launches by its rows, and what the next recording may take.
+    graph_set: crate::engine::graphs::DecodeGraphSet,
+    /// The splits a key head the decode attention launches while a decode step is queued (0 outside one: the plan's).
+    decode_grid: std::cell::Cell<u32>,
+    /// The splits a key head of the last decode attention launch.
+    launched_grid: std::cell::Cell<u32>,
+    /// The page-locked block a deferred step's logits are copied into ([`Self::step_submit`]), allocated at the build
+    /// (`EngineShape::host_pinned_bytes` prices it).
+    logits_pinned: Option<crate::driver::PinnedBuffer>,
+    /// **The one-budget mode's pool reservations** (ABI 50), a key and a value pool a layer, each its whole size in
+    /// address space with physical memory mapped as table rows name blocks ([`Self::set_table_row`]); empty in every other
+    /// mode, where the pools are allocated whole.
+    pool_maps: Vec<crate::driver::GrowableBuffer>,
+    /// The pool blocks mapped in every pool from block zero (the one-budget mode's frontier).
+    mapped_blocks: usize,
+    /// What the build's weights and step buffers take on the card ([`Self::held_on_card_bytes`]).
+    weights_held: u64,
+    steps_held: u64,
+    /// The reservations the small weights and the small step buffers lie in: kept while the engine lives, and
+    /// dropped after every buffer above that is a range of them.
+    _small_weights: Option<crate::driver::GrowableBuffer>,
+    _small_steps: Option<crate::driver::GrowableBuffer>,
+    /// The weights and the step buffers as accounts of the card's ledger (ADR-0069 step 2a), given back with the
+    /// engine.
+    _class_accounts: Vec<tenta_cache::device_ledger::Account>,
+}
+
+/// The tiling of a product of `n` rows for `m` tokens: [`kquant_gemm::product_tiling`], except that a decode
+/// product too narrow to give the card [`DENSE_MIN_BLOCKS`] blocks of two warps takes one warp a block, and one of
+/// up to 32 tokens narrower than [`DENSE_CHAIN_TILES`] tiles two one-group warps a block (every tiling gives the
+/// same bits).
+const fn dense_tiling(target: Target, n: u32, m: u32, min_blocks: u32) -> (u32, usize) {
+    let tiling = kquant_gemm::product_tiling(target, m);
+    if m <= 8 && (n / 16).div_ceil(tiling.0) < min_blocks {
+        (1, 1)
+    } else if m <= 32 && n / 16 < DENSE_CHAIN_TILES {
+        (2, 1)
+    } else {
+        tiling
+    }
+}
+
+/// Whether a product of `n` rows for `m` tokens (not one split into parts) takes the chained kernel.
+const fn dense_chained(n: u32, m: u32) -> bool {
+    m <= 16 && n / 16 < DENSE_CHAIN_TILES
+}
+
+impl LlamaEngine {
+    /// Loads the llama model of `file` onto `card` with `limits`: [`Self::from_source`] over the file's shape and
+    /// its tensors.
+    ///
+    /// # Errors
+    /// Another architecture, or what [`Self::from_source`] refuses.
+    pub fn from_gguf(
+        card: &Arc<Card>,
+        file: &mut GgufFile,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+    ) -> R<Self> {
+        let shape = DenseShape::of(file)?;
+        Self::from_source(card, &shape, &mut GgufSource(file), limits, layers_limit)
+    }
+
+    /// Loads the llama model of `shape` from `source` onto `card` with `limits`; `layers_limit` loads only the
+    /// first layers (diagnostics). `source` answers the tensors by their GGUF names: `token_embd.weight` (Q4_K,
+    /// `hidden` x `vocabulary`), per layer `blk.N.attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down.weight`
+    /// (Q4_K or Q6_K, ggml rows) and `blk.N.attn_norm|ffn_norm.weight` (f32), then `output_norm.weight` (f32) and
+    /// the untied head `output.weight` (Q4_K or Q6_K).
+    ///
+    /// # Errors
+    /// A shape the engine does not run, missing tensors or tensors of another type or size, a card without the
+    /// sm_86 K-quant products, or a driver refusal; one that ran out of memory is refused naming the declared
+    /// figures.
+    pub fn from_source(
+        card: &Arc<Card>,
+        shape: &DenseShape,
+        source: &mut dyn WeightSource,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+    ) -> R<Self> {
+        Self::from_source_kv(card, shape, source, limits, layers_limit, false)
+    }
+
+    /// [`Self::from_source`] with the pool allocated as an E4M3 cache when `kv_e4m3` ([`Self::set_kv_e4m3`] without the
+    /// f16 pool the switch would have allocated first).
+    ///
+    /// # Errors
+    /// As [`Self::from_source`], and a head width the E4M3 cache is not built for.
+    pub fn from_source_kv(
+        card: &Arc<Card>,
+        shape: &DenseShape,
+        source: &mut dyn WeightSource,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+        kv_e4m3: bool,
+    ) -> R<Self> {
+        Self::from_source_kv_budget(card, shape, source, limits, layers_limit, kv_e4m3, false)
+    }
+
+    /// [`Self::from_source_kv`] with the pools under one byte budget when `one_budget` (ABI 50): each pool is reserved at its
+    /// whole size and physical memory is mapped as table rows name blocks, so the workspace holds what its sequences hold
+    /// and the card's ledger can share the rest with another model.
+    ///
+    /// # Errors
+    /// As [`Self::from_source_kv`].
+    pub fn from_source_kv_budget(
+        card: &Arc<Card>,
+        shape: &DenseShape,
+        source: &mut dyn WeightSource,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+        kv_e4m3: bool,
+        one_budget: bool,
+    ) -> R<Self> {
+        let shape = *shape;
+        shape.check()?;
+        if kv_e4m3 && !kv_e4m3_width_served(shape.head_dim) {
+            return Err(EngineError(format!(
+                "the E4M3 cache is built for heads that are a multiple of 64 up to 256, and every width the flash attention serves where it is the attention, not {}",
+                shape.head_dim
+            )));
+        }
+        Self::build(
+            card,
+            shape,
+            source,
+            limits,
+            layers_limit,
+            (kv_e4m3, one_budget),
+        )
+        .map_err(|error| {
+            if crate::engine::ran_out_of_memory(&error) {
+                EngineError(dense_out_of_memory(
+                    &shape,
+                    &limits,
+                    card.info().total_memory,
+                ))
+            } else {
+                error
+            }
+        })
+    }
+
+    fn build(
+        card: &Arc<Card>,
+        shape: DenseShape,
+        source: &mut dyn WeightSource,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+        (kv_e4m3, one_budget): (bool, bool),
+    ) -> R<Self> {
+        // every weight and step buffer the build allocates is counted at what its allocation takes (the memory
+        // contract's C6); the key and value pools are not: under one budget they are the pool account's, and a pool
+        // cut whole for the seats goes onto the ledger with the hybrid engine's, in its own slice
+        let weights_held = held::Held::open(card, held::HeldKind::Weights);
+        let steps_held = held::Held::open(card, held::HeldKind::Steps);
+        let t = target_of(card)?;
+        if !matches!(t, Target::Sm86 | Target::Sm89 | Target::Sm121a) {
+            return Err(EngineError(
+                "the dense engine's K-quant products are written for sm_86 and sm_121a".into(),
+            ));
+        }
+        if limits.seats == 0 || limits.max_rows == 0 || limits.max_blocks == 0 {
+            return Err(EngineError(format!("limits {limits:?} hold no step")));
+        }
+        let mut keep = Vec::new();
+        if flash_decode_plan(t, shape.head_dim, shape.q_heads, shape.kv_heads, &limits).is_none() {
+            return Err(unserved_attention(
+                shape.head_dim,
+                shape.q_heads,
+                shape.kv_heads,
+            ));
+        }
+        let products = |q6: bool, split: bool, keep: &mut Vec<Arc<LoadedModule>>| -> R<Vec<_>> {
+            // the Q4_K prompt tile of 128 rows by 64 tokens ([`GB10_Q4_PROMPT_TILING`]) on the GB10 and the RTX 3090 (-6 % a 256-token Bielik chunk there)
+            let deep = (!q6 && matches!(t, Target::Sm86 | Target::Sm89 | Target::Sm121a))
+                .then_some(GB10_Q4_PROMPT_TILING);
+            DENSE_TILINGS
+                .iter()
+                .copied()
+                .chain(deep)
+                .map(|(rt, g)| {
+                    let kernel = match (q6, split) {
+                        (false, false) => kquant_gemm::q4k_gemm(t, rt, g),
+                        (true, false) => kquant_gemm::q6k_gemm(t, rt, g),
+                        (false, true) => kquant_gemm::q4k_gemm_split(t, rt, g),
+                        (true, true) => kquant_gemm::q6k_gemm_split(t, rt, g),
+                    };
+                    Ok(((rt, g), load_kernel(card, e(kernel)?, keep)?))
+                })
+                .collect()
+        };
+        let q4 = products(false, false, &mut keep)?;
+        let q6 = products(true, false, &mut keep)?;
+        let q4_split = products(false, true, &mut keep)?;
+        let q6_split = products(true, true, &mut keep)?;
+        let kernels = DenseKernels {
+            rms_quant: load_kernel(card, e(rms_norm::rms_quantize_f32(t, false))?, &mut keep)?,
+            add_rms_quant: load_kernel(card, e(rms_norm::rms_quantize_f32(t, true))?, &mut keep)?,
+            quant: load_kernel(
+                card,
+                e(kquant_gemm::kquant_quantize_activations(t))?,
+                &mut keep,
+            )?,
+            q4,
+            q6,
+            q4_split,
+            q6_split,
+            q4_chain: load_kernel(
+                card,
+                e(kquant_gemm::q4k_gemm_chain(t, DENSE_CHAIN_WARPS))?,
+                &mut keep,
+            )?,
+            q6_chain: load_kernel(
+                card,
+                e(kquant_gemm::q6k_gemm_chain(t, DENSE_CHAIN_WARPS))?,
+                &mut keep,
+            )?,
+            gather: load_kernel(card, e(kquant_gemm::q4k_embedding_gather(t))?, &mut keep)?,
+            gather_last: load_kernel(card, e(elementwise::gather_last_rows_f32(t))?, &mut keep)?,
+            chain_ids: load_kernel(card, e(elementwise::chain_ids_u32(t))?, &mut keep)?,
+            greedy_pick: load_kernel(card, e(greedy_pick::greedy_pick_f32(t))?, &mut keep)?,
+            silu_quant: load_kernel(
+                card,
+                e(kquant_gemm::kquant_silu_quantize_activations(t))?,
+                &mut keep,
+            )?,
+            add: load_kernel(card, e(elementwise::residual_add_f32(t))?, &mut keep)?,
+            rotary: load_kernel(card, e(rotary::rotary_interleaved_f32(t))?, &mut keep)?,
+            append: load_kernel(card, e(attention::kv_append_f16(t))?, &mut keep)?,
+            flash_decode: {
+                flash_decode_plan(t, shape.head_dim, shape.q_heads, shape.kv_heads, &limits)
+                    .map(|plan| {
+                        Ok::<_, EngineError>(FlashDecode {
+                            decode: load_kernel(
+                                card,
+                                e(paged_flash_decode::paged_flash_decode_split_f16(
+                                    t,
+                                    shape.head_dim,
+                                    plan.accumulate,
+                                ))?,
+                                &mut keep,
+                            )?,
+                            combine: load_kernel(
+                                card,
+                                e(paged_flash_split::paged_flash_combine_f32(
+                                    t,
+                                    shape.head_dim,
+                                ))?,
+                                &mut keep,
+                            )?,
+                            combine_gated: None,
+                            combine_quantized: shape
+                                .head_dim
+                                .is_multiple_of(32)
+                                .then(|| {
+                                    load_kernel(
+                                        card,
+                                        e(paged_flash_split::paged_flash_combine_quantize_f32(
+                                            t,
+                                            shape.head_dim,
+                                        ))?,
+                                        &mut keep,
+                                    )
+                                })
+                                .transpose()?,
+                            prompt_tiles: Some(load_kernel(
+                                card,
+                                e(paged_flash_split::paged_flash_prompt_split_f16(
+                                    t,
+                                    shape.head_dim,
+                                    plan.accumulate,
+                                ))?,
+                                &mut keep,
+                            )?),
+                            plan,
+                        })
+                    })
+                    .transpose()?
+            },
+            prompt_flash: if paged_flash::paged_flash_supports(shape.head_dim) {
+                Some(load_kernel(
+                    card,
+                    e(paged_flash::paged_flash_prompt_f16(t, shape.head_dim))?,
+                    &mut keep,
+                )?)
+            } else {
+                None
+            },
+            _modules: keep,
+        };
+        kquant_gemm::gather_launch_config(1, shape.hidden)
+            .map_err(|r| EngineError(format!("the embedding gather: {r:?}")))?;
+        let (q6, table) = kquant_rows(source, "token_embd.weight")?;
+        if q6 || table.k != shape.hidden || table.n != shape.vocabulary {
+            return Err(EngineError(format!(
+                "the embedding is {} rows of {} ({}); the gather reads Q4_K rows of the hidden width, one a token",
+                table.n,
+                table.k,
+                if q6 { "Q6_K" } else { "Q4_K" }
+            )));
+        }
+        let embedding = held::upload_weight(card, &table.raw)?;
+        drop(table);
+        let head = kmatrix(card, source, "output.weight")?;
+        if head.k != shape.hidden || head.n != shape.vocabulary {
+            return Err(EngineError(format!(
+                "the head is {} x {}, not the hidden width by the vocabulary",
+                head.k, head.n
+            )));
+        }
+        let output_norm = norm(card, source, "output_norm.weight", shape.hidden)?;
+        let pool_block_bytes = if kv_e4m3 {
+            kv_e4m3::block_bytes(shape.kv_heads, CUDA_POOL_BLOCK_POSITIONS, shape.head_dim) as usize
+        } else {
+            (shape.kv_heads * CUDA_POOL_BLOCK_POSITIONS * shape.head_dim) as usize * 2
+        };
+        let pool_bytes = limits.pool_blocks * pool_block_bytes;
+        let kv_kernels = if kv_e4m3 {
+            Some(KvE4m3Kernels::load(card, &shape, &limits)?)
+        } else {
+            None
+        };
+        let attention_width = shape.q_heads * shape.head_dim;
+        let kv_width = shape.kv_heads * shape.head_dim;
+        let mut layers = Vec::new();
+        let mut pool_maps: Vec<crate::driver::GrowableBuffer> = Vec::new();
+        for layer in 0..shape.layers.min(layers_limit.unwrap_or(usize::MAX)) {
+            let n = |s: &str| format!("blk.{layer}.{s}");
+            let mut host = |s: &str, k: u32, rows: u32| -> R<Repacked> {
+                let (q6, data, mk, mn) = kquant_tiles(source, &n(s))?;
+                let m = (q6, mk, mn, data);
+                if m.1 != k || m.2 != rows {
+                    return Err(EngineError(format!(
+                        "{} is {} x {}, not {k} x {rows}",
+                        n(s),
+                        m.1,
+                        m.2
+                    )));
+                }
+                Ok(m)
+            };
+            let (hidden, ffn) = (shape.hidden, shape.feed_forward);
+            let qkv = joined(
+                card,
+                vec![
+                    host("attn_q.weight", hidden, attention_width)?,
+                    host("attn_k.weight", hidden, kv_width)?,
+                    host("attn_v.weight", hidden, kv_width)?,
+                ],
+            )?;
+            let gate_up = joined(
+                card,
+                vec![
+                    host("ffn_gate.weight", hidden, ffn)?,
+                    host("ffn_up.weight", hidden, ffn)?,
+                ],
+            )?;
+            let mut matrix = |s: &str, k: u32, rows: u32| -> R<KMatrix> {
+                let (q6, k, n, data) = host(s, k, rows)?;
+                Ok(KMatrix {
+                    data: held::upload_weight(card, &data)?,
+                    q6,
+                    k,
+                    n,
+                })
+            };
+            let out = matrix("attn_output.weight", attention_width, hidden)?;
+            let down = matrix("ffn_down.weight", ffn, hidden)?;
+            layers.push(DenseLayer {
+                attn_norm: norm(card, source, &n("attn_norm.weight"), hidden)?,
+                ffn_norm: norm(card, source, &n("ffn_norm.weight"), hidden)?,
+                qkv,
+                out,
+                gate_up,
+                down,
+                k_pool: dense_pool(
+                    card,
+                    pool_bytes,
+                    pool_block_bytes,
+                    one_budget,
+                    &mut pool_maps,
+                )?,
+                v_pool: dense_pool(
+                    card,
+                    pool_bytes,
+                    pool_block_bytes,
+                    one_budget,
+                    &mut pool_maps,
+                )?,
+            });
+        }
+        let max_positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        let (cos, sin) =
+            rotary::rotary_table(shape.rope_base, shape.head_dim as usize, max_positions);
+        let words = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let rows = limits.max_rows;
+        let fbuf = |n: u32| held::step_zeros(card, n as usize * 4 * rows);
+        let widest = dense_widest_k(&shape) as usize;
+        let buffers = DenseBuffers {
+            x: fbuf(shape.hidden)?,
+            h_last: fbuf(shape.hidden)?,
+            q: fbuf(attention_width)?,
+            kproj: fbuf(kv_width)?,
+            vproj: fbuf(kv_width)?,
+            attn_out: fbuf(attention_width)?,
+            flash_work: held::step_zeros(
+                card,
+                flash_decode_allocation(
+                    target_of(card)?,
+                    shape.head_dim,
+                    shape.q_heads,
+                    shape.kv_heads,
+                    &limits,
+                )
+                .max(16) as usize,
+            )?,
+            proj: fbuf(shape.hidden)?,
+            gate_b: fbuf(shape.feed_forward)?,
+            up_b: fbuf(shape.feed_forward)?,
+            xq: held::step_zeros(card, widest * rows)?,
+            xd: held::step_zeros(card, widest / 32 * 4 * rows)?,
+            xa: held::step_zeros(card, widest / 32 * 4 * rows)?,
+            logits: fbuf(shape.vocabulary)?,
+            picked: [
+                held::step_zeros(card, 16 * rows)?,
+                held::step_zeros(card, 16 * rows)?,
+            ],
+            ids: held::step_zeros(card, 4 * rows)?,
+            chain_src: held::step_zeros(card, 4 * rows)?,
+            pos: held::step_zeros(card, 4 * rows)?,
+            lens: held::step_zeros(card, 4 * rows)?,
+            table: held::step_zeros(card, 4 * rows * limits.max_blocks)?,
+        };
+        let (cos, sin) = (
+            held::step_upload(card, &words(&cos))?,
+            held::step_upload(card, &words(&sin))?,
+        );
+        let (weights_held, small_weights) = weights_held.close();
+        let (steps_held, small_steps) = steps_held.close();
+        let class_accounts = held::class_accounts(card, weights_held, steps_held);
+        Ok(Self {
+            transfer: crate::engine::transfer::TransferJobs::new(card, true)
+                .map_err(|e| EngineError(format!("the card's transfer side: {e}")))?,
+            kv: KvStreamSide::default(),
+            ledger: None,
+            card: card.clone(),
+            shape,
+            limits,
+            kernels,
+            layers,
+            embedding,
+            head,
+            output_norm,
+            cos,
+            sin,
+            tables: vec![0; 4 * limits.seats * limits.max_blocks],
+            half_prompt: false,
+            pass_firsts: Vec::new(),
+            kv_e4m3: kv_kernels,
+            last_per_seat: 1,
+            buffers,
+            stream: card
+                .create_stream(crate::driver::StreamKind::blocking())
+                .map_err(fail)?,
+            row_staging: std::sync::Mutex::new(
+                crate::row_staging::RowStaging::new(
+                    card,
+                    crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks),
+                )
+                .map_err(fail)?,
+            ),
+            pick_slot: 0,
+            chain: None,
+            pick_staging: [
+                card.alloc_pinned(16 * rows).map_err(fail)?,
+                card.alloc_pinned(16 * rows).map_err(fail)?,
+            ],
+            min_blocks: dense_min_blocks(card.info().compute_capability),
+            graph_set: dense_graph_set(),
+            decode_grid: std::cell::Cell::new(0),
+            launched_grid: std::cell::Cell::new(0),
+            // at the build, so no request pays its page-locking and the working set's host part prices it held
+            logits_pinned: Some(
+                card.alloc_pinned(limits.max_rows * shape.vocabulary as usize * 4)
+                    .map_err(fail)?,
+            ),
+            pool_maps,
+            mapped_blocks: 0,
+            weights_held,
+            steps_held,
+            _small_weights: small_weights,
+            _small_steps: small_steps,
+            _class_accounts: class_accounts,
+        })
+    }
+
+    /// **The bytes the engine's weights and its step buffers hold on the card**, as the build counted them
+    /// (`engine::held`): what its `Weights` and `Fixed` accounts of the card's ledger hold. The key and value pools are
+    /// not in either.
+    #[must_use]
+    pub const fn held_on_card_bytes(&self) -> (u64, u64) {
+        (self.weights_held, self.steps_held)
+    }
+
+    /// The model's shape.
+    #[must_use]
+    pub const fn shape(&self) -> &DenseShape {
+        &self.shape
+    }
+
+    /// Writes seat `slot`'s block-table row (pool block ids of its positions, in order); entries past `row` keep
+    /// their old value, which the kernels never read.
+    ///
+    /// # Errors
+    /// A slot or a row longer than the limits.
+    pub fn set_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
+        if slot >= self.limits.seats || row.len() > self.limits.max_blocks {
+            return Err(EngineError(format!(
+                "table row of seat {slot} with {} entries is outside the limits",
+                row.len()
+            )));
+        }
+        // past the pool, only an id of the store that is the key/value disk tier (one depth): its blocks are read through
+        // the streaming's bounce sets, never mapped
+        let tier = self
+            .transfer
+            .deep_geometry()
+            .filter(|_| self.store_is_the_tier());
+        let on_the_tier = |block: u32| {
+            tier.as_ref()
+                .is_some_and(|tier| tier.slot_of(block).is_some())
+        };
+        if let Some(block) = row
+            .iter()
+            .find(|&&b| b as usize >= self.limits.pool_blocks && !on_the_tier(b))
+        {
+            return Err(EngineError(format!(
+                "pool block {block} is outside the {} blocks of the pool",
+                self.limits.pool_blocks
+            )));
+        }
+        self.map_pool_for(row)?;
+        self.write_table_row(slot, row)
+    }
+
+    /// **Writes seat `slot`'s table row** with no map of its own (the shared pool manager maps the extents a row names
+    /// itself), held to the table's limits.
+    ///
+    /// # Errors
+    /// A slot or a row outside the limits.
+    pub(crate) fn write_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
+        if slot >= self.limits.seats || row.len() > self.limits.max_blocks {
+            return Err(EngineError(format!(
+                "table row of seat {slot} with {} entries is outside the limits",
+                row.len()
+            )));
+        }
+        let at = 4 * slot * self.limits.max_blocks;
+        for (cell, block) in self.tables[at..at + 4 * row.len()]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(row)
+        {
+            *cell = block.to_le_bytes();
+        }
+        Ok(())
+    }
+
+    /// **The bytes one block takes in one pool** (a layer's keys or its values): the kernels' own block
+    /// ([`Self::pool_block_bytes`]). It was the reservation over the block count, which a growable reservation rounded to
+    /// its granule makes larger than the block wherever the block is no divisor of the granule (an E4M3 block of 17,408
+    /// bytes): every map, trim and compaction then landed past the block it named.
+    fn block_bytes_a_pool(&self) -> usize {
+        usize::try_from(self.pool_block_bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// **Maps the pool blocks `row` names** (the one-budget mode; nothing in any other): every pool gets the blocks from the
+    /// mapped frontier up to the row's highest block, zeroed, or none of them. A map the card or the device's budget cannot
+    /// supply is refused as the pool being dry ([`crate::engine::POOL_FULL`]), with every pool as it was.
+    fn map_pool_for(&mut self, row: &[u32]) -> R<()> {
+        if self.pool_maps.is_empty() {
+            return Ok(());
+        }
+        // a streamed engine's store ids name no block of the card
+        let card = self.card_blocks();
+        let Some(top) = row
+            .iter()
+            .filter(|block| (**block as usize) < card)
+            .max()
+            .map(|block| *block as usize + 1)
+        else {
+            return Ok(());
+        };
+        if top <= self.mapped_blocks {
+            return Ok(());
+        }
+        let block = self.block_bytes_a_pool();
+        let (from, len) = (
+            self.mapped_blocks * block,
+            (top - self.mapped_blocks) * block,
+        );
+        let granule = self.pool_maps[0].granule();
+        let free = self.card.free_memory().map_err(fail)?;
+        let per_pool = (from + len).div_ceil(granule) * granule - from.div_ceil(granule) * granule;
+        if (per_pool * self.pool_maps.len()) as u64 > free {
+            return Err(EngineError(crate::engine::POOL_FULL.into()));
+        }
+        for index in 0..self.pool_maps.len() {
+            if let Err(error) = self.pool_maps[index].map_beside(from, len, free) {
+                // the failed pool too: a map whose runs were made and whose zeroing failed keeps them as its last map
+                for done in &mut self.pool_maps[..=index] {
+                    // a rollback's unmap the driver refuses (its wait refused inside a capture) leaves the granules
+                    // mapped and charged: room held until a later map takes them or a trim gives them back; said
+                    if let Err(refused) = done.undo_last_map() {
+                        eprintln!(
+                            "tenta-backend-nvidia rollback_unmap=refused kept=mapped-and-charged refusal={refused:?}"
+                        );
+                    }
+                }
+                if error.is_budget_short() || error.is_out_of_memory() {
+                    return Err(EngineError(crate::engine::POOL_FULL.into()));
+                }
+                return Err(fail(error));
+            }
+        }
+        self.mapped_blocks = top;
+        Ok(())
+    }
+
+    /// **This engine as the shared pool manager's device** (ADR-0069, `engine::pool_device`), `in_flight` what holds
+    /// blocks now: its growable pools in extents, every attention layer's keys then its values, no scratch block, and the
+    /// host store's slots past the card's blocks where it streams.
+    pub(crate) fn pool_device(
+        &mut self,
+        in_flight: tenta_pool_runtime::InFlight,
+    ) -> crate::engine::pool_device::NvidiaPoolDevice<'_, Self> {
+        crate::engine::pool_device::NvidiaPoolDevice::over(self, in_flight)
+    }
+
+    /// The pool blocks mapped now (the one-budget mode's frontier; zero in every other).
+    #[must_use]
+    pub const fn pool_mapped_blocks(&self) -> usize {
+        self.mapped_blocks
+    }
+
+    /// The bytes of one allocation granule of the pools' maps (zero outside the one-budget mode).
+    #[must_use]
+    pub fn growable_granule_bytes(&self) -> u64 {
+        self.pool_maps
+            .first()
+            .map_or(0, |pool| pool.granule() as u64)
+    }
+
+    /// **Charges every map of the pools to `account`** (the card's ledger, the memory plan's A12): the bytes mapped now are
+    /// registered and every later map is a grant of the device's one byte budget.
+    ///
+    /// # Errors
+    /// The budget has no room for the bytes the pools hold mapped already.
+    pub fn attach_ledger(&mut self, account: &Arc<tenta_cache::device_ledger::Account>) -> R<()> {
+        for pool in &mut self.pool_maps {
+            pool.attach_account(Arc::clone(account)).map_err(fail)?;
+        }
+        self.ledger = Some(Arc::clone(account));
+        Ok(())
+    }
+
+    /// **The attention this engine's streamed history is read by** ([`StreamAttention`]).
+    pub(crate) const fn stream_attention(&self) -> StreamAttention<'_> {
+        dense_attention(&self.card, &self.shape, &self.limits)
+    }
+
+    /// The streamed key/value history ([`KvStreamSide`]).
+    pub(crate) const fn kv_stream(&self) -> &KvStreamSide {
+        &self.kv
+    }
+
+    /// **Makes the streaming rings for `streamed_blocks` blocks of the store** (see [`KvStreamSide::make_rings`]),
+    /// charged to the engine's account.
+    ///
+    /// # Errors
+    /// A driver refusal or the budget's shortfall: no ring is left made.
+    pub(crate) fn make_streaming_rings(
+        &mut self,
+        streamed_blocks: usize,
+        part_rows: u32,
+        longest: usize,
+    ) -> R<()> {
+        let attention = dense_attention(&self.card, &self.shape, &self.limits);
+        self.kv.make_rings(
+            (attention, &self.stream, self.ledger.as_ref()),
+            streamed_blocks,
+            part_rows,
+            longest,
+        )
+    }
+
+    /// **Gives the streaming rings back** once nothing in flight reads them (see [`KvStreamSide::drop_rings`]).
+    ///
+    /// # Errors
+    /// A driver refusal while waiting.
+    pub(crate) fn drop_streaming_rings(&mut self) -> R<()> {
+        self.kv.drop_rings(&self.stream, self.ledger.as_ref())
+    }
+
+    /// **Streams the blocks past this engine's pool** (see [`KvStreamSide::enable`]): the pool the engine was cut for
+    /// stays the resident part, the block ids from its end up to `total_blocks` live in registered host memory, staged
+    /// through two rings of `ring_slots` blocks, with the records of `part_rows` rows of a seat past the ring. **Call
+    /// before the first step.**
+    ///
+    /// # Errors
+    /// As [`KvStreamSide::enable`].
+    pub(crate) fn enable_streaming(
+        &mut self,
+        total_blocks: usize,
+        ring_slots: u32,
+        part_rows: u32,
+        rings_now: bool,
+    ) -> R<()> {
+        let arena_block_bytes = usize::try_from(self.pool_block_bytes()).map_err(fail)?;
+        self.kv.enable(
+            dense_attention(&self.card, &self.shape, &self.limits),
+            self.one_row_attention().is_some(),
+            (total_blocks, self.layers.len()),
+            arena_block_bytes,
+            (ring_slots, part_rows),
+            rings_now,
+        )?;
+        // the block ids run on past the pool into the host store
+        self.limits.pool_blocks = total_blocks;
+        Ok(())
+    }
+
+    /// **Whether this engine streams a host store** (role 19; `engine::tier_store::streams_a_host_store_of`).
+    pub(crate) fn streams_a_host_store(&self) -> bool {
+        crate::engine::tier_store::streams_a_host_store_of(self)
+    }
+
+    /// **The store is the tier** (one depth, `engine::tier_store::store_is_the_tier_of`): the engine opened its pool's
+    /// store as the key/value disk tier.
+    pub(crate) fn store_is_the_tier(&self) -> bool {
+        crate::engine::tier_store::store_is_the_tier_of(self)
+    }
+
+    /// The host bytes the tier's bounce and spill sets pin (`engine::tier_store::bounce_bytes_of`).
+    pub(crate) fn bounce_bytes(&self) -> u64 {
+        crate::engine::tier_store::bounce_bytes_of(self)
+    }
+
+    /// **What a seal opens the store as the tier with** (`engine::tier_store::one_depth_of`), `None` off a one-memory card
+    /// or beside a host store.
+    ///
+    /// # Errors
+    /// The card's split rule refused.
+    pub(crate) fn one_depth(&self) -> R<Option<crate::engine::tier_store::OneDepth>> {
+        crate::engine::tier_store::one_depth_of(self)
+    }
+
+    /// **Opens `table`'s store as the key/value disk tier** (one depth, `engine::tier_store::open_store_as_the_tier_of`,
+    /// the hybrid engine's body): the tier's slots are blocks of this pool's own encoding (f16 or E4M3 with its scales).
+    ///
+    /// # Errors
+    /// As `engine::tier_store::open_store_as_the_tier_of`.
+    pub(crate) fn open_store_as_the_tier(
+        &mut self,
+        table: &tenta_cache::BlockTable,
+        ask: &tenta_pool_runtime::deep_queue::DiskStoreAsk,
+        ring_most: u32,
+    ) -> R<()> {
+        crate::engine::tier_store::open_store_as_the_tier_of(self, table, ask, ring_most)
+    }
+
+    /// Drops the one-row decode attention (a card test's hook: a streamed pass is then refused by name).
+    #[cfg(test)]
+    pub(crate) fn drop_one_row_attention(&mut self) {
+        self.kernels.flash_decode = None;
+        if let Some(cache) = self.kv_e4m3.as_mut() {
+            cache.flash_decode = None;
+        }
+    }
+
+    /// The engine's limits: its seats, blocks a seat, rows a step and pool blocks (past the card's where it streams).
+    pub(crate) const fn limits(&self) -> &EngineLimits {
+        &self.limits
+    }
+
+    /// **The blocks of the card's pool**: every block id below it lies on the card, every id at or past it (a streamed
+    /// engine's) is a slot of the host store.
+    fn card_blocks(&self) -> usize {
+        self.kv.card_blocks(self.limits.pool_blocks)
+    }
+
+    /// The one-row decode attention over the engine's pool: the E4M3 cache's or the f16 pool's.
+    fn one_row_attention(&self) -> Option<&FlashDecode> {
+        match &self.kv_e4m3 {
+            Some(cache) => cache.flash_decode.as_ref(),
+            None => self.kernels.flash_decode.as_ref(),
+        }
+    }
+
+    /// The seat the pool stages from the disk tier now (see [`KvStreamSide::stage_seat`]).
+    pub(crate) fn stage_seat(&mut self, seat: Option<usize>) {
+        self.kv.stage_seat(seat);
+    }
+
+    /// **The card this engine runs on**: its ledger is the one its account is of.
+    #[must_use]
+    pub const fn card(&self) -> &Arc<Card> {
+        &self.card
+    }
+
+    /// Refuses a seat outside the limits; the engine keeps nothing of a seat but its table row and its KV blocks
+    /// (the host's), so there is no state of its own to reset.
+    ///
+    /// # Errors
+    /// A slot outside the limits.
+    pub(crate) fn check_seat(&self, slot: usize) -> R<()> {
+        if slot >= self.limits.seats {
+            return Err(EngineError(format!("seat {slot} is outside the limits")));
+        }
+        Ok(())
+    }
+
+    /// Bytes of the key and value blocks [`Self::export_blocks`] reads for `blocks` blocks: every layer's keys of
+    /// the blocks, then its values.
+    pub(crate) fn kv_image_bytes(&self, blocks: usize) -> u64 {
+        self.layers.len() as u64 * blocks as u64 * 2 * self.pool_block_bytes()
+    }
+
+    /// The layers whose key/value blocks an image carries: every layer of the dense engine.
+    pub(crate) fn cached_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Bytes one block of one layer's key pool (or value pool) takes: the f16 rows, or the E4M3 rows with their scales.
+    #[must_use]
+    pub fn pool_block_bytes(&self) -> u64 {
+        if self.kv_e4m3.is_some() {
+            kv_e4m3::block_bytes(
+                self.shape.kv_heads,
+                CUDA_POOL_BLOCK_POSITIONS,
+                self.shape.head_dim,
+            )
+        } else {
+            self.shape.kv_block_bytes_per_layer() / 2
+        }
+    }
+
+    /// Whether the pools hold E4M3 rows ([`Self::set_kv_e4m3`]).
+    #[must_use]
+    pub const fn kv_e4m3(&self) -> bool {
+        self.kv_e4m3.is_some()
+    }
+
+    /// **Switches the key/value cache to E4M3** (`evidence/TF-P02-104/fp8-kv-design-20261027.md`): every position of every kv
+    /// head is stored as one byte a value under an `f32` scale (`peak / 448`), and the attention reads the codes times the
+    /// scale in the f16 kernels' summation order. Reallocates the pools (zeroed) and drops the recorded graphs, so it is
+    /// called before the first step.
+    ///
+    /// # Errors
+    /// A head width the E4M3 cache is not built for, the half-probability prompt attention on (it has no E4M3 form), or
+    /// a driver refusal.
+    pub fn set_kv_e4m3(&mut self) -> R<()> {
+        if self.kv_e4m3.is_some() {
+            return Ok(());
+        }
+        // the store's slots are laid out at the pool's block bytes when the engine begins to stream
+        if self.kv.streams() {
+            return Err(EngineError(
+                "a streamed pool keeps the cache encoding it streamed with; choose the E4M3 cache before streaming".into(),
+            ));
+        }
+        // the one-budget pools are reserved for the encoding the load named; another is a load of its own
+        if !self.pool_maps.is_empty() {
+            return Err(EngineError(
+                "a one-budget pool keeps the cache encoding its load named; load the model with the E4M3 cache instead".into(),
+            ));
+        }
+        let d = self.shape.head_dim;
+        if !kv_e4m3_width_served(d) {
+            return Err(EngineError(format!(
+                "the E4M3 cache is built for heads that are a multiple of 64 up to 256, and every width the flash attention serves where it is the attention, not {d}"
+            )));
+        }
+        let card = &self.card;
+        let loaded = KvE4m3Kernels::load(card, &self.shape, &self.limits)?;
+        if self.half_prompt && loaded.prompt_flash.is_none() && loaded.flash_decode.is_none() {
+            return Err(EngineError(
+                "the half-probability prompt attention over an E4M3 cache is built for sm_121a"
+                    .into(),
+            ));
+        }
+        let bytes = self.limits.pool_blocks
+            * kv_e4m3::block_bytes(self.shape.kv_heads, CUDA_POOL_BLOCK_POSITIONS, d) as usize;
+        for layer in &mut self.layers {
+            // the old pools go first, so the card never holds both
+            layer.k_pool = plain_zeros(card, 16)?;
+            layer.v_pool = plain_zeros(card, 16)?;
+            layer.k_pool = plain_zeros(card, bytes)?;
+            layer.v_pool = plain_zeros(card, bytes)?;
+        }
+        self.graph_set = dense_graph_set();
+        self.kv_e4m3 = Some(loaded);
+        Ok(())
+    }
+
+    /// Reads the bytes `start..start + window.len()` of the image of pool blocks `blocks` (consecutive ids read
+    /// together) into `window`, straight from the pools: the image is every layer's keys of all the blocks in order
+    /// and then its values, the one `Engine::export_blocks` reads, and no byte of it is staged.
+    ///
+    /// # Errors
+    /// A window past the image, a block outside the pool or a driver refusal.
+    pub(crate) fn export_blocks(&self, blocks: &[u32], start: usize, window: &mut [u8]) -> R<()> {
+        self.visit_blocks(blocks, start, window, |pool, from, bytes| {
+            pool.view(from, bytes.len())
+                .map_err(fail)?
+                .read(bytes)
+                .map_err(fail)
+        })
+    }
+
+    /// Calls `body(pool, byte offset in the pool, the image's bytes for that part of a run)` for every run of
+    /// consecutive blocks of every layer's keys and then values, in the order of the image, over the bytes
+    /// `start..start + window.len()` of the image alone.
+    fn visit_blocks(
+        &self,
+        blocks: &[u32],
+        start: usize,
+        window: &mut [u8],
+        mut body: impl FnMut(&DeviceBuffer, usize, &mut [u8]) -> R<()>,
+    ) -> R<()> {
+        // an image is of card blocks: a store slot's bytes move through the pool device's copies
+        let card = self.card_blocks();
+        if let Some(block) = blocks.iter().find(|&&b| b as usize >= card) {
+            return Err(EngineError(format!(
+                "pool block {block} is outside the {card} blocks of the card's pool"
+            )));
+        }
+        let one = self.pool_block_bytes() as usize;
+        let image_bytes = usize::try_from(self.kv_image_bytes(blocks.len())).map_err(fail)?;
+        let limit = start
+            .checked_add(window.len())
+            .filter(|limit| *limit <= image_bytes)
+            .ok_or_else(|| EngineError("a window past the key/value image".into()))?;
+        let mut at = 0;
+        for layer in &self.layers {
+            for pool in [&layer.k_pool, &layer.v_pool] {
+                let mut index = 0;
+                while index < blocks.len() {
+                    let mut end = index + 1;
+                    while end < blocks.len() && blocks[end] == blocks[end - 1] + 1 {
+                        end += 1;
+                    }
+                    let length = (end - index) * one;
+                    let (from, to) = (at.max(start), (at + length).min(limit));
+                    if from < to {
+                        body(
+                            pool,
+                            blocks[index] as usize * one + (from - at),
+                            &mut window[from - start..to - start],
+                        )?;
+                    }
+                    at += length;
+                    index = end;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The logits of row `row` of the last step; after a prompt pass only each seat's last row has them.
+    ///
+    /// # Errors
+    /// A row outside the limits, a row with no logits, or a driver refusal.
+    pub fn logits(&self, row: usize) -> R<Vec<f32>> {
+        if row >= self.limits.max_rows {
+            return Err(EngineError(format!("row {row} is outside the limits")));
+        }
+        let per = self.last_per_seat;
+        let row = if per > 1 {
+            if row % per != per - 1 {
+                return Err(EngineError(format!(
+                    "row {row} has no logits: the last step carried {per} rows a seat and answers each seat's last"
+                )));
+            }
+            row / per
+        } else {
+            row
+        };
+        let bytes = self.shape.vocabulary as usize * 4;
+        let mut out = vec![0u8; bytes];
+        self.buffers
+            .logits
+            .view(row * bytes, bytes)
+            .map_err(fail)?
+            .read(&mut out)
+            .map_err(fail)?;
+        Ok(f32_values(&out))
+    }
+
+    /// The greedy token (largest logit, lowest index among equals, never a NaN) of each of the first `rows` logit
+    /// rows of the last step (every row of a decode step, each seat's last of a prompt pass), chosen on the card: the
+    /// token word of [`Self::greedy_picks`].
+    ///
+    /// # Errors
+    /// As [`Self::greedy_picks`].
+    pub fn greedy(&self, rows: usize) -> R<Vec<u32>> {
+        Ok(self
+            .greedy_picks(rows)?
+            .into_iter()
+            .map(|record| record[0])
+            .collect())
+    }
+
+    /// **The greedy pick of each of the first `rows` logit rows of the last step** (ABI 32 group 33), chosen on the
+    /// card and answered as the four words of `GreedyPickRepr` (token, candidates, value bits, zero): the row's largest
+    /// value, the lowest index holding it, never a NaN, and the count of values above negative infinity. A function of
+    /// the row's values alone.
+    ///
+    /// # Errors
+    /// More rows than the limits or a driver refusal.
+    pub fn greedy_picks(&self, rows: usize) -> R<Vec<[u32; 4]>> {
+        if rows > self.limits.max_rows {
+            return Err(EngineError(format!("{rows} rows are outside the limits")));
+        }
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        self.queue_picks(rows)?;
+        self.stream.synchronize().map_err(fail)?;
+        self.read_picks(rows)
+    }
+
+    /// **A decode step (one row a seat) and the greedy picks of its rows** in one wait: the pick kernel is queued
+    /// behind the step's launches, and the picks are [`Self::greedy_picks`]' of the same step bit for bit.
+    ///
+    /// # Errors
+    /// As [`Self::step`] and [`Self::greedy_picks`].
+    pub fn step_picks(&mut self, rows: &[StepRow]) -> R<Vec<[u32; 4]>> {
+        self.queue_with(rows, 1, false)?;
+        self.queue_picks(rows.len())?;
+        self.card.synchronize()?;
+        self.read_picks(rows.len())
+    }
+
+    /// Queues the pick kernel over the first `rows` rows of the logits on the engine's stream, into the current pick
+    /// slot, and the copy of its records into that slot's pinned staging behind it.
+    fn queue_picks(&self, rows: usize) -> R<()> {
+        let launch = greedy_pick::launch_config(rows as u32).ok_or("greedy pick launch")?;
+        let slot = self.pick_slot;
+        self.kernels.greedy_pick.launch(
+            launch.grid,
+            launch.block,
+            0,
+            &[
+                Arg::Ptr(&self.buffers.logits),
+                Arg::Ptr(&self.buffers.picked[slot]),
+                Arg::U32(self.shape.vocabulary),
+            ],
+            Some(&self.stream),
+        )?;
+        self.buffers.picked[slot]
+            .view(0, 16 * rows)
+            .and_then(|view| view.read_async(&self.pick_staging[slot], 0, &self.stream))
+            .map_err(fail)
+    }
+
+    /// Selects the pick slot (0 or 1) of the next pick kernel and the read of its records.
+    pub fn select_pick_slot(&mut self, slot: usize) {
+        self.pick_slot = slot & 1;
+    }
+
+    /// Reads the picks of the first `rows` rows the queued pick kernel wrote and copied (the stream has finished both).
+    fn read_picks(&self, rows: usize) -> R<Vec<[u32; 4]>> {
+        let out = &self.pick_staging[self.pick_slot].as_slice()[..16 * rows];
+        let (records, _) = out.as_chunks::<16>();
+        Ok(records
+            .iter()
+            .map(|record| {
+                let word = |at: usize| {
+                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+                };
+                [word(0), word(4), word(8), word(12)]
+            })
+            .collect())
+    }
+
+    /// Writes a step's rows (tokens, positions, lengths and each row's block-table row) to the device buffers the
+    /// launches read, as copies queued on the engine's stream from pinned staging.
+    fn write_rows(&self, rows: &[StepRow]) -> R<()> {
+        let words = |v: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
+            v.flat_map(u32::to_le_bytes).collect()
+        };
+        let b = &self.buffers;
+        let per = 4 * self.limits.max_blocks;
+        let mut table = Vec::with_capacity(rows.len() * per);
+        for (index, r) in rows.iter().enumerate() {
+            let at = r.slot as usize * per;
+            let first = table.len();
+            table.extend_from_slice(&self.tables[at..at + per]);
+            // a streamed row's ring span names block zero: its host blocks' ids lie past the layer's pool
+            self.kv.pool_table_row(index, &mut table[first..]);
+        }
+        let mut staging = self
+            .row_staging
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        staging.begin(&self.stream).map_err(fail)?;
+        let mut put = |buffer: &DeviceBuffer, bytes: &[u8]| -> R<()> {
+            let view = buffer.view(0, bytes.len()).map_err(fail)?;
+            staging.put(&view, bytes, &self.stream).map_err(fail)
+        };
+        put(&b.ids, &words(&mut rows.iter().map(|r| r.token)))?;
+        put(&b.pos, &words(&mut rows.iter().map(|r| r.position)))?;
+        put(&b.lens, &words(&mut rows.iter().map(|r| r.position + 1)))?;
+        put(&b.table, &table)?;
+        if let Some(plan) = &self.chain {
+            put(&b.chain_src, &words(&mut plan.sources.iter().copied()))?;
+        }
+        staging.seal(&self.stream).map_err(fail)
+    }
+
+    /// One step. `rows` are grouped by seat, `per_seat` consecutive rows each (1 for decode rows, a chunk's length
+    /// for prefill: one seat's tokens at consecutive positions); the logits are left for [`Self::logits`] and
+    /// [`Self::greedy`].
+    ///
+    /// # Errors
+    /// More rows than the limits, rows not a multiple of `per_seat`, a chunk that is not one seat's consecutive
+    /// positions, a slot outside the limits, a position past the block table, a token outside the vocabulary, or a
+    /// driver refusal.
+    pub fn step(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
+        self.step_with(rows, per_seat, false)
+    }
+
+    /// [`Self::step`] for a prompt chunk of `per_seat` rows a seat, one row included: with the half-probability prompt
+    /// attention on ([`Self::set_half_prompt_attention`]) every prompt row, a chunk of one too, takes it, so a row's bits
+    /// do not depend on the width of the chunk it sits in.
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    pub fn step_prompt(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
+        self.step_with(rows, per_seat, true)
+    }
+
+    /// Whether the one-row tensor-core attention serves every row of this engine.
+    #[must_use]
+    pub fn has_flash_decode(&self) -> bool {
+        self.one_row_attention().is_some()
+    }
+
+    /// Turns the half-probability tensor-core prompt attention on or off.
+    ///
+    /// # Errors
+    /// On for a head width the kernel is not built for.
+    pub fn set_half_prompt_attention(&mut self, on: bool) -> R<()> {
+        if on && self.has_flash_decode() {
+            self.half_prompt = true;
+            return Ok(());
+        }
+        if on
+            && self
+                .kv_e4m3
+                .as_ref()
+                .is_some_and(|cache| cache.prompt_flash.is_none())
+        {
+            return Err(EngineError(
+                "the half-probability prompt attention over an E4M3 cache is built for sm_121a"
+                    .into(),
+            ));
+        }
+        if on && self.kernels.prompt_flash.is_none() {
+            return Err(EngineError(format!(
+                "the half-precision prompt attention is built for heads of 64 and 128, not {}",
+                self.shape.head_dim
+            )));
+        }
+        self.half_prompt = on;
+        Ok(())
+    }
+
+    /// Whether the half-probability prompt attention is on.
+    #[must_use]
+    pub const fn half_prompt_attention(&self) -> bool {
+        self.half_prompt
+    }
+
+    /// The width the split attention kernels accumulate in; `None` where the engine has no split attention.
+    #[must_use]
+    pub fn split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        self.one_row_attention().map(|flash| flash.plan.accumulate)
+    }
+
+    fn step_with(&mut self, rows: &[StepRow], per_seat: usize, prompt: bool) -> R<()> {
+        self.queue_with(rows, per_seat, prompt)?;
+        self.card.synchronize()?;
+        Ok(())
+    }
+
+    /// [`Self::step_with`] without the wait: the rows written and the launches queued on the engine's stream.
+    fn queue_with(&mut self, rows: &[StepRow], per_seat: usize, prompt: bool) -> R<()> {
+        if rows.is_empty()
+            || per_seat == 0
+            || !rows.len().is_multiple_of(per_seat)
+            || rows.len() > self.limits.max_rows
+        {
+            return Err(EngineError(format!(
+                "{} rows of {per_seat} per seat do not fit a step of at most {}",
+                rows.len(),
+                self.limits.max_rows
+            )));
+        }
+        let positions = self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        for row in rows {
+            if row.slot as usize >= self.limits.seats
+                || row.position as usize >= positions
+                || row.token >= self.shape.vocabulary
+            {
+                return Err(EngineError(format!(
+                    "row of seat {} at position {} with token {} is outside the limits",
+                    row.slot, row.position, row.token
+                )));
+            }
+        }
+        for chunk in rows.chunks(per_seat) {
+            if chunk
+                .windows(2)
+                .any(|w| w[1].slot != w[0].slot || w[1].position != w[0].position + 1)
+            {
+                return Err(EngineError(
+                    "a chunk is not one seat's tokens at consecutive positions".into(),
+                ));
+            }
+        }
+        self.last_per_seat = per_seat;
+        self.pass_firsts = rows
+            .iter()
+            .step_by(per_seat)
+            .map(|row| row.position)
+            .collect();
+        // a streamed pass's plan comes first: the rows' pool tables are written over it; the dense engine has no disk
+        // tier below its store, so no row names a deep slot
+        let (kv_heads, target) = (self.shape.kv_heads, target_of(&self.card)?);
+        let one_row_attention = self.one_row_attention().is_some();
+        self.kv.begin_pass(
+            rows,
+            (&self.tables, self.limits.max_blocks),
+            None,
+            // a pass of one row a seat takes no prompt tiles (`prompt_tiles: per_seat > 1`)
+            (kv_heads, target, one_row_attention, per_seat == 1),
+            &self.stream,
+            || {
+                self.layers
+                    .iter()
+                    .map(|layer| (&layer.k_pool, &layer.v_pool))
+                    .collect()
+            },
+        )?;
+        self.write_rows(rows)?;
+        self.launch_chain_ids(rows.len())?;
+        let m = rows.len() as u32;
+        if per_seat != 1 || prompt {
+            self.launches(m, per_seat, prompt)?;
+            return Ok(());
+        }
+        let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
+        let grid = self.kernels.flash_decode.as_ref().map_or(0, |fd| {
+            crate::engine::flash_decode_grid(&fd.plan, self.shape.kv_heads, longest)
+        });
+        self.decode_grid.set(grid);
+        let launched = self.launch_decode(m, grid);
+        self.decode_grid.set(0);
+        launched
+    }
+
+    /// Queues a decode step of `m` rows whose attention launches `grid` splits a key head: the recorded graph of `m`
+    /// rows, retargeted to `grid` when it was captured with a grid that is smaller or more than twice as big (one
+    /// update in place, no second graph), else the kernels directly.
+    fn launch_decode(&mut self, m: u32, grid: u32) -> R<()> {
+        // a step that streams a row launches its kernels directly: a recorded graph reads the layers' own pools
+        if !self.graph_set.enabled() || self.kv.streams_this_step() {
+            return self.launches(m, 1, false);
+        }
+        if self.graph_set.wants_retarget(m, grid) {
+            let Some(template) = self.capture_decode(m)? else {
+                // the capture was skipped, so the recorded graph keeps a grid this step must not replay: the
+                // kernels directly, the graph left for a later step to retarget
+                self.graph_set.note_eager_step();
+                return self.launches(m, 1, false);
+            };
+            // the update is not made while an earlier replay of the graph may still run
+            self.stream.synchronize().map_err(fail)?;
+            // a refused update drops the graph, which records afresh below
+            let _ = self.graph_set.retarget(m, &template, grid);
+        }
+        if !(self.graph_set.contains(m) || self.record_decode_graph(m)?)
+            || !self.graph_set.launch(m, &self.stream)?
+        {
+            self.graph_set.note_eager_step();
+            self.launches(m, 1, false)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this engine can leave a decode step on the card ([`Self::step_submit`]): it always can, being one card
+    /// with no exchange and no drafter.
+    #[must_use]
+    pub const fn defers_steps(&self) -> bool {
+        true
+    }
+
+    /// **Starts a decode step (one row a seat) and returns without waiting** (ABI 36 group 35): the launches and the
+    /// copy of the rows' logits into a page-locked buffer are queued on the engine's stream and an event recorded
+    /// behind them; [`Self::step_collect`] answers the rows, bit for bit [`Self::step`]'s and [`Self::logits`]'.
+    ///
+    /// # Errors
+    /// What [`Self::step`] refuses, or a driver refusal.
+    pub fn step_submit(&mut self, rows: &[StepRow]) -> R<crate::engine::CardStepFlight> {
+        let start = self.card.create_event().map_err(fail)?;
+        start.record(Some(&self.stream)).map_err(fail)?;
+        self.queue_with(rows, 1, false)?;
+        let bytes = self.shape.vocabulary as usize * 4;
+        let Some(pinned) = self.logits_pinned.as_ref() else {
+            return Err(EngineError("no pinned logits buffer".into()));
+        };
+        self.buffers
+            .logits
+            .view(0, rows.len() * bytes)
+            .and_then(|view| view.read_async(pinned, 0, &self.stream))
+            .map_err(fail)?;
+        let event = self.card.create_event().map_err(fail)?;
+        event.record(Some(&self.stream)).map_err(fail)?;
+        Ok(crate::engine::CardStepFlight::new(start, event, rows.len()))
+    }
+
+    /// Queues the token copy of a chained step over its `rows` rows, behind the row uploads and before the launches; nothing
+    /// for a step that is not chained.
+    fn launch_chain_ids(&self, rows: usize) -> R<()> {
+        let Some(plan) = &self.chain else {
+            return Ok(());
+        };
+        let launch = elementwise::chain_ids_launch(rows as u32).ok_or("chain ids launch")?;
+        self.kernels.chain_ids.launch(
+            launch.grid,
+            launch.block,
+            0,
+            &[
+                Arg::Ptr(&self.buffers.ids),
+                Arg::Ptr(&self.buffers.chain_src),
+                Arg::Ptr(&self.buffers.picked[plan.previous_slot & 1]),
+                Arg::U32(rows as u32),
+            ],
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
+    /// **Starts a greedy decode step (one row a seat) and returns without waiting** (ABI 44 group 41): the rows written,
+    /// `chain` (when there is one) copying the tokens of the rows that read the previous ticket's picks, the launches, the pick
+    /// kernel into pick slot `slot` and the copy of its records into that slot's pinned staging, and an event behind all
+    /// of it. [`Self::collect_greedy`] answers the records.
+    ///
+    /// # Errors
+    /// What [`Self::step`] refuses, a chain that names a row the rows do not have, or a driver refusal.
+    pub fn submit_greedy(
+        &mut self,
+        rows: &[StepRow],
+        chain: Option<(usize, Vec<u32>)>,
+        slot: usize,
+    ) -> R<crate::engine::CardStepFlight> {
+        let chain = chain.map(|(previous_slot, sources)| crate::engine::ChainPlan {
+            previous_slot,
+            sources,
+        });
+        if chain
+            .as_ref()
+            .is_some_and(|plan| plan.sources.len() != rows.len())
+        {
+            return Err(EngineError("a chain source a row".into()));
+        }
+        let start = self.card.create_event().map_err(fail)?;
+        start.record(Some(&self.stream)).map_err(fail)?;
+        self.select_pick_slot(slot);
+        self.chain = chain;
+        let queued = self.queue_with(rows, 1, false);
+        self.chain = None;
+        queued?;
+        self.queue_picks(rows.len())?;
+        let event = self.card.create_event().map_err(fail)?;
+        event.record(Some(&self.stream)).map_err(fail)?;
+        Ok(crate::engine::CardStepFlight::new(start, event, rows.len()))
+    }
+
+    /// **Waits for the step of [`Self::submit_greedy`] and answers its pick records** from pick slot `slot`'s staging.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub fn collect_greedy(
+        &self,
+        flight: &crate::engine::CardStepFlight,
+        slot: usize,
+    ) -> R<Vec<[u32; 4]>> {
+        flight.wait().map_err(fail)?;
+        let out = &self.pick_staging[slot & 1].as_slice()[..16 * flight.rows()];
+        let (records, _) = out.as_chunks::<16>();
+        Ok(records
+            .iter()
+            .map(|record| {
+                let word = |at: usize| {
+                    u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+                };
+                [word(0), word(4), word(8), word(12)]
+            })
+            .collect())
+    }
+
+    /// Whether this engine can chain greedy decode steps: it leaves a step on the card and makes the greedy pick there.
+    #[must_use]
+    pub const fn chain_supported(&self) -> bool {
+        self.defers_steps()
+    }
+
+    /// **Whether queueing a decode step of these rows behind a step in flight would make the host wait for the card**: its
+    /// recorded graph is to be retargeted (the longest row's grid outgrew it) or is not recorded yet (a capture). Nothing is
+    /// counted or recorded by asking.
+    #[must_use]
+    pub fn chain_would_drain(&self, rows: &[StepRow]) -> bool {
+        if !self.graph_set.enabled() {
+            return false;
+        }
+        let m = rows.len() as u32;
+        let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
+        let grid = self.kernels.flash_decode.as_ref().map_or(0, |fd| {
+            crate::engine::flash_decode_grid(&fd.plan, self.shape.kv_heads, longest)
+        });
+        !self.graph_set.contains(m) || self.graph_set.would_retarget(m, grid)
+    }
+
+    /// Whether the step in `flight` has completed, without waiting.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub fn step_done(&self, flight: &crate::engine::CardStepFlight) -> R<bool> {
+        flight.is_complete().map_err(fail)
+    }
+
+    /// **Waits for the step in `flight` and writes its rows**, row `j` into `into[j]` (one vocabulary each).
+    ///
+    /// # Errors
+    /// A step that failed on the card, destinations that are not the step's rows, or a driver refusal.
+    pub fn step_collect(
+        &mut self,
+        flight: &crate::engine::CardStepFlight,
+        into: &mut [&mut [f32]],
+        copiers: usize,
+    ) -> R<()> {
+        flight.wait().map_err(fail)?;
+        let width = self.shape.vocabulary as usize;
+        if into.len() != flight.rows() || into.iter().any(|row| row.len() != width) {
+            return Err(EngineError(format!(
+                "{} destinations for the {} rows of a step of {width} values each",
+                into.len(),
+                flight.rows()
+            )));
+        }
+        let Some(pinned) = self.logits_pinned.as_ref() else {
+            return Err(EngineError("no pinned logits buffer".into()));
+        };
+        crate::engine::Engine::spread_rows(pinned, width, into, copiers);
+        Ok(())
+    }
+
+    /// Records the decode graph of `m` rows when the card has room for it beside the margin (the hybrid engine's
+    /// rule, `Engine::record_decode_graphs`); answers whether it is recorded, a declined count stepping eagerly.
+    ///
+    /// # Errors
+    /// A driver refusal other than the card running out of memory.
+    fn record_decode_graph(&mut self, m: u32) -> R<bool> {
+        if !self.graph_set.worth_capturing(&self.card, m)? {
+            return Ok(false);
+        }
+        match self.capture_decode(m)? {
+            Some(template) => self
+                .graph_set
+                .admit(&self.card, m, self.decode_grid.get(), template),
+            // the capture was skipped: nothing is recorded and the step launches its kernels directly
+            None => Ok(false),
+        }
+    }
+
+    /// Captures the launches of a decode step of `m` rows at the attention grid being queued; `None` where the
+    /// capture was skipped (the card's capture gate was not free in time), nothing recorded and nothing queued.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn capture_decode(&mut self, m: u32) -> R<Option<crate::driver::ffi::GraphTemplate>> {
+        let Some(capture) = self.stream.begin_capture()? else {
+            return Ok(None);
+        };
+        let launched = self.launches(m, 1, false);
+        let template = capture.end();
+        launched?;
+        Ok(Some(template?))
+    }
+
+    /// The decode graphs the engine holds recorded now.
+    #[cfg(test)]
+    pub(crate) fn recorded_graphs(&self) -> usize {
+        self.graph_set.recorded()
+    }
+
+    /// The decode steps that launched their kernels directly, a graph not replayed.
+    #[cfg(test)]
+    pub(crate) fn eager_decode_steps(&self) -> u64 {
+        self.graph_set.eager_steps()
+    }
+
+    /// The splits a key head of the last decode attention launch that was queued or captured (the grid of its longest
+    /// row, see [`crate::engine::flash_decode_grid`]); a replayed graph carries the grid it was captured with, up to
+    /// twice the step's need. 0 before one, and where the one-row attention is not built.
+    #[must_use]
+    pub fn launched_decode_grid(&self) -> u32 {
+        self.launched_grid.get()
+    }
+
+    /// Queues one step's launches on the engine's stream for `m` rows of `per_seat` a seat; nothing a launch takes
+    /// depends on more than `m` and `per_seat`, so a recorded graph of them serves every step of that shape.
+    fn launches(&self, m: u32, per_seat: usize, prompt: bool) -> R<()> {
+        let DenseShape {
+            hidden,
+            q_heads,
+            kv_heads,
+            head_dim,
+            eps,
+            vocabulary,
+            ..
+        } = self.shape;
+        let (kernels, b, stream) = (&self.kernels, &self.buffers, &self.stream);
+        let max_blocks = self.limits.max_blocks as u32;
+        let cache_block_bytes = u32::try_from(self.pool_block_bytes()).map_err(fail)?;
+        let l1 = |n: u32| [n.div_ceil(256), 1, 1];
+        // the rows of `input` (after `input += add`) normed and quantised for the next product
+        let rms_quantise = |input: &DeviceBuffer,
+                            add: Option<&DeviceBuffer>,
+                            gain: &DeviceBuffer,
+                            rows: u32|
+         -> R<()> {
+            let c = rms_norm::launch_config(rows).ok_or("rms launch")?;
+            let mut args = vec![Arg::Ptr(input)];
+            args.extend(add.map(Arg::Ptr));
+            args.extend([
+                Arg::Ptr(gain),
+                Arg::Ptr(&b.xq),
+                Arg::Ptr(&b.xd),
+                Arg::Ptr(&b.xa),
+                Arg::U32(hidden),
+                f(eps),
+            ]);
+            let kernel = if add.is_some() {
+                &kernels.add_rms_quant
+            } else {
+                &kernels.rms_quant
+            };
+            kernel.launch(c.grid, c.block, 0, &args, Some(stream))?;
+            Ok(())
+        };
+        let quantise = |input: &DeviceBuffer, k: u32, rows: u32| -> R<()> {
+            let c = kquant_gemm::quantize_launch_config(k, rows).map_err(fail)?;
+            kernels.quant.launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    Arg::Ptr(input),
+                    Arg::Ptr(&b.xq),
+                    Arg::Ptr(&b.xd),
+                    Arg::Ptr(&b.xa),
+                    Arg::U32(k),
+                    Arg::U32(rows),
+                ],
+                Some(stream),
+            )?;
+            Ok(())
+        };
+        // the product of the quantised rows the last `quantise` left; `parts` splits its rows into outputs of
+        // their own (the widths of all but the last)
+        let min_blocks = self.min_blocks;
+        let products = |w: &KMatrix, outs: &[&DeviceBuffer], parts: &[u32], rows: u32| -> R<()> {
+            let (kernel, c) = if outs.len() == 1 && dense_chained(w.n, rows) {
+                let kernel = if w.q6 {
+                    &kernels.q6_chain
+                } else {
+                    &kernels.q4_chain
+                };
+                let c = kquant_gemm::chain_launch_config(w.k, w.n, rows, DENSE_CHAIN_WARPS)
+                    .map_err(fail)?;
+                (kernel, c)
+            } else {
+                let mut tiling = dense_tiling(target_of(&self.card)?, w.n, rows, min_blocks);
+                let set = match (w.q6, outs.len() > 1) {
+                    (false, false) => &kernels.q4,
+                    (true, false) => &kernels.q6,
+                    (false, true) => &kernels.q4_split,
+                    (true, true) => &kernels.q6_split,
+                };
+                // a card that loaded the GB10's Q4_K prompt tile runs it for prompt-sized products
+                if rows > GB10_PROMPT_ROWS && set.iter().any(|(t, _)| *t == GB10_Q4_PROMPT_TILING) {
+                    tiling = GB10_Q4_PROMPT_TILING;
+                }
+                let kernel = &set
+                    .iter()
+                    .find(|(t, _)| *t == tiling)
+                    .ok_or("a tiling the engine did not load")?
+                    .1;
+                let c = kquant_gemm::product_launch_config(w.k, w.n, rows, tiling.0, tiling.1)
+                    .map_err(fail)?;
+                (kernel, c)
+            };
+            let mut args = vec![
+                Arg::Ptr(&w.data),
+                Arg::Ptr(&b.xq),
+                Arg::Ptr(&b.xd),
+                Arg::Ptr(&b.xa),
+            ];
+            args.extend(outs.iter().map(|o| Arg::Ptr(o)));
+            args.extend([Arg::U32(w.k), Arg::U32(w.n), Arg::U32(rows)]);
+            args.extend(parts.iter().map(|&p| Arg::U32(p)));
+            kernel.launch(c.grid, c.block, 0, &args, Some(stream))?;
+            Ok(())
+        };
+        let product = |w: &KMatrix, out: &DeviceBuffer, rows: u32| -> R<()> {
+            products(w, &[out], &[], rows)
+        };
+        // the joined matrices' products, their parts into `outs` in order
+        let joined_products = |groups: &[Joined], outs: &[&DeviceBuffer], rows: u32| -> R<()> {
+            let mut next = 0;
+            for group in groups {
+                let take = &outs[next..next + group.parts.len()];
+                next += group.parts.len();
+                if take.len() == 1 {
+                    product(&group.matrix, take[0], rows)?;
+                } else {
+                    // the split product writes three parts; a third of none takes the second's buffer
+                    let three = [take[0], take[1], *take.get(2).unwrap_or(&take[1])];
+                    products(&group.matrix, &three, &group.parts[..2], rows)?;
+                }
+            }
+            Ok(())
+        };
+        let add = |a: &DeviceBuffer, x: &DeviceBuffer, n: u32| -> R<()> {
+            kernels.add.launch(
+                l1(n),
+                [256, 1, 1],
+                0,
+                &[Arg::Ptr(a), Arg::Ptr(x), Arg::Ptr(a), Arg::U32(n)],
+                Some(stream),
+            )?;
+            Ok(())
+        };
+        let g = kquant_gemm::gather_launch_config(m, hidden).map_err(fail)?;
+        kernels.gather.launch(
+            g.grid,
+            g.block,
+            0,
+            &[
+                Arg::Ptr(&self.embedding),
+                Arg::Ptr(&b.ids),
+                Arg::Ptr(&b.x),
+                Arg::U32(hidden),
+                Arg::U32(vocabulary),
+            ],
+            Some(stream),
+        )?;
+        // the residual of the previous layer's down product, added by the norm that follows it
+        let mut pending = false;
+        for (ordinal, layer) in self.layers.iter().enumerate() {
+            // set when the attention's combine already quantised its row for the output product
+            let mut quantised = false;
+            rms_quantise(&b.x, pending.then_some(&b.proj), &layer.attn_norm, m)?;
+            joined_products(&layer.qkv, &[&b.q, &b.kproj, &b.vproj], m)?;
+            // the queries' rotary and (an f16 pool's) the keys', once for every round of the pass; the E4M3 append
+            // rotates the keys itself
+            let rotated: &[(&DeviceBuffer, u32)] = match &self.kv_e4m3 {
+                Some(_) => &[(&b.q, q_heads)],
+                None => &[(&b.q, q_heads), (&b.kproj, kv_heads)],
+            };
+            for &(rows, heads) in rotated {
+                let rq = rotary::launch_config(m, heads, head_dim / 2).ok_or("rotary launch")?;
+                kernels.rotary.launch(
+                    rq.grid,
+                    rq.block,
+                    0,
+                    &[
+                        Arg::Ptr(rows),
+                        Arg::Ptr(&self.cos),
+                        Arg::Ptr(&self.sin),
+                        Arg::Ptr(&b.pos),
+                        Arg::U32(heads),
+                        Arg::U32(head_dim),
+                        Arg::U32(head_dim / 2),
+                        Arg::U32(m),
+                    ],
+                    Some(stream),
+                )?;
+            }
+            let append = match &self.kv_e4m3 {
+                Some(cache) => KeyAppend::E4m3 {
+                    append: &cache.append,
+                    cos: &self.cos,
+                    sin: &self.sin,
+                    block_bytes: cache_block_bytes,
+                },
+                None => KeyAppend::F16 {
+                    append: &kernels.append,
+                },
+            };
+            let flash_decode = self.one_row_attention();
+            // without the one-row tensor-core attention, a prompt pass shares each seat's keys and values across a
+            // tile of its rows
+            let flash = match &self.kv_e4m3 {
+                Some(cache) => cache.prompt_flash.as_ref(),
+                None => self.kernels.prompt_flash.as_ref(),
+            }
+            .filter(|_| self.half_prompt && prompt && flash_decode.is_none());
+            layer_rounds(
+                &self.kv,
+                (ordinal, stream),
+                || {
+                    self.layers
+                        .iter()
+                        .map(|layer| (&layer.k_pool, &layer.v_pool))
+                        .collect()
+                },
+                |ring| {
+                    append.write(
+                        KeyRows {
+                            keys: &b.kproj,
+                            values: &b.vproj,
+                            positions: &b.pos,
+                            kv_heads,
+                            head_dim,
+                            block_positions: CUDA_POOL_BLOCK_POSITIONS,
+                        },
+                        &write_runs(ring, m),
+                        ring,
+                        ([&layer.k_pool, &layer.v_pool, &b.table], max_blocks),
+                        stream,
+                    )?;
+                    if let Some(flash) = flash {
+                        // the half-probability tensor-core attention over the pool: pointers, then the counts and the scale
+                        let [q, kp, vp, tb, ln, out] = [
+                            &b.q,
+                            &layer.k_pool,
+                            &layer.v_pool,
+                            &b.table,
+                            &b.lens,
+                            &b.attn_out,
+                        ];
+                        let args = vec![
+                            Arg::Ptr(q),
+                            Arg::Ptr(kp),
+                            Arg::Ptr(vp),
+                            Arg::Ptr(tb),
+                            Arg::Ptr(ln),
+                            Arg::Ptr(out),
+                            Arg::U32(q_heads),
+                            Arg::U32(kv_heads),
+                            Arg::U32(max_blocks),
+                            Arg::U32(per_seat as u32),
+                            f(1.0 / (head_dim as f32).sqrt()),
+                        ];
+                        let at =
+                            paged_flash::paged_flash_launch_config(m, per_seat as u32, q_heads)
+                                .ok_or("paged flash launch")?;
+                        flash.launch(at.grid, at.block, 0, &args, Some(stream))?;
+                    } else if let Some(fd) = flash_decode {
+                        quantised = PassAttention {
+                            stream,
+                            fd,
+                            target: target_of(&self.card)?,
+                            q: &b.q,
+                            table: &b.table,
+                            table_blocks: max_blocks,
+                            lens: &b.lens,
+                            work: &b.flash_work,
+                            out: &b.attn_out,
+                            gate: None,
+                            q_heads,
+                            kv_heads,
+                            head_dim,
+                            m,
+                            tokens_per: per_seat as u32,
+                            pass_firsts: &self.pass_firsts,
+                            decode_grid: &self.decode_grid,
+                            launched_grid: &self.launched_grid,
+                            prompt_tiles: per_seat > 1,
+                            quantized: Some((&b.xq, &b.xd, &b.xa)),
+                        }
+                        .pass(&layer.k_pool, &layer.v_pool, ring)?;
+                    } else {
+                        return Err("an attention the engine does not hold".into());
+                    }
+                    Ok(())
+                },
+            )?;
+            if !quantised {
+                quantise(&b.attn_out, q_heads * head_dim, m)?;
+            }
+            product(&layer.out, &b.proj, m)?;
+            rms_quantise(&b.x, Some(&b.proj), &layer.ffn_norm, m)?;
+            joined_products(&layer.gate_up, &[&b.gate_b, &b.up_b], m)?;
+            let c = kquant_gemm::quantize_launch_config(layer.down.k, m).map_err(fail)?;
+            kernels.silu_quant.launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    Arg::Ptr(&b.gate_b),
+                    Arg::Ptr(&b.up_b),
+                    Arg::Ptr(&b.xq),
+                    Arg::Ptr(&b.xd),
+                    Arg::Ptr(&b.xa),
+                    Arg::U32(layer.down.k),
+                    Arg::U32(m),
+                ],
+                Some(stream),
+            )?;
+            product(&layer.down, &b.proj, m)?;
+            pending = true;
+        }
+        // A prompt pass needs the head of each seat's last row alone; a decode step (one row a seat) of every row.
+        let head_m = if per_seat > 1 {
+            if pending {
+                add(&b.x, &b.proj, m * hidden)?;
+            }
+            let seats = m / per_seat as u32;
+            let n = seats * hidden;
+            kernels.gather_last.launch(
+                l1(n),
+                [256, 1, 1],
+                0,
+                &[
+                    Arg::Ptr(&b.x),
+                    Arg::Ptr(&b.h_last),
+                    Arg::U32(per_seat as u32),
+                    Arg::U32(hidden),
+                    Arg::U32(n),
+                ],
+                Some(stream),
+            )?;
+            rms_quantise(&b.h_last, None, &self.output_norm, seats)?;
+            seats
+        } else {
+            rms_quantise(&b.x, pending.then_some(&b.proj), &self.output_norm, m)?;
+            m
+        };
+        product(&self.head, &b.logits, head_m)
+    }
+}
+
+/// **The dense engine as the pool device's engine** (ADR-0069: one device for every NVIDIA engine whose pool is growable):
+/// its pools every attention layer's keys then its values, the kernels' own block, no scratch block (a decode graph a row
+/// count, no padded row), and where it streams the host store's chunks past its card blocks.
+impl LlamaEngine {
+    /// **This engine's card transfer lent for one word** (its card, its compute stream, where its blocks lie now).
+    pub(crate) fn card_transfer(&mut self) -> crate::engine::transfer::CardLender<'_> {
+        let resolve = crate::engine::pool_device::resolve_of(&*self);
+        crate::engine::transfer::CardLender {
+            transfer: &mut self.transfer,
+            card: &self.card,
+            compute: &self.stream,
+            resolve,
+        }
+    }
+}
+
+impl crate::engine::tier_store::OneDepthEngine for LlamaEngine {
+    fn tier_card(&self) -> &Arc<Card> {
+        &self.card
+    }
+
+    fn tier_transfer(&self) -> &crate::engine::transfer::TransferJobs {
+        &self.transfer
+    }
+
+    fn tier_transfer_mut(&mut self) -> &mut crate::engine::transfer::TransferJobs {
+        &mut self.transfer
+    }
+
+    fn tier_kv(&self) -> &KvStreamSide {
+        &self.kv
+    }
+
+    fn tier_kv_mut(&mut self) -> &mut KvStreamSide {
+        &mut self.kv
+    }
+
+    fn tier_limits(&self) -> &EngineLimits {
+        &self.limits
+    }
+
+    fn tier_kv_heads(&self) -> u32 {
+        self.shape.kv_heads
+    }
+
+    fn tier_head_dim(&self) -> u32 {
+        self.shape.head_dim
+    }
+
+    fn tier_cached_layers(&self) -> usize {
+        self.cached_layers()
+    }
+
+    fn tier_block_bytes(&self) -> usize {
+        self.block_bytes_a_pool()
+    }
+
+    fn tier_resolve(&self) -> crate::engine::pool_device::NvidiaResolve {
+        crate::engine::pool_device::resolve_of(self)
+    }
+
+    fn tier_enable_streaming(
+        &mut self,
+        total_blocks: usize,
+        ring_slots: u32,
+        part_rows: u32,
+    ) -> R<()> {
+        self.enable_streaming(total_blocks, ring_slots, part_rows, false)
+    }
+}
+
+impl crate::engine::pool_device::PoolEngine for LlamaEngine {
+    fn pool_maps(&self) -> &[crate::driver::GrowableBuffer] {
+        &self.pool_maps
+    }
+
+    fn pool_maps_mut(&mut self) -> &mut [crate::driver::GrowableBuffer] {
+        &mut self.pool_maps
+    }
+
+    fn pool_block_size(&self) -> usize {
+        self.block_bytes_a_pool()
+    }
+
+    fn card_pool_blocks(&self) -> usize {
+        self.card_blocks()
+    }
+
+    fn pool_frontier(&self) -> usize {
+        self.mapped_blocks
+    }
+
+    fn set_pool_frontier(&mut self, blocks: usize) {
+        self.mapped_blocks = blocks;
+    }
+
+    fn maps_its_pool(&self) -> bool {
+        !self.pool_maps.is_empty()
+    }
+
+    fn pool_card(&self) -> &Card {
+        &self.card
+    }
+
+    fn pool_stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    fn transfer_parts(&mut self) -> (&mut crate::engine::transfer::TransferJobs, &Stream) {
+        (&mut self.transfer, &self.stream)
+    }
+
+    fn row_blocks(&self) -> usize {
+        self.limits.max_blocks
+    }
+
+    fn write_row(&mut self, seat: usize, row: &[u32]) -> Result<(), EngineError> {
+        self.write_table_row(seat, row)
+    }
+
+    fn kv_pools(&self) -> Vec<[&DeviceBuffer; 2]> {
+        self.layers
+            .iter()
+            .map(|layer| [&layer.k_pool, &layer.v_pool])
+            .collect()
+    }
+
+    fn holds_scratch_block(&self) -> bool {
+        false
+    }
+
+    /// A host store's chunks; none where the store is the tier (its ids are the tier's, answered by its queue).
+    fn pool_store_spots(&self) -> Option<crate::engine::pool_device::StoreSpots> {
+        if !self.streams_a_host_store() {
+            return None;
+        }
+        crate::engine::pool_device::store_spots_of(&self.kv)
+    }
+
+    fn streams_a_store(&self) -> bool {
+        self.streams_a_host_store()
+    }
+
+    fn store_is_the_tier(&self) -> bool {
+        Self::store_is_the_tier(self)
+    }
+
+    fn deep_geometry(&self) -> Option<Arc<tenta_pool_runtime::KvDiskGeometry>> {
+        self.transfer.deep_geometry()
+    }
+
+    fn deep_lost(&self) -> bool {
+        self.transfer.deep_lost()
+    }
+
+    fn tier_staging(&self) -> Option<tenta_pool_runtime::TierStaging> {
+        self.transfer.tier_staging()
+    }
+
+    fn store_chunk(&self, index: usize) -> Option<&crate::driver::PinnedBuffer> {
+        crate::engine::pool_device::store_chunk_of(&self.kv, index)
+    }
+
+    fn register_store_extent(&mut self, index: u32) -> crate::plugin::error::NvidiaResult<bool> {
+        crate::engine::pool_device::store_extent_of(&self.kv, index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// **A dense engine's graph set keeps the wait of a set nothing prices** (TF-P02-104, 2026-11-16): the working set
+    /// does not charge the dense engine's graphs, so a count records only after its eager steps, never at first use.
+    ///
+    /// **Mutation.** Build the dense set priced: the row fails.
+    #[test]
+    fn a_dense_engines_graph_set_is_not_priced() {
+        let set = super::dense_graph_set();
+        assert!(!set.is_priced());
+        assert_eq!(set.budget(), super::DENSE_GRAPH_COUNTS);
+    }
+    use super::*;
+
+    fn bielik_7b() -> DenseShape {
+        DenseShape {
+            layers: 40,
+            hidden: 4096,
+            q_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e6,
+            eps: 1.0e-5,
+            feed_forward: 11_264,
+            vocabulary: 32_128,
+        }
+    }
+
+    /// **The step buffers are priced as the build allocates them on the card's target**: Bielik 7B at a served GB10
+    /// start's limits (1,024 rows, 2,049 blocks a seat, 128 seats) holds **407,568,384 bytes of step buffers on sm_121a,
+    /// its build's count** (`evidence/TF-P02-104/gb10-dense-vram-parts-20261126.md`); the widest target's attention
+    /// workspace, the figure `working_bytes` names for any card, is larger.
+    /// **Mutations caught:** the widest target's workspace on every card (the figure before, 88.7 MB over the count); the
+    /// seats' host-side block tables priced on the card.
+    #[test]
+    fn the_step_buffers_are_priced_as_the_build_allocates_them_on_its_target() {
+        let shape = bielik_7b();
+        let limits = EngineLimits {
+            seats: 128,
+            pool_blocks: 38_534,
+            max_blocks: 2_049,
+            max_rows: 1_024,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let on = |target| {
+            crate::engine::held::held_bytes(shape.step_buffer_sizes(&limits, target), true)
+        };
+        assert_eq!(on(Some(Target::Sm121a)), 407_568_384);
+        assert!(on(None) > on(Some(Target::Sm121a)));
+        assert_eq!(
+            shape.working_bytes(&limits),
+            shape.step_buffer_sizes(&limits, None).iter().sum::<u64>()
+        );
+    }
+
+    /// A pool block of the 7B model is 16 positions of 8 key and 8 value heads of 128 f16 a layer, over 40 layers.
+    #[test]
+    fn the_kv_block_and_the_refusal_name_the_declared_figures() {
+        let shape = bielik_7b();
+        assert_eq!(shape.kv_block_bytes_per_layer(), 2 * 8 * 16 * 128 * 2);
+        assert_eq!(shape.kv_block_bytes(), 40 * 65_536);
+        let limits = EngineLimits {
+            seats: 32,
+            pool_blocks: 10_000,
+            max_blocks: 64,
+            max_rows: 256,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let message = dense_out_of_memory(&shape, &limits, 25_000_000_000);
+        assert!(message.contains(&format!(
+            "{} bytes beside the weights",
+            shape.working_bytes(&limits)
+        )));
+        assert!(message.contains(&format!(
+            "{} bytes of KV pool for 10000 blocks",
+            10_000 * shape.kv_block_bytes()
+        )));
+        assert!(message.contains("holds 25000000000 bytes in all"));
+        assert!(shape.working_bytes(&limits) > 256 * shape.row_bytes());
+    }
+
+    /// A source that answers every matrix as the ggml rows it was given (the resident `amd-dense-native` planes
+    /// are these rows byte for byte) and every norm as its f32 bytes.
+    struct Rows {
+        q6: bool,
+        raw: Vec<u8>,
+        k: u32,
+        n: u32,
+        norm: Vec<u8>,
+    }
+
+    impl WeightSource for Rows {
+        fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
+            Err(EngineError(format!("{name}: no MXFP4 here")))
+        }
+        fn kind(&mut self, name: &str) -> R<WeightKind> {
+            match name {
+                "q8" => Ok(WeightKind::Q8),
+                _ if self.q6 => Ok(WeightKind::Q6K),
+                _ => Ok(WeightKind::Q4K),
+            }
+        }
+        fn kquant(&mut self, _name: &str) -> R<KQuantWeight> {
+            Ok(KQuantWeight {
+                raw: self.raw.clone(),
+                k: self.k,
+                n: self.n,
+            })
+        }
+        fn bf16(&mut self, name: &str) -> R<Vec<u8>> {
+            Err(EngineError(format!("{name}: no BF16 here")))
+        }
+        fn f32s(&mut self, _name: &str) -> R<Vec<u8>> {
+            Ok(self.norm.clone())
+        }
+    }
+
+    fn rows(q6: bool, k: u32, n: u32) -> Rows {
+        let block = if q6 { 210 } else { 144 };
+        Rows {
+            q6,
+            raw: (0..n as usize * (k as usize / 256) * block)
+                .map(|i| (i * 7 + i / 251) as u8)
+                .collect(),
+            k,
+            n,
+            norm: vec![0; 4],
+        }
+    }
+
+    /// A source's ggml rows reach the product as `repack_q4k` / `repack_q6k` of exactly those bytes, so a
+    /// resident plane that holds the GGUF bytes loads the same matrix as the file.
+    #[test]
+    fn a_sources_rows_are_repacked_as_the_files() {
+        for q6 in [false, true] {
+            let mut source = rows(q6, 512, 32);
+            let raw = source.raw.clone();
+            let (is_q6, tiles, k, n) = kquant_tiles(&mut source, "blk.0.attn_v.weight").unwrap();
+            let expected = if q6 {
+                kquant_gemm::repack_q6k(&raw, 32, 512)
+            } else {
+                kquant_gemm::repack_q4k(&raw, 32, 512)
+            };
+            assert_eq!((is_q6, k, n), (q6, 512, 32));
+            assert_eq!(tiles, expected);
+        }
+    }
+
+    /// Rows of another length, a width not a whole number of blocks and another format are refused before any
+    /// repack.
+    #[test]
+    fn a_source_of_the_wrong_size_or_format_is_refused() {
+        let mut short = rows(false, 512, 32);
+        short.raw.pop();
+        assert!(kquant_tiles(&mut short, "m").is_err());
+        let mut q4_as_q6 = rows(false, 512, 32);
+        q4_as_q6.q6 = true;
+        assert!(kquant_tiles(&mut q4_as_q6, "m").is_err());
+        let mut ragged = rows(false, 512, 32);
+        ragged.k = 300;
+        assert!(kquant_tiles(&mut ragged, "m").is_err());
+        assert!(kquant_tiles(&mut rows(false, 512, 32), "q8").is_err());
+    }
+
+    /// The shape of plain fields is checked as the GGUF's is.
+    #[test]
+    fn a_shape_of_plain_fields_is_checked() {
+        assert!(bielik_7b().check().is_ok());
+        let mut odd = bielik_7b();
+        odd.kv_heads = 5;
+        assert!(odd.check().is_err());
+        let mut empty = bielik_7b();
+        empty.vocabulary = 0;
+        assert!(empty.check().is_err());
+    }
+
+    /// The narrow decode products (keys and values, 1024 rows) take the chained kernel up to sixteen tokens and two
+    /// one-group warps a block up to 32; 4096 rows two warps a block; the wide ones and every product past 32 tokens
+    /// keep the measured tiling.
+    #[test]
+    fn narrow_decode_products_take_the_chained_kernel_or_one_group_warps() {
+        for m in [1, 8, 9, 16] {
+            assert!(dense_chained(1024, m), "{m}");
+            assert!(!dense_chained(4096, m), "{m}");
+        }
+        assert!(!dense_chained(1024, 17));
+        assert_eq!(
+            dense_tiling(Target::Sm86, 1024, 1, DENSE_MIN_BLOCKS),
+            (1, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 1024, 17, DENSE_MIN_BLOCKS),
+            (2, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 1024, 32, DENSE_MIN_BLOCKS),
+            (2, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 4096, 1, DENSE_MIN_BLOCKS),
+            (2, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 2048, 1, DENSE_MIN_BLOCKS),
+            (1, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 11_264, 1, DENSE_MIN_BLOCKS),
+            (2, 1)
+        );
+        // an Ada card takes one warp a block for the FFN's 448 blocks too, an Ampere card does not
+        assert_eq!(dense_min_blocks((8, 6)), DENSE_MIN_BLOCKS);
+        assert_eq!(dense_min_blocks((8, 9)), DENSE_MIN_BLOCKS_ADA);
+        assert_eq!(
+            dense_tiling(Target::Sm86, 14_336, 1, dense_min_blocks((8, 9))),
+            (1, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 14_336, 1, dense_min_blocks((8, 6))),
+            (2, 1)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 4096, 9, DENSE_MIN_BLOCKS),
+            kquant_gemm::product_tiling(Target::Sm86, 9)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 1024, 33, DENSE_MIN_BLOCKS),
+            (4, 4)
+        );
+        assert_eq!(
+            dense_tiling(Target::Sm86, 1024, 256, DENSE_MIN_BLOCKS),
+            (4, 4)
+        );
+        for m in [1, 8, 9, 16, 17, 32, 33, 256] {
+            for n in [1024, 4096, 11_264, 32_128] {
+                for blocks in [DENSE_MIN_BLOCKS, DENSE_MIN_BLOCKS_ADA] {
+                    assert!(
+                        DENSE_TILINGS.contains(&dense_tiling(Target::Sm86, n, m, blocks)),
+                        "{n} {m}"
+                    );
+                }
+            }
+        }
+    }
+}

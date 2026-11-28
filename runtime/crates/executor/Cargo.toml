@@ -1,0 +1,23 @@
+[package]
+name = "tenta-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+tenta-device = { path = "../device" }
+tenta-memory = { path = "../memory" }
+tenta-ir = { path = "../ir" }
+tenta-plan = { path = "../plan" }
+tenta-state = { path = "../state" }
+tenta-telemetry = { path = "../telemetry" }
+tenta-tensor = { path = "../tensor" }
+
+[dev-dependencies]
+tenta-quant = { path = "../quant" }
+
+[lib]
+path = "src/lib.rs"

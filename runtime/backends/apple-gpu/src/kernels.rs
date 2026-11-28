@@ -1,0 +1,4148 @@
+// =============================================================================
+// File: kernels.rs
+// Description: The compiled kernel set and one checked dispatch constructor per kernel.
+// Example: let kernels = KernelSet::compile(&device)?; device.run(&[kernels.fill_u32(&mut out, 7)?])?
+// =============================================================================
+//! Each constructor knows what its kernel reads and writes, checks every buffer against the shape,
+//! and binds written buffers exclusively. That is what makes [`MetalDispatch::checked`] sound.
+//!
+//! **A kernel's compiled size can cost a process 1.2 GB the backend never sees** (TF-P02-104, 2026-11-20,
+//! `evidence/TF-P02-104/apple-unmapped-graphics-pool-20261120.md`). A fully unrolled wide loop in a Metal compute
+//! kernel can make the driver back the kernel's frame with a fixed pool of about 1.2 GB of unmapped graphics memory
+//! a process (150 regions of 8 MiB under "Owned physical footprint (unmapped) (graphics)" in `footprint -p`), taken
+//! at the kernel's first dispatch, trimmed only when the process idles, and outside
+//! `MTLDevice.currentAllocatedSize`, so outside every figure placement prices. The decode attention's score loop did
+//! it until its unroll was given a count of four in the decode partials (`chunk_scores_within` in
+//! `kernels_mpp.metal`, under `KeysAhead`; four of eight ops at width 256, the counted form of the whole loop at
+//! width 128): the same ops in the same order, no bit moved. The prompt attention and the DSpine block
+//! attention share the loop, never took the pool, and keep it unrolled whole, written as a count past its trips (a
+//! count equal to them compiled the prompt attention 20 to 40 % slower: how a loop is unrolled is worth a timing
+//! too). After adding or reshaping a kernel, run it alone and read `footprint`; the card test
+//! `the_chunk_kernels_take_no_driver_pool` does that for the decode partials and the prompt attention and is where a
+//! new variant is listed. The branch of `chunk_scores_within` for a unit without wide steps (the M4 class) keeps its whole unroll:
+//! it cannot be run on the M5 and only an M4 can say whether it takes the pool.
+
+use crate::device::{
+    KernelInput, KernelOutput, MetalBinding, MetalDevice, MetalDispatch, MetalPipeline, SIMD_WIDTH,
+};
+use crate::error::MetalError;
+use crate::shape::{
+    AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape,
+    GatherShape, GemmShape, GemvShape, KvCacheFormat, KvPaging, KvPlane, L2NormShape,
+    PagedAppendShape, PickShape, RmsNormShape, RotaryPairing, RotaryShape, SampleShape,
+    fill_elements,
+};
+use crate::shape::{ENCODER_TILE_ROWS, EncoderAttentionShape};
+
+/// The source every kernel compiles from, at run time.
+pub const KERNEL_SOURCE: &str = include_str!("kernels.metal");
+
+/// The matrix-unit kernels (Metal Performance Primitives), compiled after [`KERNEL_SOURCE`] and
+/// used only where the compiler accepts them (TF-P02-096).
+pub const MPP_SOURCE: &str = include_str!("kernels_mpp.metal");
+
+/// The probe of the cooperative tensors' layout, compiled and run alone before the sources above.
+const PROBE_SOURCE: &str = include_str!("matrix_probe.metal");
+const WIDE_STEPS_SOURCE: &str = include_str!("wide_steps_probe.metal");
+const NARROW_TILE_SOURCE: &str = include_str!("narrow_tile_probe.metal");
+
+/// `MPP_TILE_N`, `MPP_TILE_M` and `MPP_SIMDGROUPS` in the MPP source: a threadgroup covers 64
+/// weight rows by 128 tokens with eight SIMD groups.
+const MPP_ROWS_TILE: usize = 64;
+/// The wide and the narrow token tile of the prompt product (`nax_gemm_h<Format, BM>`): a SIMD
+/// group owns 32 tokens by half the weight rows, so a tile has `BM / 32 * 2` of them.
+const MPP_TOKENS_TILE: usize = 128;
+const MPP_TOKENS_TILE_NARROW: usize = 64;
+/// The narrow tile serves above the tie cores where its modelled time is under 100/105 (95.2 %) of the wide tile's,
+/// except for the products [`short_cheap_product`] names, which take it wherever it is modelled no slower.
+const MPP_NARROW_GAIN_PERCENT: usize = 5;
+/// Fewer tokens than this run the simdgroup kernel: a tile of 128 tokens would be mostly padding.
+pub const MPP_MIN_TOKENS: u32 = 32;
+/// The step order's K groups (`STEP_ORDER_GROUPS` in `kernels_mpp.metal`; owner decisions of 2026-11-14 and
+/// 2026-11-15): group g of a Q4_K or Q6_K row is the two 32-wide steps of every block whose codes share their bytes
+/// (Q4_K 2g and 2g + 1; Q6_K s and s + 2, s = 4 (g / 2) + g % 2).
+pub(crate) const STEP_ORDER_GROUPS: usize = 4;
+/// The SIMD groups of a threadgroup of the step-order vector product (`vec_decode_*_steps`).
+const VECTOR_STEP_SIMD_GROUPS: usize = 2;
+/// The token rows a threadgroup of the step-order vector product holds (`vec_decode_*_steps_r*`), by format; a word of
+/// at most the last runs on it, a wider one on the unit's decode tile (measured on the M4, 2026-11-15: at 8 rows the
+/// vector product is no faster than the tile for Q4_K and 19 % slower for Q6_K, `step_order_small_product_speed`).
+const VECTOR_STEP_ROWS_Q4K: [u32; 3] = [1, 2, 4];
+const VECTOR_STEP_ROWS_Q6K: [u32; 3] = [1, 2, 4];
+
+const ELEMENTWISE_THREADS: usize = 256;
+/// `DSPINE_ROW_THREADS` in the source: one threadgroup a row of the DSpine bridge's row scale.
+const DSPINE_ROW_THREADS: usize = 256;
+/// `DSPINE_TOP_THREADS` in the source: one threadgroup a (slice, row) of the DSpine candidates.
+const DSPINE_TOP_THREADS: usize = 128;
+/// The split and the slices are the platform-free charge's too (`crate::dspine`), so they are defined there.
+pub use crate::dspine::{DSPINE_SPLIT_POSITIONS, DSPINE_TOP_SLICES};
+/// The candidates a slice answers, `DSPINE_TOP` in the source.
+pub const DSPINE_TOP: usize = 16;
+/// `NAX_SIMD_GROUPS` in the MPP source: the most query heads of one key head a DSpine attention
+/// threadgroup carries (a SIMD group each).
+const DSPINE_MOST_HEADS_A_KEY_HEAD: u32 = 4;
+
+/// **The geometry of one DSpine block attention dispatch**: `seats` blocks of `block` rows, each of
+/// `heads` query heads over `kv_heads` key heads of `width`, within `window` positions, over rings
+/// of `ring` positions a seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DspineAttentionShape {
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub width: u32,
+    pub block: u32,
+    pub window: u32,
+    pub seats: u32,
+    pub ring: u32,
+}
+
+impl DspineAttentionShape {
+    fn refuse(&self, reason: String) -> MetalError {
+        MetalError::InvalidShape {
+            kernel: "dspine_attention_partials_f16",
+            reason: format!("{self:?}: {reason}"),
+        }
+    }
+
+    /// Records a (row, head): the splits a block of `block` rows within `window` can reach.
+    #[must_use]
+    pub fn splits(&self) -> usize {
+        (self.window as usize + self.block as usize - 1).div_ceil(DSPINE_SPLIT_POSITIONS) + 1
+    }
+
+    /// Bytes of the query rows and of the attended rows.
+    #[must_use]
+    pub fn query_bytes(&self) -> usize {
+        self.seats as usize * self.block as usize * self.heads as usize * self.width as usize * 4
+    }
+
+    /// Bytes of the split records.
+    #[must_use]
+    pub fn partial_bytes(&self) -> usize {
+        self.seats as usize
+            * self.block as usize
+            * self.heads as usize
+            * self.splits()
+            * (self.width as usize + 2)
+            * 4
+    }
+
+    fn words(&self) -> Vec<u8> {
+        words(&[
+            self.heads,
+            self.kv_heads,
+            self.block,
+            self.window,
+            self.splits() as u32,
+            (self.width as f32).sqrt().recip().to_bits(),
+        ])
+    }
+
+    /// **Admits the geometry and every seat record** against rings of `ring_bytes` bytes: a seat's
+    /// block lies at or after its ring's base and within the ring, and the ring within the buffer.
+    fn admit(&self, seats: &[u8], ring_bytes: usize) -> Result<(), MetalError> {
+        if self.kv_heads == 0
+            || !self.heads.is_multiple_of(self.kv_heads)
+            || self.heads / self.kv_heads > DSPINE_MOST_HEADS_A_KEY_HEAD
+            || self.width != 128
+            || self.block == 0
+            || self.block > 16
+            || self.window == 0
+            || self.seats == 0
+            || self.ring < self.block
+        {
+            return Err(self.refuse("not a geometry the kernel is compiled for".to_owned()));
+        }
+        let records = self.seats as usize;
+        if seats.len() < records * 16 {
+            return Err(self.refuse(format!("{} bytes of seat records", seats.len())));
+        }
+        let rows = ring_bytes / (self.kv_heads as usize * self.width as usize * 2);
+        for record in seats[..records * 16].as_chunks::<16>().0 {
+            let word = |index: usize| {
+                u32::from_le_bytes([
+                    record[4 * index],
+                    record[4 * index + 1],
+                    record[4 * index + 2],
+                    record[4 * index + 3],
+                ]) as usize
+            };
+            let (origin, first, base) = (word(0), word(1), word(2));
+            if first < base
+                || first + self.block as usize - base > self.ring as usize
+                || origin + self.ring as usize > rows
+            {
+                return Err(self.refuse(format!(
+                    "a seat at {first} from {base} at ring row {origin} of {rows}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+const RMS_NORM_THREADS: usize = 256;
+/// `PICK_THREADS` in the source: the one threadgroup width of a picked row. A device whose pick
+/// pipeline cannot run it is refused when the kernels are compiled (`selftest::picks`).
+pub(crate) const PICK_THREADS: usize = 1024;
+
+/// `SAMPLE_THREADS` in the source: the one threadgroup width of a sampled row. The definition's draw order has
+/// `SAMPLED_DRAW_LANES` (256) lanes; a lane's weight is the sum of its four threads'.
+pub(crate) const SAMPLE_THREADS: usize = 1024;
+/// The gather kernels write one element of every block per thread.
+const GATHER_THREADS: usize = 256;
+/// `ATTENTION_MAX_SIMD_GROUPS` in the source.
+const ATTENTION_MAX_SIMD_GROUPS: usize = 8;
+/// `PREFILL_ROWS` in the source: query rows per prefill attention threadgroup.
+const PREFILL_ROWS: usize = 8;
+/// One SIMD group per row, four rows per threadgroup.
+const L2_NORM_ROWS_PER_THREADGROUP: usize = 4;
+/// `DELTA_SPLIT` in the source: threads per value column of the recurrence.
+const DELTA_SPLIT: usize = 4;
+/// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16`.
+const DELTA_COLUMN_BLOCKS: usize = 4;
+/// The virtual K groups of the matrix-unit product of a matrix: the SIMD groups of its decode tile
+/// (4 for a large matrix, more for a small one), which the prompt product reproduces group by group.
+/// A property of the format and the matrix alone, so every row of every pass sums in one order.
+pub(crate) fn product_split(format: BlockFormat, weight_bytes: usize) -> usize {
+    if weight_bytes > NAXD_SMALL_BYTES {
+        NAXD_SPLIT
+    } else if matches!(
+        format,
+        BlockFormat::Mxfp4
+            | BlockFormat::Nvfp4
+            | BlockFormat::Q4K
+            | BlockFormat::Q5K
+            | BlockFormat::Q6K
+    ) {
+        NAXD_SPLIT_SMALL_FP4
+    } else if matches!(format, BlockFormat::Affine(_)) {
+        NAXD_SPLIT_SMALL_AFFINE
+    } else {
+        NAXD_SPLIT_SMALL
+    }
+}
+
+/// The SIMD groups sharing a decode tile's K range: 4 for a large matrix, 16 (more loads in flight)
+/// for one of at most [`NAXD_SMALL_BYTES`], which four groups leave latency-bound. The choice
+/// depends on the matrix alone, so every row of every pass of a matrix runs the same kernel.
+const NAXD_SPLIT: usize = 4;
+const NAXD_SPLIT_SMALL: usize = 16;
+/// An affine matrix of at most [`NAXD_SMALL_BYTES`] splits K eight ways, in the prompt product and the decode tile alike
+/// (one order for both). Its 128-wide steps are half a K-quant super-block, and its dequantisation (unpacking and a
+/// fused multiply-add a weight) is dearer than Q8's, so eight groups: on the M5 Max, Jina v5 MLX 4-bit, one 20-token
+/// input 22 ms at one group, 10 at four, 8 to 9 at eight and sixteen
+/// (`evidence/TF-P02-079/affine-decode-tile-m5-20261106.md`).
+const NAXD_SPLIT_SMALL_AFFINE: usize = 8;
+/// The K-quant and FP4 decode kernels read their weights as words and hold more bytes in flight per
+/// group, so their small matrices split K eight ways (measured on 5,120 x 6,144: Q4_K 435 GB/s
+/// against 382 at sixteen, Q6_K 458 against 387; MXFP4 417 against 333).
+const NAXD_SPLIT_SMALL_FP4: usize = 8;
+const NAXD_SMALL_BYTES: usize = 36_000_000;
+
+/// The rows a multi-row matrix-vector dispatch takes at most.
+pub const GEMV_ROWS_MAX: u32 = 8;
+
+/// The pipelines that append to the narrow paged cache (`KvCacheFormat::Fp8`): E4M3 codes under a
+/// scale a position and key head.
+struct CacheKernels {
+    kv_append: MetalPipeline,
+}
+
+/// The chunked attention pipelines of one cache format and head width.
+struct ChunkPipelines {
+    suffix: &'static str,
+    width: u32,
+    prefill: MetalPipeline,
+    partials: MetalPipeline,
+    verify: MetalPipeline,
+}
+
+/// `CHUNK_POSITIONS` in the source: the positions of one attention chunk, cut from position 0.
+pub const ATTENTION_CHUNK_POSITIONS: usize = 64;
+
+/// `CHUNK_GROUP_SIMDS` in the source: the KV heads of one decode chunk a threadgroup of the chunk partials takes, one a
+/// SIMD group, so it reads the chunk's whole cache rows. Each (chunk, head) is computed alone, so the count moves no bit.
+const ATTENTION_CHUNK_GROUP: usize = 4;
+
+/// `CHUNK_ROW_GROUP` in the source: the decode rows of one chunk a threadgroup of the verify partials takes, so the
+/// rows of a verify run read each key and value tile once for all of them. A fragment row's bits depend on its own query
+/// row and the chunk alone, so the count moves no bit.
+const ATTENTION_CHUNK_ROWS: usize = 8;
+
+/// A prompt product's two token tiles: 128 tokens a threadgroup, and 64 for the passes whose last
+/// wave the wide tile would leave mostly empty. Every row's sum is the same in both.
+struct GemmTiles {
+    wide: MetalPipeline,
+    narrow: MetalPipeline,
+}
+
+impl MppKernels {
+    /// **The token tile a product of `format`, `rows` weight rows, `columns` and `tokens` token rows
+    /// runs in**, from the waves: a threadgroup of the wide tile is `MPP_ROWS_TILE` rows by 128
+    /// tokens, the device runs them a core at a time, so a pass finishes when its busiest core does and
+    /// the time is `ceil(tiles / cores)` tiles of the tile's size. Above [`MPP_TIE_NARROW_MAX_CORES`]
+    /// the narrow tile is chosen where that model has it under 100/(100 + `MPP_NARROW_GAIN_PERCENT`)
+    /// of the wide time (strict), which is where the wide tiles would leave the last wave nearly
+    /// empty, and, for a [`short_cheap_product`], wherever the model has it no slower; at or below
+    /// those cores wherever it is no slower (4 token tiles to 5 on the 10 cores of an M4). It depends
+    /// on the product's shape and the device. The encoder passes the token count
+    /// of the packed pass, so the tile follows the pack's composition (seats and batch); that is
+    /// safe because both tiles write the same bits, which
+    /// `the_narrow_token_tile_writes_the_bits_of_the_wide_one` and
+    /// `the_two_token_tiles_write_the_same_bits_in_every_format` assert.
+    fn token_tile(&self, format: BlockFormat, rows: usize, columns: usize, tokens: usize) -> usize {
+        let Some(cores) = self.gpu_cores.map(|cores| cores as usize) else {
+            // Core count unknown: the wide tile, the pre-model default.
+            return MPP_TOKENS_TILE;
+        };
+        token_tile_for(cores, format, rows, columns, tokens)
+    }
+}
+
+/// The GPU core count up to which a tie of the wave model goes to the narrow tile. Measured
+/// (forced tiles, `gemm_token_scan`, TF-P02-104): the M4 (10 cores) runs the narrow tile 6-10 % sooner
+/// where the model ties (2,048 x 512 at 510-512 and 640 tokens, 512 x 512 at 513-640) and never later
+/// above 256 tokens; the M5 Max (40 cores) runs the wide tile as fast or faster at the ties of the Q8
+/// step (5,120 x 5,120 at 640 tokens: wide 637 us, narrow 672) and of small Q4_K products (2,048 x 512
+/// and 512 x 2,048 at 513-640 tokens, `m5-token-tile-scan-20261105.txt`), and the narrow tile at the
+/// short cheap products [`short_cheap_product`] names. Devices in between (M4 Pro and Max, the base
+/// M5) are unmeasured and take this rule as their default.
+const MPP_TIE_NARROW_MAX_CORES: usize = 16;
+
+/// **The columns of a short cheap product** ([`short_cheap_product`]), measured on the M5 Max (40
+/// cores, forced tiles at 256 tokens, TF-P02-104, 2026-11-13,
+/// `evidence/TF-P02-104/apple-27b-prefill-stages-against-mlx-20261113.md`): every Q4_K product of
+/// 5,120 columns of the Qwen 3.8 27B ran 7-12 % sooner in the narrow tile at the wave model's tie
+/// (17,408 rows 905 -> 844 us, 12,288 678 -> 610, 10,240 546 -> 494, 6,144 337 -> 314, 1,024 118 ->
+/// 104), as did Q4_K at 4,096 and 2,560 columns (14,336 x 4,096 627 -> 564 and 9,216 x 2,560 285 ->
+/// 237, both a modelled gain under the 5 % margin), Q5_K (14,336 x 4,096 676 -> 643) and MXFP4
+/// (17,408 x 5,120 931 -> 876). At 6,144 columns and more the wide tile was as fast or faster (Q4_K
+/// 5,120 x 6,144 315 against 323, 5,120 x 17,408 896 against 953), and below 2,560 columns too (Q4_K
+/// 2,048 x 512 and 512 x 2,048 at 513-640 tokens, 33 against 35-37 us and 50 against 51, the scan of
+/// 2026-11-05).
+const MPP_SHORT_PRODUCT_COLUMNS: std::ops::RangeInclusive<usize> = 2_560..=5_120;
+
+/// **Whether a product takes the narrow tile wherever the wave model has it no slower** on a device
+/// of more cores than [`MPP_TIE_NARROW_MAX_CORES`]: a format whose weights decode cheaply (the
+/// measured Q4_K, Q5_K and MXFP4) over [`MPP_SHORT_PRODUCT_COLUMNS`]. Q6_K and BF16 ran the wide tile
+/// faster at every measured shape (Q6_K 17,408 x 5,120 977 against 1,072 us, BF16 1,062 against
+/// 1,200); the Q8 step's ties were wide at 5,120 x 5,120 and 640 tokens (637 against 672), and the
+/// other formats are unmeasured, so they keep the 5 % margin.
+fn short_cheap_product(format: BlockFormat, columns: usize) -> bool {
+    matches!(
+        format,
+        BlockFormat::Q4K | BlockFormat::Q5K | BlockFormat::Mxfp4
+    ) && MPP_SHORT_PRODUCT_COLUMNS.contains(&columns)
+}
+
+/// [`MppKernels::token_tile`] for a device of `cores` GPU cores: a function of the product's own
+/// format, rows, columns and tokens and the core count; the bits are the same either way (see
+/// `token_tile`). Devices of 16 cores or fewer other than the 10-core M4, and of 17-39 cores, are
+/// unmeasured defaults.
+fn token_tile_for(
+    cores: usize,
+    format: BlockFormat,
+    rows: usize,
+    columns: usize,
+    tokens: usize,
+) -> usize {
+    let row_tiles = rows.div_ceil(MPP_ROWS_TILE);
+    let cost = |tile: usize| (row_tiles * tokens.div_ceil(tile)).div_ceil(cores) * tile;
+    let (narrow, wide) = (cost(MPP_TOKENS_TILE_NARROW), cost(MPP_TOKENS_TILE));
+    let narrow_wins = if cores <= MPP_TIE_NARROW_MAX_CORES || short_cheap_product(format, columns) {
+        narrow <= wide
+    } else {
+        narrow * (100 + MPP_NARROW_GAIN_PERCENT) < wide * 100
+    };
+    if narrow_wins {
+        MPP_TOKENS_TILE_NARROW
+    } else {
+        MPP_TOKENS_TILE
+    }
+}
+
+/// The matrix-unit pipelines of [`MPP_SOURCE`].
+struct MppKernels {
+    chunk: Vec<ChunkPipelines>,
+    chunk_combine: MetalPipeline,
+    /// Whether the cooperative tensors have the layout the hand-mapped kernels (the decode tile,
+    /// the chunk attention) are written for: asked of the device once at open.
+    hand_layout: bool,
+    /// Whether the attention's scores run 32 dimensions an op (`wide_steps_of` agreed at open; the kernels
+    /// take it as a function constant, and the standing-cut promise and the tests read it here).
+    wide_steps: bool,
+    /// The GPU cores the registry publishes for the device (`None`: the wide tile always).
+    gpu_cores: Option<u32>,
+    q4_k_gemm_h: GemmTiles,
+    q5_k_gemm_h: GemmTiles,
+    q6_k_gemm_h: GemmTiles,
+    q8_step_gemm_h: GemmTiles,
+    affine_gemm_h: GemmTiles,
+    bf16_gemm_h: GemmTiles,
+    mxfp4_gemm_h: GemmTiles,
+    nvfp4_gemm_h: GemmTiles,
+    f32_to_f16: MetalPipeline,
+    gated_silu_f16: MetalPipeline,
+    mxfp4_qdq_f16: MetalPipeline,
+    encoder_nax_64: MetalPipeline,
+    encoder_nax_128: MetalPipeline,
+    encoder_nax_256: MetalPipeline,
+    encoder_nax_512: MetalPipeline,
+    nax_decode_q4k: MetalPipeline,
+    nax_decode_q4k_s8: MetalPipeline,
+    nax_decode_q5k: MetalPipeline,
+    nax_decode_q5k_s8: MetalPipeline,
+    nax_decode_q6k: MetalPipeline,
+    nax_decode_q6k_s8: MetalPipeline,
+    /// The step order's products (`STEP_ORDER_GROUPS`, a device whose unit is ordered): the few-row vector product
+    /// (one pipeline a row count of `VECTOR_STEP_ROWS_*`), the decode tile and the prompt product of Q4_K and Q6_K.
+    vec_decode_q4k_steps: [MetalPipeline; VECTOR_STEP_ROWS_Q4K.len()],
+    vec_decode_q6k_steps: [MetalPipeline; VECTOR_STEP_ROWS_Q6K.len()],
+    nax_decode_q4k_steps: MetalPipeline,
+    nax_decode_q6k_steps: MetalPipeline,
+    /// The step order's decode tiles of 8 tokens, where the device takes the 8-token op ([`narrow_tile_of`]): a word of
+    /// at most 8 rows past the vector product pays half the 16-token tile's products.
+    nax_decode_q4k_steps_t8: Option<MetalPipeline>,
+    nax_decode_q6k_steps_t8: Option<MetalPipeline>,
+    q4_k_gemm_steps: GemmTiles,
+    q6_k_gemm_steps: GemmTiles,
+    /// The matrix-vector Q4_K product for 1, 2, 4, 8 and 16 token rows a threadgroup.
+    vec_mv_q4k: [MetalPipeline; 5],
+    /// Whether the matrix unit adds a tile's products one after another in float (asked of the
+    /// device once at open): then the Q4_K and Q6_K products sum in the step order.
+    ordered: bool,
+    /// The most token rows the step order's vector product serves where a diagnostic set names them (to price it
+    /// against the tile); `None` is the format's table (`VECTOR_STEP_ROWS_*`).
+    vector_rows_most: Option<u32>,
+    nax_decode_q8step: MetalPipeline,
+    nax_decode_q8step_s16: MetalPipeline,
+    nax_decode_affine: MetalPipeline,
+    nax_decode_affine_s8: MetalPipeline,
+    nax_decode_bf16: MetalPipeline,
+    nax_decode_bf16_s16: MetalPipeline,
+    nax_decode_mxfp4: MetalPipeline,
+    nax_decode_mxfp4_s8: MetalPipeline,
+    nax_decode_nvfp4: MetalPipeline,
+    nax_decode_nvfp4_s8: MetalPipeline,
+    quantize_act_i8: MetalPipeline,
+    gemm_i8: MetalPipeline,
+    gemm_i8_m64: MetalPipeline,
+    scale_i32: MetalPipeline,
+    quantize_weight_i8_q4k: MetalPipeline,
+    quantize_weight_i8_q6k: MetalPipeline,
+}
+
+/// What [`KernelSet::norm_add_norm_f32`] writes after the sum: nothing, the next norm (with its half
+/// copy) or the half copy of the sum itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NormChain {
+    /// Only the sum.
+    Sum = 0,
+    /// The next norm over the sum and its half copy.
+    Next = 1,
+    /// The half copy of the sum.
+    SumHalf = 2,
+}
+
+/// Every pipeline of [`KERNEL_SOURCE`].
+pub struct KernelSet {
+    copy_f32: MetalPipeline,
+    substitute_rows_f32: MetalPipeline,
+    dflash_conv_f32: MetalPipeline,
+    dflash_attention_f16: MetalPipeline,
+    dflash_append_f16: MetalPipeline,
+    dspine_row_scale_f32: MetalPipeline,
+    dspine_message_f32: MetalPipeline,
+    dspine_finish_f32: MetalPipeline,
+    dspine_append_f16: MetalPipeline,
+    dspine_top16_f32: MetalPipeline,
+    dspine_attention_partials_f16: MetalPipeline,
+    dspine_attention_combine_f32: MetalPipeline,
+    concat_rows_f32: MetalPipeline,
+    mpp: Option<MppKernels>,
+    fill_u32: MetalPipeline,
+    rms_norm_f32: MetalPipeline,
+    residual_rms_norm_f32: MetalPipeline,
+    residual_rms_norm_f16_f32: MetalPipeline,
+    rms_norm_f16_f32: MetalPipeline,
+    norm_add_norm_f32: MetalPipeline,
+    encoder_geglu_f16: MetalPipeline,
+    gated_silu_f32: MetalPipeline,
+    residual_add_f32: MetalPipeline,
+    rotary_f32: MetalPipeline,
+    pick_rows_f32: MetalPipeline,
+    sample_rows_f32: MetalPipeline,
+    q4_k_rows_f32: MetalPipeline,
+    q5_k_rows_f32: MetalPipeline,
+    q6_k_rows_f32: MetalPipeline,
+    q8_step_rows_f32: MetalPipeline,
+    attention_f32: MetalPipeline,
+    attention_prefill_f32: MetalPipeline,
+    kv_append_paged_f16: MetalPipeline,
+    /// The narrow cache's twins of the half-precision cache kernels above (ADR-0050).
+    fp8: CacheKernels,
+    sigmoid_gate_f32: MetalPipeline,
+    kv_append_f32: MetalPipeline,
+    l2_norm_f32: MetalPipeline,
+    causal_conv_silu_f32: MetalPipeline,
+    gated_delta_f32: MetalPipeline,
+    gated_delta_w128_f32: MetalPipeline,
+    gated_delta_w128_h16: MetalPipeline,
+    state_f16: bool,
+    encoder_attention_paged_f16: MetalPipeline,
+    encoder_rotary_f32: MetalPipeline,
+    kv_append_rows_f16: MetalPipeline,
+    encoder_elementwise_f32: MetalPipeline,
+    encoder_mean_f32: MetalPipeline,
+    affine_rows_f32: MetalPipeline,
+    scale_in_place_f32: MetalPipeline,
+    mxfp4_qdq_f32: MetalPipeline,
+    bf16_rows_f32: MetalPipeline,
+    mxfp4_rows_f32: MetalPipeline,
+    nvfp4_rows_f32: MetalPipeline,
+}
+
+/// **Whether this device's matrix unit adds a tile's products one after another in float** (the M4)
+/// rather than keeping the small terms of a tile whatever their position (the M5-class NAX): a row
+/// of 2048 and 255 × 2⁻¹³ (each a tie against 2048's float ulp) answers 2048 when the big term
+/// comes first and more when it comes last if the sum is ordered, and the same either way if not.
+/// The probe is `examples/matrix-accumulation-probe.rs`; exact-bit pins are per answer of this one.
+pub(crate) fn accumulation_is_ordered(
+    device: &MetalDevice,
+    kernels: &KernelSet,
+) -> Result<bool, MetalError> {
+    const COLUMNS: usize = 256;
+    const ROWS: usize = 32;
+    let shape = GemvShape::new(BlockFormat::Bf16, ROWS as u32, COLUMNS as u32)?;
+    let mut weights = device.allocate(shape.weight_bytes())?;
+    for pair in weights.as_bytes_mut().as_chunks_mut::<2>().0 {
+        pair.copy_from_slice(&0x3f80_u16.to_le_bytes());
+    }
+    let answer = |big_at: usize| -> Result<f32, MetalError> {
+        let mut half = device.allocate(COLUMNS * 2)?;
+        for (column, pair) in half
+            .as_bytes_mut()
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let bits: u16 = if column == big_at { 0x6800 } else { 0x0800 };
+            pair.copy_from_slice(&bits.to_le_bytes());
+        }
+        let mut output = device.allocate(ROWS * 4)?;
+        device.run(&[kernels.gemv_nax_decode(shape, 1, &weights, &half, &mut output)?])?;
+        Ok(f32::from_le_bytes(
+            output
+                .as_bytes()
+                .first_chunk::<4>()
+                .copied()
+                .unwrap_or_default(),
+        ))
+    };
+    Ok(answer(0)?.to_bits() != answer(COLUMNS - 1)?.to_bits())
+}
+
+/// **Asks the device whether one 32-wide matrix op sums as two 16-wide ones in order** (`wide_steps_probe.metal`): 1,536
+/// products of halves in three mixes (uniform; magnitudes from 1e-3 to 64 interleaved; one term of 900 a row among terms
+/// of 1e-2), both ways, every output compared bit for bit. Only a device that agrees everywhere runs the attention's
+/// scores 32 dimensions an op (`MATRIX_WIDE_STEPS`); one whose probe does not compile, or differs anywhere, keeps the
+/// 16-wide steps. On the M5 Max all agree (`one_k32_op_against_two_k16_ops`, 2,097,152 outputs).
+pub(crate) fn wide_steps_of(device: &MetalDevice) -> Result<bool, MetalError> {
+    const TRIALS: usize = 512;
+    let Ok(library) = device.compile(WIDE_STEPS_SOURCE) else {
+        return Ok(false);
+    };
+    let Ok(probe) = device.pipeline(&library, "wide_steps_probe") else {
+        return Ok(false);
+    };
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 23) as f32 * 2.0 - 1.0
+    };
+    for mix in 0..3_usize {
+        let mut a = device.allocate(TRIALS * 16 * 32 * 2)?;
+        let mut b = device.allocate(TRIALS * 32 * 32 * 2)?;
+        for (index, pair) in a
+            .as_bytes_mut()
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let value = unit();
+            let value = match mix {
+                0 => value,
+                1 => value * [1.0e-3, 1.0, 64.0, 2.0e-2][index % 4],
+                _ if index % 32 == (index / 32) % 32 => value * 900.0,
+                _ => value * 1.0e-2,
+            };
+            pair.copy_from_slice(&tenta_quant::f32_to_fp16(value).to_le_bytes());
+        }
+        for pair in b.as_bytes_mut().as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&tenta_quant::f32_to_fp16(unit()).to_le_bytes());
+        }
+        let mut wide = device.allocate(TRIALS * 16 * 32 * 4)?;
+        let mut steps = device.allocate(TRIALS * 16 * 32 * 4)?;
+        device.run(&[MetalDispatch::checked(
+            &probe,
+            vec![
+                (&a).bind(),
+                (&b).bind(),
+                (&mut wide).bind(),
+                (&mut steps).bind(),
+            ],
+            [TRIALS, 1, 1],
+            [fixed_threads(&probe, SIMD_WIDTH)?, 1, 1],
+        )])?;
+        if wide.as_bytes() != steps.as_bytes() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Where the hand layout keeps a lane's elements of the 8-token op (`narrow_tile_probe.metal`'s words, 48 a lane: the
+/// valid bit, the second coordinate from bit 12, the first; `u32::MAX` past the capacity): the right operand's 32 as the
+/// 16-token op's, the result's 8 at (16 * (e / 4) + fn + e % 4, fm). The left operand is threadgroup memory.
+pub(crate) fn narrow_layout_word(lane: u32, slot: u32) -> u32 {
+    let qid = lane >> 2;
+    let fm = (qid & 4) | ((lane >> 1) & 3);
+    let fn_ = ((qid & 2) | (lane & 1)) * 4;
+    let word = |first: u32, second: u32| 0x8000_0000 | (second << 12) | first;
+    match slot {
+        0..32 => {
+            let (j, ri, top) = (slot & 3, (slot >> 2) & 1, slot >> 3);
+            word(16 * (top >> 1) + fn_ + j, 16 * (top & 1) + fm + 8 * ri)
+        }
+        32..40 => {
+            let e = slot - 32;
+            word(16 * (e >> 2) + fn_ + (e & 3), fm)
+        }
+        _ => u32::MAX,
+    }
+}
+
+/// **Asks the device whether its 8-token decode tile gives the 16-token tile's bits** (`narrow_tile_probe.metal`): two
+/// 8 x 32 x 32 ops (the left operand from threadgroup memory) against one 16 x 32 x 32 op on the same halves, each
+/// adding a second product into its sums as a tile's K steps do, 512 trials in each of three mixes (uniform;
+/// magnitudes from 1e-3 to 64 interleaved; one term of 900 a row among terms of 1e-2), every output compared bit for
+/// bit, and, where the kernels are hand-laid, every lane's elements of the 8-token op where [`narrow_layout_word`] puts
+/// them. A device whose probe does not compile, or differs anywhere, runs every decode tile at 16 tokens.
+pub(crate) fn narrow_tile_of(device: &MetalDevice, hand_layout: bool) -> Result<bool, MetalError> {
+    Ok(narrow_tile_probe(device)?.is_some_and(|probe| {
+        probe.order_agrees && (!hand_layout || narrow_layout_misses(&probe.layout) == 0)
+    }))
+}
+
+/// What [`narrow_tile_probe`] found: whether the two ops agreed with the one everywhere, and the layout words (48 a
+/// lane).
+pub(crate) struct NarrowProbe {
+    pub(crate) order_agrees: bool,
+    pub(crate) layout: Vec<u32>,
+}
+
+/// Runs `narrow_tile_probe.metal` ([`narrow_tile_of`]); `None` where it does not compile.
+pub(crate) fn narrow_tile_probe(device: &MetalDevice) -> Result<Option<NarrowProbe>, MetalError> {
+    const TRIALS: usize = 512;
+    let Ok(library) = device.compile(NARROW_TILE_SOURCE) else {
+        return Ok(None);
+    };
+    let Ok(probe) = device.pipeline(&library, "narrow_tile_probe") else {
+        return Ok(None);
+    };
+    let mut layout_words = Vec::new();
+    let mut order_agrees = true;
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 23) as f32 * 2.0 - 1.0
+    };
+    for mix in 0..3_usize {
+        let mut a = device.allocate(TRIALS * 16 * 32 * 2)?;
+        let mut b = device.allocate(TRIALS * 32 * 32 * 2)?;
+        for (index, pair) in a
+            .as_bytes_mut()
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let value = unit();
+            let value = match mix {
+                0 => value,
+                1 => value * [1.0e-3, 1.0, 64.0, 2.0e-2][index % 4],
+                _ if index % 32 == (index / 32) % 32 => value * 900.0,
+                _ => value * 1.0e-2,
+            };
+            pair.copy_from_slice(&tenta_quant::f32_to_fp16(value).to_le_bytes());
+        }
+        for pair in b.as_bytes_mut().as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&tenta_quant::f32_to_fp16(unit()).to_le_bytes());
+        }
+        let mut whole = device.allocate(TRIALS * 16 * 32 * 4)?;
+        let mut halves = device.allocate(TRIALS * 16 * 32 * 4)?;
+        let mut layout = device.allocate(SIMD_WIDTH * 48 * 4)?;
+        device.run(&[MetalDispatch::checked(
+            &probe,
+            vec![
+                (&a).bind(),
+                (&b).bind(),
+                (&mut whole).bind(),
+                (&mut halves).bind(),
+                (&mut layout).bind(),
+            ],
+            [TRIALS, 1, 1],
+            [fixed_threads(&probe, SIMD_WIDTH)?, 1, 1],
+        )])?;
+        order_agrees &= whole.as_bytes() == halves.as_bytes();
+        layout_words = layout
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+    }
+    Ok(Some(NarrowProbe {
+        order_agrees,
+        layout: layout_words,
+    }))
+}
+
+/// The lane elements of `narrow_tile_probe.metal`'s layout words (48 a lane) that are not where
+/// [`narrow_layout_word`] puts them.
+pub(crate) fn narrow_layout_misses(words: &[u32]) -> usize {
+    words
+        .iter()
+        .enumerate()
+        .filter(|&(at, &word)| word != narrow_layout_word(at as u32 / 48, at as u32 % 48))
+        .count()
+}
+
+/// **Asks the device whether its cooperative tensors have the layout the hand-mapped kernels are
+/// written for** (`matrix_probe.metal`): the answer of every lane, element by element.
+pub(crate) fn hand_layout_of(device: &MetalDevice) -> Result<bool, MetalError> {
+    let probe_library = device.compile(PROBE_SOURCE)?;
+    let probe = device.pipeline(&probe_library, "matrix_layout_probe")?;
+    let mut answer = device.allocate(SIMD_WIDTH * 4)?;
+    device.run(&[MetalDispatch::checked(
+        &probe,
+        vec![(&mut answer).bind()],
+        [1, 1, 1],
+        [fixed_threads(&probe, SIMD_WIDTH)?, 1, 1],
+    )])?;
+    Ok(answer
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|word| u32::from_le_bytes(*word) == 1))
+}
+
+impl KernelSet {
+    pub fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        Self::compile_probing(device, None)
+    }
+
+    /// [`Self::compile`] with `probe` defines put in front of the source and the self-tests skipped: a library whose
+    /// kernels take a part of their work away (the attention probes' `ATTENTION_PROBE_*`), for a diagnostic that prices
+    /// the parts. Its answers are not products. No engine compiles one.
+    pub(crate) fn compile_probing(
+        device: &MetalDevice,
+        probe: Option<&str>,
+    ) -> Result<Self, MetalError> {
+        // The matrix-unit kernels need a compiler and an operating system that know Metal
+        // Performance Primitives, and a device whose matrix units they run on: a source that does
+        // not compile is an error carrying the compiler's text, never a quieter set of kernels.
+        // The device is asked first how its cooperative tensors are laid out; the answer is baked
+        // into the source as `MATRIX_HAND_LAYOUT`, so the library (and any cache keyed by its
+        // source) is the one for that layout.
+        let hand_layout = hand_layout_of(device)?;
+        let wide_steps = hand_layout && wide_steps_of(device)?;
+        let narrow_tile = narrow_tile_of(device, hand_layout)?;
+        let combined = format!(
+            "{}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}",
+            probe.unwrap_or(""),
+            u32::from(hand_layout),
+            u32::from(wide_steps),
+            u32::from(narrow_tile)
+        );
+        let library = device.compile(&combined)?;
+        let pipeline = |name: &str| device.pipeline(&library, name);
+        let mpp = {
+            (|| -> Result<MppKernels, MetalError> {
+                let mut chunk = Vec::new();
+                for suffix in ["f16", "fp8"] {
+                    for width in [64_u32, 128, 256] {
+                        chunk.push(ChunkPipelines {
+                            suffix,
+                            width,
+                            prefill: pipeline(&format!(
+                                "attention_prefill_paged_{suffix}_{width}"
+                            ))?,
+                            partials: pipeline(&format!(
+                                "attention_chunk_partials_paged_{suffix}_{width}"
+                            ))?,
+                            verify: pipeline(&format!(
+                                "attention_verify_partials_paged_{suffix}_{width}"
+                            ))?,
+                        });
+                    }
+                }
+                Ok(MppKernels {
+                    chunk,
+                    chunk_combine: pipeline("attention_chunk_combine_f32")?,
+                    hand_layout,
+                    wide_steps,
+                    gpu_cores: device.identity().gpu_cores,
+                    q4_k_gemm_h: GemmTiles {
+                        wide: pipeline("nax_q4_k_gemm_h")?,
+                        narrow: pipeline("nax_q4_k_gemm_h_64")?,
+                    },
+                    q5_k_gemm_h: GemmTiles {
+                        wide: pipeline("nax_q5_k_gemm_h")?,
+                        narrow: pipeline("nax_q5_k_gemm_h_64")?,
+                    },
+                    q6_k_gemm_h: GemmTiles {
+                        wide: pipeline("nax_q6_k_gemm_h")?,
+                        narrow: pipeline("nax_q6_k_gemm_h_64")?,
+                    },
+                    q8_step_gemm_h: GemmTiles {
+                        wide: pipeline("nax_q8_step_gemm_h")?,
+                        narrow: pipeline("nax_q8_step_gemm_h_64")?,
+                    },
+                    affine_gemm_h: GemmTiles {
+                        wide: pipeline("nax_affine_gemm_h")?,
+                        narrow: pipeline("nax_affine_gemm_h_64")?,
+                    },
+                    bf16_gemm_h: GemmTiles {
+                        wide: pipeline("nax_bf16_gemm_h")?,
+                        narrow: pipeline("nax_bf16_gemm_h_64")?,
+                    },
+                    mxfp4_gemm_h: GemmTiles {
+                        wide: pipeline("nax_mxfp4_gemm_h")?,
+                        narrow: pipeline("nax_mxfp4_gemm_h_64")?,
+                    },
+                    nvfp4_gemm_h: GemmTiles {
+                        wide: pipeline("nax_nvfp4_gemm_h")?,
+                        narrow: pipeline("nax_nvfp4_gemm_h_64")?,
+                    },
+                    f32_to_f16: pipeline("f32_to_f16")?,
+                    gated_silu_f16: pipeline("gated_silu_f16")?,
+                    mxfp4_qdq_f16: pipeline("mxfp4_qdq_f16")?,
+                    encoder_nax_64: pipeline("encoder_attention_nax_f16_64")?,
+                    encoder_nax_128: pipeline("encoder_attention_nax_f16_128")?,
+                    encoder_nax_256: pipeline("encoder_attention_nax_f16_256")?,
+                    encoder_nax_512: pipeline("encoder_attention_nax_f16_512")?,
+                    nax_decode_q4k: pipeline("nax_decode_q4k")?,
+                    nax_decode_q4k_s8: pipeline("nax_decode_q4k_s8")?,
+                    nax_decode_q5k: pipeline("nax_decode_q5k")?,
+                    nax_decode_q5k_s8: pipeline("nax_decode_q5k_s8")?,
+                    nax_decode_q6k: pipeline("nax_decode_q6k")?,
+                    nax_decode_q6k_s8: pipeline("nax_decode_q6k_s8")?,
+                    vec_decode_q4k_steps: [
+                        pipeline("vec_decode_q4k_steps")?,
+                        pipeline("vec_decode_q4k_steps_r2")?,
+                        pipeline("vec_decode_q4k_steps_r4")?,
+                    ],
+                    vec_decode_q6k_steps: [
+                        pipeline("vec_decode_q6k_steps")?,
+                        pipeline("vec_decode_q6k_steps_r2")?,
+                        pipeline("vec_decode_q6k_steps_r4")?,
+                    ],
+                    nax_decode_q4k_steps: pipeline("nax_decode_q4k_steps")?,
+                    nax_decode_q6k_steps: pipeline("nax_decode_q6k_steps")?,
+                    nax_decode_q4k_steps_t8: narrow_tile
+                        .then(|| pipeline("nax_decode_q4k_steps_t8"))
+                        .transpose()?,
+                    nax_decode_q6k_steps_t8: narrow_tile
+                        .then(|| pipeline("nax_decode_q6k_steps_t8"))
+                        .transpose()?,
+                    q4_k_gemm_steps: GemmTiles {
+                        wide: pipeline("nax_q4_k_gemm_steps")?,
+                        narrow: pipeline("nax_q4_k_gemm_steps_64")?,
+                    },
+                    q6_k_gemm_steps: GemmTiles {
+                        wide: pipeline("nax_q6_k_gemm_steps")?,
+                        narrow: pipeline("nax_q6_k_gemm_steps_64")?,
+                    },
+                    vec_mv_q4k: [
+                        pipeline("vec_mv_q4k_t1")?,
+                        pipeline("vec_mv_q4k_t2")?,
+                        pipeline("vec_mv_q4k_t4")?,
+                        pipeline("vec_mv_q4k_t8")?,
+                        pipeline("vec_mv_q4k_t16")?,
+                    ],
+                    ordered: false,
+                    vector_rows_most: None,
+                    nax_decode_q8step: pipeline("nax_decode_q8step")?,
+                    nax_decode_q8step_s16: pipeline("nax_decode_q8step_s16")?,
+                    nax_decode_affine: pipeline("nax_decode_affine")?,
+                    nax_decode_affine_s8: pipeline("nax_decode_affine_s8")?,
+                    nax_decode_bf16: pipeline("nax_decode_bf16")?,
+                    nax_decode_bf16_s16: pipeline("nax_decode_bf16_s16")?,
+                    nax_decode_mxfp4: pipeline("nax_decode_mxfp4")?,
+                    nax_decode_mxfp4_s8: pipeline("nax_decode_mxfp4_s8")?,
+                    nax_decode_nvfp4: pipeline("nax_decode_nvfp4")?,
+                    nax_decode_nvfp4_s8: pipeline("nax_decode_nvfp4_s8")?,
+                    quantize_act_i8: pipeline("quantize_act_i8")?,
+                    gemm_i8: pipeline("gemm_i8")?,
+                    gemm_i8_m64: pipeline("gemm_i8_m64")?,
+                    scale_i32: pipeline("scale_i32")?,
+                    quantize_weight_i8_q4k: pipeline("quantize_weight_i8_q4k")?,
+                    quantize_weight_i8_q6k: pipeline("quantize_weight_i8_q6k")?,
+                })
+            })()?
+        };
+        let mut set = Self {
+            copy_f32: pipeline("copy_f32")?,
+            substitute_rows_f32: pipeline("substitute_rows_f32")?,
+            dflash_conv_f32: pipeline("dflash_conv_f32")?,
+            dflash_attention_f16: pipeline("dflash_attention_f16")?,
+            dflash_append_f16: pipeline("dflash_append_f16")?,
+            dspine_row_scale_f32: pipeline("dspine_row_scale_f32")?,
+            dspine_message_f32: pipeline("dspine_message_f32")?,
+            dspine_finish_f32: pipeline("dspine_finish_f32")?,
+            dspine_append_f16: pipeline("dspine_append_f16")?,
+            dspine_top16_f32: pipeline("dspine_top16_f32")?,
+            dspine_attention_partials_f16: pipeline("dspine_attention_partials_f16_128")?,
+            dspine_attention_combine_f32: pipeline("dspine_attention_combine_f32")?,
+            concat_rows_f32: pipeline("concat_rows_f32")?,
+            mpp: Some(mpp),
+            fill_u32: pipeline("fill_u32")?,
+            rms_norm_f32: pipeline("rms_norm_f32")?,
+            residual_rms_norm_f32: pipeline("residual_rms_norm_f32")?,
+            residual_rms_norm_f16_f32: pipeline("residual_rms_norm_f16_f32")?,
+            rms_norm_f16_f32: pipeline("rms_norm_f16_f32")?,
+            norm_add_norm_f32: pipeline("norm_add_norm_f32")?,
+            encoder_geglu_f16: pipeline("encoder_geglu_f16")?,
+            gated_silu_f32: pipeline("gated_silu_f32")?,
+            residual_add_f32: pipeline("residual_add_f32")?,
+            rotary_f32: pipeline("rotary_f32")?,
+            pick_rows_f32: pipeline("pick_rows_f32")?,
+            sample_rows_f32: pipeline("sample_rows_f32")?,
+            q4_k_rows_f32: pipeline("q4_k_rows_f32")?,
+            q5_k_rows_f32: pipeline("q5_k_rows_f32")?,
+            q6_k_rows_f32: pipeline("q6_k_rows_f32")?,
+            q8_step_rows_f32: pipeline("q8_step_rows_f32")?,
+            attention_f32: pipeline("attention_f32")?,
+            attention_prefill_f32: pipeline("attention_prefill_f32")?,
+            kv_append_paged_f16: pipeline("kv_append_paged_f16")?,
+            fp8: CacheKernels {
+                kv_append: pipeline("kv_append_paged_fp8")?,
+            },
+            sigmoid_gate_f32: pipeline("sigmoid_gate_f32")?,
+            kv_append_f32: pipeline("kv_append_f32")?,
+            l2_norm_f32: pipeline("l2_norm_f32")?,
+            causal_conv_silu_f32: pipeline("causal_conv_silu_f32")?,
+            gated_delta_f32: pipeline("gated_delta_f32")?,
+            gated_delta_w128_f32: pipeline("gated_delta_w128_f32")?,
+            gated_delta_w128_h16: pipeline("gated_delta_w128_h16")?,
+            state_f16: true,
+            encoder_attention_paged_f16: pipeline("encoder_attention_paged_f16")?,
+            encoder_rotary_f32: pipeline("encoder_rotary_f32")?,
+            kv_append_rows_f16: pipeline("kv_append_rows_f16")?,
+            encoder_elementwise_f32: pipeline("encoder_elementwise_f32")?,
+            encoder_mean_f32: pipeline("encoder_mean_f32")?,
+            affine_rows_f32: pipeline("affine_rows_f32")?,
+            scale_in_place_f32: pipeline("scale_in_place_f32")?,
+            mxfp4_qdq_f32: pipeline("mxfp4_qdq_f32")?,
+            bf16_rows_f32: pipeline("bf16_rows_f32")?,
+            mxfp4_rows_f32: pipeline("mxfp4_rows_f32")?,
+            nvfp4_rows_f32: pipeline("nvfp4_rows_f32")?,
+        };
+        // A device that cannot run the greedy pick every generating engine answers with, or whose
+        // pick answers a known question wrong, is refused here, by name.
+        if probe.is_some() {
+            return Ok(set);
+        }
+        crate::selftest::picks(device, &set)?;
+        // A device whose matrix units answer a known question wrong is refused here, by name.
+        if set.mpp.is_some() {
+            crate::selftest::run(device, &set)?;
+        }
+        // The unit's accumulation is asked once, through the unit's own decode product (the vector
+        // product is not selected yet), and decides which product the decode words of the K-quants
+        // run: the same sum without the unit's 16-row padding where the unit adds one product after
+        // another, the unit's tile otherwise.
+        let ordered = accumulation_is_ordered(device, &set)?;
+        if let Some(mpp) = set.mpp.as_mut() {
+            mpp.ordered = ordered;
+            crate::capability::note_opened_probe(
+                mpp.hand_layout,
+                ordered,
+                device.identity().recommended_working_set_bytes,
+            );
+        }
+        Ok(set)
+    }
+
+    /// Whole-input bidirectional/sliding attention over the seat's checked fp16 block table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encoder_attention_paged_f16<'a>(
+        &'a self,
+        shape: EncoderAttentionShape,
+        paging: KvPaging,
+        query: impl KernelInput<'a>,
+        tiles: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if paging.row_elements() != shape.kv_heads * shape.width {
+            return Err(MetalError::InvalidShape {
+                kernel: "encoder_attention_paged_f16",
+                reason: "cache row differs from attention geometry".to_owned(),
+            });
+        }
+        paging.admit_table(table.host_bytes(), shape.reach)?;
+        at_least("query", query.byte_len(), shape.query_bytes())?;
+        at_least("tiles", tiles.byte_len(), shape.tile_bytes())?;
+        at_least("keys", keys.byte_len(), paging.key_cache_bytes())?;
+        at_least("values", values.byte_len(), paging.value_cache_bytes())?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        // On the matrix units, sixteen query rows to a SIMD group and four groups a threadgroup,
+        // whatever the pass's size: a width the kernel is instantiated for.
+        let nax = self.mpp.as_ref().and_then(|mpp| match shape.width {
+            64 => Some(&mpp.encoder_nax_64),
+            128 => Some(&mpp.encoder_nax_128),
+            256 => Some(&mpp.encoder_nax_256),
+            512 => Some(&mpp.encoder_nax_512),
+            _ => None,
+        });
+        // A tile is `ENCODER_TILE_ROWS` query rows: four SIMD groups of sixteen on the matrix
+        // units (the grid's third dimension is the groups of sixteen rows for a head wider than
+        // 256, whose four groups share the same rows and split its columns), eight groups of eight
+        // rows (the third dimension) on the generic kernel.
+        let wide = shape.width > 256 && nax.is_some();
+        let (pipeline, threads, depth) = match nax {
+            Some(pipeline) => (
+                pipeline,
+                fixed_threads(pipeline, 4 * SIMD_WIDTH)?,
+                if wide {
+                    ENCODER_TILE_ROWS as usize / 16
+                } else {
+                    1
+                },
+            ),
+            _ => (
+                &self.encoder_attention_paged_f16,
+                fixed_threads(&self.encoder_attention_paged_f16, PREFILL_ROWS * SIMD_WIDTH)?,
+                ENCODER_TILE_ROWS as usize / PREFILL_ROWS,
+            ),
+        };
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                table.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.query_heads,
+                    shape.kv_heads,
+                    shape.width,
+                    // The input's length and the tile's rows come from the tile table.
+                    0,
+                    0,
+                    0,
+                    shape.radius,
+                    shape.scale.to_bits(),
+                    paging.block_positions(),
+                    u32::from(shape.causal),
+                ])),
+                tiles.bind(),
+            ],
+            [shape.query_heads as usize, shape.tiles as usize, depth],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Row `r` of `source` into the fp16 paged cache at position `positions[r]` of the table: the
+    /// rows of every input of an encoder pass in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_rows_f16<'a>(
+        &'a self,
+        paging: KvPaging,
+        rows: u32,
+        reach: u32,
+        plane: KvPlane,
+        source: impl KernelInput<'a>,
+        positions: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        cache: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refuse = |reason: &str| MetalError::InvalidShape {
+            kernel: "kv_append_rows_f16",
+            reason: reason.to_owned(),
+        };
+        if rows == 0 || !matches!(paging.format(), KvCacheFormat::Half) {
+            return Err(refuse("no rows, or a cache that is not fp16"));
+        }
+        let count = rows
+            .checked_mul(paging.row_elements())
+            .ok_or_else(|| refuse("element count overflows"))?;
+        paging.admit_table(table.host_bytes(), reach)?;
+        at_least("source", source.byte_len(), count as usize * 4)?;
+        at_least("positions", positions.byte_len(), rows as usize * 4)?;
+        at_least(
+            "cache",
+            cache.byte_len(),
+            match plane {
+                KvPlane::Key => paging.key_cache_bytes(),
+                KvPlane::Value => paging.value_cache_bytes(),
+            },
+        )?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.kv_append_rows_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.kv_append_rows_f16,
+            vec![
+                source.bind(),
+                table.bind(),
+                cache.bind(),
+                positions.bind(),
+                MetalBinding::Inline(words(&[
+                    count,
+                    paging.row_elements(),
+                    0,
+                    paging.block_positions(),
+                ])),
+            ],
+            [(count as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Rotary from compensated high/low rates in turns per position, at the input's own positions.
+    pub fn encoder_rotary_f32<'a>(
+        &'a self,
+        shape: RotaryShape,
+        positions: impl KernelInput<'a>,
+        values: impl KernelOutput<'a>,
+        rates: impl KernelInput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("positions", positions.byte_len(), shape.rows() as usize * 4)?;
+        at_least("values", values.byte_len(), shape.values_bytes())?;
+        at_least("rates", rates.byte_len(), shape.pairs() as usize * 8)?;
+        let count = shape.rows() as usize * shape.heads() as usize * shape.pairs() as usize;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.encoder_rotary_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.encoder_rotary_f32,
+            vec![
+                values.bind(),
+                rates.bind(),
+                positions.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.rows(),
+                    shape.heads(),
+                    shape.head_width(),
+                    shape.pairs(),
+                    u32::from(shape.pairing() == RotaryPairing::Adjacent),
+                ])),
+            ],
+            [count.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Scale, product or tanh-GELU product over complete checked activation rows.
+    pub fn encoder_elementwise_f32<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        mode: u32,
+        scale: f32,
+        left: impl KernelInput<'a>,
+        right: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if mode > 2 || !scale.is_finite() {
+            return Err(MetalError::InvalidShape {
+                kernel: "encoder_elementwise_f32",
+                reason: "invalid operation or gain".to_owned(),
+            });
+        }
+        at_least("left", left.byte_len(), shape.bytes())?;
+        at_least("right", right.byte_len(), shape.bytes())?;
+        at_least("output", output.byte_len(), shape.bytes())?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.encoder_elementwise_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.encoder_elementwise_f32,
+            vec![
+                left.bind(),
+                right.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[shape.count(), mode, scale.to_bits()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Arithmetic mean of every normalized hidden row; normalization policy stays on the host.
+    pub fn encoder_mean_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.input_stride() != shape.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "encoder_mean_f32",
+                reason: "mean input rows must be contiguous".to_owned(),
+            });
+        }
+        at_least("input", input.byte_len(), shape.matrix_bytes())?;
+        at_least("output", output.byte_len(), shape.weight_bytes())?;
+        let threads = ELEMENTWISE_THREADS.min(self.encoder_mean_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.encoder_mean_f32,
+            vec![
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[shape.rows(), shape.columns()])),
+            ],
+            [(shape.columns() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Writes `value` into every `u32` of `output`.
+    pub fn fill_u32<'a>(
+        &'a self,
+        output: impl KernelOutput<'a>,
+        value: u32,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let count = fill_elements(output.byte_len())?;
+        let threads = ELEMENTWISE_THREADS.min(self.fill_u32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.fill_u32,
+            vec![output.bind(), MetalBinding::Inline(words(&[count, value]))],
+            [(count as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// RMSNorm of every row of `input` into `output`, scaled by `weight`.
+    pub fn rms_norm_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("input", input.byte_len(), shape.input_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("output", output.byte_len(), shape.matrix_bytes())?;
+        let threads = RMS_NORM_THREADS.min(self.rms_norm_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.rms_norm_f32,
+            vec![
+                input.bind(),
+                weight.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    shape.input_stride(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **`residual_add_f32` then `rms_norm_f32` in one dispatch**: `sum = left + right` and
+    /// `output = rms_norm(sum) * weight`, each value the one the two kernels give in turn. The rows
+    /// are contiguous (`shape` has no input stride).
+    pub fn residual_rms_norm_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        left: impl KernelInput<'a>,
+        right: impl KernelInput<'a>,
+        sum: impl KernelOutput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.input_stride() != shape.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "residual_rms_norm_f32",
+                reason: "the rows are strided".to_owned(),
+            });
+        }
+        at_least("left", left.byte_len(), shape.matrix_bytes())?;
+        at_least("right", right.byte_len(), shape.matrix_bytes())?;
+        at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("output", output.byte_len(), shape.matrix_bytes())?;
+        let threads =
+            RMS_NORM_THREADS.min(self.residual_rms_norm_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.residual_rms_norm_f32,
+            vec![
+                left.bind(),
+                right.bind(),
+                sum.bind(),
+                weight.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    shape.input_stride(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **[`Self::residual_rms_norm_f32`] and the half copy of its norm in one dispatch**: `sum` and `output` are that
+    /// kernel's bits, `copy` the rounding of `output` to half (the bits [`Self::convert_f16`] gives it), so the
+    /// product that reads the half copy needs no conversion dispatch. Contiguous rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn residual_rms_norm_f16_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        left: impl KernelInput<'a>,
+        right: impl KernelInput<'a>,
+        sum: impl KernelOutput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.input_stride() != shape.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "residual_rms_norm_f16_f32",
+                reason: "the rows are strided".to_owned(),
+            });
+        }
+        at_least("left", left.byte_len(), shape.matrix_bytes())?;
+        at_least("right", right.byte_len(), shape.matrix_bytes())?;
+        at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("output", output.byte_len(), shape.matrix_bytes())?;
+        at_least("copy", copy.byte_len(), shape.matrix_bytes() / 2)?;
+        let threads =
+            RMS_NORM_THREADS.min(self.residual_rms_norm_f16_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.residual_rms_norm_f16_f32,
+            vec![
+                left.bind(),
+                right.bind(),
+                sum.bind(),
+                weight.bind(),
+                output.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    shape.input_stride(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **`rms_norm_f32` and the half copy of its result in one dispatch**: `output` is the float
+    /// norm, `copy` its rounding to half (the bits [`Self::convert_f16`] gives it). Contiguous rows.
+    pub fn rms_norm_f16_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.input_stride() != shape.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "rms_norm_f16_f32",
+                reason: "the rows are strided".to_owned(),
+            });
+        }
+        at_least("input", input.byte_len(), shape.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("output", output.byte_len(), shape.matrix_bytes())?;
+        at_least("copy", copy.byte_len(), shape.matrix_bytes() / 2)?;
+        let threads = RMS_NORM_THREADS.min(self.rms_norm_f16_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.rms_norm_f16_f32,
+            vec![
+                input.bind(),
+                weight.bind(),
+                output.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    shape.input_stride(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **A sub-layer's norm, the residual add and the next norm in one dispatch**: `sum = left +
+    /// rms_norm(input) * weight` (written to `sum`) and, with `chain` (`next` the weight of the norm that
+    /// follows), `output = rms_norm(sum) * weight_next` with its half copy in `copy`; each value the
+    /// one [`Self::rms_norm_f32`], [`Self::residual_add_f32`], [`Self::rms_norm_f32`] and
+    /// [`Self::convert_f16`] give in turn. Without `chain`, `output` and `copy` are not written.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn norm_add_norm_f32<'a>(
+        &'a self,
+        shape: RmsNormShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        left: impl KernelInput<'a>,
+        sum: impl KernelOutput<'a>,
+        next: impl KernelInput<'a>,
+        (chain, scale): (NormChain, f32),
+        output: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if shape.input_stride() != shape.columns() {
+            return Err(MetalError::InvalidShape {
+                kernel: "norm_add_norm_f32",
+                reason: "the rows are strided".to_owned(),
+            });
+        }
+        at_least("input", input.byte_len(), shape.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("left", left.byte_len(), shape.matrix_bytes())?;
+        at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
+        if chain == NormChain::Next {
+            at_least("next weight", next.byte_len(), shape.weight_bytes())?;
+            at_least("output", output.byte_len(), shape.matrix_bytes())?;
+            at_least("copy", copy.byte_len(), shape.matrix_bytes() / 2)?;
+        }
+        let threads = RMS_NORM_THREADS.min(self.norm_add_norm_f32.max_threads_per_threadgroup());
+        if chain == NormChain::SumHalf {
+            at_least("copy", copy.byte_len(), shape.matrix_bytes() / 2)?;
+        }
+        let chain_word = chain as u32;
+        Ok(MetalDispatch::checked(
+            &self.norm_add_norm_f32,
+            vec![
+                input.bind(),
+                weight.bind(),
+                left.bind(),
+                sum.bind(),
+                next.bind(),
+                output.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.columns(),
+                    shape.epsilon().to_bits(),
+                    chain_word,
+                    scale.to_bits(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The Gemma encoder's gated GELU and the half copy in one dispatch**
+    /// ([`Self::encoder_elementwise_f32`] in mode 2 then [`Self::convert_f16`]): `copy` only.
+    pub fn encoder_geglu_f16<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        left: impl KernelInput<'a>,
+        right: impl KernelInput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("left", left.byte_len(), shape.bytes())?;
+        at_least("right", right.byte_len(), shape.bytes())?;
+        at_least("copy", copy.byte_len(), shape.count() as usize * 2)?;
+        let threads = ELEMENTWISE_THREADS.min(self.encoder_geglu_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.encoder_geglu_f16,
+            vec![
+                left.bind(),
+                right.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[shape.count(), 2, 1.0_f32.to_bits()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// `out[r] = [a[r] | b[r]]` for `rows` rows of `columns` floats each: the rows of `a` then the
+    /// rows of `b` side by side, `2 * columns` wide.
+    pub fn concat_rows_f32<'a>(
+        &'a self,
+        rows: u32,
+        columns: u32,
+        a: impl KernelInput<'a>,
+        b: impl KernelInput<'a>,
+        out: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || columns == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "concat_rows_f32",
+                reason: format!("{rows} rows of {columns} columns is empty"),
+            });
+        }
+        let each = rows as usize * columns as usize * 4;
+        at_least("a", a.byte_len(), each)?;
+        at_least("b", b.byte_len(), each)?;
+        at_least("out", out.byte_len(), 2 * each)?;
+        let threads = ELEMENTWISE_THREADS.min(self.concat_rows_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.concat_rows_f32,
+            vec![
+                a.bind(),
+                b.bind(),
+                out.bind(),
+                MetalBinding::Inline(words(&[rows, columns])),
+            ],
+            [
+                (2 * rows as usize * columns as usize).div_ceil(threads),
+                1,
+                1,
+            ],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The DFlash drafter's two-tap convolution** (`dflash_conv_f32`): `rows` rows of `channels`
+    /// floats, each channel's taps `[previous, current]` plus its group's per-token coefficient;
+    /// `coefficients` rows are `stride` floats, `side_offset` floats in. The previous row is the
+    /// input's, and zero at the first row of each `block` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_conv_f32<'a>(
+        &'a self,
+        (rows, channels, stride): (u32, u32, u32),
+        (groups, group_shift, side_offset, block): (u32, u32, u32, u32),
+        input: impl KernelInput<'a>,
+        taps: impl KernelInput<'a>,
+        coefficients: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0
+            || channels == 0
+            || !block.is_power_of_two()
+            || groups << group_shift != channels
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "dflash_conv_f32",
+                reason: format!(
+                    "{rows} rows of {channels} channels in {groups} groups, block {block}"
+                ),
+            });
+        }
+        let elements = rows as usize * channels as usize;
+        at_least("input", input.byte_len(), elements * 4)?;
+        at_least("taps", taps.byte_len(), channels as usize * 8)?;
+        at_least(
+            "coefficients",
+            coefficients.byte_len(),
+            rows as usize * stride as usize * 4,
+        )?;
+        at_least("output", output.byte_len(), elements * 4)?;
+        let threads = ELEMENTWISE_THREADS.min(self.dflash_conv_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.dflash_conv_f32,
+            vec![
+                input.bind(),
+                taps.bind(),
+                coefficients.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    rows,
+                    channels,
+                    stride,
+                    groups,
+                    side_offset,
+                    block - 1,
+                    group_shift,
+                ])),
+            ],
+            [elements.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The DFlash drafter's attention for one block** (`dflash_attention_f16`): `block` query
+    /// rows at logical positions `first ..` over a seat's ring of half keys and values whose
+    /// physical zero is logical `base`; non-causal within `radius`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attention_f16<'a>(
+        &'a self,
+        (heads, kv_heads, width): (u32, u32, u32),
+        (first, block, radius, base): (u32, u32, u32, u32),
+        query: impl KernelInput<'a>,
+        keys: impl KernelInput<'a>,
+        values: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if heads == 0
+            || kv_heads == 0
+            || !heads.is_multiple_of(kv_heads)
+            || width == 0
+            || width > 256
+            || block == 0
+            || first < base
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "dflash_attention_f16",
+                reason: format!(
+                    "{heads} heads over {kv_heads} of width {width}, block {block} at {first} from {base}"
+                ),
+            });
+        }
+        let query_bytes = block as usize * heads as usize * width as usize * 4;
+        at_least("query", query.byte_len(), query_bytes)?;
+        at_least("output", output.byte_len(), query_bytes)?;
+        let needed = (first + block - base) as usize * kv_heads as usize * width as usize * 2;
+        at_least("keys", keys.byte_len(), needed)?;
+        at_least("values", values.byte_len(), needed)?;
+        let threads = fixed_threads(&self.dflash_attention_f16, 4 * SIMD_WIDTH)?;
+        Ok(MetalDispatch::checked(
+            &self.dflash_attention_f16,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    heads,
+                    kv_heads,
+                    width,
+                    first,
+                    block,
+                    radius,
+                    base,
+                    (width as f32).sqrt().recip().to_bits(),
+                ])),
+            ],
+            [heads as usize, block as usize, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Appends `rows` rows of `width` floats, as halves, to a seat's ring at physical row `first`.
+    pub fn dflash_append_f16<'a>(
+        &'a self,
+        (rows, width, first): (u32, u32, u32),
+        source: impl KernelInput<'a>,
+        ring: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || width == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "dflash_append_f16",
+                reason: "no rows".to_owned(),
+            });
+        }
+        let elements = rows as usize * width as usize;
+        at_least("source", source.byte_len(), elements * 4)?;
+        at_least(
+            "ring",
+            ring.byte_len(),
+            (first as usize + rows as usize) * width as usize * 2,
+        )?;
+        let threads = ELEMENTWISE_THREADS.min(self.dflash_append_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.dflash_append_f16,
+            vec![
+                source.bind(),
+                ring.bind(),
+                MetalBinding::Inline(words(&[rows, width, first])),
+            ],
+            [elements.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The DSpine bridge's row scale** (`dspine_row_scale_f32`): each of `rows` rows of `width`
+    /// floats times `scale / (norm + epsilon)`, `norm = sqrt(max(sum of squares * inverse,
+    /// FLT_MIN))` kept in `norms`; with `block` nonzero the first row of every `block` rows is the
+    /// anchor code `anchors[row / block]` instead (its norm is not written).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspine_row_scale_f32<'a>(
+        &'a self,
+        (rows, width, block): (u32, u32, u32),
+        (inverse, epsilon, scale): (f32, f32, f32),
+        input: impl KernelInput<'a>,
+        anchors: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        norms: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || width == 0 || (block != 0 && !rows.is_multiple_of(block)) {
+            return Err(MetalError::InvalidShape {
+                kernel: "dspine_row_scale_f32",
+                reason: format!("{rows} rows of {width} in blocks of {block}"),
+            });
+        }
+        let bytes = rows as usize * width as usize * 4;
+        at_least("input", input.byte_len(), bytes)?;
+        at_least("output", output.byte_len(), bytes)?;
+        at_least("norms", norms.byte_len(), rows as usize * 4)?;
+        if let Some(blocks) = rows.checked_div(block) {
+            at_least(
+                "anchors",
+                anchors.byte_len(),
+                blocks as usize * width as usize * 4,
+            )?;
+        }
+        Ok(MetalDispatch::checked(
+            &self.dspine_row_scale_f32,
+            vec![
+                input.bind(),
+                anchors.bind(),
+                output.bind(),
+                norms.bind(),
+                MetalBinding::Inline(words(&[
+                    width,
+                    inverse.to_bits(),
+                    epsilon.to_bits(),
+                    scale.to_bits(),
+                    block,
+                ])),
+            ],
+            [rows as usize, 1, 1],
+            [
+                fixed_threads(&self.dspine_row_scale_f32, DSPINE_ROW_THREADS)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **The DSpine bridge's message** (`dspine_message_f32`): `rows` rows of `rank` from the packed
+    /// rows `[q; s; v]` (`3 rank` wide) and the gate's bias, a draft block's first row zero.
+    pub fn dspine_message_f32<'a>(
+        &'a self,
+        (rows, rank, block): (u32, u32, u32),
+        packed: impl KernelInput<'a>,
+        bias: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || rank == 0 || block == 0 || !rows.is_multiple_of(block) {
+            return Err(MetalError::InvalidShape {
+                kernel: "dspine_message_f32",
+                reason: format!("{rows} rows of {rank} in blocks of {block}"),
+            });
+        }
+        let elements = rows as usize * rank as usize;
+        at_least("packed", packed.byte_len(), elements * 3 * 4)?;
+        at_least("bias", bias.byte_len(), rank as usize * 4)?;
+        at_least("output", output.byte_len(), elements * 4)?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.dspine_message_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.dspine_message_f32,
+            vec![
+                packed.bind(),
+                bias.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[rows, rank, block])),
+            ],
+            [elements.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The DSpine bridge write's addition** (`dspine_finish_f32`): `output = fma(norms[row],
+    /// delta, residual)` over `rows` rows of `width`, a draft block's first row the residual.
+    pub fn dspine_finish_f32<'a>(
+        &'a self,
+        (rows, width, block): (u32, u32, u32),
+        (residual, delta, norms): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || width == 0 || block == 0 || !rows.is_multiple_of(block) {
+            return Err(MetalError::InvalidShape {
+                kernel: "dspine_finish_f32",
+                reason: format!("{rows} rows of {width} in blocks of {block}"),
+            });
+        }
+        let elements = rows as usize * width as usize;
+        at_least("residual", residual.byte_len(), elements * 4)?;
+        at_least("delta", delta.byte_len(), elements * 4)?;
+        at_least("norms", norms.byte_len(), rows as usize * 4)?;
+        at_least("output", output.byte_len(), elements * 4)?;
+        let threads = ELEMENTWISE_THREADS.min(self.dspine_finish_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.dspine_finish_f32,
+            vec![
+                residual.bind(),
+                delta.bind(),
+                norms.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[rows, width, block])),
+            ],
+            [elements.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Each row's sixteen largest values in each of [`DSPINE_TOP_SLICES`] slices**
+    /// (`dspine_top16_f32`): `rows` rows of `width` `f32` values; slice `s` of a row is its elements
+    /// `s * slice .. (s + 1) * slice`, `slice = ceil(width / DSPINE_TOP_SLICES)`, and its record the
+    /// [`DSPINE_TOP`] best indices (`ids`) and their bits (`bits`) at `(row * DSPINE_TOP_SLICES + s) *
+    /// DSPINE_TOP`, the best first by the greedy pick's order (`GreedyPickRepr::of_row`: NaN skipped,
+    /// the larger value, then the lower index), `u32::MAX` past a slice's last number. A selection
+    /// does no arithmetic: a row's records are its own whatever the rows beside it.
+    pub fn dspine_top16_f32<'a>(
+        &'a self,
+        (rows, width): (u32, u32),
+        values: impl KernelInput<'a>,
+        ids: impl KernelOutput<'a>,
+        bits: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || width == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "dspine_top16_f32",
+                reason: format!("{rows} rows of {width}"),
+            });
+        }
+        let records = rows as usize * DSPINE_TOP_SLICES * DSPINE_TOP * 4;
+        at_least(
+            "values",
+            values.byte_len(),
+            rows as usize * width as usize * 4,
+        )?;
+        at_least("ids", ids.byte_len(), records)?;
+        at_least("bits", bits.byte_len(), records)?;
+        let slice = width.div_ceil(DSPINE_TOP_SLICES as u32);
+        Ok(MetalDispatch::checked(
+            &self.dspine_top16_f32,
+            vec![
+                values.bind(),
+                ids.bind(),
+                bits.bind(),
+                MetalBinding::Inline(words(&[rows, width, slice, DSPINE_TOP_SLICES as u32])),
+            ],
+            [DSPINE_TOP_SLICES, rows as usize, 1],
+            [
+                fixed_threads(&self.dspine_top16_f32, DSPINE_TOP_THREADS)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **The DSpine keys and values of `rows` rows appended to a layer's rings**
+    /// (`dspine_append_f16`): row `r` (`width` floats of each) to the rings' row `targets[r]`, as
+    /// halves; a target of `u32::MAX` is skipped. Every named row must lie inside both rings.
+    pub fn dspine_append_f16<'a>(
+        &'a self,
+        (rows, width): (u32, u32),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        targets: impl KernelInput<'a>,
+        (key_rings, value_rings): (impl KernelOutput<'a>, impl KernelOutput<'a>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refuse = |reason: String| MetalError::InvalidShape {
+            kernel: "dspine_append_f16",
+            reason,
+        };
+        if rows == 0 || width == 0 {
+            return Err(refuse("no rows".to_owned()));
+        }
+        let elements = rows as usize * width as usize;
+        at_least("keys", keys.byte_len(), elements * 4)?;
+        at_least("values", values.byte_len(), elements * 4)?;
+        at_least("targets", targets.byte_len(), rows as usize * 4)?;
+        let ring_rows = key_rings.byte_len().min(value_rings.byte_len()) / (width as usize * 2);
+        for target in targets.host_bytes()[..rows as usize * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+        {
+            if target != u32::MAX && target as usize >= ring_rows {
+                return Err(refuse(format!("row {target} of rings of {ring_rows} rows")));
+            }
+        }
+        let threads = ELEMENTWISE_THREADS.min(self.dspine_append_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.dspine_append_f16,
+            vec![
+                keys.bind(),
+                values.bind(),
+                targets.bind(),
+                key_rings.bind(),
+                value_rings.bind(),
+                MetalBinding::Inline(words(&[rows, width])),
+            ],
+            [elements.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The DSpine block attention's first half** (`dspine_attention_partials_f16`): for every
+    /// seat of `seats` (a `[origin, first, base, 0]` record each: the ring's first row in the rings
+    /// buffer, the block's first logical position and the ring's), every split of
+    /// [`DSPINE_SPLIT_POSITIONS`] positions its block sees and every key head, the four query heads'
+    /// records of the block's rows. Every record must address rows inside the rings. Run
+    /// [`Self::dspine_attention_combine_f32`] after it.
+    pub fn dspine_attention_partials_f16<'a>(
+        &'a self,
+        shape: DspineAttentionShape,
+        seats: impl KernelInput<'a>,
+        query: impl KernelInput<'a>,
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        partials: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        shape.admit(seats.host_bytes(), keys.byte_len().min(values.byte_len()))?;
+        at_least("query", query.byte_len(), shape.query_bytes())?;
+        at_least("partials", partials.byte_len(), shape.partial_bytes())?;
+        let per_group = (shape.heads / shape.kv_heads) as usize;
+        Ok(MetalDispatch::checked(
+            &self.dspine_attention_partials_f16,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                partials.bind(),
+                seats.bind(),
+                MetalBinding::Inline(shape.words()),
+            ],
+            [
+                shape.splits(),
+                shape.kv_heads as usize,
+                shape.seats as usize,
+            ],
+            [
+                fixed_threads(&self.dspine_attention_partials_f16, per_group * SIMD_WIDTH)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **The DSpine block attention's second half** (`dspine_attention_combine_f32`): each (row,
+    /// head)'s split records merged in split order into the attended rows.
+    pub fn dspine_attention_combine_f32<'a>(
+        &'a self,
+        shape: DspineAttentionShape,
+        seats: impl KernelInput<'a>,
+        partials: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("seats", seats.byte_len(), shape.seats as usize * 16)?;
+        at_least("partials", partials.byte_len(), shape.partial_bytes())?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        Ok(MetalDispatch::checked(
+            &self.dspine_attention_combine_f32,
+            vec![
+                partials.bind(),
+                output.bind(),
+                seats.bind(),
+                MetalBinding::Inline(shape.words()),
+                MetalBinding::Inline(words(&[shape.width])),
+            ],
+            [
+                shape.heads as usize,
+                (shape.seats * shape.block) as usize,
+                1,
+            ],
+            [
+                fixed_threads(&self.dspine_attention_combine_f32, shape.width as usize)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// `destination[..count] = source[..count]` for `count` floats (a multiple of four).
+    pub fn copy_f32<'a>(
+        &'a self,
+        count: u32,
+        source: impl KernelInput<'a>,
+        destination: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if count == 0 || !count.is_multiple_of(4) {
+            return Err(MetalError::InvalidShape {
+                kernel: "copy_f32",
+                reason: format!("{count} floats are not a positive multiple of four"),
+            });
+        }
+        at_least("source", source.byte_len(), count as usize * 4)?;
+        at_least("destination", destination.byte_len(), count as usize * 4)?;
+        let threads = ELEMENTWISE_THREADS.min(self.copy_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.copy_f32,
+            vec![
+                source.bind(),
+                destination.bind(),
+                MetalBinding::Inline(words(&[count / 4])),
+            ],
+            [(count as usize / 4).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Image rows into embedding rows**: row `r` of `output` (`rows` rows of `width` floats)
+    /// becomes the half row `map[r] - 1` of `source` where `map[r]` is not zero (widened exactly),
+    /// and stays where it is zero.
+    pub fn substitute_rows_f32<'a>(
+        &'a self,
+        rows: u32,
+        width: u32,
+        map: impl KernelInput<'a>,
+        source: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if rows == 0 || width == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "substitute_rows_f32",
+                reason: format!("{rows} rows of {width} floats is empty"),
+            });
+        }
+        at_least("map", map.byte_len(), rows as usize * 4)?;
+        at_least(
+            "output",
+            output.byte_len(),
+            rows as usize * width as usize * 4,
+        )?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.substitute_rows_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.substitute_rows_f32,
+            vec![
+                map.bind(),
+                source.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[width])),
+            ],
+            [(width as usize).div_ceil(threads), rows as usize, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Whether the matrix-unit decode product serves this matrix: `Q4_K`, `Q5_K` or `Q6_K` in whole
+    /// super-blocks, with the matrix-unit kernels compiled.
+    #[must_use]
+    pub fn nax_decode_serves(&self, format: BlockFormat, columns: u32) -> bool {
+        self.mpp.is_some()
+            && matches!(
+                format,
+                BlockFormat::Q4K
+                    | BlockFormat::Q5K
+                    | BlockFormat::Q6K
+                    | BlockFormat::Q8Step
+                    | BlockFormat::Bf16
+                    | BlockFormat::Mxfp4
+                    | BlockFormat::Nvfp4
+            )
+            && columns.is_multiple_of(256)
+            || (matches!(format, BlockFormat::Affine(_))
+                && self.mpp.is_some()
+                && columns.is_multiple_of(128))
+    }
+
+    /// The refusal of a product no matrix-unit kernel computes: a format or width the engines do
+    /// not serve is refused by name, never run by another kernel.
+    #[must_use]
+    pub fn product_refusal(format: BlockFormat, columns: u32) -> MetalError {
+        MetalError::InvalidShape {
+            kernel: "matrix-unit product",
+            reason: format!("{format:?} with {columns} columns has no matrix-unit product"),
+        }
+    }
+
+    /// **The decode product on the matrix units** (`nax_decode_q4k`, `nax_decode_q6k`): `tokens`
+    /// half input rows against the matrix, every output row bit for bit the same whatever the
+    /// other rows are and however many there are (one is the single decode step). Weights are
+    /// dequantised to half in the kernel; sums are float.
+    pub fn gemv_nax_decode<'a>(
+        &'a self,
+        shape: GemvShape,
+        tokens: u32,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        if self.mpp.is_none() {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_nax_decode",
+                reason: "the matrix-unit kernels did not compile".to_owned(),
+            });
+        }
+        if let BlockFormat::Affine(setting) = shape.format() {
+            return self.gemv_nax_decode_affine(
+                shape,
+                setting.bits(),
+                setting.group() as u32,
+                tokens,
+                weights,
+                input,
+                output,
+            );
+        }
+        let simd_groups = self.decode_simd_groups(shape);
+        self.gemv_nax_decode_spread(shape, tokens, simd_groups, weights, input, output)
+    }
+
+    /// **The decode tile of an affine step** (MLX 2-8 bit): the K groups of the prompt product's order for the same
+    /// split (`product_split`: one for a matrix of at most [`NAXD_SMALL_BYTES`], four above), a SIMD group a K
+    /// group, so a row's bits are the prompt product's (`the_prompt_product_and_the_decode_tile_sum_in_one_order_for_affine`).
+    /// A width that is not whole 128-wide steps has no tile and takes the prompt product.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_nax_decode_affine<'a>(
+        &'a self,
+        shape: GemvShape,
+        bits: u32,
+        group: u32,
+        tokens: u32,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "gemv_nax_decode",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        if tokens == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_nax_decode",
+                reason: "no tokens".to_owned(),
+            });
+        }
+        let split = product_split(shape.format(), shape.weight_bytes());
+        let pipeline = match split {
+            NAXD_SPLIT => &mpp.nax_decode_affine,
+            NAXD_SPLIT_SMALL_AFFINE => &mpp.nax_decode_affine_s8,
+            other => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "gemv_nax_decode",
+                    reason: format!("an affine matrix split {other} ways has no decode tile"),
+                });
+            }
+        };
+        if !shape.columns().is_multiple_of(128) {
+            let product = GemmShape::new(shape.format(), tokens, shape.rows(), shape.columns())?
+                .with_group_shift(shape.group_shift())?;
+            return self.gemm_mpp_f16(product, weights, input, output);
+        }
+        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            shape.input_bytes() / 2 * tokens as usize,
+        )?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.output_bytes() * tokens as usize,
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    tokens,
+                    shape.rows(),
+                    shape.input_bytes() as u32 / 4,
+                    shape.group_shift(),
+                    bits,
+                    group,
+                    split as u32,
+                ])),
+            ],
+            [
+                (shape.rows() as usize).div_ceil(32),
+                (tokens as usize).div_ceil(16),
+                1,
+            ],
+            [fixed_threads(pipeline, split * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// Whether the open-time probes answered what they answer on the device the cut-invariance tests
+    /// ran on (the M5 Max): a hand-mapped operand layout, 32-wide attention steps and an accumulation
+    /// that is not ordered, the answers the prompt pass's kernels are compiled and chosen by.
+    pub(crate) fn probed_as_the_cut_tests_ran(&self) -> bool {
+        self.mpp
+            .as_ref()
+            .is_some_and(|mpp| mpp.hand_layout && mpp.wide_steps && !mpp.ordered)
+    }
+
+    /// Whether this device sums `format`'s products in the step order ([`STEP_ORDER_GROUPS`]): Q4_K and Q6_K on a
+    /// device whose matrix unit adds a step's products one after another (the M4 class).
+    pub(crate) fn step_order(&self, format: BlockFormat) -> bool {
+        self.mpp.as_ref().is_some_and(|mpp| mpp.ordered)
+            && matches!(format, BlockFormat::Q4K | BlockFormat::Q6K)
+    }
+
+    /// This set summing in the order by blocks whatever its device's unit (a diagnostic: the step order's timing tests
+    /// price its products against the order by blocks on one device; no engine opens one).
+    #[cfg(test)]
+    pub(crate) fn in_the_order_by_blocks(mut self) -> Self {
+        if let Some(mpp) = self.mpp.as_mut() {
+            mpp.ordered = false;
+        }
+        self
+    }
+
+    /// This set running the step order's vector product for at most `rows` token rows (0: never) and the decode tile
+    /// above (a diagnostic that prices and checks the two on one device; both give a row the same bits).
+    #[cfg(test)]
+    pub(crate) fn with_vector_rows_most(mut self, rows: u32) -> Self {
+        if let Some(mpp) = self.mpp.as_mut() {
+            mpp.vector_rows_most = Some(rows);
+        }
+        self
+    }
+
+    /// This set running every decode tile at 16 tokens (a diagnostic that prices and checks the 8-token tile against
+    /// it; both give a row the same bits).
+    #[cfg(test)]
+    pub(crate) fn without_narrow_tile(mut self) -> Self {
+        if let Some(mpp) = self.mpp.as_mut() {
+            mpp.nax_decode_q4k_steps_t8 = None;
+            mpp.nax_decode_q6k_steps_t8 = None;
+        }
+        self
+    }
+
+    /// Whether this set holds the 8-token tiles the step order's decode words of 5-8 rows take.
+    #[cfg(test)]
+    pub(crate) fn narrow_tile(&self) -> bool {
+        self.mpp.as_ref().is_some_and(|mpp| {
+            mpp.nax_decode_q4k_steps_t8.is_some() && mpp.nax_decode_q6k_steps_t8.is_some()
+        })
+    }
+
+    /// The K groups of a matrix's order on this device: the step order's groups, else [`product_split`].
+    pub(crate) fn product_split_of(&self, format: BlockFormat, weight_bytes: usize) -> usize {
+        if self.step_order(format) {
+            STEP_ORDER_GROUPS
+        } else {
+            product_split(format, weight_bytes)
+        }
+    }
+
+    /// **The SIMD groups of the decode tile of a matrix**: SIMD group `w` computes the K groups `w`,
+    /// `w + simd_groups`, ... of the split (`nax_decode_*`), so the count, a divisor of the split, moves no bit
+    /// (`the_decode_tile_spread_moves_no_bit`). A property of the matrix alone, never of the row count. A Q4_K or
+    /// Q6_K matrix split eight ways with 64 to 288 tiles of 32 rows and a K of at least 2,048 runs four SIMD groups
+    /// of two K groups each, which halves the fixed cost of a dependent dispatch: on the M5 Max, one-row dependent
+    /// dispatches in DRAM mode (`decode_tile_spread_speed`), Q4_K 9216x2560 34.7 us against 38.3 at eight,
+    /// 4096x2560 17.4 against 21.0, 8192x2560 31.5 against 35.3, 2560x9216 38.1 against 40.9, Q6_K 2560x9216 51.4
+    /// against 57.7, Bielik's 4096x4096 24.0 against 25.6. Fewer row tiles (1,024 rows: 8.7 us against 11.3 at
+    /// four) need eight groups' loads in flight, more (11264x4096: 58.8 against 61.1) keep the cores full with
+    /// eight, a K of 1,024 (four blocks: half the groups are empty) gains nothing (3584x1024: 8.0 against 8.2).
+    /// Q5_K gains at 96 to 192 tiles (4096x2560 24.5 against 30.0, 6144x1024 13.4 against 16.0) and not beside
+    /// them (2560x4096 27.2 against 26.5, 8192x2560 50.9 against 46.8). A device without the hand layout keeps a
+    /// SIMD group a K group. Evidence: `evidence/TF-P02-104/small-product-bandwidth-20261105.md`.
+    pub(crate) fn decode_simd_groups(&self, shape: GemvShape) -> usize {
+        if self.step_order(shape.format()) {
+            return STEP_ORDER_GROUPS;
+        }
+        let split = product_split(shape.format(), shape.weight_bytes());
+        let tiles = shape.rows().div_ceil(32);
+        let spreads = self.mpp.as_ref().is_some_and(|mpp| mpp.hand_layout)
+            && split == NAXD_SPLIT_SMALL_FP4
+            && match shape.format() {
+                BlockFormat::Q4K | BlockFormat::Q6K => {
+                    (64..=288).contains(&tiles) && shape.columns() >= 2_048
+                }
+                BlockFormat::Q5K => (96..=192).contains(&tiles),
+                _ => false,
+            };
+        if spreads { split / 2 } else { split }
+    }
+
+    /// [`Self::gemv_nax_decode`] with the decode tile's SIMD groups named (tests price and check the spread).
+    pub(crate) fn gemv_nax_decode_spread<'a>(
+        &'a self,
+        shape: GemvShape,
+        tokens: u32,
+        simd_groups: usize,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "gemv_nax_decode",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let small = shape.weight_bytes() <= NAXD_SMALL_BYTES;
+        let steps = self.step_order(shape.format());
+        let split = self.product_split_of(shape.format(), shape.weight_bytes());
+        let (vector_pipelines, vector_rows_table): (&[MetalPipeline], &[u32]) = match shape.format()
+        {
+            BlockFormat::Q4K if steps => (&mpp.vec_decode_q4k_steps, &VECTOR_STEP_ROWS_Q4K),
+            BlockFormat::Q6K if steps => (&mpp.vec_decode_q6k_steps, &VECTOR_STEP_ROWS_Q6K),
+            _ => (&[], &[]),
+        };
+        // A word of at most the table's most rows runs the vector product (a diagnostic set may name another bound),
+        // a threadgroup holding the fewest of the table's rows that hold the word, else its most.
+        let vector_most = mpp
+            .vector_rows_most
+            .unwrap_or_else(|| vector_rows_table.last().copied().unwrap_or(0));
+        let vector = (!vector_rows_table.is_empty() && tokens <= vector_most).then(|| {
+            vector_rows_table
+                .iter()
+                .position(|&rows| rows >= tokens)
+                .unwrap_or(vector_rows_table.len() - 1)
+        });
+        // Past the vector product, a word of at most 8 rows runs the step order's 8-token tile where the device has one.
+        let narrow = match shape.format() {
+            BlockFormat::Q4K if steps && tokens <= 8 => mpp.nax_decode_q4k_steps_t8.as_ref(),
+            BlockFormat::Q6K if steps && tokens <= 8 => mpp.nax_decode_q6k_steps_t8.as_ref(),
+            _ => None,
+        };
+        let token_tile = if narrow.is_some() { 8 } else { 16 };
+        let pipeline = if let Some(at) = vector {
+            &vector_pipelines[at]
+        } else if let Some(narrow) = narrow {
+            narrow
+        } else {
+            match (shape.format(), small) {
+                (BlockFormat::Q4K, _) if steps => &mpp.nax_decode_q4k_steps,
+                (BlockFormat::Q6K, _) if steps => &mpp.nax_decode_q6k_steps,
+                (BlockFormat::Q4K, false) => &mpp.nax_decode_q4k,
+                (BlockFormat::Q4K, true) => &mpp.nax_decode_q4k_s8,
+                (BlockFormat::Q5K, false) => &mpp.nax_decode_q5k,
+                (BlockFormat::Q5K, true) => &mpp.nax_decode_q5k_s8,
+                (BlockFormat::Q6K, false) => &mpp.nax_decode_q6k,
+                (BlockFormat::Q6K, true) => &mpp.nax_decode_q6k_s8,
+                (BlockFormat::Q8Step, false) => &mpp.nax_decode_q8step,
+                (BlockFormat::Q8Step, true) => &mpp.nax_decode_q8step_s16,
+                (BlockFormat::Bf16, false) => &mpp.nax_decode_bf16,
+                (BlockFormat::Bf16, true) => &mpp.nax_decode_bf16_s16,
+                (BlockFormat::Mxfp4, false) => &mpp.nax_decode_mxfp4,
+                (BlockFormat::Mxfp4, true) => &mpp.nax_decode_mxfp4_s8,
+                (BlockFormat::Nvfp4, false) => &mpp.nax_decode_nvfp4,
+                (BlockFormat::Nvfp4, true) => &mpp.nax_decode_nvfp4_s8,
+                (other, _) => {
+                    return Err(MetalError::InvalidShape {
+                        kernel: "gemv_nax_decode",
+                        reason: format!("{other:?} has no matrix-unit decode kernel"),
+                    });
+                }
+            }
+        };
+        if tokens == 0 {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_nax_decode",
+                reason: "no tokens".to_owned(),
+            });
+        }
+        if simd_groups == 0 || !split.is_multiple_of(simd_groups) {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_nax_decode",
+                reason: format!("{simd_groups} SIMD groups for {split} K groups"),
+            });
+        }
+        // The vector product has its own lanes (a row's groups on adjacent lanes, eight weight rows a SIMD group, two
+        // SIMD groups, `VECTOR_STEP_ROWS_*` token rows a threadgroup); the tile spreads its K groups over `simd_groups`.
+        if let Some(at) = vector {
+            at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+            at_least(
+                "input",
+                input.byte_len(),
+                shape.input_bytes() / 2 * tokens as usize,
+            )?;
+            at_least(
+                "output",
+                output.byte_len(),
+                shape.output_bytes() * tokens as usize,
+            )?;
+            return Ok(MetalDispatch::checked(
+                pipeline,
+                vec![
+                    weights.bind(),
+                    input.bind(),
+                    output.bind(),
+                    MetalBinding::Inline(words(&[
+                        tokens,
+                        shape.rows(),
+                        shape.input_bytes() as u32 / 4,
+                        shape.group_shift(),
+                        0,
+                        0,
+                        split as u32,
+                    ])),
+                ],
+                [
+                    (shape.rows() as usize)
+                        .div_ceil(SIMD_WIDTH / STEP_ORDER_GROUPS * VECTOR_STEP_SIMD_GROUPS),
+                    tokens.div_ceil(vector_rows_table[at]) as usize,
+                    1,
+                ],
+                [
+                    fixed_threads(pipeline, VECTOR_STEP_SIMD_GROUPS * SIMD_WIDTH)?,
+                    1,
+                    1,
+                ],
+            ));
+        }
+        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            shape.input_bytes() / 2 * tokens as usize,
+        )?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.output_bytes() * tokens as usize,
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    tokens,
+                    shape.rows(),
+                    shape.input_bytes() as u32 / 4,
+                    shape.group_shift(),
+                    if simd_groups == split {
+                        0
+                    } else {
+                        simd_groups as u32
+                    },
+                    0,
+                    split as u32,
+                ])),
+            ],
+            [
+                (shape.rows() as usize).div_ceil(32),
+                (tokens as usize).div_ceil(token_tile),
+                1,
+            ],
+            [fixed_threads(pipeline, simd_groups * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// **The matrix-vector Q4_K product** (`vec_mv_q4k_t`) over `tokens` rows: the kernel for 1, 2, 4, 8 or 16 rows a
+    /// threadgroup that holds them (`pass_rows` names one of those; a row's value does not depend on which), a SIMD
+    /// group a weight row, two SIMD groups a threadgroup. A row's value is a function of the row and its activations
+    /// alone. NOT the matrix unit's order.
+    pub fn gemv_vec_mv<'a>(
+        &'a self,
+        tokens: u32,
+        pass_rows: usize,
+        shape: GemvShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "gemv_vec_mv",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let variant = match pass_rows {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            16 => 4,
+            other => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "gemv_vec_mv",
+                    reason: format!("{other} rows a threadgroup"),
+                });
+            }
+        };
+        let pipeline = &mpp.vec_mv_q4k[variant];
+        if tokens == 0 || shape.format() != BlockFormat::Q4K || !shape.columns().is_multiple_of(256)
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "gemv_vec_mv",
+                reason: "Q4_K with a multiple of 256 columns and at least one row".to_owned(),
+            });
+        }
+        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            shape.input_bytes() / 2 * tokens as usize,
+        )?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.output_bytes() * tokens as usize,
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    tokens,
+                    shape.rows(),
+                    shape.input_bytes() as u32 / 4,
+                    shape.group_shift(),
+                    0,
+                    0,
+                    4,
+                ])),
+            ],
+            [
+                (shape.rows() as usize).div_ceil(2),
+                (tokens as usize).div_ceil(pass_rows),
+                1,
+            ],
+            [fixed_threads(pipeline, 2 * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// `output = gate / (1 + exp(-gate)) * up`, element by element.
+    pub fn gated_silu_f32<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        gate: impl KernelInput<'a>,
+        up: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.elementwise(
+            &self.gated_silu_f32,
+            shape,
+            ("gate", gate),
+            ("up", up),
+            output,
+        )
+    }
+
+    /// `output = left + right`, element by element.
+    pub fn residual_add_f32<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        left: impl KernelInput<'a>,
+        right: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.elementwise(
+            &self.residual_add_f32,
+            shape,
+            ("left", left),
+            ("right", right),
+            output,
+        )
+    }
+
+    fn elementwise<'a>(
+        &'a self,
+        pipeline: &'a MetalPipeline,
+        shape: ElementwiseShape,
+        (left_name, left): (&'static str, impl KernelInput<'a>),
+        (right_name, right): (&'static str, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least(left_name, left.byte_len(), shape.bytes())?;
+        at_least(right_name, right.byte_len(), shape.bytes())?;
+        at_least("output", output.byte_len(), shape.bytes())?;
+        let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                left.bind(),
+                right.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[shape.count()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Rotates `values` in place by `table`, built by [`RotaryShape::table`].
+    pub fn rotary_f32<'a>(
+        &'a self,
+        shape: RotaryShape,
+        values: impl KernelOutput<'a>,
+        table: impl KernelInput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("values", values.byte_len(), shape.values_bytes())?;
+        at_least("table", table.byte_len(), shape.table_bytes())?;
+        let threads_total = shape.rows() as usize * shape.heads() as usize * shape.pairs() as usize;
+        let threads = ELEMENTWISE_THREADS.min(self.rotary_f32.max_threads_per_threadgroup());
+        let adjacent = u32::from(shape.pairing() == RotaryPairing::Adjacent);
+        Ok(MetalDispatch::checked(
+            &self.rotary_f32,
+            vec![
+                values.bind(),
+                table.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.rows(),
+                    shape.heads(),
+                    shape.head_width(),
+                    shape.pairs(),
+                    adjacent,
+                ])),
+            ],
+            [threads_total.div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The greedy pick of each row `indices` names** (`GreedyPickRepr::of_row` of the row, the
+    /// one rule): one threadgroup of [`PICK_THREADS`] threads a pick, whatever the number of picks,
+    /// so a row's record has the same bits alone and among any others. `values` holds rows
+    /// `shape.width()` wide; every index is checked against the rows `values` holds before the
+    /// dispatch is made. Pick `p` writes `shape.record()`'s words at `p` of `output`.
+    pub fn pick_rows_f32<'a>(
+        &'a self,
+        shape: PickShape,
+        values: impl KernelInput<'a>,
+        indices: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("indices", indices.byte_len(), shape.index_bytes())?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let rows = values.byte_len() / shape.row_bytes();
+        at_least("values", values.byte_len(), shape.row_bytes())?;
+        let named = indices.host_bytes()[..shape.index_bytes()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word));
+        if let Some(index) = named.into_iter().find(|index| *index as usize >= rows) {
+            return Err(MetalError::InvalidShape {
+                kernel: "pick_rows_f32",
+                reason: format!("row {index} is outside {rows} rows of values"),
+            });
+        }
+        // `selftest::picks` refused, at compile, every device whose pipeline is narrower.
+        debug_assert!(
+            self.pick_rows_f32.max_threads_per_threadgroup() >= PICK_THREADS,
+            "a kernel set whose pick pipeline is narrower than {PICK_THREADS} threads passed the \
+             open-time self-test"
+        );
+        Ok(MetalDispatch::checked(
+            &self.pick_rows_f32,
+            vec![
+                values.bind(),
+                indices.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.picks(),
+                    shape.width(),
+                    shape.record().words(),
+                ])),
+            ],
+            [shape.picks() as usize, 1, 1],
+            [PICK_THREADS, 1, 1],
+        ))
+    }
+
+    /// **The sampled pick of each row `list` names** (`SampledPickRepr::of_row` of the row under its
+    /// own parameters, ABI 45): one threadgroup of [`SAMPLE_THREADS`] threads a pick, whatever the
+    /// number of picks, so a row's record has the same bits alone and among any others. `list` holds
+    /// the row indices and, from `shape.params_offset()`, one `SampleParams` record
+    /// ([`SAMPLE_PARAMS_BYTES`]) a pick; every index is checked against the rows `values` holds
+    /// before the dispatch is made. Pick `p` writes its record at record `shape.record_base() + p`
+    /// of `output`.
+    pub fn sample_rows_f32<'a>(
+        &'a self,
+        shape: SampleShape,
+        values: impl KernelInput<'a>,
+        list: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("list", list.byte_len(), shape.list_bytes())?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let rows = values.byte_len() / shape.row_bytes();
+        at_least("values", values.byte_len(), shape.row_bytes())?;
+        let first = shape.index_base() as usize * 4;
+        let named = list.host_bytes()[first..first + shape.picks() as usize * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word));
+        if let Some(index) = named.into_iter().find(|index| *index as usize >= rows) {
+            return Err(MetalError::InvalidShape {
+                kernel: "sample_rows_f32",
+                reason: format!("row {index} is outside {rows} rows of values"),
+            });
+        }
+        if self.sample_rows_f32.max_threads_per_threadgroup() < SAMPLE_THREADS {
+            return Err(MetalError::InvalidShape {
+                kernel: "sample_rows_f32",
+                reason: format!(
+                    "the pipeline allows {} threads and the draw order needs {SAMPLE_THREADS}",
+                    self.sample_rows_f32.max_threads_per_threadgroup()
+                ),
+            });
+        }
+        Ok(MetalDispatch::checked(
+            &self.sample_rows_f32,
+            vec![
+                values.bind(),
+                list.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.picks(),
+                    shape.width(),
+                    shape.record_base(),
+                    shape.index_base(),
+                    shape.params_offset(),
+                ])),
+            ],
+            [shape.picks() as usize, 1, 1],
+            [SAMPLE_THREADS, 1, 1],
+        ))
+    }
+
+    /// The most threads a threadgroup of the pick pipeline may have on this device.
+    pub(crate) fn pick_rows_threads(&self) -> usize {
+        self.pick_rows_f32.max_threads_per_threadgroup()
+    }
+
+    /// Dequantises the table rows named by `tokens` into consecutive `f32` rows of `output`.
+    /// Every token is checked against the vocabulary before the dispatch is made.
+    pub fn gather_rows_f32<'a>(
+        &'a self,
+        shape: GatherShape,
+        table: impl KernelInput<'a>,
+        tokens: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("table", table.byte_len(), shape.table_bytes())?;
+        at_least("tokens", tokens.byte_len(), shape.token_bytes())?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let named = tokens.host_bytes()[..shape.token_bytes()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word));
+        if let Some(token) = named.into_iter().find(|token| *token >= shape.vocabulary()) {
+            return Err(MetalError::InvalidShape {
+                kernel: "rows_f32",
+                reason: format!(
+                    "token {token} is outside a {}-row vocabulary",
+                    shape.vocabulary()
+                ),
+            });
+        }
+        let pipeline = match shape.format() {
+            BlockFormat::Q4K => &self.q4_k_rows_f32,
+            BlockFormat::Q5K => &self.q5_k_rows_f32,
+            BlockFormat::Q6K => &self.q6_k_rows_f32,
+            BlockFormat::Q8Step => &self.q8_step_rows_f32,
+            BlockFormat::Affine(_) => &self.affine_rows_f32,
+            BlockFormat::Bf16 => &self.bf16_rows_f32,
+            BlockFormat::Mxfp4 => &self.mxfp4_rows_f32,
+            BlockFormat::Nvfp4 => &self.nvfp4_rows_f32,
+            BlockFormat::Q80 => {
+                unreachable!("GatherShape refuses Q8")
+            }
+        };
+        let mut parameters = vec![
+            shape.tokens(),
+            shape.blocks_per_row(),
+            shape.vocabulary(),
+            shape.group_shift(),
+        ];
+        if matches!(shape.format(), BlockFormat::Affine(_)) {
+            parameters.extend(affine_setting(shape.format()));
+        }
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                table.bind(),
+                tokens.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&parameters)),
+            ],
+            [shape.tokens() as usize, 1, 1],
+            [fixed_threads(pipeline, GATHER_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// Causal scaled dot-product attention of the shape's query rows over a cache, every query
+    /// head reading the key head it groups with.
+    pub fn attention_f32<'a>(
+        &'a self,
+        shape: AttentionShape,
+        query: impl KernelInput<'a>,
+        keys: impl KernelInput<'a>,
+        values: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("query", query.byte_len(), shape.query_bytes())?;
+        at_least("keys", keys.byte_len(), shape.cache_bytes())?;
+        at_least("values", values.byte_len(), shape.cache_bytes())?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        // One query row splits its positions across the SIMD groups of a threadgroup; several
+        // rows share each staged block of keys and values, one SIMD group per row.
+        let (pipeline, grid, threads) = if shape.tokens() == 1 {
+            let simd_groups = ATTENTION_MAX_SIMD_GROUPS
+                .min(self.attention_f32.max_threads_per_threadgroup() / SIMD_WIDTH);
+            if simd_groups == 0 {
+                return Err(MetalError::InvalidThreadgroup {
+                    requested: SIMD_WIDTH,
+                    maximum: self.attention_f32.max_threads_per_threadgroup(),
+                });
+            }
+            (
+                &self.attention_f32,
+                [shape.query_heads() as usize, 1, 1],
+                simd_groups * SIMD_WIDTH,
+            )
+        } else {
+            let threads = fixed_threads(&self.attention_prefill_f32, PREFILL_ROWS * SIMD_WIDTH)?;
+            (
+                &self.attention_prefill_f32,
+                [
+                    shape.query_heads() as usize,
+                    (shape.tokens() as usize).div_ceil(PREFILL_ROWS),
+                    1,
+                ],
+                threads,
+            )
+        };
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.query_heads(),
+                    shape.kv_heads(),
+                    shape.width(),
+                    shape.history(),
+                    shape.scale().to_bits(),
+                    shape.tokens(),
+                ])),
+            ],
+            grid,
+            [threads, 1, 1],
+        ))
+    }
+
+    /// The chunked attention pipelines for `paging`'s cache format and `width`.
+    fn chunk_pipelines(
+        &self,
+        paging: KvPaging,
+        width: u32,
+        kernel: &'static str,
+    ) -> Result<(&ChunkPipelines, &MppKernels), MetalError> {
+        let mpp = self.mpp_or_refuse(kernel)?;
+        let suffix = match paging.format() {
+            KvCacheFormat::Half => "f16",
+            KvCacheFormat::Fp8 { .. } => "fp8",
+        };
+        mpp.chunk
+            .iter()
+            .find(|entry| entry.suffix == suffix && entry.width == width)
+            .map(|entry| (entry, mpp))
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel,
+                reason: format!("no chunked attention for a {suffix} cache of head width {width}"),
+            })
+    }
+
+    /// Bytes of the partials [`Self::attention_chunk_partials`] writes and
+    /// [`Self::attention_chunk_combine`] reads: a `[maximum, denominator, width values]` record per
+    /// (row, query head, chunk of the longest row).
+    pub fn attention_chunk_bytes(shape: AttentionShape) -> usize {
+        shape.tokens() as usize
+            * shape.query_heads() as usize
+            * Self::attention_chunks(shape)
+            * (shape.width() as usize + 2)
+            * 4
+    }
+
+    /// Chunks of the longest row of `shape`.
+    pub fn attention_chunks(shape: AttentionShape) -> usize {
+        (shape.history() as usize + shape.tokens() as usize).div_ceil(ATTENTION_CHUNK_POSITIONS)
+    }
+
+    /// Whether the attention's scores run 32 dimensions an op on this device (`MATRIX_WIDE_STEPS`); the
+    /// attention pin tests read it.
+    #[cfg(test)]
+    pub(crate) fn attention_wide_steps(&self) -> bool {
+        self.mpp.as_ref().is_some_and(|mpp| mpp.wide_steps)
+    }
+
+    /// Whether this device's matrix unit is of the M5 class as the open-time probes measured it: its tensors have the hand
+    /// layout and its accumulation is not an ordered adder (the class whose pins the attention's fingerprints are).
+    #[cfg(test)]
+    pub(crate) fn matrix_unit_is_m5_class(&self) -> bool {
+        self.mpp
+            .as_ref()
+            .is_some_and(|mpp| mpp.hand_layout && !mpp.ordered)
+    }
+
+    /// Whether the chunk partials serve this shape: at most eight query heads to a KV head. A decode or verify attention
+    /// of a shape past eight query heads a KV head is not split: it falls to the one-dispatch prompt kernel.
+    pub fn attention_chunk_serves(shape: AttentionShape) -> bool {
+        shape.query_heads().is_multiple_of(shape.kv_heads())
+            && shape.query_heads() / shape.kv_heads() <= 8
+    }
+
+    fn chunk_words(shape: AttentionShape, paging: KvPaging) -> Vec<u8> {
+        Self::chunk_words_in(shape, paging, (0, u32::MAX))
+    }
+
+    /// [`Self::chunk_words`] for the chunks of positions `[begin, end)` alone (a part of a span).
+    fn chunk_words_in(
+        shape: AttentionShape,
+        paging: KvPaging,
+        (begin, end): (u32, u32),
+    ) -> Vec<u8> {
+        words(&[
+            shape.query_heads(),
+            shape.kv_heads(),
+            shape.width(),
+            shape.history(),
+            shape.scale().to_bits(),
+            shape.tokens(),
+            paging.block_positions(),
+            Self::attention_chunks(shape) as u32,
+            begin,
+            end,
+        ])
+    }
+
+    /// **First half of the decode attention**: every row of `shape` is a decode row, row `r`
+    /// attending over `history + r + 1` positions. A step's one row: one SIMD group computes one
+    /// chunk for the query heads of a KV head, a threadgroup the KV heads of one chunk. Two rows or
+    /// more (a verify run): a threadgroup takes one chunk of up to eight rows over four KV heads, its
+    /// SIMD groups fragments of sixteen (row, query head) pairs of a KV head, so the rows read each
+    /// key and value tile once. The choice is by the pass's row count, and both kernels give a row
+    /// the same bits (`attention_rows_have_one_answer_whichever_pass_carries_them`). Run
+    /// [`Self::attention_chunk_combine`] after it.
+    pub fn attention_chunk_partials<'a>(
+        &'a self,
+        shape: AttentionShape,
+        paging: KvPaging,
+        query: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        partials: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.attention_chunk_partials_in_part(
+            shape,
+            paging,
+            (query, table),
+            (keys, values),
+            partials,
+            (0, u32::MAX),
+        )
+    }
+
+    /// **The chunk partials of the chunks of positions `[begin, end)` alone** (ADR-0069 B3: a span past the stream
+    /// window, attended part by part): a chunk outside writes no record, so parts of whole chunks run in order over one
+    /// partials buffer leave it as [`Self::attention_chunk_partials`] leaves it, and the one combine after the last
+    /// gives every row the resident bits.
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] for a part not of whole chunks, and what [`Self::attention_chunk_partials`] refuses.
+    pub fn attention_chunk_partials_in_part<'a>(
+        &'a self,
+        shape: AttentionShape,
+        paging: KvPaging,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        partials: impl KernelOutput<'a>,
+        (begin, end): (u32, u32),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let chunk = ATTENTION_CHUNK_POSITIONS as u32;
+        if !begin.is_multiple_of(chunk)
+            || (end != u32::MAX && !end.is_multiple_of(chunk))
+            || end <= begin
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "attention_chunk_partials",
+                reason: format!("a part [{begin}, {end}) not of whole chunks of {chunk}"),
+            });
+        }
+        if !Self::attention_chunk_serves(shape)
+            || paging.row_elements() != shape.kv_heads() * shape.width()
+        {
+            return Err(MetalError::InvalidShape {
+                kernel: "attention_chunk_partials",
+                reason: format!(
+                    "{} query heads over {} KV heads of width {} is not a chunked-attention shape",
+                    shape.query_heads(),
+                    shape.kv_heads(),
+                    shape.width()
+                ),
+            });
+        }
+        self.admit_head_width(paging, shape, "attention_chunk_partials")?;
+        let (entry, _) = self.chunk_pipelines(paging, shape.width(), "attention_chunk_partials")?;
+        paging.admit_table(table.host_bytes(), shape.history() + shape.tokens())?;
+        at_least("query", query.byte_len(), shape.query_bytes())?;
+        at_least("keys", keys.byte_len(), paging.key_cache_bytes())?;
+        at_least("values", values.byte_len(), paging.value_cache_bytes())?;
+        at_least(
+            "partials",
+            partials.byte_len(),
+            Self::attention_chunk_bytes(shape),
+        )?;
+        let (pipeline, across) = if shape.tokens() == 1 {
+            (&entry.partials, Self::attention_chunks(shape))
+        } else {
+            (
+                &entry.verify,
+                Self::attention_chunks(shape)
+                    * (shape.tokens() as usize).div_ceil(ATTENTION_CHUNK_ROWS),
+            )
+        };
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                partials.bind(),
+                table.bind(),
+                MetalBinding::Inline(Self::chunk_words_in(shape, paging, (begin, end))),
+            ],
+            [
+                across,
+                (shape.kv_heads() as usize).div_ceil(ATTENTION_CHUNK_GROUP),
+                1,
+            ],
+            [
+                fixed_threads(pipeline, SIMD_WIDTH * ATTENTION_CHUNK_GROUP)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **Second half of the decode attention**: merges each (row, head)'s chunks in order, a
+    /// threadgroup of one SIMD group for 32 columns of a (row, head).
+    pub fn attention_chunk_combine<'a>(
+        &'a self,
+        shape: AttentionShape,
+        paging: KvPaging,
+        partials: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("attention_chunk_combine")?;
+        at_least(
+            "partials",
+            partials.byte_len(),
+            Self::attention_chunk_bytes(shape),
+        )?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        Ok(MetalDispatch::checked(
+            &mpp.chunk_combine,
+            vec![
+                partials.bind(),
+                output.bind(),
+                MetalBinding::Inline(Self::chunk_words(shape, paging)),
+            ],
+            [
+                shape.query_heads() as usize * (shape.width() as usize).div_ceil(SIMD_WIDTH),
+                shape.tokens() as usize,
+                1,
+            ],
+            [SIMD_WIDTH, 1, 1],
+        ))
+    }
+
+    /// **Attention over a paged cache** (the prompt; any number of rows): a SIMD group walks the
+    /// chunks of sixteen query rows of one head in order. Keys and values are read as halves, or as
+    /// E4M3 codes under their scales, from the blocks `table` names; the table is read here, on the
+    /// host, and every entry the dispatch will read must name a block of `paging`; a cache of
+    /// another row width is refused. Every row has the bits the chunk partials and their combine
+    /// give it.
+    pub fn attention_paged<'a>(
+        &'a self,
+        shape: AttentionShape,
+        paging: KvPaging,
+        query: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        // the one part that is the whole span, first and last: the carry is neither read nor written
+        self.attention_paged_in_part(
+            shape,
+            paging,
+            (query, table),
+            (keys, values),
+            output,
+            (PromptPart::whole(shape.tokens()), None),
+        )
+    }
+
+    /// **The prompt's attention over one part of its span** (ADR-0069 B3: a span past the stream window, attended part
+    /// by part through the window's table): the positions `part` holds, a part after the first resuming what the one
+    /// before it stored in `carry` and a part before the last storing there in place of the output
+    /// ([`PromptPart`]). Parts of whole chunks, in order, give every row the bits of [`Self::attention_paged`].
+    pub fn attention_paged_in_part<'a>(
+        &'a self,
+        shape: AttentionShape,
+        paging: KvPaging,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+        (part, carry): (PromptPart, Option<crate::device::MetalViewMut<'a>>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        part.admit(shape)?;
+        // a part of a span carries through its own buffer; the whole span binds a stand-in no lane reads or writes
+        let carry = match carry {
+            Some(carry) => {
+                at_least(
+                    "carry",
+                    KernelOutput::byte_len(&carry),
+                    PromptPart::carry_bytes(shape),
+                )?;
+                carry.bind()
+            }
+            None if part.is_whole() => MetalBinding::Inline(vec![0; 4]),
+            None => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "attention_prefill_paged",
+                    reason: "a part of a span with no carry".to_owned(),
+                });
+            }
+        };
+        if paging.row_elements() != shape.kv_heads() * shape.width() {
+            return Err(MetalError::InvalidShape {
+                kernel: "attention_prefill_paged",
+                reason: format!(
+                    "a cache row of {} elements is not {} heads of {}",
+                    paging.row_elements(),
+                    shape.kv_heads(),
+                    shape.width()
+                ),
+            });
+        }
+        self.admit_head_width(paging, shape, "attention_prefill_paged")?;
+        let (entry, _) = self.chunk_pipelines(paging, shape.width(), "attention_prefill_paged")?;
+        paging.admit_table(table.host_bytes(), shape.history() + shape.tokens())?;
+        at_least("query", query.byte_len(), shape.query_bytes())?;
+        at_least("keys", keys.byte_len(), paging.key_cache_bytes())?;
+        at_least("values", values.byte_len(), paging.value_cache_bytes())?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        let (pipeline, grid, threads) = (
+            &entry.prefill,
+            [
+                shape.query_heads() as usize,
+                (shape.tokens() as usize).div_ceil(64),
+                1,
+            ],
+            4 * SIMD_WIDTH,
+        );
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                table.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.query_heads(),
+                    shape.kv_heads(),
+                    shape.width(),
+                    shape.history(),
+                    shape.scale().to_bits(),
+                    shape.tokens(),
+                    paging.block_positions(),
+                ])),
+                MetalBinding::Inline(words(&[
+                    part.chunk_begin,
+                    part.chunk_end,
+                    part.flags,
+                    part.token_groups,
+                ])),
+                carry,
+            ],
+            grid,
+            [fixed_threads(pipeline, threads)?, 1, 1],
+        ))
+    }
+
+    /// The narrow cache's pipelines for `format`; `None` for half precision.
+    fn cache_kernels(&self, format: KvCacheFormat) -> Option<&CacheKernels> {
+        match format {
+            KvCacheFormat::Half => None,
+            KvCacheFormat::Fp8 { .. } => Some(&self.fp8),
+        }
+    }
+
+    /// The narrow cache's pipelines `paging` reads, or `None` for a half-precision cache; refuses
+    /// a narrow cache whose scale group is not this shape's head.
+    fn admit_head_width(
+        &self,
+        paging: KvPaging,
+        shape: AttentionShape,
+        kernel: &'static str,
+    ) -> Result<Option<&CacheKernels>, MetalError> {
+        match paging.format() {
+            KvCacheFormat::Half => Ok(None),
+            KvCacheFormat::Fp8 { head_width } if head_width == shape.width() => {
+                Ok(self.cache_kernels(paging.format()))
+            }
+            KvCacheFormat::Fp8 { head_width } => Err(MetalError::InvalidShape {
+                kernel,
+                reason: format!(
+                    "a narrow cache with a scale for every {head_width} elements is read by \
+                         heads of {}",
+                    shape.width()
+                ),
+            }),
+        }
+    }
+
+    /// **Appends rows to one plane of a paged cache**: each value rounded to the nearest half (ties
+    /// to even); for an FP8 cache, each head's `width` values written as E4M3 codes under that
+    /// head's scale. The table is checked on the host as [`Self::attention_paged`] checks it.
+    pub fn kv_append_paged<'a>(
+        &'a self,
+        shape: PagedAppendShape,
+        plane: KvPlane,
+        source: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        cache: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let paging = shape.paging();
+        paging.admit_table(table.host_bytes(), shape.positions())?;
+        at_least("source", source.byte_len(), shape.source_bytes())?;
+        at_least(
+            "cache",
+            cache.byte_len(),
+            match plane {
+                KvPlane::Key => paging.key_cache_bytes(),
+                KvPlane::Value => paging.value_cache_bytes(),
+            },
+        )?;
+        // One SIMD group a (position, scale group), or one thread an element.
+        enum Launch<'p> {
+            Grouped(&'p MetalPipeline, u32, u32),
+            Elementwise(&'p MetalPipeline),
+        }
+        let launch = match paging.format() {
+            KvCacheFormat::Fp8 { head_width } => Launch::Grouped(
+                &self.fp8.kv_append,
+                shape.tokens() * (paging.row_elements() / head_width),
+                head_width,
+            ),
+            KvCacheFormat::Half => Launch::Elementwise(&self.kv_append_paged_f16),
+        };
+        Ok(match launch {
+            Launch::Grouped(pipeline, groups, width) => MetalDispatch::checked(
+                pipeline,
+                vec![
+                    source.bind(),
+                    table.bind(),
+                    cache.bind(),
+                    MetalBinding::Inline(words(&[
+                        groups,
+                        paging.row_elements(),
+                        width,
+                        shape.first_position(),
+                        paging.block_positions(),
+                    ])),
+                ],
+                [groups as usize, 1, 1],
+                [SIMD_WIDTH, 1, 1],
+            ),
+            Launch::Elementwise(pipeline) => {
+                let threads = ELEMENTWISE_THREADS.min(pipeline.max_threads_per_threadgroup());
+                MetalDispatch::checked(
+                    pipeline,
+                    vec![
+                        source.bind(),
+                        table.bind(),
+                        cache.bind(),
+                        MetalBinding::Inline(words(&[
+                            shape.count(),
+                            paging.row_elements(),
+                            shape.first_position(),
+                            paging.block_positions(),
+                        ])),
+                    ],
+                    [(shape.count() as usize).div_ceil(threads), 1, 1],
+                    [threads, 1, 1],
+                )
+            }
+        })
+    }
+
+    /// Whether the matrix-unit product serves this format, token count and width: the kernels
+    /// compiled, the format is `Q4_K`, `Q5_K`, `Q6_K`, a Q8 step or an affine step, enough tokens fill a tile, and the width is whole
+    /// K chunks.
+    #[must_use]
+    pub fn mpp_gemm_serves(&self, format: BlockFormat, tokens: u32, columns: u32) -> bool {
+        self.mpp.is_some()
+            && match format {
+                BlockFormat::Q4K
+                | BlockFormat::Q5K
+                | BlockFormat::Q6K
+                | BlockFormat::Q8Step
+                | BlockFormat::Bf16
+                | BlockFormat::Mxfp4
+                | BlockFormat::Nvfp4 => columns.is_multiple_of(256),
+                // A 128-wide step is the K chunk.
+                BlockFormat::Affine(_) => columns.is_multiple_of(128),
+                _ => false,
+            }
+            && tokens >= MPP_MIN_TOKENS
+    }
+
+    /// Whether a whole-input encoder product of any size above one row runs on the matrix units
+    /// ([`Self::mpp_gemm_serves`] without its prompt-size floor): an encoder answers every input
+    /// by one forward pass, so a short input reads the weights once as a long one does.
+    #[must_use]
+    pub fn mpp_encoder_serves(&self, format: BlockFormat, tokens: u32, columns: u32) -> bool {
+        tokens > 1 && self.mpp_gemm_serves(format, tokens.max(MPP_MIN_TOKENS), columns)
+    }
+
+    /// Whether the cooperative tensors have the layout the hand-mapped kernels are written for
+    /// (false: the products are served by the kernels that read the device's own maps).
+    #[must_use]
+    pub fn hand_layout(&self) -> bool {
+        self.mpp.as_ref().is_some_and(|mpp| mpp.hand_layout)
+    }
+
+    fn mpp_or_refuse(&self, kernel: &'static str) -> Result<&MppKernels, MetalError> {
+        self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel,
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })
+    }
+
+    /// Whether the W8A8 prefill product serves `format` (K-quants in whole super-blocks).
+    #[must_use]
+    pub fn i8_serves(&self, format: BlockFormat, columns: u32) -> bool {
+        self.mpp.is_some()
+            && matches!(format, BlockFormat::Q4K | BlockFormat::Q6K)
+            && columns.is_multiple_of(256)
+    }
+
+    /// **Rewrites one K-quant matrix as int8 with one scale a row** (`rows × columns` bytes and
+    /// `rows` floats): the row dequantised as the half-precision product reads it.
+    pub fn quantize_weight_i8<'a>(
+        &'a self,
+        shape: GemvShape,
+        weights: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("quantize_weight_i8")?;
+        let pipeline = match shape.format() {
+            BlockFormat::Q4K => &mpp.quantize_weight_i8_q4k,
+            BlockFormat::Q6K => &mpp.quantize_weight_i8_q6k,
+            other => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "quantize_weight_i8",
+                    reason: format!("{other:?} has no int8 rewrite"),
+                });
+            }
+        };
+        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.rows() as usize * (shape.input_bytes() / 4),
+        )?;
+        at_least("scales", scales.byte_len(), shape.rows() as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                output.bind(),
+                scales.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.rows(),
+                    shape.input_bytes() as u32 / 4,
+                    shape.group_shift(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// `output[t] = int8(input[t] / scale[t])` with `scale[t] = max |input[t]| / 127`, for `tokens`
+    /// rows of `columns` floats.
+    pub fn quantize_act_i8<'a>(
+        &'a self,
+        tokens: u32,
+        columns: u32,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("quantize_act_i8")?;
+        at_least(
+            "input",
+            input.byte_len(),
+            tokens as usize * columns as usize * 4,
+        )?;
+        at_least(
+            "output",
+            output.byte_len(),
+            tokens as usize * columns as usize,
+        )?;
+        at_least("scales", scales.byte_len(), tokens as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            &mpp.quantize_act_i8,
+            vec![
+                input.bind(),
+                output.bind(),
+                scales.bind(),
+                MetalBinding::Inline(words(&[columns])),
+            ],
+            [tokens as usize, 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// `c = a · bᵀ` in int8 with int32 sums on the matrix units: `a` is `m × k`, `b` is `n × k`.
+    pub fn gemm_i8<'a>(
+        &'a self,
+        (m, n, k): (u32, u32, u32),
+        a: impl KernelInput<'a>,
+        b: impl KernelInput<'a>,
+        c: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("gemm_i8")?;
+        at_least("a", a.byte_len(), m as usize * k as usize)?;
+        at_least("b", b.byte_len(), n as usize * k as usize)?;
+        at_least("c", c.byte_len(), m as usize * n as usize * 4)?;
+        // A short chunk (the tail of a prompt) fills the board with 64-row tiles; a long one runs
+        // the 128-row tile at the matrix units' full rate.
+        let (pipeline, tile, threads) = if m <= 256 {
+            (&mpp.gemm_i8_m64, 64, 64)
+        } else {
+            (&mpp.gemm_i8, 128, 128)
+        };
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                a.bind(),
+                b.bind(),
+                c.bind(),
+                MetalBinding::Inline(words(&[m, n, k])),
+            ],
+            [(n as usize).div_ceil(64), (m as usize).div_ceil(tile), 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// `output[i] *= scale` for `count` values: the per-tensor scale of an NVFP4 plane, applied to
+    /// the finished product (`Plane::tensor_scale`).
+    pub fn scale_in_place<'a>(
+        &'a self,
+        count: u32,
+        scale: f32,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("output", output.byte_len(), count as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            &self.scale_in_place_f32,
+            vec![
+                output.bind(),
+                MetalBinding::Inline(words(&[count, scale.to_bits()])),
+            ],
+            [(count as usize).div_ceil(256), 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// **The quantize-dequantize and the half copy in one pass** (`mxfp4_qdq` then `convert_f16`,
+    /// the same bits): `values` quantized in place, `copy` their half precision.
+    pub fn mxfp4_qdq_convert_f16<'a>(
+        &'a self,
+        count: u32,
+        values: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "mxfp4_qdq_f16",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        if count == 0 || !count.is_multiple_of(32) {
+            return Err(MetalError::InvalidShape {
+                kernel: "mxfp4_qdq_f16",
+                reason: format!("{count} values are not a positive multiple of 32"),
+            });
+        }
+        at_least("values", values.byte_len(), count as usize * 4)?;
+        at_least("copy", copy.byte_len(), count as usize * 2)?;
+        let blocks = count / 32;
+        Ok(MetalDispatch::checked(
+            &mpp.mxfp4_qdq_f16,
+            vec![
+                values.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[blocks])),
+            ],
+            [(blocks as usize).div_ceil(8), 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// **Quark's dynamic MXFP4 quantize-dequantize of `count` activations in place**, one scale a
+    /// block of 32 along the row (`count` a multiple of 32): the W4A4 input of an MXFP4 product.
+    pub fn mxfp4_qdq<'a>(
+        &'a self,
+        count: u32,
+        values: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("values", values.byte_len(), count as usize * 4)?;
+        let blocks = count / 32;
+        Ok(MetalDispatch::checked(
+            &self.mxfp4_qdq_f32,
+            vec![values.bind(), MetalBinding::Inline(words(&[blocks]))],
+            [(blocks as usize).div_ceil(8), 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// `output[t][r] = c[t][r] · act_scale[t] · weight_scale[r]`.
+    pub fn scale_i32<'a>(
+        &'a self,
+        (m, n): (u32, u32),
+        c: impl KernelInput<'a>,
+        act_scale: impl KernelInput<'a>,
+        weight_scale: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("scale_i32")?;
+        at_least("output", output.byte_len(), m as usize * n as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            &mpp.scale_i32,
+            vec![
+                c.bind(),
+                act_scale.bind(),
+                weight_scale.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[m, n, 0])),
+            ],
+            [(m as usize * n as usize).div_ceil(256), 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// **The gated SiLU and the half copy in one pass** ([`Self::gated_silu_f32`] then
+    /// [`Self::convert_f16`]): `output` is the float activation, `copy` its half copy.
+    pub fn gated_silu_convert_f16<'a>(
+        &'a self,
+        shape: ElementwiseShape,
+        gate: impl KernelInput<'a>,
+        up: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        copy: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "gated_silu_f16",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        at_least("gate", gate.byte_len(), shape.bytes())?;
+        at_least("up", up.byte_len(), shape.bytes())?;
+        at_least("output", output.byte_len(), shape.bytes())?;
+        at_least("copy", copy.byte_len(), shape.count() as usize * 2)?;
+        let threads = ELEMENTWISE_THREADS.min(mpp.gated_silu_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &mpp.gated_silu_f16,
+            vec![
+                gate.bind(),
+                up.bind(),
+                output.bind(),
+                copy.bind(),
+                MetalBinding::Inline(words(&[shape.count()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// `output[i] = half(input[i])` for `count` values (a multiple of four): the half copy of a
+    /// projection's input that [`Self::gemm_mpp_f16`] reads.
+    pub fn convert_f16<'a>(
+        &'a self,
+        count: u32,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "f32_to_f16",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        if count == 0 || !count.is_multiple_of(4) {
+            return Err(MetalError::InvalidShape {
+                kernel: "f32_to_f16",
+                reason: format!("{count} values are not a positive multiple of four"),
+            });
+        }
+        at_least("input", input.byte_len(), count as usize * 4)?;
+        at_least("output", output.byte_len(), count as usize * 2)?;
+        let threads = ELEMENTWISE_THREADS.min(mpp.f32_to_f16.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &mpp.f32_to_f16,
+            vec![
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[count / 4])),
+            ],
+            [(count as usize / 4).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// `output = input · weightsᵀ` on the matrix units for `tokens` rows of **half** input
+    /// (`tokens × columns` halves), as [`Self::gemm_f32`] computes it from float input: the sums are
+    /// float, the operands half. Serves what [`Self::mpp_gemm_serves`] says.
+    pub fn gemm_mpp_f16<'a>(
+        &'a self,
+        shape: GemmShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.gemm_mpp_f16_tiled(shape, self.token_tile_of(shape), weights, input, output)
+    }
+
+    /// The token tile [`Self::gemm_mpp_f16`] runs `shape` in.
+    pub(crate) fn token_tile_of(&self, shape: GemmShape) -> usize {
+        self.mpp.as_ref().map_or(MPP_TOKENS_TILE, |mpp| {
+            let matrix = shape.matrix();
+            mpp.token_tile(
+                matrix.format(),
+                matrix.rows() as usize,
+                matrix.columns() as usize,
+                shape.tokens() as usize,
+            )
+        })
+    }
+
+    /// [`Self::gemm_mpp_f16`] with the token tile named: 128 or 64 tokens a threadgroup. Every
+    /// output element is the same sum in the same order for either (the tile only cuts the grid),
+    /// which `the_narrow_token_tile_writes_the_bits_of_the_wide_one` holds.
+    pub(crate) fn gemm_mpp_f16_tiled<'a>(
+        &'a self,
+        shape: GemmShape,
+        tile: usize,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let matrix = shape.matrix();
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "mpp_gemm_h",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let steps = self.step_order(matrix.format());
+        let tiles = match matrix.format() {
+            BlockFormat::Q4K if steps => &mpp.q4_k_gemm_steps,
+            BlockFormat::Q6K if steps => &mpp.q6_k_gemm_steps,
+            BlockFormat::Q4K => &mpp.q4_k_gemm_h,
+            BlockFormat::Q5K => &mpp.q5_k_gemm_h,
+            BlockFormat::Q6K => &mpp.q6_k_gemm_h,
+            BlockFormat::Q8Step => &mpp.q8_step_gemm_h,
+            BlockFormat::Affine(_) => &mpp.affine_gemm_h,
+            BlockFormat::Bf16 => &mpp.bf16_gemm_h,
+            BlockFormat::Mxfp4 => &mpp.mxfp4_gemm_h,
+            BlockFormat::Nvfp4 => &mpp.nvfp4_gemm_h,
+            other => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "mpp_gemm_h",
+                    reason: format!("{other:?} has no matrix-unit kernel"),
+                });
+            }
+        };
+        let pipeline = match tile {
+            MPP_TOKENS_TILE => &tiles.wide,
+            MPP_TOKENS_TILE_NARROW => &tiles.narrow,
+            other => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "mpp_gemm_h",
+                    reason: format!("a token tile of {other} is not 128 or 64"),
+                });
+            }
+        };
+        at_least("weights", weights.byte_len(), matrix.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            shape.tokens() as usize * matrix.columns() as usize * 2,
+        )?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    matrix.rows(),
+                    matrix.columns(),
+                    matrix.group_shift(),
+                    affine_setting(matrix.format())[0],
+                    affine_setting(matrix.format())[1],
+                    self.product_split_of(matrix.format(), matrix.weight_bytes()) as u32,
+                ])),
+            ],
+            [
+                (matrix.rows() as usize).div_ceil(MPP_ROWS_TILE),
+                (shape.tokens() as usize).div_ceil(tile),
+                1,
+            ],
+            [fixed_threads(pipeline, tile / 32 * 2 * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// Copies `source` into `cache` at the shape's rows.
+    pub fn kv_append_f32<'a>(
+        &'a self,
+        shape: AppendShape,
+        source: impl KernelInput<'a>,
+        cache: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("source", source.byte_len(), shape.source_bytes())?;
+        at_least("cache", cache.byte_len(), shape.cache_bytes())?;
+        let threads = ELEMENTWISE_THREADS.min(self.kv_append_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.kv_append_f32,
+            vec![
+                source.bind(),
+                cache.bind(),
+                MetalBinding::Inline(words(&shape.words())),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// `values[r][e] *= 1 / (1 + exp(-gate[r * gate_stride + e]))`, in place.
+    pub fn sigmoid_gate_f32<'a>(
+        &'a self,
+        shape: GateShape,
+        gate: impl KernelInput<'a>,
+        values: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("gate", gate.byte_len(), shape.gate_bytes())?;
+        at_least("values", values.byte_len(), shape.value_bytes())?;
+        let threads = ELEMENTWISE_THREADS.min(self.sigmoid_gate_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.sigmoid_gate_f32,
+            vec![
+                gate.bind(),
+                values.bind(),
+                MetalBinding::Inline(words(&[shape.count(), shape.width(), shape.gate_stride()])),
+            ],
+            [(shape.count() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Divides every row of `values` by its length, clamped from below by epsilon, in place.
+    pub fn l2_norm_f32<'a>(
+        &'a self,
+        shape: L2NormShape,
+        values: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("values", values.byte_len(), shape.bytes())?;
+        let threads = fixed_threads(&self.l2_norm_f32, L2_NORM_ROWS_PER_THREADGROUP * SIMD_WIDTH)?;
+        Ok(MetalDispatch::checked(
+            &self.l2_norm_f32,
+            vec![
+                values.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.rows(),
+                    shape.width(),
+                    shape.epsilon().to_bits(),
+                    shape.group_rows(),
+                    shape.group_stride(),
+                ])),
+            ],
+            [
+                (shape.rows() as usize).div_ceil(L2_NORM_ROWS_PER_THREADGROUP),
+                1,
+                1,
+            ],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Causal convolution of `input`'s rows through SiLU into `output`, carrying the window in
+    /// `history` across calls.
+    pub fn causal_conv_silu_f32<'a>(
+        &'a self,
+        shape: ConvShape,
+        input: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        history: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("input", input.byte_len(), shape.rows_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("history", history.byte_len(), shape.history_bytes())?;
+        at_least("output", output.byte_len(), shape.rows_bytes())?;
+        let threads =
+            ELEMENTWISE_THREADS.min(self.causal_conv_silu_f32.max_threads_per_threadgroup());
+        Ok(MetalDispatch::checked(
+            &self.causal_conv_silu_f32,
+            vec![
+                input.bind(),
+                weight.bind(),
+                history.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[shape.tokens(), shape.channels(), shape.kernel()])),
+            ],
+            [(shape.channels() as usize).div_ceil(threads), 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// Selects, for a test, whether a recurrent state of heads of 128 is kept in half or in float.
+    #[cfg(test)]
+    pub(crate) fn set_recurrent_state_half(&mut self, half: bool) {
+        self.state_f16 = half;
+    }
+
+    /// Whether a recurrent state of heads this wide is kept in half between calls (width 128; any
+    /// other width keeps float).
+    #[must_use]
+    pub fn state_is_half(&self, width: u32) -> bool {
+        self.state_f16 && crate::placement::recurrent_state_is_half(width)
+    }
+
+    /// The gated delta rule over the shape's tokens, updating `state` in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_f32<'a>(
+        &'a self,
+        shape: DeltaShape,
+        mixed: impl KernelInput<'a>,
+        alpha: impl KernelInput<'a>,
+        beta: impl KernelInput<'a>,
+        dt_bias: impl KernelInput<'a>,
+        decay_scale: impl KernelInput<'a>,
+        state: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        self.gated_delta_blocks(
+            shape,
+            DELTA_COLUMN_BLOCKS,
+            mixed,
+            alpha,
+            beta,
+            dt_bias,
+            decay_scale,
+            state,
+            output,
+        )
+    }
+
+    /// [`Self::gated_delta_f32`] with the threadgroups a head's columns are cut over named (a divisor of 16 for the
+    /// width-128 half-state kernel, one for every other): the columns' sums are independent, so the cut moves no bit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gated_delta_blocks<'a>(
+        &'a self,
+        shape: DeltaShape,
+        blocks: usize,
+        mixed: impl KernelInput<'a>,
+        alpha: impl KernelInput<'a>,
+        beta: impl KernelInput<'a>,
+        dt_bias: impl KernelInput<'a>,
+        decay_scale: impl KernelInput<'a>,
+        state: impl KernelOutput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("mixed", mixed.byte_len(), shape.mixed_bytes())?;
+        at_least("alpha", alpha.byte_len(), shape.gate_bytes())?;
+        at_least("beta", beta.byte_len(), shape.gate_bytes())?;
+        at_least("dt_bias", dt_bias.byte_len(), shape.head_bytes())?;
+        at_least("decay_scale", decay_scale.byte_len(), shape.head_bytes())?;
+        let half_state = self.state_is_half(shape.width());
+        at_least(
+            "state",
+            state.byte_len(),
+            shape.state_bytes() / if half_state { 2 } else { 1 },
+        )?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let pipeline = if shape.width() != 128 {
+            &self.gated_delta_f32
+        } else if half_state {
+            &self.gated_delta_w128_h16
+        } else {
+            &self.gated_delta_w128_f32
+        };
+        let blocks = if shape.width() == 128 && half_state {
+            blocks
+        } else {
+            1
+        };
+        let threads = fixed_threads(
+            pipeline,
+            (shape.width() as usize * DELTA_SPLIT / blocks).next_multiple_of(SIMD_WIDTH),
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                mixed.bind(),
+                alpha.bind(),
+                beta.bind(),
+                dt_bias.bind(),
+                decay_scale.bind(),
+                state.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    shape.key_heads(),
+                    shape.value_heads(),
+                    shape.width(),
+                    shape.query_scale().to_bits(),
+                    blocks as u32,
+                ])),
+            ],
+            [shape.value_heads() as usize, blocks, 1],
+            [threads, 1, 1],
+        ))
+    }
+}
+
+fn affine_setting(format: BlockFormat) -> [u32; 2] {
+    match format {
+        BlockFormat::Affine(setting) => [setting.bits(), setting.group() as u32],
+        _ => [0, 0],
+    }
+}
+
+/// A kernel written for exactly `threads` threads per threadgroup, refused when its pipeline
+/// cannot run that many, so the refusal comes when the dispatch is made rather than at `run`.
+fn fixed_threads(pipeline: &MetalPipeline, threads: usize) -> Result<usize, MetalError> {
+    let maximum = pipeline.max_threads_per_threadgroup();
+    if threads > maximum {
+        return Err(MetalError::InvalidThreadgroup {
+            requested: threads,
+            maximum,
+        });
+    }
+    Ok(threads)
+}
+
+fn at_least(argument: &'static str, actual: usize, needed: usize) -> Result<(), MetalError> {
+    if actual < needed {
+        return Err(MetalError::BufferTooSmall {
+            argument,
+            needed,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// A parameter struct of 32-bit fields, as the kernels declare them, in the device's byte order.
+fn words(fields: &[u32]) -> Vec<u8> {
+    fields
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect()
+}
+
+#[cfg(test)]
+mod token_tile_tests {
+    use super::{MPP_TOKENS_TILE, MPP_TOKENS_TILE_NARROW, token_tile_for};
+    use crate::shape::BlockFormat;
+
+    /// The wave model's points as they were before the format mattered: the Q8 step, outside the
+    /// short cheap products, so the columns do not move them.
+    fn tile(cores: usize, rows: usize, tokens: usize) -> usize {
+        token_tile_for(cores, BlockFormat::Q8Step, rows, 5_120, tokens)
+    }
+
+    /// The two measured points of the tie rule (forced tiles, TF-P02-104): ties go narrow at 10 cores
+    /// (M4: 2,048 rows at 512 and 640 tokens, 512 rows at 513-640) and wide at 40 cores (M5 Max: 5,120
+    /// rows at 640 tokens, 512 rows at 513), and a clear gain goes narrow on both.
+    #[test]
+    fn the_tile_tie_goes_by_the_core_count() {
+        assert_eq!(tile(10, 2_048, 512), MPP_TOKENS_TILE_NARROW);
+        assert_eq!(tile(10, 2_048, 640), MPP_TOKENS_TILE_NARROW);
+        assert_eq!(tile(10, 512, 513), MPP_TOKENS_TILE_NARROW);
+        assert_eq!(tile(40, 5_120, 640), MPP_TOKENS_TILE);
+        assert_eq!(tile(40, 512, 513), MPP_TOKENS_TILE);
+        assert_eq!(tile(40, 5_120, 513), MPP_TOKENS_TILE_NARROW);
+        assert_eq!(tile(10, 5_120, 513), MPP_TOKENS_TILE_NARROW);
+    }
+
+    /// The thresholds, from the wave model: a tie (rows 128, tokens 641: 128 vs 128) goes narrow up
+    /// to 16 cores and wide above; a near gain (rows 1600, tokens 1089) is narrow at 16 (tie rule)
+    /// and wide at 17; a clear gain (rows 64, tokens 33) is narrow everywhere; exactly 5 % (cores 20,
+    /// rows 2944, tokens 1025: 2560 x 105 == 2688 x 100) stays wide because the comparison is strict.
+    #[test]
+    fn the_tile_thresholds_hold() {
+        for cores in [17, 20] {
+            assert_eq!(tile(cores, 128, 641), MPP_TOKENS_TILE, "{cores}");
+        }
+        assert_eq!(tile(16, 128, 641), MPP_TOKENS_TILE_NARROW);
+        assert_eq!(tile(16, 1_600, 1_089), MPP_TOKENS_TILE_NARROW);
+        assert_eq!(tile(17, 1_600, 1_089), MPP_TOKENS_TILE);
+        for cores in [16, 40] {
+            assert_eq!(tile(cores, 64, 33), MPP_TOKENS_TILE_NARROW);
+        }
+        assert_eq!(tile(20, 2_944, 1_025), MPP_TOKENS_TILE);
+    }
+
+    /// **A short cheap product takes the narrow tile above 16 cores wherever it is modelled no slower**
+    /// (the M5 Max scan of 2026-11-13, `MPP_SHORT_PRODUCT_COLUMNS`): the 27B's Q4_K products of 5,120
+    /// columns at a pass of 256 tokens (ties), Q4_K and Q5_K of 4,096 and Q4_K of 2,560 columns (gains
+    /// under the margin) and MXFP4 alike; Q6_K, BF16 and the Q8 step keep the wide tile at the same tie,
+    /// as does Q4_K past 5,120 columns and below 2,560 (the 2026-11-05 scan's 2,048 x 512 at 640 tokens);
+    /// a clear gain still goes narrow whatever the format.
+    #[test]
+    fn a_short_cheap_products_tie_goes_narrow_on_many_cores() {
+        for rows in [17_408, 12_288, 10_240, 6_144, 1_024] {
+            assert_eq!(
+                token_tile_for(40, BlockFormat::Q4K, rows, 5_120, 256),
+                MPP_TOKENS_TILE_NARROW,
+                "{rows}"
+            );
+        }
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q4K, 14_336, 4_096, 256),
+            MPP_TOKENS_TILE_NARROW
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q5K, 14_336, 4_096, 256),
+            MPP_TOKENS_TILE_NARROW
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q4K, 9_216, 2_560, 256),
+            MPP_TOKENS_TILE_NARROW
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q4K, 2_048, 512, 640),
+            MPP_TOKENS_TILE
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q4K, 512, 2_048, 640),
+            MPP_TOKENS_TILE
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Mxfp4, 17_408, 5_120, 256),
+            MPP_TOKENS_TILE_NARROW
+        );
+        for format in [BlockFormat::Q6K, BlockFormat::Bf16, BlockFormat::Q8Step] {
+            assert_eq!(
+                token_tile_for(40, format, 17_408, 5_120, 256),
+                MPP_TOKENS_TILE,
+                "{format:?}"
+            );
+        }
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q4K, 5_120, 6_144, 256),
+            MPP_TOKENS_TILE
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q4K, 5_120, 17_408, 256),
+            MPP_TOKENS_TILE
+        );
+        assert_eq!(
+            token_tile_for(40, BlockFormat::Q6K, 64, 17_408, 33),
+            MPP_TOKENS_TILE_NARROW
+        );
+    }
+}
+
+/// **A part of a seat's span the prompt's attention holds** (the kernels' `PromptPart`; ADR-0069 B3): the positions
+/// `[chunk_begin, chunk_end)`, whole chunks of [`ATTENTION_CHUNK_POSITIONS`], and whether it is the span's first part
+/// (its rows start from nothing) and its last (their output is written). Between two parts each SIMD group's lanes
+/// carry their running maximum, sum and accumulation in a carry buffer ([`Self::carry_bytes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptPart {
+    pub chunk_begin: u32,
+    pub chunk_end: u32,
+    pub flags: u32,
+    pub token_groups: u32,
+}
+
+impl PromptPart {
+    /// The part's rows start from nothing.
+    pub const FIRST: u32 = 1;
+    /// The part's rows write their output.
+    pub const LAST: u32 = 2;
+
+    /// **The whole span**, first and last: a resident dispatch.
+    #[must_use]
+    pub const fn whole(tokens: u32) -> Self {
+        Self {
+            chunk_begin: 0,
+            chunk_end: u32::MAX,
+            flags: Self::FIRST | Self::LAST,
+            token_groups: tokens.div_ceil(16),
+        }
+    }
+
+    /// **The part `[first, end)` of a span of `tokens` rows**, `is_first` and `is_last` as the stream plan's
+    /// `SpanPart` says.
+    #[must_use]
+    pub const fn of(first: u32, end: u32, is_first: bool, is_last: bool, tokens: u32) -> Self {
+        Self {
+            chunk_begin: first,
+            chunk_end: end,
+            flags: if is_first { Self::FIRST } else { 0 } | if is_last { Self::LAST } else { 0 },
+            token_groups: tokens.div_ceil(16),
+        }
+    }
+
+    /// Whether this is the whole span (the carry is neither read nor written).
+    #[must_use]
+    pub const fn is_whole(&self) -> bool {
+        self.chunk_begin == 0 && self.flags == Self::FIRST | Self::LAST
+    }
+
+    /// **The carry's bytes for `shape`**: each SIMD group of sixteen rows of each head, 32 lanes of four floats and
+    /// half a head of accumulation.
+    #[must_use]
+    pub fn carry_bytes(shape: AttentionShape) -> usize {
+        crate::shape::prompt_carry_bytes(
+            shape.query_heads() as usize,
+            shape.tokens() as usize,
+            shape.width() as usize,
+        )
+    }
+
+    /// **Refuses a part the kernel would misread**: a start inside a chunk, an end inside one (but the span's end), or
+    /// a part of another row count.
+    ///
+    /// # Errors
+    /// [`MetalError::InvalidShape`] naming the part.
+    pub fn admit(&self, shape: AttentionShape) -> Result<(), MetalError> {
+        let chunk = ATTENTION_CHUNK_POSITIONS as u32;
+        let refuse = |reason: String| MetalError::InvalidShape {
+            kernel: "attention_prefill_paged",
+            reason,
+        };
+        if !self.chunk_begin.is_multiple_of(chunk)
+            || (self.chunk_end != u32::MAX && !self.chunk_end.is_multiple_of(chunk))
+        {
+            return Err(refuse(format!(
+                "a part [{}, {}) not of whole chunks of {chunk}",
+                self.chunk_begin, self.chunk_end
+            )));
+        }
+        if self.chunk_end <= self.chunk_begin || self.token_groups != shape.tokens().div_ceil(16) {
+            return Err(refuse(format!(
+                "a part [{}, {}) of {} token groups for {} rows",
+                self.chunk_begin,
+                self.chunk_end,
+                self.token_groups,
+                shape.tokens()
+            )));
+        }
+        Ok(())
+    }
+}

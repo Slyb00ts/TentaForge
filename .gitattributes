@@ -1,0 +1,18 @@
+# Text files are LF in the working tree on every platform: several are hashed, and a CRLF
+# checkout on Windows would change those hashes.
+* text=auto eol=lf
+*.sh text eol=lf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gguf binary
+*.safetensors binary
+*.onnx binary
+*.bin binary
+*.npy binary
+*.npz binary
+*.so binary
+*.dll binary
+*.exe binary
+*.gz binary
+*.zip binary

@@ -1,0 +1,19 @@
+[package]
+name = "tenta-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# One dependency, the CPU SIMD boundary (`tenta-cpu-simd`, which has none): the log-mel transform runs its frames in vector lanes through its dispatch.
+# Before that, no dependencies: the decoders, the resampler and the log-mel front end are defined by
+# `evidence/TF-P02-081/backend-neutral-contract-20261027.md` §3 and are small enough to own. A
+# container that needs a codec (FLAC, MP3, Ogg) is a later slice and the owner's call on a crate.
+
+[dependencies]
+tenta-cpu-simd = { path = "../cpu-simd" }
+# The contract-fixed transcendentals (`tenta-ln`, `tenta-log10-f32`, `tenta-exp`, `tenta-sin`, `tenta-cos`): the front end calls no platform `libm`, so a log-mel is the same bits on every machine.
+tenta-numerics = { path = "../numerics" }

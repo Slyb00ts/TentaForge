@@ -1,0 +1,25 @@
+[package]
+name = "tenta-reference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-quant = { path = "../quant" }
+# The `onnx-graph` head's decoded structure, for the ONNX reference walker (TF-P02-080 S3). The
+# codec only: the reference shares no execution code with any backend or with `tenta-schedule`.
+tenta-execution-artifact = { path = "../execution-artifact" }
+# `tenta-exp` v1 for Sigmoid's `exp` (TF-P02-080 decision S6-14): a numeric primitive fixed by its
+# contract, like IEEE `sqrt`, not execution code shared with a backend (ADR-0002). `no_std`, no
+# dependencies.
+tenta-numerics = { path = "../numerics" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }
+# The example hashes the model it ran, so a frozen output names its input exactly.
+sha2.workspace = true

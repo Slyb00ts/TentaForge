@@ -1,0 +1,13 @@
+[package]
+name = "tenta-numerics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# No dependencies, not even for tests (TF-P02-080 S4, decision S4-7). This crate holds numeric
+# primitives whose bits are fixed by a contract, so that a host processor, a reference and a later
+# kernel compute the same value from one definition instead of three copies of its constants.

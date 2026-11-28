@@ -1,0 +1,3207 @@
+// =============================================================================
+// File: span.rs
+// Description: ABI 21 group 23 and ABI 23 group 25 on the NVIDIA engine: a load run as a tensor group of 2 or 4
+//              cards of this process (`span_tensor`), what each rank of such a group holds before anything is
+//              loaded (`get_tensor_placement`), the links its seal measured (`get_tensor_links`) and each rank's
+//              ledger (`get_stage_ledger`); the engine a sealed model steps, one card's or the group's.
+// Example: let engine = span::seal_engine(&card, Some(&cards), &sealed, limits)?;
+// =============================================================================
+
+//! **What a rank holds is one rule.** The group is `crate::tp::ShardedEngine`: rank `r` of `N` holds the shares the
+//! shared residency rule cuts (`tenta_tensor_parallel::residency::OwnHeadsShape`, the one the host's span ledger and
+//! the planner read): its feed-forward rows, its value heads and the key heads they read, its key/value head of the
+//! attention layers and the query heads that read it, its rows of the vocabulary head, and every replicated tensor.
+//! [`tensor_placement`] answers each rank's weights by that rule before any load; the seal counts the bytes each rank
+//! actually read of the sealed arena and refuses by name a rank whose count is another figure, so the ledger
+//! `get_stage_ledger` answers is the placement the host cut the pool beside.
+//!
+//! **What is refused, by name** (`span_tensor`, before any card is touched): fewer than two or more than four ranks
+//! (the model's four key/value heads, one a rank), three ranks (a rank holds whole pieces of the canonical eight),
+//! rank zero on another card than the load's, a card named twice, ranks under another envelope or of another compute
+//! capability, and a span after the first chunk. A rank on a card
+//! another process holds is refused when the host opens it (`open_device` answers `BUSY`: the driver layer's card
+//! lock). A group across processes (group 27) is not offered. A layer span (`span_model`) is refused: this engine
+//! splits a model by heads, never by layers.
+
+use std::sync::Arc;
+
+use crate::driver::Card;
+use crate::engine::{
+    Engine, EngineError, EngineLimits, EngineShape, PassImages, SpeculativeRun, StepRow,
+};
+use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::executor::{self, ModelDevice};
+use crate::plugin::ffi;
+use crate::plugin::model_load::{NvidiaArena, NvidiaSealedModel};
+use crate::plugin::models::models;
+use crate::plugin::placement;
+use crate::plugin::resident_weights::ResidentWeights;
+use crate::plugin::serving::{SnapshotCopy, StepEngine};
+use crate::tp::ShardedEngine;
+use tenta_device::plugin::api::{DeviceSpanApi, TensorSpanApi};
+use tenta_device::plugin::ffi as core_ffi;
+use tenta_device::plugin::groups::GroupFunction;
+use tenta_device::plugin::repr::{
+    ArtifactRepr, DeviceStageRepr, KvBlockBytesRepr, ModelLoadContextRepr, ModelLoadHandle,
+    ModelShapeRepr, MutSliceRepr, PlacementLedgerRepr, PrecisionRoleRepr, SeatContextRepr,
+    SliceRepr, TENSOR_SPAN_MAX_RANKS, TensorCompositionRepr, TensorLinkRepr,
+    TensorPlacementQueryRepr, TensorPlacementRepr, TensorRankRepr,
+};
+use tenta_device::plugin::status::Status;
+use tenta_execution_artifact::DFlashShape;
+
+/// The most ranks this engine runs a model over: one key/value head of the 27B's four a rank.
+pub(crate) const NVIDIA_TENSOR_MAX_RANKS: usize = 4;
+
+fn refused(why: String) -> NvidiaRefusal {
+    NvidiaRefusal::NotComputed(why)
+}
+
+/// **The weights a tensor group serves**: the group's weight source cuts MXFP4 and BF16 tensors by rank, so a model whose
+/// manifest holds K-quant tensors (the Q4_K_M / Q6_K files, under any profile) is refused when the span is declared,
+/// before a byte of weights is written, instead of failing at the seal on its embedding.
+///
+/// # Errors
+/// The refusal names the reason.
+pub(crate) fn admit_weights(k_quant: bool) -> NvidiaResult<()> {
+    if k_quant {
+        return Err(refused(
+            "a tensor group over a model with K-quant (Q4_K/Q5_K/Q6_K) tensors: the group cuts MXFP4 and BF16 tensors \
+             by rank and has no K-quant cut (token_embd.weight would fail at the seal); serve this model on one card \
+             or in the MXFP4 form"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// **The ranks of a `span_tensor`**, held to what this engine runs, before any card is touched: rank zero the
+/// loading device's card, every card distinct, one envelope and one compute capability, a group of 2 or 4.
+///
+/// # Errors
+/// Each refusal names its reason.
+pub(crate) fn admit_ranks(
+    loading: &ModelDevice,
+    ranks: &[ModelDevice],
+) -> NvidiaResult<Vec<Arc<Card>>> {
+    let n = ranks.len();
+    if n > NVIDIA_TENSOR_MAX_RANKS {
+        return Err(refused(format!(
+            "a tensor group of {n} ranks: this engine runs at most {NVIDIA_TENSOR_MAX_RANKS}, one key/value head a rank"
+        )));
+    }
+    if !matches!(n, 2 | 4) {
+        return Err(refused(format!(
+            "a tensor group of {n} ranks: a rank holds whole pieces of the canonical eight, so 2 or 4"
+        )));
+    }
+    let first = &ranks[0];
+    if !Arc::ptr_eq(&first.card, &loading.card) {
+        return Err(refused(
+            "rank zero is not the card the load was begun on".to_owned(),
+        ));
+    }
+    let capability = first.card.info().compute_capability;
+    for (index, rank) in ranks.iter().enumerate() {
+        if rank.security != loading.security {
+            return Err(refused(format!(
+                "rank {index}'s device was opened under another envelope than the load"
+            )));
+        }
+        if rank.card.info().compute_capability != capability {
+            return Err(refused(format!(
+                "rank {index} is compute capability {:?} and rank zero {capability:?}: one target a group",
+                rank.card.info().compute_capability
+            )));
+        }
+        if ranks[..index]
+            .iter()
+            .any(|earlier| Arc::ptr_eq(&earlier.card, &rank.card))
+        {
+            return Err(refused(format!(
+                "rank {index} names a card an earlier rank runs"
+            )));
+        }
+    }
+    Ok(ranks.iter().map(|rank| Arc::clone(&rank.card)).collect())
+}
+
+/// **Which of the host's cards runs each rank of a tensor group**: `order[r]` is the index, in the host's list, of the
+/// card rank `r` runs on. The pairwise exchange's step at distance `d` joins ranks `r` and `r + d`, the first step
+/// (distance 1) carrying half of every partial and the next a quarter. So the cards nearest on the PCI tree (`levels`,
+/// [`crate::driver::nvml_topology_levels`]) should meet at the first step: of the orders that keep rank zero on the
+/// loading card, the one whose sum of levels at the first step is least, then at the second, and so on. A tie keeps
+/// the earlier order, the host's first. A pair, a group whose size is no power of two, and a group whose levels are
+/// unknown keep the host's order; the seal asks no levels of a group whose ranks 1.. do not hold alike
+/// ([`ranks_alike`]).
+///
+/// A rank is its shards and its place in the exchange's rank tree, so the order moves which card computes a rank and
+/// no bit: the cards of a group are one target. Measured on four 3090s (cards on three host bridges, two sharing one),
+/// the first step crossing host bridges at every pair, a 1,024-row reduce-scatter took 712 to 738 us and the gather of
+/// its codes 181 us; with the two cards of one bridge at the first step, 542 and 128 us
+/// (`evidence/TF-P02-104/nvidia-tp4-rank-order-20261127.md`).
+#[must_use]
+pub(crate) fn rank_order(ranks: usize, levels: Option<&[Vec<u32>]>) -> Vec<usize> {
+    let host: Vec<usize> = (0..ranks).collect();
+    let Some(levels) = levels
+        .filter(|levels| levels.len() == ranks && levels.iter().all(|row| row.len() == ranks))
+    else {
+        return host;
+    };
+    if ranks < 4 || !ranks.is_power_of_two() {
+        return host;
+    }
+    let score = |order: &[usize]| -> Vec<u32> {
+        (0..ranks.trailing_zeros())
+            .map(|step| {
+                let distance = 1usize << step;
+                (0..ranks)
+                    .filter(|rank| rank & distance == 0)
+                    .map(|rank| levels[order[rank]][order[rank | distance]])
+                    .sum()
+            })
+            .collect()
+    };
+    let mut best = host.clone();
+    let mut best_score = score(&host);
+    let mut candidate = host;
+    // every order of ranks 1.. in lexicographic order after the host's (rank zero stays)
+    while next_order(&mut candidate[1..]) {
+        let candidate_score = score(&candidate);
+        if candidate_score < best_score {
+            best_score = candidate_score;
+            best.clone_from(&candidate);
+        }
+    }
+    best
+}
+
+/// **Whether ranks 1.. of a group hold alike**: the same shape and the same weight bytes each, so any of them may run
+/// on any of the cards past the loading one and every figure the host read of the group's placement before the load
+/// (`get_tensor_placement`, by its list's order) still holds for the card it named. Where they differ (a head whose
+/// rows do not divide evenly), the group keeps the host's order.
+#[must_use]
+pub(crate) fn ranks_alike(shapes: &[EngineShape], weights: &[u64]) -> bool {
+    shapes.len() == weights.len()
+        && shapes
+            .get(1..)
+            .is_some_and(|rest| rest.windows(2).all(|pair| pair[0] == pair[1]))
+        && weights
+            .get(1..)
+            .is_some_and(|rest| rest.windows(2).all(|pair| pair[0] == pair[1]))
+}
+
+/// The next order of `items` in lexicographic order, or `false` (and `items` unchanged) after the last.
+fn next_order(items: &mut [usize]) -> bool {
+    let Some(pivot) = (1..items.len()).rev().find(|&i| items[i - 1] < items[i]) else {
+        return false;
+    };
+    let pivot = pivot - 1;
+    let swap = (pivot + 1..items.len())
+        .rev()
+        .find(|&i| items[i] > items[pivot])
+        .unwrap_or(pivot);
+    items.swap(pivot, swap);
+    items[pivot + 1..].reverse();
+    true
+}
+
+/// A tensor group as a sealed model holds it: the engine, its cards in rank order, the host's index of each rank's
+/// card, the limits it was cut with, what each rank read and the links its seal measured.
+pub(crate) struct NvidiaTensorGroup {
+    engine: ShardedEngine,
+    cards: Vec<Arc<Card>>,
+    /// `host_ranks[r]`: the index in the host's list of the card rank `r` runs on ([`rank_order`]); every figure the
+    /// host reads by rank (a stage's ledger, a link) is answered at the host's index.
+    host_ranks: Vec<usize>,
+    limits: EngineLimits,
+    links: Vec<TensorLinkRepr>,
+    /// Whether the group's fence has been told on standard error (once).
+    fence_told: bool,
+}
+
+impl NvidiaTensorGroup {
+    /// A group as a test builds one from an engine loaded directly.
+    #[cfg(test)]
+    pub(crate) fn of_engine(
+        engine: ShardedEngine,
+        cards: Vec<Arc<Card>>,
+        limits: EngineLimits,
+    ) -> Self {
+        let host_ranks = (0..cards.len()).collect();
+        Self {
+            engine,
+            cards,
+            host_ranks,
+            limits,
+            links: Vec::new(),
+            fence_told: false,
+        }
+    }
+
+    /// The group's engine, as a test reads its ranks.
+    #[cfg(test)]
+    pub(crate) const fn sharded(&self) -> &ShardedEngine {
+        &self.engine
+    }
+
+    /// The group's engine, as a test sets its ranks.
+    #[cfg(test)]
+    pub(crate) const fn sharded_mut(&mut self) -> &mut ShardedEngine {
+        &mut self.engine
+    }
+
+    /// Whether every rank takes the half-probability attention for every row.
+    pub(crate) fn half_prompt_attention(&self) -> bool {
+        self.engine.half_prompt_attention()
+    }
+
+    /// The width the ranks' split attention accumulates in; `None` without split attention.
+    pub(crate) fn split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        self.engine.split_accumulate()
+    }
+
+    /// Turns the half-probability prompt attention on every rank on or off.
+    pub(crate) fn set_half_prompt_attention(&mut self, on: bool) -> Result<(), EngineError> {
+        self.engine.set_half_prompt_attention(on)
+    }
+
+    /// [`ShardedEngine::spill_blocks`].
+    fn spill_blocks(&mut self, moves: &[(u32, u32)]) -> Result<(), EngineError> {
+        self.engine.spill_blocks(moves)
+    }
+
+    /// [`ShardedEngine::enable_streaming`], with the group's own pool cut to the same blocks.
+    fn enable_streaming(
+        &mut self,
+        total_blocks: usize,
+        ring_slots: u32,
+        part_rows: u32,
+    ) -> Result<(), EngineError> {
+        self.engine
+            .enable_streaming(total_blocks, ring_slots, part_rows)?;
+        self.limits.pool_blocks = total_blocks;
+        Ok(())
+    }
+
+    /// Runs a group call; the first call that fences the group says why on standard error (the refusal that crosses
+    /// the ABI names only the call: the host sees a lost device and ends the model's requests).
+    fn told<T>(
+        &mut self,
+        call: impl FnOnce(&mut ShardedEngine) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let answer = call(&mut self.engine);
+        if !self.fence_told
+            && let Some(why) = self.engine.fenced()
+        {
+            eprintln!("tenta-backend-nvidia {why}");
+            self.fence_told = true;
+        }
+        answer
+    }
+}
+
+/// **The engine a sealed model steps**: one card's, or a tensor group's.
+pub(crate) enum NvidiaResidentEngine {
+    Card(Box<Engine>),
+    /// The dense llama engine (`amd-dense-native`): one card, no recurrence, no drafter.
+    Dense(Box<crate::dense::LlamaEngine>),
+    /// The whole-input encoder (`amd-qwen3-dense`): no cache, no state, `encode` only.
+    Encoder(Box<crate::encoder::NvidiaEncoderEngine>),
+    /// The Whisper engine (`whisper-encoder-decoder`): an encoder into a seat's cross region and a cross-attention decoder.
+    Whisper(Box<crate::whisper::NvidiaWhisperEngine>),
+    /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
+    Vision(Box<crate::vision::NvidiaVisionEngine>),
+    Group(Box<NvidiaTensorGroup>),
+}
+
+/// **The cut a seal takes of a host KV store of `granted` bytes**: [`crate::plugin::placement::kv_host_store_cut`] of
+/// every attention layer's keys and values of `block_bytes` past the pool `limits` cut, a seat past the ring stepping the
+/// engine's widest step, with the pool's blocks and the store's together. `None`, named on stderr, where the bytes hold no
+/// block past the store's spare one (under two blocks of every attention layer): a grant is an offer, and one that holds
+/// no block is left untaken (ADR-0069 amendment of 2026-11-25, decision 6).
+///
+/// # Errors
+/// A pool or a step past the address width.
+fn store_cut_of_grant(
+    granted: u64,
+    (layers, block_bytes): (usize, u64),
+    limits: &EngineLimits,
+    kv_e4m3: bool,
+) -> NvidiaResult<Option<(usize, crate::plugin::placement::StreamedCut)>> {
+    let Some(cut) = crate::plugin::placement::kv_host_store_cut(
+        granted,
+        (layers, block_bytes),
+        limits.pool_blocks as u64,
+        u32::try_from(limits.max_rows).map_err(|_| NvidiaRefusal::TooLarge)?,
+        kv_e4m3,
+    ) else {
+        eprintln!(
+            "tenta-backend-nvidia kv_host_store asked={granted} slots=0 cut=\"the bytes hold no block of this model past \
+             the store's spare one\""
+        );
+        return Ok(None);
+    };
+    let total = usize::try_from(cut.pool_blocks).map_err(|_| NvidiaRefusal::TooLarge)?;
+    Ok(Some((total, cut)))
+}
+
+/// **Streams the blocks past a sealed engine's pool into a host KV store of at most `granted` bytes** (plan role
+/// `kv-host-store`, ABI 50): the pool the workspace cut stays on the card ([`crate::plugin::placement::kv_host_store_cut`]
+/// of the engine's pool and widest step), on one card's hybrid engine or every rank of a tensor group, and the store holds
+/// the blocks seats spill into it (the ring design note's section 17). Answers the store's slots, the rule the seat
+/// pool spills by (every seat keeps the blocks one step can write on the card, `keep`, and a spill moves one split of a
+/// row of the whole window at least, `quantum`) and the bytes the take holds: what the store registered on every rank,
+/// its spare slot with it (`streamed_host_capacity`, a store the OS cut on one rank counted as that rank registered it),
+/// and the staging sets cut beside it ([`crate::plugin::placement::stage_sets_bytes`]), reserved when the tier opens. The store is reserved whole here, and the slots are the ones that
+/// registered (a store the OS cut is named on stderr). Where a disk tier of `tier_bytes` will open below the store (one
+/// card's engine), the staging sets of its stage window are cut out of the same bytes first
+/// ([`crate::plugin::placement::store_cut_beside_stage_sets`]): the store and the sets together stay within the grant.
+///
+/// **The dense engine takes the store under one byte budget alone** (its spills are the shared room road's copies, and a
+/// pool outside the budget spills on the seat pool's own road, which the dense engine has no copy for), with no disk
+/// tier and no stage sets. **An engine that streams nothing, or bytes that hold no block past the store's spare, leave
+/// the grant untaken** (`None`, named on stderr, before any effect): the effective plan echoes no store, so the host gives
+/// the bytes back to its RAM plan (ADR-0069 amendment of 2026-11-25, decision 6).
+///
+/// # Errors
+/// The engine's refusal.
+pub(crate) fn stream_past_the_pool(
+    engine: &mut NvidiaResidentEngine,
+    granted: u64,
+    kv_e4m3: bool,
+    one_budget: bool,
+    tier_bytes: Option<u64>,
+) -> NvidiaResult<Option<(usize, crate::plugin::seats::SpillRule, u64)>> {
+    let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    let (card, total, limits, quantum, registered, taken) = match engine {
+        NvidiaResidentEngine::Card(hybrid) => {
+            let limits = *hybrid.limits();
+            let layers = (hybrid.cached_layers(), hybrid.pool_block_bytes_per_layer());
+            let (store_bytes, set_slots) = tier_bytes.map_or((granted, 0), |tier_bytes| {
+                crate::plugin::placement::store_cut_beside_stage_sets(
+                    granted,
+                    layers,
+                    tier_bytes,
+                    limits.max_blocks as u64,
+                )
+            });
+            let Some((total, cut)) = store_cut_of_grant(store_bytes, layers, &limits, kv_e4m3)?
+            else {
+                return Ok(None);
+            };
+            let quantum = hybrid
+                .split_blocks_at(
+                    limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+                )
+                .map_err(not_computed)?;
+            // under one byte budget the rings are records of `P` made where a seat streams ([`ServedModel::reserve_seat`]):
+            // a prompt the card holds keeps every byte of `P` for its blocks
+            // a ring load stages no more of the tier's blocks than a set holds
+            let ring_slots = if set_slots > 0 {
+                cut.ring_slots.min(set_slots)
+            } else {
+                cut.ring_slots
+            };
+            hybrid
+                .enable_streaming(total, ring_slots, cut.part_rows, !one_budget)
+                .map_err(not_computed)?;
+            hybrid.reserve_stage_sets(set_slots);
+            (
+                limits.pool_blocks,
+                total,
+                limits,
+                quantum,
+                hybrid.store_slots(),
+                hybrid.streamed_host_capacity()
+                    + crate::plugin::placement::stage_sets_bytes(set_slots, layers.1),
+            )
+        }
+        NvidiaResidentEngine::Group(group) => {
+            let limits = group.limits;
+            // a tensor group cuts no disk tier: the whole grant is the store's
+            let layers = (
+                group.engine.cached_layers(),
+                group.engine.rank_pool_block_bytes().iter().sum(),
+            );
+            let Some((total, cut)) = store_cut_of_grant(granted, layers, &limits, kv_e4m3)? else {
+                return Ok(None);
+            };
+            let quantum = group
+                .engine
+                .split_blocks_at(
+                    limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+                )
+                .map_err(not_computed)?;
+            group
+                .enable_streaming(total, cut.ring_slots, cut.part_rows)
+                .map_err(not_computed)?;
+            (
+                limits.pool_blocks,
+                total,
+                limits,
+                quantum,
+                group.engine.store_slots(),
+                group.engine.streamed_host_capacity(),
+            )
+        }
+        NvidiaResidentEngine::Dense(dense) if one_budget => {
+            let limits = *dense.limits();
+            let layers = (
+                StepEngine::cached_layers(&**dense),
+                2 * dense.pool_block_bytes(),
+            );
+            let Some((total, cut)) = store_cut_of_grant(granted, layers, &limits, kv_e4m3)? else {
+                return Ok(None);
+            };
+            let quantum = dense
+                .stream_attention()
+                .split_blocks_at(
+                    limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+                )
+                .map_err(not_computed)?;
+            // under one byte budget the rings are records of `P`, made where a seat streams
+            dense
+                .enable_streaming(total, cut.ring_slots, cut.part_rows, false)
+                .map_err(not_computed)?;
+            (
+                limits.pool_blocks,
+                total,
+                limits,
+                quantum,
+                dense.kv_stream().store_slots(),
+                dense.kv_stream().host_capacity(),
+            )
+        }
+        _ => {
+            let why = match engine {
+                NvidiaResidentEngine::Dense(_) => {
+                    "a dense pool outside the one byte budget spills on no road the engine copies for"
+                }
+                _ => "this engine streams no key/value pool",
+            };
+            eprintln!("tenta-backend-nvidia kv_host_store asked={granted} slots=0 cut=\"{why}\"");
+            return Ok(None);
+        }
+    };
+    let rule = crate::plugin::seats::SpillRule {
+        keep: limits
+            .max_rows
+            .div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize)
+            + 1,
+        quantum,
+    };
+    Ok(Some(((total - card).min(registered), rule, taken)))
+}
+
+/// **The served model a seal makes of its engine**: the seat pool over the pool the workspace cut, under the one byte
+/// budget `pool_budget` where the workspace names one, and, where the plan grants a host KV store (`store`: its bytes
+/// and whether the pool holds E4M3 rows), the engine streaming past its pool and the seat pool spilling into the store.
+/// Answers the served model and the bytes of the host store the pool took ([`stream_past_the_pool`]; `None` where it took
+/// none): the effective plan echoes the take, not the grant, so the host gives what the cut left back to its RAM plan
+/// (ADR-0069 amendment of 2026-11-25, decision 6).
+///
+/// # Errors
+/// As [`ServedModel::new`], [`ServedModel::hold_under_budget`] and [`stream_past_the_pool`].
+pub(crate) fn served_for_seal(
+    mut engine: NvidiaResidentEngine,
+    shape: &crate::engine::EngineShape,
+    limits: &EngineLimits,
+    pool_budget: Option<u64>,
+    store: Option<(u64, bool)>,
+    account_cap: Option<u64>,
+    disk: Option<&tenta_pool_runtime::deep_queue::DiskStoreAsk>,
+) -> NvidiaResult<(
+    crate::plugin::serving::ServedModel<NvidiaResidentEngine>,
+    Option<u64>,
+)> {
+    let spill = store
+        .map(|(granted, kv_e4m3)| {
+            stream_past_the_pool(
+                &mut engine,
+                granted,
+                kv_e4m3,
+                pool_budget.is_some(),
+                disk.filter(|_| pool_budget.is_some()).map(|ask| ask.bytes),
+            )
+        })
+        .transpose()?
+        .flatten();
+    // **the store that is the tier** (one depth, decision 9: a one-memory card with no host store) is the pool's store,
+    // given before the pool is cut in extents and held to one region after
+    let one_depth = opens_store_as_the_tier(&engine, disk, spill.is_some(), pool_budget.is_some())?;
+    let taken = spill.map(|(_, _, bytes)| bytes);
+    let mut served = crate::plugin::serving::ServedModel::new(engine, shape, limits)?;
+    // the store first: a pool with a host store stays on the block limit's road, and one without is cut in extents of the
+    // one byte budget (ABI 50) by `hold_under_budget`
+    if let Some((slots, rule, _)) = spill {
+        served.add_store(slots, rule)?;
+    }
+    if let Some(ask) = disk.filter(|_| one_depth) {
+        served.open_disk_tier(ask)?;
+    }
+    if let Some(p) = pool_budget {
+        served.hold_under_budget(p, account_cap)?;
+    }
+    served.hold_the_store_for_one_region()?;
+    // the disk tier below the store (ABI 66 role 21), on a pool under the one byte budget with a store
+    if let Some(ask) = disk.filter(|_| !one_depth) {
+        if pool_budget.is_some() {
+            served.open_disk_tier(ask)?;
+        } else {
+            eprintln!(
+                "tenta-backend-nvidia kv_disk_store asked={} slots=0 cut=\"the pool is not under the one byte budget\"",
+                ask.bytes
+            );
+        }
+    }
+    Ok((served, taken))
+}
+
+/// **Whether a seal opens `engine`'s store as the disk tier** (one depth, decision 9): a tier asked (`disk`), no host store
+/// (`host_store`) and the one byte budget (`one_budget`), and only then the engine's [`StepEngine::one_depth`], so a load
+/// that asks no tier never reads the card's split rule for it.
+///
+/// # Errors
+/// The engine's refusal of [`StepEngine::one_depth`] where a tier is asked.
+pub(crate) fn opens_store_as_the_tier<E: StepEngine>(
+    engine: &E,
+    disk: Option<&tenta_pool_runtime::deep_queue::DiskStoreAsk>,
+    host_store: bool,
+    one_budget: bool,
+) -> NvidiaResult<bool> {
+    if disk.is_none() || host_store || !one_budget {
+        return Ok(false);
+    }
+    Ok(engine
+        .one_depth()
+        .map_err(|error| NvidiaRefusal::NotComputed(error.0))?
+        .is_some())
+}
+
+/// **Holds each rank's read to its placement**: the bytes a rank read of the sealed arena must be the residency
+/// rule's figure for it (`expected`), or the seal is refused naming the rank and its card (`cards`, in rank order).
+///
+/// # Errors
+/// A rank count or a rank's bytes that differ.
+pub(crate) fn hold_to_placement(
+    read: &[u64],
+    expected: &[u64],
+    cards: &[String],
+) -> NvidiaResult<()> {
+    if read.len() != expected.len() {
+        return Err(refused(format!(
+            "the group loaded {} ranks and its placement answers {}",
+            read.len(),
+            expected.len()
+        )));
+    }
+    if let Some((rank, (got, want))) = read
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .find(|(_, (got, want))| got != want)
+    {
+        return Err(refused(format!(
+            "rank {rank} of the tensor group (card {}) read {got} bytes of weights and its placement answers \
+             {want}: the pool would be fitted beside weights the card does not hold",
+            cards.get(rank).map_or("unnamed", String::as_str)
+        )));
+    }
+    Ok(())
+}
+
+/// The links of `figures` as the ABI carries them, each rank at the host's index (`host_ranks`), in the ABI's pair
+/// order: every pair over the peer road, measured at the seal.
+fn links_of(figures: &[crate::tp::MeasuredPeerLink], host_ranks: &[usize]) -> Vec<TensorLinkRepr> {
+    let mut links: Vec<TensorLinkRepr> = figures
+        .iter()
+        .map(|link| {
+            let (a, b) = (host_ranks[link.rank_a], host_ranks[link.rank_b]);
+            TensorLinkRepr {
+                struct_size: std::mem::size_of::<TensorLinkRepr>(),
+                rank_a: a.min(b) as u32,
+                rank_b: a.max(b) as u32,
+                road: TensorLinkRepr::ROAD_PEER,
+                measured: 1,
+                latency_ns: link.latency_ns,
+                bytes_per_second: link.bytes_per_second,
+            }
+        })
+        .collect();
+    links.sort_by_key(|link| (link.rank_a, link.rank_b));
+    links
+}
+
+/// **The engine of a sealed model**: on `card` alone, or, when the load was spanned, a tensor group over `cards` (the
+/// host's list, rank zero `card`), its ranks placed on the cards by [`rank_order`] and named on standard error, each
+/// rank built from its shards of the sealed arena, held to its placement, and every link timed.
+///
+/// # Errors
+/// What the engine refuses (crossing as `NotComputed` with its message), a rank that read another figure than its
+/// placement, or a driver refusal while timing the links.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_engine<A: NvidiaArena>(
+    card: &Arc<Card>,
+    cards: Option<&[Arc<Card>]>,
+    sealed: &NvidiaSealedModel<A>,
+    limits: EngineLimits,
+    state_format: crate::emitter::kernels::recurrence::StateFormat,
+    kv_e4m3: bool,
+    one_budget: bool,
+    exchange_wire: Option<crate::tp::ExchangeWire>,
+    activation: Option<crate::encoder::Activation>,
+    attention: crate::encoder::EncoderAttention,
+) -> NvidiaResult<NvidiaResidentEngine> {
+    let mut weights = ResidentWeights::of(sealed);
+    let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    if kv_e4m3 && cards.is_some() {
+        return Err(NvidiaRefusal::NotComputed(
+            "the E4M3 key/value cache is built for one card; a tensor group of it is not built"
+                .to_owned(),
+        ));
+    }
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_WHISPER_PROFILE {
+        if cards.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                "the Whisper engine runs on one card; a tensor group of it is not built".to_owned(),
+            ));
+        }
+        let speech = sealed.metadata.speech.as_ref().ok_or_else(|| {
+            NvidiaRefusal::NotComputed("a Whisper model carries the speech block".to_owned())
+        })?;
+        if speech.weight_form != tenta_execution_artifact::WEIGHT_FORM_FP16 {
+            return Err(NvidiaRefusal::NotComputed(
+                "the NVIDIA engine reads fp16 Whisper planes only".to_owned(),
+            ));
+        }
+        let width = |value: u32| value as usize;
+        let shape = crate::whisper::NvidiaWhisperShape {
+            vocabulary: width(speech.vocabulary),
+            audio_context: width(speech.audio_context),
+            audio_state: width(speech.audio_state),
+            audio_heads: width(speech.audio_heads),
+            audio_layers: width(speech.audio_layers),
+            text_context: width(speech.text_context),
+            text_state: width(speech.text_state),
+            text_heads: width(speech.text_heads),
+            text_layers: width(speech.text_layers),
+            mel_bins: width(speech.mel_bins),
+        };
+        return crate::whisper::NvidiaWhisperEngine::from_tensors(
+            card,
+            shape,
+            &mut weights,
+            limits.seats,
+            limits.max_rows,
+        )
+        .map(|engine| NvidiaResidentEngine::Whisper(Box::new(engine)))
+        .map_err(not_computed);
+    }
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_VISION_PROFILE {
+        if cards.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                "the vision tower runs on one card; a tensor group of it is not built".to_owned(),
+            ));
+        }
+        let vision = sealed.metadata.vision.as_ref().ok_or_else(|| {
+            NvidiaRefusal::NotComputed("a vision tower model carries the vision block".to_owned())
+        })?;
+        if vision.spatial_merge != 2 || vision.channels != 3 {
+            return Err(NvidiaRefusal::NotComputed(
+                "the NVIDIA tower merges 2 x 2 patches of 3 channels".to_owned(),
+            ));
+        }
+        let width = |value: u32| value as usize;
+        let shape = crate::vision::NvidiaVisionShape {
+            hidden: width(vision.hidden),
+            heads: width(vision.heads),
+            ffn: width(vision.feed_forward),
+            blocks: width(vision.blocks),
+            patch_values: width(vision.patch_values()),
+            position_side: width(vision.position_side),
+            projection: width(vision.projection),
+            epsilon: f32::from_bits(vision.epsilon_bits),
+            rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
+            max_rows: width(vision.max_rows),
+        };
+        let max_patches = usize::try_from(vision.max_patches()).map_err(|_| {
+            NvidiaRefusal::NotComputed("the tower's window is past the host".into())
+        })?;
+        return crate::vision::NvidiaVisionEngine::from_tensors(
+            card,
+            shape,
+            &mut weights,
+            limits.seats,
+            max_patches,
+            limits.pool_blocks,
+        )
+        .map(|engine| NvidiaResidentEngine::Vision(Box::new(engine)))
+        .map_err(not_computed);
+    }
+    if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&sealed.profile.name) {
+        if cards.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                "the encoder runs on one card; a tensor group of it is not built".to_owned(),
+            ));
+        }
+        let encoder_shape = encoder_shape_of(
+            sealed.profile.name,
+            &sealed.shape,
+            &sealed.metadata,
+            limits.max_blocks,
+        )?;
+        return crate::encoder::NvidiaEncoderEngine::from_source(
+            card,
+            &encoder_shape,
+            &mut weights,
+            activation.unwrap_or(crate::encoder::Activation::Half),
+            attention,
+        )
+        .map(|engine| NvidiaResidentEngine::Encoder(Box::new(engine)))
+        .map_err(not_computed);
+    }
+    if sealed.shape.is_dense() {
+        if cards.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                "the dense engine runs on one card; a tensor group of it is not built".to_owned(),
+            ));
+        }
+        return crate::dense::LlamaEngine::from_source_kv_budget(
+            card,
+            &sealed.shape.dense(),
+            &mut weights,
+            limits,
+            None,
+            kv_e4m3,
+            one_budget,
+        )
+        .map(|engine| NvidiaResidentEngine::Dense(Box::new(engine)))
+        .map_err(not_computed);
+    }
+    if one_budget && cards.is_some() {
+        return Err(NvidiaRefusal::NotComputed(
+            "the one-budget pool is built for one card; a tensor group of it is not built (the per-rank ledgers are the 3090's)"
+                .to_owned(),
+        ));
+    }
+    let Some(cards) = cards else {
+        return Engine::from_source_in_kv_budget(
+            card,
+            &sealed.shape,
+            &mut weights,
+            limits,
+            None,
+            state_format,
+            kv_e4m3,
+            one_budget,
+        )
+        .map(|engine| NvidiaResidentEngine::Card(Box::new(engine)))
+        .map_err(not_computed);
+    };
+    let expected =
+        crate::tp::rank_weight_bytes(&sealed.shape, cards.len()).map_err(not_computed)?;
+    let shapes = crate::tp::rank_shapes(&sealed.shape, cards.len()).map_err(not_computed)?;
+    let levels = ranks_alike(&shapes, &expected)
+        .then(|| {
+            crate::driver::nvml_topology_levels(
+                &cards
+                    .iter()
+                    .map(|card| {
+                        let info = card.info();
+                        (info.pci_domain, info.pci_bus, info.pci_device)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten();
+    let host_ranks = rank_order(cards.len(), levels.as_deref());
+    let cards: Vec<Arc<Card>> = host_ranks
+        .iter()
+        .map(|&host| Arc::clone(&cards[host]))
+        .collect();
+    let names: Vec<String> = cards
+        .iter()
+        .map(|card| crate::tp::card_name(card))
+        .collect();
+    eprintln!(
+        "tenta-backend-nvidia tensor_ranks order={} cards={}",
+        host_ranks
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        names.join(",")
+    );
+    let cards = &cards[..];
+    let engine = ShardedEngine::from_source(
+        cards,
+        sealed.shape,
+        &mut weights,
+        limits,
+        None,
+        exchange_wire,
+    )
+    .map_err(not_computed)?;
+    hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
+    let links = links_of(
+        &ShardedEngine::measure_links(cards).map_err(not_computed)?,
+        &host_ranks,
+    );
+    Ok(NvidiaResidentEngine::Group(Box::new(NvidiaTensorGroup {
+        engine,
+        cards: cards.to_vec(),
+        host_ranks,
+        limits,
+        links,
+        fence_told: false,
+    })))
+}
+
+impl NvidiaResidentEngine {
+    /// What the model is composed as (group 26).
+    pub(crate) fn composition(&self) -> TensorCompositionRepr {
+        match self {
+            Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::Whisper(_)
+            | Self::Vision(_) => crate::plugin::composition::of_one_card(),
+            Self::Group(group) => crate::plugin::composition::of_group(
+                group.engine.ranks() as u32,
+                group.engine.shape().hidden,
+                group.engine.exchange_wire(),
+            ),
+        }
+    }
+
+    /// What the exchange of a tensor group carries; `None` for one card.
+    pub(crate) fn exchange_wire(&self) -> Option<crate::tp::ExchangeWire> {
+        match self {
+            Self::Group(group) => Some(group.engine.exchange_wire()),
+            _ => None,
+        }
+    }
+
+    /// The links the seal measured: none for one card.
+    pub(crate) fn links(&self) -> &[TensorLinkRepr] {
+        match self {
+            Self::Card(_)
+            | Self::Dense(_)
+            | Self::Encoder(_)
+            | Self::Whisper(_)
+            | Self::Vision(_) => &[],
+            Self::Group(group) => &group.links,
+        }
+    }
+
+    /// **Stage `stage`'s ledger** (group 23): the rank on the host's card `stage` of a group (ranks 1.. hold alike,
+    /// [`ranks_alike`], so it holds the host's rank `stage`'s placement), over its own shape, the weights it read and its
+    /// card; `None` for a one-card model (whose one stage is the model's own ledger) or a stage past the group.
+    ///
+    /// # Errors
+    /// A figure past 64 bits or a card that reports no memory.
+    pub(crate) fn rank_ledger(&self, stage: u32) -> NvidiaResult<Option<PlacementLedgerRepr>> {
+        let Self::Group(group) = self else {
+            return Ok(None);
+        };
+        let Some(rank) = group
+            .host_ranks
+            .iter()
+            .position(|&host| host == stage as usize)
+        else {
+            return Ok(None);
+        };
+        let (Some(card), Some(weights)) = (
+            group.cards.get(rank),
+            group.engine.loaded_weight_bytes().get(rank),
+        ) else {
+            return Ok(None);
+        };
+        let shape = group
+            .engine
+            .rank_shape(rank)
+            .map_err(|error| refused(error.0))?;
+        let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
+        crate::plugin::seats::placement_ledger(
+            &shape,
+            &group.limits,
+            *weights,
+            report.device_total,
+            report.device_free,
+        )
+        .map(Some)
+    }
+}
+
+impl StepEngine for NvidiaResidentEngine {
+    fn pass_over_drafter(&mut self, on: bool) {
+        if let Self::Card(engine) = self {
+            engine.set_pass_over(on);
+        }
+    }
+
+    fn supports_images(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::supports_images(&**engine),
+            Self::Group(_) => true,
+            _ => false,
+        }
+    }
+
+    fn region_pooled(&self) -> bool {
+        matches!(self, Self::Vision(_))
+    }
+
+    fn pool_block_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Vision(engine) => StepEngine::pool_block_bytes(&**engine),
+            _ => None,
+        }
+    }
+
+    fn region_windows(&self, slot: usize) -> Vec<(u32, u32)> {
+        match self {
+            Self::Vision(engine) => StepEngine::region_windows(&**engine, slot),
+            _ => Vec::new(),
+        }
+    }
+
+    fn region_read(
+        &self,
+        slot: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<Vec<u16>, EngineError> {
+        match self {
+            Self::Vision(engine) => StepEngine::region_read(&**engine, slot, first, count),
+            _ => Err(EngineError("this engine holds no image rows".into())),
+        }
+    }
+
+    fn prepare_images(&mut self) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::prepare_images(&mut **engine),
+            Self::Group(group) => group.engine.prepare_images(),
+            _ => Err(EngineError(
+                "image rows are not built for this engine".into(),
+            )),
+        }
+    }
+
+    fn set_pass_images(&mut self, pass: Option<PassImages>) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::set_pass_images(&mut **engine, pass),
+            Self::Group(group) => group.engine.set_pass_images(pass),
+            _ => match pass {
+                None => Ok(()),
+                Some(_) => Err(EngineError(
+                    "image rows are not built for this engine".into(),
+                )),
+            },
+        }
+    }
+
+    fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::Dense(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::Encoder(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::Whisper(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::Vision(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::Group(group) => group.engine.set_table_row(slot, row),
+        }
+    }
+
+    fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::Dense(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::Encoder(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::Whisper(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::Vision(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::Group(group) => group.engine.reset_slot(slot),
+        }
+    }
+
+    fn step(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::Dense(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::Encoder(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::Whisper(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::Vision(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::Group(group) => group.told(|engine| engine.step(rows, per_seat)),
+        }
+    }
+
+    fn step_prompt(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        headless: bool,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::step_prompt(&mut **engine, rows, per_seat, headless),
+            Self::Card(engine) => StepEngine::step_prompt(&mut **engine, rows, per_seat, headless),
+            Self::Group(group) => group.told(|engine| engine.step_prompt(rows, per_seat, headless)),
+            _ if headless => StepEngine::step_headless(self, rows, per_seat),
+            _ => StepEngine::step(self, rows, per_seat),
+        }
+    }
+
+    fn mixed_pass(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::mixed_pass(&**engine),
+            Self::Group(group) => group.engine.mixed_pass(),
+            _ => false,
+        }
+    }
+
+    fn admit_group_origin(&self, firsts: &[u32]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::admit_group_origin(&**engine, firsts),
+            Self::Group(group) => group.engine.admit_group_origin(firsts),
+            _ => Ok(()),
+        }
+    }
+
+    fn step_runs(
+        &mut self,
+        runs: &[crate::engine::MixedRun<'_>],
+        head_rows: &[u32],
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step_runs(&mut **engine, runs, head_rows),
+            Self::Group(group) => group.told(|engine| engine.step_runs(runs, head_rows)),
+            _ => Err("this engine runs no mixed pass".into()),
+        }
+    }
+
+    fn step_headless(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::Dense(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::Encoder(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::Whisper(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::Vision(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::Group(group) => group.told(|engine| engine.step_headless(rows, per_seat)),
+        }
+    }
+
+    fn encode_window(&self) -> usize {
+        match self {
+            Self::Encoder(engine) => StepEngine::encode_window(&**engine),
+            Self::Whisper(engine) => StepEngine::encode_window(&**engine),
+            Self::Vision(engine) => StepEngine::encode_window(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn encode(
+        &mut self,
+        tokens: &[u32],
+        output: u32,
+        select: &[u32],
+    ) -> Result<Vec<f32>, EngineError> {
+        match self {
+            Self::Encoder(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
+            Self::Whisper(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
+            Self::Vision(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
+            _ => Err(EngineError("encode is not built for this engine".into())),
+        }
+    }
+
+    fn encode_many(
+        &mut self,
+        inputs: &[(&[u32], u32, &[u32])],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        match self {
+            Self::Encoder(engine) => StepEngine::encode_many(&mut **engine, inputs),
+            Self::Whisper(engine) => StepEngine::encode_many(&mut **engine, inputs),
+            Self::Vision(engine) => StepEngine::encode_many(&mut **engine, inputs),
+            _ => Err(EngineError("encode is not built for this engine".into())),
+        }
+    }
+
+    fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::logits(&**engine, row),
+            Self::Dense(engine) => StepEngine::logits(&**engine, row),
+            Self::Encoder(engine) => StepEngine::logits(&**engine, row),
+            Self::Whisper(engine) => StepEngine::logits(&**engine, row),
+            Self::Vision(engine) => StepEngine::logits(&**engine, row),
+            Self::Group(group) => group.engine.logits(row),
+        }
+    }
+
+    fn step_picks(&mut self, rows: &[StepRow]) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step_picks(&mut **engine, rows),
+            Self::Whisper(engine) => StepEngine::step_picks(&mut **engine, rows),
+            Self::Vision(engine) => StepEngine::step_picks(&mut **engine, rows),
+            Self::Group(group) => group.told(|engine| engine.step_picks(rows)).map(Some),
+            _ => {
+                StepEngine::step(self, rows, 1)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::greedy_picks(&mut **engine, rows),
+            Self::Whisper(engine) => StepEngine::greedy_picks(&mut **engine, rows),
+            Self::Vision(engine) => StepEngine::greedy_picks(&mut **engine, rows),
+            Self::Group(group) => group.engine.greedy_picks(rows).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn sampled_picks(
+        &mut self,
+        picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
+    ) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::sampled_picks(&mut **engine, picks),
+            Self::Group(group) => group.told(|engine| engine.sampled_picks(picks)),
+            _ => Ok(None),
+        }
+    }
+
+    fn logits_rows_into(
+        &mut self,
+        wanted: &[usize],
+        into: &mut [&mut [f32]],
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+            Self::Group(group) => group.engine.logits_rows_into(wanted, into),
+            Self::Dense(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+            Self::Encoder(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+            Self::Whisper(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+            Self::Vision(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+        }
+    }
+
+    fn defers_steps(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::defers_steps(&**engine),
+            Self::Dense(engine) => StepEngine::defers_steps(&**engine),
+            _ => false,
+        }
+    }
+
+    fn step_submit(
+        &mut self,
+        rows: &[StepRow],
+    ) -> Result<crate::engine::CardStepFlight, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step_submit(&mut **engine, rows),
+            Self::Dense(engine) => StepEngine::step_submit(&mut **engine, rows),
+            _ => Err(EngineError("this engine steps synchronously".into())),
+        }
+    }
+
+    fn chain_supported(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::chain_supported(&**engine),
+            Self::Dense(engine) => StepEngine::chain_supported(&**engine),
+            _ => false,
+        }
+    }
+
+    fn chain_would_drain(&self, rows: &[StepRow]) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::chain_would_drain(&**engine, rows),
+            Self::Dense(engine) => StepEngine::chain_would_drain(&**engine, rows),
+            _ => true,
+        }
+    }
+
+    fn submit_greedy(
+        &mut self,
+        rows: &[StepRow],
+        chain: Option<crate::engine::ChainPlan>,
+        slot: usize,
+    ) -> Result<crate::engine::CardStepFlight, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
+            Self::Dense(engine) => StepEngine::submit_greedy(&mut **engine, rows, chain, slot),
+            _ => Err(EngineError("this engine cannot chain steps".into())),
+        }
+    }
+
+    fn collect_greedy(
+        &self,
+        flight: &crate::engine::CardStepFlight,
+        slot: usize,
+    ) -> Result<Vec<[u32; 4]>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
+            Self::Dense(engine) => StepEngine::collect_greedy(&**engine, flight, slot),
+            _ => Err(EngineError("this engine cannot chain steps".into())),
+        }
+    }
+
+    fn step_done(&self, flight: &crate::engine::CardStepFlight) -> Result<bool, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step_done(&**engine, flight),
+            Self::Dense(engine) => StepEngine::step_done(&**engine, flight),
+            _ => Err(EngineError("this engine steps synchronously".into())),
+        }
+    }
+
+    fn step_collect(
+        &mut self,
+        flight: &crate::engine::CardStepFlight,
+        into: &mut [&mut [f32]],
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::step_collect(&mut **engine, flight, into),
+            Self::Dense(engine) => StepEngine::step_collect(&mut **engine, flight, into),
+            _ => Err(EngineError("this engine steps synchronously".into())),
+        }
+    }
+
+    fn logits_into(&mut self, into: &mut [&mut [f32]]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::Dense(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::Encoder(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::Whisper(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::Vision(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::Group(group) => group.engine.logits_into(into),
+        }
+    }
+
+    fn record_decode_graphs(&mut self, rows: usize) -> Result<usize, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            Self::Dense(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            Self::Encoder(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            Self::Whisper(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            Self::Vision(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            // a rank records its own counts (`engine::group_warm_counts`), which reach past a card's
+            Self::Group(group) => group.engine.record_decode_graphs(usize::MAX),
+        }
+    }
+
+    fn kv_image_bytes(&self, blocks: usize) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            Self::Dense(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            Self::Encoder(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            Self::Whisper(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            Self::Vision(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            // a group keeps its cache in pieces on its cards and exports none of it
+            Self::Group(_) => 0,
+        }
+    }
+
+    fn kv_block_bytes(&self) -> (u64, u64) {
+        match self {
+            Self::Card(engine) => StepEngine::kv_block_bytes(&**engine),
+            Self::Dense(engine) => StepEngine::kv_block_bytes(&**engine),
+            // the encoders, the speech decoder and the tower export no blocks; a group exports none of its pieces
+            _ => (0, 0),
+        }
+    }
+
+    fn cached_layers(&self) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::cached_layers(&**engine),
+            Self::Dense(engine) => StepEngine::cached_layers(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn export_blocks(
+        &self,
+        blocks: &[u32],
+        start: usize,
+        window: &mut [u8],
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::Dense(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::Encoder(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::Whisper(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::Vision(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::Group(_) => Err(EngineError(
+                "a tensor group does not export its key/value blocks".into(),
+            )),
+        }
+    }
+
+    fn streaming_ring_bytes_for(
+        &self,
+        streamed_blocks: usize,
+        part_rows: u32,
+        longest: usize,
+    ) -> u64 {
+        match self {
+            Self::Card(engine) => {
+                engine.streaming_ring_bytes_for(streamed_blocks, part_rows, longest)
+            }
+            Self::Dense(engine) => {
+                StepEngine::streaming_ring_bytes_for(&**engine, streamed_blocks, part_rows, longest)
+            }
+            _ => 0,
+        }
+    }
+
+    fn rings_carry(&self, longest: usize) -> bool {
+        match self {
+            Self::Card(engine) => engine.rings_carry(longest),
+            Self::Dense(engine) => StepEngine::rings_carry(&**engine, longest),
+            _ => true,
+        }
+    }
+
+    fn streaming_part_rows_most(&self) -> u32 {
+        match self {
+            Self::Card(engine) => engine.streaming_part_rows_most(),
+            Self::Dense(engine) => StepEngine::streaming_part_rows_most(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn make_streaming_rings(
+        &mut self,
+        streamed_blocks: usize,
+        part_rows: u32,
+        longest: usize,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => engine.make_streaming_rings(streamed_blocks, part_rows, longest),
+            Self::Dense(engine) => {
+                StepEngine::make_streaming_rings(&mut **engine, streamed_blocks, part_rows, longest)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn drop_streaming_rings(&mut self) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => engine.drop_streaming_rings(),
+            Self::Dense(engine) => StepEngine::drop_streaming_rings(&mut **engine),
+            _ => Ok(()),
+        }
+    }
+
+    fn streamed_device_bytes(&self) -> u64 {
+        match self {
+            Self::Card(engine) => engine.streamed_device_bytes(),
+            Self::Dense(engine) => StepEngine::streamed_device_bytes(&**engine),
+            _ => 0,
+        }
+    }
+
+    /// A tensor group's ranks' own road until the group map; one card's engine spills through the shared room road and
+    /// refuses it by name ([`StepEngine::spills_on_its_device`]).
+    fn spill_blocks(&mut self, moves: &[(u32, u32)]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::spill_blocks(&mut **engine, moves),
+            Self::Group(group) => group.spill_blocks(moves),
+            _ => Err(EngineError(
+                "the host KV store streams the hybrid engine on one card and a tensor group".into(),
+            )),
+        }
+    }
+
+    fn spills_on_its_device(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::spills_on_its_device(&**engine),
+            Self::Dense(engine) => StepEngine::spills_on_its_device(&**engine),
+            _ => false,
+        }
+    }
+
+    fn open_disk_tier(
+        &mut self,
+        table: &mut tenta_cache::BlockTable,
+        ask: &tenta_pool_runtime::deep_queue::DiskStoreAsk,
+    ) -> Result<bool, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::open_disk_tier(&mut **engine, table, ask),
+            _ => Ok(false),
+        }
+    }
+
+    fn one_depth(&self) -> Result<Option<crate::engine::tier_store::OneDepth>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::one_depth(&**engine),
+            Self::Dense(engine) => StepEngine::one_depth(&**engine),
+            _ => Ok(None),
+        }
+    }
+
+    fn open_store_as_the_tier(
+        &mut self,
+        table: &tenta_cache::BlockTable,
+        ask: &tenta_pool_runtime::deep_queue::DiskStoreAsk,
+        ring_most: u32,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => {
+                StepEngine::open_store_as_the_tier(&mut **engine, table, ask, ring_most)
+            }
+            Self::Dense(engine) => {
+                StepEngine::open_store_as_the_tier(&mut **engine, table, ask, ring_most)
+            }
+            _ => Err(EngineError(
+                "only one card's engine, hybrid or dense, opens its store as the key/value disk tier".into(),
+            )),
+        }
+    }
+
+    fn stage_seat(&mut self, seat: Option<usize>) {
+        match self {
+            Self::Card(engine) => StepEngine::stage_seat(&mut **engine, seat),
+            Self::Dense(engine) => StepEngine::stage_seat(&mut **engine, seat),
+            _ => {}
+        }
+    }
+
+    fn store_registered_bytes(&self) -> u64 {
+        match self {
+            Self::Card(engine) => engine.store_registered_bytes(),
+            Self::Dense(engine) => StepEngine::store_registered_bytes(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn kv_e4m3(&self) -> bool {
+        match self {
+            Self::Dense(engine) => engine.kv_e4m3(),
+            Self::Card(engine) => engine.kv_e4m3(),
+            _ => false,
+        }
+    }
+
+    fn snapshot_page_bytes(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::Dense(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::Encoder(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::Whisper(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::Vision(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::Group(group) => group.engine.snapshot_page_bytes(),
+        }
+    }
+
+    fn snapshot_page_maker(&self) -> Result<Option<crate::driver::PinnedPageMaker>, EngineError> {
+        match self {
+            // this wrapper's page is the engine's state alone, a drafter attached or not (it carries no drafter
+            // context, see `context_bytes`), so it is page-locked and copied without waiting either way
+            Self::Card(engine) if engine.snapshot_page_bytes() != 0 => {
+                let bytes = usize::try_from(engine.snapshot_page_bytes())
+                    .map_err(|_| EngineError("page".into()))?;
+                Ok(Some(engine.pinned_page_maker(bytes)))
+            }
+            Self::Card(_) => Ok(None),
+            // a group carries no drafter context: its page is every rank's state, in rank order
+            Self::Group(group) if group.engine.snapshot_page_bytes() != 0 => {
+                group.engine.pinned_page_maker().map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn snapshot_record_page(&self) -> Result<Option<crate::driver::DeviceBuffer>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_record_page(&**engine),
+            _ => Ok(None),
+        }
+    }
+
+    fn device_free_bytes(&self) -> Result<u64, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::device_free_bytes(&**engine),
+            _ => Ok(0),
+        }
+    }
+
+    fn snapshot_slot_record(
+        &self,
+        slot: usize,
+        into: &crate::driver::DeviceBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_slot_record(&**engine, slot, into),
+            _ => Ok(None),
+        }
+    }
+
+    fn restore_slot_record(
+        &self,
+        slot: usize,
+        from: &crate::driver::DeviceBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::restore_slot_record(&**engine, slot, from),
+            _ => Ok(None),
+        }
+    }
+
+    fn snapshot_slot_async(
+        &self,
+        slot: usize,
+        into: &crate::driver::PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_slot_async(&**engine, slot, into),
+            Self::Group(group) => group
+                .engine
+                .snapshot_slot_async(slot, into)
+                .map(|copy| Some(SnapshotCopy::Group(copy))),
+            _ => Ok(None),
+        }
+    }
+
+    fn interior_snapshots(&self) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::interior_snapshots(&**engine),
+            Self::Group(group) => group.engine.interior_snapshots(),
+            _ => false,
+        }
+    }
+
+    fn interior_rows(&self, slot: usize, position: u64) -> Option<u32> {
+        match self {
+            Self::Card(engine) => StepEngine::interior_rows(&**engine, slot, position),
+            Self::Group(group) => group.engine.interior_rows(slot, position),
+            _ => None,
+        }
+    }
+
+    fn snapshot_interior(&self, slot: usize, rows: u32) -> Result<Vec<u8>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_interior(&**engine, slot, rows),
+            Self::Group(group) => group.engine.snapshot_interior(slot, rows),
+            _ => Err(EngineError("no snapshot inside a pass".into())),
+        }
+    }
+
+    fn snapshot_interior_async(
+        &self,
+        slot: usize,
+        rows: u32,
+        into: &crate::driver::PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_interior_async(&**engine, slot, rows, into),
+            Self::Group(group) => group
+                .engine
+                .snapshot_interior_async(slot, rows, into)
+                .map(|copy| Some(SnapshotCopy::Group(copy))),
+            _ => Ok(None),
+        }
+    }
+
+    fn snapshot_slot(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::Dense(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::Encoder(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::Whisper(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::Vision(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::Group(group) => group.engine.snapshot_slot(slot),
+        }
+    }
+
+    fn snapshot_slot_window(
+        &self,
+        slot: usize,
+        offset: usize,
+        window: &mut [u8],
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::snapshot_slot_window(&**engine, slot, offset, window),
+            Self::Dense(engine) => {
+                StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
+            }
+            Self::Encoder(engine) => {
+                StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
+            }
+            Self::Whisper(engine) => {
+                StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
+            }
+            Self::Vision(engine) => {
+                StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
+            }
+            Self::Group(group) => group.engine.snapshot_slot_window(slot, offset, window),
+        }
+    }
+
+    fn restore_slot(&self, slot: usize, page: &[u8]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::Dense(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::Encoder(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::Whisper(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::Vision(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::Group(group) => group.engine.restore_slot(slot, page),
+        }
+    }
+
+    fn restore_slot_async(
+        &self,
+        slot: usize,
+        from: &crate::driver::PinnedBuffer,
+    ) -> Result<Option<SnapshotCopy>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::restore_slot_async(&**engine, slot, from),
+            Self::Group(group) => group
+                .engine
+                .restore_slot_async(slot, from)
+                .map(|copy| Some(SnapshotCopy::Group(copy))),
+            _ => Ok(None),
+        }
+    }
+
+    fn enable_verify(&mut self, lanes: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::Dense(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::Encoder(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::Whisper(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::Vision(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::Group(group) => group.told(|engine| engine.enable_verify(lanes)),
+        }
+    }
+
+    fn verify_step(&mut self, runs: &[SpeculativeRun]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::Dense(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::Encoder(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::Whisper(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::Vision(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::Group(group) => group.told(|engine| engine.verify_step(runs)),
+        }
+    }
+
+    fn commit_verified(&mut self, commits: &[(u32, usize)]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::Dense(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::Encoder(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::Whisper(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::Vision(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::Group(group) => group.told(|engine| engine.commit_verified(commits)),
+        }
+    }
+
+    fn cancel_verify(&mut self, slot: u32) {
+        match self {
+            Self::Card(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::Dense(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::Encoder(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::Whisper(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::Vision(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::Group(group) => group.engine.cancel_verify(slot),
+        }
+    }
+
+    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::Dense(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::Encoder(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::Whisper(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::Group(group) => group.engine.attach_dflash(shape, image),
+        }
+    }
+
+    fn detach_dflash(&mut self) {
+        match self {
+            Self::Card(engine) => StepEngine::detach_dflash(&mut **engine),
+            Self::Group(group) => group.engine.detach_dflash(),
+            _ => {}
+        }
+    }
+
+    fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::Dense(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::Encoder(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::Whisper(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::Vision(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::Group(group) => group.engine.dflash_can_draft(slot, positions),
+        }
+    }
+
+    fn dflash_block(&self) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_block(&**engine),
+            Self::Dense(engine) => StepEngine::dflash_block(&**engine),
+            Self::Encoder(engine) => StepEngine::dflash_block(&**engine),
+            Self::Whisper(engine) => StepEngine::dflash_block(&**engine),
+            Self::Vision(engine) => StepEngine::dflash_block(&**engine),
+            Self::Group(group) => group.engine.dflash_block(),
+        }
+    }
+
+    fn dflash_start_at(&mut self, slot: usize, position: usize) {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
+            Self::Group(group) => group.engine.dflash_start_at(slot, position),
+            _ => {}
+        }
+    }
+
+    fn dflash_admitted(&mut self, admitted: usize) {
+        if let Self::Group(group) = self {
+            group.engine.set_admitted(admitted);
+        }
+    }
+
+    fn dflash_release(&mut self, slot: usize) {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_release(&mut **engine, slot),
+            Self::Group(group) => group.engine.dflash_release(slot),
+            _ => {}
+        }
+    }
+
+    fn dflash_ring_held(&self, slot: usize) -> bool {
+        match self {
+            Self::Card(engine) => engine.dflash_ring_held(slot),
+            _ => false,
+        }
+    }
+
+    fn dflash_take_ring(&mut self, slot: usize) -> bool {
+        match self {
+            Self::Card(engine) => engine.dflash_take_ring(slot),
+            _ => false,
+        }
+    }
+
+    // a tensor group's ranks are never one budget: their rings are counted at attach, no records of `P`
+    fn dflash_ring_room_wanted(&self, slots: &[usize]) -> u64 {
+        match self {
+            Self::Card(engine) => engine.dflash_ring_room_wanted(slots),
+            _ => 0,
+        }
+    }
+
+    fn dflash_note_idle(&mut self, idle: &[usize]) {
+        if let Self::Card(engine) = self {
+            engine.dflash_note_idle(idle);
+        }
+    }
+
+    // a tensor group's ranks take their lanes a pass, as one card's today
+    fn verify_note_promise(&mut self, slot: usize, drafting: bool) -> bool {
+        match self {
+            Self::Card(engine) => engine.verify_note_promise(slot, drafting),
+            _ => true,
+        }
+    }
+
+    fn dflash_context_mark(&self, slot: usize) -> Option<[usize; 3]> {
+        match self {
+            Self::Card(engine) => engine.dflash_context_mark(slot),
+            _ => None,
+        }
+    }
+
+    // a tensor group's and a span's rings are counted at attach: no spare records of `P`
+    fn dflash_spare_ring_bytes(&self) -> u64 {
+        match self {
+            Self::Card(engine) => engine.dflash_spare_ring_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn dflash_give_back_spare_rings(&self) -> Result<u64, EngineError> {
+        match self {
+            Self::Card(engine) => engine.dflash_give_back_spare_rings(),
+            _ => Ok(0),
+        }
+    }
+
+    fn dflash_trim_spare_rings(&self) -> u64 {
+        match self {
+            Self::Card(engine) => engine.dflash_trim_spare_rings(),
+            _ => 0,
+        }
+    }
+
+    fn dflash_draft(
+        &mut self,
+        seat: u32,
+        anchor: u32,
+        want: usize,
+        held: &[usize],
+    ) -> Result<Vec<u32>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held),
+            Self::Dense(engine) => {
+                StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
+            }
+            Self::Encoder(engine) => {
+                StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
+            }
+            Self::Whisper(engine) => {
+                StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
+            }
+            Self::Vision(engine) => {
+                StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
+            }
+            Self::Group(group) => group.engine.dflash_draft_one(seat, anchor, want),
+        }
+    }
+
+    fn speech_region(&self) -> Option<crate::plugin::NvidiaSpeechRegion> {
+        match self {
+            Self::Whisper(engine) => StepEngine::speech_region(&**engine),
+            Self::Vision(engine) => StepEngine::speech_region(&**engine),
+            _ => None,
+        }
+    }
+
+    fn encode_image(
+        &mut self,
+        slot: usize,
+        grid_w: usize,
+        grid_h: usize,
+        values: &[f32],
+    ) -> Result<usize, EngineError> {
+        match self {
+            Self::Vision(engine) => {
+                StepEngine::encode_image(&mut **engine, slot, grid_w, grid_h, values)
+            }
+            _ => Err(EngineError(
+                "an image encoder is not built for this engine".into(),
+            )),
+        }
+    }
+
+    fn encode_features(
+        &mut self,
+        slot: usize,
+        bins: usize,
+        frames: usize,
+        values: &[f32],
+    ) -> Result<usize, EngineError> {
+        match self {
+            Self::Whisper(engine) => {
+                StepEngine::encode_features(&mut **engine, slot, bins, frames, values)
+            }
+            Self::Vision(engine) => {
+                StepEngine::encode_features(&mut **engine, slot, bins, frames, values)
+            }
+            _ => Err(EngineError(
+                "a speech encoder is not built for this engine".into(),
+            )),
+        }
+    }
+
+    fn region_rows(&self, slot: usize) -> usize {
+        match self {
+            Self::Vision(engine) => StepEngine::region_rows(&**engine, slot),
+            _ => 0,
+        }
+    }
+
+    fn has_cross(&self, slot: usize) -> bool {
+        match self {
+            Self::Whisper(engine) => StepEngine::has_cross(&**engine, slot),
+            Self::Vision(engine) => StepEngine::has_cross(&**engine, slot),
+            _ => false,
+        }
+    }
+
+    fn drop_cross(&mut self, slot: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Whisper(engine) => StepEngine::drop_cross(&mut **engine, slot),
+            Self::Vision(engine) => StepEngine::drop_cross(&mut **engine, slot),
+            _ => Ok(()),
+        }
+    }
+
+    fn acquire_state(&self, slot: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::acquire_state(&**engine, slot),
+            Self::Group(group) => group.engine.acquire_state_page(slot),
+            _ => Ok(()),
+        }
+    }
+
+    fn state_pages_missing(&self, seats: &[usize]) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::state_pages_missing(&**engine, seats),
+            Self::Group(group) => group.engine.state_pages_missing(seats),
+            _ => 0,
+        }
+    }
+
+    fn state_pages_free(&self) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::state_pages_free(&**engine),
+            Self::Group(group) => group.engine.state_pages_free().1,
+            _ => usize::MAX,
+        }
+    }
+
+    /// The hybrid engine's spare pages on one card; a tensor group is never one budget.
+    fn state_pages_spare(&self) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::state_pages_spare(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn state_page_bytes(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::state_page_bytes(&**engine),
+            Self::Group(group) => group.engine.state_page_bytes(),
+            _ => 0,
+        }
+    }
+
+    // one card's pages answer through the shared demand over its page table; a group's ranks by the count (the default)
+    fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::state_records_still_wanted(&**engine, promised),
+            _ => (self
+                .state_pages_missing(promised)
+                .saturating_sub(self.state_pages_spare()) as u64)
+                .saturating_mul(self.state_page_bytes()),
+        }
+    }
+
+    fn one_budget_state_mapped(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::one_budget_state_mapped(&**engine),
+            Self::Dense(engine) => StepEngine::one_budget_state_mapped(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn one_budget_ring_record(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::one_budget_ring_record(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn one_budget_verify_record(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::one_budget_verify_record(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn drafter_ring_record_bytes(&self, shape: &DFlashShape) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::drafter_ring_record_bytes(&**engine, shape),
+            _ => 0,
+        }
+    }
+
+    fn pool_mapped_blocks(&self) -> usize {
+        match self {
+            Self::Card(engine) => StepEngine::pool_mapped_blocks(&**engine),
+            Self::Dense(engine) => StepEngine::pool_mapped_blocks(&**engine),
+            _ => 0,
+        }
+    }
+
+    /// The hybrid or the dense engine's device on one card; none for a tensor group (never one budget) or an encoder.
+    fn pool_device(
+        &mut self,
+        in_flight: tenta_pool_runtime::InFlight,
+    ) -> crate::plugin::serving::ServedPoolDevice<'_> {
+        match self {
+            Self::Card(engine) => StepEngine::pool_device(&mut **engine, in_flight),
+            Self::Dense(engine) => StepEngine::pool_device(&mut **engine, in_flight),
+            _ => crate::plugin::serving::ServedPoolDevice::None,
+        }
+    }
+
+    /// The hybrid or the dense engine's card record of steps in flight; none for a tower (it runs every step at its
+    /// enqueue, so it never holds one on the card) or a tensor group (its pool reaches no card's copy queue: `pool_device` answers none). No `_`
+    /// arm: a new variant states its answer.
+    fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
+        match self {
+            Self::Card(engine) => StepEngine::card_steps(&**engine),
+            Self::Dense(engine) => StepEngine::card_steps(&**engine),
+            Self::Encoder(_) | Self::Whisper(_) | Self::Vision(_) | Self::Group(_) => None,
+        }
+    }
+
+    /// The hybrid or the dense engine's card transfer on one card; none for every other engine.
+    fn card_transfer(&mut self) -> Option<crate::engine::transfer::CardLender<'_>> {
+        match self {
+            Self::Card(engine) => StepEngine::card_transfer(&mut **engine),
+            Self::Dense(engine) => StepEngine::card_transfer(&mut **engine),
+            _ => None,
+        }
+    }
+
+    fn state_page_spots(&self, slot: usize) -> Option<Vec<(u64, u64)>> {
+        match self {
+            Self::Card(engine) => StepEngine::state_page_spots(&**engine, slot),
+            _ => None,
+        }
+    }
+
+    fn take_state_page_spots(&self, slot: usize) -> Result<Vec<(u64, u64)>, EngineError> {
+        match self {
+            Self::Card(engine) => StepEngine::take_state_page_spots(&**engine, slot),
+            _ => Err(EngineError("this engine keeps no state pages".into())),
+        }
+    }
+
+    /// The hybrid or the dense engine's extents on one card; none for every other engine (no pool device).
+    fn pool_extents(&self) -> Option<tenta_cache::kv_extents::KvExtents> {
+        match self {
+            Self::Card(engine) => StepEngine::pool_extents(&**engine),
+            Self::Dense(engine) => StepEngine::pool_extents(&**engine),
+            _ => None,
+        }
+    }
+
+    fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
+            _ => u64::try_from(self.pool_mapped_blocks())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(block_bytes),
+        }
+    }
+
+    fn trim_state_pages(&self) -> NvidiaResult<usize> {
+        match self {
+            Self::Card(engine) => StepEngine::trim_state_pages(&**engine),
+            _ => Ok(0),
+        }
+    }
+
+    fn card_free_now(&self) -> Option<u64> {
+        match self {
+            Self::Card(engine) => StepEngine::card_free_now(&**engine),
+            Self::Dense(engine) => engine.card().reported_free().ok(),
+            // the whole-input encoder maps no pool: its report names no cache
+            Self::Encoder(engine) => engine.card().reported_free().ok(),
+            _ => None,
+        }
+    }
+
+    fn one_budget_fixed_slack(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::one_budget_fixed_slack(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn lost(&self) -> Option<String> {
+        match self {
+            Self::Group(group) => group.engine.fenced(),
+            _ => None,
+        }
+    }
+
+    fn seat_record_bytes(&self, slot: usize) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::seat_record_bytes(&**engine, slot),
+            _ => 0,
+        }
+    }
+
+    fn next_state_page_map_bytes(&self) -> u64 {
+        match self {
+            Self::Card(engine) => StepEngine::next_state_page_map_bytes(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn join_device_ledger(
+        &mut self,
+        p: u64,
+    ) -> NvidiaResult<Option<std::sync::Arc<tenta_cache::device_ledger::Account>>> {
+        match self {
+            Self::Card(engine) => StepEngine::join_device_ledger(&mut **engine, p),
+            Self::Dense(engine) => {
+                let granule = engine.growable_granule_bytes();
+                if granule == 0 {
+                    return Ok(None);
+                }
+                let account = std::sync::Arc::new(
+                    engine
+                        .card()
+                        .ledger()
+                        .account(p, granule)
+                        .map_err(|mismatch| NvidiaRefusal::NotComputed(mismatch.to_string()))?,
+                );
+                engine
+                    .attach_ledger(&account)
+                    .map_err(crate::plugin::serving::engine_failed(
+                        "engine-attach-ledger",
+                    ))?;
+                Ok(Some(account))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn release_slot(&mut self, slot: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Whisper(engine) => StepEngine::release_slot(&mut **engine, slot),
+            Self::Vision(engine) => StepEngine::release_slot(&mut **engine, slot),
+            Self::Card(engine) => StepEngine::release_slot(&mut **engine, slot),
+            Self::Group(group) => {
+                group.engine.release_state_page(slot);
+                Ok(())
+            }
+            _ => StepEngine::reset_slot(&*self, slot),
+        }
+    }
+}
+
+/// **What every rank of a group of `query.ranks` holds of a model of `shape`** (`get_tensor_placement`), from the
+/// shape and the query alone: the query-head split (each rank its key/value head and the query heads that read
+/// it), one slice, a pool block's cost to the rank in one cached layer, its weights by the residency rule, its
+/// exchange and its working set at the query's seats, positions and pass. The `Err` is the reason the engine does not
+/// run the group, which crosses `UNSUPPORTED`.
+pub(crate) fn tensor_placement(
+    shape: &ModelShapeRepr,
+    query: &TensorPlacementQueryRepr,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+) -> Result<Vec<TensorPlacementRepr>, String> {
+    tensor_placement_with(shape, query, card_total, compute_capability, None)
+}
+
+/// [`tensor_placement`] priced with the verify lanes the plan names (`None`: a lane a seat, at most 32).
+pub(crate) fn tensor_placement_with(
+    shape: &ModelShapeRepr,
+    query: &TensorPlacementQueryRepr,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    verify_lanes: Option<u64>,
+) -> Result<Vec<TensorPlacementRepr>, String> {
+    let ranks = query.ranks as usize;
+    if ranks > NVIDIA_TENSOR_MAX_RANKS {
+        return Err(format!(
+            "a tensor group of {ranks} ranks: this engine runs at most {NVIDIA_TENSOR_MAX_RANKS}, one key/value head a rank"
+        ));
+    }
+    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
+        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
+    {
+        return Err(
+            "the engine's cache holds f16 keys beside f16 values and no other pair".to_owned(),
+        );
+    }
+    if query.chunk_tokens > placement::NVIDIA_LONGEST_PROMPT_PASS {
+        return Err(format!(
+            "a prompt pass of {} rows: the engine's pass is at most {}",
+            query.chunk_tokens,
+            placement::NVIDIA_LONGEST_PROMPT_PASS
+        ));
+    }
+    let whole: EngineShape = placement::engine_shape(shape).map_err(|e| e.to_string())?;
+    let shapes = crate::tp::rank_shapes(&whole, ranks).map_err(|e| e.0)?;
+    let weights = crate::tp::rank_weight_bytes(&whole, ranks).map_err(|e| e.0)?;
+    // the rows the load of the whole model takes on the loading device's card (`plan_workspace`), from the same function
+    let rows = placement::packed_prompt_rows(
+        &whole,
+        card_total,
+        compute_capability,
+        u64::from(query.ranks),
+    );
+    let limits = placement::engine_limits_rows(
+        query.seats,
+        query.positions,
+        query.chunk_tokens,
+        rows,
+        verify_lanes,
+    )
+    .map_err(|e| e.to_string())?;
+    let limits = placement::with_state_pool(limits, &whole, card_total);
+    let exchange = crate::tp::exchange_bytes(&whole, &limits, ranks);
+    // the load's table row holds one block more than the window needs (`plan_workspace`), which the splits count
+    let loaded = EngineLimits {
+        max_blocks: limits.max_blocks + 1,
+        ..limits
+    };
+    // Each rank is answered its own working set, priced by the shared model; the key-split prompt attention's workspace
+    // is one more allocation of its pass scratch: the half-probability attention is the default of a rank.
+    let working = shapes
+        .iter()
+        .map(|rank| {
+            let mut parts = rank.working_parts(
+                &limits,
+                4,
+                (
+                    tenta_cache::one_budget::PoolMode::Seats,
+                    None,
+                    crate::engine::GraphWeights::KQuant,
+                ),
+                false,
+            );
+            parts.pass_scratch.extend(
+                Some(rank.split_workspace_bytes(&loaded) as u64).filter(|bytes| *bytes > 0),
+            );
+            tenta_pool_runtime::price(&parts, placement::nvidia_charge())
+                .map_err(|past| past.to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(shapes
+        .iter()
+        .zip(weights)
+        .zip(working)
+        .enumerate()
+        .map(
+            |(rank, ((rank_shape, weight_bytes), working))| TensorPlacementRepr {
+                struct_size: std::mem::size_of::<TensorPlacementRepr>(),
+                rank: rank as u32,
+                layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                whole_reason: 0,
+                cached_key_heads: rank_shape.kv_heads,
+                key_groups: 1,
+                slices: 1,
+                cache_bytes_per_block: rank_shape.kv_block_bytes_per_layer(),
+                weight_bytes,
+                exchange_bytes: exchange,
+                working_allocations: working.allocations,
+                working_bytes: working.bytes,
+                working_budgeted: working.budgeted,
+            },
+        )
+        .collect())
+}
+
+/// The working set's record as group 18 answers one card's (for the tests' comparison with a rank's).
+#[cfg(test)]
+fn one_card_working(
+    shape: &ModelShapeRepr,
+    query: &TensorPlacementQueryRepr,
+) -> tenta_device::plugin::repr::WorkingSetRepr {
+    placement::working_set(
+        shape,
+        query.seats,
+        query.positions,
+        query.chunk_tokens,
+        None,
+        None,
+        false,
+    )
+    .unwrap()
+}
+
+// ---- the C words ---------------------------------------------------------------------------------
+
+fn finish_unit(result: NvidiaResult<()>) -> Status {
+    match result {
+        Ok(()) => Status::OK,
+        Err(refusal) => refusal.cross(),
+    }
+}
+
+/// Says a refusal by name on the process's error stream, as the AMD backend does, and passes it on.
+fn named<T>(word: &str, result: NvidiaResult<T>) -> NvidiaResult<T> {
+    if let Err(refusal) = &result {
+        eprintln!("tenta-backend-nvidia {word} refused: {refusal}");
+    }
+    result
+}
+
+/// `span_model` (group 23): refused, this engine splits by heads and never by layers.
+extern "C" fn span_model(
+    _load: ModelLoadHandle,
+    context: *const ModelLoadContextRepr,
+    stages: SliceRepr<DeviceStageRepr>,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        if ffi::read_in(context).is_none()
+            || core_ffi::with_slice_bounded(
+                GroupFunction::SpanModel,
+                stages,
+                tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES,
+                |_| Ok(()),
+            )
+            .is_err()
+        {
+            return Status::INVALID;
+        }
+        finish_unit(named(
+            "span_model",
+            Err(refused(
+                "a span of layer stages: this engine splits a model by heads across cards (span_tensor), never by \
+                 layers"
+                    .to_owned(),
+            )),
+        ))
+    })
+}
+
+/// `get_stage_ledger` (group 23): the ledger of a group's rank on the host's card `stage`; stage zero of a one-card
+/// model is its ledger.
+extern "C" fn get_stage_ledger(
+    seat: *const SeatContextRepr,
+    stage: u32,
+    out: *mut PlacementLedgerRepr,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Some(seat) = ffi::read_in(seat) else {
+            return Status::INVALID;
+        };
+        if !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let answered = (|| -> NvidiaResult<PlacementLedgerRepr> {
+            executor::backend().admit_function(GroupFunction::GetStageLedger)?;
+            // The ledger inputs are read with the cell, under the map lock; their refusal is answered where it was.
+            let (rank, group, inputs, dev) = crate::plugin::models::on_served(
+                GroupFunction::GetStageLedger,
+                |state| {
+                    let dev = state.device_of_model(seat.model)?;
+                    let served = state.served(&dev, &seat, GroupFunction::GetStageLedger)?;
+                    let inputs = state.ledger_inputs(&dev, &seat);
+                    Ok((served, (inputs, dev)))
+                },
+                |served, (inputs, dev)| {
+                    let rank = served.engine().rank_ledger(stage)?;
+                    let group = matches!(served.engine(), NvidiaResidentEngine::Group(_));
+                    Ok((rank, group, inputs, dev))
+                },
+            )?;
+            if let Some(ledger) = rank {
+                return Ok(ledger);
+            }
+            if group || stage != 0 {
+                return Err(NvidiaRefusal::OutOfRange);
+            }
+            let (shape, limits, weights, kv_e4m3, tower, state_bytes) = inputs?;
+            let report = placement::report(&crate::plugin::card::CardFacts::of_card(&dev.card))?;
+            if tower {
+                return crate::plugin::seats::tower_placement_ledger(
+                    &shape,
+                    &limits,
+                    weights,
+                    report.device_total,
+                    report.device_free,
+                );
+            }
+            crate::plugin::seats::placement_ledger_in(
+                &shape,
+                &limits,
+                weights,
+                report.device_total,
+                report.device_free,
+                kv_e4m3,
+                state_bytes,
+            )
+        })();
+        match answered {
+            Ok(value) if ffi::write_out(out, value) => Status::OK,
+            Ok(_) => Status::INVALID,
+            Err(refusal) => refusal.cross(),
+        }
+    })
+}
+
+/// `span_tensor` (group 25): the load's ranks, admitted whole, each device resolved before the load is touched.
+extern "C" fn span_tensor(
+    load: ModelLoadHandle,
+    context: *const ModelLoadContextRepr,
+    ranks: SliceRepr<TensorRankRepr>,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Some(context) = ffi::read_in(context) else {
+            return Status::INVALID;
+        };
+        let Ok(ranks) = core_ffi::with_slice_bounded(
+            GroupFunction::SpanTensor,
+            ranks,
+            TENSOR_SPAN_MAX_RANKS,
+            |borrowed| Ok(borrowed.to_vec()),
+        ) else {
+            return Status::INVALID;
+        };
+        if tenta_device::plugin::repr::admit_tensor_span(&ranks).is_err() {
+            return Status::INVALID;
+        }
+        finish_unit(named(
+            "span_tensor",
+            (|| {
+                let devices = {
+                    let backend = executor::backend();
+                    ranks
+                        .iter()
+                        .map(|rank| backend.model_device(rank.device, GroupFunction::SpanTensor))
+                        .collect::<NvidiaResult<Vec<ModelDevice>>>()?
+                };
+                let mut state = models();
+                let dev = state.device_of_load(load)?;
+                state.span_tensor(&dev, load, &context, &devices)
+            })(),
+        ))
+    })
+}
+
+/// **A tensor group's placement under a compute-precision plan** (group 24): the plan resolved as `set_precision_plan`
+/// resolves it, a recurrent state other than exact refused by name (a group's ranks compute the state in `f32`), and the
+/// group priced as the native path with the engine's own prompt pass, which no plan changes.
+pub(crate) fn tensor_placement_planned(
+    shape: &ModelShapeRepr,
+    query: &TensorPlacementQueryRepr,
+    plan: &[PrecisionRoleRepr],
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+) -> Result<Vec<TensorPlacementRepr>, String> {
+    let (state, _) = crate::plugin::precision::resolve(
+        plan,
+        false,
+        crate::plugin::precision::ActivationChoice::Priced,
+    )?;
+    // the default state of a group is f32; only a written lower one is refused
+    if state != crate::emitter::kernels::recurrence::StateFormat::F32
+        && crate::plugin::precision::state_written(plan)
+    {
+        return Err(
+            "a tensor group keeps the recurrent state exact (its ranks compute the state in f32)"
+                .to_owned(),
+        );
+    }
+    tensor_placement_with(
+        shape,
+        &TensorPlacementQueryRepr {
+            chunk_tokens: placement::NVIDIA_PROMPT_PASS,
+            ..*query
+        },
+        card_total,
+        compute_capability,
+        crate::plugin::precision::verify_lanes(plan),
+    )
+}
+
+/// `get_tensor_placement` (group 25): every rank's placement of a group, before any load, into the caller's
+/// destination, and their count. A plan is resolved as `set_precision_plan` resolves it (a refused plan or a
+/// recurrent state other than exact is `UNSUPPORTED`, by name), as is a group the engine does not run.
+extern "C" fn get_tensor_placement(
+    device: tenta_device::plugin::repr::DeviceHandle,
+    shape: *const ModelShapeRepr,
+    manifest: *const ArtifactRepr,
+    query: *const TensorPlacementQueryRepr,
+    plan: SliceRepr<PrecisionRoleRepr>,
+    out: MutSliceRepr<TensorPlacementRepr>,
+    written: *mut u64,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let function = GroupFunction::GetTensorPlacement;
+        let (Some(shape), Some(query), Some(artifact)) = (
+            ffi::read_in(shape),
+            ffi::read_in(query),
+            ffi::read_in(manifest),
+        ) else {
+            return Status::INVALID;
+        };
+        let Ok(bytes) = core_ffi::read_artifact_bytes(function, &artifact) else {
+            return Status::INVALID;
+        };
+        let planned = plan.len != 0;
+        if bytes.is_empty()
+            || shape.admit_for(function).is_err()
+            || query.admit(planned).is_err()
+            || !ffi::can_write(written)
+        {
+            return Status::INVALID;
+        }
+        let (card_total, capability) = match executor::backend().model_device(device, function) {
+            Ok(model_device) => (
+                Some(model_device.card.info().total_memory),
+                Some(model_device.card.info().compute_capability),
+            ),
+            Err(refusal) => return refusal.cross(),
+        };
+        let answered = if planned {
+            let roles = core_ffi::with_slice_bounded(
+                function,
+                plan,
+                tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES,
+                |borrowed| Ok(borrowed.to_vec()),
+            );
+            match roles {
+                Ok(roles) => {
+                    tensor_placement_planned(&shape, &query, &roles, card_total, capability)
+                }
+                Err(_) => return Status::INVALID,
+            }
+        } else {
+            tensor_placement(&shape, &query, card_total, capability)
+        };
+        let answered = match answered {
+            Ok(answered) => answered,
+            Err(why) => {
+                eprintln!("tenta-backend-nvidia tensor placement refused: {why}");
+                return Status::UNSUPPORTED;
+            }
+        };
+        ffi::with_out_values(out, |into| {
+            let Some(destination) = into.get_mut(..answered.len()) else {
+                return Status::INVALID;
+            };
+            destination.copy_from_slice(&answered);
+            if ffi::write_out(written, answered.len() as u64) {
+                Status::OK
+            } else {
+                Status::INVALID
+            }
+        })
+        .unwrap_or(Status::INVALID)
+    })
+}
+
+/// `get_tensor_links` (group 25): the links the seal measured, into the caller's destination, and their count.
+extern "C" fn get_tensor_links(
+    seat: *const SeatContextRepr,
+    out: MutSliceRepr<TensorLinkRepr>,
+    written: *mut u64,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Some(seat) = ffi::read_in(seat) else {
+            return Status::INVALID;
+        };
+        if !ffi::can_write(written) {
+            return Status::INVALID;
+        }
+        let links = (|| -> NvidiaResult<Vec<TensorLinkRepr>> {
+            executor::backend().admit_function(GroupFunction::GetTensorLinks)?;
+            crate::plugin::models::on_served(
+                GroupFunction::GetTensorLinks,
+                |state| {
+                    let dev = state.device_of_model(seat.model)?;
+                    Ok((
+                        state.served(&dev, &seat, GroupFunction::GetTensorLinks)?,
+                        (),
+                    ))
+                },
+                |served, ()| Ok(served.engine().links().to_vec()),
+            )
+        })();
+        let links = match links {
+            Ok(links) => links,
+            Err(refusal) => return refusal.cross(),
+        };
+        ffi::with_out_values(out, |into| {
+            let Some(destination) = into.get_mut(..links.len()) else {
+                return Status::INVALID;
+            };
+            destination.copy_from_slice(&links);
+            if ffi::write_out(written, links.len() as u64) {
+                Status::OK
+            } else {
+                Status::INVALID
+            }
+        })
+        .unwrap_or(Status::INVALID)
+    })
+}
+
+/// The device-span group (ABI 21 group 23): its ledger word answers each rank; its layer span is refused.
+pub(crate) fn device_span_table() -> DeviceSpanApi {
+    DeviceSpanApi {
+        struct_size: std::mem::size_of::<DeviceSpanApi>(),
+        span_model: Some(span_model),
+        get_stage_ledger: Some(get_stage_ledger),
+        // ABI 56: null until this backend prices a stage of its own
+        plan_stage_working_set: None,
+    }
+}
+
+/// The tensor-span group, complete (ABI 23 group 25).
+pub(crate) fn tensor_span_table() -> TensorSpanApi {
+    TensorSpanApi {
+        struct_size: std::mem::size_of::<TensorSpanApi>(),
+        span_tensor: Some(span_tensor),
+        get_tensor_placement: Some(get_tensor_placement),
+        get_tensor_links: Some(get_tensor_links),
+    }
+}
+
+/// **The encoder shape a model of resident profile `profile` is sealed with**: its layers' attention (a Gemma model's two
+/// kinds, by its layers' records), its rotary tables, its additions, and its longest input, a seat's row of `max_blocks`
+/// blocks at most `ENCODER_MAX_KEYS` (the one shape the seal builds the encoder of and the host prices it by).
+///
+/// # Errors
+/// A shape the encoder cannot read.
+pub(crate) fn encoder_shape_of(
+    profile: &str,
+    shape: &crate::engine::EngineShape,
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    max_blocks: usize,
+) -> NvidiaResult<crate::encoder::EncoderShape> {
+    if metadata.attention_kinds.is_empty() && shape.rotary_dim != shape.head_dim as usize {
+        return Err(NvidiaRefusal::NotComputed(
+            "the encoder rotates whole heads".to_owned(),
+        ));
+    }
+    let name = profile;
+    let llama = name == "amd-llama-bidirectional";
+    let kinds = &metadata.attention_kinds;
+    let (geometry, ropes, gemma) = if kinds.is_empty() {
+        (
+            vec![
+                crate::encoder::LayerGeometry {
+                    q_heads: shape.q_heads,
+                    kv_heads: shape.kv_heads,
+                    head_dim: shape.head_dim,
+                    radius: crate::emitter::kernels::encoder_attention::NO_RADIUS,
+                    rope: 0,
+                    scale: 1.0 / (shape.head_dim as f32).sqrt(),
+                };
+                shape.layers
+            ],
+            vec![crate::encoder::RopeKind {
+                base: shape.rope_base,
+            }],
+            None,
+        )
+    } else {
+        // a Gemma model's two attention kinds, each layer's named by its manifest record
+        let mut geometry = Vec::with_capacity(shape.layers);
+        for layer in &metadata.layers {
+            let index = kinds
+                .iter()
+                .position(|kind| kind.layer_kind == layer.layer_kind)
+                .ok_or_else(|| {
+                    NvidiaRefusal::NotComputed("a layer of an undeclared attention kind".to_owned())
+                })?;
+            let kind = &kinds[index];
+            geometry.push(crate::encoder::LayerGeometry {
+                q_heads: kind.query_heads,
+                kv_heads: kind.kv_heads,
+                head_dim: kind.head_dim,
+                radius: if kind.window_radius == 0 {
+                    crate::emitter::kernels::encoder_attention::NO_RADIUS
+                } else {
+                    kind.window_radius
+                },
+                rope: index,
+                scale: f32::from_bits(kind.score_scale_bits),
+            });
+        }
+        (
+            geometry,
+            kinds
+                .iter()
+                .map(|kind| crate::encoder::RopeKind {
+                    base: f32::from_bits(kind.rope_base_bits),
+                })
+                .collect(),
+            Some(crate::encoder::GemmaSpec {
+                embedding_scale: f32::from_bits(metadata.embedding_scale_bits),
+                per_layer_input: metadata.per_layer_input,
+            }),
+        )
+    };
+    Ok(crate::encoder::EncoderShape {
+        layers: shape.layers,
+        hidden: shape.hidden,
+        feed_forward: shape.feed_forward,
+        eps: shape.eps,
+        vocabulary: shape.vocabulary,
+        max_rows: (max_blocks as u32)
+            .saturating_mul(crate::engine::CUDA_POOL_BLOCK_POSITIONS)
+            .min(crate::emitter::kernels::encoder_attention::ENCODER_MAX_KEYS),
+        bidirectional: llama || gemma.is_some(),
+        head_norms: !llama,
+        adjacent_rotary: llama,
+        rope_divisors: metadata
+            .sources
+            .iter()
+            .any(|source| source.name == "rope_freqs.weight"),
+        tied_head: name == "amd-qwen3-dense",
+        geometry,
+        ropes,
+        gemma,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A group's ranks are placed so the nearest cards meet at the exchange's first step, rank zero kept**: on the
+    /// 3090 host's four cards of a group (card 2 alone on its host bridge, cards 3 and 4 on one, card 5 alone: NVML's 30
+    /// within a bridge, 40 across) the order is 0, 3, 1, 2 (cards 2, 5, 3, 4: 2 with 5 and 3 with 4 at the first step);
+    /// with the bridged pair already at the first step the host's order stays; a second-step tie keeps the earlier
+    /// order; levels all alike, unknown, of another size, a pair and a group of three keep the host's order; rank zero
+    /// never moves. **Mutation caught:** the second step weighed before the first (0, 1, 3, 2 on this host's cards).
+    #[test]
+    fn a_groups_ranks_meet_their_nearest_cards_at_the_first_step() {
+        let levels = |pairs: &[((usize, usize), u32)], ranks: usize, default: u32| {
+            let mut levels = vec![vec![default; ranks]; ranks];
+            for (rank, row) in levels.iter_mut().enumerate() {
+                row[rank] = 0;
+            }
+            for &((a, b), level) in pairs {
+                levels[a][b] = level;
+                levels[b][a] = level;
+            }
+            levels
+        };
+        // cards 2, 3, 4, 5: 3 and 4 behind one host bridge
+        let host = levels(&[((1, 2), 30)], 4, 40);
+        assert_eq!(rank_order(4, Some(&host)), [0, 3, 1, 2]);
+        // the bridged pair already meets at the first step
+        let paired = levels(&[((2, 3), 30)], 4, 40);
+        assert_eq!(rank_order(4, Some(&paired)), [0, 1, 2, 3]);
+        // two bridged pairs, one with rank zero: both at the first step, the second step's tie keeps the earlier order
+        let two = levels(&[((0, 2), 30), ((1, 3), 30)], 4, 40);
+        assert_eq!(rank_order(4, Some(&two)), [0, 2, 1, 3]);
+        // the nearest pairs (one switch, then several) take the first step
+        let switch = levels(&[((0, 3), 10), ((1, 2), 20), ((0, 1), 30)], 4, 50);
+        assert_eq!(rank_order(4, Some(&switch)), [0, 3, 1, 2]);
+        for alike in [levels(&[], 4, 40), levels(&[], 4, 0)] {
+            assert_eq!(
+                rank_order(4, Some(&alike)),
+                [0, 1, 2, 3],
+                "a tie keeps the host's order"
+            );
+        }
+        assert_eq!(rank_order(4, None), [0, 1, 2, 3], "no levels");
+        assert_eq!(
+            rank_order(4, Some(&levels(&[], 2, 40))),
+            [0, 1, 2, 3],
+            "levels of another size"
+        );
+        assert_eq!(rank_order(2, Some(&levels(&[], 2, 40))), [0, 1], "a pair");
+        assert_eq!(
+            rank_order(3, Some(&levels(&[((1, 2), 30)], 3, 40))),
+            [0, 1, 2],
+            "a group of three"
+        );
+        // eight ranks: every order keeps rank zero first and is a permutation
+        let eight = levels(&[((0, 5), 10), ((2, 7), 10), ((1, 4), 20)], 8, 40);
+        let order = rank_order(8, Some(&eight));
+        assert_eq!(order[0], 0);
+        assert_eq!(
+            order[1], 5,
+            "rank zero's nearest card is its first-step peer"
+        );
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_tensor_group_refuses_k_quant_weights_by_name_and_serves_the_others() {
+        let why = admit_weights(true).expect_err("K-quant weights are refused");
+        assert!(why.to_string().contains("K-quant"), "{why}");
+        assert!(why.to_string().contains("token_embd.weight"), "{why}");
+        assert!(admit_weights(false).is_ok());
+    }
+
+    fn qwen38_27b() -> ModelShapeRepr {
+        ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 64,
+            hidden: 5120,
+            feed_forward: 17_408,
+            query_heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_elements: 1024,
+            rotary_dim: 64,
+            rope_base_bits: 10_000_000f32.to_bits(),
+            epsilon_bits: 1e-6f32.to_bits(),
+            context: 262_144,
+            vocabulary: 248_320,
+            recurrence_present: 1,
+            recurrence_reserved: 0,
+            recurrence_state: 128,
+            recurrence_key_heads: 16,
+            recurrence_value_heads: 48,
+            recurrence_conv_kernel: 4,
+            recurrence_full_attention_interval: 4,
+            moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
+            stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        }
+    }
+
+    /// **A tensor group starts under the host's plan** (the regression of df2791b9): the default plan (every role
+    /// preferred native) and an exact recurrent state (required, `f32` or native) are answered as the native path is,
+    /// the engine's prompt pass priced whatever chunk the query named; a lower state storage, which a group's ranks do
+    /// not compute, and a role the backend does not compute, are refused by name.
+    #[test]
+    fn a_tensor_placement_under_a_plan_answers_or_refuses_by_name() {
+        use crate::plugin::precision::{PLAN_BF16, PLAN_F32};
+        use tenta_core_types::encoding_code::PLAN_FP16;
+        use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+        let shape = qwen38_27b();
+        let native = tensor_placement(
+            &shape,
+            &TensorPlacementQueryRepr {
+                chunk_tokens: placement::NVIDIA_PROMPT_PASS,
+                ..query(4)
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let ask = |role: u32, requirement: u32, encoding: u32| {
+            Role::request(role, requirement, encoding, [0; 4])
+        };
+        let default = [
+            ask(role::RECURRENT_STATE, Role::PREFERRED, Role::NATIVE),
+            ask(role::ATTENTION_QK, Role::PREFERRED, Role::NATIVE),
+        ];
+        assert_eq!(
+            tensor_placement_planned(&shape, &query(4), &default, None, None).unwrap(),
+            native
+        );
+        for exact in [Role::NATIVE, PLAN_F32] {
+            let plan = [ask(role::RECURRENT_STATE, Role::REQUIRED, exact)];
+            assert_eq!(
+                tensor_placement_planned(&shape, &query(4), &plan, None, None).unwrap(),
+                native
+            );
+        }
+        // a chunk the query named does not move the priced prompt pass
+        let long = TensorPlacementQueryRepr::new(4, (1, 1), 4, 8192, 512);
+        assert_eq!(
+            tensor_placement_planned(&shape, &long, &default, None, None).unwrap(),
+            native
+        );
+        for lower in [PLAN_FP16, PLAN_BF16] {
+            let plan = [ask(role::RECURRENT_STATE, Role::REQUIRED, lower)];
+            let why = tensor_placement_planned(&shape, &query(4), &plan, None, None).unwrap_err();
+            assert!(why.contains("recurrent state exact"), "{why}");
+        }
+        let fp8 = [ask(
+            role::RECURRENT_STATE,
+            Role::REQUIRED,
+            tenta_core_types::encoding_code::PLAN_FP8_E4M3,
+        )];
+        assert!(tensor_placement_planned(&shape, &query(4), &fp8, None, None).is_err());
+    }
+
+    fn query(ranks: u32) -> TensorPlacementQueryRepr {
+        TensorPlacementQueryRepr::new(ranks, (1, 1), 4, 8192, 256)
+    }
+
+    /// **Four ranks of the 27B, answered from the shape alone**: the query-head split, one key/value head each, a
+    /// block a quarter of one card's, the residency rule's 6,687,228,416 bytes of weights a rank, the exchange of 256
+    /// rows of 5120 f32 (four halves; the rows of a pass) and its flag block, and a working set below one card's (a rank holds a quarter
+    /// of the recurrent state). The ABI's own admission takes the answer.
+    #[test]
+    fn four_ranks_of_the_27b_are_answered_from_the_shape_and_admitted() {
+        let shape = qwen38_27b();
+        let answer = tensor_placement(&shape, &query(4), None, None).unwrap();
+        tenta_device::plugin::repr::admit_tensor_placement(&query(4), 4, &answer).unwrap();
+        // the rows a pass steps: the widest of the batch and the prompt pass the placement allows
+        let limits = placement::engine_limits_rows(
+            4,
+            8192,
+            256,
+            placement::packed_prompt_rows(&placement::engine_shape(&shape).unwrap(), None, None, 1),
+            None,
+        )
+        .unwrap();
+        let rows = limits.max_rows as u64;
+        // a rank records every count up to its seats and the spare ones, of 1,683 nodes, against one card's budget of graphs
+        // of the drafter's pass's 1,428 nodes
+        let graphs = ((limits.seats + crate::engine::GRAPH_SPARE_COUNTS) as u64
+            * crate::engine::graph_bytes_of_nodes(1683))
+        .saturating_sub(
+            crate::engine::graph_budget_counts(1) as u64
+                * crate::engine::graph_bytes_of_nodes(crate::engine::drafter_pass_graph_nodes(
+                    48, 16, 1,
+                )),
+        );
+        let one_card = one_card_working(&shape, &query(4));
+        let block = placement::kv_block_bytes(&shape, 1, 1).unwrap();
+        let rank_shape = crate::tp::rank_shapes(&placement::engine_shape(&shape).unwrap(), 4)
+            .unwrap()
+            .remove(0);
+        let rank_working = rank_shape.working_bytes(&limits);
+        let loaded = EngineLimits {
+            max_blocks: limits.max_blocks + 1,
+            ..limits
+        };
+        let rank_split = rank_shape.split_workspace_bytes(&loaded) as u64;
+        let rank_parts = rank_shape.working_parts(
+            &limits,
+            4,
+            (
+                tenta_cache::one_budget::PoolMode::Seats,
+                None,
+                crate::engine::GraphWeights::KQuant,
+            ),
+            false,
+        );
+        let rank_allocations = (rank_parts.pass_scratch.len() + rank_parts.graphs.len()) as u64;
+        assert!(rank_parts.code.is_empty() && rank_parts.exchange.is_empty());
+        for (rank, placed) in answer.iter().enumerate() {
+            assert_eq!(placed.rank as usize, rank);
+            assert_eq!(placed.layout, TensorPlacementRepr::LAYOUT_KEY_HEADS);
+            assert_eq!(placed.cached_key_heads, 1);
+            assert_eq!(
+                placed.cache_bytes_per_block * 4,
+                block.key_bytes_per_block + block.value_bytes_per_block
+            );
+            assert_eq!(placed.weight_bytes, 6_687_228_416);
+            assert_eq!(placed.exchange_bytes, 16 * rows * 5120 + 1280 + graphs);
+            assert!(placed.working_bytes < one_card.bytes);
+            // the rank's own allocations and the split workspace's one
+            assert_eq!(placed.working_allocations, rank_allocations + 1);
+            // the key-split prompt attention's workspace is charged: 256 rows, 6 query heads of 256, 3 splits of 4,096
+            // positions over the 8,192-position window and the one block the load's table row adds, 260 floats a record
+            assert_eq!(rank_split, 4 * 256 * 6 * 3 * 260);
+            // the rank's buffers and the split workspace, each allocation in whole pages (the shared model's pricing)
+            let page = placement::nvidia_charge().page;
+            assert!(placed.working_bytes >= rank_working + rank_split);
+            assert!(
+                placed.working_bytes - (rank_working + rank_split)
+                    < placed.working_allocations * page
+            );
+            assert_eq!(placed.working_bytes % page, 0);
+        }
+        let pair = tensor_placement(&shape, &query(2), None, None).unwrap();
+        tenta_device::plugin::repr::admit_tensor_placement(&query(2), 4, &pair).unwrap();
+        assert!(pair.iter().all(|rank| rank.weight_bytes == 10_560_001_024));
+    }
+
+    /// **A rank's exchange charges the graphs it records, not the most it could**: a rank records every decode count up to
+    /// its seats and the spare ones, so the graph part of the exchange follows the seats until the 64-count list is full and
+    /// is then the fixed budget; the charge never falls under the graphs the rank records beyond the one card's part that
+    /// the working set already holds. The 27B on a group of four at 1, 32, 64 and 128 seats (measured on four 3090s: with
+    /// one seat the plan held 771 MiB more than the cards, with the whole list 16 MiB).
+    /// **Mutation caught:** the graph budget charged whole at every seat count.
+    #[test]
+    fn a_ranks_exchange_charges_the_graphs_it_records() {
+        let shape = qwen38_27b();
+        let engine = placement::engine_shape(&shape).unwrap();
+        let exchange_at = |seats: u64| {
+            let query = TensorPlacementQueryRepr::new(4, (1, 1), seats, 8192, 256);
+            tensor_placement(&shape, &query, None, None).unwrap()[0].exchange_bytes
+        };
+        let limits_of = |seats: u64| {
+            placement::engine_limits_rows(
+                seats,
+                8192,
+                256,
+                placement::packed_prompt_rows(&engine, None, None, 1),
+                None,
+            )
+            .unwrap()
+        };
+        let graph = crate::engine::graph_bytes_of_nodes(1683);
+        let one_card = engine.graph_bytes();
+        let inbox = |seats: u64| {
+            exchange_at(seats)
+                - engine
+                    .recorded_graph_bytes(4, &limits_of(seats))
+                    .saturating_sub(one_card)
+        };
+        // the inbox and flags are the same at every seat count
+        assert_eq!(inbox(1), inbox(128));
+        let graphs = |seats: u64| exchange_at(seats) - inbox(seats);
+        assert_eq!(graphs(1), 0);
+        assert_eq!(graphs(32), (32 + 2) * graph - one_card);
+        assert_eq!(graphs(64), (64 + 2) * graph - one_card);
+        assert_eq!(graphs(128), graphs(64));
+        assert_eq!(graphs(128), engine.warm_graph_bytes(4) - one_card);
+        assert!(graphs(32) < graphs(64));
+    }
+
+    /// Three ranks (no whole pieces of the canonical eight), more than four (one key/value head a rank), another cache
+    /// pair and a pass past the engine's are refused, each with its reason.
+    #[test]
+    fn a_group_the_engine_does_not_run_is_refused_by_name() {
+        let shape = qwen38_27b();
+        assert!(
+            tensor_placement(&shape, &query(3), None, None)
+                .unwrap_err()
+                .contains("canonical")
+        );
+        assert!(
+            tensor_placement(&shape, &query(8), None, None)
+                .unwrap_err()
+                .contains("at most 4")
+        );
+        let fp8 = TensorPlacementQueryRepr::new(4, (3, 3), 4, 8192, 256);
+        assert!(
+            tensor_placement(&shape, &fp8, None, None)
+                .unwrap_err()
+                .contains("f16")
+        );
+        // a pass past the engine's longest is refused; 512 and 1,024 rows are passes it runs
+        let wide = TensorPlacementQueryRepr::new(4, (1, 1), 4, 8192, 2048);
+        assert!(
+            tensor_placement(&shape, &wide, None, None)
+                .unwrap_err()
+                .contains("pass")
+        );
+        let runs = TensorPlacementQueryRepr::new(4, (1, 1), 4, 8192, 1024);
+        assert!(tensor_placement(&shape, &runs, None, None).is_ok());
+    }
+
+    /// **Only ranks that hold alike are placed by topology**: the 27B's four ranks (shards of 248,320 head rows) hold
+    /// alike past rank zero, as a pair does; a rank 2 that holds a tile more of the head than rank 1, a rank 3 of
+    /// another shape, or figures of two lengths do not. **Mutation caught:** the weights left out of the comparison.
+    #[test]
+    fn only_ranks_that_hold_alike_are_placed_by_topology() {
+        let shape = placement::engine_shape(&qwen38_27b()).unwrap();
+        for ranks in [2, 4] {
+            let shapes = crate::tp::rank_shapes(&shape, ranks).unwrap();
+            let weights = crate::tp::rank_weight_bytes(&shape, ranks).unwrap();
+            assert!(ranks_alike(&shapes, &weights), "{ranks} ranks");
+        }
+        let shapes = crate::tp::rank_shapes(&shape, 4).unwrap();
+        let weights = crate::tp::rank_weight_bytes(&shape, 4).unwrap();
+        let mut more = weights.clone();
+        more[2] += 16 * u64::from(shape.hidden) / 2;
+        assert!(!ranks_alike(&shapes, &more), "a tile more of the head");
+        let mut other = shapes.clone();
+        other[3].vocabulary -= 16;
+        assert!(!ranks_alike(&other, &weights), "another shape");
+        assert!(
+            !ranks_alike(&shapes[..3], &weights),
+            "figures of two lengths"
+        );
+    }
+
+    /// **The ledger is held to the placement**: a rank that read the placement's bytes passes, one that read any
+    /// other figure (or a group of another size) is refused, naming the rank and both figures.
+    #[test]
+    fn a_rank_that_read_other_weights_than_its_placement_is_refused_by_name() {
+        let shape = placement::engine_shape(&qwen38_27b()).unwrap();
+        let expected = crate::tp::rank_weight_bytes(&shape, 4).unwrap();
+        let answered: Vec<u64> = tensor_placement(&qwen38_27b(), &query(4), None, None)
+            .unwrap()
+            .iter()
+            .map(|rank| rank.weight_bytes)
+            .collect();
+        assert_eq!(answered, expected);
+        let names: Vec<String> = (0..4).map(|rank| format!("0000:0{rank}:00.0")).collect();
+        hold_to_placement(&expected, &answered, &names).unwrap();
+        let mut short = expected.clone();
+        short[2] -= 4096;
+        let refusal = hold_to_placement(&short, &answered, &names)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("rank 2 of the tensor group (card 0000:02:00.0)"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&answered[2].to_string()), "{refusal}");
+        assert!(hold_to_placement(&expected[..2], &answered, &names).is_err());
+    }
+
+    /// The measured links cross as the peer road, measured, one a pair in the ABI's order, each rank at the host's
+    /// index: under the order 0, 3, 1, 2 the link the seal timed between ranks 1 and 2 is the host's 3 and 1.
+    #[test]
+    fn measured_links_are_the_peer_road_in_pair_order() {
+        let figures: Vec<crate::tp::MeasuredPeerLink> =
+            [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+                .into_iter()
+                .map(|(a, b)| crate::tp::MeasuredPeerLink {
+                    rank_a: a,
+                    rank_b: b,
+                    latency_ns: 9_000,
+                    bytes_per_second: 26_000_000_000,
+                })
+                .collect();
+        let links = links_of(&figures, &[0, 1, 2, 3]);
+        tenta_device::plugin::repr::admit_tensor_links(&links).unwrap();
+        assert!(
+            links
+                .iter()
+                .all(|link| link.road == TensorLinkRepr::ROAD_PEER && link.measured == 1)
+        );
+        let mut timed = figures.clone();
+        timed[3].bytes_per_second = 11_000_000_000;
+        let placed = links_of(&timed, &[0, 3, 1, 2]);
+        tenta_device::plugin::repr::admit_tensor_links(&placed).unwrap();
+        let slow: Vec<(u32, u32)> = placed
+            .iter()
+            .filter(|link| link.bytes_per_second == 11_000_000_000)
+            .map(|link| (link.rank_a, link.rank_b))
+            .collect();
+        assert_eq!(slow, [(1, 3)]);
+    }
+
+    fn bielik_7b() -> ModelShapeRepr {
+        ModelShapeRepr {
+            layers: 40,
+            hidden: 4096,
+            feed_forward: 14_336,
+            query_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            kv_elements: 1024,
+            rotary_dim: 128,
+            vocabulary: 32_128,
+            recurrence_present: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            ..qwen38_27b()
+        }
+    }
+
+    /// **A host KV store grant that holds no block past the store's spare is left untaken, and the pricing word prices no
+    /// store for it** (ADR-0069 amendment of 2026-11-25, decision 6: a grant is an offer): on the dense engine (Bielik 7B,
+    /// two blocks of its 40 layers are 5 MiB) and the hybrid (the 27B), a grant a byte under two blocks of every attention
+    /// layer is no cut at the seal and none at the word, and two blocks are one block past the pool at both.
+    /// **Mutation.** Refuse the grant at the seal, or let the store's cut take a grant of no block past its spare: this
+    /// fails.
+    #[test]
+    fn a_host_store_grant_that_holds_no_block_is_left_untaken_and_priced_as_none() {
+        let asked = (1_u64, 8_192_u64, 256_u64);
+        let card = (24_u64 << 30, (8, 6));
+        for (shape, least) in [(bielik_7b(), 5_u64 << 20), (qwen38_27b(), 2 << 20)] {
+            let engine = crate::plugin::placement::engine_shape(&shape).expect("an engine shape");
+            let limits = crate::plugin::placement::working_limits(
+                &engine,
+                asked,
+                None,
+                Some(card.0),
+                Some(card.1),
+            )
+            .expect("limits");
+            let layers = (
+                engine.attention_layers(),
+                crate::engine::pool_block_bytes_of(&engine, false),
+            );
+            assert_eq!(
+                crate::engine::streamed_store_bytes(layers.0, layers.1, 1),
+                least
+            );
+            let word = |granted| {
+                crate::plugin::placement::planned_streamed_cut(
+                    &shape, granted, asked, None, card, false, None,
+                )
+            };
+            assert_eq!(
+                store_cut_of_grant(least - 1, layers, &limits, false).expect("no refusal"),
+                None,
+                "{least}: left untaken"
+            );
+            assert_eq!(word(least - 1), None, "{least}: priced as no store");
+            let (total, cut) = store_cut_of_grant(least, layers, &limits, false)
+                .expect("no refusal")
+                .expect("a cut");
+            assert_eq!(total, limits.pool_blocks + 1);
+            assert_eq!(cut.resident_blocks, limits.pool_blocks as u64);
+            let priced = word(least).expect("a priced store");
+            assert_eq!(priced.pool_blocks - priced.resident_blocks, 1);
+        }
+    }
+}

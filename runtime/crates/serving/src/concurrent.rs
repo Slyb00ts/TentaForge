@@ -1,0 +1,4160 @@
+// =============================================================================
+// File: concurrent.rs
+// Description: More than one request at a time: the device-side slot pool, the isolation gate the
+//              seats pass, and the scheduler that decides which seated request steps next.
+// Example: let mut serving = ConcurrentServing::over(entry, &runtime)?;
+// =============================================================================
+
+//! **What this module is, in one sentence: the place where `tenta-scheduler` decides something.**
+//!
+//! Until 2026-08-26 the engine served one request. Not because a limit was set to one —
+//! `max-concurrent-requests` was a compiled `1` that printed with `status=unchecked` and that no
+//! line of code read — but because [`crate::entry::ServingEntry::serve`] ran steps 7 to 26 inside a
+//! single call, so a request occupied the entry from admission to finalization and there was no
+//! moment at which a second one could exist. `tenta-scheduler` was ten thousand lines with no edge
+//! into the binary's manifest, and `ports.rs` deferred to it by name in a comment.
+//!
+//! Four things had to be true together, and each of them is a separate piece of this file.
+//!
+//! 1. **Two flows have to be able to exist at once.** [`crate::entry::InFlightGeneration`] is the
+//!    admitted request as a value rather than as a stack frame; this module holds several.
+//! 2. **The backend has to be able to hold two sequences.** `ModelStepExecutor::decode` now takes
+//!    a [`RequestSlotId`], and `ExecutionConcurrencyCapabilities::request_slots` is the backend's
+//!    own statement of how many it has. A backend that declares one gets one seat here, and the
+//!    second request is **refused**, not squeezed in beside the first.
+//! 3. **Two requests must not be allowed to share what they must not share.** The seat gate is
+//!    `tenta_scheduler::ContinuousBatch`, which calls `tenta_security::admit_isolation`, which is
+//!    where the rule that `SingleSecurityContext` carries one `SecurityContextId` actually lives.
+//!    This module restates none of it.
+//! 4. **Something has to choose.** [`ConcurrentServing::advance`] builds one
+//!    `SchedulingCandidate` per runnable seat and calls `OnlineScheduler::grant`. Exactly one seat
+//!    takes a step per turn, and which one is the scheduler's answer — objective, fairness floor
+//!    and priority band included.
+//!
+//! ## What this module does not claim
+//!
+//! **Every seat carries the caller's own transport, since 2026-08-28.** A `CollectingTransport` was
+//! hard-coded here, which quietly made this driver unable to serve a streaming client: an event
+//! stream writes each fragment to a socket the instant the core releases it, and a collector holds
+//! them until the run ends. Two interleaving requests have two sockets, so the transport belongs to
+//! the seat and this driver does not know which kind it is.
+//!
+//! **It interleaves; it does not fuse.** One `advance` runs one step of one request. Two requests
+//! are in flight together — both admitted, both holding a slot, both with an open flow and a
+//! partial answer — and they take turns on the device, which is what continuous batching's
+//! *interleaving* half means. Running both requests' tokens through *one* kernel dispatch is the
+//! other half, and it needs a `ModelStepExecutor` method that takes a batch of slots; there is no
+//! such method and this file does not pretend there is one. `tenta_scheduler::ContinuousBatch::co_batchable`
+//! answers which seats *could* be fused, and [`ConcurrentServing::co_batchable`] carries the answer
+//! out, so the day a backend offers a batched dispatch the grouping is already decided.
+//!
+//! **The flow's own slot registry is not this one, and that is a defect one floor up.**
+//! `tenta_request_runtime::FlowSetup` takes a `SlotRegistry` **by value** and `SlotRegistry` is not
+//! `Clone`, so every `RequestFlow` owns a whole registry and two flows cannot share a slot range.
+//! The registry here is the *device sequence pool*: it is what grants slot 1 to the second request
+//! and what proves the bytes were overwritten before slot 1 is handed to a third. Making the flow
+//! take a `RequestSlotLease` instead of a registry would collapse the two into one, and it is the
+//! next thing to do rather than something this file has done.
+
+use crate::auth::AuthenticationGate;
+use crate::entry::{InFlightGeneration, ServingAnswer, ServingEntry, StepProgress};
+use crate::error::{ServingRefusal, ServingResult};
+use crate::execute::BatchedStep;
+use crate::measure::EmissionTimeline;
+use crate::ports::{ChunkRoom, FlowRuntime, InstalledPorts, SwapIn};
+use crate::request::{ServiceClass, ServingRequest, ServingTrace};
+use std::collections::BTreeSet;
+use std::time::Instant;
+use tenta_core_types::{ContentHash, DeviceId, PlanEpoch, RequestId, SchemaId, SecureClock};
+use tenta_device::isolation::ExecutionIsolationMode;
+use tenta_device::state::{StateEncodingPhase, StateLayoutClass};
+use tenta_executor::batch::{
+    BatchIndex, BatchIndexBinding, BatchIndexEntry, OccupiedBatchIndexEntry, RequestSlotIndex,
+    VacantBatchIndexEntry, ZeroedSlotBinding,
+};
+use tenta_executor::identity::OperationAttemptId;
+use tenta_executor::mutation::BatchMutationProtocol;
+use tenta_executor::recovery::OperationIdempotencyKey;
+use tenta_executor::slot::{RequestSlotId, RequestSlotLease, SlotRegistry};
+use tenta_ir::RegionId;
+use tenta_memory::EventId;
+use tenta_plan::CostUnits;
+use tenta_quant::element::{ElementType, FloatType};
+use tenta_quant::registry::{
+    RegisteredSemanticId, SemanticName, SemanticNamespace, SemanticVersion,
+};
+use tenta_request_runtime::dispatch::OutputTransport;
+use tenta_scheduler::batch::{BatchMember, ContinuousBatch, WorkPhase};
+use tenta_scheduler::cost::LoadShare;
+use tenta_scheduler::fairness::{FairnessLedger, FairnessPolicy};
+use tenta_scheduler::grouping::{GroupingKey, GroupingKeyDraft, StateSemanticsKey};
+use tenta_scheduler::objective::{
+    ObjectiveDimension, ObjectiveFunction, ObjectiveWeights, ObjectiveWeightsVersion, PartialMerits,
+};
+use tenta_scheduler::reservation::{BudgetLedger, BudgetRequest};
+use tenta_scheduler::scheduler::{
+    DeviceInstance, OnlineScheduler, SchedulingCandidate, SchedulingContext,
+};
+use tenta_scheduler::work::{LatencyClass, PlacementConstraints, Priority, WorkId, WorkItem};
+use tenta_security::{
+    AdmissionRequest, AdmissionSubject, AuditSink, AuthorizedOperationKind, CrossTenantBatching,
+    SecurityContext,
+};
+use tenta_state::StateKind;
+
+/// The one device this composition addresses.
+///
+/// A single instance because the AMD MVP is one card, and a list the caller could pass would be a
+/// placement decision taken outside the scheduler. When there are two cards this becomes an
+/// argument; inventing the plural before the second card exists would be a contract nothing tests.
+const SOLE_DEVICE: u64 = 1;
+
+/// How much free memory the sole device is reported to have.
+///
+/// `SchedulingContext::bind` refuses a candidate whose memory reservation exceeds it, and that
+/// refusal is a `HardConstraint` rather than a weight — which is the behaviour under test in
+/// `a_seat_whose_memory_the_device_cannot_hold_is_not_granted`. The number is the pool this
+/// serving composition declares, not a reading of the card: reading a card is
+/// `tenta-backend-amd`'s and there is no port for it here yet.
+const DECLARED_FREE_MEMORY: u64 = 1 << 34;
+
+/// **A seat refused, and the transport it was handed** ([`ConcurrentServing::seat_or_hand_back`]),
+/// so a request refused for room it may get later can wait on the same connection.
+pub struct SeatRefused {
+    /// Why the request was not seated.
+    pub refusal: ServingRefusal,
+    /// The transport the request's output would have gone to, unused.
+    pub transport: Box<dyn OutputTransport>,
+}
+
+/// **A request admitted up to its seat** ([`ConcurrentServing::admit_to_a_seat`]): everything a
+/// [`Seat`] holds but the transport, which the caller keeps until the seat is taken.
+struct AdmittedSeat<R: FlowRuntime> {
+    identifier: RequestId,
+    work: WorkItem,
+    lease: RequestSlotLease,
+    flight: InFlightGeneration<R>,
+    context: SecurityContext,
+    prompt: Vec<u32>,
+    reasoning_open: bool,
+    tool_schemas: crate::tool_calls::ToolSchemas,
+}
+
+/// One seated request: its slot, its lease, its flow and everything the scheduler scores it on.
+///
+/// Not `Clone`, and it holds the [`WorkItem`] by value. `WorkItem` owns an `AdmissionBinding`,
+/// which `TF-P02-018` made linear precisely so that two copies of one admission cannot exist —
+/// a seat that could be cloned would be a second request spending one token.
+struct Seat<R: FlowRuntime> {
+    work: WorkItem,
+    lease: RequestSlotLease,
+    flight: InFlightGeneration<R>,
+    timeline: EmissionTimeline,
+    /// **Where this seat's fragments go, and it is the caller's.**
+    ///
+    /// A `CollectingTransport` stood here until 2026-08-28, which made this driver unable to serve a
+    /// streaming client: an event stream writes each fragment to a socket at the instant the core
+    /// releases it, and a collector holds them until the run ends. Two requests interleaving on one
+    /// composition have two sockets, so the transport has to belong to the seat rather than to the
+    /// driver, and the driver must not know which kind it is.
+    ///
+    /// Boxed rather than borrowed because a seat outlives the call that created it: the caller hands
+    /// the transport over at [`ConcurrentServing::seat`] and the driver drops it when the seat
+    /// closes. Nothing has to be handed back — [`ServingAnswer::text`] is computed from the flow's
+    /// own committed output, not from the transport, so a caller that wanted the whole answer never
+    /// needed the collector for it.
+    transport: Box<dyn OutputTransport>,
+    /// The security context this seat was admitted under, kept beside the flow because
+    /// `SchedulingCandidate::for_work` and `ContinuousBatch` both read it and neither can borrow it
+    /// out of the work item's admission token.
+    context: SecurityContext,
+    /// How many turns the scheduler has granted this seat. Diagnostic, and the thing an
+    /// interleaving assertion reads.
+    granted_turns: usize,
+    /// The prompt this seat prefilled, kept for the residency record it will leave behind.
+    ///
+    /// `ADR-0009`: what a seat's region holds when a request finishes is that request's prompt
+    /// followed by the tokens it generated, and the answer carries only the second half. The first
+    /// half is here because this is the one place that holds it for the life of the seat — the
+    /// flight moves into `finish_generation`, and reading it back out afterwards would be reading
+    /// from a value that is gone.
+    prompt: Vec<u32>,
+    /// **The reasoning split of this seat's answer.** Without it the concurrent driver, which is the
+    /// road `tenta serve` takes, delivered a thinking model's thinking and reply as one field
+    /// (found live on 2026-10-20: the single-request `generate` split, this driver did not).
+    split: Option<crate::transport::SplitState>,
+    /// Whether the rendered prompt left the declared reasoning span open; the final division of the
+    /// whole answer needs it again.
+    reasoning_open: bool,
+    /// The functions the request declared, for finding calls in the finished answer.
+    tool_schemas: crate::tool_calls::ToolSchemas,
+    /// **How many prefill slices went to seats seated after this one since it last had one**, while
+    /// its prompt is still being written: the starvation guard of
+    /// [`ConcurrentServing::prefill_choice`].
+    prefill_passed_over: usize,
+    /// **When this seat was swapped out to host memory, while it is** (ADR-0055): its flow is open
+    /// and its turn waits for [`ConcurrentServing::advance`] to bring it back.
+    swapped_at: Option<Instant>,
+    /// **While this seat's step waits after the backend refused it with no effect** ([`StepBusy`]).
+    step_busy: Option<StepBusy>,
+    /// **When this seat last committed a step or a prompt chunk** (its seating before any): a seat that committed
+    /// within [`LONE_BUSY_PATIENCE`] is live for another seat's wait, whatever it waits on at that instant.
+    progressed: Instant,
+    /// **Since when this seat is held at the boundary for another model's give** (the idle-before-live order): its
+    /// top-up is short past its margin and another model of the device gave room for it that is still on its way, so
+    /// no live request is swapped out for it meanwhile ([`ConcurrentServing::keep_promises`]). It takes no turn while
+    /// held; the next boundary asks its top-up again.
+    room_wait: Option<Instant>,
+    /// **A hold of this seat ran out its patience in this phase** (`Some(prefilling)`: whether the seat was writing its
+    /// prompt): no further hold is made in that phase (the review of 686098155, its M1: a hold renewed by every give had
+    /// no bound), and the live give is made as before. A top-up that succeeds clears it.
+    room_wait_spent: Option<bool>,
+}
+
+/// **The least and the most a decoding seat whose step the backend refused with no effect waits before it is asked
+/// again** (an ordinary `BUSY`, ADR-0023): doubled from the least at each refusal, so the room roads of the boundaries
+/// between run before it is.
+const STEP_BUSY_RETRY_LEAST: std::time::Duration = std::time::Duration::from_millis(10);
+const STEP_BUSY_RETRY_MOST: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// **How long a seat waits on a `BUSY` that nothing the host knows of can lift** (the 3090's two-model cell of
+/// 2026-11-19: one seated request, its step refused for the pool's room, told to wait for a request in flight when none
+/// was, and the round's idle handler answered it `500`): no other request seated on its model, no swap made, and the
+/// runtime answering that no room may come ([`FlowRuntime::room_for_a_busy_step`]). Two seconds, the room moves' own
+/// patience: long enough for a refusal that was not about room to clear at its retries, and far under the drain's hard
+/// bound, which stays the limit of a wait something may still lift. Past it the seat ends as at that bound, by name.
+pub const LONE_BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// **What a driver still has to do for its seats when a turn stepped nothing** ([`ConcurrentServing::idle_business`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleBusiness {
+    /// Nothing: no seat of this driver can produce an outcome any more.
+    Nothing,
+    /// A turn taken now does something: a seat's flow has ended and its answer is closed at the next turn.
+    Again,
+    /// A seat waits and is asked again at this time: its retry after a `BUSY` that moved nothing, or its return from
+    /// the swap store.
+    Until(Instant),
+}
+
+/// **A decoding seat waiting after its step was refused with no effect**: since when, when it is asked again, and the wait
+/// that put it there.
+#[derive(Clone, Copy, Debug)]
+struct StepBusy {
+    since: Instant,
+    retry_at: Instant,
+    wait: std::time::Duration,
+    /// **Whether the room road said this wait can still be lifted** when the seat was last refused (anything but
+    /// [`crate::ports::BusyRoom::Nothing`]: a refusal not for room, or room on its way): such a seat is still a drain
+    /// for another seat's wait, though it commits nothing while it waits, for as long as it keeps asking (its retry
+    /// not overdue by the patience; a seat swapped out is asked nothing). Another seat beside it then waits to its
+    /// own hard bound at most, as it does beside a seat that commits.
+    liftable: bool,
+}
+
+impl<R: FlowRuntime> Seat<R> {
+    /// Whether this seat may take a decode turn: its flow still generates, **its whole prompt is
+    /// written** and it is not swapped out. A seat whose prompt is part-way through its slices is
+    /// neither a candidate nor a row of a batched pass, and it is not finished either.
+    fn ready(&self) -> bool {
+        self.flight.is_generating()
+            && self.flight.prefill_remaining() == 0
+            && self.swapped_at.is_none()
+            && !self.waits_busy()
+            && self.room_wait.is_none()
+    }
+
+    /// **Whether this seat waits after a step or chunk its backend refused with no effect** ([`StepBusy`]), its retry
+    /// not yet due.
+    fn waits_busy(&self) -> bool {
+        self.step_busy
+            .is_some_and(|busy| Instant::now() < busy.retry_at)
+    }
+
+    /// Whether this seat's next turn commits its **first** token: it may take a decode turn, it has
+    /// committed nothing, and its next step asks the device for nothing (the token is the prompt's
+    /// deciding row's, already answered by its last prefill chunk).
+    fn awaits_first_token(&self) -> bool {
+        self.ready()
+            && self.flight.committed_tokens() == 0
+            && self.flight.pending_decode().is_none()
+    }
+
+    /// Whether this seat holds blocks of the pool now, or will as its prompt is written: it is in
+    /// flight and not swapped out.
+    fn holds_blocks(&self) -> bool {
+        self.flight.is_generating() && self.swapped_at.is_none()
+    }
+}
+
+/// **How many requests the driver swapped out and brought back** (ADR-0055), and how many it had
+/// to end by the capacity stop instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreemptionCounts {
+    /// Requests swapped out at a committed safe point.
+    pub preempted: u64,
+    /// Requests brought back and resumed.
+    pub resumed: u64,
+    /// Requests ended `length` with the capacity stop because no request could be swapped out, or
+    /// a swapped one could not come back.
+    pub capacity_stops: u64,
+    /// The longest a request waited swapped out, in milliseconds.
+    pub longest_wait_ms: u64,
+}
+
+/// **How many slices a seat still prefilling may be passed over before it goes first.** A slice
+/// goes first to the seat with the fewest prompt tokens left, so a stream of later, shorter
+/// prompts could hold a long one back for ever; a seat that slices passed over this many times for
+/// later seats takes the next one first, so a long prompt is written in at least one slice in
+/// `PREFILL_STARVATION_SLICES + 1`. Since seating writes nothing (phase 2) every slice is counted.
+pub const PREFILL_STARVATION_SLICES: usize = 3;
+
+/// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
+/// one of a backend's [`BackendRules`].
+pub use tenta_schedule::planner::{BackendRules, DRAFTER_VERIFY_TABLE, MixedRounds};
+
+/// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixedRoundCounts {
+    /// Rounds whose first prefill call carried decode rows.
+    pub rounds: u64,
+    /// Decode rows that rode those calls.
+    pub rows: u64,
+    /// Prompt chunks those rounds wrote, in the mixed call and the calls after it.
+    pub chunks: u64,
+    /// `prefill_rows` calls those rounds made, the mixed one included.
+    pub calls: u64,
+    /// Boundaries with decode rows and a prompt to write that ran today's round instead, all
+    /// reasons together; each reason is counted below as well.
+    pub declined: u64,
+    /// ... because a seat drafted (no verify run rides).
+    pub declined_drafts: u64,
+    /// ... because the decode rows and one prompt chunk are more chunks than one call carries.
+    pub declined_rows: u64,
+    /// ... because the head of the order's chunk and the decode rows do not fit one pass.
+    pub declined_narrow: u64,
+    /// ... because the executor prepared nothing for the call (a refusal, nothing moved).
+    pub declined_refused: u64,
+}
+
+impl MixedRoundCounts {
+    fn decline(&mut self, reason: fn(&mut Self) -> &mut u64) {
+        self.declined = self.declined.saturating_add(1);
+        let counter = reason(self);
+        *counter = counter.saturating_add(1);
+    }
+}
+
+/// **One packed prefill slice in progress**: its budget, when it started, what its calls cost, the
+/// seats it wrote and the last of them (`ConcurrentServing::run_packed_slice`).
+struct PackedSlice {
+    hold: tenta_schedule::planner::Slice,
+    price: tenta_schedule::planner::ObservedCost,
+    written: Vec<RequestSlotId>,
+    last: Option<Turn>,
+    calls: usize,
+    chunks: usize,
+}
+
+impl PackedSlice {
+    fn open(budget: std::time::Duration, started: Instant) -> Self {
+        Self {
+            hold: tenta_schedule::planner::Slice::open(budget, started),
+            price: tenta_schedule::planner::ObservedCost::default(),
+            written: Vec::new(),
+            last: None,
+            calls: 0,
+            chunks: 0,
+        }
+    }
+}
+
+/// **Now, by the clock the slice is timed by**: the runtime's device clock where it keeps one (a test fixture's virtual
+/// time), else the wall clock.
+fn slice_now<R: FlowRuntime>(runtime: &R) -> Instant {
+    runtime.slice_clock().unwrap_or_else(Instant::now)
+}
+
+/// **A mixed round's first call**: its prompt chunks, then its riding decode rows with their marks.
+type MixedCall = (
+    Vec<(RequestSlotId, crate::execute::PrefillChunk)>,
+    Vec<crate::execute::MixedStep>,
+);
+
+/// What a packed slice does after one of its calls.
+enum SliceStep {
+    /// A seat of the call was refused and abandoned: the turn names it.
+    Failed(Turn),
+    /// The slice is over.
+    Stop,
+    /// The next call, carrying this seat's prompt first where one is named.
+    Carry(Option<RequestSlotId>),
+}
+
+/// **The seats a swap is asked of, in the order it asks them** (ADR-0055): the decoding seats
+/// (`ready`, in admission order) at `from` or after it, the most recently admitted first.
+///
+/// (A seat held at the boundary for another model's give, `Seat::room_wait`, is not ready, so it is never a victim
+/// while it is held: its blocks stay with it until its hold ends, by the room landing or by its patience.)
+pub(crate) fn victim_order(ready: &[bool], from: usize) -> Vec<usize> {
+    (from..ready.len())
+        .rev()
+        .filter(|index| ready.get(*index).copied().unwrap_or(false))
+        .collect()
+}
+
+/// What [`ConcurrentServing::swap_out_youngest`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preempted {
+    /// The seat at this index was swapped out.
+    Out(usize),
+    /// The seat at this index refused its swap and was abandoned (it is no longer seated).
+    Abandoned(usize),
+    /// No seat could be swapped out.
+    Nobody,
+}
+
+/// One seated request's counters ([`ConcurrentServing::seat_progress`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatProgress {
+    pub request: RequestId,
+    /// The seat this request runs on, which names its blocks.
+    pub slot: RequestSlotId,
+    /// The prompt as admitted, in tokens.
+    pub prompt_tokens: u64,
+    /// The tokens committed so far.
+    pub generated_tokens: u64,
+    /// The most tokens it may generate.
+    pub max_tokens: u64,
+    /// Whether its prompt is still being written, slice by slice.
+    pub prefilling: bool,
+    /// Whether it is swapped out to host memory, waiting for blocks (ADR-0055).
+    pub swapped: bool,
+}
+
+/// What one turn of [`ConcurrentServing::advance`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// The scheduler granted this request the turn and it committed a token.
+    Stepped {
+        request: RequestId,
+        slot: RequestSlotId,
+    },
+    /// The scheduler granted this request the turn and its run ended on it. Its answer is now
+    /// available from [`ConcurrentServing::take_answers`] and its slot has been released.
+    Finished {
+        request: RequestId,
+        slot: RequestSlotId,
+    },
+    /// The scheduler granted this request the turn and **its step refused** — or its run ended and
+    /// **its close refused**, which the live re-check at finalization can.
+    ///
+    /// The seat is gone and its slot has been released through the same lifecycle a finished seat's
+    /// is, but no answer was produced: a run that stopped part-way is not an answer, and
+    /// `finish_generation` is not called for one. The refusal itself is in
+    /// [`ConcurrentServing::take_failures`], paired with the request it belongs to.
+    ///
+    /// **This variant exists because a driver holding several seats cannot answer with `Err`.** A
+    /// refusal that came back out of `advance` said only *that* a step failed; with one seat in
+    /// flight the caller knew whose it was, and with two it would have had to guess — and the guess
+    /// would have written one client's failure onto another client's socket.
+    Failed {
+        request: RequestId,
+        slot: RequestSlotId,
+    },
+    /// **No seat could step, and this one's prompt took a prefill slice** (the last seat the slice
+    /// wrote). Its prompt is not yet all written: a seat whose prompt the slice finished steps in
+    /// the same turn, and the turn names that step.
+    Prefilled {
+        request: RequestId,
+        slot: RequestSlotId,
+    },
+    /// Nothing was seated that could take a turn.
+    Idle,
+}
+
+impl Turn {
+    /// Which request took the turn, where one did.
+    #[must_use]
+    pub const fn request(self) -> Option<RequestId> {
+        match self {
+            Self::Stepped { request, .. }
+            | Self::Finished { request, .. }
+            | Self::Failed { request, .. }
+            | Self::Prefilled { request, .. } => Some(request),
+            Self::Idle => None,
+        }
+    }
+
+    /// Which slot the turn ran on, where one did.
+    #[must_use]
+    pub const fn slot(self) -> Option<RequestSlotId> {
+        match self {
+            Self::Stepped { slot, .. }
+            | Self::Finished { slot, .. }
+            | Self::Failed { slot, .. }
+            | Self::Prefilled { slot, .. } => Some(slot),
+            Self::Idle => None,
+        }
+    }
+}
+
+/// Several requests in flight at once, over one backend, with `tenta-scheduler` choosing between
+/// them.
+pub struct ConcurrentServing<R: FlowRuntime> {
+    entry: ServingEntry,
+    scheduler: OnlineScheduler,
+    batch: Option<ContinuousBatch>,
+    /// The device sequence pool. Its capacity is the backend's declared `request_slots` upper
+    /// bound, never a constant.
+    slots: SlotRegistry,
+    seated: Vec<Seat<R>>,
+    finished: Vec<ServingAnswer>,
+    /// The requests whose step refused, with the refusal each one refused with.
+    ///
+    /// The mirror of `finished`, and separate from it for the reason that variant is separate: a
+    /// failed run has no answer, so it cannot be carried in a list of answers, and a caller that
+    /// writes answers to sockets has to be able to tell the two apart without inspecting one.
+    failures: Vec<(RequestId, ServingRefusal)>,
+    /// The isolation mode the backend declared, kept so a refusal can name it.
+    isolation: ExecutionIsolationMode,
+    seats: u32,
+    /// **Whether the backend hands seats out on demand** (ABI 41 group 38, ADR-0067), read once
+    /// from the runtime. `false` is the fixed model: every id below `seats` was provisioned at load.
+    dynamic: bool,
+    /// **The seat ids the backend has handed out and not taken back**, seated or idle. Always empty
+    /// in the fixed model.
+    acquired: BTreeSet<u32>,
+    /// **The acquired seats an encoder group borrows** (ADR-0067): an encode word runs on a seat that
+    /// holds no positions before or after it, so the seat keeps nothing worth giving back and stays
+    /// acquired between groups. Without this a burst of encoder requests acquired and retired its
+    /// seats every round and ran one request to a pass (the lent list held the one idle seat).
+    /// [`Self::retire_cold_seats`] leaves these alone.
+    encoder_kept: BTreeSet<u32>,
+    /// The free seats the last `get_seat_supply` counted that no acquire has spent yet.
+    supply_credit: u64,
+    next_work: u64,
+    next_attempt: u64,
+    /// Regions the plan has published. One, because one plan variant is what
+    /// `FlowRuntime::plan_variants` offers on this path.
+    published_regions: BTreeSet<RegionId>,
+    settled_events: BTreeSet<EventId>,
+    instances: Vec<DeviceInstance>,
+    /// **The seats of the last batched pass — decode or verify — that have not taken their turn
+    /// yet, and those that have** (TF-P02-021 phase 2). While the pass has unclaimed rows, a seat
+    /// that already took its turn is not granted another, so every row of the pass is claimed
+    /// before the next pass forms; the scheduler still chooses among the rest of the pass, and a
+    /// seat outside it waits for the next one. Without it a seat that commits several tokens a turn falls behind on
+    /// fairness, and its prepared rows wait while the others step alone.
+    round_waiting: Vec<RequestSlotId>,
+    round_stepped: Vec<RequestSlotId>,
+    /// **When a refused batched decode offer may be sent again, and the wait that set it**
+    /// ([`Self::offer_batched_decode`]): a refused offer is spaced as a refused step is.
+    offer_refused: std::cell::RefCell<Option<(Instant, std::time::Duration, Vec<RequestSlotId>)>>,
+    /// How long one prefill slice runs at most ([`tenta_schedule::planner::HOLD`]).
+    prefill_slice: std::time::Duration,
+    /// [`LONE_BUSY_PATIENCE`], or a test's.
+    lone_busy_patience: std::time::Duration,
+    /// **The backend's pass rules** ([`Self::set_rules`]): the rows one batched prefill call may carry (at most one
+    /// chunk's width when zero or smaller) and the mixed-round declaration (`None`, the default, keeps today's round
+    /// exactly), which the planner composes each call's word by.
+    rules: BackendRules,
+    /// **Whether every prompt call prints its stated cost against what it took** ([`Self::set_pass_cost_lines`],
+    /// `--diagnostics pass-cost`): off by default, and nothing prints where the backend states no row.
+    pass_cost_lines: bool,
+    /// What preemption by swap has done so far ([`Self::preemption_counts`]).
+    preemption: PreemptionCounts,
+    /// How many times a seat was held at the boundary for another model's give ([`Self::room_waits`]).
+    room_waits: u64,
+    /// What mixed rounds did so far ([`Self::mixed_round_counts`]).
+    mixed_counts: MixedRoundCounts,
+    /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
+    /// form the round that follows, so the next round boundary — where a seat may be swapped out —
+    /// comes only once each has taken the row its device already computed.
+    mixed_riding: Vec<RequestSlotId>,
+}
+
+impl<R: FlowRuntime> ConcurrentServing<R> {
+    /// How many bytes one device slot's zeroization covers.
+    ///
+    /// The same figure `ExecutorFlowRuntime` uses for the flow's own registry, because it is the
+    /// same slot seen from the other side. It is a *witness* size, not a cache size: what the
+    /// registry overwrites and hashes is the buffer it owns, and a device's key and value cache is
+    /// released by the backend that allocated it.
+    const SLOT_BYTES: usize = 4096;
+
+    /// Builds the concurrent driver over an entry and the runtime whose backend will serve it.
+    ///
+    /// **The seat count comes off the backend and nothing else.** A runtime that declares nothing
+    /// is refused here rather than given one seat by default: an unstated capability is not a
+    /// capability, and the whole point of this round is that the number of requests this engine
+    /// serves is a fact somebody stated and not a literal somebody typed.
+    pub fn over(entry: ServingEntry, runtime: &R) -> ServingResult<Self> {
+        let declarations =
+            runtime
+                .declarations()
+                .ok_or(ServingRefusal::ConcurrencyNotDeclared {
+                    admitted: 0,
+                    asked: 1,
+                })?;
+        let defects = declarations.concurrency.inconsistencies();
+        if !defects.is_empty() {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "the concurrency declaration",
+                reason: defects
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        let seats = *declarations.concurrency.request_slots.end();
+        let slots = SlotRegistry::new(seats, Self::SLOT_BYTES).map_err(|error| {
+            ServingRefusal::ExecutorRefused {
+                subject: "the device slot pool",
+                reason: format!("{error}"),
+            }
+        })?;
+        // **A second seat needs an active mask, and this is where that is checked.**
+        //
+        // Requests arrive at different times, so putting a second one beside a first is a change to
+        // a running batch's composition — `BatchMutationKind::Join` — and
+        // `BatchMutationProtocol::admits` reads that off `BatchMutationCapabilities::active_mask`.
+        // A backend that declares two seats and no active mask can only run two sequences that
+        // *started together*, which is what `Session::serve_batch` does and why it insists every
+        // prompt in the batch is the same length. That is a batch API, not a serving path, so the
+        // pair is refused here rather than discovered on the second request.
+        let protocol = BatchMutationProtocol::new(declarations.batch_mutation.clone());
+        if seats > 1 && !protocol.admits(tenta_executor::mutation::BatchMutationKind::Join) {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "the concurrency declaration",
+                reason: format!(
+                    "declares room for {seats} requests and no active mask, so a second request                      could never join a batch that is already running"
+                ),
+            });
+        }
+        // No batch below two seats, and that is a statement rather than an optimisation. A batch is
+        // a thing whose *composition* can change; one request is not a composition, the grouping
+        // predicate has nothing to compare it with, and the isolation question — may these two sit
+        // together? — has no second party. A `ContinuousBatch` of cardinality one would answer
+        // every question vacuously and look like a check.
+        //
+        // Cross-tenant batching is `Absent` and it is not an oversight either. `CLAUDE.md` requires
+        // a capability *and* a policy; the capability is the backend's `cross_tenant_batching` and
+        // the policy is a deployment's, and no policy source is installed here. Declaring it from
+        // the capability alone would be the serving core writing the policy it is supposed to be
+        // asking.
+        let batch = if seats > 1 {
+            Some(
+                ContinuousBatch::open(
+                    declarations.isolation,
+                    protocol,
+                    CrossTenantBatching::Absent,
+                    seats,
+                )
+                .map_err(|error| ServingRefusal::SchedulerRefused {
+                    subject: "the continuous batch",
+                    reason: format!("{error:?}"),
+                })?,
+            )
+        } else {
+            None
+        };
+        let fairness = FairnessLedger::under(fairness_policy(&entry)?);
+        Ok(Self {
+            entry,
+            scheduler: OnlineScheduler::new(ObjectiveFunction::new(default_weights()?), fairness),
+            batch,
+            slots,
+            seated: Vec::new(),
+            round_waiting: Vec::new(),
+            round_stepped: Vec::new(),
+            offer_refused: std::cell::RefCell::new(None),
+            prefill_slice: tenta_schedule::planner::HOLD,
+            lone_busy_patience: LONE_BUSY_PATIENCE,
+            rules: BackendRules::UNBATCHED,
+            pass_cost_lines: false,
+            preemption: PreemptionCounts::default(),
+            room_waits: 0,
+            mixed_counts: MixedRoundCounts::default(),
+            mixed_riding: Vec::new(),
+            finished: Vec::new(),
+            failures: Vec::new(),
+            isolation: declarations.isolation.mode,
+            seats,
+            dynamic: runtime.dynamic_seats(),
+            acquired: runtime
+                .held_seats()
+                .into_iter()
+                .map(RequestSlotId::get)
+                .collect(),
+            encoder_kept: BTreeSet::new(),
+            supply_credit: 0,
+            next_work: 1,
+            next_attempt: 1,
+            published_regions: BTreeSet::from([RegionId::new(0)]),
+            settled_events: BTreeSet::new(),
+            instances: vec![DeviceInstance::with_free_memory(
+                device_identity()?,
+                DECLARED_FREE_MEMORY,
+            )],
+        })
+    }
+
+    /// **Prefill slices of at most `slice`** from now on, in place of [`tenta_schedule::planner::HOLD`]. A zero
+    /// slice runs exactly one chunk per slice, which is how a test pins the interleaving.
+    pub const fn set_prefill_slice(&mut self, slice: std::time::Duration) {
+        self.prefill_slice = slice;
+    }
+
+    /// [`LONE_BUSY_PATIENCE`] from now on, for a test of the wait nothing can lift.
+    pub const fn set_lone_busy_patience(&mut self, patience: std::time::Duration) {
+        self.lone_busy_patience = patience;
+    }
+
+    /// **What this driver still has to do for its seats when a turn stepped nothing** (the review of c7cb7cf4b: the
+    /// round took an idle turn with no `BUSY` retry due for a dead model, and two live states look exactly so): a seat
+    /// whose flow has ended is closed and answered at the next turn ([`IdleBusiness::Again`], a seat the capacity stop
+    /// just ended among them); a seat swapped out waits to come back and a seat refused with no effect for its retry
+    /// ([`IdleBusiness::Until`], the earliest); only a driver with none of these has nothing left
+    /// ([`IdleBusiness::Nothing`]).
+    #[must_use]
+    pub fn idle_business(&self) -> IdleBusiness {
+        if self.seated.iter().any(|seat| !seat.flight.is_generating()) {
+            return IdleBusiness::Again;
+        }
+        let now = Instant::now();
+        let waits = self.seated.iter().filter_map(|seat| {
+            match (seat.step_busy, seat.swapped_at) {
+                (Some(busy), _) => Some(busy.retry_at),
+                // asked to come back at every boundary: looked at again after the least wait; a seat held for another
+                // model's give the same
+                (None, Some(_)) => Some(now + STEP_BUSY_RETRY_LEAST),
+                (None, None) => seat.room_wait.map(|_| now + STEP_BUSY_RETRY_LEAST),
+            }
+        });
+        waits
+            .min()
+            .map_or(IdleBusiness::Nothing, IdleBusiness::Until)
+    }
+
+    /// **Ends a seated request the caller can no longer serve** (the serve round's request whose driver can produce
+    /// no outcome for it): its seat is closed and released, its promise, blocks and records given back, exactly as a
+    /// refused step's are ([`Self::abandon_seat`]). **The caller answers it**: the refusal is not left in
+    /// [`Self::take_failures`]. `false` for a request this driver does not hold.
+    pub fn abandon(
+        &mut self,
+        request: RequestId,
+        refusal: ServingRefusal,
+        runtime: &R,
+    ) -> ServingResult<bool> {
+        let Some(index) = self
+            .seated
+            .iter()
+            .position(|seat| seat.flight.request() == request)
+        else {
+            return Ok(false);
+        };
+        self.abandon_seat(index, request, refusal, runtime)?;
+        self.failures.retain(|(gone, _)| *gone != request);
+        Ok(true)
+    }
+
+    /// **The backend's pass rules from now on** (ADR-0069 step 6, slice S6-1a: one row built by `tenta`'s
+    /// `backend::pass_rules`), of which the driver reads two facts:
+    /// - **batched prefill calls of up to `prefill_call_rows` rows**: the chunks of several seats, each of its prompt's
+    ///   own pinned width, ride in one call while their widths add up to it (a backend bound by the weights it streams
+    ///   reads them once for all of them); zero, or less than a chunk, keeps one chunk's width a call;
+    /// - **mixed rounds, or none** (TF-P02-128): `Some` only for a backend declared to answer a one-token prefill
+    ///   chunk with its decode step's bits ([`MixedRounds`]); `None`, the default, keeps today's round exactly.
+    pub const fn set_rules(&mut self, rules: &BackendRules) {
+        self.rules = *rules;
+    }
+
+    /// **Whether every prompt call prints its stated cost against what it took from now on** (ADR-0069 step 6, slice
+    /// S6-1d, the coordinator's D4: the observed cost stays the check beside a stated row): one `tenta serve pass_cost`
+    /// line a call ([`pass_cost_line`]), only where the backend states a row ([`BackendRules::pass_cost`]).
+    pub const fn set_pass_cost_lines(&mut self, on: bool) {
+        self.pass_cost_lines = on;
+    }
+
+    /// **What mixed rounds did so far** (TF-P02-128), for the per-round report line.
+    #[must_use]
+    pub const fn mixed_round_counts(&self) -> MixedRoundCounts {
+        self.mixed_counts
+    }
+
+    /// Whether rounds mix ([`Self::set_rules`]).
+    #[must_use]
+    pub const fn mixed_rounds(&self) -> Option<MixedRounds> {
+        self.rules.mixed
+    }
+
+    /// Each seat's starvation count, in seating order, for a test of the guard's arithmetic.
+    #[cfg(test)]
+    pub(crate) fn prefill_passed_over(&self) -> Vec<usize> {
+        self.seated
+            .iter()
+            .map(|seat| seat.prefill_passed_over)
+            .collect()
+    }
+
+    /// How many requests the backend declared it can hold at once.
+    #[must_use]
+    pub const fn seats(&self) -> u32 {
+        self.seats
+    }
+
+    /// Whether the backend hands seats out on demand (ABI 41 group 38) and this driver takes and
+    /// gives them back; `false` is the fixed model.
+    #[must_use]
+    pub const fn hands_seats_out(&self) -> bool {
+        self.dynamic
+    }
+
+    /// How many seats the backend has handed out and not taken back, seated or idle.
+    #[must_use]
+    pub fn acquired_seats(&self) -> usize {
+        self.acquired.len()
+    }
+
+    /// How many requests are in flight right now, swapped-out ones included.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.seated.len()
+    }
+
+    /// How many of the requests in flight are swapped out now (ADR-0055).
+    #[must_use]
+    pub fn swapped_out(&self) -> usize {
+        self.seated
+            .iter()
+            .filter(|seat| seat.swapped_at.is_some())
+            .count()
+    }
+
+    /// **What preemption by swap has done so far** (ADR-0055).
+    #[must_use]
+    pub const fn preemption_counts(&self) -> PreemptionCounts {
+        self.preemption
+    }
+
+    /// **How many holds were made for another model's give** (the idle-before-live order, one a `room_wait` line): a seat
+    /// whose top-up was short past its margin waited at the boundary for a give named for its model's want instead of a
+    /// live request being swapped out.
+    #[must_use]
+    pub const fn room_waits(&self) -> u64 {
+        self.room_waits
+    }
+
+    /// The security contexts of the requests in flight right now.
+    ///
+    /// What the isolation gate admitted, read back. Under `SingleSecurityContext` every entry of
+    /// this list is the same identifier and `two_contexts_cannot_share_a_single_context_backend`
+    /// is what says so; under `PerSlot` they may differ, and then the four guarantees are what
+    /// `tenta_security::admit_isolation` checked before any of them was seated.
+    #[must_use]
+    pub fn in_flight_contexts(&self) -> Vec<tenta_core_types::SecurityContextId> {
+        self.seated.iter().map(|seat| seat.context.id()).collect()
+    }
+
+    /// The requests in flight right now, with the slot each holds.
+    #[must_use]
+    pub fn in_flight_slots(&self) -> Vec<(RequestId, RequestSlotId)> {
+        self.seated
+            .iter()
+            .map(|seat| (seat.flight.request(), seat.flight.slot()))
+            .collect()
+    }
+
+    /// **Whether the last turn closed a round** (TF-P02-117): no row of the last batched pass is
+    /// still waiting to be claimed, so the next turn starts a round — a prefill slice, the swaps,
+    /// the next batched offer. A driver that offered no batch is at a boundary after every turn.
+    #[must_use]
+    pub fn at_round_boundary(&self) -> bool {
+        self.round_waiting.is_empty() && self.mixed_riding.is_empty()
+    }
+
+    /// **What each seated request has done so far**, for the statistics report: counters the seats
+    /// already hold, read without stepping anything.
+    #[must_use]
+    pub fn seat_progress(&self) -> Vec<SeatProgress> {
+        self.seated
+            .iter()
+            .map(|seat| SeatProgress {
+                request: seat.flight.request(),
+                slot: seat.flight.slot(),
+                prompt_tokens: seat.prompt.len() as u64,
+                generated_tokens: seat.flight.committed_tokens() as u64,
+                max_tokens: seat.flight.token_budget() as u64,
+                prefilling: seat.flight.prefill_remaining() > 0,
+                swapped: seat.swapped_at.is_some(),
+            })
+            .collect()
+    }
+
+    /// **The prompt positions the seated requests have written**, summed, a swapped-out seat left
+    /// out: what `drain::DrainWatch::prompts_written` is told every pass a request waits for
+    /// blocks. A sum, so reading it allocates nothing.
+    #[must_use]
+    pub fn prompt_positions_written(&self) -> u64 {
+        self.seated
+            .iter()
+            .filter(|seat| seat.swapped_at.is_none())
+            .map(|seat| {
+                seat.prompt
+                    .len()
+                    .saturating_sub(seat.flight.prefill_remaining()) as u64
+            })
+            .sum()
+    }
+
+    /// The entry these seats are admitted through.
+    #[must_use]
+    pub const fn entry(&self) -> &ServingEntry {
+        &self.entry
+    }
+
+    /// **The seats no flow holds, for an encoder request to borrow**, highest-numbered first
+    /// (TF-P02-079): seating takes the lowest free seats first, so a seat a generation would take
+    /// next is the last one lent. Refused when every seat is in flight.
+    ///
+    /// A free seat may still hold a prefix the runtime keeps warm; the encode word answers such a
+    /// seat `BUSY` without running anything, and the encoder port moves on to the next one in this
+    /// list (review M2).
+    pub fn free_encoder_seats(&self) -> ServingResult<Vec<RequestSlotId>> {
+        let free: Vec<RequestSlotId> = self
+            .candidate_seats()
+            .into_iter()
+            .rev()
+            .map(RequestSlotId::new)
+            .filter(|identity| {
+                !self
+                    .seated
+                    .iter()
+                    .any(|seat| seat.flight.slot() == *identity)
+            })
+            .collect();
+        if free.is_empty() {
+            return Err(ServingRefusal::ConcurrencyNotDeclared {
+                admitted: self.seats,
+                asked: self.seats.saturating_add(1),
+            });
+        }
+        Ok(free)
+    }
+
+    /// **Makes sure `wanted` seats an encoder group may borrow exist** (ADR-0067): a no-op in the
+    /// fixed model; on a backend that hands seats out on demand, acquired seats are added until
+    /// `wanted` are idle, and the ones added stay acquired between groups (an encode word leaves a
+    /// seat holding nothing, so there is nothing to give back). Once the idle seats cover the group
+    /// no seat word is sent at all. A pool that cannot give another seat is not an error while one is
+    /// idle: the group is cut to the seats there are. Called before [`Self::free_encoder_seats`].
+    ///
+    /// # Errors
+    /// [`ServingRefusal::SeatPoolExhausted`] when not one seat is idle and none can be taken.
+    pub fn ensure_encoder_seats(&mut self, runtime: &R, wanted: usize) -> ServingResult<()> {
+        if !self.dynamic {
+            return Ok(());
+        }
+        loop {
+            let idle = self
+                .candidate_seats()
+                .into_iter()
+                .filter(|id| {
+                    !self
+                        .seated
+                        .iter()
+                        .any(|seat| seat.flight.slot() == RequestSlotId::new(*id))
+                })
+                .count();
+            if idle >= wanted {
+                return Ok(());
+            }
+            let before = self.acquired.clone();
+            match self.ensure_new_seat(runtime) {
+                Ok(()) => {
+                    self.encoder_kept
+                        .extend(self.acquired.difference(&before).copied());
+                }
+                Err(refusal) if idle == 0 => return Err(refusal),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
+    /// **Serves one embedding or reranking request to completion, through the same entry.**
+    ///
+    /// Chapter 38.2's flow opens no generation and holds no seat between turns, so it is not seated
+    /// beside the generations: it runs whole, between two turns — steps 1 to 6 through the entry's
+    /// own `prepare`, as [`Self::seat`] runs them, with the same governor and audit, then the
+    /// entry's encoder flow — and its answer comes back here rather than through
+    /// [`Self::take_answers`]. A generation request is refused: it belongs to [`Self::seat`].
+    pub fn serve_encoder<E: crate::ports::EncoderModel, C: crate::ports::EmbeddingResultCache>(
+        &mut self,
+        request: &ServingRequest,
+        ports: &InstalledPorts<'_>,
+        encoder: &mut E,
+        results: &mut C,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<crate::entry::ServingOutcome> {
+        let staged = self.stage_encoder(request, ports, &*encoder, results, clock, audit)?;
+        self.finish_encoders(vec![staged], encoder, results, clock, audit)
+            .pop()
+            .unwrap_or(Err(ServingRefusal::PortNotInstalled {
+                port: "an answer the encoder flow produced",
+            }))
+    }
+
+    /// **Steps 1 to 7 of one embedding or reranking request** (TF-P02-105): authentication, quota,
+    /// tokenization and the result-cache lookups, with nothing run on the device. The staged
+    /// request is answered by [`Self::finish_encoders`], alone or with the others the host staged
+    /// for its model. A generation or tensor-graph request is refused.
+    pub fn stage_encoder<
+        'r,
+        E: crate::ports::EncoderModel,
+        C: crate::ports::EmbeddingResultCache,
+    >(
+        &mut self,
+        request: &'r ServingRequest,
+        ports: &InstalledPorts<'_>,
+        encoder: &E,
+        results: &mut C,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<crate::entry::StagedEncode<'r>> {
+        match request.service() {
+            ServiceClass::Embedding | ServiceClass::Reranking => {}
+            ServiceClass::Generation => {
+                return Err(ServingRefusal::NotAnEncoderRequest {
+                    subject: "a generation request, which is seated rather than served whole",
+                });
+            }
+            // A graph takes no encoder seat and no KV/prefix seat; its run is not this driver's.
+            ServiceClass::TensorGraph => {
+                return Err(ServingRefusal::NotAnEncoderRequest {
+                    subject: "a tensor-graph request, which is not an encoder request",
+                });
+            }
+        }
+        let timeline = EmissionTimeline::opened(Instant::now());
+        let mut trace = ServingTrace::new();
+        let prepared = self
+            .entry
+            .prepare(request, ports, clock, audit, &mut trace, &|_| false)?;
+        self.entry.stage_encode(
+            crate::entry::EncodeJob {
+                request,
+                prepared,
+                trace,
+                timeline,
+            },
+            encoder,
+            results,
+        )
+    }
+
+    /// **Answers several staged requests of one model through shared forward passes**
+    /// (TF-P02-105): the answers of [`Self::serve_encoder`] each, bit for bit, in the staged
+    /// requests' order, one result apiece (see [`crate::entry::ServingEntry::finish_encodes`] for
+    /// how they are packed).
+    pub fn finish_encoders<E: crate::ports::EncoderModel, C: crate::ports::EmbeddingResultCache>(
+        &mut self,
+        staged: Vec<crate::entry::StagedEncode<'_>>,
+        encoder: &mut E,
+        results: &mut C,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> Vec<ServingResult<crate::entry::ServingOutcome>> {
+        self.entry
+            .finish_encodes(staged, encoder, results, clock, audit)
+            .into_iter()
+            .map(|answer| {
+                answer.map(|answer| crate::entry::ServingOutcome::Encoded(Box::new(answer)))
+            })
+            .collect()
+    }
+
+    /// **The tenant `presented` authenticates as**, by the entry's full check that opens nothing
+    /// ([`crate::entry::ServingEntry::credential_tenant`]): a text server keeps an answered
+    /// connection idle under that tenant's cap (keep-alive, K4). A refusal closes the connection.
+    ///
+    /// # Errors
+    /// No verifier installed, or the gate's refusal of the credential.
+    pub fn credential_tenant(
+        &self,
+        presented: &crate::auth::PresentedCredential,
+        ports: &InstalledPorts<'_>,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<tenta_core_types::TenantId> {
+        self.entry.credential_tenant(presented, ports, clock, audit)
+    }
+
+    /// [`ServingEntry::check_model_visible`] on this driver's entry: whether the caller may name
+    /// the model, a name it may not use being the same refusal as a name nobody serves.
+    ///
+    /// # Errors
+    /// As [`ServingEntry::check_model_visible`].
+    pub fn check_model_visible(
+        &self,
+        presented: &crate::auth::PresentedCredential,
+        model: &str,
+        ports: &InstalledPorts<'_>,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<()> {
+        self.entry
+            .check_model_visible(presented, model, ports, clock, audit)
+    }
+
+    /// The authentication gate, for a caller that has to open a security context.
+    #[must_use]
+    pub const fn gate(&self) -> &AuthenticationGate {
+        self.entry.gate()
+    }
+
+    /// Seats one request: steps 1 to 10, with a slot leased from the device pool. Steps 11 and 12,
+    /// the prompt's chunks, are written by the driver's shared slices ([`Self::advance`]).
+    ///
+    /// The order is the contract. The seat is refused **before** the request is admitted when the
+    /// backend has no room or the isolation mode forbids the company, so a refused second request
+    /// has taken no reservation, spent no quota and left no slot half-acquired.
+    pub fn seat(
+        &mut self,
+        request: &ServingRequest,
+        ports: &InstalledPorts<'_>,
+        runtime: &mut R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+        transport: Box<dyn OutputTransport>,
+    ) -> ServingResult<RequestId> {
+        self.seat_or_hand_back(request, ports, runtime, clock, audit, transport)
+            .map_err(|refused| refused.refusal)
+    }
+
+    /// **[`Self::seat`], handing the transport back with a refusal** (TF-P02-026, dynamic pool
+    /// phase 1): a request refused because the pool cannot promise it its blocks *now*
+    /// ([`ServingRefusal::KvPoolExhausted`]) can wait for a request in flight to finish and be
+    /// seated then, on the same connection, rather than be answered `429`. A refused seat has
+    /// taken nothing — its lease and its blocks went back before the refusal — so seating the same
+    /// request again later is seating it for the first time.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal [`Self::seat`] answers, with the transport it was handed.
+    pub fn seat_or_hand_back(
+        &mut self,
+        request: &ServingRequest,
+        ports: &InstalledPorts<'_>,
+        runtime: &mut R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+        transport: Box<dyn OutputTransport>,
+    ) -> Result<RequestId, SeatRefused> {
+        // **The seat's timeline opens when the request is handed to the driver**, before its
+        // tokenization, admission, prefix attach and prefill, so its time to first token is what a
+        // client of `serve` waits from its request's seating to its first fragment, and `run`,
+        // `bench` and `gate` read that one definition. Until 2026-11-12 it was reopened when the
+        // prompt was written, so the "time to first token" of every seated request covered the
+        // first decode round alone.
+        let handed_over = Instant::now();
+        let mut admitted = self.admit_to_a_seat(request, ports, runtime, clock, audit);
+        // **A request the pool refused while idle seats held its records is asked once more once they are retired** (the
+        // 4090's cell of 2026-11-17): the runtime took those seats back for it, their records come back only at their
+        // retire, so the driver retires them now and seats the request again, rather than answer it 429 with nothing in
+        // flight to wait for
+        if matches!(admitted, Err(ServingRefusal::KvPoolExhausted { .. })) {
+            match runtime.give_records_back() {
+                Ok(true) => {
+                    self.retire_cold_seats(runtime);
+                    admitted = self.admit_to_a_seat(request, ports, runtime, clock, audit);
+                }
+                Ok(false) => {}
+                // a lost device is the request's answer, never a capacity stop (the review of 1b9daa525)
+                Err(refusal) => admitted = Err(refusal),
+            }
+        }
+        match admitted {
+            Ok(admitted) => {
+                let AdmittedSeat {
+                    identifier,
+                    work,
+                    lease,
+                    flight,
+                    context,
+                    prompt,
+                    reasoning_open,
+                    tool_schemas,
+                } = admitted;
+                let split = crate::transport::SplitState::new(
+                    self.entry.reasoning().splitter(reasoning_open),
+                );
+                self.seated.push(Seat {
+                    work,
+                    lease,
+                    flight,
+                    timeline: EmissionTimeline::opened(handed_over),
+                    transport,
+                    context,
+                    granted_turns: 0,
+                    prompt,
+                    split: Some(split),
+                    reasoning_open,
+                    tool_schemas,
+                    prefill_passed_over: 0,
+                    swapped_at: None,
+                    step_busy: None,
+                    room_wait: None,
+                    room_wait_spent: None,
+                    progressed: Instant::now(),
+                });
+                Ok(identifier)
+            }
+            Err(refusal) => Err(SeatRefused { refusal, transport }),
+        }
+    }
+
+    /// Steps 1 to 10 of [`Self::seat`], up to the seat itself.
+    fn admit_to_a_seat(
+        &mut self,
+        request: &ServingRequest,
+        ports: &InstalledPorts<'_>,
+        runtime: &mut R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<AdmittedSeat<R>> {
+        if request.service() != ServiceClass::Generation {
+            return Err(ServingRefusal::NotAnEncoderRequest {
+                subject: "a seat of the concurrent driver, which serves generation requests only",
+            });
+        }
+        // The capacity check first, and it is deliberately not the *choice*: a request that cannot
+        // be seated at all is refused before it is prepared, so it spends no quota and takes no
+        // reservation. Which seat it takes is decided below, once there is a prompt to decide it
+        // from.
+        // ... unless a tier move holds a seat: the request may be the one waiting for that import, which has its seat
+        // already (AMD's combined cell of 2026-11-17), so it is prepared and asked below before the refusal stands
+        let seat_ready = self.ensure_idle_seat(runtime);
+        let moving = self
+            .candidate_seats()
+            .into_iter()
+            .any(|id| runtime.seat_moving(RequestSlotId::new(id)));
+        if !moving {
+            seat_ready.clone()?;
+        }
+        let mut trace = ServingTrace::new();
+        let prepared = self
+            .entry
+            .prepare(request, ports, clock, audit, &mut trace, &|chunk| {
+                runtime.reads_stable_prefix(chunk)
+            })?;
+        let context = prepared.context().clone();
+        if let Some(positions) = runtime.import_pending_for(context.id(), prepared.tokens()) {
+            return Err(ServingRefusal::PrefixPrefetching { positions });
+        }
+        seat_ready?;
+        // **`ADR-0009`: the seat is chosen by what it already holds.** Among the free seats, the one
+        // whose region holds the longest usable prefix of this prompt, written by this security
+        // context; the lowest free seat when none holds anything, which is what every request got
+        // before this existed and what every runtime with no residency record still gets.
+        // **a request that reuses no seat's context takes a free seat that holds none, or reuses an idle one** (the 3090's
+        // and AMD's bisects of 2026-11-18: one more seat for it, 6fa9b8e78's rule, put every new session past the drafter's
+        // rings and filled `P` with idle contexts: 1-client decode 88 -> 50 tok/s, verifies busy); never one more seat
+        let slot = self.warmest_slot(
+            runtime,
+            context.tenant(),
+            context.id(),
+            prepared.tokens(),
+            prepared.prefill_chunk_tokens()?,
+        )?;
+
+        // The isolation gate, before anything is reserved. `ContinuousBatch::would_admit_context`
+        // asks `tenta_security::admit_isolation`, which is where the rule lives; a refusal here
+        // means this request cannot sit *beside* the ones already seated, not that it is bad.
+        if let Some(batch) = &self.batch {
+            batch.would_admit_context(&context).map_err(|error| {
+                ServingRefusal::IsolationRefusedTheSeat {
+                    reason: format!("{} declared, {error:?}", self.isolation),
+                }
+            })?;
+        }
+
+        let identifier = self.entry.take_request_id()?;
+        let lease = self
+            .slots
+            .acquire(
+                slot,
+                PlanEpoch::initial(),
+                identifier,
+                context.tenant(),
+                context.id(),
+            )
+            .map_err(|error| ServingRefusal::ExecutorRefused {
+                subject: "the device slot pool",
+                reason: format!("{error}"),
+            })?;
+
+        // **From here to the push below, a refusal has to give the lease back.**
+        //
+        // The lease is a *resource*, and every `?` between its acquisition and the seat it belongs
+        // to is a road on which it is dropped and the slot stays `Active` forever. That is not a
+        // hypothetical: on 2026-08-28 a server with one seat answered `400` to one prompt past its
+        // context window and then `500 slot 0 is active and is not free` to **every request after
+        // it**, for the life of the process — the twin, one floor down, of the admission hold that
+        // leaked the same day. The hold is now released by `Drop`; a `RequestSlotLease` cannot be,
+        // because giving it back is a six-step lifecycle through a registry it does not hold a
+        // handle to. So the refusals are caught here instead, and the lease goes back the same way
+        // a finished seat's does.
+        let reasoning_open = prepared.reasoning_opened();
+        let tool_schemas = prepared.tool_schemas();
+        let seated = self.seat_admitted(
+            request, prepared, runtime, trace, identifier, slot, clock, &context,
+        );
+        let (work, flight, prompt) = match seated {
+            Ok(seated) => seated,
+            Err(refusal) => {
+                // Best effort, and the original refusal is what comes back: a failure to give a
+                // slot back is a second fault, and reporting it instead of the first would tell the
+                // client about the registry rather than about their request.
+                // **And whatever the refused request's region holds goes back to the pool.** A
+                // request refused here may hold blocks — the card's first refusal under a small pool
+                // did, sixteen of them, when the prefill still ran inside admission, and they stayed
+                // on the seat until it was next opened; an `open` refused after its promise can too.
+                // Best effort for the same reason as the lease: the refusal the client is owed is
+                // the first fault, not this one.
+                let _gave_back = runtime.seat_abandoned(slot);
+                let _images_back = runtime.release_images(slot);
+                let _released = self.release_lease(&lease, slot);
+                self.retire_cold_seats(runtime);
+                return Err(refusal);
+            }
+        };
+        Ok(AdmittedSeat {
+            identifier,
+            work,
+            lease,
+            flight,
+            context,
+            prompt,
+            reasoning_open,
+            tool_schemas,
+        })
+    }
+
+    /// Everything between the slot lease and the seat: the work item, the batch and steps 7 to 10.
+    ///
+    /// A separate function so [`Self::seat`] has exactly **one** place to catch a refusal and give
+    /// the lease back, rather than one `?` per step to remember.
+    #[allow(clippy::too_many_arguments)]
+    fn seat_admitted(
+        &mut self,
+        request: &ServingRequest,
+        prepared: crate::entry::PreparedRequest,
+        runtime: &mut R,
+        trace: ServingTrace,
+        identifier: RequestId,
+        slot: RequestSlotId,
+        clock: &dyn SecureClock,
+        context: &SecurityContext,
+    ) -> ServingResult<(WorkItem, InFlightGeneration<R>, Vec<u32>)> {
+        let work = self.work_item(context, identifier, clock)?;
+        if let Some(batch) = &mut self.batch {
+            let member = BatchMember::new(
+                work.id(),
+                identifier,
+                WorkPhase::Decode,
+                context.clone(),
+                grouping_key()?,
+            );
+            batch
+                .join(member)
+                .map_err(|error| ServingRefusal::SchedulerRefused {
+                    subject: "a seat joining the batch",
+                    reason: format!("{error:?}"),
+                })?;
+        }
+        let prompt = prepared.tokens().to_vec();
+        // **Admission writes none of the prompt** (TF-P02-026, dynamic pool phase 2). It opens the
+        // flow — the request is admitted, its blocks promised and its plan chosen — and every chunk
+        // is written by the shared prefill slice at a round boundary ([`Self::advance`]). Seating
+        // ran one slice here until 2026-10-24, so a burst seated during a decode round put one
+        // slice per seating into that round's gap (measured 2.5 s with seven 2k prompts on the
+        // pair); now a decoding client's gap is one slice and one round however many are seated.
+        // A refusal of the prefill is the seat's own failure at its turn ([`Turn::Failed`]), with
+        // the same status, since no byte of its answer was written yet; the pool's promise is
+        // still made here, so a request short of blocks still waits for them.
+        let flight = self
+            .entry
+            .open_generation(request, prepared, runtime, trace, identifier, slot);
+        let flight = match flight {
+            Ok(flight) => flight,
+            Err(refusal) => {
+                // The batch was joined above and this request is not going to sit in it.
+                if let Some(batch) = &mut self.batch {
+                    let _left = batch.leave(work.id());
+                }
+                return Err(refusal);
+            }
+        };
+        Ok((work, flight, prompt))
+    }
+
+    /// Gives one slot lease back through the whole `Revoking → Draining → Zeroizing → Released`
+    /// lifecycle.
+    ///
+    /// One copy, used by every road a slot leaves a request on: a seat that finished, a seat whose
+    /// step refused, and a request that was never seated at all. The registry refuses the order
+    /// itself, so what this contributes is that there is exactly one order to check.
+    fn release_lease(
+        &mut self,
+        lease: &RequestSlotLease,
+        slot: RequestSlotId,
+    ) -> ServingResult<()> {
+        let refuse = |subject: &'static str| {
+            move |error: tenta_executor::error::ExecutorRefusal| ServingRefusal::ExecutorRefused {
+                subject,
+                reason: format!("{error}"),
+            }
+        };
+        self.slots
+            .revoke(lease)
+            .map_err(refuse("revoking a request slot"))?;
+        self.slots
+            .begin_drain(slot)
+            .map_err(refuse("draining a request slot"))?;
+        self.slots
+            .observe_fence(slot)
+            .map_err(refuse("fencing a request slot"))?;
+        self.slots
+            .begin_zeroization(slot)
+            .map_err(refuse("zeroizing a request slot"))?;
+        self.slots
+            .zeroize(slot)
+            .map_err(refuse("zeroizing a request slot"))?;
+        self.slots
+            .release(slot)
+            .map_err(refuse("releasing a request slot"))?;
+        Ok(())
+    }
+
+    /// One turn: the scheduler picks a seat, and exactly that seat takes one step.
+    ///
+    /// **This is the method the whole card is about.** Every runnable seat becomes a
+    /// `SchedulingCandidate` against the same tick's facts, `OnlineScheduler::grant` answers with
+    /// one `Granted`, and the seat that steps is the one it named. Nothing here breaks a tie, falls
+    /// back to arrival order, or steps a second seat "while it is here".
+    pub fn advance(
+        &mut self,
+        runtime: &R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<Turn> {
+        let whole = tenta_device::hot_trace::Span::start();
+        let thread = tenta_device::hot_trace::ThreadSample::take();
+        let turn = self.advance_once(runtime, clock, audit);
+        if let Some(thread) = thread {
+            thread.stop();
+        }
+        whole.stop(tenta_device::hot_trace::Point::DriverAdvance);
+        turn
+    }
+
+    fn advance_once(
+        &mut self,
+        runtime: &R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<Turn> {
+        // **A client that has gone is not generated for, and not prefilled for either.** Streaming
+        // transports know from a failed write, plain ones from a probe of the connection; either way
+        // the request is ended (a seat part-way through its prompt included, before it can take
+        // another prefill slice), its blocks returned, and the other seats do not notice. First, so
+        // the round bookkeeping below never names a seat that has left.
+        self.cancel_departed(runtime)?;
+        // A pass's seat that stopped generating has no row to claim; once none waits, the round
+        // is over.
+        let generating: Vec<RequestSlotId> = self
+            .seated
+            .iter()
+            .filter(|seat| seat.ready())
+            .map(|seat| seat.flight.slot())
+            .collect();
+        self.round_waiting.retain(|slot| generating.contains(slot));
+        self.mixed_riding.retain(|slot| generating.contains(slot));
+        // **Between two decode rounds, one prefill slice**, shared by the seats whose prompts are
+        // not yet written. Never inside a round, whose rows are prepared and waiting to be
+        // claimed. See [`tenta_schedule::planner::HOLD`] for the bound this gives a decoding client.
+        let mut prefilled = None;
+        // **A round boundary is the committed safe point a seat is swapped at** (ADR-0055): every
+        // row of the last pass has been claimed and committed, so no seat waits for a verify's
+        // commit and every seat's region holds exactly what its flow says. A seat whose decode row
+        // rode a mixed call and is not claimed yet stands a position ahead of its flow on the
+        // device, so no boundary comes before it has claimed it.
+        let boundary = self.round_waiting.is_empty() && self.mixed_riding.is_empty();
+        // Whether this boundary's prefill call carried the decode rows (TF-P02-128): their seats'
+        // promises were kept before it, and nothing may be swapped until they claim their rows.
+        let mut rode = false;
+        if boundary {
+            self.round_stepped.clear();
+            // **Another model of the device short of room takes this one's oldest idle context** (the memory plan's A12,
+            // point 2), at the same safe point
+            runtime.note_live_order(&self.live_by_last_use());
+            runtime.give_device_room()?;
+            // **A backend short of records gets them back from the least recently used warm idle seat** (the memory
+            // contract's C2), retired at once so its records go back before the round asks for a shadow again
+            if runtime.give_records_back()? {
+                self.retire_cold_seats(runtime);
+            }
+            // **The tier moves in flight are collected and the watermark's demotions enqueued** (ABI 54, H1): nothing
+            // waits for a move, so this is every boundary's; the demotions nothing waits for start none while a prompt
+            // is being written
+            runtime.note_prompts_writing(self.prefill_choice().is_some());
+            runtime.move_tiers()?;
+            // **Swapped requests come back first, oldest first**, before any prompt takes a slice:
+            // they were admitted before every seat still prefilling.
+            self.resume_swapped(runtime)?;
+            // **a prompt chunk the card cannot hold waits for another model's give on its way** (road B), before the
+            // slice chooses its seats
+            self.release_held_chunks(runtime);
+            let slice = tenta_device::hot_trace::Span::start();
+            // **A mixed round where the backend is declared for one** (TF-P02-128); declined, the
+            // round is today's prefill slice.
+            let turn = match self.mixed_turn(runtime)? {
+                Some(turn) => {
+                    rode = true;
+                    turn
+                }
+                None => self.prefill_turn(runtime)?,
+            };
+            if turn.is_some() {
+                slice.stop(tenta_device::hot_trace::Point::DriverPrefill);
+            }
+            match turn {
+                Some(failed @ Turn::Failed { .. }) => {
+                    // the failed seat is gone: what was said before its slice no longer stands
+                    runtime.note_prompts_writing(self.prefill_choice().is_some());
+                    return Ok(failed);
+                }
+                other => prefilled = other,
+            }
+        } else {
+            // **an import coming back in windows moves on at every turn** (ABI 60, AMD's 226K disk restore of 2026-11-18:
+            // moved once a boundary, each of 29 windows waited a round of the other clients'), not only at a boundary
+            runtime.move_imports()?;
+        }
+        let schedule = tenta_device::hot_trace::Span::start();
+        // **Every growing seat's promise is kept before anything is scheduled.** Every request is
+        // admitted on what it needs now and is topped up here, ahead of the step that would write
+        // past it, whether that step is a single one, a row of a batch or a verify pass. When the
+        // pool cannot cover it, at a round boundary the most recently admitted request is swapped
+        // out to host memory and the promise is asked again (ADR-0055); only when no request can
+        // be swapped is that request ended cleanly (`length`, with the reason on its answer).
+        self.keep_promises(runtime, boundary && !rode)?;
+        let now = Instant::now();
+        let facts = SchedulingContext::at(
+            now,
+            &self.published_regions,
+            &self.settled_events,
+            &self.instances,
+        );
+        // **While a pass has unclaimed rows, only its seats are candidates.** A seat that became
+        // ready mid-round — a newcomer whose prompt was just written — joins the next pass. It used
+        // to be a candidate at once, and with the fewest committed tokens it won every grant and
+        // stepped alone until it caught up, while the pass's seats waited with their rows prepared:
+        // measured on the real pair, seven decoding clients stalled for the whole of a newcomer's
+        // 300-token answer (`evidence/TF-P02-026/prefill-scheduling-20261023/`).
+        let mut candidates = Vec::with_capacity(self.seated.len());
+        for seat in self.seated.iter().filter(|seat| {
+            let slot = seat.flight.slot();
+            seat.ready()
+                && !self.round_stepped.contains(&slot)
+                && (self.round_waiting.is_empty() || self.round_waiting.contains(&slot))
+        }) {
+            candidates.push(
+                SchedulingCandidate::for_work(&seat.work, facts, merits_of(seat)?).map_err(
+                    |error| ServingRefusal::SchedulerRefused {
+                        subject: "a scheduling candidate",
+                        reason: format!("{error:?}"),
+                    },
+                )?,
+            );
+        }
+        if candidates.is_empty() {
+            // Nothing can step. Anything seated and not generating has finished its loop and is
+            // waiting to be closed, which is what the drain below does. A seat still prefilling is
+            // neither: when nothing was closed, the turn is the slice it took.
+            let closed = self.close_completed(runtime, clock, audit)?;
+            // an idle loop still collects the moves in flight (ABI 54, H1)
+            runtime.note_prompts_writing(self.prefill_choice().is_some());
+            runtime.move_tiers()?;
+            if self.seated.is_empty() {
+                runtime.note_live_order(&self.live_by_last_use());
+                runtime.give_device_room()?;
+                // an idle server retires the seats a refused request took back, so their records go back before it asks again
+                if runtime.give_records_back()? {
+                    self.retire_cold_seats(runtime);
+                }
+            }
+            return Ok(match (closed, prefilled) {
+                (Turn::Idle, Some(slice)) => slice,
+                (closed, _) => closed,
+            });
+        }
+        // **Every seat that can step, offered to the device as one dispatch.**
+        //
+        // A decode step is bound by reading the model's weights, so running two of them separately
+        // reads the weights twice — measured, two concurrent requests cost exactly twice one. This
+        // asks the backend to take the whole ready set in one pass, *before* any of them is granted
+        // its turn, and the turns that follow then take the rows it prepared.
+        //
+        // It is offered on every turn and not only the first of a round, because the ready set
+        // changes as seats finish and arrive. A backend that already holds a row for a step it is
+        // asked about again is free to keep it; one that holds none prepares what it can; and a
+        // backend with no batched step answers zero and nothing below changes.
+        //
+        // **Nothing here depends on the offer being right.** The hint says what a step *would* ask
+        // for, and the step that follows still asks for itself: a row prepared for another token or
+        // another position is not the row that step is handed. So a seat cancelled between this line
+        // and its grant costs one wasted dispatch, not a wrong answer.
+        // A backend answers a batch it still holds as prepared too; only a new one opens a round.
+        schedule.stop(tenta_device::hot_trace::Point::DriverSchedule);
+        let offer = tenta_device::hot_trace::Span::start();
+        // **Offered only between rounds** (TF-P02-021, eight clients): while a pass is still being
+        // claimed the backend holds its rows and dispatches nothing, so a gather then only asked
+        // each seat that had just committed for its next draft — one drafter pass a seat instead
+        // of one for every seat once the round is over.
+        if self.round_waiting.is_empty() {
+            // **The rows a mixed call computed form this round** (TF-P02-128): every riding seat
+            // takes the row held for its step, so nothing is gathered or dispatched again.
+            let riding = std::mem::take(&mut self.mixed_riding);
+            let mut round = if riding.is_empty() {
+                self.offer_batched_decode(runtime)?.unwrap_or_default()
+            } else {
+                riding
+            };
+            // **Every prompt written by the last slice claims its first token in this round**
+            // (TF-P02-116). A seat that has committed nothing commits the token its prompt's
+            // deciding row already answered: no device step, so it is in no batched pass, and
+            // before this it was a candidate only on a boundary turn — one first token a slice,
+            // so of 32 equal prompts the last 22 answered their first token only once every prompt
+            // was written. Each such seat takes its one turn before the next slice; nothing is
+            // dispatched for it and no row of the pass waits longer than that turn.
+            for seat in &self.seated {
+                let slot = seat.flight.slot();
+                if seat.awaits_first_token() {
+                    // The prompt is written, so the tower's rows are read: they go back to the
+                    // tower's shared pool now, not when the request ends.
+                    runtime.images_consumed(slot)?;
+                    if !round.contains(&slot) {
+                        round.push(slot);
+                    }
+                }
+            }
+            if !round.is_empty() {
+                self.round_waiting = round;
+                self.round_stepped.clear();
+            }
+        }
+        offer.stop(tenta_device::hot_trace::Point::DriverOffer);
+        let grant = tenta_device::hot_trace::Span::start();
+        let granted = self.scheduler.grant(&candidates).map_err(|error| {
+            ServingRefusal::SchedulerRefused {
+                subject: "the grant",
+                reason: format!("{error:?}"),
+            }
+        })?;
+        let chosen = self
+            .seated
+            .iter()
+            .position(|seat| seat.work.id() == granted.work())
+            .ok_or(ServingRefusal::SchedulerRefused {
+                subject: "the grant",
+                reason: "named a work item that is not seated".to_owned(),
+            })?;
+
+        let (request, slot, progress) = {
+            let seat = self
+                .seated
+                .get_mut(chosen)
+                .ok_or(ServingRefusal::SchedulerRefused {
+                    subject: "the grant",
+                    reason: "named a seat that left between the grant and the step".to_owned(),
+                })?;
+            seat.granted_turns += 1;
+            let granted_slot = seat.flight.slot();
+            if let Some(index) = self
+                .round_waiting
+                .iter()
+                .position(|slot| *slot == granted_slot)
+            {
+                self.round_waiting.swap_remove(index);
+                self.round_stepped.push(granted_slot);
+            }
+            seat.flight.begin_generation();
+            grant.stop(tenta_device::hot_trace::Point::DriverGrant);
+            // The transport is moved out for the call and put back, because `decode_step` takes it
+            // as `&mut dyn OutputTransport` and the seat that holds it is borrowed for the same
+            // call.
+            let step = tenta_device::hot_trace::Span::start();
+            let state = seat.split.take().unwrap_or_else(|| {
+                crate::transport::SplitState::new(
+                    crate::reasoning::ReasoningSpan::none().splitter(false),
+                )
+            });
+            let mut split =
+                crate::transport::SplittingTransport::resuming(seat.transport.as_mut(), state);
+            // **Every fragment is stamped on the seat's timeline** as the entry's own loop stamps it
+            // (`MeasuringTransport` nearest the flow): until 2026-11-12 this driver wrapped no
+            // measuring transport, so a seated request's timeline held no emission, and its time to
+            // first token and inter-token intervals were never measured (`bench` read the prefill
+            // span instead, which missed a batched call's chunks).
+            let progress = {
+                let mut measured =
+                    crate::transport::MeasuringTransport::around(&mut split, &mut seat.timeline);
+                seat.flight.decode_step(&mut TimedTransport(&mut measured))
+            };
+            seat.split = Some(split.suspend());
+            step.stop(tenta_device::hot_trace::Point::DriverStep);
+            (seat.flight.request(), seat.flight.slot(), progress)
+        };
+        // **A step that refused belongs to the seat that took it.** The refusal is recorded against
+        // this request, the seat is abandoned rather than finished, and the turn names it — so a
+        // caller holding this client's socket and three others writes the status on the right one.
+        let end = tenta_device::hot_trace::Span::start();
+        let progress = match progress {
+            Ok(progress) => {
+                if let Some(seat) = self.seated.get_mut(chosen) {
+                    seat.step_busy = None;
+                    seat.progressed = Instant::now();
+                }
+                progress
+            }
+            // **a decoding seat's step the backend refused with no effect waits seated** (an ordinary `BUSY`, ADR-0023; the
+            // 3090's 12-client run of 2026-11-18: a step short of the pool's room had ended its request): the flow closed
+            // the step, so the seat is swapped out where a swap can be made (ADR-0055) and otherwise asked again after a
+            // wait while the boundaries' room roads give idle room back; past the drain's bound it ends with the capacity
+            // stop, never a client's error
+            Err(ServingRefusal::Flow(
+                tenta_request_runtime::error::StepCommitRefusal::ExecutorBusy { refusal },
+            )) => {
+                self.wait_after_busy(chosen, request, runtime, &refusal)?;
+                return Ok(Turn::Idle);
+            }
+            Err(refusal) => {
+                self.abandon_seat(chosen, request, refusal, runtime)?;
+                return Ok(Turn::Failed { request, slot });
+            }
+        };
+        let ended = progress == StepProgress::Ended
+            || !self
+                .seated
+                .get(chosen)
+                .is_some_and(|seat| seat.flight.is_generating());
+        if ended {
+            return Ok(if self.close_seat(chosen, runtime, clock, audit)? {
+                Turn::Finished { request, slot }
+            } else {
+                Turn::Failed { request, slot }
+            });
+        }
+        end.stop(tenta_device::hot_trace::Point::DriverSeatEnd);
+        Ok(Turn::Stepped { request, slot })
+    }
+
+    /// **Asks the seats held for another model's give again, at the boundary** (the idle-before-live order, road B, the
+    /// coordinator's conditions of 2026-11-21): a held seat whose next chunk is answered anything but [`ChunkRoom::Hold`],
+    /// or whose hold ran out its patience ([`note_room_answer`]), takes its chunk again as before. Only held seats are
+    /// asked here: a seat says its want only when its chunk is about to run (the review of 686098155, its M2).
+    fn release_held_chunks(&mut self, runtime: &R) {
+        let room_waits = &mut self.room_waits;
+        for seat in &mut self.seated {
+            if seat.room_wait.is_none() || seat.flight.prefill_remaining() == 0 {
+                continue;
+            }
+            let answer = chunk_room_of(runtime, &seat.flight, (false, true));
+            let _ = note_room_answer(seat, answer, room_waits);
+        }
+    }
+
+    /// **Asks the seats of a chosen call what their chunks do about the card's room** ([`chunk_room_of`], the idle-before-live
+    /// order, road B): answers whether a seat of the call is now held (the call is chosen again without it) and whether a
+    /// want was said a chunk early ([`ChunkRoom::EndSlice`]: the slice ends after this call). Only the call's seats say a
+    /// want (the review of 686098155, its M2: every queued prompt said one before every call).
+    fn rooms_of_the_call(
+        &mut self,
+        runtime: &R,
+        call: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        say: bool,
+    ) -> (bool, bool) {
+        let room_waits = &mut self.room_waits;
+        let (mut held, mut end) = (false, false);
+        for (slot, _) in call {
+            let Some(seat) = self
+                .seated
+                .iter_mut()
+                .find(|seat| seat.flight.slot() == *slot)
+            else {
+                continue;
+            };
+            let was_held = seat.room_wait.is_some();
+            match note_room_answer(
+                seat,
+                chunk_room_of(runtime, &seat.flight, (say, was_held)),
+                room_waits,
+            ) {
+                ChunkRoom::Hold => held = true,
+                ChunkRoom::EndSlice => end = true,
+                ChunkRoom::Go => {}
+            }
+        }
+        (held, end)
+    }
+
+    /// **Keeps every seat's promise, swapping a request out where the pool runs dry** (ADR-0055).
+    ///
+    /// Seats are asked in admission order. A seat the pool cannot top up is covered, at a round
+    /// boundary, by swapping out the most recently admitted request that is decoding — itself,
+    /// when it is the youngest — and asking again; a request admitted earlier is never swapped out
+    /// for a later one. Between the rows of a pass nothing is swapped: those seats hold rows or a
+    /// verify waiting for its commit. A request the pool cannot cover and nothing can be swapped
+    /// for, or one larger than the whole pool, is held to the capacity stop as before.
+    fn keep_promises(&mut self, runtime: &R, boundary: bool) -> ServingResult<()> {
+        let mut index = 0;
+        // Each swap takes one seat out of the candidates, so this many retries is a bound.
+        let mut swaps_left = self.seated.len();
+        while index < self.seated.len() {
+            let asked = self.seated.get(index).and_then(|seat| {
+                if seat.swapped_at.is_some() {
+                    return None;
+                }
+                seat.flight
+                    .pending_decode()
+                    .map(|pending| (seat.flight.slot(), pending.position))
+            });
+            let Some((slot, position)) = asked else {
+                index += 1;
+                continue;
+            };
+            // A refusal that is not the pool being short is left to the step itself, which refuses
+            // by name for that seat alone.
+            // **Between the rows of a pass only the pass's seats step before the next boundary**:
+            // a seat outside it — a prompt just written — is asked at that boundary, where it can
+            // be covered by a swap, and is never held to the capacity stop here for a step it
+            // cannot take yet.
+            if !boundary && !self.round_waiting.contains(&slot) {
+                index += 1;
+                continue;
+            }
+            let Some(short) = runtime.keep_promise(slot, position).unwrap_or(None) else {
+                if let Some(seat) = self.seated.get_mut(index) {
+                    seat.flight.lift_capacity_cap();
+                    // the room landed: a hold for another model's give is over, and a spent one forgotten
+                    seat.room_wait = None;
+                    seat.room_wait_spent = None;
+                }
+                index += 1;
+                continue;
+            };
+            // **An idle seat of another model is asked before a live request of this one is swapped out** (the
+            // coordinator's ruling of 2026-11-20 on the cross-model roads, "asked first, not always first"): the
+            // refused reservation says this shortfall to the device's room at every short reading, and while the seat is
+            // still within its margin and another model offers an idle context nothing is swapped: that model
+            // gives at its own next boundary by the ladder it has for another model's want, and this seat steps
+            // on meanwhile at no cost. Once the margin is gone the swap is made exactly as before, whatever is
+            // offered: the wait is bounded in positions, by the margin, and by nothing else. The same early want
+            // is what puts another model's idle seat before a backend's own spill of this model's live seat
+            // inside a step (no host word is asked there); a prompt chunk that runs the budget dry with no top-up
+            // before it, or a give slower than the margin, still meets the live spill or the swap.
+            if short.within_margin && short.idle_offered {
+                index += 1;
+                continue;
+            }
+            // **Past the margin, another model's give on its way before a live give of this one** (the idle-before-live
+            // order, the coordinator's conditions of 2026-11-21: the own model's cache arm and idle seats were asked by
+            // the top-up's reservation, the device's other models by the want it said; only a give NAMED for that want and
+            // still within `ROOM_MOVE_PATIENCE` holds the seat, so no hold is ever made on a guess): the seat takes no turn
+            // and the next boundary asks its top-up again; a give that answers nothing, or its patience spent, ends the
+            // hold and the swap below is made as before. Said once a hold (`room_wait`).
+            let asked =
+                if boundary && !short.within_margin && short.give_on_its_way && !short.never_fits {
+                    ChunkRoom::Hold
+                } else {
+                    ChunkRoom::Go
+                };
+            if let Some(seat) = self.seated.get_mut(index)
+                && note_room_answer(seat, asked, &mut self.room_waits) == ChunkRoom::Hold
+            {
+                index += 1;
+                continue;
+            }
+            if boundary && !short.never_fits && swaps_left > 0 {
+                swaps_left -= 1;
+                // **A seat swaps itself out only once its margin is gone** (review L): while the
+                // margin holds, the next boundary may cover it at no cost, so only younger seats
+                // are asked for it now.
+                let from = if short.within_margin {
+                    index + 1
+                } else {
+                    index
+                };
+                match self.swap_out_youngest(runtime, from)? {
+                    Preempted::Out(victim) => {
+                        // The seat itself went out: it waits, and the next seat is asked.
+                        if victim == index {
+                            index += 1;
+                        }
+                        continue;
+                    }
+                    Preempted::Abandoned(gone) => {
+                        if gone < index {
+                            index -= 1;
+                        }
+                        continue;
+                    }
+                    Preempted::Nobody => {}
+                }
+            }
+            // **Short but still within its margin**: nothing stops yet; the next boundary asks
+            // again, when a request may have finished or one can be swapped out.
+            if !short.within_margin
+                && let Some(seat) = self.seated.get_mut(index)
+            {
+                cap_the_seat(seat, short);
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// **A step or chunk's refusal, as its seat takes it**: one the backend gave with no effect
+    /// (`StepCommitRefusal::ExecutorBusy`) makes the seat wait ([`Self::wait_after_busy`]); any other abandons it. Answers
+    /// whether the seat was abandoned.
+    fn refused_or_waits(
+        &mut self,
+        index: usize,
+        request: RequestId,
+        refusal: ServingRefusal,
+        runtime: &R,
+    ) -> ServingResult<bool> {
+        match refusal {
+            ServingRefusal::Flow(
+                tenta_request_runtime::error::StepCommitRefusal::ExecutorBusy { refusal },
+            ) => self.wait_after_busy(index, request, runtime, &refusal),
+            refusal => {
+                self.abandon_seat(index, request, refusal, runtime)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// **A seat whose step or prompt chunk was refused with no effect waits** ([`StepBusy`]): a decoding seat is swapped
+    /// out at once where a swap can be made; any is asked again after a doubling wait. Once it has waited the drain's
+    /// hard bound a decoding seat ends with the capacity stop and what it wrote, and a seat still writing its prompt is
+    /// refused as the pool's shortfall (`429`). Answers whether the seat was abandoned.
+    fn wait_after_busy(
+        &mut self,
+        index: usize,
+        request: RequestId,
+        runtime: &R,
+        refusal: &str,
+    ) -> ServingResult<bool> {
+        let now = Instant::now();
+        let Some(seat) = self.seated.get(index) else {
+            return Ok(false);
+        };
+        let slot = seat.flight.slot();
+        let prefilling = seat.flight.prefill_remaining() > 0;
+        let since = seat.step_busy.map_or(now, |busy| busy.since);
+        // **a wait nothing can lift ends at its own patience** ([`LONE_BUSY_PATIENCE`]): the room road is asked first
+        // (the want said to the device, an idle seat of the model taken back). The rule is the device's: room may come
+        // while any other seat of this model still steps or writes, or the runtime says so (a move, a spill or an import
+        // on its way, another model of the device with a request in flight or an idle context). Seats that all wait
+        // are each unliftable, and the most recently admitted ends first, as the swap rule picks its victim.
+        // **A seat is live while it commits** (the 3090's rerun of 2026-11-19: the rule fired beside a seat that was
+        // decoding, refused and asked again like this one, so at the instant of this refusal it stood inside its own
+        // backoff and was counted as waiting): any other seat that committed a step or a chunk within the patience.
+        // **And a seat is live while its own wait can be lifted** (AMD's served runs of 2026-11-24: a request staged
+        // from the disk tier waits for its own sink, 2.9 s once; a second request queued behind it for its blocks,
+        // admitted after it, would have been ended beside it): a seat the room road answered anything but `Nothing`
+        // when it was last refused, whose own wait the drain's hard bound ends. **Only while that seat still asks**
+        // (the review of this rule, High: a decoding seat refused with room on its way is swapped out at once and
+        // keeps its last answer for as long as it is out, nothing asking it again; a prompt seat beside it, which
+        // no swap takes, would have waited the drain's hard bound for it instead of the patience): its next retry
+        // not overdue by the patience, which a seat swapped out or held off its retries soon is.
+        let others_live = self.seated.iter().enumerate().any(|(other, seat)| {
+            other != index
+                && seat.flight.is_generating()
+                && (now.saturating_duration_since(seat.progressed) < self.lone_busy_patience
+                    || seat.step_busy.is_some_and(|busy| {
+                        busy.liftable
+                            && now.saturating_duration_since(busy.retry_at)
+                                < self.lone_busy_patience
+                    }))
+        });
+        let youngest_waiting = !self
+            .seated
+            .iter()
+            .enumerate()
+            .any(|(other, seat)| other > index && seat.step_busy.is_some());
+        let room = runtime.room_for_a_busy_step(slot);
+        let lone = !others_live && youngest_waiting && room == crate::ports::BusyRoom::Nothing;
+        let waited = since.elapsed();
+        let lone_ended = lone && waited >= self.lone_busy_patience;
+        if waited >= crate::drain::limits().hard || lone_ended {
+            eprintln!(
+                "tenta serve request={} step_busy=ended reason={} waited_ms={} refusal=\"{refusal}\"",
+                request.get(),
+                if lone_ended {
+                    "capacity-nothing-can-free-room"
+                } else {
+                    "capacity"
+                },
+                waited.as_millis()
+            );
+            if prefilling && lone_ended {
+                // not "fits when a request in flight finishes": none is in flight
+                self.abandon_seat(
+                    index,
+                    request,
+                    ServingRefusal::KvPoolDrainBound {
+                        waited_secs: waited.as_secs(),
+                        expected_secs: None,
+                    },
+                    runtime,
+                )?;
+                return Ok(true);
+            }
+            if prefilling {
+                self.abandon_seat(
+                    index,
+                    request,
+                    ServingRefusal::KvPoolExhausted {
+                        wanted_blocks: 0,
+                        room_blocks: 0,
+                    },
+                    runtime,
+                )?;
+                return Ok(true);
+            }
+            if let Some(seat) = self.seated.get_mut(index) {
+                seat.step_busy = None;
+                cap_the_seat(
+                    seat,
+                    crate::ports::CapacityShort {
+                        tokens_left: 0,
+                        wanted_blocks: 0,
+                        room_blocks: 0,
+                        never_fits: false,
+                        within_margin: false,
+                        idle_offered: false,
+                        give_on_its_way: false,
+                    },
+                );
+            }
+            return Ok(false);
+        }
+        let position = (!prefilling)
+            .then(|| seat.flight.pending_decode().map(|pending| pending.position))
+            .flatten();
+        let swapped =
+            position.is_some_and(|position| matches!(runtime.swap_out(slot, position), Ok(true)));
+        let Some(seat) = self.seated.get_mut(index) else {
+            return Ok(false);
+        };
+        let wait = seat.step_busy.map_or(STEP_BUSY_RETRY_LEAST, |busy| {
+            (busy.wait * 2).min(STEP_BUSY_RETRY_MOST)
+        });
+        seat.step_busy = Some(StepBusy {
+            since,
+            retry_at: now + wait,
+            wait,
+            liftable: room != crate::ports::BusyRoom::Nothing,
+        });
+        if swapped {
+            seat.swapped_at = Some(now);
+            self.preemption.preempted = self.preemption.preempted.saturating_add(1);
+        }
+        // (the room road's answer beside it: whether anything this host knows of can still free a block)
+        eprintln!(
+            "tenta serve request={} step_busy=waits prefilling={prefilling} swapped={swapped} wait_ms={} room={} refusal=\"{refusal}\"",
+            request.get(),
+            wait.as_millis(),
+            match room {
+                crate::ports::BusyRoom::NotForRoom => "not-for-room",
+                crate::ports::BusyRoom::MayCome => "may-come",
+                crate::ports::BusyRoom::Nothing => "nothing",
+            }
+        );
+        Ok(false)
+    }
+
+    /// **Swaps out the most recently admitted request that is decoding**, trying the next older
+    /// one in turn when a swap is refused for want of room in the store (a shorter seat may fit),
+    /// down to `from` and no further ([`victim_order`]): a request admitted before the one short of
+    /// room is never swapped out for it. A request whose swap the backend refused outright is
+    /// abandoned: its region is in no state anything can describe.
+    fn swap_out_youngest(&mut self, runtime: &R, from: usize) -> ServingResult<Preempted> {
+        let ready: Vec<bool> = self.seated.iter().map(Seat::ready).collect();
+        for index in victim_order(&ready, from) {
+            let Some(seat) = self.seated.get(index) else {
+                continue;
+            };
+            let Some(pending) = seat.flight.pending_decode() else {
+                continue;
+            };
+            let (slot, request) = (seat.flight.slot(), seat.flight.request());
+            match runtime.swap_out(slot, pending.position) {
+                Ok(true) => {
+                    if let Some(seat) = self.seated.get_mut(index) {
+                        seat.swapped_at = Some(Instant::now());
+                    }
+                    self.preemption.preempted = self.preemption.preempted.saturating_add(1);
+                    eprintln!(
+                        "tenta serve request={} preempted=swap positions={} swapped_now={}",
+                        request.get(),
+                        pending.position,
+                        self.swapped_out()
+                    );
+                    return Ok(Preempted::Out(index));
+                }
+                Ok(false) => {}
+                Err(refusal) => {
+                    eprintln!(
+                        "tenta serve request={} preempted=refused reason=\"{refusal}\"",
+                        request.get()
+                    );
+                    self.abandon_seat(index, request, refusal, runtime)?;
+                    return Ok(Preempted::Abandoned(index));
+                }
+            }
+        }
+        Ok(Preempted::Nobody)
+    }
+
+    /// **Brings swapped requests back, in admission order, while the pool can promise them their
+    /// blocks** (ADR-0055). The oldest waits for room before a younger one is tried, so nobody is
+    /// overtaken. A swapped request the pool cannot take back with nothing else holding a block,
+    /// or whose saved copy is gone, ends by the capacity stop; one whose return the backend refused
+    /// is abandoned.
+    fn resume_swapped(&mut self, runtime: &R) -> ServingResult<()> {
+        let mut index = 0;
+        while index < self.seated.len() {
+            let Some(seat) = self.seated.get(index) else {
+                break;
+            };
+            let Some(since) = seat.swapped_at else {
+                index += 1;
+                continue;
+            };
+            let (slot, request) = (seat.flight.slot(), seat.flight.request());
+            let beside = self
+                .seated
+                .iter()
+                .filter(|seat| seat.holds_blocks())
+                .count();
+            match runtime.swap_in(slot, beside) {
+                Ok(SwapIn::Restored) => {
+                    let waited = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if let Some(seat) = self.seated.get_mut(index) {
+                        seat.swapped_at = None;
+                        // **live from its return** (the review of 18293af49: resumed after more than the patience it
+                        // was not live until its first commit, and a seat waiting beside it could be ended at once)
+                        seat.progressed = Instant::now();
+                    }
+                    self.preemption.resumed = self.preemption.resumed.saturating_add(1);
+                    self.preemption.longest_wait_ms = self.preemption.longest_wait_ms.max(waited);
+                    eprintln!(
+                        "tenta serve request={} resumed=swap waited_ms={waited} swapped_now={}",
+                        request.get(),
+                        self.swapped_out()
+                    );
+                    index += 1;
+                }
+                Ok(SwapIn::NoRoom) if beside > 0 => break,
+                Ok(SwapIn::NoRoom | SwapIn::Lost) => {
+                    // Nothing in flight will free a block for it, or its copy is gone: it ends with
+                    // what it wrote, `length`, the reason named.
+                    if let Some(seat) = self.seated.get_mut(index) {
+                        seat.swapped_at = None;
+                        cap_the_seat(
+                            seat,
+                            crate::ports::CapacityShort {
+                                tokens_left: 0,
+                                wanted_blocks: 0,
+                                room_blocks: 0,
+                                never_fits: false,
+                                within_margin: false,
+                                idle_offered: false,
+                                give_on_its_way: false,
+                            },
+                        );
+                    }
+                    eprintln!(
+                        "tenta serve request={} resumed=refused reason=capacity",
+                        request.get()
+                    );
+                    index += 1;
+                }
+                Err(refusal) => {
+                    self.abandon_seat(index, request, refusal, runtime)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// **Gathers what each generating seat's next step would ask for, and offers the set.**
+    ///
+    /// A refusal from the offer is **not** a refusal of the round: the batched dispatch is an
+    /// optimisation, and a driver that failed a request because a speed-up could not be prepared
+    /// would be trading correctness for throughput in the wrong direction. What a failure costs is
+    /// the speed-up.
+    /// **The seated requests still writing their prompts**: each waits for the next round, so a
+    /// verify round's extra time is theirs too ([`FlowRuntime::note_prompts_waiting`]).
+    fn prompts_waiting(&self) -> usize {
+        self.seated
+            .iter()
+            .filter(|seat| {
+                seat.flight.is_generating()
+                    && seat.flight.prefill_remaining() > 0
+                    && seat.swapped_at.is_none()
+            })
+            .count()
+    }
+
+    fn offer_batched_decode(&self, runtime: &R) -> ServingResult<Option<Vec<RequestSlotId>>> {
+        let gather = tenta_device::hot_trace::Span::start();
+        let mut steps = Vec::with_capacity(self.seated.len());
+        let mut runs = Vec::with_capacity(self.seated.len());
+        let mut drafts = false;
+        // The seats whose run is their next token alone, by run index (TF-P02-124).
+        let mut plain = Vec::new();
+        // **The round is decided as a whole first** (TF-P02-130): the runtime is told which seats
+        // it carries, so a plain step or a verify round — and each seat's draft in it — is chosen
+        // by what each serves at this many seats, before any seat is asked for its draft.
+        let round: Vec<_> = self
+            .seated
+            .iter()
+            .filter(|seat| seat.ready())
+            .filter_map(|seat| Some((seat, seat.flight.pending_decode()?)))
+            .collect();
+        let slots: Vec<_> = round.iter().map(|(seat, _)| seat.flight.slot()).collect();
+        // The requests still writing their prompts wait for this round: a verify round's extra time
+        // is theirs too.
+        runtime.note_prompts_waiting(self.prompts_waiting());
+        runtime.gate_round(Some(&slots));
+        for (seat, pending) in round {
+            steps.push(BatchedStep {
+                slot: seat.flight.slot(),
+                token: pending.token,
+                position: pending.position,
+            });
+            // **And what the step would draft** (TF-P02-021 phase 2): a round in which any seat
+            // drafts verifies every seat's run in one pass, the plain seats as runs of one.
+            let draft = seat.flight.pending_draft();
+            drafts |= !draft.is_empty();
+            if draft.is_empty() {
+                plain.push((runs.len(), seat));
+            }
+            let mut tokens = Vec::with_capacity(draft.len() + 1);
+            tokens.push(pending.token);
+            tokens.extend(draft);
+            runs.push(crate::execute::DraftRun {
+                slot: seat.flight.slot(),
+                position: pending.position,
+                tokens,
+            });
+        }
+        // **A round another seat's draft made a verify pass is asked again** (TF-P02-124): its
+        // fixed price is paid whatever the seats that declined do, so each of them is asked for
+        // its draft once more at the price of its own rows alone. A seat whose draft does not pay
+        // even so stays a run of one row; nothing that is committed changes.
+        if drafts && steps.len() > 1 && !plain.is_empty() {
+            runtime.gather_beside_verify(Some(&runs));
+            for (index, seat) in plain {
+                if let Some(run) = runs.get_mut(index) {
+                    run.tokens.extend(seat.flight.pending_draft());
+                }
+            }
+            runtime.gather_beside_verify(None);
+        }
+        runtime.gate_round(None);
+        gather.stop(tenta_device::hot_trace::Point::DriverGather);
+        if steps.len() < tenta_schedule::planner::BATCH_LEAST_ROWS {
+            return Ok(None);
+        }
+        if drafts {
+            // **A seat that drafts is never stepped by a plain batch**: the batch would fold its
+            // token, and its own verify starts from the position before it. Nor is a plain batch
+            // formed while a verify pass is still being claimed: it would start a new round over
+            // the seats that have not claimed theirs.
+            if runtime.prepare_verify_batch(&runs).unwrap_or(0) > 0 {
+                return Ok(Some(runs.iter().map(|run| run.slot).collect()));
+            }
+            // **a round short of records steps plain as one batch** (the review of d62617c82: its seats walked
+            // alone, a row a step): the runtime dropped every seat's draft for the round, so no seat's verify starts
+            // from the position before its token and the plain batch below is the round
+            if !runtime.round_steps_plain() {
+                return Ok(None);
+            }
+        }
+        // **A refused offer is not a refused round.** With a pool of a declared size the batched
+        // dispatch can find no block for one stream's next position. This was a `?`, so that
+        // refusal left `advance` naming no seat, and the server told every open client and ended
+        // the round with their seats still seated — a critic traced it to the server stopping.
+        // Nothing was prepared, so each seat's own step runs singly and, if its block cannot be
+        // had, refuses for that seat alone.
+        //
+        // **A refused offer is spaced as a refused step is** (the 3090's trace of 2026-11-20: one batched decode of
+        // four seats refused for room was offered again every round, 16 refused words in 0.36 s, since each seat's own
+        // doubling wait keeps only that seat out of the next offer): the offer waits [`STEP_BUSY_RETRY_LEAST`] doubled
+        // to [`STEP_BUSY_RETRY_MOST`] before it is sent again, the seats stepping singly with their own waits
+        // meanwhile, and an offer that prepares rows ends the wait.
+        // **The wait stands where the refused offer is a part of this one** (every seat of it is offered again, so
+        // this one cannot fit either); an offer a refused seat has left is another offer and is sent at once. A fresh
+        // refusal continues the doubling whatever its set (the reviews of d6b376e93 and ce8c968ee: compared as an
+        // ordered list the doubling reset every other round; held for any shared seat it was a blind 500 ms backoff).
+        // **the planner composes the batch** ([`tenta_schedule::planner::plan_steps`]): every step of the round, or none
+        // while a refused offer stands against it
+        let now = Instant::now();
+        let ready: Vec<tenta_schedule::planner::StepReady<RequestSlotId>> = steps
+            .iter()
+            .zip(&runs)
+            .map(|(step, run)| tenta_schedule::planner::StepReady {
+                seat: step.slot,
+                token: step.token,
+                position: step.position,
+                drafts: run.tokens.len() > 1,
+            })
+            .collect();
+        let (last_wait, word) = {
+            let refused = self.offer_refused.borrow();
+            let offer = refused.as_ref().map(|(retry_at, _, seats)| {
+                tenta_schedule::planner::RefusedOffer {
+                    retry_at: *retry_at,
+                    seats: seats.as_slice(),
+                }
+            });
+            let ready = tenta_schedule::planner::Ready {
+                steps: &ready,
+                prompts: &[],
+                held: &[],
+            };
+            (
+                refused.as_ref().map(|(_, wait, _)| *wait),
+                tenta_schedule::planner::plan_steps(&ready, offer, now),
+            )
+        };
+        let Some(tenta_schedule::planner::Word::Steps { seats: offered }) = word else {
+            return Ok(None);
+        };
+        match runtime.prepare_batched_decode(&steps) {
+            Ok(prepared) => {
+                *self.offer_refused.borrow_mut() = None;
+                if prepared > 0 {
+                    return Ok(Some(offered));
+                }
+            }
+            Err(_) => {
+                let wait = last_wait.map_or(STEP_BUSY_RETRY_LEAST, |wait| {
+                    (wait * 2).min(STEP_BUSY_RETRY_MOST)
+                });
+                *self.offer_refused.borrow_mut() = Some((now + wait, wait, offered));
+            }
+        }
+        Ok(None)
+    }
+
+    /// **One prefill slice, shared by the seats still prefilling**, or `None` when every seated
+    /// prompt is written (TF-P02-026, dynamic pool phase 2).
+    ///
+    /// The slice is the round's prefill budget: [`Self::prefill_slice`] of wall time, spent in the
+    /// prompts' own whole chunks. The seat [`Self::prefill_choice`] names takes chunks until its
+    /// prompt is written or the budget is spent. **A prompt written with budget left hands the rest
+    /// on**: the next seat's chunks run in the same slice when its whole remaining prompt fits what
+    /// is left at what the slice's chunks so far cost ([`tenta_schedule::planner::ObservedCost::fits`]), so a burst of short
+    /// prompts is written several to a slice and they join the next decode round together, while a
+    /// prompt that would only be started is left for the next slice and keeps no finished seat from
+    /// its first token. Which chunks run is all a slice chooses: every prompt is still cut at its
+    /// own pinned boundaries (the plan's chunk from position zero, or from its reusable prefix), so
+    /// what a row computes is a function of its prompt alone — the condition the FP8 cache's
+    /// prompt attention needs (`evidence/TF-P02-026/fp8-cache-invariance-20261024/`).
+    ///
+    /// A chunk that refuses abandons its seat, exactly as a refused decode step does, ends the
+    /// slice and answers [`Turn::Failed`]. Otherwise the turn names the last seat written.
+    fn prefill_turn(&mut self, runtime: &R) -> ServingResult<Option<Turn>> {
+        // **Where the runtime writes several seats' chunks in one call** (TF-P02-100, ADR-0058),
+        // the slice packs them; every chunk is still its prompt's own. A seat whose next chunk
+        // the flow cannot name takes the lone road, whose own chunk answers for it (the review's
+        // M3): a seat is never left seated with its prompt unwritten.
+        if runtime.prefills_rows() && !self.packed_call(None).is_empty() {
+            return self.prefill_turn_packed(runtime);
+        }
+        let Some(mut chosen) = self.prefill_choice() else {
+            return Ok(None);
+        };
+        let hold = tenta_schedule::planner::Slice::open(self.prefill_slice, slice_now(runtime));
+        let mut price = tenta_schedule::planner::ObservedCost::default();
+        let mut written: Vec<usize> = Vec::new();
+        let mut previous: Option<Turn> = None;
+        let last = loop {
+            let seat = self
+                .seated
+                .get_mut(chosen)
+                .ok_or(ServingRefusal::SchedulerRefused {
+                    subject: "a prefill slice",
+                    reason: "chose a seat that is not seated".to_owned(),
+                })?;
+            let request = seat.flight.request();
+            let slot = seat.flight.slot();
+            written.push(chosen);
+            let lines = self
+                .pass_cost_lines
+                .then_some(self.rules.pass_cost.as_ref())
+                .flatten();
+            let (committed, slice) =
+                prefill_for(runtime, seat, &mut self.room_waits, hold, &mut price, lines);
+            // **a seat held before its first chunk hands the slice on** (the review of 71f5e223e, its L1): it wrote nothing,
+            // so it is not counted as written (its starvation count stands) and the next prompt takes the slice
+            if committed == 0 && slice.is_ok() && seat.room_wait.is_some() {
+                written.pop();
+                // (the slice's own rule for the next prompt: one whose whole remainder fits what is left, the review of
+                // e7fe3ec14, its L3)
+                let left = hold.left(slice_now(runtime));
+                let next = self.prefill_choice().filter(|next| {
+                    previous.is_none()
+                        || self.seated.get(*next).is_some_and(|seat| {
+                            tenta_schedule::planner::prompt_fits(
+                                self.rules.pass_cost.as_ref(),
+                                &price,
+                                prompt_left(seat),
+                                left,
+                            )
+                        })
+                });
+                match next {
+                    Some(next) => {
+                        chosen = next;
+                        continue;
+                    }
+                    None => match previous {
+                        Some(turn) => break turn,
+                        None => {
+                            self.count_passed_over(&written);
+                            return Ok(None);
+                        }
+                    },
+                }
+            }
+            previous = Some(Turn::Prefilled { request, slot });
+            // a chunk that committed ends the seat's wait, as a step does: **the chunks before a refused one too** (the
+            // review of 18293af49: the refusal's return skipped both, so the seat looked stale and its wait kept its
+            // old beginning)
+            if committed > 0 {
+                seat.step_busy = None;
+                seat.progressed = Instant::now();
+            }
+            let remaining = match slice {
+                Ok(remaining) => remaining,
+                Err(refusal) => {
+                    self.count_passed_over(&written);
+                    if self.refused_or_waits(chosen, request, refusal, runtime)? {
+                        return Ok(Some(Turn::Failed { request, slot }));
+                    }
+                    break Turn::Prefilled { request, slot };
+                }
+            };
+            if remaining > 0 {
+                break Turn::Prefilled { request, slot };
+            }
+            let left = hold.left(slice_now(runtime));
+            let next = self.prefill_choice().filter(|next| {
+                self.seated.get(*next).is_some_and(|seat| {
+                    tenta_schedule::planner::prompt_fits(
+                        self.rules.pass_cost.as_ref(),
+                        &price,
+                        prompt_left(seat),
+                        left,
+                    )
+                })
+            });
+            match next {
+                Some(next) => chosen = next,
+                None => break Turn::Prefilled { request, slot },
+            }
+        };
+        self.count_passed_over(&written);
+        Ok(Some(last))
+    }
+
+    /// **One prefill slice whose calls each carry the next chunks of several seats** (TF-P02-100,
+    /// ADR-0058), or `None` when every seated prompt is written.
+    ///
+    /// The same slice as [`Self::prefill_turn`] — its budget, its order (the fewest prompt tokens
+    /// left first, behind [`PREFILL_STARVATION_SLICES`]'s guard), its rule that a seat written with
+    /// budget left hands the slice on only to a prompt whose whole remainder fits what is left —
+    /// with one difference: each call is **one packed pass** ([`Self::packed_call`]). The seat the
+    /// order names first takes its next chunk, and the seats after it in that order whose next
+    /// chunks fit beside it in one pass of the prompt's own chunk width
+    /// ([`tenta_schedule::planner::packed_width`]) ride in the same call. A full chunk fills its
+    /// pass alone, so a long prompt is written exactly as before; what packs is the chunks
+    /// narrower than a pass — a prompt's last chunk and a short prompt's only one — which a pass
+    /// costs almost as much as a full one (`evidence/TF-P02-100/`).
+    ///
+    /// Every chunk is cut where its prompt cuts it (the call takes each seat's own next pinned
+    /// chunk, never part of one), so what a row computes stays a function of its prompt alone.
+    /// The call is advisory: each seat then takes its chunk through its flow as always, from the
+    /// call's result, or on its own when the call was refused.
+    fn prefill_turn_packed(&mut self, runtime: &R) -> ServingResult<Option<Turn>> {
+        if self.prefill_choice().is_none() {
+            return Ok(None);
+        }
+        let mut slice = PackedSlice::open(self.prefill_slice, slice_now(runtime));
+        self.run_packed_slice(runtime, &mut slice, None)
+    }
+
+    /// **The calls of a packed slice from `carrying` on** ([`Self::prefill_turn_packed`]'s loop):
+    /// each call is one packed pass ([`Self::packed_call`]), taken by its seats, until the slice's
+    /// budget is spent or the next prompt would only be started ([`Self::after_call`]).
+    fn run_packed_slice(
+        &mut self,
+        runtime: &R,
+        slice: &mut PackedSlice,
+        mut carrying: Option<RequestSlotId>,
+    ) -> ServingResult<Option<Turn>> {
+        loop {
+            // **the card's room of the call's seats, once the call is chosen** (the idle-before-live order, road B, the
+            // review of 686098155, its M2): a seat now held leaves the call, which is chosen again without it (each pass
+            // holds one more seat, so this ends); a want said a chunk early ends the slice after this call
+            let mut end_after = false;
+            let mut call = self.packed_call(carrying);
+            for round in 0..=2 * self.seated.len() {
+                // the holds while the call is chosen; the wants and the slice's end on the call that stands
+                let say = round % 2 == 1;
+                let (held, end) = self.rooms_of_the_call(runtime, &call, say);
+                if !held && say {
+                    end_after = end;
+                    break;
+                }
+                if !held {
+                    continue;
+                }
+                if carrying.is_some_and(|slot| {
+                    self.seated
+                        .iter()
+                        .any(|seat| seat.flight.slot() == slot && seat.room_wait.is_some())
+                }) {
+                    carrying = None;
+                }
+                call = self.packed_call(carrying);
+            }
+            if call.is_empty() {
+                break;
+            }
+            // The call's price includes the offer: the device runs the chunks there, and each
+            // seat below only takes its held result (the review's M1).
+            let call_started = slice_now(runtime);
+            let offered = tenta_device::hot_trace::Span::start();
+            let chunks: Vec<crate::execute::PrefillChunk> =
+                call.iter().map(|(_, chunk)| chunk.clone()).collect();
+            // A refused offer is not a refused slice: each seat below runs its own chunk.
+            let _ = runtime.prepare_batched_prefill(&chunks);
+            offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
+            // The call ran the chunks: each seat's prefill span opens where the call began, not at
+            // the take below (a take of a held chunk costs microseconds).
+            self.open_prefill_spans(&call, call_started);
+            let claimed = self.claim_call(runtime, &call, &mut slice.written)?;
+            match self.after_call(slice, &call, claimed, (call_started, slice_now(runtime))) {
+                SliceStep::Failed(turn) => return Ok(Some(turn)),
+                SliceStep::Stop => break,
+                SliceStep::Carry(_) if end_after => break,
+                SliceStep::Carry(next) => carrying = next,
+            }
+        }
+        self.count_passed_over_slots(&slice.written);
+        Ok(slice.last)
+    }
+
+    /// **Opens the prefill span of every seat of a call at the instant the call began**
+    /// ([`InFlightGeneration::open_prefill_span`]): the call ran their chunks on the device, so
+    /// their spans must cover it.
+    fn open_prefill_spans(
+        &mut self,
+        call: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        call_began: Instant,
+    ) {
+        for seat in &mut self.seated {
+            if call.iter().any(|(slot, _)| *slot == seat.flight.slot()) {
+                seat.flight.open_prefill_span(call_began);
+            }
+        }
+    }
+
+    /// **What a packed slice does after a call its seats have taken**: a refused seat ends the slice
+    /// (its turn names it, the starvation counts taken); a spent budget ends it; a head whose
+    /// prompt has chunks left is carried into the next call; a head written hands the slice on
+    /// only to a prompt whose whole remainder fits what is left ([`tenta_schedule::planner::prompt_fits`]: the backend's
+    /// stated row where it states one, else [`tenta_schedule::planner::ObservedCost::fits`]).
+    fn after_call(
+        &mut self,
+        slice: &mut PackedSlice,
+        call: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        claimed: ClaimedCall,
+        (call_started, now): (Instant, Instant),
+    ) -> SliceStep {
+        slice.calls += 1;
+        slice.chunks += call.len();
+        if claimed.last.is_some() {
+            slice.last = claimed.last;
+        }
+        if let Some(turn) = claimed.failed {
+            self.count_passed_over_slots(&slice.written);
+            return SliceStep::Failed(turn);
+        }
+        let took = now.saturating_duration_since(call_started);
+        slice.price.observe(claimed.tokens, took);
+        if let Some(row) = self
+            .rules
+            .pass_cost
+            .as_ref()
+            .filter(|_| self.pass_cost_lines)
+        {
+            let chunks = call.iter().map(|(_, chunk)| {
+                (
+                    chunk.tokens.len(),
+                    chunk.first_position + chunk.tokens.len() as u64,
+                )
+            });
+            if let Some(line) = pass_cost_line("packed", chunks, row, took) {
+                eprintln!("{line}");
+            }
+        }
+        if slice.hold.spent(now) {
+            return SliceStep::Stop;
+        }
+        let head = call.first().map(|(slot, _)| *slot);
+        match claimed.head_remaining {
+            // The head's prompt has chunks left: the slice keeps writing it.
+            Some(remaining) if remaining > 0 => SliceStep::Carry(head),
+            // Written: the slice hands on only to a prompt whose whole remainder fits.
+            _ => {
+                let left = slice.hold.left(now);
+                let fits = self.prefill_choice().is_some_and(|next| {
+                    self.seated.get(next).is_some_and(|seat| {
+                        tenta_schedule::planner::prompt_fits(
+                            self.rules.pass_cost.as_ref(),
+                            &slice.price,
+                            prompt_left(seat),
+                            left,
+                        )
+                    })
+                });
+                if fits {
+                    SliceStep::Carry(None)
+                } else {
+                    SliceStep::Stop
+                }
+            }
+        }
+    }
+
+    /// **Each seat of a batched prefill call takes its held chunk through its own flow**
+    /// (ADR-0058): the seats of `call` in call order, every one of them, a refused one abandoned.
+    /// The call's other seats still take their held chunks: the device already wrote them, and a
+    /// seat left holding one would stand a chunk ahead of its request until its next slice.
+    fn claim_call(
+        &mut self,
+        runtime: &R,
+        call: &[(RequestSlotId, crate::execute::PrefillChunk)],
+        written: &mut Vec<RequestSlotId>,
+    ) -> ServingResult<ClaimedCall> {
+        let mut claimed = ClaimedCall::default();
+        for (position, (slot, chunk)) in call.iter().enumerate() {
+            let Some(index) = self
+                .seated
+                .iter()
+                .position(|seat| seat.flight.slot() == *slot)
+            else {
+                continue;
+            };
+            let Some(seat) = self.seated.get_mut(index) else {
+                continue;
+            };
+            let request = seat.flight.request();
+            if !written.contains(slot) {
+                written.push(*slot);
+            }
+            let span = tenta_device::hot_trace::Span::start();
+            let remaining = seat.flight.prefill_slice(1);
+            span.stop(tenta_device::hot_trace::Point::DriverPrefillChunk);
+            let remaining = match remaining {
+                Ok(remaining) => {
+                    seat.step_busy = None;
+                    seat.progressed = Instant::now();
+                    remaining
+                }
+                Err(refusal) => {
+                    if self.refused_or_waits(index, request, refusal, runtime)? {
+                        claimed.failed.get_or_insert(Turn::Failed {
+                            request,
+                            slot: *slot,
+                        });
+                    }
+                    continue;
+                }
+            };
+            claimed.tokens += chunk.tokens.len();
+            if position == 0 {
+                claimed.head_remaining = Some(remaining);
+            }
+            claimed.last = Some(Turn::Prefilled {
+                request,
+                slot: *slot,
+            });
+        }
+        Ok(claimed)
+    }
+
+    /// **One mixed round** (TF-P02-128, ADR-0062 slice S2), or `None` when this boundary does not
+    /// mix and today's prefill slice runs instead.
+    ///
+    /// It mixes only with [`MixedRounds`] declared, on a runtime that writes several seats' chunks
+    /// in one call, with a prompt to write and at least one seat decoding. Every growing seat's
+    /// promise is kept first (each riding row writes its position in the first call, ADR-0055),
+    /// then **every ready decode row rides the round's first call**: each seat's next step as a
+    /// one-token deciding chunk. A round in which any seat drafts keeps the verify road (no verify
+    /// run rides), and so does one with more decode rows than one call carries beside a chunk.
+    ///
+    /// **The first call fills one pass of the backend** ([`Self::mixed_call`]): the prompt chunks
+    /// in [`Self::prefill_order`] — the starved first, then the fewest prompt tokens left, ties to
+    /// the seat seated first — each its prompt's own next pinned chunk, never cut, while their
+    /// tokens and the decode rows fit [`MixedRounds::pass_rows`]. The head of the order always
+    /// rides it; when the head and the decode rows do not fit one pass the round does not mix
+    /// (`declined_narrow`), so the backend never splits the call behind the host's back.
+    ///
+    /// **Then the round goes on as a slice** (TF-P02-128b): the calls after the first carry prompt
+    /// chunks alone, exactly as [`Self::prefill_turn_packed`]'s do — carrying the head's prompt,
+    /// handing on to a prompt whose remainder fits — until the slice's wall time
+    /// ([`Self::set_prefill_slice`], measured from the round's start, the first call included) is
+    /// spent. A round so writes as many chunks as an ordinary slice, and the decode rows cost one
+    /// pass's riders instead of a round of their own.
+    ///
+    /// The riding seats form the round that follows ([`Self::advance`]), which claims their held
+    /// rows and dispatches nothing. A first call the executor prepared nothing for runs today's
+    /// round, with nothing moved (`declined_refused`).
+    fn mixed_turn(&mut self, runtime: &R) -> ServingResult<Option<Option<Turn>>> {
+        if self.rules.mixed.is_none() {
+            return Ok(None);
+        }
+        let decoding = |seats: &[Seat<R>]| {
+            seats
+                .iter()
+                .any(|seat| seat.ready() && seat.flight.pending_decode().is_some())
+        };
+        if !runtime.prefills_rows() || self.prefill_choice().is_none() || !decoding(&self.seated) {
+            return Ok(None);
+        }
+        let started = slice_now(runtime);
+        // **Promises first**: a riding row writes its seat's next position in the call itself.
+        self.keep_promises(runtime, true)?;
+        let mut ready = Vec::with_capacity(self.seated.len());
+        // The drafts below are priced against the prompts waiting now.
+        runtime.note_prompts_waiting(self.prompts_waiting());
+        for seat in self.seated.iter().filter(|seat| seat.ready()) {
+            let Some(pending) = seat.flight.pending_decode() else {
+                continue;
+            };
+            ready.push(tenta_schedule::planner::StepReady {
+                seat: seat.flight.slot(),
+                token: pending.token,
+                position: pending.position,
+                drafts: !seat.flight.pending_draft().is_empty(),
+            });
+        }
+        // **the planner composes the round's first call** ([`tenta_schedule::planner::plan_prompt_call`]): no step
+        // ready, or nothing to write that a call can name, is the lone road's slice; a counted decline is today's round
+        let (mut call, mut steps) = match self.mixed_call(&ready) {
+            Ok(Some(word)) => word,
+            Ok(None) => return Ok(None),
+            Err(declined) => {
+                let reason: fn(&mut MixedRoundCounts) -> &mut u64 = match declined {
+                    tenta_schedule::planner::Declined::Drafts => {
+                        |counts| &mut counts.declined_drafts
+                    }
+                    tenta_schedule::planner::Declined::Rows => |counts| &mut counts.declined_rows,
+                    tenta_schedule::planner::Declined::Narrow => {
+                        |counts| &mut counts.declined_narrow
+                    }
+                };
+                self.mixed_counts.decline(reason);
+                return Ok(None);
+            }
+        };
+        // **the card's room of the call's seats** (the idle-before-live order, road B), as a packed call's: a seat now held
+        // leaves the call, which is chosen again without it; a want said a chunk early ends the round after this call
+        let mut end_after = false;
+        for round in 0..=2 * self.seated.len() {
+            // the holds while the call is chosen; the wants and the round's end on the call that stands
+            let say = round % 2 == 1;
+            let (held, end) = self.rooms_of_the_call(runtime, &call, say);
+            if !held && say {
+                end_after = end;
+                break;
+            }
+            if !held {
+                continue;
+            }
+            // the planner again, the held seats now out of it
+            match self.mixed_call(&ready) {
+                Ok(Some((again, riding))) => (call, steps) = (again, riding),
+                // every chunk the round could name is held: the round is declined, counted
+                _ => {
+                    self.mixed_counts
+                        .decline(|counts| &mut counts.declined_narrow);
+                    return Ok(None);
+                }
+            }
+        }
+        let span = tenta_device::hot_trace::Span::start();
+        let chunks: Vec<crate::execute::PrefillChunk> =
+            call.iter().map(|(_, chunk)| chunk.clone()).collect();
+        let call_began = slice_now(runtime);
+        // A refused call moved nothing: today's round runs instead.
+        if runtime.prepare_mixed_prefill(&chunks, &steps).unwrap_or(0) == 0 {
+            self.mixed_counts
+                .decline(|counts| &mut counts.declined_refused);
+            return Ok(None);
+        }
+        self.open_prefill_spans(&call, call_began);
+        self.mixed_riding = steps.iter().map(|riding| riding.step.slot).collect();
+        let mut slice = PackedSlice::open(self.prefill_slice, started);
+        let claimed = self.claim_call(runtime, &call, &mut slice.written)?;
+        span.stop(tenta_device::hot_trace::Point::DriverMixedRound);
+        let turn = match self.after_call(&mut slice, &call, claimed, (started, slice_now(runtime)))
+        {
+            SliceStep::Failed(turn) => Some(turn),
+            SliceStep::Stop => {
+                self.count_passed_over_slots(&slice.written);
+                slice.last
+            }
+            SliceStep::Carry(_) if end_after => {
+                self.count_passed_over_slots(&slice.written);
+                slice.last
+            }
+            SliceStep::Carry(next) => self.run_packed_slice(runtime, &mut slice, next)?,
+        };
+        self.mixed_counts.rounds = self.mixed_counts.rounds.saturating_add(1);
+        self.mixed_counts.rows = self.mixed_counts.rows.saturating_add(steps.len() as u64);
+        self.mixed_counts.chunks = self.mixed_counts.chunks.saturating_add(slice.chunks as u64);
+        self.mixed_counts.calls = self.mixed_counts.calls.saturating_add(slice.calls as u64);
+        Ok(Some(turn))
+    }
+
+    /// **A mixed round's first call** ([`tenta_schedule::planner::plan_prompt_call`]'s mixed road over `steps`, the
+    /// prompts in [`Self::prefill_order`] and the seats the card's room holds): the chunks, each the seat's own next pinned
+    /// chunk, the head of the order first and every later one of the head's grid whose tokens still fit the pass's rows
+    /// the decode rows leave, and the decode rows riding after them, each crossing with the mark the planner's word gives
+    /// it. `Ok(None)` where no step is ready or no seat's next chunk can be named; a counted decline otherwise.
+    ///
+    /// Rows are counted in tokens, as the pass holds them (a mixed pass packs runs of any length back to back), not in
+    /// the padded widths of [`tenta_schedule::planner::packed_width`].
+    fn mixed_call(
+        &self,
+        steps: &[tenta_schedule::planner::StepReady<RequestSlotId>],
+    ) -> Result<Option<MixedCall>, tenta_schedule::planner::Declined> {
+        let order = self.prefill_order();
+        let prompts = self.prompts_ready(&order);
+        let held = self.held_seats();
+        let ready = tenta_schedule::planner::Ready {
+            steps,
+            prompts: &prompts,
+            held: &held,
+        };
+        let word = tenta_schedule::planner::plan_prompt_call(
+            &ready,
+            &self.rules,
+            tenta_schedule::planner::Road::Mixed,
+            crate::execute::PREFILL_CALL_MOST_CHUNKS,
+        )?;
+        let Some(tenta_schedule::planner::Word::Mixed { chunks, steps }) = word else {
+            return Ok(None);
+        };
+        let riding = steps
+            .iter()
+            .map(|row| crate::execute::MixedStep {
+                step: BatchedStep {
+                    slot: row.seat,
+                    token: row.token,
+                    position: row.position,
+                },
+                decode_row: row.decode_row,
+            })
+            .collect();
+        Ok(Some((self.chunks_of(&order, &chunks), riding)))
+    }
+
+    /// **The chunks one packed call carries** ([`tenta_schedule::planner::plan_prompt_call`]'s packed road): the seat the
+    /// slice is carrying, or else the one the order names first ([`Self::prefill_order`]), then every later seat in that
+    /// order whose next chunk fits beside the ones taken in one pass of the head's own chunk width, at most
+    /// [`crate::execute::PREFILL_CALL_MOST_CHUNKS`] of them, no seat the card's room holds among them. Each is the seat's
+    /// own next pinned chunk ([`InFlightGeneration::pending_prefill`]).
+    fn packed_call(
+        &self,
+        carrying: Option<RequestSlotId>,
+    ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
+        let mut order = self.prefill_order();
+        if let Some(slot) = carrying
+            && let Some(at) = order.iter().position(|index| {
+                self.seated
+                    .get(*index)
+                    .is_some_and(|seat| seat.flight.slot() == slot)
+            })
+        {
+            let head = order.remove(at);
+            order.insert(0, head);
+        }
+        let prompts = self.prompts_ready(&order);
+        let held = self.held_seats();
+        let ready = tenta_schedule::planner::Ready {
+            steps: &[],
+            prompts: &prompts,
+            held: &held,
+        };
+        match tenta_schedule::planner::plan_prompt_call(
+            &ready,
+            &self.rules,
+            tenta_schedule::planner::Road::Packed,
+            crate::execute::PREFILL_CALL_MOST_CHUNKS,
+        ) {
+            Ok(Some(tenta_schedule::planner::Word::Prompts { chunks })) => {
+                self.chunks_of(&order, &chunks)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// **What the planner reads of the seats of `order`**: each seat's slot and its next prompt chunk (its tokens and
+    /// its prompt's pinned grid), `None` where the seat has none to name.
+    fn prompts_ready(
+        &self,
+        order: &[usize],
+    ) -> Vec<tenta_schedule::planner::PromptReady<RequestSlotId>> {
+        order
+            .iter()
+            .filter_map(|index| {
+                let seat = self.seated.get(*index)?;
+                let chunk = seat.flight.pending_prefill().map(|pending| {
+                    tenta_schedule::planner::ChunkReady {
+                        tokens: pending.tokens.len(),
+                        grid: seat.flight.prefill_chunk_tokens(),
+                    }
+                });
+                Some(tenta_schedule::planner::PromptReady {
+                    seat: seat.flight.slot(),
+                    chunk,
+                })
+            })
+            .collect()
+    }
+
+    /// **The seats the host holds out of every call**: those whose chunk the card's room holds (road B), until their
+    /// hold is released.
+    fn held_seats(&self) -> Vec<RequestSlotId> {
+        self.seated
+            .iter()
+            .filter(|seat| seat.room_wait.is_some())
+            .map(|seat| seat.flight.slot())
+            .collect()
+    }
+
+    /// **The chunks the planner took**: for each of them, the seat of `order` at its place, that seat's own next pinned
+    /// chunk ([`InFlightGeneration::pending_prefill`]).
+    fn chunks_of(
+        &self,
+        order: &[usize],
+        taken: &[tenta_schedule::planner::Chunk<RequestSlotId>],
+    ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
+        taken
+            .iter()
+            .filter_map(|taken| {
+                let seat = self.seated.get(*order.get(taken.at)?)?;
+                let pending = seat.flight.pending_prefill()?;
+                let slot = seat.flight.slot();
+                Some((
+                    slot,
+                    crate::execute::PrefillChunk {
+                        slot,
+                        first_position: pending.first_position,
+                        tokens: pending.tokens,
+                        decides: pending.decides,
+                        prompt_end: pending.prompt_end,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// **Every seat still prefilling, in the order slices take them** ([`Self::prefill_choice`]'s
+    /// rule, whole): the most passed-over seat first when one has been passed over
+    /// [`PREFILL_STARVATION_SLICES`] times, then the fewest prompt tokens left, ties to the seat
+    /// seated first. A seat whose chunk the card's room holds keeps its place here and is held out by the planner
+    /// ([`Self::held_seats`]); a seat waiting after a refused chunk ([`Seat::waits_busy`]) is not in the order.
+    fn prefill_order(&self) -> Vec<usize> {
+        let mut prefilling: Vec<(usize, usize, usize)> = self
+            .seated
+            .iter()
+            .enumerate()
+            .filter(|(_, seat)| {
+                seat.flight.is_generating()
+                    && seat.flight.prefill_remaining() > 0
+                    && !seat.waits_busy()
+            })
+            .map(|(index, seat)| {
+                (
+                    index,
+                    seat.prefill_passed_over,
+                    seat.flight.prefill_remaining(),
+                )
+            })
+            .collect();
+        // the starved first, most passed over first, ties to the seat seated first; then the
+        // fewest prompt tokens left, ties to the seat seated first
+        prefilling.sort_by_key(|(index, passed_over, remaining)| {
+            if *passed_over >= PREFILL_STARVATION_SLICES {
+                (0, std::cmp::Reverse(*passed_over), 0, *index)
+            } else {
+                (1, std::cmp::Reverse(0), *remaining, *index)
+            }
+        });
+        prefilling.into_iter().map(|(index, _, _)| index).collect()
+    }
+
+    /// [`Self::count_passed_over`] for the seats a packed slice wrote, named by slot (a seat the
+    /// slice abandoned has left `seated`, so its index no longer names it).
+    fn count_passed_over_slots(&mut self, written: &[RequestSlotId]) {
+        let indices: Vec<usize> = self
+            .seated
+            .iter()
+            .enumerate()
+            .filter(|(_, seat)| written.contains(&seat.flight.slot()))
+            .map(|(index, _)| index)
+            .collect();
+        self.count_passed_over(&indices);
+    }
+
+    /// **The starvation guard's count after a slice that wrote the seats at `written`** (indices
+    /// into `seated` in seating order): a seat still prefilling that the slice passed over for a
+    /// later seat counts one more, and every seat the slice wrote starts again from zero.
+    ///
+    /// Only a seat seated **before** one the slice wrote counts it as passed over: the guard is
+    /// against later, shorter arrivals holding an earlier prompt back. Prompts that wait together
+    /// behind the one being written are not starved by it, and counting them made the guard share
+    /// slices round-robin among equal prompts, which put every first token at the end (measured:
+    /// seven simultaneous 2k prompts' mean time to first token 3.6 s -> 5.8 s).
+    fn count_passed_over(&mut self, written: &[usize]) {
+        let Some(&latest) = written.iter().max() else {
+            return;
+        };
+        for (index, seat) in self.seated.iter_mut().enumerate() {
+            if written.contains(&index) {
+                seat.prefill_passed_over = 0;
+            } else if index < latest && seat.flight.prefill_remaining() > 0 {
+                seat.prefill_passed_over += 1;
+            }
+        }
+    }
+
+    /// **Which seat still prefilling takes the next slice**: the one with the fewest prompt tokens
+    /// left, so a short newcomer is not queued behind a long prompt, unless a seat has been passed
+    /// over [`PREFILL_STARVATION_SLICES`] times, in which case the most passed over goes first.
+    /// Ties go to the seat seated first. `None` when no seat is prefilling.
+    fn prefill_choice(&self) -> Option<usize> {
+        let prefilling = || {
+            self.seated.iter().enumerate().filter(|(_, seat)| {
+                seat.flight.is_generating()
+                    && seat.flight.prefill_remaining() > 0
+                    && !seat.waits_busy()
+                    && seat.room_wait.is_none()
+            })
+        };
+        let starved = prefilling()
+            .filter(|(_, seat)| seat.prefill_passed_over >= PREFILL_STARVATION_SLICES)
+            .min_by_key(|(index, seat)| (std::cmp::Reverse(seat.prefill_passed_over), *index));
+        starved
+            .or_else(|| {
+                prefilling().min_by_key(|(index, seat)| (seat.flight.prefill_remaining(), *index))
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// Moves every hold for another model's give `by` into the past, for a test of a hold that runs out its patience.
+    #[cfg(test)]
+    pub(crate) fn age_room_waits_for_test(&mut self, by: std::time::Duration) {
+        for seat in &mut self.seated {
+            if let Some(since) = seat.room_wait {
+                seat.room_wait = Some(since.checked_sub(by).unwrap_or(since));
+            }
+        }
+    }
+
+    /// Whether a seat is held for another model's give now, for a test.
+    #[cfg(test)]
+    pub(crate) fn holds_a_seat_for_test(&self) -> bool {
+        self.seated.iter().any(|seat| seat.room_wait.is_some())
+    }
+
+    /// When the earliest wait of a seat refused with no effect began, for a test of what begins a wait anew.
+    #[cfg(test)]
+    pub(crate) fn busy_since_for_test(&self) -> Option<Instant> {
+        self.seated
+            .iter()
+            .filter_map(|seat| seat.step_busy.map(|busy| busy.since))
+            .min()
+    }
+
+    /// **When the first seat waiting after a step the backend refused with no effect is asked again**, `None` while none
+    /// waits: a caller that turns until its requests are answered sleeps to it on an idle turn rather than stopping.
+    #[must_use]
+    pub fn next_busy_retry(&self) -> Option<Instant> {
+        self.seated
+            .iter()
+            .filter(|seat| seat.swapped_at.is_none())
+            .filter_map(|seat| seat.step_busy.map(|busy| busy.retry_at))
+            .min()
+    }
+
+    /// Turns until every seated request has its answer.
+    ///
+    /// A bound rather than a `loop`: a runtime whose flow never stops generating would otherwise
+    /// spin here forever, and a serving core that can be made to spin by a backend is a serving
+    /// core with a liveness bug rather than a backend with one. The bound is generous — it is not
+    /// a token budget, which the flow already enforces — and crossing it is a refusal that names
+    /// itself.
+    pub fn run_to_completion(
+        &mut self,
+        runtime: &R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<Vec<Turn>> {
+        let mut turns = Vec::new();
+        let ceiling = MAX_TURNS;
+        while !self.seated.is_empty() {
+            if turns.len() >= ceiling {
+                return Err(ServingRefusal::SchedulerRefused {
+                    subject: "the turn loop",
+                    reason: format!("took {ceiling} turns without draining the seats"),
+                });
+            }
+            let turn = self.advance(runtime, clock, audit)?;
+            if turn == Turn::Idle {
+                // a seat waiting after a step refused with no effect is asked again at its time
+                match self.next_busy_retry() {
+                    Some(at) => {
+                        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            turns.push(turn);
+        }
+        Ok(turns)
+    }
+
+    /// The answers of every request that has finished, taken out of the driver.
+    pub fn take_answers(&mut self) -> Vec<ServingAnswer> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// The refusals of every request whose step failed, taken out of the driver.
+    ///
+    /// Each is paired with the request it belongs to, because that is the whole point of it being
+    /// here rather than coming back from [`Self::advance`] as an `Err`: a caller holding several
+    /// sockets has to write each refusal to the one client it is about.
+    pub fn take_failures(&mut self) -> Vec<(RequestId, ServingRefusal)> {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// Which seats could share one kernel dispatch, as the grouping predicate answers.
+    ///
+    /// Carried out rather than acted on: this driver interleaves and does not fuse, and the
+    /// grouping is the half of continuous batching that is decided even so. See this module's
+    /// header for what fusing would need that does not exist.
+    pub fn co_batchable(&self) -> ServingResult<Vec<Vec<WorkId>>> {
+        let Some(batch) = &self.batch else {
+            // One seat is not a batch, so there is nothing to group. An empty answer rather than a
+            // group of one: "these could share a dispatch" is a claim about two things.
+            return Ok(Vec::new());
+        };
+        batch
+            .co_batchable()
+            .map_err(|error| ServingRefusal::SchedulerRefused {
+                subject: "the co-batching groups",
+                reason: format!("{error:?}"),
+            })
+    }
+
+    /// The active mask: one `Occupied` entry per request in flight, one `Vacant` per free slot.
+    ///
+    /// **This is the proof, not the report.** `BatchIndexBinding::build` validates every occupied
+    /// entry against a live lease in the registry and every vacant one against a zeroization proof
+    /// the registry actually holds, so a mask with two `Occupied` entries cannot be built unless
+    /// two leases really are live on two different slots. A slot that has never been occupied has
+    /// no proof on file and the binding refuses — which is why this answers a `ServingResult` and
+    /// not an `Option`: "there is no proof yet" and "the mask is empty" are different sentences.
+    pub fn active_mask(&self) -> ServingResult<BatchIndexBinding> {
+        let mut entries = Vec::with_capacity(self.seats as usize);
+        let mut occupied_index = 0u32;
+        for slot in 0..self.seats {
+            let identity = RequestSlotId::new(slot);
+            let logical = BatchIndex::new(slot);
+            let physical = BatchIndex::new(slot);
+            match self
+                .seated
+                .iter()
+                .find(|seat| seat.flight.slot() == identity)
+            {
+                Some(seat) => {
+                    entries.push(BatchIndexEntry::Occupied(OccupiedBatchIndexEntry::of(
+                        logical,
+                        physical,
+                        RequestSlotIndex::new(occupied_index),
+                        &seat.lease,
+                    )));
+                    occupied_index += 1;
+                }
+                None => {
+                    let generation = self.slots.generation_of(identity).map_err(|error| {
+                        ServingRefusal::ExecutorRefused {
+                            subject: "a slot's generation",
+                            reason: format!("{error}"),
+                        }
+                    })?;
+                    let proof = self
+                        .slots
+                        .zeroization_proof(identity)
+                        .map_err(|error| ServingRefusal::ExecutorRefused {
+                            subject: "a slot's zeroization proof",
+                            reason: format!("{error}"),
+                        })?
+                        .cloned()
+                        .ok_or(ServingRefusal::ExecutorRefused {
+                            subject: "a slot's zeroization proof",
+                            reason: format!(
+                                "slot {slot} has never been occupied, so nothing has been \
+                                 overwritten and there is no proof to present"
+                            ),
+                        })?;
+                    entries.push(BatchIndexEntry::Vacant(VacantBatchIndexEntry::new(
+                        logical,
+                        physical,
+                        ZeroedSlotBinding::new(identity, generation, proof),
+                    )));
+                }
+            }
+        }
+        BatchIndexBinding::build(entries, &self.slots).map_err(|error| {
+            ServingRefusal::ExecutorRefused {
+                subject: "the batch index binding",
+                reason: format!("{error}"),
+            }
+        })
+    }
+
+    /// The free seat that already holds the longest usable prefix of this prompt.
+    ///
+    /// **This is the whole of the choice `ADR-0009` adds, and its default is the old behaviour.**
+    /// `FlowRuntime::reusable_prefix` answers zero unless the runtime keeps a residency record, the
+    /// record was written by this same security context, and the shared prefix is at least one
+    /// whole prefill chunk — so a stack with no residency picks the lowest free seat, exactly as
+    /// [`Self::free_slot`] always did.
+    ///
+    /// Ties go to the lower seat, which keeps the choice a function of the prompt and the records
+    /// rather than of the order the seats happened to be scanned in.
+    fn warmest_slot(
+        &self,
+        runtime: &R,
+        tenant: tenta_core_types::TenantId,
+        context: tenta_core_types::SecurityContextId,
+        tokens: &[u32],
+        chunk_tokens: usize,
+    ) -> ServingResult<RequestSlotId> {
+        // **a request whose own import is in flight waits for it**, never seated elsewhere nor refused for the seat the
+        // move holds (AMD's combined cell of 2026-11-17)
+        if let Some(positions) = runtime.import_pending_for(context, tokens) {
+            return Err(ServingRefusal::PrefixPrefetching { positions });
+        }
+        let mut best: Option<(RequestSlotId, usize, bool)> = None;
+        for index in self.candidate_seats() {
+            let identity = RequestSlotId::new(index);
+            // a seat a tier move holds is the request's that asked for the move, once it lands
+            if runtime.seat_moving(identity)
+                || self
+                    .seated
+                    .iter()
+                    .any(|seat| seat.flight.slot() == identity)
+            {
+                continue;
+            }
+            let reusable = runtime.reusable_prefix(identity, tenant, context, tokens, chunk_tokens);
+            // **on a tie, a seat that holds no context** (AMD's rerun of 2026-11-17: a request that reused nothing was
+            // put on the lowest seat, the 155K context it held parked synchronously, 19 s): another session's context
+            // stays where it is
+            let cold = !runtime.seat_holds_residency(identity);
+            let better = match best {
+                None => true,
+                Some((_, held, held_cold)) => {
+                    reusable > held || (reusable == held && cold && !held_cold)
+                }
+            };
+            if better {
+                best = Some((identity, reusable, cold));
+            }
+        }
+        best.map(|(slot, ..)| slot)
+            .ok_or(ServingRefusal::ConcurrencyNotDeclared {
+                admitted: self.seats,
+                asked: self.seats,
+            })
+    }
+
+    /// **The seat ids a request may be put on**: every id below the declared count in the fixed
+    /// model, the acquired ids on a backend that hands seats out on demand, in ascending order.
+    fn candidate_seats(&self) -> Vec<u32> {
+        if self.dynamic {
+            self.acquired.iter().copied().collect()
+        } else {
+            (0..self.seats).collect()
+        }
+    }
+
+    /// **Makes sure a seat nobody holds exists for the request about to be admitted.** The fixed
+    /// model checks one is free. A backend that hands seats out on demand is asked for one when no
+    /// acquired seat is idle (a seat that holds nothing goes back when its request ends), and its refusal —
+    /// [`ServingRefusal::SeatPoolExhausted`] — is raised **before** the request is prepared, so a
+    /// request that waits for a seat spends no quota while it waits.
+    fn ensure_idle_seat(&mut self, runtime: &R) -> ServingResult<()> {
+        if !self.dynamic {
+            return self.free_slot(runtime).map(|_| ());
+        }
+        if self.free_slot(runtime).is_ok() {
+            return Ok(());
+        }
+        self.ensure_new_seat(runtime)
+    }
+
+    /// **Takes one more seat from the backend** and adds it to the acquired set: the part of
+    /// [`Self::ensure_idle_seat`] that sends words.
+    fn ensure_new_seat(&mut self, runtime: &R) -> ServingResult<()> {
+        // **The supply paces the supply words; it never refuses a seat** (AMD's two-model cell of 2026-11-20, the
+        // coordinator's ruling: the figure is advisory by its contract). A zero supply used to be answered here as the
+        // id range spent, with no `acquire_seat` sent: under one byte budget a zero supply is BYTES (the 27B held 5 of
+        // 128 ids), the room road is not taken for ids, and a request waited 21 s on the pool's drain with room standing
+        // on the card. So the word is always sent, and its own answer names the pool that is short (ids, state pages,
+        // blocks), which is what the room road reads. One read covers the seats it counts: each acquire spends one of
+        // the credit and the supply is read again when the credit is spent or a seat has gone back, so a burst of
+        // eight sends one supply word, not eight; a zero supply is credit for the one word that asks.
+        if self.supply_credit == 0 {
+            self.supply_credit = runtime
+                .seat_supply()
+                .map_or(u64::MAX, |supply| supply.free_seats.max(1));
+        }
+        self.supply_credit = self.supply_credit.saturating_sub(1);
+        let slot = runtime.acquire_seat()?;
+        if slot.get() >= self.seats {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "acquiring a seat",
+                reason: format!(
+                    "the backend handed out seat {} beside an id range of {}",
+                    slot.get(),
+                    self.seats
+                ),
+            });
+        }
+        self.acquired.insert(slot.get());
+        Ok(())
+    }
+
+    /// **Gives back every acquired seat nobody holds that keeps nothing worth reusing** (ADR-0067):
+    /// an idle server holds no seat, and a hybrid model's state pages go back to the pool. A seat
+    /// the backend refuses to retire (it still holds blocks) stays acquired and is asked again.
+    /// **[`Self::retire_cold_seats`] for a model with nothing seated** (the review of 6c96e1b6e: an idle seat given back
+    /// for another model's want is cut, not retired, and its state page stayed until this model's driver took a turn,
+    /// which an idle model never does): the serve round calls it after an idle model gave room, so the records of the
+    /// seats it emptied go back to the device's budget at once.
+    pub fn retire_idle_seats(&mut self, runtime: &R) {
+        self.retire_cold_seats(runtime);
+    }
+
+    fn retire_cold_seats(&mut self, runtime: &R) {
+        if !self.dynamic {
+            return;
+        }
+        let cold: Vec<u32> = self
+            .acquired
+            .iter()
+            .copied()
+            .filter(|id| {
+                let identity = RequestSlotId::new(*id);
+                !self.encoder_kept.contains(id)
+                    && !runtime.seat_moving(identity)
+                    && !self
+                        .seated
+                        .iter()
+                        .any(|seat| seat.flight.slot() == identity)
+                    && !runtime.seat_holds_residency(identity)
+            })
+            .collect();
+        for id in cold {
+            if runtime.retire_seat(RequestSlotId::new(id)).is_ok() {
+                self.supply_credit = 0;
+                self.acquired.remove(&id);
+            }
+        }
+    }
+
+    /// **The seated requests' seats, the one whose request last emitted longest ago first** (AMD's order of 2026-11-17: a
+    /// spill for another model takes the least recently used live seat, never the long request decoding now).
+    fn live_by_last_use(&self) -> Vec<RequestSlotId> {
+        let mut seats: Vec<(Instant, RequestSlotId)> = self
+            .seated
+            .iter()
+            .map(|seat| (seat.timeline.last_emitted_at(), seat.flight.slot()))
+            .collect();
+        seats.sort();
+        seats.into_iter().map(|(_, slot)| slot).collect()
+    }
+
+    /// The lowest slot nothing holds, or the refusal that names what the backend declared.
+    fn free_slot(&self, runtime: &R) -> ServingResult<RequestSlotId> {
+        for index in self.candidate_seats() {
+            let identity = RequestSlotId::new(index);
+            // a seat a tier move holds is not free: it is the request's that asked for the move, once it lands
+            if !runtime.seat_moving(identity)
+                && !self
+                    .seated
+                    .iter()
+                    .any(|seat| seat.flight.slot() == identity)
+            {
+                return Ok(identity);
+            }
+        }
+        Err(ServingRefusal::ConcurrencyNotDeclared {
+            admitted: self.seats,
+            asked: self.seats,
+        })
+    }
+
+    /// Closes every seat whose flow has stopped generating, one turn's worth.
+    fn close_completed(
+        &mut self,
+        runtime: &R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<Turn> {
+        let Some(index) = self
+            .seated
+            .iter()
+            .position(|seat| !seat.flight.is_generating())
+        else {
+            return Ok(Turn::Idle);
+        };
+        let Some(seat) = self.seated.get(index) else {
+            return Ok(Turn::Idle);
+        };
+        let request = seat.flight.request();
+        let slot = seat.flight.slot();
+        Ok(if self.close_seat(index, runtime, clock, audit)? {
+            Turn::Finished { request, slot }
+        } else {
+            Turn::Failed { request, slot }
+        })
+    }
+
+    /// Finalizes one seat and gives its slot back through the whole lifecycle.
+    ///
+    /// `Revoking → Draining → Zeroizing → Released`, in that order and with no shortcut. The
+    /// registry refuses the order itself — `release` will not move the generation on without the
+    /// proof on file — so what this function contributes is the *drain*: the flow is finished and
+    /// the answer is taken before the slot is revoked, which is what makes the completion fence
+    /// true rather than asserted.
+    ///
+    /// **Answers whether the run was answered.** A close that refuses — the generation cannot be
+    /// closed, or the live re-check at finalization refuses — is the request's failure and not the
+    /// driver's: it goes to `failures`, the seat leaves the batch, its blocks and its promise go back
+    /// and its slot goes through the whole lifecycle, exactly as [`Self::abandon_seat`] does. The
+    /// version before returned the refusal as the driver's `Err` with the lease still held, and every
+    /// later request placed on that slot was refused for the life of the process — a critic worked
+    /// it out.
+    fn close_seat(
+        &mut self,
+        index: usize,
+        runtime: &R,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> ServingResult<bool> {
+        if index >= self.seated.len() {
+            return Err(ServingRefusal::SchedulerRefused {
+                subject: "closing a seat",
+                reason: "was given a seat index that is not seated".to_owned(),
+            });
+        }
+        let mut seat = self.seated.remove(index);
+        let request = seat.flight.request();
+        let slot = seat.flight.slot();
+        let work = seat.work.id();
+        let mut timeline = seat.timeline.clone();
+        let tenant = seat.context.tenant();
+        let context = seat.context.id();
+        let held_at_the_end = seat
+            .split
+            .as_mut()
+            .map(crate::transport::SplitState::finish)
+            .unwrap_or_default();
+        let reasoning_open = seat.reasoning_open;
+        let tool_schemas = std::mem::take(&mut seat.tool_schemas);
+        let finished = match seat.flight.close_generation() {
+            Ok(()) => self
+                .entry
+                .finish_generation(seat.flight, runtime, clock, audit, &mut timeline)
+                .map(|mut answer| {
+                    self.entry.divide_answer(
+                        &mut answer,
+                        reasoning_open,
+                        held_at_the_end,
+                        &tool_schemas,
+                    );
+                    answer
+                }),
+            Err(refusal) => Err(refusal),
+        };
+        let answer = match finished {
+            Ok(answer) => answer,
+            Err(refusal) => {
+                // **A run that fails at its close is abandoned, not left open** — its seat and its
+                // slot both. The same road as a refused step, in the same order.
+                //
+                // **The lease goes back whatever else refuses.** Leaving the batch can refuse, and
+                // returning on it leaves the slot `Active` — which is the defect this arm exists to
+                // fix. So the batch's refusal is held, the seat and the slot are given back, and it
+                // is raised after.
+                let left = self
+                    .batch
+                    .as_mut()
+                    .map_or(Ok(()), |batch| batch.leave(work).map(|_| ()));
+                let _gave_back = runtime.seat_abandoned(slot);
+                let _images_back = runtime.release_images(slot);
+                self.release_lease(&seat.lease, slot)?;
+                self.retire_cold_seats(runtime);
+                // **And the record goes in only once nothing else can refuse.** It used to be
+                // pushed above, before two `?`: a slot that could not be released returned `Err`
+                // to this request *and* left its refusal in `failures`, where the next request —
+                // which this driver holds no connection for — drained it as its own. One outcome
+                // per run, and it is decided here.
+                //
+                // A critic found the batch's held refusal still raised *after* the push, three
+                // lines under this comment: the same double outcome, in the arm the fix was
+                // written for. It is raised first now, and the record is the last thing that
+                // happens on either road.
+                left.map_err(|error| ServingRefusal::SchedulerRefused {
+                    subject: "a seat whose close refused leaving the batch",
+                    reason: format!("{error:?}"),
+                })?;
+                self.failures.push((request, refusal));
+                return Ok(false);
+            }
+        };
+        // **The residency, written here and only here.** `ADR-0009` point 2: a seat's region is
+        // described only after a run finished cleanly, because a run that stopped part-way left it
+        // in a state nothing can describe — and `FlowRuntime::open` has already forgotten whatever
+        // this seat held before, so a request that never reaches this line leaves the seat cold.
+        //
+        // What the region holds is the prompt and what the run committed, **as far as the device wrote
+        // it** — the runtime clamps this to the count the backend kept of its own writes. A run that
+        // ends on `max_tokens` never feeds its last token and one that ends on the end of the sequence
+        // does, so neither "every token" nor "every token but the last" is right for both; step
+        // eighteen wrote the second here and a critic showed it one short on every end-of-sequence
+        // run. The count is the backend's, the one place that sees every write.
+        let mut held = seat.prompt;
+        held.extend_from_slice(answer.committed_tokens());
+        runtime.note_seat_residency(slot, tenant, context, held);
+        if answer.capacity_stop().is_some() {
+            self.preemption.capacity_stops = self.preemption.capacity_stops.saturating_add(1);
+        }
+
+        // Held rather than raised, for the reason the failed close above holds it: a refusal here
+        // used to return with the answer already published and the slot never released.
+        let left = self
+            .batch
+            .as_mut()
+            .map_or(Ok(()), |batch| batch.leave(work).map(|_| ()));
+
+        // The lifecycle, in the order `CLAUDE.md` writes it. The lease is presented to `revoke`
+        // rather than the slot identity, which is what stops a stale holder driving a *new*
+        // occupant into `Revoking`. The images' cross region goes back first, best effort.
+        let _images_back = runtime.release_images(slot);
+        self.release_lease(&seat.lease, slot)?;
+        self.retire_cold_seats(runtime);
+        left.map_err(|error| ServingRefusal::SchedulerRefused {
+            subject: "a seat leaving the batch",
+            reason: format!("{error:?}"),
+        })?;
+        // **Published last, for the same reason the failure above is recorded last.** The answer
+        // stood on `finished` before both `?` above: a slot that failed to release returned `Err`
+        // for this request and left its answer in the list, and the next request through this
+        // driver took it — somebody else's completion, handed over as an answer.
+        self.finished.push(answer);
+        Ok(true)
+    }
+
+    /// **Ends every seated request whose client has gone**, through the same lifecycle a refused
+    /// step takes, and says so in the log.
+    ///
+    /// A request that refused part-way leaves its region in a state nothing can describe, so its
+    /// seat is released and no prefix is kept (`ADR-0009`). The refusal recorded for it is
+    /// [`ServingRefusal::ClientDeparted`], which the serving loop writes to nobody.
+    fn cancel_departed(&mut self, runtime: &R) -> ServingResult<()> {
+        let mut index = 0;
+        while index < self.seated.len() {
+            let gone = self
+                .seated
+                .get_mut(index)
+                .is_some_and(|seat| seat.transport.peer_gone());
+            if !gone {
+                index += 1;
+                continue;
+            }
+            let (request, generated) = self
+                .seated
+                .get(index)
+                .map(|seat| (seat.flight.request(), seat.flight.committed_tokens()))
+                .ok_or(ServingRefusal::SchedulerRefused {
+                    subject: "cancelling a departed client",
+                    reason: "named a seat that left".to_owned(),
+                })?;
+            eprintln!(
+                "tenta serve request={} cancelled=client_disconnected generated_tokens={generated}",
+                request.get()
+            );
+            self.abandon_seat(
+                index,
+                request,
+                ServingRefusal::ClientDeparted {
+                    during: "before the answer was done",
+                },
+                runtime,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Gives up one seat whose step refused, and gives its slot back through the whole lifecycle.
+    ///
+    /// The difference from [`Self::close_seat`] is the whole of why it is a second function: no
+    /// `finish_generation`. Steps 24 to 26 turn a completed run into an answer, and a run that
+    /// stopped part-way through a step did not complete — pushing one onto `finished` would put a
+    /// value that reads like an answer in the list a caller writes answers out of.
+    ///
+    /// `close_generation` is still attempted, because the flow is holding a generation open and the
+    /// registry underneath it should not be left thinking otherwise; its own refusal is discarded
+    /// rather than returned, because the refusal that matters is the one the step gave and a second
+    /// one raised while tidying up would hide it. The slot lifecycle is **not** best-effort: a slot
+    /// that cannot be drained, fenced, zeroized and released is a registry this driver can no longer
+    /// tell the truth about, and that is an `Err` for the driver rather than a refusal for a client.
+    fn abandon_seat(
+        &mut self,
+        index: usize,
+        request: RequestId,
+        refusal: ServingRefusal,
+        runtime: &R,
+    ) -> ServingResult<()> {
+        if index >= self.seated.len() {
+            return Err(ServingRefusal::SchedulerRefused {
+                subject: "abandoning a seat",
+                reason: "was given a seat index that is not seated".to_owned(),
+            });
+        }
+        let mut seat = self.seated.remove(index);
+        let _ended = seat.flight.close_generation();
+        let slot = seat.flight.slot();
+        let work = seat.work.id();
+
+        // Held for the same reason as the two closes: the slot goes back before anything else may
+        // refuse.
+        let left = self
+            .batch
+            .as_mut()
+            .map_or(Ok(()), |batch| batch.leave(work).map(|_| ()));
+
+        // Before the lease goes, so the slot is not handed to another request while its region
+        // still holds this one's blocks — and **best effort**: a give-back that fails is a second
+        // fault, and propagating it here, before `release_lease`, left the slot `Active` for the
+        // life of the process. The request has already failed and says so.
+        let _gave_back = runtime.seat_abandoned(slot);
+        let _images_back = runtime.release_images(slot);
+        self.release_lease(&seat.lease, slot)?;
+        self.retire_cold_seats(runtime);
+        // Recorded once the lifecycle is done **and the batch's own refusal has been raised**, so
+        // neither a slot that cannot be released nor a batch that cannot be left strands this
+        // request's refusal for the next one to drain as its own.
+        left.map_err(|error| ServingRefusal::SchedulerRefused {
+            subject: "a failed seat leaving the batch",
+            reason: format!("{error:?}"),
+        })?;
+        self.failures.push((request, refusal));
+        Ok(())
+    }
+
+    /// The `WorkItem` of chapter 23, field for field, for one seated request.
+    fn work_item(
+        &mut self,
+        context: &SecurityContext,
+        request: RequestId,
+        clock: &dyn SecureClock,
+    ) -> ServingResult<WorkItem> {
+        let identity =
+            WorkId::new(self.next_work).map_err(|error| ServingRefusal::SchedulerRefused {
+                subject: "a work identity",
+                reason: format!("{error:?}"),
+            })?;
+        self.next_work = self.next_work.saturating_add(1);
+        let attempt = self.next_attempt;
+        self.next_attempt = self.next_attempt.saturating_add(1);
+
+        let Some(now) = clock.now() else {
+            return Err(ServingRefusal::PolicySourceUnreachable {
+                subject: "secure time",
+            });
+        };
+        let authority = self.entry.gate().authority_for(context.id())?;
+        let admission = authority
+            .admit(
+                clock,
+                AdmissionRequest {
+                    context: context.id(),
+                    operation: AuthorizedOperationKind::StepCommit,
+                    subject: AdmissionSubject::Request {
+                        request,
+                        tenant: context.tenant(),
+                        security_context: context.id(),
+                    },
+                    attempt: OperationAttemptId::new(attempt).map_err(|error| {
+                        ServingRefusal::ExecutorRefused {
+                            subject: "an operation attempt identity",
+                            reason: format!("{error}"),
+                        }
+                    })?,
+                    idempotency_key: OperationIdempotencyKey::new(digest(
+                        "scheduler-admission",
+                        attempt,
+                    )?),
+                    payload_hash: digest("scheduler-work", attempt)?,
+                    expires_at: now,
+                },
+            )
+            .map_err(ServingRefusal::from)?;
+
+        let placement =
+            PlacementConstraints::on(BTreeSet::from([device_identity()?])).map_err(|error| {
+                ServingRefusal::SchedulerRefused {
+                    subject: "the placement",
+                    reason: format!("{error:?}"),
+                }
+            })?;
+        let reservation = {
+            let entries: Vec<(tenta_request_runtime::reservation::ReservationKind, u64)> =
+                tenta_request_runtime::reservation::ReservationKind::ALL
+                    .iter()
+                    .map(|kind| (*kind, RESERVED_UNITS))
+                    .collect();
+            let mut ledger = BudgetLedger::declared(&entries).map_err(|error| {
+                ServingRefusal::SchedulerRefused {
+                    subject: "the budget ledger",
+                    reason: format!("{error:?}"),
+                }
+            })?;
+            let asked =
+                BudgetRequest::of(&entries).map_err(|error| ServingRefusal::SchedulerRefused {
+                    subject: "the budget request",
+                    reason: format!("{error:?}"),
+                })?;
+            ledger
+                .reserve(&asked)
+                .map_err(|error| ServingRefusal::SchedulerRefused {
+                    subject: "the reservation",
+                    reason: format!("{error:?}"),
+                })?
+        };
+        Ok(WorkItem::admitted(
+            identity,
+            admission,
+            RegionId::new(0),
+            Vec::new(),
+            LatencyClass::Interactive,
+            None,
+            Priority::new(1),
+            placement,
+            reservation,
+        ))
+    }
+}
+
+/// How many units of every reservation kind a seat asks for.
+///
+/// One ledger per seat and the same amount on every kind, because this composition has no cost
+/// model yet: `TF-P02-020`'s `CostEstimate` is a distribution over thirteen axes and filling it
+/// with numbers nobody measured would be worse than filling it with one number that is visibly a
+/// placeholder. What the amount *does* decide is real — `SchedulingContext::bind` compares the
+/// memory kind against the device's free memory — so it is deliberately far below
+/// [`DECLARED_FREE_MEMORY`].
+const RESERVED_UNITS: u64 = 1 << 20;
+
+/// The ceiling on turns in [`ConcurrentServing::run_to_completion`].
+const MAX_TURNS: usize = 1 << 20;
+
+/// **What `flight`'s next prompt chunk does about the card's room** ([`FlowRuntime::prompt_chunk_room`]): asked with the
+/// chunk's end and the end of the chunk after it, so the want is said a chunk early. [`ChunkRoom::Go`] once the prompt
+/// is written.
+fn chunk_room_of<R: FlowRuntime>(
+    runtime: &R,
+    flight: &InFlightGeneration<R>,
+    (say, held): (bool, bool),
+) -> ChunkRoom {
+    let Some(pending) = flight.pending_prefill() else {
+        return ChunkRoom::Go;
+    };
+    let through = usize::try_from(pending.first_position)
+        .unwrap_or(usize::MAX)
+        .saturating_add(pending.tokens.len());
+    let end = usize::try_from(pending.prompt_end)
+        .unwrap_or(usize::MAX)
+        .max(through);
+    let ahead = through
+        .saturating_add(flight.prefill_chunk_tokens())
+        .min(end);
+    runtime.prompt_chunk_room(flight.slot(), through, ahead, (say, held))
+}
+
+/// **What a seat does with its chunk's answer about the card's room** (the idle-before-live order, the coordinator's
+/// conditions of 2026-11-21, both roads: `answer` is [`ChunkRoom::Hold`] where a give named for its model's want is on its
+/// way): a hold is made once (said once, `room_wait what=swap|prompt-chunk road=cross-model`, counted in `room_waits`)
+/// and lasts at most [`crate::execute::ROOM_MOVE_PATIENCE`] from its own start (the review of 686098155, its M1: a hold
+/// renewed by every give had no bound); a hold that ran out its patience is spent for the seat's phase, and the seat
+/// gives as before ([`ChunkRoom::Go`]): by design one hold a phase, so a prompt whose hold ran out is not held again
+/// while it writes, nor a decoding seat until its top-up succeeds (the review of 71f5e223e, its L2). Any other answer ends a
+/// hold. Answers what the seat does.
+fn note_room_answer<R: FlowRuntime>(
+    seat: &mut Seat<R>,
+    answer: ChunkRoom,
+    room_waits: &mut u64,
+) -> ChunkRoom {
+    let prefilling = seat.flight.prefill_remaining() > 0;
+    if answer != ChunkRoom::Hold {
+        seat.room_wait = None;
+        return answer;
+    }
+    if seat.room_wait_spent == Some(prefilling) {
+        return ChunkRoom::Go;
+    }
+    match seat.room_wait {
+        None => {
+            seat.room_wait = Some(Instant::now());
+            *room_waits = room_waits.saturating_add(1);
+            eprintln!(
+                "tenta serve room_wait what={} road=cross-model slot={}",
+                if prefilling { "prompt-chunk" } else { "swap" },
+                seat.flight.slot().get()
+            );
+            ChunkRoom::Hold
+        }
+        Some(since) if since.elapsed() >= crate::execute::ROOM_MOVE_PATIENCE => {
+            seat.room_wait = None;
+            seat.room_wait_spent = Some(prefilling);
+            ChunkRoom::Go
+        }
+        Some(_) => ChunkRoom::Hold,
+    }
+}
+
+/// **`seat`'s share of a slice**: chunk after chunk, at least one unless its first is held, until the prompt is written
+/// or the slice's `hold` is spent ([`tenta_schedule::planner::Slice::spent`], by the wall clock as before). `price` records every chunk it runs, which
+/// [`tenta_schedule::planner::ObservedCost::fits`] prices the next prompt by. Before every chunk, the first included, the card's room is asked
+/// ([`chunk_room_of`], the idle-before-live order, road B): a chunk held for another model's give waits at the
+/// boundary, and a want said a chunk early ends the seat's slice after this chunk. Answers the chunks it committed and
+/// the prompt tokens left.
+fn prefill_for<R: FlowRuntime>(
+    runtime: &R,
+    seat: &mut Seat<R>,
+    room_waits: &mut u64,
+    hold: tenta_schedule::planner::Slice,
+    price: &mut tenta_schedule::planner::ObservedCost,
+    lines: Option<&tenta_execution_artifact::pass_cost::PassCostRow>,
+) -> (usize, ServingResult<usize>) {
+    let mut committed = 0_usize;
+    loop {
+        let held = seat.room_wait.is_some();
+        let room = note_room_answer(
+            seat,
+            chunk_room_of(runtime, &seat.flight, (true, held)),
+            room_waits,
+        );
+        if room == ChunkRoom::Hold {
+            return (committed, Ok(seat.flight.prefill_remaining()));
+        }
+        let flight = &mut seat.flight;
+        let chunk = Instant::now();
+        let before = flight.prefill_remaining();
+        let remaining = match flight.prefill_slice(1) {
+            Ok(remaining) => remaining,
+            Err(refusal) => return (committed, Err(refusal)),
+        };
+        committed += 1;
+        let took = chunk.elapsed();
+        let rows = before.saturating_sub(remaining);
+        price.observe(rows, took);
+        if let Some(row) = lines {
+            let end = (seat.prompt.len() as u64).saturating_sub(remaining as u64);
+            if let Some(line) = pass_cost_line("lone", [(rows, end)], row, took) {
+                eprintln!("{line}");
+            }
+        }
+        if remaining == 0 || hold.spent(Instant::now()) || room == ChunkRoom::EndSlice {
+            return (committed, Ok(remaining));
+        }
+    }
+}
+
+/// **What is left of `seat`'s prompt, as the hold prices it** ([`tenta_schedule::planner::prompt_fits`], S6-1d): its
+/// pinned chunks and tokens still to write, its chunk grid and its end.
+fn prompt_left<R: FlowRuntime>(seat: &Seat<R>) -> tenta_schedule::planner::PromptLeft {
+    tenta_schedule::planner::PromptLeft {
+        chunks: seat.flight.prefill_chunks_remaining(),
+        tokens: seat.flight.prefill_remaining(),
+        grid: seat.flight.prefill_chunk_tokens(),
+        end: seat.prompt.len() as u64,
+    }
+}
+
+/// **The `pass_cost` line of one prompt call** (ADR-0069 step 6, slice S6-1d, the coordinator's D4: the observed cost
+/// stays the check beside a stated row): its chunks (each its rows and the position one past its last row), what the
+/// backend's row states the call costs ([`tenta_execution_artifact::pass_cost::PassCostRow::prompt_call`]) and what it took, and
+/// `off_pct`, the stated figure's distance from what ran (a row more than 25 % off is the backend's to fix, said,
+/// never re-fitted here). `None` for no chunks or a row that prices nothing.
+pub(crate) fn pass_cost_line(
+    road: &str,
+    chunks: impl IntoIterator<Item = (usize, u64)>,
+    row: &tenta_execution_artifact::pass_cost::PassCostRow,
+    took: std::time::Duration,
+) -> Option<String> {
+    let chunks: Vec<(usize, u64)> = chunks.into_iter().collect();
+    let stated = row.prompt_call(chunks.iter().copied())?;
+    let rows: usize = chunks.iter().map(|(rows, _)| rows).sum();
+    let context = chunks.iter().map(|(_, end)| *end).max().unwrap_or(0);
+    let (stated_ms, took_ms) = (stated.as_secs_f64() * 1000.0, took.as_secs_f64() * 1000.0);
+    let off_pct = if took_ms > 0.0 {
+        (stated_ms - took_ms) / took_ms * 100.0
+    } else {
+        0.0
+    };
+    Some(format!(
+        "tenta serve pass_cost word=prompt road={road} chunks={} rows={rows} context={context} stated_ms={stated_ms:.3} \
+         took_ms={took_ms:.3} off_pct={off_pct:.1}",
+        chunks.len()
+    ))
+}
+
+/// **What the seats of one batched prefill call did when they took their chunks**
+/// ([`ConcurrentServing::claim_call`]).
+#[derive(Default)]
+struct ClaimedCall {
+    /// The prompt tokens the seats that took their chunks wrote.
+    tokens: usize,
+    /// The prompt tokens the call's head seat has left, when it took its chunk.
+    head_remaining: Option<usize>,
+    /// The last seat that took its chunk.
+    last: Option<Turn>,
+    /// The first seat whose own prefill was refused, abandoned.
+    failed: Option<Turn>,
+}
+
+/// The share policy the scheduler judges seats under, declared from the tenants this deployment
+/// actually serves.
+///
+/// **The tenant list comes from the governor and not from a constant**, for the same reason the
+/// seat count comes from the backend: `TenantGovernor::admit` already refuses a tenant with no
+/// policy record, so the set of tenants that can hold a seat is a set this deployment has already
+/// written down. A second list here would be a second place to keep in agreement by hand, and the
+/// disagreement would show up as `SchedulerRefusal::UnknownTenant` on a request that was otherwise
+/// perfectly admissible.
+///
+/// The floor is `LoadShare::NONE`, and that is a statement rather than an omission: a floor is what
+/// makes a tenant *starved* and therefore untouchable by a higher-priority neighbour, and a
+/// deployment that has not decided how much of the device each tenant is guaranteed has not decided
+/// it. Every tenant is weighted one, so the deficit still moves grants between them — which is what
+/// makes the alternation in `two_requests_are_in_flight_at_once_and_the_scheduler_alternates_them`
+/// a fairness answer as well as an objective one.
+fn fairness_policy(entry: &ServingEntry) -> ServingResult<FairnessPolicy> {
+    let weights: Vec<(tenta_core_types::TenantId, u32)> = entry
+        .governor()
+        .tenants()
+        .into_iter()
+        .map(|tenant| (tenant, 1))
+        .collect();
+    FairnessPolicy::declared(&weights, LoadShare::NONE).map_err(|error| {
+        ServingRefusal::SchedulerRefused {
+            subject: "the fairness policy",
+            reason: format!("{error:?}"),
+        }
+    })
+}
+
+/// The objective every seat of this composition is scored under.
+///
+/// Ten weights, all declared, because `ObjectiveWeights::declared` refuses a partial set: a
+/// dimension nobody weighted would be weighted zero by omission, and a dimension weighted zero by
+/// omission is a dimension that silently stopped mattering. They are equal at one for the same
+/// reason [`RESERVED_UNITS`] is one number: this composition measures none of the ten yet, and a
+/// weighting invented to look considered would be a claim about a tuning that never happened.
+fn default_weights() -> ServingResult<ObjectiveWeights> {
+    let entries: Vec<(ObjectiveDimension, u32)> = ObjectiveDimension::ALL
+        .iter()
+        .map(|dimension| (*dimension, 1))
+        .collect();
+    ObjectiveWeights::declared(ObjectiveWeightsVersion::new(1), &entries).map_err(|error| {
+        ServingRefusal::SchedulerRefused {
+            subject: "the objective weights",
+            reason: format!("{error:?}"),
+        }
+    })
+}
+
+/// What one seat is worth on the nine dimensions the caller fills.
+///
+/// The tenth, `Fairness`, is refused here and filled by `OnlineScheduler::grant` from its own
+/// ledger — a caller that could write its own fairness merit could write itself to the front of
+/// the queue.
+///
+/// `Throughput` falls as a request generates, so a seat that has committed fewer tokens scores
+/// higher and the grant alternates rather than starving the newcomer. That is a **policy**, stated
+/// here in one line rather than emerging from an accident of ordering, and it is what
+/// `two_requests_are_in_flight_at_once_and_the_scheduler_alternates_them` reads.
+fn merits_of<R: FlowRuntime>(seat: &Seat<R>) -> ServingResult<PartialMerits> {
+    let committed = u64::try_from(seat.flight.committed_tokens()).unwrap_or(u64::MAX);
+    let throughput =
+        CostUnits::new(u64::from(u16::MAX).saturating_sub(committed.min(u64::from(u16::MAX))));
+    let entries = [
+        (ObjectiveDimension::Throughput, throughput),
+        (ObjectiveDimension::TimeToFirstToken, CostUnits::new(0)),
+        (ObjectiveDimension::InterTokenLatency, CostUnits::new(0)),
+        (ObjectiveDimension::Deadline, CostUnits::new(0)),
+        (ObjectiveDimension::Memory, CostUnits::new(0)),
+        (ObjectiveDimension::Energy, CostUnits::new(0)),
+        (ObjectiveDimension::Device, CostUnits::new(0)),
+        (ObjectiveDimension::Network, CostUnits::new(0)),
+        (ObjectiveDimension::CacheLocality, CostUnits::new(0)),
+    ];
+    PartialMerits::measured(&entries).map_err(|error| ServingRefusal::SchedulerRefused {
+        subject: "a candidate's merits",
+        reason: format!("{error:?}"),
+    })
+}
+
+/// The five dimensions two requests must agree on before one batch may hold both.
+///
+/// One key for every seat of this composition, and that is a true statement about it rather than a
+/// shortcut: one resident model, one element type, no adapters, one state semantics and one
+/// numerical plan is exactly what `ExecutorFlowRuntime` offers — `plan_variants` answers with a
+/// single `PlanEpoch::initial()`. The moment a second variant exists this has to be read off the
+/// flow's chosen plan, and `grouping_key_is_read_off_one_resident_plan` is the test that says so.
+fn grouping_key() -> ServingResult<GroupingKey> {
+    let layout = tenta_state::StateLayout::new(StateLayoutClass::Paged, 16).map_err(|error| {
+        ServingRefusal::SchedulerRefused {
+            subject: "the state layout of the grouping key",
+            reason: format!("{error:?}"),
+        }
+    })?;
+    Ok(GroupingKey::assembled(GroupingKeyDraft {
+        model_version: digest("resident-model", 1)?,
+        element_type: ElementType::Float(FloatType::new(RegisteredSemanticId::new(
+            SemanticNamespace::new("tenta-serving").map_err(quant_refusal)?,
+            SemanticName::new("resident-element").map_err(quant_refusal)?,
+            SemanticVersion::new(1),
+            digest("element-schema", 1)?,
+        ))),
+        adapter_set: digest("adapter-set", 0)?,
+        state_semantics: StateSemanticsKey::of(
+            StateKind::KvCache,
+            StateEncodingPhase::InUse,
+            layout,
+        ),
+        numerical_plan: digest("numerical-plan", 1)?,
+    }))
+}
+
+/// One element-type refusal in this crate's vocabulary.
+fn quant_refusal<E: std::fmt::Debug>(error: E) -> ServingRefusal {
+    ServingRefusal::SchedulerRefused {
+        subject: "the element type of the grouping key",
+        reason: format!("{error:?}"),
+    }
+}
+
+/// The one device this composition places work on.
+fn device_identity() -> ServingResult<DeviceId> {
+    DeviceId::new(SOLE_DEVICE).map_err(|error| ServingRefusal::SchedulerRefused {
+        subject: "the device identity",
+        reason: format!("{error:?}"),
+    })
+}
+
+/// A content hash in a named domain, over one number.
+///
+/// Not a cryptographic commitment to anything: these are the *identities* the scheduler compares
+/// for equality — an idempotency key, an adapter set that is empty, a numerical plan there is one
+/// of. Where a hash has to commit to bytes somebody could change, the crate that owns those bytes
+/// produces it; nothing here is that.
+fn digest(domain: &str, value: u64) -> ServingResult<ContentHash> {
+    let schema = SchemaId::new(domain, 1).map_err(|error| ServingRefusal::SchedulerRefused {
+        subject: "a schema identity",
+        reason: format!("{error:?}"),
+    })?;
+    let mut bytes = [0_u8; 32];
+    bytes[..8].copy_from_slice(&value.to_be_bytes());
+    Ok(ContentHash::new(schema, bytes))
+}
+
+/// **A seat's capacity cap, through the seat's own transport** (the review of 93be22159, its Medium): a cap that ends
+/// the request commits what its stream still held in a flush, and that record goes to the client through the same
+/// splitting transport its steps' records take, the reasoning split resumed and suspended as a step's is.
+fn cap_the_seat<R: FlowRuntime>(seat: &mut Seat<R>, short: crate::ports::CapacityShort) {
+    let state = seat.split.take().unwrap_or_else(|| {
+        crate::transport::SplitState::new(crate::reasoning::ReasoningSpan::none().splitter(false))
+    });
+    let mut split = crate::transport::SplittingTransport::resuming(seat.transport.as_mut(), state);
+    {
+        // stamped on the seat's timeline and timed as a step's fragments are (the review of 00a63877a, its Low 5)
+        let mut measured =
+            crate::transport::MeasuringTransport::around(&mut split, &mut seat.timeline);
+        seat.flight
+            .cap_for_capacity(short, &mut TimedTransport(&mut measured));
+    }
+    seat.split = Some(split.suspend());
+}
+
+/// **A transport that times what it sends**, for the diagnostic critical-path trace
+/// (`tenta_device::hot_trace`, off unless asked for): the fragments a turn writes to its client.
+struct TimedTransport<'a>(&'a mut dyn OutputTransport);
+
+impl OutputTransport for TimedTransport<'_> {
+    fn send(
+        &mut self,
+        delivery: &tenta_request_runtime::dispatch::Delivery,
+    ) -> tenta_request_runtime::dispatch::DeliveryOutcome {
+        let span = tenta_device::hot_trace::Span::start();
+        let outcome = self.0.send(delivery);
+        span.stop(tenta_device::hot_trace::Point::DriverTransport);
+        outcome
+    }
+}

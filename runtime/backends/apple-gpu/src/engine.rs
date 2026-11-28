@@ -1,0 +1,2271 @@
+// =============================================================================
+// File: engine.rs
+// Description: The dense Metal engine (TF-P02-077, B2): one seat of a Llama-style decoder (Bielik)
+//              run over a sealed arena, prompt and continuation, with an f16 key-value cache paged
+//              by a block table.
+// Example: let mut engine = DenseEngine::new(&device, plan, weights_base, capacity)?;
+//          let logits = engine.step(&device, arena, &tokens)?;
+// =============================================================================
+
+//! **What this is and is not.** The plan is the neutral `tenta_schedule::dense::dense_plan`, read
+//! from the metadata the arena was sealed against and admitted at this backend's strides; the
+//! weights are read in place from the sealed arena through views; every dispatch goes through
+//! [`KernelSet`]'s checked constructors. One seat only: the seat rules and batched passes come with
+//! the ABI words (B3). Each group of dispatches that Rust's borrows allow to share a command buffer
+//! shares one; the rest run as separate command buffers, which is correct and not yet fast (B8
+//! measures it).
+
+use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
+use crate::hybrid::{DflashDrive, FLUSH_LAYERS, FLUSH_MAX_ROWS};
+use crate::kernels::KernelSet;
+use crate::kv_stream;
+use crate::refusal::{AppleHandleKind, AppleRefusal, AppleResult};
+use crate::shape::{
+    AttentionShape, BlockFormat, ElementwiseShape, GatherShape, GemmShape, GemvShape,
+    PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
+};
+mod dflash;
+mod picks;
+mod seat_image;
+mod transfer;
+
+pub(crate) use crate::platform::{PassAnswers, Pick};
+pub(crate) use picks::{PickBuffers, encode_picks, read_answers, stage_picks};
+
+use tenta_pool_runtime::weights::{StagingSlots, StreamStep, WeightStream};
+use tenta_schedule::dense::{DensePlan, dense_plan};
+use tenta_schedule::plane::{Kind, Plane};
+use tenta_spill::SpillFile;
+
+/// **The arena a step reads, as the engine sees it** (`tenta_pool_runtime::weights::StreamArena`): the resident buffer, the
+/// tail buffer and where it starts when layers stream, and the spill file and the plan of the
+/// streamed run.
+pub(crate) struct ArenaView<'a> {
+    pub(crate) resident: &'a MetalBuffer,
+    pub(crate) tail: Option<(&'a MetalBuffer, usize)>,
+    pub(crate) stream: Option<(&'a SpillFile, &'a tenta_pool_runtime::weights::WeightPlan)>,
+}
+
+impl<'a> ArenaView<'a> {
+    /// **The bytes `[at, at + length)` of the arena, held in memory**: the resident buffer below
+    /// the run, the tail buffer past it. A streamed layer's bytes are never read through here.
+    pub(crate) fn view(&self, at: usize, length: usize) -> AppleResult<MetalView<'a>> {
+        match self.tail {
+            Some((tail, start)) if at >= start => Ok(MetalView::new(tail, at - start, length)?),
+            _ => Ok(MetalView::new(self.resident, at, length)?),
+        }
+    }
+}
+
+/// **What the engine keeps to stream a run of layers** (ADR-0040): the shared driver
+/// (`tenta_pool_runtime::weights::WeightStream`: the slot ledger and the first fault) and where its
+/// two staging slots sit in the pass's set (a unit is read straight into its slot and checked
+/// there, so there is no buffer of its own to read into).
+pub(crate) struct EngineStream {
+    pub(crate) driver: WeightStream,
+    /// The set index of slot 0; slot 1 follows it.
+    pub(crate) slot_base: usize,
+}
+
+/// **The staging slots of a pass's set**, as the shared driver writes them: shared-storage Metal
+/// buffers the host addresses, read into straight from the spill file. No byte of a leaf that does
+/// not match is ever read by a pass: a slot is staged before the command buffer that names it is
+/// opened, and a refusal leaves it all zeros.
+pub(crate) struct SetSlots<'a> {
+    pub(crate) set: &'a mut [MetalBuffer],
+    pub(crate) base: usize,
+}
+
+impl StagingSlots for SetSlots<'_> {
+    fn slot_host(&mut self, slot: usize) -> Option<&mut [u8]> {
+        self.set
+            .get_mut(self.base + slot)
+            .map(MetalBuffer::as_bytes_mut)
+    }
+}
+
+/// A streamed layer's failure, as the typed refusal it crosses the plugin as.
+pub(crate) fn stream_refusal(error: &std::io::Error) -> AppleRefusal {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<tenta_spill::StagedLeafMismatch>())
+    {
+        Some(mismatch) => AppleRefusal::ModelChunkMismatch {
+            tensor: mismatch.tensor.clone(),
+            leaf: mismatch.leaf,
+        },
+        None => AppleRefusal::WeightTiers(error.to_string()),
+    }
+}
+
+/// Where one layer's planes are read from in a pass.
+#[derive(Clone, Copy)]
+pub(crate) enum LayerSource {
+    /// The arena held in memory.
+    Arena,
+    /// A staging slot of the pass's set (its index there), holding streamed unit `unit`.
+    Slot { index: usize, unit: usize },
+}
+
+/// Positions one block of the key-value cache holds.
+pub(crate) const CACHE_BLOCK_POSITIONS: u32 = crate::placement::METAL_BLOCK_POSITIONS as u32;
+
+/// **The stride this backend's matrix kernels read one super-block of `kind` at.** `Q5` is the whole 176-byte `Q5_K` block (code 121) and `Q8` ADR-0016's
+/// 272-byte step (code 6), both read by the hybrid engine (`crate::hybrid`).
+#[must_use]
+pub(crate) const fn kernel_block_bytes(kind: Kind) -> usize {
+    match kind {
+        Kind::Q4 => BlockFormat::Q4K.block_bytes(),
+        Kind::Q5 => BlockFormat::Q5K.block_bytes(),
+        Kind::Q6 => BlockFormat::Q6K.block_bytes(),
+        Kind::Q8 => BlockFormat::Q8Step.block_bytes(),
+        Kind::Nvfp4 => BlockFormat::Nvfp4.block_bytes(),
+        Kind::Mxfp4 => BlockFormat::Mxfp4.block_bytes(),
+        Kind::Bf16 => BlockFormat::Bf16.block_bytes(),
+        // FP8 E4M3 a row's step: 256 one-byte codes (the row scales follow the codes); no Metal
+        // kernel reads it yet (`format_of` refuses it by name).
+        Kind::Fp8 => 256,
+        Kind::Affine(setting) => setting.step_bytes(),
+    }
+}
+
+pub(crate) fn format_of(kind: Kind) -> AppleResult<BlockFormat> {
+    match kind {
+        Kind::Q4 => Ok(BlockFormat::Q4K),
+        Kind::Q5 => Ok(BlockFormat::Q5K),
+        Kind::Q6 => Ok(BlockFormat::Q6K),
+        Kind::Q8 => Ok(BlockFormat::Q8Step),
+        Kind::Nvfp4 => Ok(BlockFormat::Nvfp4),
+        Kind::Mxfp4 => Ok(BlockFormat::Mxfp4),
+        Kind::Bf16 => Ok(BlockFormat::Bf16),
+        Kind::Fp8 => Err(AppleRefusal::NotComputed(
+            "an FP8 E4M3 plane of one scale a row (resident code 199): the Apple GPU has no kernel \
+             for it yet"
+                .to_owned(),
+        )),
+        Kind::Affine(setting) => Ok(BlockFormat::Affine(setting)),
+    }
+}
+
+pub(crate) fn narrow(value: usize, what: &str) -> AppleResult<u32> {
+    u32::try_from(value)
+        .map_err(|_| AppleRefusal::ModelManifest(format!("{what} {value} exceeds a u32")))
+}
+
+pub(crate) fn floats(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// A device buffer holding `bytes`, written once.
+pub(crate) fn uploaded(device: &MetalDevice, bytes: &[u8]) -> AppleResult<MetalBuffer> {
+    let mut buffer = device.allocate(bytes.len())?;
+    buffer.write(bytes)?;
+    Ok(buffer)
+}
+
+/// Positions of the longest run past which a decode row runs the split attention: below it the one
+/// dispatch of the plain attention is faster (Bielik 7B at 50 positions: 67 -> 77 tok/s; at 550 the
+/// split attention is faster, 60 against 51).
+/// Rows from which a prompt chunk walks the attention chunks itself (one dispatch) instead of
+/// running them side by side; the bits are the same.
+pub(crate) const ATTENTION_PROMPT_MIN_ROWS: usize = 32;
+
+/// **One seat of a dense model on the Metal device.**
+pub(crate) struct DenseEngine {
+    kernels: KernelSet,
+    plan: DensePlan,
+    /// Where the weights span starts in the arena: every plane offset is relative to it.
+    weights_base: usize,
+    attention_norms: Vec<MetalBuffer>,
+    feed_forward_norms: Vec<MetalBuffer>,
+    output_norm: MetalBuffer,
+    /// The seat's key-value cache, one paged f16 buffer each: the keys of layer `l` at `2l`, its
+    /// values at `2l + 1`.
+    caches: Vec<MetalBuffer>,
+    /// **The workspace's seats over one shared paged pool** (TF-P02-077 slice S2): each seat's
+    /// block table row and the positions it holds; the caches above are cut for the pool.
+    pool: crate::seats::SeatPool,
+    query_heads: u32,
+    kv_heads: u32,
+    head_width: u32,
+    /// The streamed run's state, when layers stream.
+    stream: Option<EngineStream>,
+    /// Whether the pass being encoded is a verify pass: products take the multi-row kernels.
+    rows_mode: bool,
+    /// **Whether the decode products run on the matrix units** (TF-P02-096): one kernel for the
+    /// single step, a verify pass and a batch of seats, every row the same whatever the others
+    /// are. Set while the workspace has several seats; one seat keeps the exact fp32 vector
+    /// product, which one token reads at memory speed.
+    matrix_decode: bool,
+    /// Whether the half copy of the current group's shared input has been made: the products of
+    /// a group share one conversion, but only if an earlier product of the group made it.
+    half_ready: std::cell::Cell<bool>,
+    /// The next product's input already has its half copy (the activation kernel made it).
+    half_given: std::cell::Cell<bool>,
+    /// **Whether the W8A8 prompt product runs** (the plan's required `int8` prompt activation,
+    /// `--prompt-precision w8a8`; see `hybrid::i8`), set when the engine is cut
+    /// ([`Self::set_prompt_int8`]).
+    prompt_int8: bool,
+    /// The W8A8 prefill product's int8 copies of the planes, made by the first pass under it,
+    /// whether the current group's input is quantised already, and the pass's scratch slots
+    /// (activations, their scales, the sums).
+    i8: Option<Box<crate::hybrid::i8::I8Weights>>,
+    i8_ready: std::cell::Cell<bool>,
+    i8_slots: std::cell::Cell<(usize, usize, usize)>,
+    /// Per seat: the verify pass it has not committed yet — the positions it held before and the
+    /// rows that were run.
+    pending: Vec<Option<(usize, usize)>>,
+    /// **The persistent pick buffers** (ABI group 33): lent to every pass's set and given back;
+    /// `None` only inside a pass, or after a pass that failed before giving them back.
+    picks: Option<PickBuffers>,
+    /// **The DFlash block-diffusion drafter, when attached** (TF-P02-104, the Bielik drafters).
+    dflash: Option<Box<crate::hybrid::DflashState>>,
+    /// The captured residual rows of the last pass, made when a DFlash drafter is attached.
+    capture: Option<MetalBuffer>,
+    /// The bytes the attached DFlash drafter's rings are charged to the pool's budget
+    /// (`OneBudget(P)`).
+    dflash_ring_bytes: u64,
+    /// **The pass's working buffers, kept from pass to pass** (the memory contract's C1.3: one scratch, not a set allocated
+    /// every pass): one a role, [`PASS_ROLES`] of them in the set's order, each the widest a pass has asked of it, but the split
+    /// attention's partials (they grow with the rows' context), the W8A8 scratch and the capture, kept up to [`kept_bound`].
+    scratch: crate::pass_scratch::PassScratch,
+    /// **The stream window a pass reads a seat's blocks on the disk tier through** (ADR-0069 B3, commit 3), cut only
+    /// where the pool has a disk store ([`Self::cut_stream_window`]).
+    stream_window: Option<kv_stream::StreamWindow>,
+}
+
+/// **The dense pass's working roles, in the order its set holds them**: the eight row roles (hidden, spare, normed, query,
+/// key, value, attended, projected), the three feed-forward roles, the last normed rows, the logits, the tokens, the rotary
+/// table, the split attention's partials, the half copy, the three W8A8 roles and the capture.
+const PASS_ROLES: usize = 21;
+/// **The planes the dense engine's W8A8 product rewrites** (`hybrid::i8`): every product of the layers but the down
+/// projection ([`crate::hybrid::i8::DOWN_IN_HALF`]). One list for the engine that makes the copies and for the
+/// working set that prices them.
+pub(crate) fn dense_i8_candidates(plan: &DensePlan) -> Vec<Plane> {
+    let mut wanted: Vec<Plane> = Vec::new();
+    for layer in &plan.layers {
+        wanted.extend([
+            layer.query,
+            layer.key,
+            layer.value,
+            layer.output,
+            layer.gate,
+            layer.up,
+        ]);
+        if !crate::hybrid::i8::DOWN_IN_HALF {
+            wanted.push(layer.down);
+        }
+    }
+    wanted
+}
+
+/// **The int8 copies a model of the dense schedule holds under the W8A8 plan**, from its metadata alone (the
+/// constants-free geometry, `tenta_schedule::dense::dense_geometry`): what a working set prices before any load.
+///
+/// # Errors
+///
+/// [`AppleRefusal::ModelManifest`] where the metadata is not a plan this engine reads.
+pub(crate) fn dense_i8_planes_priced(
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    page: u64,
+) -> AppleResult<u64> {
+    let plan = tenta_schedule::dense::dense_geometry(metadata, kernel_block_bytes)
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    crate::hybrid::i8::planes_bytes(
+        dense_i8_candidates(&plan)
+            .into_iter()
+            .map(|plane| (plane, plane.rows)),
+        page,
+    )
+    .ok_or(AppleRefusal::OutOfRange)
+}
+
+/// **The most bytes a role is kept at from pass to pass** ([`crate::pass_scratch::PassScratch::take_within`]): the row
+/// roles and the half copy whatever a pass asked; the split attention's partials (`15`) up to their bound; the W8A8
+/// scratch (`17` to `19`) and the capture (`20`) as the one-word placeholder of a pass that does not use them, a pass
+/// that does cutting its own for itself alone.
+const fn kept_bound(role: usize) -> u64 {
+    match role {
+        15 => crate::placement::PASS_PARTIALS_KEPT_BYTES,
+        17..=20 => crate::placement::PASS_PLACEHOLDER_BYTES,
+        _ => u64::MAX,
+    }
+}
+
+use crate::placement::VERIFY_MAX_ROWS;
+
+impl DenseEngine {
+    #[cfg(test)]
+    pub(crate) fn report_host_backings(&self) {
+        let owner = "dense-until-host-owner-and-final-binding-drop";
+        crate::host_backings::vector(owner, "plan.layers", &self.plan.layers);
+        crate::host_backings::vector(owner, "plan.output_norm", &self.plan.output_norm);
+        crate::host_backings::vector(owner, "plan.arena_sources", &self.plan.arena_sources);
+        for (index, layer) in self.plan.layers.iter().enumerate() {
+            crate::host_backings::vector(
+                owner,
+                &format!("plan.layer[{index}].attention_norm"),
+                &layer.attention_norm,
+            );
+            crate::host_backings::vector(
+                owner,
+                &format!("plan.layer[{index}].feed_forward_norm"),
+                &layer.feed_forward_norm,
+            );
+        }
+    }
+
+    /// The engine for the dense model `metadata` describes, over an arena whose weights span starts
+    /// at `weights_base` and whose constants span is `constants`: `seats.seats` seats of
+    /// `seats.window` positions over a pool of `seats.pool_blocks` blocks.
+    pub(crate) fn new(
+        device: &MetalDevice,
+        metadata: &tenta_execution_artifact::ResidentMetadata,
+        constants: &[u8],
+        weights_base: usize,
+        seats: crate::placement::SeatPlan,
+        streaming: Option<&tenta_pool_runtime::weights::WeightPlan>,
+    ) -> AppleResult<Self> {
+        let mut plan = dense_plan(metadata, constants, kernel_block_bytes)
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        let query_heads = narrow(plan.shape.query_heads, "query heads")?;
+        let hidden = plan.shape.hidden;
+        if query_heads == 0 || hidden % plan.shape.query_heads != 0 {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "a width of {hidden} is not {query_heads} whole heads"
+            )));
+        }
+        let head_width = narrow(hidden / plan.shape.query_heads, "head width")?;
+        if plan.shape.kv_elements % head_width as usize != 0 {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "{} key-value elements is not a whole number of {head_width}-element heads",
+                plan.shape.kv_elements
+            )));
+        }
+        let kv_heads = narrow(
+            plan.shape.kv_elements / head_width as usize,
+            "key-value heads",
+        )?;
+        let mut pool = crate::seats::SeatPool::new(
+            device,
+            narrow(plan.shape.kv_elements, "key-value elements")?,
+            head_width,
+            seats,
+        )?;
+        // **Under `OneBudget(P)`** the caches and the drafter's rings are charged to one budget,
+        // and the caches start no larger than it holds.
+        let cache_buffers = 2 * plan.layer_count as u64;
+        let budget = match seats.budget {
+            Some(bytes) => Some((
+                bytes,
+                crate::platform::page_bytes().ok_or(AppleRefusal::OutOfRange)?,
+            )),
+            None => None,
+        };
+        let start = budget.map_or(crate::seats::INITIAL_COMMIT_BLOCKS, |(bytes, page)| {
+            crate::seats::INITIAL_COMMIT_BLOCKS
+                .min(pool.cache_blocks_within(pool.first_cut_bytes(bytes), cache_buffers, page))
+                .max(1)
+        });
+        pool.start_lazy(start, cache_buffers as usize)?;
+        let paging = pool.paging();
+        if let Some((bytes, page)) = budget {
+            pool.hold_under(device.budget_ledger(), bytes, cache_buffers, page)?;
+        }
+        let mut caches = Vec::with_capacity(2 * plan.layer_count);
+        let mut attention_norms = Vec::with_capacity(plan.layer_count);
+        let mut feed_forward_norms = Vec::with_capacity(plan.layer_count);
+        for layer in &plan.layers {
+            caches.push(device.allocate_as(pool.holding(), paging.key_cache_bytes())?);
+            caches.push(device.allocate_as(pool.holding(), paging.value_cache_bytes())?);
+            attention_norms.push(uploaded(device, &floats(&layer.attention_norm))?);
+            feed_forward_norms.push(uploaded(device, &floats(&layer.feed_forward_norm))?);
+        }
+        // **Two staging slots in the pass's set**, after the caches, when layers stream: a pass
+        // reads a streamed layer from the slot its unit was staged into, and the slots are written
+        // only between command buffers.
+        let stream = match streaming.filter(|plan| plan.streams()) {
+            Some(tiers) => {
+                let slot_bytes =
+                    usize::try_from(tiers.slot_bytes).map_err(|_| AppleRefusal::OutOfRange)?;
+                let slot_base = caches.len();
+                for _ in 0..tenta_spill::STAGING_SLOTS {
+                    caches.push(device.allocate(slot_bytes)?);
+                }
+                Some(EngineStream {
+                    driver: WeightStream::default(),
+                    slot_base,
+                })
+            }
+            None => None,
+        };
+        let output_norm = uploaded(device, &floats(&plan.output_norm))?;
+        // the device holds the norms now; the host keeps no second copy (the memory contract's C5)
+        plan.output_norm = Vec::new();
+        for layer in &mut plan.layers {
+            layer.attention_norm = Vec::new();
+            layer.feed_forward_norm = Vec::new();
+        }
+        let seats_total = pool.seats();
+        let matrix_decode = true;
+        let picks = PickBuffers::new(device, seats_total)?;
+        Ok(Self {
+            kernels: KernelSet::compile(device)?,
+            plan,
+            weights_base,
+            attention_norms,
+            feed_forward_norms,
+            output_norm,
+            caches,
+            pool,
+            query_heads,
+            kv_heads,
+            head_width,
+            stream,
+            rows_mode: false,
+            matrix_decode,
+            half_ready: std::cell::Cell::new(false),
+            half_given: std::cell::Cell::new(false),
+            prompt_int8: false,
+            i8: None,
+            i8_ready: std::cell::Cell::new(false),
+            i8_slots: std::cell::Cell::new((0, 0, 0)),
+            pending: vec![None; seats_total],
+            picks: Some(picks),
+            dflash: None,
+            capture: None,
+            dflash_ring_bytes: 0,
+            scratch: crate::pass_scratch::PassScratch::new(PASS_ROLES),
+            stream_window: None,
+        })
+    }
+
+    /// **Cuts the pass's kept scratch for passes of at most `chunk` rows**, each role at what
+    /// [`crate::placement::dense_pass_scratch_buffers`] prices it for `shape` (the memory contract's C1.3 and C6: the device
+    /// holds the working set the plan priced from the cut, and no pass allocates a kept role).
+    pub(crate) fn cut_pass_scratch(
+        &mut self,
+        device: &MetalDevice,
+        shape: &tenta_device::plugin::repr::ModelShapeRepr,
+        chunk: u64,
+    ) -> AppleResult<()> {
+        let priced = crate::placement::dense_pass_scratch_buffers(shape, chunk)
+            .ok_or(AppleRefusal::OutOfRange)?;
+        self.scratch.cut(
+            device,
+            crate::placement::DENSE_PASS_SCRATCH_ROLES
+                .into_iter()
+                .zip(priced),
+        )
+    }
+
+    /// Tests: poison every kept pass working buffer before each pass takes it ([`crate::pass_scratch::PassScratch`]).
+    #[cfg(test)]
+    pub(crate) fn poison_pass_scratch(&mut self, poison: bool) {
+        self.scratch.set_poison(poison);
+    }
+
+    /// Tests: the bytes the pass's kept working buffers hold.
+    #[cfg(test)]
+    pub(crate) fn pass_scratch_bytes(&self) -> usize {
+        self.scratch.kept_bytes()
+    }
+
+    /// The vocabulary the head answers.
+    pub(crate) const fn vocabulary(&self) -> usize {
+        self.plan.vocabulary
+    }
+
+    /// The plane's bytes inside the arena held in memory.
+    fn weights<'a>(&self, arena: &ArenaView<'a>, plane: Plane) -> AppleResult<MetalView<'a>> {
+        let offset = usize::try_from(plane.offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(self.weights_base))
+            .ok_or(AppleRefusal::OutOfRange)?;
+        arena.view(offset, plane.bytes)
+    }
+
+    /// **The layers' key and value caches, and nothing else of the pass's set**: a streamed run's two
+    /// staging slots stand after them in [`Self::caches`] and are no layer's cache, so the image roads
+    /// (a park, a prefix transfer, a seat image) and the pool's view read through here.
+    pub(crate) fn layer_caches(&self) -> impl Iterator<Item = &MetalBuffer> {
+        self.caches.iter().take(2 * self.plan.layers.len())
+    }
+
+    /// [`Self::layer_caches`], to write.
+    pub(crate) fn layer_caches_mut(&mut self) -> impl Iterator<Item = &mut MetalBuffer> {
+        let layers = 2 * self.plan.layers.len();
+        self.caches.iter_mut().take(layers)
+    }
+
+    /// Whether each staging slot holds nothing but zeros (tests only): what a refused staging leaves.
+    #[cfg(test)]
+    pub(crate) fn staging_slots_zeroed(&self) -> Vec<bool> {
+        self.stream.as_ref().map_or_else(Vec::new, |stream| {
+            (0..tenta_spill::STAGING_SLOTS)
+                .filter_map(|slot| self.caches.get(stream.slot_base + slot))
+                .map(|slot| slot.as_bytes().iter().all(|byte| *byte == 0))
+                .collect()
+        })
+    }
+
+    /// **Encodes `output = input · planeᵀ`** with the plane read from the arena held in memory, or
+    /// — for a streamed layer — from the staging slot its unit was staged into.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_product<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        arena: &ArenaView<'s>,
+        source: LayerSource,
+        plane: Plane,
+        rows: u32,
+        input: usize,
+        output: usize,
+        (half, convert): (usize, bool),
+    ) -> AppleResult<()> {
+        // A product that starts a group of products sharing an input drops the previous group's
+        // conversion, whether or not it makes one itself.
+        if convert {
+            self.half_ready.set(self.half_given.take());
+        }
+        match source {
+            LayerSource::Arena => {
+                let weights = self.weights(arena, plane)?;
+                if self.encode_i8_product(batch, plane, rows, input, output, convert)? {
+                    if convert {
+                        self.half_ready.set(false);
+                    }
+                    return Ok(());
+                }
+                // **The decode product** (TF-P02-096): one matrix-unit kernel for the single step,
+                // a verify pass and a batch of seats, so every row is the row that token alone
+                // gives; a prefill chunk of 32 tokens or more takes the prefill product instead.
+                let format = format_of(plane.kind)?;
+                let columns = narrow(plane.columns, "plane columns")?;
+                if self.matrix_decode
+                    && self.kernels.nax_decode_serves(format, columns)
+                    && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
+                {
+                    let shape = GemvShape::new(format, narrow(plane.rows, "plane rows")?, columns)?;
+                    // A product that made the conversion waits for it; one that shares it does
+                    // not wait for the product that came before.
+                    let mut ordered = convert;
+                    if !self.half_ready.get() {
+                        batch.encode(move |set| {
+                            let ([source], [copy]) = set.slots([input], [half])?;
+                            self.kernels.convert_f16(rows * columns, source, copy)
+                        })?;
+                        self.half_ready.set(true);
+                        ordered = true;
+                    }
+                    if ordered {
+                        batch.encode(move |set| {
+                            let ([copy], [output]) = set.slots([half], [output])?;
+                            self.kernels
+                                .gemv_nax_decode(shape, rows, weights, copy, output)
+                        })?;
+                    } else {
+                        batch.encode_unordered(move |set| {
+                            let ([copy], [output]) = set.slots([half], [output])?;
+                            self.kernels
+                                .gemv_nax_decode(shape, rows, weights, copy, output)
+                        })?;
+                    }
+                    return Ok(());
+                }
+                // **A prefill chunk on the matrix units** reads a half copy of its input, made first
+                // (and shared by the products of a group).
+                if self.matrix_decode && self.kernels.mpp_gemm_serves(format, rows, columns) {
+                    let mut ordered = convert;
+                    if !self.half_ready.get() {
+                        batch.encode(move |set| {
+                            let ([source], [copy]) = set.slots([input], [half])?;
+                            self.kernels.convert_f16(rows * columns, source, copy)
+                        })?;
+                        self.half_ready.set(true);
+                        ordered = true;
+                    }
+                    let shape =
+                        GemmShape::new(format, rows, narrow(plane.rows, "plane rows")?, columns)?;
+                    if ordered {
+                        batch.encode(move |set| {
+                            let ([copy], [output]) = set.slots([half], [output])?;
+                            self.kernels.gemm_mpp_f16(shape, weights, copy, output)
+                        })?;
+                    } else {
+                        batch.encode_unordered(move |set| {
+                            let ([copy], [output]) = set.slots([half], [output])?;
+                            self.kernels.gemm_mpp_f16(shape, weights, copy, output)
+                        })?;
+                    }
+                    return Ok(());
+                }
+                Err(KernelSet::product_refusal(format, columns).into())
+            }
+            LayerSource::Slot { index, unit } => {
+                let offset = arena
+                    .stream
+                    .ok_or_else(|| {
+                        AppleRefusal::WeightTiers(
+                            "a streamed layer with no stream to read it from".to_owned(),
+                        )
+                    })?
+                    .1
+                    .offset_in_unit(unit, plane.offset, plane.bytes as u64)
+                    .map_err(|error| stream_refusal(&error))?;
+                // The same matrix-unit products as a layer held in memory, reading the plane from
+                // its staging slot, so a streamed run answers what the whole model does.
+                let format = format_of(plane.kind)?;
+                let columns = narrow(plane.columns, "plane columns")?;
+                let plane_rows = narrow(plane.rows, "plane rows")?;
+                let decode = self.matrix_decode
+                    && self.kernels.nax_decode_serves(format, columns)
+                    && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS);
+                let prefill = !decode
+                    && self.matrix_decode
+                    && self.kernels.mpp_gemm_serves(format, rows, columns);
+                if decode || prefill {
+                    let mut ordered = convert;
+                    if !self.half_ready.get() {
+                        batch.encode(move |set| {
+                            let ([source], [copy]) = set.slots([input], [half])?;
+                            self.kernels.convert_f16(rows * columns, source, copy)
+                        })?;
+                        self.half_ready.set(true);
+                        ordered = true;
+                    }
+                    macro_rules! product {
+                        () => {
+                            move |set| {
+                                let ([copy, slot], [output]) =
+                                    set.slots([half, index], [output])?;
+                                let weights = MetalView::new(slot, offset, plane.bytes)?;
+                                if decode {
+                                    self.kernels.gemv_nax_decode(
+                                        GemvShape::new(format, plane_rows, columns)?,
+                                        rows,
+                                        weights,
+                                        copy,
+                                        output,
+                                    )
+                                } else {
+                                    self.kernels.gemm_mpp_f16(
+                                        GemmShape::new(format, rows, plane_rows, columns)?,
+                                        weights,
+                                        copy,
+                                        output,
+                                    )
+                                }
+                            }
+                        };
+                    }
+                    if ordered {
+                        batch.encode(product!())?;
+                    } else {
+                        batch.encode_unordered(product!())?;
+                    }
+                    return Ok(());
+                }
+                Err(KernelSet::product_refusal(format, columns).into())
+            }
+        }
+    }
+
+    /// **The planes the W8A8 product rewrites** (`hybrid::i8`): every product of the layers but the
+    /// down projection, whose input the gated activation's outliers make too wide for one scale a
+    /// token ([`crate::hybrid::i8::DOWN_IN_HALF`]). [`crate::hybrid::i8::takes_i8`] filters them.
+    fn i8_candidates(&self) -> Vec<Plane> {
+        dense_i8_candidates(&self.plan)
+    }
+
+    /// **Turns the W8A8 prompt product on or off** (the plan's required `int8` prompt activation,
+    /// [`crate::precision::LoadPrecision::prompt_int8`]), when the engine is cut. Refused by name
+    /// where it cannot run: layers that stream from disk (their planes have no resident int8 copy),
+    /// no matrix units, or no plane that takes an int8 copy.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::PrecisionRefused`] naming why, with nothing changed.
+    pub(crate) fn set_prompt_int8(&mut self, on: bool) -> AppleResult<()> {
+        if on {
+            if self.stream.is_some() {
+                return Err(AppleRefusal::PrecisionRefused(
+                    "the W8A8 prompt product (--prompt-precision w8a8) reads an int8 copy of every \
+                     plane beside the resident weights, and this dense run streams layers from disk"
+                        .to_owned(),
+                ));
+            }
+            crate::hybrid::i8::cannot_compute(
+                self.kernels.i8_serves(BlockFormat::Q4K, 256),
+                self.i8_candidates()
+                    .into_iter()
+                    .map(|plane| (plane, plane.rows)),
+                "dense",
+            )?;
+        }
+        self.prompt_int8 = on;
+        Ok(())
+    }
+
+    /// **Makes the int8 copies under the W8A8 plan** (`hybrid::i8`), one dispatch a plane: when the engine is cut
+    /// (the seal, so the load holds them and the post-load check sees them), and a pass asks again, which then finds
+    /// them made.
+    pub(crate) fn ensure_i8(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+    ) -> AppleResult<()> {
+        use crate::hybrid::i8::{I8Plane, I8Weights, takes_i8};
+        if self.i8.is_some()
+            || self.stream.is_some()
+            || !self.prompt_int8
+            || !self.kernels.i8_serves(BlockFormat::Q4K, 256)
+        {
+            return Ok(());
+        }
+        let wanted = self.i8_candidates();
+        let mut planes = std::collections::HashMap::new();
+        let (mut widest_rows, mut widest_columns) = (0_usize, 0_usize);
+        for plane in wanted {
+            if planes.contains_key(&plane.offset) {
+                continue;
+            }
+            if !takes_i8(plane, plane.rows) {
+                continue;
+            }
+            let format = format_of(plane.kind)?;
+            let (rows_u, columns_u) = (
+                narrow(plane.rows, "plane rows")?,
+                narrow(plane.columns, "columns")?,
+            );
+            let shape =
+                GemvShape::new(format, rows_u, columns_u)?.with_group_shift(plane.group_shift)?;
+            let weights_held = crate::device::HeldAs::Weights;
+            let mut weights = device.allocate_as(weights_held, plane.rows * plane.columns)?;
+            let mut scales = device.allocate_as(weights_held, plane.rows * 4)?;
+            let source = self.weights(arena, plane)?;
+            device.run(&[self.kernels.quantize_weight_i8(
+                shape,
+                source,
+                &mut weights,
+                &mut scales,
+            )?])?;
+            widest_rows = widest_rows.max(plane.rows);
+            widest_columns = widest_columns.max(plane.columns);
+            planes.insert(
+                plane.offset,
+                I8Plane {
+                    weights,
+                    scales,
+                    rows: rows_u,
+                    columns: columns_u,
+                },
+            );
+        }
+        self.i8 = Some(Box::new(I8Weights {
+            planes,
+            widest_rows,
+            widest_columns,
+        }));
+        Ok(())
+    }
+
+    /// **The W8A8 product of `plane`** when this chunk takes it: quantise the input once for the
+    /// products of a group that share it, the int8 product, the scale pass. `false` when it does
+    /// not (the caller then encodes the half-precision product).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_i8_product<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        plane: Plane,
+        tokens: u32,
+        input: usize,
+        output: usize,
+        convert: bool,
+    ) -> AppleResult<bool> {
+        let Some(i8) = self.i8.as_ref() else {
+            return Ok(false);
+        };
+        if self.rows_mode || tokens < crate::kernels::MPP_MIN_TOKENS {
+            return Ok(false);
+        }
+        let Some(copy) = i8.planes.get(&plane.offset) else {
+            return Ok(false);
+        };
+        if copy.rows as usize != plane.rows {
+            return Ok(false);
+        }
+        if convert {
+            self.i8_ready.set(false);
+        }
+        let kernels = &self.kernels;
+        let (act, act_scale, sums) = self.i8_slots.get();
+        let columns = copy.columns;
+        if !self.i8_ready.get() {
+            batch.encode(move |set| {
+                let ([source], [quantised, scales]) = set.slots([input], [act, act_scale])?;
+                kernels.quantize_act_i8(tokens, columns, source, quantised, scales)
+            })?;
+            self.i8_ready.set(true);
+        }
+        let weights = MetalView::new(&copy.weights, 0, copy.weights.byte_len())?;
+        let row_scales = MetalView::new(&copy.scales, 0, copy.scales.byte_len())?;
+        let n = copy.rows;
+        batch.encode(move |set| {
+            let ([quantised], [sums]) = set.slots([act], [sums])?;
+            kernels.gemm_i8((tokens, n, columns), quantised, weights, sums)
+        })?;
+        batch.encode(move |set| {
+            let ([sums, scales], [output]) = set.slots([sums, act_scale], [output])?;
+            kernels.scale_i32((tokens, n), sums, scales, row_scales, output)
+        })?;
+        Ok(true)
+    }
+
+    /// **Cuts the caches down past the live blocks where another workspace of the device can use the bytes** (the memory
+    /// plan's A12, [`crate::seats::SeatPool::trim_target`]): after a seat or a prefix gave blocks back, so a give-back the
+    /// room broker asked for returns its bytes to the device's ledger. The blocks held past the cut move below it first
+    /// (the shared manager's relocation and cut, `crate::pool_view::trim_to`), each block's bytes copied into its new place in the smaller buffers, so a cached prefix
+    /// above the freed blocks does not keep them; answers the moves `(from, to)`, which the caller applies to every prefix
+    /// handle and seat import. A word's work under the backend's lock: no pass of this engine is in flight.
+    pub(crate) fn trim_released(&mut self, device: &MetalDevice) -> AppleResult<Vec<(u32, u32)>> {
+        let Some(target) = self.pool.trim_target() else {
+            return Ok(Vec::new());
+        };
+        // the new buffers are made beside the old before anything is charged: a device that cannot give them leaves the
+        // caches as they are, and a refused allocation changes nothing (no rewind, no shrink of the budget)
+        let (_, bytes) = self.pool.cut_paging(target)?;
+        if self
+            .pool
+            .past_device(bytes, || crate::seats::device_can_give(device))
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
+        // every block past the target moves below it first (the shared manager's relocation under this device's rule):
+        // a cached prefix above the blocks a release freed would otherwise keep them all; a trim that cannot bring the
+        // held blocks below it is not asked
+        if !self.pool.renumbers_below(target) {
+            return Ok(Vec::new());
+        }
+        crate::pool_view::trim_to(self, device, target)
+    }
+
+    /// **Refits the pool's block limit to its account's reach now** (`OneBudget(P)`), before the host reads the seat
+    /// figures: another workspace's map or give-back shows in the free blocks.
+    pub(crate) fn refit_budget(&mut self) {
+        self.pool.refit_budget();
+    }
+
+    /// **Promises `seat` room for `positions`, or answers the shortfall**, the caches cut for what the promise lacks
+    /// first (ADR-0069 A2-3, [`crate::pool_view::reserve_backed`]).
+    pub(crate) fn reserve(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+        positions: usize,
+    ) -> AppleResult<Option<(usize, usize)>> {
+        self.pool.recover(|| crate::seats::device_can_give(device));
+        crate::pool_view::reserve_backed(self, device, |engine| {
+            engine.pool.reserve(seat, positions)
+        })
+    }
+
+    /// **Replaces the key and value caches for `target` blocks**, larger or smaller (never below a live
+    /// block), keeping every byte below it, with `moves` made in the same replacement (the shared manager's cut,
+    /// ADR-0069 A2): each moved block's bytes are copied once from its old place in the old buffers into its new place
+    /// in the new ones; the map already names the targets (the manager relocated it first), so no live block lies past
+    /// `target`. A growth charges the pool's budget first; a cut down builds the smaller buffers first and credits
+    /// them after ([`crate::seats::SeatPool::plan_down`]). Between command buffers. **Reached only through
+    /// [`crate::pool_view::ArenaHost::recut`] and `recut_moving`**, which order it behind the card's jobs and swap the
+    /// copy queue's places after.
+    fn cut_caches_for(
+        &mut self,
+        device: &MetalDevice,
+        target: usize,
+        moves: &[(u32, u32)],
+    ) -> AppleResult<()> {
+        let before = self.pool.committed_blocks();
+        if target < before {
+            // **a cut down builds the smaller buffers first and commits after**: the commit credits the bytes the old
+            // buffers hold, so it comes only once they can be dropped; a refusal before it changes nothing
+            let paging = self
+                .pool
+                .plan_down(target, || crate::seats::device_can_give(device))?;
+            let regrown = self.recut_caches(device, paging, moves)?;
+            self.pool.commit(target)?;
+            for (place, buffer) in regrown.into_iter().enumerate() {
+                self.caches[place] = buffer;
+            }
+            return Ok(());
+        }
+        let charged = self.pool.budget_caches();
+        self.pool.commit(target)?;
+        let grown = self
+            .pool
+            .budget_caches()
+            .zip(charged)
+            .map_or(0, |(now, was)| now.saturating_sub(was));
+        // **a growth past what the device can give is refused before it is made** (plan 3.5): the new
+        // buffers are cut while the old ones live, so their whole bytes are the peak; the charge goes
+        // back first, then the budget shrinks by the growth
+        let free = || crate::seats::device_can_give(device);
+        let peak = self.pool.budget_caches().unwrap_or(0);
+        if let Some(can_give) = self.pool.past_device(peak, free) {
+            self.pool.rewind_commit(before)?;
+            return Err(self.pool.refuse_map(grown, can_give));
+        }
+        match self.recut_caches(device, self.pool.paging(), moves) {
+            Ok(regrown) => {
+                for (place, buffer) in regrown.into_iter().enumerate() {
+                    self.caches[place] = buffer;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // a growth the device refused shrinks the budget by what it asked (plan 3.5)
+                self.pool.rewind_commit(before)?;
+                self.pool.backed(grown, free, Err(error))
+            }
+        }
+    }
+
+    /// The key and value caches re-cut for `paging`, each holding what the old one held below it.
+    fn recut_caches(
+        &self,
+        device: &MetalDevice,
+        paging: crate::shape::KvPaging,
+        moves: &[(u32, u32)],
+    ) -> AppleResult<Vec<MetalBuffer>> {
+        let mut regrown = Vec::with_capacity(2 * self.plan.layer_count);
+        for place in 0..2 * self.plan.layer_count {
+            let old = self.caches.get(place).ok_or(AppleRefusal::OutOfRange)?;
+            let (bytes, block) = if place % 2 == 0 {
+                (paging.key_cache_bytes(), paging.key_block_bytes())
+            } else {
+                (paging.value_cache_bytes(), paging.value_block_bytes())
+            };
+            let mut new = crate::seats::regrown(device, self.pool.holding(), old, bytes)?;
+            crate::seats::copy_moved_blocks(old, &mut new, moves, block)?;
+            regrown.push(new);
+        }
+        Ok(regrown)
+    }
+
+    /// **Makes room under the pool's budget for a record of `bytes`** (`OneBudget(P)`): the caches
+    /// are cut down past their live blocks where that is what it takes; refused when it does not fit.
+    pub(crate) fn room_for_record(&mut self, device: &MetalDevice, bytes: u64) -> AppleResult<()> {
+        // what refused maps took comes back where the device has it again (plan 3.5)
+        self.pool.recover(|| crate::seats::device_can_give(device));
+        match self.pool.record_room(bytes) {
+            crate::seats::RecordRoom::Now => Ok(()),
+            crate::seats::RecordRoom::AfterRecut(target) => {
+                crate::pool_view::ArenaHost::recut(self, device, target)?;
+                if self.pool.record_room(bytes) == crate::seats::RecordRoom::Now {
+                    Ok(())
+                } else {
+                    Err(no_room(&self.pool, bytes))
+                }
+            }
+            crate::seats::RecordRoom::None(_) => Err(no_room(&self.pool, bytes)),
+        }
+    }
+
+    /// The bytes `buffers` ring buffers of `bytes` each are charged (0 without a budget).
+    pub(crate) fn ring_charge(&self, buffers: usize, bytes: usize) -> u64 {
+        self.pool.budget().map_or(0, |budget| {
+            buffers as u64 * crate::seats::paged(bytes, budget.granule())
+        })
+    }
+
+    /// **What of the pool's budget this engine cannot give an imported image** (the rule of
+    /// [`crate::seats::SeatPool::import_fit`]): one ring of an attached DFlash drafter, cut at its attach and held
+    /// until it is detached (the rings cut later are for seats that follow, counted as theirs). The dense engine
+    /// draws nothing else from its pool's budget, and nothing without one.
+    pub(crate) fn import_fixed_bytes(&self) -> u64 {
+        use crate::hybrid::DrafterHost as _;
+        let cut = self
+            .dflash_slot()
+            .as_ref()
+            .map_or(0, |state| state.rings_cut());
+        self.dflash_ring_bytes / (cut.max(1) as u64)
+    }
+
+    /// **Charges the attached drafter's allocated rings** to the pool's budget.
+    pub(crate) fn hold_drafter_rings(&mut self, bytes: u64) -> AppleResult<()> {
+        if self.pool.budget().is_none() {
+            return Ok(());
+        }
+        // the difference to what is charged: a refusal leaves the charge as it was
+        let held = self.dflash_ring_bytes;
+        if bytes >= held {
+            self.pool.hold_record(bytes - held)?;
+        } else {
+            self.pool.release_record(held - bytes)?;
+        }
+        self.dflash_ring_bytes = bytes;
+        Ok(())
+    }
+
+    /// Gives a detached drafter's rings back to the pool's budget.
+    pub(crate) fn release_drafter_rings(&mut self) {
+        let bytes = std::mem::take(&mut self.dflash_ring_bytes);
+        if bytes > 0 {
+            let _ = self.pool.release_record(bytes);
+        }
+    }
+
+    /// **Puts an empty engine's pool under one budget of `bytes`** (`OneBudget(P)`, a test's way to the
+    /// budget ABI 50's `POOL_ONE_BUDGET` cuts the pool under): refused while any seat holds anything.
+    /// The caches are first cut down to what the budget can hold, where they are cut larger.
+    #[cfg(test)]
+    pub(crate) fn hold_under_budget(
+        &mut self,
+        device: &MetalDevice,
+        bytes: u64,
+    ) -> AppleResult<()> {
+        if (0..self.pool.seats()).any(|seat| self.pool.held_blocks(seat) != 0)
+            || self.dflash.is_some()
+        {
+            return Err(AppleRefusal::StillHeld(
+                crate::refusal::AppleHandleKind::Model,
+            ));
+        }
+        let page = crate::platform::page_bytes().ok_or(AppleRefusal::OutOfRange)?;
+        let buffers = 2 * self.plan.layer_count as u64;
+        let fits = self.pool.cache_blocks_within(bytes, buffers, page).max(1);
+        if fits < self.pool.held_extent()? {
+            // a published prefix's blocks stand past what the budget holds
+            return Err(AppleRefusal::StillHeld(
+                crate::refusal::AppleHandleKind::Model,
+            ));
+        }
+        if self.pool.committed_blocks() > fits {
+            crate::pool_view::ArenaHost::recut(self, device, fits)?;
+        }
+        self.pool
+            .hold_under(device.budget_ledger(), bytes, buffers, page)
+    }
+
+    /// Tests: the pool's budget figures.
+    #[cfg(test)]
+    pub(crate) fn budget_figures(&self) -> Option<crate::seats::BudgetFigures> {
+        self.pool.budget_figures()
+    }
+
+    /// Tests: what the device allocated for everything the pool's budget charges (the caches and
+    /// the DFlash rings).
+    #[cfg(test)]
+    pub(crate) fn allocated_request_bytes(&self) -> u64 {
+        // the layers' caches, not a streamed run's staging slots past them
+        let caches: usize = self
+            .caches
+            .iter()
+            .take(2 * self.plan.layer_count)
+            .map(MetalBuffer::allocated_bytes)
+            .sum();
+        caches as u64
+            + self
+                .dflash
+                .as_ref()
+                .map_or(0, |state| state.ring_allocated_bytes())
+    }
+
+    /// The workspace's seats and their pool.
+    pub(crate) const fn seats(&self) -> &crate::seats::SeatPool {
+        &self.pool
+    }
+
+    /// What the pool's key and value caches occupy, over every layer.
+    pub(crate) fn cache_bytes(&self) -> u64 {
+        (self.plan.layer_count
+            * (self.pool.paging().key_cache_bytes() + self.pool.paging().value_cache_bytes()))
+            as u64
+    }
+
+    /// **One seat's figures and its pool's**, read at one instant.
+    pub(crate) fn seat_figures(&self, seat: usize) -> AppleResult<crate::placement::SeatFigures> {
+        self.pool.admit(seat)?;
+        Ok(crate::placement::SeatFigures {
+            held_positions: self.pool.held(seat) as u64,
+            held_blocks: self.pool.held_blocks(seat) as u64,
+            pool_blocks: self.pool.pool_blocks() as u64,
+            free_blocks: self.pool.room_blocks() as u64,
+            cache_bytes: self.cache_bytes(),
+            occupancy: self.pool.occupancy(seat),
+            rewinds: true,
+        })
+    }
+
+    /// The workspace's seats and their pool, to reserve, truncate and release.
+    pub(crate) const fn seats_mut(&mut self) -> &mut crate::seats::SeatPool {
+        &mut self.pool
+    }
+
+    /// Tests: the stream window, where the disk tier is attached.
+    #[cfg(test)]
+    pub(crate) const fn stream_window(&self) -> Option<&kv_stream::StreamWindow> {
+        self.stream_window.as_ref()
+    }
+
+    /// **Cuts the stream window** (ADR-0069 B3; the dense engine under the disk tier, the amendment of 2026-11-25) once
+    /// the pool has its disk store, for passes of at most `rows` rows: one attention layer's blocks
+    /// ([`kv_stream::StreamWindow::for_steps`], the hybrid engine's figures over this engine's widths).
+    ///
+    /// # Errors
+    /// A pool with no store, or a buffer the device refuses.
+    pub(crate) fn cut_stream_window(
+        &mut self,
+        device: &MetalDevice,
+        rows: usize,
+    ) -> AppleResult<()> {
+        self.stream_window = Some(kv_stream::StreamWindow::for_steps(
+            device,
+            &self.pool,
+            (self.query_heads as usize, self.head_width as usize),
+            rows,
+        )?);
+        Ok(())
+    }
+
+    /// **Runs a prompt in passes of at most `chunk` tokens** and answers the last position's logits,
+    /// or (`pick`) its greedy pick, computed on the device.
+    ///
+    /// macOS stops a command buffer that holds the GPU too long (TF-P02-074's risk note), so a long
+    /// prompt is cut into passes, each its own command buffer; the cut is the backend's own and
+    /// invisible to the caller. Each pass continues the seat where the last one left it.
+    pub(crate) fn prefill(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        tokens: &[u32],
+        chunk: usize,
+        pick: Pick,
+    ) -> AppleResult<PassAnswers> {
+        if chunk == 0 {
+            return Err(AppleRefusal::NotComputed(
+                "a prompt pass of zero tokens".to_owned(),
+            ));
+        }
+        let passes = tokens.len().div_ceil(chunk);
+        let mut answers = None;
+        for (index, pass) in tokens.chunks(chunk).enumerate() {
+            let deciding = if index + 1 == passes {
+                pick
+            } else {
+                Pick::Nothing
+            };
+            answers = Some(self.step(device, arena, seat, pass, deciding)?);
+        }
+        answers.ok_or_else(|| AppleRefusal::NotComputed("an empty prompt".to_owned()))
+    }
+
+    /// **Runs `tokens` from position `first` and answers the last one's logits**: the step a host
+    /// names through the ABI. A dense model's cache is rewritten from `first`, so a step at or
+    /// before the positions the seat holds is a rewind the attention allows; a step past them would
+    /// attend over positions nothing wrote, and is refused. A prompt longer than `chunk` is cut into
+    /// passes ([`Self::prefill`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_from(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        first: usize,
+        tokens: &[u32],
+        chunk: usize,
+        pick: Pick,
+    ) -> AppleResult<PassAnswers> {
+        self.pool.admit(seat)?;
+        // A seat with a verify pass to commit takes no other step (ABI 20: BUSY).
+        if self.verify_pending(seat) {
+            return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
+        }
+        let held = self.pool.held(seat);
+        let capacity = self.pool.window();
+        // **Every refusal a step can be refused for is decided before the seat moves** (TF-P02-077
+        // review): a position past what the seat holds, an empty step, a pass of no tokens, a step
+        // past the seat's capacity. What can still fail after this is the device itself; then the
+        // seat holds exactly the passes that completed — `held` is advanced pass by pass — so it
+        // never claims positions nothing wrote.
+        if first > held {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a step from position {first} of a seat that holds {held}: the positions between \
+                 were never written"
+            )));
+        }
+        if tokens.is_empty() || chunk == 0 || first + tokens.len() > capacity {
+            return Err(AppleRefusal::NotComputed(format!(
+                "{} tokens from position {first} in passes of {chunk} do not fit a seat of \
+                 {capacity} positions",
+                tokens.len(),
+            )));
+        }
+        self.pool.set_held(seat, first);
+        self.prefill(device, arena, seat, tokens, chunk, pick)
+    }
+
+    /// **Runs `tokens` at the seat's next positions and answers the logits of the last one.**
+    ///
+    /// The prompt is the first call; each continuation is a call of one token. Refused when the
+    /// positions would pass the capacity the engine was cut for. A pass whose layers are all held
+    /// in memory is one command buffer ([`MetalBatch`]): the set holds the seat's caches and this
+    /// pass's working buffers.
+    ///
+    /// **When layers stream** (ADR-0040), the pass is cut at each slot reuse: before a command
+    /// buffer is opened, every streamed layer it will read is staged into its slot — read from the
+    /// spill file, every leaf compared with the manifest — and a streamed layer whose slot the
+    /// open plan already names ends the command buffer there. Only after that buffer completes is
+    /// the slot written again ([`SlotLedger`]); the hidden state crosses the cut in the set. A
+    /// staging fault poisons the stream: it and every later step answer the first fault.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn step(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        tokens: &[u32],
+        pick: Pick,
+    ) -> AppleResult<PassAnswers> {
+        self.run_pass(device, arena, &[(seat, tokens)], false, &[pick])
+    }
+
+    /// One pass over one run per seat: an ordinary step, or (`verify`) a speculative verify
+    /// answering every row. Several runs are several seats stepped together: their rows are one
+    /// pass, so the weights are read once for all of them, and each row is bit for bit what that
+    /// seat's own pass answers (the multi-row vector product, one attention dispatch a run).
+    /// A pass that is not a verify answers the last row of each run. An answered row `picked` flags
+    /// answers its greedy pick, computed on the device (`pick_rows_f32`), and its logits are not
+    /// read back.
+    #[allow(clippy::too_many_lines)]
+    fn run_pass(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, &[u32])],
+        verify: bool,
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        let capacity = self.pool.window();
+        // What each run is: its seat, where it starts, how many rows it has and where they start
+        // among the pass's rows.
+        struct Info {
+            seat: usize,
+            first: usize,
+            count: usize,
+            offset: usize,
+        }
+        let mut infos: Vec<Info> = Vec::with_capacity(runs.len());
+        let mut count = 0_usize;
+        for &(seat, run_tokens) in runs {
+            self.pool.admit(seat)?;
+            let first = self.pool.held(seat);
+            if run_tokens.is_empty()
+                || first + run_tokens.len() > capacity
+                || infos.iter().any(|info| info.seat == seat)
+            {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "{} tokens at position {first} do not fit a seat of {capacity} positions, \
+                     or two runs of one seat",
+                    run_tokens.len()
+                )));
+            }
+            // **A shared block is never written** (ADR-0052): another seat may be reading it. A
+            // pass that starts below a seat's frozen positions is refused before anything moves.
+            let frozen = self.pool.frozen_positions(seat);
+            if first < frozen {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a pass from position {first} would write a shared prefix block (the first \
+                     {frozen} positions of this seat are frozen)"
+                )));
+            }
+            infos.push(Info {
+                seat,
+                first,
+                count: run_tokens.len(),
+                offset: count,
+            });
+            count += run_tokens.len();
+        }
+        let tokens: Vec<u32> = runs
+            .iter()
+            .flat_map(|&(_, run_tokens)| run_tokens.iter().copied())
+            .collect();
+        // **The seats' blocks are mapped through every position this pass writes**, and their rows
+        // sent, before any command buffer is encoded: refused, with nothing more mapped, when the
+        // pool cannot hold them.
+        // what refused maps took comes back first, where the device has it again (plan 3.5)
+        self.pool.recover(|| crate::seats::device_can_give(device));
+        // the caches are cut for every block the pass maps before the table hands one out (ADR-0069 A2-3: the
+        // shared backing); a growth refused maps nothing
+        // each run writes from its own first position (a rewind's below what its seat holds)
+        // **a step below what its seat holds writes no block below the card** (ADR-0069's amendment of 2026-11-25,
+        // decision 2): each run's base asked of the shared word first, its blocks past the base cut and the block it
+        // begins inside filled back, the pass an ordinary `BUSY` while that fill is in flight (nothing on a pool with no
+        // store)
+        let bases: Vec<(usize, usize)> = infos.iter().map(|info| (info.seat, info.first)).collect();
+        crate::pool_spill::write_ready(self, device, &bases)?;
+        let writes: Vec<(usize, usize, usize)> = infos
+            .iter()
+            .map(|info| (info.seat, info.first, info.first + info.count))
+            .collect();
+        crate::pool_view::back_for(self, device, &writes)?;
+        // the whole pass's claim admitted before any seat maps (a claim short of blocks is an ordinary `BUSY` that moved
+        // nothing, `SeatPool::admit_batch`): a later seat's refusal never leaves an earlier one's block mapped
+        let reaches: Vec<(usize, usize)> = infos
+            .iter()
+            .map(|info| (info.seat, info.first + info.count))
+            .collect();
+        self.pool.admit_batch(&reaches)?;
+        for info in &infos {
+            self.pool.map_through(info.seat, info.first + info.count)?;
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            stream
+                .driver
+                .admit()
+                .map_err(|error| stream_refusal(&error))?;
+            if arena.stream.is_none() {
+                return Err(AppleRefusal::WeightTiers(
+                    "the engine was cut for a streamed run and the arena names none".to_owned(),
+                ));
+            }
+            stream
+                .driver
+                .begin_pass()
+                .map_err(|error| stream_refusal(&error))?;
+        }
+        self.ensure_i8(device, arena)?;
+        // every pass starts its conversions afresh: a pass that failed between a half copy (or an int8 quantisation) and its
+        // product must not make this one read the rows it left in the kept scratch
+        self.half_ready.set(false);
+        self.half_given.set(false);
+        self.i8_ready.set(false);
+        self.rows_mode = verify || runs.len() > 1;
+        let rows = narrow(count, "tokens")?;
+        let hidden = self.plan.shape.hidden;
+        let hidden_u32 = narrow(hidden, "width")?;
+        let kv = self.plan.shape.kv_elements;
+        let feed_forward = self.plan.feed_forward;
+        let epsilon = self.plan.rms_epsilon;
+        let bytes = |elements: usize| elements * count * 4;
+
+        let mut positions: Vec<u32> = Vec::with_capacity(count);
+        for info in &infos {
+            for position in info.first..info.first + info.count {
+                positions.push(narrow(position, "position")?);
+            }
+        }
+        let query_rotary = RotaryShape::new(
+            rows,
+            self.query_heads,
+            self.head_width,
+            self.head_width,
+            RotaryPairing::Adjacent,
+        )?;
+        let key_rotary = RotaryShape::new(
+            rows,
+            self.kv_heads,
+            self.head_width,
+            self.head_width,
+            RotaryPairing::Adjacent,
+        )?;
+        let embedding_format = if self.plan.embedding_row_bytes
+            == hidden / 256 * BlockFormat::Q4K.block_bytes()
+        {
+            BlockFormat::Q4K
+        } else if self.plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q6K.block_bytes() {
+            BlockFormat::Q6K
+        } else {
+            return Err(AppleRefusal::NotComputed(format!(
+                "an embedding row of {} bytes is neither Q4_K nor Q6_K at width {hidden}",
+                self.plan.embedding_row_bytes
+            )));
+        };
+        let gather = GatherShape::new(
+            embedding_format,
+            narrow(self.plan.vocabulary, "vocabulary")?,
+            hidden_u32,
+            rows,
+        )?;
+        let embedding = arena.view(
+            self.weights_base
+                + usize::try_from(self.plan.embedding_offset)
+                    .map_err(|_| AppleRefusal::OutOfRange)?,
+            gather.table_bytes(),
+        )?;
+        let norm_shape = RmsNormShape::new(rows, hidden_u32, epsilon)?;
+        let last_norm = RmsNormShape::new(1, hidden_u32, epsilon)?;
+        let residual = ElementwiseShape::new(narrow(hidden * count, "residual")?)?;
+        let activation = ElementwiseShape::new(narrow(feed_forward * count, "activation")?)?;
+        let layer_count = self.plan.layers.len();
+        // Each run's cache-append shape, and its attention in pieces. A decode row (one token, or
+        // each row of a verify pass) past `ATTENTION_SPLIT_MIN_POSITIONS` runs the split attention,
+        // before that the plain one (one dispatch, faster at a short context): decided by the
+        // row's own position, so a row of a verify pass runs the kernel that row alone would. The
+        // pieces' partials do not overlap, so their attention can run side by side.
+        let mut attention_runs: Vec<kv_stream::AttentionRun> = Vec::with_capacity(infos.len());
+        let mut partials_end = 0_usize;
+        for info in &infos {
+            let append = PagedAppendShape::new(
+                self.pool.paging(),
+                narrow(info.first, "position")?,
+                narrow(info.count, "tokens")?,
+            )?;
+            // The attention of a run is one dispatch pair or one dispatch, chosen by its shape
+            // alone (the chunks of a few rows run side by side, a prompt's rows walk them): the
+            // chunked attention gives every row the same bits whichever it is.
+            let wants_split = verify || info.count < ATTENTION_PROMPT_MIN_ROWS;
+            let attention = AttentionShape::new(
+                self.query_heads,
+                self.kv_heads,
+                self.head_width,
+                narrow(info.count, "tokens")?,
+                narrow(info.first, "position")?,
+                (self.head_width as f32).sqrt().recip(),
+            )?;
+            let split = wants_split && KernelSet::attention_chunk_serves(attention);
+            let partials_at = partials_end;
+            if split {
+                partials_end += KernelSet::attention_chunk_bytes(attention).next_multiple_of(256);
+            }
+            attention_runs.push(kv_stream::AttentionRun {
+                append,
+                attention,
+                split,
+                partials_at,
+                offset: info.offset,
+                rows: info.count,
+            });
+        }
+        // **A pass whose seats hold blocks on the disk tier reads them through the stream window** (ADR-0069 B3,
+        // commit 3): the shared plan of its rows, or nothing at all where no seat is on disk (today's dispatches)
+        let stream_runs: Vec<(usize, usize, usize)> = infos
+            .iter()
+            .map(|info| (info.seat, info.first, info.count))
+            .collect();
+        let pass_stream = kv_stream::StreamedPass::of(
+            device,
+            &self.pool,
+            self.stream_window.as_ref(),
+            &stream_runs,
+        )?;
+        // a streamed pass stages through the store's queue while the engine is borrowed for the encoding: the carry and
+        // the store are taken out for the pass and given back after it, whatever it answers (a carry lost to a refusal
+        // before the set is made again by the next streamed pass; the store is taken where nothing after can refuse)
+        let mut carry = match (&pass_stream, self.stream_window.as_mut()) {
+            (Some(stream), Some(window)) => {
+                Some(window.take_carry(device, stream.carries(&attention_runs).1)?)
+            }
+            _ => None,
+        };
+        let kv_row_bytes = kv * 4;
+        let query_row_bytes = self.query_heads as usize * self.head_width as usize * 4;
+        // A pass answers the last row of each run, or every row of a verify.
+        let answered = if verify { count } else { runs.len() };
+        let picked = picked.get(..answered.min(picked.len())).unwrap_or(&[]);
+        // **a pass that answers nothing runs no head** (`Pick::Nothing`): no last-row norm, head or pick
+        let headless = !verify && Pick::none_answered(picked);
+        crate::platform::count_headless(headless);
+        let pick_list = stage_picks(picked)?;
+        let picks = PickBuffers::staged(self.picks.take(), device, self.pool.seats(), &pick_list)?;
+        let pick_params = picks.params_offset();
+
+        // The set: the seat's caches (keys of layer `l` at `2l`, values at `2l + 1`) and the two
+        // staging slots when layers stream, then the pick buffers, then this pass's working buffers.
+        let mut store = if pass_stream.is_some() {
+            self.pool.jobs_mut().take_store()
+        } else {
+            None
+        };
+        let mut set = std::mem::take(&mut self.caches);
+        let pick_capacity = picks.lend(&mut set);
+        let base = set.len();
+        let (pick_indices, pick_records) = (base - 2, base - 1);
+        let slot = |offset: usize| base + offset;
+        let (mut hidden_slot, mut spare_slot) = (slot(0), slot(1));
+        let (normed, query, key, value) = (slot(2), slot(3), slot(4), slot(5));
+        let (attended, projected, gate, up) = (slot(6), slot(7), slot(8), slot(9));
+        let (activated, last_normed, logits, token_slot, rotary) =
+            (slot(10), slot(11), slot(12), slot(13), slot(14));
+        let partials_slot = slot(15);
+        let half_slot = slot(16);
+        self.i8_slots.set((slot(17), slot(18), slot(19)));
+        let capture_slot = slot(20);
+        let capture_layers = if self.dflash_follows() {
+            self.dflash_capture_layers()
+        } else {
+            Vec::new()
+        };
+        let (i8_columns, i8_rows) = self
+            .i8
+            .as_ref()
+            .map_or((0, 0), |i8| (i8.widest_columns, i8.widest_rows));
+        let carry_slot = slot(PASS_ROLES);
+        let carried = carry.is_some();
+        let mut gpu_seconds = 0.0_f64;
+        let outcome = (|| -> AppleResult<PassAnswers> {
+            // the kept roles, in the set's order ([`PASS_ROLES`])
+            let mut role = 0;
+            for elements in [
+                hidden,
+                hidden,
+                hidden,
+                hidden,
+                kv,
+                kv,
+                hidden,
+                hidden,
+                feed_forward,
+                feed_forward,
+                feed_forward,
+            ] {
+                set.push(self.scratch.take(device, role, bytes(elements))?);
+                role += 1;
+            }
+            set.push(self.scratch.take(device, 11, hidden * answered * 4)?);
+            set.push(
+                self.scratch
+                    .take(device, 12, self.plan.head.rows * answered * 4)?,
+            );
+            set.push(
+                self.scratch.upload(
+                    device,
+                    13,
+                    &tokens
+                        .iter()
+                        .flat_map(|token| token.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?,
+            );
+            set.push(self.scratch.upload(
+                device,
+                14,
+                &floats(&query_rotary.table(self.plan.rope_frequency_base, &positions)?),
+            )?);
+            debug_assert_eq!(role, 11);
+            set.push(
+                self.scratch
+                    .take_within(device, 15, partials_end.max(4), kept_bound(15))?,
+            );
+            // The half copy of the widest input a product of the pass reads.
+            set.push(self.scratch.take(
+                device,
+                16,
+                (hidden.max(feed_forward) * count * 2).max(4),
+            )?);
+            // The W8A8 product's activations, their scales and its int32 sums.
+            for (role, bytes) in [
+                (17, (i8_columns * count).max(4)),
+                (18, (count * 4).max(4)),
+                (19, (i8_rows * count * 4).max(4)),
+                // The residual rows of the layers a DFlash drafter reads, layer after layer.
+                (
+                    20,
+                    if capture_layers.is_empty() {
+                        4
+                    } else {
+                        capture_layers.len() * hidden * count * 4
+                    },
+                ),
+            ] {
+                set.push(
+                    self.scratch
+                        .take_within(device, role, bytes, kept_bound(role))?,
+                );
+            }
+
+            // the streamed pass's carry, after the kept roles (taken back before they are)
+            if let Some(carry) = carry.take() {
+                set.push(carry);
+            }
+
+            let mut next = 0_usize;
+            loop {
+                // **Stage what this command buffer reads**, up to the first streamed layer whose
+                // slot the open plan already names.
+                // (the shared driver: `tenta_pool_runtime::weights::WeightStream`)
+                if let (Some(stream), Some((spill, tiers))) = (self.stream.as_mut(), arena.stream) {
+                    let from = next.saturating_sub(tiers.first_layer);
+                    stream
+                        .driver
+                        .stage_from(
+                            from,
+                            tiers,
+                            spill,
+                            &mut SetSlots {
+                                set: &mut set,
+                                base: stream.slot_base,
+                            },
+                        )
+                        .map_err(|error| stream_refusal(&error))?;
+                }
+                let mut sources = Vec::new();
+                let mut end = next;
+                while end < layer_count {
+                    let source = match (self.stream.as_ref(), arena.stream) {
+                        (Some(stream), Some((_, tiers))) => match stream.driver.step(end, tiers) {
+                            StreamStep::Arena => LayerSource::Arena,
+                            StreamStep::Slot { slot, unit } => LayerSource::Slot {
+                                index: stream.slot_base + slot,
+                                unit,
+                            },
+                            StreamStep::CutFirst => break,
+                        },
+                        (None, _) => LayerSource::Arena,
+                        (Some(_), None) => {
+                            return Err(AppleRefusal::WeightTiers(
+                                "a streamed layer with no stream to read it from".to_owned(),
+                            ));
+                        }
+                    };
+                    sources.push(source);
+                    end += 1;
+                }
+                let this: &Self = self;
+                let kernels = &this.kernels;
+                // a streamed run binds its card table (its row, no store id); every other run the pool's own row
+                let tables: Vec<MetalView<'_>> = infos
+                    .iter()
+                    .enumerate()
+                    .map(|(run, info)| {
+                        pass_stream
+                            .as_ref()
+                            .and_then(|stream| stream.card_table(run))
+                            .map_or_else(|| this.pool.row(info.seat), Ok)
+                    })
+                    .collect::<AppleResult<_>>()?;
+                let mut batch = device.batch_with(&mut set, true)?;
+                if next == 0 {
+                    batch.encode(move |set| {
+                        let ([tokens], [output]) = set.slots([token_slot], [hidden_slot])?;
+                        kernels.gather_rows_f32(gather, embedding, tokens, output)
+                    })?;
+                }
+                let mut norm_done = false;
+                // Whether a product of `plane` reads the half copy of its input from the matrix-unit decode kernel: the
+                // norm before it may then write the copy itself.
+                let reads_half = |plane: Plane| {
+                    this.matrix_decode
+                        && (this.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
+                        && format_of(plane.kind).is_ok_and(|format| {
+                            u32::try_from(plane.columns)
+                                .is_ok_and(|columns| kernels.nax_decode_serves(format, columns))
+                        })
+                };
+                for (index, source) in (next..end).zip(sources) {
+                    // A narrow pass is bound by the device's own time: what is encoded goes to the
+                    // device now and the rest follows in the next command buffer of the queue.
+                    if count <= FLUSH_MAX_ROWS
+                        && index > next
+                        && (index - next).is_multiple_of(FLUSH_LAYERS)
+                    {
+                        batch.flush()?;
+                    }
+                    let layer = &this.plan.layers[index];
+                    let (keys, values) = (2 * index, 2 * index + 1);
+                    let attention_norm = &this.attention_norms[index];
+                    let feed_forward_norm = &this.feed_forward_norms[index];
+                    // The previous layer's closing residual add made this norm in the same dispatch.
+                    if !std::mem::take(&mut norm_done) {
+                        batch.encode(move |set| {
+                            let ([input], [output]) = set.slots([hidden_slot], [normed])?;
+                            kernels.rms_norm_f32(norm_shape, input, attention_norm, output)
+                        })?;
+                    }
+                    for (index, (plane, output)) in
+                        [(layer.query, query), (layer.key, key), (layer.value, value)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        this.encode_product(
+                            &mut batch,
+                            arena,
+                            source,
+                            plane,
+                            rows,
+                            normed,
+                            output,
+                            (half_slot, index == 0),
+                        )?;
+                    }
+                    batch.encode(move |set| {
+                        let ([table], [values]) = set.slots([rotary], [query])?;
+                        kernels.rotary_f32(query_rotary, values, table)
+                    })?;
+                    batch.encode_unordered(move |set| {
+                        let ([table], [values]) = set.slots([rotary], [key])?;
+                        kernels.rotary_f32(key_rotary, values, table)
+                    })?;
+                    let streamed = match (&pass_stream, this.stream_window.as_ref(), store.as_mut())
+                    {
+                        (Some(stream), Some(window), Some(store)) => Some(kv_stream::Streamed {
+                            stream,
+                            window,
+                            store,
+                            carry: carry_slot,
+                            layer: index,
+                        }),
+                        (None, ..) => None,
+                        _ => {
+                            return Err(AppleRefusal::NotComputed(
+                                "a streamed pass with no stream window or no disk store".to_owned(),
+                            ));
+                        }
+                    };
+                    kv_stream::encode_layer(
+                        &mut batch,
+                        kernels,
+                        this.pool.paging(),
+                        &attention_runs,
+                        &tables,
+                        kv_stream::LayerSlots {
+                            key_rows: key,
+                            value_rows: value,
+                            keys,
+                            values,
+                            query,
+                            attended,
+                            partials: partials_slot,
+                            kv_row_bytes,
+                            query_row_bytes,
+                        },
+                        streamed,
+                    )?;
+                    this.encode_product(
+                        &mut batch,
+                        arena,
+                        source,
+                        layer.output,
+                        rows,
+                        attended,
+                        projected,
+                        (half_slot, true),
+                    )?;
+                    // The residual add and the norm that follows it are one dispatch.
+                    if reads_half(layer.gate) {
+                        batch.encode(move |set| {
+                            let ([left, right], [sum, output, copy]) = set
+                                .slots([hidden_slot, projected], [spare_slot, normed, half_slot])?;
+                            kernels.residual_rms_norm_f16_f32(
+                                norm_shape,
+                                left,
+                                right,
+                                sum,
+                                feed_forward_norm,
+                                output,
+                                copy,
+                            )
+                        })?;
+                        this.half_given.set(true);
+                    } else {
+                        batch.encode(move |set| {
+                            let ([left, right], [sum, output]) =
+                                set.slots([hidden_slot, projected], [spare_slot, normed])?;
+                            kernels.residual_rms_norm_f32(
+                                norm_shape,
+                                left,
+                                right,
+                                sum,
+                                feed_forward_norm,
+                                output,
+                            )
+                        })?;
+                    }
+                    std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                    for (index, (plane, output)) in
+                        [(layer.gate, gate), (layer.up, up)].into_iter().enumerate()
+                    {
+                        this.encode_product(
+                            &mut batch,
+                            arena,
+                            source,
+                            plane,
+                            rows,
+                            normed,
+                            output,
+                            (half_slot, index == 0),
+                        )?;
+                    }
+                    // The matrix-unit down product reads the half copy: the activation makes it.
+                    if this.matrix_decode
+                        && (this.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
+                        && format_of(layer.down.kind).is_ok_and(|format| {
+                            u32::try_from(layer.down.columns)
+                                .is_ok_and(|columns| kernels.nax_decode_serves(format, columns))
+                        })
+                    {
+                        batch.encode(move |set| {
+                            let ([gate, up], [output, copy]) =
+                                set.slots([gate, up], [activated, half_slot])?;
+                            kernels.gated_silu_convert_f16(activation, gate, up, output, copy)
+                        })?;
+                        this.half_given.set(true);
+                    } else {
+                        batch.encode(move |set| {
+                            let ([gate, up], [output]) = set.slots([gate, up], [activated])?;
+                            kernels.gated_silu_f32(activation, gate, up, output)
+                        })?;
+                    }
+                    this.encode_product(
+                        &mut batch,
+                        arena,
+                        source,
+                        layer.down,
+                        rows,
+                        activated,
+                        projected,
+                        (half_slot, true),
+                    )?;
+                    if index + 1 < end {
+                        let next_norm = &this.attention_norms[index + 1];
+                        if reads_half(this.plan.layers[index + 1].query) {
+                            batch.encode(move |set| {
+                                let ([left, right], [sum, output, copy]) = set.slots(
+                                    [hidden_slot, projected],
+                                    [spare_slot, normed, half_slot],
+                                )?;
+                                kernels.residual_rms_norm_f16_f32(
+                                    norm_shape, left, right, sum, next_norm, output, copy,
+                                )
+                            })?;
+                            this.half_given.set(true);
+                        } else {
+                            batch.encode(move |set| {
+                                let ([left, right], [sum, output]) =
+                                    set.slots([hidden_slot, projected], [spare_slot, normed])?;
+                                kernels.residual_rms_norm_f32(
+                                    norm_shape, left, right, sum, next_norm, output,
+                                )
+                            })?;
+                        }
+                        norm_done = true;
+                    } else {
+                        batch.encode(move |set| {
+                            let ([left, right], [output]) =
+                                set.slots([hidden_slot, projected], [spare_slot])?;
+                            kernels.residual_add_f32(residual, left, right, output)
+                        })?;
+                    }
+                    std::mem::swap(&mut hidden_slot, &mut spare_slot);
+                    // A layer the DFlash drafter reads: its residual rows are kept for the context.
+                    if let Some(captured) =
+                        capture_layers.iter().position(|wanted| *wanted == index)
+                    {
+                        let source_slot = hidden_slot;
+                        let row_bytes = count * hidden * 4;
+                        let words = narrow(count * hidden, "capture")?;
+                        batch.encode(move |set| {
+                            let ([source], [target]) = set.slots([source_slot], [capture_slot])?;
+                            kernels.copy_f32(
+                                words,
+                                source,
+                                MetalViewMut::new(target, captured * row_bytes, row_bytes)?,
+                            )
+                        })?;
+                    }
+                }
+                if end == layer_count && !headless {
+                    // The head reads every row of a verify, or the last row of each run.
+                    let head_rows = narrow(answered, "answered rows")?;
+                    if verify {
+                        batch.encode(move |set| {
+                            let ([input], [output]) = set.slots([hidden_slot], [last_normed])?;
+                            kernels.rms_norm_f32(norm_shape, input, &this.output_norm, output)
+                        })?;
+                    } else if infos.len() == 1 {
+                        let last = (count - 1) * hidden * 4;
+                        batch.encode(move |set| {
+                            let ([input], [output]) = set.slots([hidden_slot], [last_normed])?;
+                            kernels.rms_norm_f32(
+                                last_norm,
+                                MetalView::new(input, last, hidden * 4)?,
+                                &this.output_norm,
+                                output,
+                            )
+                        })?;
+                    } else {
+                        let mut first_dispatch = true;
+                        for (answer, info) in infos.iter().enumerate() {
+                            let last = (info.offset + info.count - 1) * hidden * 4;
+                            encode_grouped!(batch, first_dispatch, |set| {
+                                let ([input], [output]) =
+                                    set.slots([hidden_slot], [last_normed])?;
+                                kernels.rms_norm_f32(
+                                    last_norm,
+                                    MetalView::new(input, last, hidden * 4)?,
+                                    &this.output_norm,
+                                    MetalViewMut::new(output, answer * hidden * 4, hidden * 4)?,
+                                )
+                            });
+                        }
+                    }
+                    this.encode_product(
+                        &mut batch,
+                        arena,
+                        LayerSource::Arena,
+                        this.plan.head,
+                        head_rows,
+                        last_normed,
+                        logits,
+                        (half_slot, true),
+                    )?;
+                    encode_picks(
+                        &mut batch,
+                        kernels,
+                        (pick_list.greedy.len(), pick_list.sampled.len()),
+                        this.plan.vocabulary,
+                        pick_params,
+                        (logits, pick_indices, pick_records),
+                    )?;
+                }
+                gpu_seconds += batch.finish()?.gpu_seconds;
+                if let Some(stream) = self.stream.as_mut() {
+                    stream.driver.cut();
+                }
+                next = end;
+                if end == layer_count {
+                    break;
+                }
+            }
+            if headless {
+                return Ok(PassAnswers {
+                    vocabulary: self.plan.vocabulary,
+                    ..PassAnswers::default()
+                });
+            }
+            read_answers(
+                &set[logits],
+                &set[pick_records],
+                self.plan.vocabulary,
+                answered,
+                picked,
+            )
+        })();
+        // the streamed pass's carry and store go back first (the carry is the set's last)
+        if carried && set.len() > carry_slot {
+            let carry = set.remove(carry_slot);
+            if let Some(window) = self.stream_window.as_mut() {
+                window.keep_carry(carry);
+            }
+        }
+        if let Some(store) = store.take() {
+            self.pool.jobs_mut().set_store(store);
+        }
+        // a pass refused before its set held the carry keeps it all the same
+        if let (Some(carry), Some(window)) = (carry.take(), self.stream_window.as_mut()) {
+            window.keep_carry(carry);
+        }
+        self.capture = if !capture_layers.is_empty() && outcome.is_ok() && set.len() > capture_slot
+        {
+            Some(set.remove(capture_slot))
+        } else {
+            None
+        };
+        // the pass's working buffers go back to the scratch, the per-pass ones with the set
+        // (a capture a drafter reads was taken out of the set above: the roles after it do not move, it is the last)
+        for (role, buffer) in set.drain(base..).enumerate() {
+            self.scratch.keep_within(role, buffer, kept_bound(role));
+        }
+        self.picks = PickBuffers::take_back(&mut set, pick_capacity);
+        self.caches = set;
+        self.rows_mode = false;
+        let answer = outcome?;
+        // `TF_HOT_TRACE=1` only: the device time of a decode pass (one row a seat), against the call that carried it.
+        if tenta_device::hot_trace::enabled() && infos.iter().all(|info| info.count == 1) {
+            tenta_device::hot_trace::add(
+                tenta_device::hot_trace::Point::BatchDeviceTime,
+                (gpu_seconds * 1e9) as u64,
+            );
+        }
+        for info in &infos {
+            self.pool.set_held(info.seat, info.first + info.count);
+            self.pool
+                .set_occupancy(info.seat, gpu_seconds / infos.len() as f64);
+        }
+        if self.dflash.is_some() {
+            let chosen: Vec<(usize, usize, usize)> = infos
+                .iter()
+                .map(|info| (info.seat, info.first, info.count))
+                .collect();
+            self.note_selected(&chosen, &answer);
+            let counted: Vec<(usize, usize, usize, usize)> = infos
+                .iter()
+                .map(|info| (info.seat, info.first, info.count, info.offset))
+                .collect();
+            self.follow_drafter(device, &counted);
+        }
+        Ok(answer)
+    }
+
+    /// **One decode step for each of several seats in one pass**: seat `seat` takes `token` at
+    /// position `first` (at or before the positions it holds), and every seat's logits come back
+    /// row after row in step order. The weights are read once for all the seats; each row is bit
+    /// for bit what that seat's single step answers. Everything a refusal can name is checked
+    /// before any seat moves. A streamed run's seats share the pass too: each streamed layer is
+    /// staged once for all of them.
+    pub(crate) fn step_batch(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        steps: &[(usize, usize, u32)],
+        chunk: usize,
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        if steps.len() < 2 {
+            let mut answers = PassAnswers::default();
+            for (index, &(seat, first, token)) in steps.iter().enumerate() {
+                let pick = picked.get(index).copied().unwrap_or_default();
+                answers.extend(self.step_from(
+                    device,
+                    arena,
+                    seat,
+                    first,
+                    &[token],
+                    chunk,
+                    pick,
+                )?);
+            }
+            return Ok(answers);
+        }
+        let capacity = self.pool.window();
+        for (index, &(seat, first, token)) in steps.iter().enumerate() {
+            self.pool.admit(seat)?;
+            if self.verify_pending(seat) {
+                return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
+            }
+            let held = self.pool.held(seat);
+            if first > held || first + 1 > capacity {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a step at position {first} of a seat that holds {held} in {capacity} positions"
+                )));
+            }
+            if token as usize >= self.plan.vocabulary {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "token {token} is outside a {}-token vocabulary",
+                    self.plan.vocabulary
+                )));
+            }
+            if steps[..index].iter().any(|other| other.0 == seat) {
+                return Err(AppleRefusal::NotComputed(
+                    "a batch that names one seat twice".to_owned(),
+                ));
+            }
+        }
+        for &(seat, first, _) in steps {
+            self.pool.set_held(seat, first);
+        }
+        let tokens: Vec<[u32; 1]> = steps.iter().map(|step| [step.2]).collect();
+        let runs: Vec<(usize, &[u32])> = steps
+            .iter()
+            .zip(&tokens)
+            .map(|(step, token)| (step.0, token.as_slice()))
+            .collect();
+        self.run_pass(device, arena, &runs, false, picked)
+    }
+
+    /// **A speculative verify over several seats in one pass**: `(seat, position, tokens)` per run,
+    /// every row's logits in run then token order, each row bit for bit what that seat's own
+    /// verify answers. Every run is checked as [`Self::verify_from`] checks it, before any runs.
+    /// `picked` flags the rows (run then token order) answered by their device pick.
+    pub(crate) fn verify_batch(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, usize, &[u32])],
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        if runs.len() < 2 {
+            let mut answers = PassAnswers::default();
+            for &(seat, first, tokens) in runs {
+                answers.extend(self.verify_from(device, arena, seat, first, tokens, picked)?);
+            }
+            return Ok(answers);
+        }
+        for (index, &(seat, first, tokens)) in runs.iter().enumerate() {
+            self.check_verify(seat, first, tokens)?;
+            if runs[..index].iter().any(|other| other.0 == seat) {
+                return Err(AppleRefusal::NotComputed(
+                    "a batch that names one seat twice".to_owned(),
+                ));
+            }
+        }
+        let passes: Vec<(usize, &[u32])> = runs
+            .iter()
+            .map(|&(seat, _, tokens)| (seat, tokens))
+            .collect();
+        let logits = self.run_pass(device, arena, &passes, true, picked)?;
+        for &(seat, first, tokens) in runs {
+            if let Some(slot) = self.pending.get_mut(seat) {
+                *slot = Some((first, tokens.len()));
+            }
+        }
+        Ok(logits)
+    }
+
+    /// The rows of the verify pass `seat` has not committed, if it has one.
+    pub(crate) fn pending_rows(&self, seat: usize) -> Option<usize> {
+        self.pending
+            .get(seat)
+            .copied()
+            .flatten()
+            .map(|(_, rows)| rows)
+    }
+
+    /// A released seat has no verify to commit.
+    pub(crate) fn clear_pending(&mut self, seat: usize) {
+        if let Some(slot) = self.pending.get_mut(seat) {
+            *slot = None;
+        }
+    }
+
+    /// Whether `seat` has a verify pass nobody has committed.
+    pub(crate) fn verify_pending(&self, seat: usize) -> bool {
+        self.pending.get(seat).is_some_and(Option::is_some)
+    }
+
+    /// What a verify of `tokens` from `first` on `seat` must satisfy, decided before anything moves.
+    fn check_verify(&self, seat: usize, first: usize, tokens: &[u32]) -> AppleResult<()> {
+        self.pool.admit(seat)?;
+        if self.verify_pending(seat) {
+            return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
+        }
+        let held = self.pool.held(seat);
+        if first != held {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a verify from position {first} of a seat that holds {held}"
+            )));
+        }
+        if tokens.is_empty()
+            || tokens.len() > VERIFY_MAX_ROWS
+            || first + tokens.len() > self.pool.window()
+        {
+            return Err(AppleRefusal::NotComputed(format!(
+                "{} tokens from position {first} do not fit a verify of at most {VERIFY_MAX_ROWS} \
+                 rows in a seat of {} positions",
+                tokens.len(),
+                self.pool.window(),
+            )));
+        }
+        if let Some(token) = tokens
+            .iter()
+            .find(|token| **token as usize >= self.plan.vocabulary)
+        {
+            return Err(AppleRefusal::NotComputed(format!(
+                "token {token} is outside a {}-token vocabulary",
+                self.plan.vocabulary
+            )));
+        }
+        Ok(())
+    }
+
+    /// **A speculative verify pass** (ABI 20 group 22): `tokens` run from position `first`, which
+    /// the seat holds exactly, in one pass whose every row is bit for bit what a single step of
+    /// that token at that position answers; every row's logits answered. **A streamed run verifies
+    /// as a resident one does** (ADR-0040): the pass stages each streamed layer once for every row of
+    /// the run, which is the cheapest a streamed token gets. The seat then holds
+    /// `first + tokens.len()` positions and is verify-pending until [`Self::commit_verified`].
+    pub(crate) fn verify_from(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        first: usize,
+        tokens: &[u32],
+        picked: &[Pick],
+    ) -> AppleResult<PassAnswers> {
+        self.check_verify(seat, first, tokens)?;
+        let logits = self.run_pass(device, arena, &[(seat, tokens)], true, picked)?;
+        if let Some(slot) = self.pending.get_mut(seat) {
+            *slot = Some((first, tokens.len()));
+        }
+        Ok(logits)
+    }
+
+    /// **Ends `seat`'s verify keeping its first `kept` rows**: the positions above are given back
+    /// (a dense cache keeps nothing else).
+    pub(crate) fn commit_verified(&mut self, seat: usize, kept: usize) -> AppleResult<()> {
+        self.pool.admit(seat)?;
+        let (first, rows) =
+            self.pending
+                .get(seat)
+                .copied()
+                .flatten()
+                .ok_or(AppleRefusal::NotComputed(
+                    "a commit of a seat with no verify pending".to_owned(),
+                ))?;
+        if kept > rows || (rows == 1 && kept != 1) {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a commit of {kept} rows of a verify of {rows}"
+            )));
+        }
+        if let Some(slot) = self.pending.get_mut(seat) {
+            *slot = None;
+        }
+        if kept < rows {
+            self.pool.truncate(seat, first + kept)?;
+        }
+        self.dflash_commit(seat, first, kept);
+        Ok(())
+    }
+}
+
+/// The refusal of a record the pool's budget cannot hold (`OneBudget(P)`).
+/// **A record the pool's budget cannot hold**: a shortfall the host resolves (`BUSY`), never the
+/// caller's error.
+fn no_room(pool: &crate::seats::SeatPool, bytes: u64) -> AppleRefusal {
+    AppleRefusal::BudgetShort {
+        asked: bytes,
+        free: pool.budget().map_or(0, crate::seats::PoolBudget::free),
+    }
+}
+
+impl crate::pool_view::ArenaHost for DenseEngine {
+    fn pool(&self) -> &crate::seats::SeatPool {
+        &self.pool
+    }
+
+    fn pool_mut(&mut self) -> &mut crate::seats::SeatPool {
+        &mut self.pool
+    }
+
+    fn arenas(&self) -> Vec<(tenta_pool_runtime::ArenaKind, &MetalBuffer)> {
+        self.layer_caches()
+            .enumerate()
+            .map(|(place, buffer)| {
+                let layer = (place / 2) as u32;
+                let kind = if place % 2 == 0 {
+                    tenta_pool_runtime::ArenaKind::Key { layer }
+                } else {
+                    tenta_pool_runtime::ArenaKind::Value { layer }
+                };
+                (kind, buffer)
+            })
+            .collect()
+    }
+
+    fn arenas_mut(&mut self) -> Vec<&mut MetalBuffer> {
+        self.layer_caches_mut().collect()
+    }
+
+    fn replace_arenas(&mut self, device: &MetalDevice, blocks: usize) -> AppleResult<()> {
+        self.cut_caches_for(device, blocks, &[])
+    }
+
+    fn replace_arenas_moving(
+        &mut self,
+        device: &MetalDevice,
+        blocks: usize,
+        moves: &[(u32, u32)],
+    ) -> AppleResult<()> {
+        self.cut_caches_for(device, blocks, moves)
+    }
+
+    fn pending_verify(&self) -> bool {
+        self.pending.iter().any(Option::is_some)
+    }
+}

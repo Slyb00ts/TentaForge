@@ -1,0 +1,3 @@
+phase high
+node 1 TokenEmbedding:Q4K 1 F32 1,4,16 -
+expect-validation Cycle(NodeId(1))

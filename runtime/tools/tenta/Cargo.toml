@@ -1,0 +1,67 @@
+[package]
+name = "tenta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "tenta"
+path = "src/main.rs"
+
+[features]
+original-static-entry = ["tenta-serving/original-static-entry"]
+# **A plain `cargo build --release` builds the backend of the machine it runs on.** Both features
+# are inert off their own platform: `tenta-backend-apple-gpu` compiles its device code only for
+# macOS/iOS on aarch64 and `tenta-backend-amd` only for Linux, so the default is "apple-gpu on a
+# Mac, amd on Linux" without a per-target table, and `--no-default-features` is the old build.
+default = ["apple-gpu", "amd", "nvidia"]
+amd = ["tenta-backend-amd/amd"]
+# **The Apple GPU backend, for `tenta placement --backend apple-gpu`** (TF-P02-077). Optional: it
+# reaches Metal only on an `aarch64` Apple target, and `crate::backend` names it only there.
+apple-gpu = ["dep:tenta-backend-apple-gpu", "tenta-backend-apple-gpu/apple-gpu"]
+# **The NVIDIA backend** (TF-P02-105): the CUDA driver and the project-owned PTX kernels, Linux only.
+nvidia = ["dep:tenta-backend-nvidia"]
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../../crates/test-models" }
+# **The backend again, with `conformance` on, for this crate's tests only.** The tests need values
+# no card produced — a retention report among them — and `RetentionReport::for_a_test` is behind that
+# feature. A development dependency compiles into no shipped binary, so the road does not exist in
+# what runs — which is the whole point of gating it.
+tenta-backend-amd = { path = "../../backends/amd", features = ["conformance"] }
+# **The serving core again, with `fixture` on, for this crate's tests only** (ADR-0034 Stage 3,
+# S3). `plugin_session.rs` loads a model through the plugin ABI, and its tests load the conforming
+# fixture backend through the same code without a card; the core re-exports that fixture under
+# `plugin::fixture`, so this is the same edge as the one above and no new crate.
+tenta-serving = { path = "../../crates/serving", features = ["fixture"] }
+# **The placement reports, with `fixture` on, for this crate's tests only** (TF-P02-068 slice S2).
+# `KvPool`'s and `Placement`'s fields are private so that only the engines can say what a pool
+# holds and where a model went; the tests here need ones no engine made, and their `for_a_test`
+# constructors are behind that feature. A development edge only: a normal one would give the
+# shipped binary the reports' names and with them `Placement::reported`, and
+# `the_reports_are_minted_by_this_backend_alone` in `backends/amd` refuses it.
+tenta-placement = { path = "../../crates/placement", features = ["fixture"] }
+
+[dependencies]
+# The serving core: the one entry `ADR-0004` point 1 names as the measured path, and the road this
+# binary reaches `tenta-telemetry` by. A direct edge to any crate the core reaches is `E139`.
+tenta-serving = { path = "../../crates/serving" }
+# The model catalogue and its downloader (TF-P02-137): neither is reached by the serving core, so these are the binary's own edges.
+tenta-catalog = { path = "../../crates/catalog" }
+tenta-fetch = { path = "../../crates/fetch" }
+tenta-backend-amd = { path = "../../backends/amd" }
+# Native CPU placement and bounded kind4/kind6 encoder serving. Registration, device selection
+# and measured CPU/kernel provenance remain in src/backend.rs.
+tenta-backend-cpu = { path = "../../backends/cpu" }
+# **The third backend, for `tenta placement --backend apple-gpu` alone** (TF-P02-077), behind the
+# `apple-gpu` feature. Like the CPU backend it runs no model yet, so the device probe is the one
+# command that registers it. Named in `src/backend.rs` and nowhere else.
+tenta-backend-apple-gpu = { path = "../../backends/apple-gpu", optional = true }
+tenta-backend-nvidia = { path = "../../backends/nvidia", optional = true }
+# `tenta-cache` stood here until the ordered output transforms of chapter 21 reached the serving
+# core. `tenta-processors` binds a processor version into a cache key, so the core now reaches
+# `tenta-cache` and a direct edge from this binary to it is the bypass `E139` names. The capacity
+# descriptor comes through `tenta-serving`, which is the only road — the same resolution the lead
+# ruled for `tenta-model-formats` on 2026-08-21.

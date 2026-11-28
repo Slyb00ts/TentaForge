@@ -1,0 +1,19 @@
+[package]
+name = "tenta-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The downloader of the model catalogue (TF-P02-137): resume, a token that never reaches a log or an argument list, progress, a free-space check and a
+# SHA-256 pin on every file. The transport is `curl` (a trait, so the tests run it against a server on 127.0.0.1); nothing downloaded is executed.
+[dependencies]
+tenta-catalog = { path = "../catalog" }
+tenta-core-types = { path = "../core-types" }
+sha2.workspace = true
+fs2.workspace = true
+# the one member a pinned archive is asked for is inflated with this; nothing else is unpacked
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }

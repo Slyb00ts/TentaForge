@@ -1,0 +1,7 @@
+# S2 load-time specialisation bindings, one case per line: <file> <symbol>=<value> ...
+a10_bound_symbol.onnx N=1
+b25_unused_binding.onnx M=2
+b32_binding_zero.onnx N=0
+b57_non_ascii_symbol.onnx bätch=2
+b58_duplicate_binding.onnx n=2 n=3
+b59_symbol_over_128_bytes.onnx sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss=2

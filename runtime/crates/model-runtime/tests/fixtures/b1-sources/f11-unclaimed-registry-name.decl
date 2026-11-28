@@ -1,0 +1,9 @@
+# A registry tensor no mapping entry claims: refused by the coverage scan.
+format gguf
+artifact primary 1024
+tensor a.weight gguf:F32 4 inner 0:0:16
+tensor b.weight gguf:F32 4 inner 0:16:16
+mapping explicit
+map a.weight a.weight
+expect-registry Ok(2)
+expect-mapping TensorMappingMismatch { canonical_name: "b.weight" }

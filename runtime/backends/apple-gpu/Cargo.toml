@@ -1,0 +1,129 @@
+[package]
+name = "tenta-backend-apple-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+apple-gpu = []
+
+[dependencies]
+tenta-core-types = { path = "../../crates/core-types" }
+tenta-quant = { path = "../../crates/quant" }
+# The Piper voice's weights, config and host steps (TF-P02-082).
+tenta-tts = { path = "../../crates/tts" }
+# The plugin boundary. A backend depends on the device crate; the device crate depends on no
+# backend.
+tenta-device = { path = "../../crates/device" }
+# the body copies of groups 30, 43 and 44 run on the shared CPU workers (started once, sized to the host)
+tenta-cpu-simd = { path = "../../crates/cpu-simd" }
+# ADR-0016's resident profiles, the manifest codec and its ADR-0035 leaf tree, and the resident
+# metadata codec, for the model artifact load group: the arena is admitted, verified and sealed
+# against the one codec the AMD backend and the host use. The crate depends on `tenta-core-types`
+# and `sha2` only.
+tenta-execution-artifact = { path = "../../crates/execution-artifact" }
+# The backend-neutral model plan and schedule rules (TF-P02-077, B1): the dense engine is cut from
+# the same `dense_plan` the AMD engine reads, admitted at this backend's strides.
+tenta-schedule = { path = "../../crates/schedule" }
+# The disk tier (ADR-0040 and its amendment of 2026-10-06, Q9): the spill file, the staging check
+# and the slot ledger the AMD backend streams with, and the shared three-tier decision.
+tenta-spill = { path = "../../crates/spill" }
+tenta-placement-host = { path = "../../crates/placement-host" }
+# The neutral block table the seats of a workspace map their blocks through (TF-P02-077 S2), the
+# one the AMD engines use (`tenta_schedule::seat`).
+tenta-cache = { path = "../../crates/cache", default-features = false }
+# The rule every backend's import roads answer "never fits" by (`ImportFit`, 2026-11-20): this backend's own seat
+# pool supplies the figures and reads the one rule and the one sentence.
+tenta-pool-runtime = { path = "../../crates/pool-runtime" }
+# The binding schema digest of an executable (ABI group 4), as the AMD backend forms it. Already
+# in the graph through `tenta-execution-artifact`.
+sha2 = { workspace = true }
+# The vision tower's parts and the order of its patches and positions (ADR-0065); the Metal tower is
+# held to this crate's rows.
+tenta-vision-tower = { path = "../../crates/vision-tower" }
+
+[dev-dependencies]
+tenta-reference = { path = "../../crates/reference" }
+# The device crate's worker fixture (the status table and the process deadline), for the worker
+# hosting test only; the shipped library keeps the plain dependency.
+tenta-device = { path = "../../crates/device", features = ["fixture"] }
+# The host's admission and manifest producer, for the `model-load` witness only: it loads a real
+# model through this backend's group 13 with the chunks the serving path produces. A development
+# dependency compiles into nothing that depends on this crate, so the measured-path reachability
+# walk — which follows `[dependencies]` only — reads no new edge and no serving concept reaches
+# this backend at run time, the argument `tenta-backend-amd` makes for the same edge.
+tenta-serving = { path = "../../crates/serving" }
+# The ONNX document compiler, for the per-operation graph tests: a hand-written document is built
+# into the head the plugin loads and judged against the CPU reference.
+tenta-model-runtime = { path = "../../crates/model-runtime" }
+# The CPU plugin, the oracle of the operations the reference crate does not implement (version 2 and
+# after): its world is the matrix fixture's, so the feature that builds it is on.
+tenta-backend-cpu = { path = "../cpu", features = ["matrix"] }
+tenta-model-formats = { path = "../../crates/model-formats" }
+tenta-plan = { path = "../../crates/plan" }
+# The model's own tokenizer, for the example's real prompt and its answer's text.
+tenta-tokenizer = { path = "../../crates/tokenizer" }
+
+[lib]
+path = "src/lib.rs"
+
+[[example]]
+name = "metal-probe"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "matrix-accumulation-probe"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "attention-ab"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "delta-ab"
+required-features = ["apple-gpu"]
+
+# TF-P02-096 diagnostics: the matrix-unit product and the multi-row vector product.
+[[example]]
+name = "mpp-probe"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "mpp-tile-check"
+required-features = ["apple-gpu"]
+
+# ABI group 13 with a real model on the device: opens the Metal device and reads a model file.
+[[example]]
+name = "model-load"
+required-features = ["apple-gpu"]
+
+[package.metadata.tentaforge]
+target_gating = "target_os = macos or ios"
+capabilities = "memory-and-copy, placement-capabilities (unified, one tier), model-artifact-load (dense row-major Q4_K/Q6_K); no model execution groups"
+
+# The dense Metal engine on a real model, diagnostic until group 4 reaches it (TF-P02-077, B2).
+[[example]]
+name = "dense-first-token"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "bandwidth"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "arena-probe"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "compile-time"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "attention-bench"
+required-features = ["apple-gpu"]
+
+[[example]]
+name = "i8-gemm-ab"
+required-features = ["apple-gpu"]

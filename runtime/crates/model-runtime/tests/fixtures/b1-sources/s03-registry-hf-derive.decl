@@ -1,0 +1,9 @@
+# Healthy Hugging Face module paths: HuggingFaceModulePaths derivation golden.
+format gguf
+artifact primary 2048
+tensor model.embed_tokens.weight gguf:F32 8,16 inner 0:0:512
+tensor model.layers.0.self_attn.q_proj.weight gguf:F16 16,8 inner 0:512:256
+tensor lm_head.weight gguf:F16 16,8 inner 0:768:256
+mapping derive-hf
+expect-registry Ok(3)
+expect-mapping Ok(3)

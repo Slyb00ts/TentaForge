@@ -1,0 +1,28 @@
+[package]
+name = "tenta-placement-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# **The one test constructor: `ServedWindow::for_a_test`, for a window no pool decided.** Off by
+# default and enabled only through development edges (`tenta-serving`'s `fixture`, which a
+# composition root's tests take), so no build anybody ships can advertise a window the rule did not
+# produce. The same pattern `tenta-placement` uses for its forges, and
+# `no_shipped_build_turns_on_a_forge` reads both off the binary's resolved feature graph.
+fixture = []
+
+# **No dependencies, and never one on `tenta-placement`.** This crate is the half of placement a
+# host may reach: the asks a host writes (`KvPoolSize`, `WeightsOnCard`), the served-window rule and
+# the per-model division of one device (TF-P02-068 phase C, slice S4). `tenta-placement`, the
+# device-side half — the reading and placer traits, the decision, the baseline, the plan and the
+# device share — depends on this crate for the asks, so Cargo refuses the reverse edge as a cycle:
+# nothing here can name, re-export or wrap a device-side type. `tenta-serving` takes a normal edge to
+# this crate and none to that one; `the_reports_are_minted_by_this_backend_alone` in
+# `backends/amd` still refuses any normal edge to `tenta-placement` but the backend's own, and
+# `the_host_half_depends_on_nothing` here refuses a dependency of any kind.

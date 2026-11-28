@@ -1,0 +1,8 @@
+# A sidecar with a group axis and no group size.
+format gguf
+artifact primary 1024
+tensor a.weight gguf:F32 4 inner 0:0:16 sidecar=Scale:b.scale:0:-
+tensor b.scale gguf:F32 1 inner 0:16:4
+mapping derive-gguf
+expect-registry SourceGeometryInvalid("incomplete sidecar group geometry")
+expect-mapping -

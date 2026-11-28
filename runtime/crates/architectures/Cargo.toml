@@ -1,0 +1,22 @@
+[package]
+name = "tenta-architectures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tenta-graph = { path = "../graph" }
+tenta-ir = { path = "../ir" }
+tenta-model-formats = { path = "../model-formats" }
+tenta-core-types = { path = "../core-types" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }
+# The SHA-256 manifest check that keeps this crate's B1 fixture copy byte-identical to the
+# other two crates' copies (TF-P02-023, decision D3).
+sha2.workspace = true
+
+[lib]
+path = "src/lib.rs"

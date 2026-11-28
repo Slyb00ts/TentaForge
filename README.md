@@ -1,0 +1,210 @@
+# TentaForge
+
+TentaForge is an inference engine written in Rust, with its own kernels on every backend. It serves
+language models, speculative drafters, embedding and reranking models, speech-to-text, text-to-speech
+and vision models over one OpenAI-style HTTP API.
+
+No vendor inference runtime runs the models. There is no ROCm, no cuBLAS or cuDNN, no llama.cpp and no
+ONNX Runtime:
+
+- **AMD**: a code generator for RDNA4 (`gfx1200`, `gfx1201`) talks directly to the Linux kernel driver (KFD).
+- **NVIDIA**: generated PTX through the CUDA driver. Only the display driver is needed, no CUDA Toolkit.
+- **Apple**: native Metal kernels.
+- **CPU**: hand-written AVX2, AVX-512, VNNI and NEON kernels, picked at run time.
+
+## Hardware
+
+| Backend | Tested on | OS | Multi-GPU |
+| --- | --- | --- | --- |
+| AMD | Radeon AI PRO R9700 (every RDNA4 card is accepted: RX 9070 and RX 9060 families, not tested yet) | Linux | tensor parallel, pipeline split, replicas |
+| NVIDIA | RTX 3090 (`sm_86`), RTX 4090 (`sm_89`), DGX Spark GB10 (`sm_121a`) | Linux, Windows | tensor parallel (measured on up to 4 GPUs) |
+| Apple GPU | M4, M5 Max (M1 or newer supported) | macOS | — |
+| CPU | x86-64 (AVX2 / AVX-512 / VNNI), aarch64 (NEON) | Linux, Windows | — |
+
+## Models
+
+| Model | Task | AMD | NVIDIA | Apple | CPU |
+| --- | --- | :---: | :---: | :---: | :---: |
+| Qwen 3.8 27B (MXFP4, NVFP4, Q4_K_M) | chat | ✅ | ✅ | ✅ | 🟡 |
+| Qwen 3.5 0.8B / 4B | chat | ✅ | ✅ | ✅ | 🟡 |
+| Bielik 7B / 11B | chat | ✅ | ✅ | ✅ | ✅ |
+| OLMoE-1B-7B (mixture of experts) | chat | ✅ | — | — | — |
+| Qwen3-VL vision tower | image input | ✅ | ✅ | 🟡 | 🟡 |
+| DSpine, DFlash 2, MTP drafters | speculative decoding | ✅ | ✅ | ✅ | — |
+| Nemotron Embed, EmbeddingGemma 2, Jina v5 | embeddings | ✅ | ✅ | ✅ | ✅ |
+| Nemotron Rerank, Qwen3-Reranker, jina-reranker-v3 | reranking | ✅ | 🟡 | ✅ | ✅ |
+| Whisper (tiny to large-v3-turbo) | speech to text | ✅ | ✅ | ✅ | ✅ |
+| Piper | text to speech | ✅ | ✅ | ✅ | ✅ |
+| Supertonic-3 | text to speech, selectable voices | 🟡 | 🟡 | 🟡 | 🟡 |
+| YuNet, PaddleOCR (ONNX) | face detection, OCR | 🟡 | 🟡 | 🟡 | ✅ |
+
+✅ supported · 🟡 runs, not fully qualified yet · — not supported
+
+**Formats.** GGUF (every block, K-quant, IQ, MXFP4 and NVFP4 type), safetensors (sharded too), MLX
+(affine 2–8 bit) and ONNX (IR 1–14). A published release keeps its own encoding: MXFP4, NVFP4, FP8 and
+BF16 weights are computed as released, never re-quantized to GGUF types. Where a device has no native
+instruction for a format, it computes the closest exact equivalent. When a backend cannot compute a
+model's format, the model is refused by name rather than run another way.
+
+## What makes it different
+
+- **One answer per request, whatever the load.** A request's output does not depend on how many
+  other requests share its batch, on the entry point (HTTP or CLI) or on the GPU count it runs on.
+  A greedy (T=0) answer is byte-identical alone and among 128 concurrent requests. Permanent tests
+  hold this on every backend. vLLM and llama.cpp do not promise it.
+- **The engine fits the model to the machine.** There are no slot counts to tune. `--vram` caps
+  the GPU and `--ram` caps the host, both 90 % of what is free by default. Weights, working buffers
+  and the drafter are placed first, and everything else is one shared key/value pool.
+  - When the pool runs short, the oldest idle data moves from the GPU to RAM, and from RAM to NVMe.
+  - A live request whose context exceeds the GPU reads part of it from host memory.
+  - With `--nvme`, a request whose context exceeds the GPU and the RAM together reads the rest from
+    disk instead of being refused (today one copy of a model on one GPU, a Radeon R9700, an RTX
+    3090, a DGX Spark or an Apple GPU, or on the CPU; replicas and models spread over several GPUs
+    do not reach disk, and on NVIDIA neither do models without a recurrent state, such as Bielik).
+    On a Radeon R9700 a 192K-token prompt with half of its cache on NVMe starts answering 4 %
+    later than with everything in memory, with the same text.
+  - Qwen 3.8 27B with its DFlash 2 drafter fits a 24 GB RTX 3090, where vLLM 0.32 runs out of memory
+    with the same drafter.
+- **Long sessions come back from disk.** An idle conversation's cache is kept in RAM, then on NVMe
+  (AES-256-GCM sealed, optionally persistent across restarts). A returning 226K-token session
+  starts answering in 7.2 s instead of re-reading its prompt for 119 s.
+- **Several models share one GPU in one process.** They draw from one memory budget, and each model
+  can be given its own cap (`--model name=file@6GiB`).
+- **Speculative decoding is on by default.** A pinned drafter (DSpine, DFlash 2 or MTP) is fetched
+  for a known model, with n-gram lookup on top. At T>0 the drafts are judged by rejection sampling
+  on the GPU. On a tensor-parallel group the drafter is split across the GPUs too.
+- **Task-level API.** Clients send text, a WAV file or a JPEG/PNG, and receive text, embeddings,
+  scores, transcripts, audio or detections. Decoding and pre- and post-processing happen inside the
+  engine.
+- **A prefix cache shared across requests.** A radix tree of key/value blocks, with snapshots of the
+  recurrent state for hybrid models such as Qwen 3.5/3.8. A prompt that shares its beginning with
+  one still being written waits for it instead of computing it twice.
+
+## Results: AMD against vLLM
+
+These figures come from two Radeon AI PRO R9700 cards as one tensor-parallel pair, serving Qwen 3.8
+27B MXFP4. The opponent is vllm-radiance, a vLLM 0.30 build for RDNA4.
+
+Both engines ran with the same setup:
+- an FP8 key/value cache, with the prefix cache off;
+- the same prompts and the same HTTP client;
+- three interleaved rounds, one engine on the GPUs at a time.
+
+Ratios above 1 mean TentaForge is faster.
+
+| Cell | TentaForge | vLLM | Ratio |
+| --- | ---: | ---: | ---: |
+| Prefill, 2K prompt, tok/s | 5,736 | 4,560 | **1.26** |
+| Prefill, 32K prompt, tok/s | 5,347 | 4,170 | **1.28** |
+| Prefill, 64K prompt, tok/s | 4,880 | 3,725 | **1.31** |
+| Prefill, 128K prompt, tok/s | 4,173 | 3,064 | **1.36** |
+| Time to first token, 512-token prompt | 0.105 s | 0.131 s | **1.25** |
+| Decode, 1 client, no speculation, tok/s | 54.0 | 52.8 | **1.02** |
+| Decode, 8 clients, no speculation, tok/s a client | 45.3 | 44.9 | **1.01** |
+| Decode, 1 client, T=0, best drafter, tok/s | 298.5 | 143.3 | **2.08** |
+| Decode, 1 client, T=1, best drafter, tok/s | 410.3 | 193.6 | **2.12** |
+| Decode, 8 clients, T=0, best drafter, tok/s a client | 128.2 | 112.7 | **1.14** |
+| Decode, 64K context, best drafter, tok/s | 128.0 | 114.5 | **1.12** |
+| Decode, 128K context, best drafter, tok/s | 111.2 | 107.2 | **1.04** |
+
+Notes on the table:
+- "Best drafter" means DSpine for TentaForge and the faster of DFlash 2 with 5 or 7 tokens for vLLM.
+- Across all 35 short and long cells, TentaForge won 33, tied 1 and lost 1. The lost cell is DSpine
+  at 8 clients and T=1, at −20 % a client; TentaForge's own DFlash 2 wins that cell by 12 %.
+
+## Install
+
+Linux and macOS, for the user who runs it (no root, nothing outside `~/.local`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Slyb00ts/TentaForge/main/scripts/install/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Slyb00ts/TentaForge/main/scripts/install/install.ps1 | iex
+```
+
+The installer takes the newest release, checks its SHA-256 and puts `tenta` on the user's `PATH`.
+`--version <tag>` installs a named release, `--archive <file>` a downloaded one, and
+`scripts/install/uninstall.sh` removes it. `tenta --version` prints the installed release.
+
+```sh
+tenta models list                 # the catalogue of models the engine can fetch
+tenta models pull <id>            # download one into the engine's cache
+tenta --model <id> serve          # serve it (a catalogue id or a file path)
+```
+
+## Build
+
+Rust 1.98 or newer.
+
+```sh
+cd runtime
+cargo build --release -p tenta
+```
+
+This builds the backends of the machine it runs on: AMD and NVIDIA on Linux, NVIDIA on Windows, the
+Apple GPU on macOS, and the CPU everywhere. The binary is `runtime/target/release/tenta`, and the web
+UI is built into it.
+
+## Usage
+
+The model comes first, then the command. `tenta --help` lists every option. Without `--backend` the
+engine uses the GPU the machine has: the Apple GPU on a Mac, else an RDNA4 card, else an NVIDIA card.
+
+```sh
+# Chat on the machine's GPU
+tenta --model qwen38-27b-mxfp4.gguf serve
+
+# One model over two GPUs, tensor parallel
+tenta --model qwen38-27b-mxfp4.gguf serve --devices 0,1 --span tensor
+
+# A named backend: NVIDIA, the Apple GPU or the CPU
+tenta --backend nvidia    --model qwen38-27b-Q4_K_M.gguf serve
+tenta --backend apple-gpu --model qwen38-27b-Q4_K_M.gguf serve
+tenta --backend cpu       --model embeddinggemma-2-Q8_0.gguf serve
+
+# Two models on one GPU, each with its own memory cap
+tenta --model big=qwen38-27b-mxfp4.gguf@20GiB --model small=qwen35-0.8b.gguf@2GiB serve
+
+# Memory ceilings and an NVMe tier (idle sessions, and a request larger than GPU + RAM)
+tenta --model qwen38-27b-mxfp4.gguf serve --vram 80% --ram 32GiB --nvme 64GiB --nvme-dir /mnt/nvme/tenta
+
+# One request from the command line
+tenta --model qwen38-27b-mxfp4.gguf run --prompt "Explain RDNA4 in two sentences."
+```
+
+`serve` prints an access token at startup (`tenta serve credential=<token>`) and listens on
+`127.0.0.1:8080`.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /v1/chat/completions` | Chat, OpenAI-compatible, with streaming |
+| `POST /v1/embeddings` | Embeddings |
+| `POST /v1/rerank` | Reranking |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | Speech to text (WAV) |
+| `POST /v1/audio/speech` | Text to speech |
+| `POST /v1/vision/detect`, `/v1/vision/ocr` | Face detection and OCR from a JPEG or PNG |
+| `GET /v1/models`, `GET /v1/stats` | Served models and live statistics |
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"admitted-model","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
+```
+
+A Supertonic-3 voice (`--model voice=<bundle directory>`) speaks with the built-in `jarvis` voice by default
+(at one and a half times the model's pace; a request's `"speed"` scales a voice's own pace).
+`--voice <name>` changes the default and a request's `"voice"` field chooses per request: the bundle's own
+styles (`F1` to `F5`, `M1` to `M5`) or any style file added to its `voice_styles` directory. It reads 31
+languages; a request may name its text's language in a `"language"` field (`"pl"`, `"en"`, ...) and
+`--voice-language <code>` sets the one a request that names none is read in.
+
+The engine reads no environment variable as a setting: everything is a command-line option.
+
+## License
+
+Apache-2.0. Third-party material is listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Model weights keep their own licences.

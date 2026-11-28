@@ -1,0 +1,552 @@
+// =============================================================================
+// File: gemma4.rs
+// Description: The gemma4 tokenizer (TF-P02-089): hand-built vocabularies and the differential corpus.
+// Example: cargo test -p tenta-tokenizer gemma4
+// =============================================================================
+
+//! Two halves. The hand-built vocabularies below are small enough that every expected id is worked
+//! out on paper, and each one carries the mutation it was seen to catch. The last two tests read
+//! EmbeddingGemma 2's own GGUF and check every string of the committed differential corpus against
+//! both oracles' ids — the model's `tokenizer.json` through `tokenizers`, and llama.cpp's reading of
+//! the same GGUF — and are skipped, with a note, on a machine that does not hold the file.
+
+use super::{Builder, CONTROL, USER_DEFINED};
+use crate::contract::{ContractConstruction, ContractRule, TokenizerContract};
+use crate::decode::DecodeOptions;
+use crate::error::TokenizerError;
+use crate::source::{RawVocabularyConstruction, VocabularyLimits, read_vocabulary};
+use crate::tokenizer::{
+    AddedTokens, EncodeOptions, SpecialTokenParsing, Tokenizer, TokenizerAlgorithm,
+    TokenizerConstruction, TokenizerConstructionPurpose,
+};
+use sha2::{Digest, Sha256};
+use tenta_model_formats::{
+    FrozenModelProfile, GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput,
+    GgufReadOutcome,
+};
+
+const PAD: u32 = 0;
+const EOS: u32 = 1;
+const BOS: u32 = 2;
+const TURN: u32 = 3;
+/// The first of the 256 `<0xNN>` byte tokens; byte `b` is `BYTES + b`.
+const BYTES: u32 = 4;
+const SPACE: u32 = 260;
+const A: u32 = 261;
+const B: u32 = 262;
+const C: u32 = 263;
+const AB: u32 = 264;
+const BC: u32 = 265;
+const SPACE_A: u32 = 266;
+const TWO_SPACES: u32 = 267;
+const NEWLINE: u32 = 268;
+const TWO_NEWLINES: u32 = 269;
+
+/// A `gemma4` vocabulary laid out like EmbeddingGemma 2's, small enough to reason about.
+///
+/// Markers first, then the 256 byte tokens, then the text pieces. Every score is −1000, as every
+/// score in the real file is, so nothing here can be reached by merging on score. The merges are
+/// ranked so that rank order and position order disagree on `abc`: `b c` (rank 0) merges before
+/// `a b` (rank 1), although `ab` is to the left.
+fn vocabulary() -> Builder {
+    Builder::gemma4()
+        .token(b"<pad>", CONTROL, -1000.0)
+        .token(b"<eos>", CONTROL, -1000.0)
+        .token(b"<bos>", CONTROL, -1000.0)
+        .token(b"<|turn>", USER_DEFINED, -1000.0)
+        .byte_fallback()
+        .text("\u{2581}", -1000.0)
+        .text("a", -1000.0)
+        .text("b", -1000.0)
+        .text("c", -1000.0)
+        .text("ab", -1000.0)
+        .text("bc", -1000.0)
+        .text("\u{2581}a", -1000.0)
+        .text("\u{2581}\u{2581}", -1000.0)
+        .text("\n", -1000.0)
+        .text("\n\n", -1000.0)
+        .merge("b", "c")
+        .merge("a", "b")
+        .merge("\u{2581}", "a")
+        .merge("\u{2581}", "\u{2581}")
+        .merge("\n", "\n")
+        .special_ids(BOS, EOS)
+}
+
+fn ids(tokenizer: &Tokenizer, text: &[u8]) -> Vec<u32> {
+    tokenizer
+        .encode(text, EncodeOptions::without_framing())
+        .expect("an encode")
+}
+
+/// **Mutation caught (`gemma4.rs`): `merge_by_rank` replaced with `spm::encode` over the same
+/// escaped bytes**, the SentencePiece merge by score. Every score is −1000, so the score merge
+/// breaks the tie by position and takes `ab` first: `abc` became `[ab, c]` and the first assertion
+/// failed. The real file's scores are all −1000 too, which is why `gemma4` cannot be run as the
+/// `llama`/`default` algorithm: the corpus test failed on 322 strings, the Polish eval query
+/// among them.
+#[test]
+fn gemma4_merges_by_rank_and_not_by_score_or_position() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(tokenizer.algorithm(), TokenizerAlgorithm::Gemma4);
+    assert_eq!(ids(tokenizer, b"abc"), vec![A, BC], "b c ranks before a b");
+    assert_eq!(ids(tokenizer, b"ab"), vec![AB]);
+    assert_eq!(ids(tokenizer, b"cab"), vec![C, AB]);
+    // Equal ranks go to the leftmost pair.
+    assert_eq!(ids(tokenizer, b"\n\n\n"), vec![TWO_NEWLINES, NEWLINE]);
+}
+
+/// **Mutation caught (`gemma4.rs`): a space prepended to every fragment before the escape**, the
+/// `add_space_prefix` behaviour of the `llama`/`default` path. `ab` became `[▁, ab]` and the first
+/// assertion failed; the corpus test failed on 2,802 of its 2,851 strings.
+#[test]
+fn gemma4_writes_spaces_as_u2581_and_adds_no_prefix_space() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(ids(tokenizer, b"ab"), vec![AB], "no prefix space");
+    assert_eq!(ids(tokenizer, b" a"), vec![SPACE_A], "the space is U+2581");
+    assert_eq!(ids(tokenizer, b"a b"), vec![A, SPACE, B]);
+    // No split at the escaped space: the merge `▁ a` crosses what would be a word boundary, and
+    // ranks before `▁ ▁`, so two spaces before `a` are `▁` + `▁a`, not `▁▁` + `a`.
+    assert_eq!(ids(tokenizer, b"  a"), vec![SPACE, SPACE_A]);
+    // Trailing spaces are kept, and merge like any other pair.
+    assert_eq!(ids(tokenizer, b"a  "), vec![A, TWO_SPACES]);
+}
+
+/// **Mutation caught (`gemma4.rs`): the byte-fallback loop deleted**, so a piece with no token
+/// produced nothing. `aé` became `[a]` and the first assertion failed; the corpus test failed on
+/// 1,894 strings. **Mutation caught (`vocabulary.rs`): the byte table chosen by `merge_count`
+/// rather than by the spelling kind**, which gives a `gemma4` contract the byte-level alphabet
+/// table: encoding `aé` was refused with `ByteWithoutFallback(0xC3)`, the refusal below, and the
+/// first assertion's encode panicked.
+#[test]
+fn gemma4_spells_a_character_no_piece_covers_with_its_byte_tokens() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(
+        ids(tokenizer, "aé".as_bytes()),
+        vec![A, BYTES + 0xC3, BYTES + 0xA9]
+    );
+    assert_eq!(
+        ids(tokenizer, "😀".as_bytes()),
+        vec![BYTES + 0xF0, BYTES + 0x9F, BYTES + 0x98, BYTES + 0x80]
+    );
+
+    // Without the byte tokens a character with no piece is refused, not dropped.
+    let holed = Builder::gemma4()
+        .token(b"<eos>", CONTROL, -1000.0)
+        .token(b"<bos>", CONTROL, -1000.0)
+        .text("a", -1000.0)
+        .special_ids(1, 0)
+        .build();
+    let holed = holed.tokenizer().expect("a vocabulary without byte tokens");
+    assert_eq!(
+        holed.encode("aé".as_bytes(), EncodeOptions::without_framing()),
+        Err(TokenizerError::ByteWithoutFallback(0xC3))
+    );
+}
+
+/// **Mutation caught (`tokenizer.rs`): the end-of-sequence push removed from `encode`.** The first
+/// assertion failed. **Mutation caught (`tokenizer.rs`): `add_eos` taken as `Declared(false)` for
+/// `gemma4`.** The first assertion failed, and so did every one of the 2,851 corpus strings below,
+/// whose oracle ids all end in `1`.
+#[test]
+fn gemma4_frames_with_the_bos_and_eos_the_file_declares() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    let framed = tokenizer
+        .encode(b"ab", EncodeOptions::as_model_declares())
+        .expect("a framed encode");
+    assert_eq!(framed, vec![BOS, AB, EOS]);
+    let empty = tokenizer
+        .encode(b"", EncodeOptions::as_model_declares())
+        .expect("a framed empty encode");
+    assert_eq!(empty, vec![BOS, EOS]);
+
+    let bos_only = vocabulary().framing(Some(true), Some(false)).build();
+    let bos_only = bos_only.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(
+        bos_only.encode(b"ab", EncodeOptions::as_model_declares()),
+        Ok(vec![BOS, AB])
+    );
+    // A caller's resolution never overrides what the file declares.
+    assert_eq!(
+        bos_only.encode(
+            b"ab",
+            EncodeOptions {
+                special_tokens: SpecialTokenParsing::AsMarkers,
+                added: AddedTokens::ResolvingUndeclared {
+                    beginning: false,
+                    end: true,
+                },
+            }
+        ),
+        Ok(vec![BOS, AB])
+    );
+}
+
+/// Markers are split out before the escape and kept whole; the spaces around them stay spaces.
+#[test]
+fn gemma4_splits_markers_out_of_the_text_and_escapes_the_spaces_around_them() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(
+        tokenizer.encode(b"<bos>ab<eos>", EncodeOptions::as_model_declares()),
+        Ok(vec![BOS, BOS, AB, EOS, EOS])
+    );
+    assert_eq!(
+        ids(tokenizer, b" <|turn> a"),
+        vec![SPACE, TURN, SPACE_A],
+        "no space is stripped on either side of a marker"
+    );
+    // As text, a control marker is ordinary characters; the user-defined one is still split,
+    // which is what the model's own tokenizer does.
+    let as_text = EncodeOptions {
+        special_tokens: SpecialTokenParsing::AsText,
+        added: AddedTokens::None,
+    };
+    assert_eq!(
+        tokenizer.encode(b"<pad>", as_text),
+        Ok(b"<pad>"
+            .iter()
+            .map(|byte| match byte {
+                b'a' => A,
+                other => BYTES + u32::from(*other),
+            })
+            .collect::<Vec<_>>())
+    );
+    assert_eq!(tokenizer.encode(b"<|turn>", as_text), Ok(vec![TURN]));
+    assert_eq!(ids(tokenizer, b"<pad>"), vec![PAD]);
+}
+
+/// The model's tokenizer takes text, so bytes that are not UTF-8 have no tokenization to agree with.
+#[test]
+fn gemma4_refuses_bytes_that_are_not_utf8_at_their_offset() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    assert_eq!(
+        tokenizer.encode(b"ab\xff", EncodeOptions::without_framing()),
+        Err(TokenizerError::InvalidUtf8 { offset: 2 })
+    );
+    assert_eq!(
+        tokenizer.encode(b"<bos>a\xc3", EncodeOptions::without_framing()),
+        Err(TokenizerError::InvalidUtf8 { offset: 6 })
+    );
+}
+
+/// **Mutation caught (`tokenizer.rs`): `refused_decode` answering `None` for `gemma4`.** The first
+/// assertion's decode answered `Ok(b"ab")` and the assertion failed.
+#[test]
+fn gemma4_decoding_is_refused_by_name() {
+    let original = vocabulary().build();
+    let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
+    let refusal = TokenizerError::UnsupportedDecode { model: "gemma4" };
+    assert_eq!(
+        tokenizer.decode(&[AB], DecodeOptions::verbatim()),
+        Err(refusal.clone())
+    );
+    assert_eq!(tokenizer.token_bytes(BOS), Err(refusal.clone()));
+    let mut stream = tokenizer.stream(DecodeOptions::verbatim());
+    assert_eq!(stream.push(AB), Err(refusal));
+    assert!(stream.finish().is_empty());
+}
+
+/// The algorithm, the file's own keys and the profile's rule have to agree.
+///
+/// **Mutation caught (`tokenizer.rs`): the merges dropped from the algorithm-profile agreement.**
+/// The first file was still refused, one step later and for a less exact reason
+/// (`InvalidCardinality("merges")` from `Vocabulary::build`), and the first assertion failed. With
+/// that case removed, the second file **loaded**: a SentencePiece score merge over a file whose
+/// profile reads merges — the refusal was `None` and the assertion failed.
+#[test]
+fn gemma4_disagreements_with_the_profile_or_the_file_are_refused() {
+    // `gemma4` named under a profile that read scores and no merges.
+    let scores_only = vocabulary().merges_declared(false).build();
+    assert_eq!(
+        scores_only.refusal(),
+        Some(&TokenizerError::AlgorithmDisagreesWithProfile {
+            from_metadata: "gemma4",
+            from_profile: "SentencePiece",
+        })
+    );
+    // `llama`/`default` named under a rule that read merges as well as scores.
+    let llama_with_merges = vocabulary().model("llama", "default").build();
+    assert_eq!(
+        llama_with_merges.refusal(),
+        Some(&TokenizerError::AlgorithmDisagreesWithProfile {
+            from_metadata: "llama/default",
+            from_profile: "SentencePiece with merges",
+        })
+    );
+    // A `gemma4` file that names a pre-tokenizer names something nobody compared.
+    let named = vocabulary().model("gemma4", "gemma4").build();
+    assert_eq!(
+        named.refusal(),
+        Some(&TokenizerError::UnsupportedAlgorithm {
+            model: "gemma4".to_owned(),
+            pre_tokenizer: "gemma4".to_owned(),
+        })
+    );
+    // A prefix space the model's pipeline does not add.
+    let prefixed = vocabulary().space_prefix(Some(true)).build();
+    assert_eq!(
+        prefixed.refusal(),
+        Some(&TokenizerError::UnsupportedAlgorithm {
+            model: "gemma4".to_owned(),
+            pre_tokenizer: String::new(),
+        })
+    );
+    // An absent prefix key is the pipeline's own answer, not a refusal.
+    let unsaid = vocabulary().space_prefix(None).build();
+    assert!(unsaid.tokenizer().is_some());
+}
+
+/// `ggml-org`'s BF16 file, pinned by length and SHA-256 (TF-P02-089 inventory).
+fn gguf_file() -> &'static str {
+    tenta_test_models::path("bench/ggml-org__embeddinggemma-2-GGUF/embeddinggemma-2-BF16.gguf")
+}
+const GGUF_BYTES: u64 = 557_950_176;
+const GGUF_SHA256: &str = "68bae29d62fb8c7d23e98d21fd4662753ddd636e6b62b8a70dfe059a9844f216";
+const CORPUS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/gemma4-corpus-v1.tsv"
+);
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The tokenizer EmbeddingGemma 2's own GGUF declares, through the contract's `gemma4` rule.
+///
+/// No frozen profile names this file yet (TF-P02-089's profile slice adds it), so the contract is
+/// read with [`TokenizerContract::from_declared`] — the function every profile's contract goes
+/// through — under [`ContractRule::Gemma4`] and against the file's pinned digest.
+fn embeddinggemma2() -> Option<Tokenizer> {
+    let path = std::path::Path::new(gguf_file());
+    let Ok(metadata) = std::fs::metadata(path) else {
+        eprintln!(
+            "skipped: EmbeddingGemma 2's GGUF is not present at {gguf_file}",
+            gguf_file = gguf_file()
+        );
+        return None;
+    };
+    assert_eq!(
+        metadata.len(),
+        GGUF_BYTES,
+        "the pinned length of {gguf_file}",
+        gguf_file = gguf_file()
+    );
+    let mut source = GgufReadConstruction::<std::io::Empty>::holding(
+        GgufReadInput::Path {
+            path: path.to_path_buf(),
+        },
+        GgufLimits::default(),
+    );
+    GgufDocument::read(&mut source, None).expect("the EmbeddingGemma 2 document");
+    let GgufReadOutcome::Ready(document) = source.into_ready() else {
+        panic!("the EmbeddingGemma 2 document must be complete");
+    };
+    let document = document.document();
+    assert_eq!(hex(&document.sha256()), GGUF_SHA256, "the pinned SHA-256");
+
+    let mut contract = ContractConstruction::prepare();
+    assert!(
+        TokenizerContract::from_declared(
+            &mut contract,
+            document.metadata_entries(),
+            document.sha256(),
+            document.sha256(),
+            ContractRule::Gemma4,
+            false,
+        ),
+        "the gemma4 contract: {:?}",
+        contract.refusal
+    );
+    let mut raw = RawVocabularyConstruction::prepare();
+    assert!(
+        read_vocabulary(&mut raw, document, VocabularyLimits::default()),
+        "the gemma4 arrays: {:?}",
+        raw.refusal
+    );
+    // The profile is never read on this path: the contract above was already completed.
+    let mut original = TokenizerConstruction::prepare(
+        (),
+        FrozenModelProfile::BielikQ4Km,
+        TokenizerConstructionPurpose::Tokenizer {
+            vocabulary_limits: VocabularyLimits::default(),
+        },
+    );
+    original.contract.completed = contract.completed.take();
+    original.vocabulary.raw = raw.raw.take();
+    assert!(
+        Tokenizer::assemble(&mut original),
+        "the gemma4 tokenizer: {:?}",
+        original.refusal()
+    );
+    let tokenizer = original.tokenizer().expect("the gemma4 tokenizer").clone();
+    let contract = tokenizer.contract();
+    assert_eq!(tokenizer.algorithm(), TokenizerAlgorithm::Gemma4);
+    assert_eq!(
+        (contract.model.as_str(), contract.pre_tokenizer.as_str()),
+        ("gemma4", "")
+    );
+    assert_eq!(
+        (
+            contract.vocabulary_size,
+            contract.score_count,
+            contract.merge_count
+        ),
+        (262_144, Some(262_144), Some(514_906))
+    );
+    assert_eq!(
+        (contract.special_tokens.bos, contract.special_tokens.eos),
+        (Some(2), 1)
+    );
+    assert!(contract.add_bos && contract.add_eos);
+    Some(tokenizer)
+}
+
+/// One line of the differential corpus.
+struct Case {
+    name: String,
+    text: Vec<u8>,
+    tokenizers: Vec<u32>,
+    llama_cpp: Vec<u32>,
+}
+
+fn unescape(column: &str) -> Vec<u8> {
+    let bytes = column.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            out.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        match bytes[index + 1] {
+            b'\\' => out.push(b'\\'),
+            b't' => out.push(b'\t'),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b'x' => {
+                let digits = std::str::from_utf8(&bytes[index + 2..index + 4]).expect("hex");
+                out.push(u8::from_str_radix(digits, 16).expect("a hex escape"));
+                index += 2;
+            }
+            other => panic!("unknown escape \\{}", other as char),
+        }
+        index += 2;
+    }
+    out
+}
+
+fn id_list(column: &str) -> Vec<u32> {
+    column
+        .split(',')
+        .map(|id| id.parse().expect("a token id"))
+        .collect()
+}
+
+fn corpus() -> Vec<Case> {
+    let body = std::fs::read(CORPUS).expect("the committed gemma4 corpus");
+    println!(
+        "gemma4 corpus {CORPUS} sha256 {}",
+        hex(&Sha256::digest(&body))
+    );
+    let body = String::from_utf8(body).expect("a UTF-8 corpus");
+    body.split('\n')
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            assert_eq!(columns.len(), 4, "four columns: {line}");
+            let tokenizers = id_list(columns[2]);
+            let llama_cpp = if columns[3] == "=" {
+                tokenizers.clone()
+            } else {
+                id_list(columns[3])
+            };
+            Case {
+                name: columns[0].to_owned(),
+                text: unescape(columns[1]),
+                tokenizers,
+                llama_cpp,
+            }
+        })
+        .collect()
+}
+
+/// **The differential proof**: every corpus string, encoded as the model declares (BOS, text,
+/// EOS), against both oracles' ids. Zero tolerance; the agreement counts are printed.
+///
+/// **Mutation caught (`contract.rs`): `tokenizer.ggml.pre` required for `gemma4` too.** The
+/// contract refused `MissingKey("tokenizer.ggml.pre")` and `embeddinggemma2` panicked before a
+/// single string was encoded. The other mutations of this file failed this test as well: merging
+/// by score on 322 strings, a prefix space on 2,802, no byte fallback on 1,894, no EOS (pushed or
+/// declared) on all 2,851, and the byte-level byte table at the first string that needed a byte
+/// token.
+#[test]
+fn gemma4_reproduces_both_oracles_on_the_differential_corpus() {
+    let Some(tokenizer) = embeddinggemma2() else {
+        return;
+    };
+    let cases = corpus();
+    assert!(cases.len() >= 2_000, "{} cases", cases.len());
+    assert_eq!(
+        cases
+            .iter()
+            .filter(|case| case.name.starts_with("eval/"))
+            .count(),
+        22,
+        "the 22 inputs of eval-set-v1.json and tokens-v1.txt"
+    );
+    let mut agree_tokenizers = 0usize;
+    let mut agree_llama_cpp = 0usize;
+    let mut oracles_disagree = 0usize;
+    let mut failures = Vec::new();
+    for case in &cases {
+        let encoded = tokenizer
+            .encode(&case.text, EncodeOptions::as_model_declares())
+            .unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        agree_tokenizers += usize::from(encoded == case.tokenizers);
+        agree_llama_cpp += usize::from(encoded == case.llama_cpp);
+        oracles_disagree += usize::from(case.tokenizers != case.llama_cpp);
+        if encoded != case.tokenizers || encoded != case.llama_cpp {
+            failures.push(case.name.as_str());
+        }
+    }
+    println!(
+        "gemma4 corpus: {} strings; tokenizers {agree_tokenizers}/{0}; llama.cpp \
+         {agree_llama_cpp}/{0}; oracles disagree on {oracles_disagree}",
+        cases.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} strings differ, first {:?}",
+        failures.len(),
+        &failures[..failures.len().min(10)]
+    );
+}
+
+/// The same file, with the framing turned off: the ids between BOS and EOS, and nothing else.
+#[test]
+fn gemma4_without_framing_is_the_framed_sequence_minus_bos_and_eos() {
+    let Some(tokenizer) = embeddinggemma2() else {
+        return;
+    };
+    for case in corpus()
+        .iter()
+        .filter(|case| case.name.starts_with("eval/"))
+    {
+        let bare = tokenizer
+            .encode(&case.text, EncodeOptions::without_framing())
+            .expect("an unframed encode");
+        assert_eq!(
+            bare,
+            case.tokenizers[1..case.tokenizers.len() - 1],
+            "{}",
+            case.name
+        );
+    }
+}

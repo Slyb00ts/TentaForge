@@ -1,0 +1,25 @@
+// =============================================================================
+// File: half_fp8.rs
+// Description: The lossy W4A8 prototype's E4M3 quantization of the gated activation (TF-P02-095 S17, default off). Source of record is half_fp8_gfx1201_v1.s, written by kernel-forge.
+// Example: Emitter::gfx1201().emit_half_fp8()
+// =============================================================================
+
+const PROGRAM_HEX: &str = "006100f4000000f8000300f4200000f80000c7bf75830e840c840d850e020e7e0d0c0a7e05570a7e010080bfff0a0a10fcff7f3f070d0c7e060b0a1005430a7e050f0a7e06002cd70d0a0200070d0c4c6a004ed4061b00000d020e7e800e0e02060f0c4c81020e7e800e0e02050f0a4a05051e7e0605207e9f0002368f0204360f8411841104044a82040630758812841200084a84080a3004c005ee0800000005000000060005ee06000000030000000000c0bf060066d7ff0c02006042a20dff0c0c102549123b06550e7e108006bf0600a1bf9000987c6a2093be0a8006ee00000003030000001300febeff0094be0000e043ff0095be0000e0c30817187e90101a320d171a7e09171c7e90121e320f171e7e0a17207e901422321117227e0b17247e901626321317267e071918100c0066d7151802000c0065d714180200071b1a100d0066d7151a02000d0065d7141a0200071d1c100e0066d7151c02000e0065d7141c0200071f1e100f0066d7151e02000f0065d7141e020007212010100066d715200200100065d71420020007232210110066d715220200110065d71422020007252410120066d715240200120065d71424020007272610130066d715260200130065d714260200140069d70c1b0200144069d70e1f0200150069d710230200154069d71227020083080a3008c006ee0000000a050000000000c0bf0000c1bf0000b0bf";
+
+pub(super) fn program() -> Vec<u8> {
+    PROGRAM_HEX
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]))
+        .collect()
+}
+
+fn hex_nibble(value: u8) -> u8 {
+    match value {
+        b'0'..=b'9' => value - b'0',
+        b'a'..=b'f' => value - b'a' + 10,
+        _ => unreachable!("closed program contains only lowercase hexadecimal digits"),
+    }
+}

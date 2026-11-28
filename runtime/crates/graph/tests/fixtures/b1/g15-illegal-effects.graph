@@ -1,0 +1,5 @@
+phase high
+node 0 TokenInput - U32 1,4 -
+node 1 TokenEmbedding:Q4K 0 F32 1,4,16 -
+node 2 CausalAttention:none 1,1,1 F32 1,4,16 Convolution
+expect-validation IllegalStateEffects(NodeId(2))

@@ -1,0 +1,1379 @@
+// =============================================================================
+// File: drafter.rs
+// Description: The pinned catalogue of draft models (DFlash block-diffusion drafters) and the
+//              fetch that downloads one entry into its own empty directory and verifies every byte.
+// Example: let fetched = fetch(entry, Path::new("/models/drafters/x"), &mut CurlTransport)?;
+// =============================================================================
+
+//! **Which drafter a target uses is decided here, in source, and nowhere else** (owner decision of
+//! 2026-10-12, TF-P02-021).
+//!
+//! A target model speculates with, in order of preference: a DFlash block-diffusion drafter from
+//! [`CATALOGUE`], the MTP heads its own checkpoint carries, or no model-based speculation at all;
+//! prompt lookup ([`crate::LookupDrafter`]) runs in every case. The catalogue is a `const` table
+//! reviewed like any other source: an entry pins a repository at an exact commit and every file it
+//! downloads by length and SHA-256. Nothing searches a hub for "a drafter for this model", and
+//! nothing a download contains is ever executed — an entry may name only weight and metadata files
+//! (`.safetensors`, `.gguf`, `.json`), which this runtime reads as data through its own bounded
+//! readers.
+//!
+//! Lossless verification is what makes a drafter a speed question and never a correctness one: a
+//! wrong or even hostile drafter can only make speculation slower, because every committed token is
+//! the target's own selection. The pinning is about supply chain (what lands on disk), not about
+//! answers.
+//!
+//! [`fetch`] downloads an entry into a directory it creates itself (mode 0700; a path that already
+//! exists, a symlink included, is refused), one file at a time into a `.part` file created
+//! exclusively and without following symlinks, checks the exact length and the SHA-256 of what that
+//! open file holds, and only then renames it into place. On any failure everything the fetch
+//! created is removed, so a retry starts clean. The transport is a trait that writes into the file
+//! it is handed, so a test can serve bytes from memory; [`CurlTransport`] is the production one and
+//! spawns `curl` with a fixed argument list (no `.curlrc`, HTTPS only, redirects held to HTTPS,
+//! connect and total timeouts, no shell) whose standard output is that file.
+
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// What kind of draft model an entry is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterKind {
+    /// A DFlash block-diffusion drafter: proposes a block of tokens in one pass, conditioned on the
+    /// target's hidden states.
+    DFlash,
+    /// The target's own multi-token-prediction head: one extra block its checkpoint carries, drafted
+    /// one token a pass from the target's last hidden state. It pins no file — the weights are the
+    /// served target file's own bytes — so nothing is downloaded for it.
+    Mtp,
+    /// A DSpine drafter (TF-P02-104): a causal block of sixteen over the target's hidden states, a
+    /// code bridge after every layer, and a head refined serially over the target's own head.
+    DSpine,
+}
+
+impl DrafterKind {
+    /// Whether an entry of this kind pins files to download. An MTP head is cut from the target
+    /// file, so it has none.
+    #[must_use]
+    pub const fn pins_files(self) -> bool {
+        match self {
+            Self::DFlash | Self::DSpine => true,
+            Self::Mtp => false,
+        }
+    }
+
+    /// The word a start-up line names the kind by.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DFlash => "dflash",
+            Self::Mtp => "mtp",
+            Self::DSpine => "dspine",
+        }
+    }
+}
+
+/// Which target models an entry drafts for, matched against the target file's own metadata
+/// (`general.architecture`, `general.basename` — or `general.name` for a file that declares no
+/// basename — and `general.size_label`), case-insensitively, and, for the runtime's own targets, by
+/// their exact frozen identities.
+///
+/// Not an authority: a wrong match can only cost speed, see the module note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetIdentity {
+    pub architecture: &'static str,
+    pub basename: &'static str,
+    pub size_label: &'static str,
+    /// **The frozen target files this drafter was matched to**, by their exact identity: what a
+    /// served model is admitted as, so a served file drafts with an entry only when it is one of
+    /// these files byte for byte.
+    pub frozen: &'static [tenta_core_types::FrozenModelProfile],
+}
+
+/// One file of an entry, pinned by its exact length and SHA-256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedFile {
+    /// The path inside the repository, `/`-separated.
+    pub path: &'static str,
+    pub bytes: u64,
+    /// Lowercase hexadecimal, 64 digits.
+    pub sha256: &'static str,
+}
+
+/// One pinned drafter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrafterEntry {
+    /// This catalogue's own name for the entry.
+    pub id: &'static str,
+    pub kind: DrafterKind,
+    pub target: TargetIdentity,
+    /// `owner/name` on the Hugging Face hub.
+    pub repository: &'static str,
+    /// The exact commit, lowercase hexadecimal, 40 digits. Never a branch or a tag.
+    pub revision: &'static str,
+    /// The SPDX identifier of the licence the files are published under.
+    pub license: &'static str,
+    pub files: &'static [PinnedFile],
+}
+
+/// **The pinned drafters.**
+///
+/// An entry is added only together with the review of its numbers — the repository, the exact
+/// commit, and every file's length and SHA-256, each resolved by downloading it once — and
+/// [`DrafterEntry::admit`] is the shape check every entry passes in a test.
+///
+/// - `mirai-qwen3.8-27b-dflash2`: Mirai's DFlash2 speculator for Qwen 3.8 27B, the `speculator/`
+///   directory of `trymirai/Qwen3.8-27B-M` (Apache-2.0), resolved 2026-10-13. Five layers of 5120
+///   conditioned on the target's residual after layers 5, 19, 33, 47 and 61, a block of sixteen,
+///   the target's embedding and head. `shapes.json` holds the publisher's tree-building settings,
+///   which this runtime does not use (it drafts linear chains); it is pinned because it is part of
+///   the published directory.
+/// - `incoai-qwen3.8-27b-dflash2-fp8`: Inco's DFlash 2 drafter for Qwen 3.8 27B, the FP8 export
+///   `tcclaviger/Qwen3.8-27B-DFlash2-FP8` (Apache-2.0 mirror of `incoai/Qwen3.8-27B-DFlash2`),
+///   resolved 2026-10-16 (TF-P02-095): five layers of 5120 over the same five target layers, a
+///   block of eight, FP8 e4m3 matrices with 128 × 128 block scales, a top-16 candidate selector,
+///   the target's embedding and head. `model-kvscales.safetensors` is a vLLM KV-cache calibration
+///   this runtime does not read and is not pinned.
+///
+/// **Order is the default of one-stream commands**: a target several entries name drafts with the
+/// first of them unless the operator names another by its id ([`drafter_by_id`]) or the command
+/// serves ([`SERVING_DEFAULT`]). Mirai's stays first for `tenta run`, whose whole-block policy its
+/// block of sixteen wins on code (262.7 against 164.6 tok/s, TF-P02-095).
+///
+/// - `mtp-qwen38-27b`: the multi-token-prediction head of the stock Qwen 3.8 27B Q4_K_M file
+///   (`FrozenModelProfile::Qwen3827BStockQ4Km`), its extra block `blk.<block_count - 1>`. It pins no
+///   file and has no repository: the host copies the head's tensors out of the served file. It
+///   drafts for that one frozen identity, which no DFlash entry names, so it is that file's first
+///   and only entry — the default for it under every command.
+/// - `tencent-qwen3.8-27b-dspine-b16`: Tencent's DSpine drafter for Qwen 3.8 27B
+///   (`tencent/Qwen3.8-27B-DSpine-b16`, Apache-2.0, BF16), resolved 2026-11-08 (TF-P02-104): the
+///   DFlash backbone without convolutions, causal in a block of sixteen and a window of 8,192, over
+///   the target's residuals after layers 1, 16, 31, 46 and 61, with a code bridge after every layer
+///   and a serial refinement of the head's sixteen candidates
+///   (`evidence/TF-P02-104/amd-dspine-drafter-design-20261108.md`). Last, so the one-stream
+///   default does not move; a serving command chooses it first on a backend that runs DSpine
+///   ([`SERVING_DSPINE`]). The repository's `README.md` and `LICENSE` are not read and not pinned.
+/// - `speakleash-bielik-minitron-7b-v3.0-dflash` and `speakleash-bielik-11b-v3.0-dflash`: SpeakLeash's and
+///   ACK Cyfronet's DFlash drafters for the dense Bielik v3.0 targets (Apache-2.0, BF16), resolved
+///   2026-11-10 (TF-P02-104): the published DFlash with no convolutions and no selector, five Qwen 3
+///   layers of 4096 over five target residuals (after layers 1, 10, 19, 28, 37 of the 40 of the
+///   Minitron 7B; 1, 12, 23, 34, 45 of the 50 of the 11B), a block of sixteen, attending the whole
+///   context non-causally, the target's embedding and head. They name the frozen Bielik files
+///   (`Bielik7BQ4Km`, `BielikQ4Km`); a backend that does not run them never selects them
+///   (`serving_drafters`).
+/// - `tencent-qwen3.8-27b-dspine-b16-stock`: the same pinned files under the stock Qwen 3.8 27B
+///   Q4_K_M identity (`FrozenModelProfile::Qwen3827BStockQ4Km`), the Apple GPU's target (TF-P02-104
+///   Apple port slice A0, as the DFlash entries' `-stock` twins). Last, so no default moves: a
+///   serving command takes it first only on a backend that has measured it ([`SERVING_DSPINE_STOCK`]: the
+///   Apple GPU); the stock file keeps its own default, DFlash 2 and its head, elsewhere.
+pub const CATALOGUE: &[DrafterEntry] = &[
+    MIRAI_QWEN38_27B,
+    INCOAI_QWEN38_27B_FP8,
+    MTP_QWEN38_27B_STOCK,
+    MIRAI_QWEN38_27B_STOCK,
+    INCOAI_QWEN38_27B_FP8_STOCK,
+    ZLAB_QWEN38_27B_STOCK,
+    TENCENT_QWEN38_27B_DSPINE,
+    TENCENT_QWEN38_27B_DSPINE_STOCK,
+    SPEAKLEASH_BIELIK_MINITRON_7B,
+    SPEAKLEASH_BIELIK_11B,
+];
+
+/// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
+/// target** (TF-P02-095 slice S10): under the serving policy, which drafts only as many tokens a
+/// step as pay, DFlash 2's cheaper pass and higher per-token acceptance win on both Qwen 3.8 27B
+/// files, at one client and at eight (`evidence/TF-P02-095/s10-drafter-default/`).
+pub const SERVING_DEFAULT: &str = INCOAI_QWEN38_27B_FP8.id;
+
+/// **The entry a serving command drafts with first where its backend runs DSpine** (TF-P02-104 S4,
+/// the owner's strategy of choosing the best matching drafter): on the frozen Qwen 3.8 27B Q4_K_M and
+/// MXFP4 files it names, ahead of [`SERVING_DEFAULT`], which every other file and backend keeps. Window
+/// a49-dspine-split4 (2 x R9700, Qwen 3.8 27B MXFP4 W4A4, the 8K ladder, the drafter split over the pair):
+/// each request's decode 233.1 / 134.1 / 77.3 / 41.9 tok/s against DFlash 2's 168.7 / 117.8 / 71.4 / 39.2
+/// at 1 / 2 / 4 / 8 clients with 256 tokens, 162.6 / 102.1 / 65.4 against 127.5 / 85.5 / 60.6 at 2 / 4 /
+/// 8 with 1,024, every answer speculation off's. The stock Q4_K_M file is not one it names and keeps its
+/// own default. A backend whose DSpine drafter cannot read a named file's head passes it over for that file (AMD
+/// reads a BF16 head only, so its frozen Q4_K_M, whose head is `Q6_K`, keeps [`SERVING_DEFAULT`]; window a49-dsone).
+pub const SERVING_DSPINE: &str = TENCENT_QWEN38_27B_DSPINE.id;
+
+/// **The DSpine twin a serving command prefers for the stock Qwen 3.8 27B Q4_K_M file on a backend that has
+/// measured it** (the Apple GPU, TF-P02-104 slice A5, `evidence/TF-P02-104/apple-dspine-a5-vs-dflash-20261109.md`:
+/// per client decode +2 to +31 % over DFlash 2 at 1, 2, 4 and 8 clients with 256 and 1,024 tokens, 3.87 against
+/// 3.26 tokens a round, every text speculation off's). Other backends keep the stock file's own default.
+pub const SERVING_DSPINE_STOCK: &str = TENCENT_QWEN38_27B_DSPINE_STOCK.id;
+
+/// **The SpeakLeash DFlash drafters a serving command prefers for the Bielik v3.0 files on a backend that has
+/// measured them** (the Apple GPU, TF-P02-104 slice B1, `evidence/TF-P02-104/b1-apple-bielik-dflash.md`: per client
+/// decode +80 / +100 / +30 % at 1 / 3 / 6 clients on Bielik 7B and +73 / +79 % at 1 / 4 on 11B, every text speculation
+/// off's). Other backends keep the file's own default.
+pub const SERVING_BIELIK_DFLASH: [&str; 2] =
+    [SPEAKLEASH_BIELIK_MINITRON_7B.id, SPEAKLEASH_BIELIK_11B.id];
+
+const SPEAKLEASH_BIELIK_MINITRON_7B: DrafterEntry = DrafterEntry {
+    id: "speakleash-bielik-minitron-7b-v3.0-dflash",
+    kind: DrafterKind::DFlash,
+    target: TargetIdentity {
+        architecture: "llama",
+        basename: "minitron-Bielik-7B-v3.0",
+        size_label: "7B",
+        frozen: &[tenta_core_types::FrozenModelProfile::Bielik7BQ4Km],
+    },
+    repository: "speakleash/Bielik-Minitron-7B-v3.0-DFlash",
+    revision: "36ac8a321a25ef3e522f1205db137204e78109d6",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_004,
+            sha256: "3bccab7166d7a83edbb46fab9dbd963a6310a4fd89f3371c7c03dde466927605",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 1_971_429_984,
+            sha256: "f1cb5d90f0a7d3538bf624a25786267bf217f42d8c3c387a190bff2a67a22593",
+        },
+    ],
+};
+
+const SPEAKLEASH_BIELIK_11B: DrafterEntry = DrafterEntry {
+    id: "speakleash-bielik-11b-v3.0-dflash",
+    kind: DrafterKind::DFlash,
+    target: TargetIdentity {
+        architecture: "llama",
+        basename: "Bielik-11B-v3.0",
+        size_label: "11B",
+        frozen: &[tenta_core_types::FrozenModelProfile::BielikQ4Km],
+    },
+    repository: "speakleash/Bielik-11B-v3.0-DFlash",
+    revision: "f7833c78bb9b15a617959bf691e662d31ebc6c93",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_004,
+            sha256: "aa872928da2557c315c5c48234d40ae4d9f1dab03dc564d4cf707342b970e5c3",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 2_348_917_352,
+            sha256: "425db244e9c60ead4524a91a0fea5b5e53b7449aed3e31fccddb368a87738c8b",
+        },
+    ],
+};
+
+const MIRAI_QWEN38_27B: DrafterEntry = DrafterEntry {
+    id: "mirai-qwen3.8-27b-dflash2",
+    kind: DrafterKind::DFlash,
+    target: TargetIdentity {
+        architecture: "qwen35",
+        basename: "Qwen3.8-27B",
+        size_label: "27B",
+        frozen: &[
+            tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
+            tenta_core_types::FrozenModelProfile::Qwen3827BMxfp4,
+            tenta_core_types::FrozenModelProfile::Qwen3827BNvfp4,
+        ],
+    },
+    repository: "trymirai/Qwen3.8-27B-M",
+    revision: "8b878f57094a616c0ea4c214fe774af0cbfb4353",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "speculator/config.json",
+            bytes: 16_395,
+            sha256: "7f0c522b423d2b9f1d5e003fcc165b5073aaac471f8e5299290bb17ddbec5858",
+        },
+        PinnedFile {
+            path: "speculator/model.safetensors",
+            bytes: 1_032_178_224,
+            sha256: "6dc095b54b82be959f1c087136284e5df8322b661410df1a51f5395e26e89eeb",
+        },
+        PinnedFile {
+            path: "speculator/shapes.json",
+            bytes: 959,
+            sha256: "6797422a8ea193baae615bff23543133fe8e4d06c2a79e0ddc6b21e42ddb93fb",
+        },
+    ],
+};
+
+/// **Mirai's speculator for the stock Qwen 3.8 27B Q4_K_M file** (TF-P02-096 S4b): the same pinned
+/// files as [`MIRAI_QWEN38_27B`] under another target identity. It is last in the catalogue, after
+/// the stock file's own MTP head, so the head stays that file's default and this entry is chosen
+/// by `--drafter-id mirai-qwen3.8-27b-dflash2-stock` alone. Measured on the Apple GPU against a
+/// thinking-mode target it accepts about as much as the head does (evidence/TF-P02-096/s4b-dflash).
+const MIRAI_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
+    id: "mirai-qwen3.8-27b-dflash2-stock",
+    target: TargetIdentity {
+        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+        ..MIRAI_QWEN38_27B.target
+    },
+    ..MIRAI_QWEN38_27B
+};
+
+/// **Inco's DFlash 2 drafter for the stock Qwen 3.8 27B Q4_K_M file** (TF-P02-096 S4b): the same
+/// pinned files as [`INCOAI_QWEN38_27B_FP8`] under the stock target identity, after the stock
+/// file's own MTP head (chosen by `--drafter-id incoai-qwen3.8-27b-dflash2-fp8-stock`).
+const INCOAI_QWEN38_27B_FP8_STOCK: DrafterEntry = DrafterEntry {
+    id: "incoai-qwen3.8-27b-dflash2-fp8-stock",
+    target: TargetIdentity {
+        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+        ..INCOAI_QWEN38_27B_FP8.target
+    },
+    ..INCOAI_QWEN38_27B_FP8
+};
+
+/// **The reference DFlash 2 drafter for Qwen 3.8 27B, trained against the base model**
+/// (`z-lab/Qwen3.8-27B-DFlash2`, Apache-2.0, BF16, resolved 2026-10-19; TF-P02-096 S4b), pinned for the
+/// stock Q4_K_M file. Chosen by `--drafter-id zlab-qwen3.8-27b-dflash2-stock`.
+const ZLAB_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
+    id: "zlab-qwen3.8-27b-dflash2-stock",
+    kind: DrafterKind::DFlash,
+    target: TargetIdentity {
+        architecture: "qwen35",
+        basename: "Qwen3.8-27B",
+        size_label: "27B",
+        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+    },
+    repository: "z-lab/Qwen3.8-27B-DFlash2",
+    revision: "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_239,
+            sha256: "873e3556509b0da06e29654ba00d4944888d4b5e8a33afde25f7eb27d321e980",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 3_848_817_896,
+            sha256: "67fc76d68dc5a9415511a4f394ef744d67510cd20e93b37cc2cc7d28e4bab65c",
+        },
+    ],
+};
+
+const INCOAI_QWEN38_27B_FP8: DrafterEntry = DrafterEntry {
+    id: "incoai-qwen3.8-27b-dflash2-fp8",
+    kind: DrafterKind::DFlash,
+    target: TargetIdentity {
+        architecture: "qwen35",
+        basename: "Qwen3.8-27B",
+        size_label: "27B",
+        frozen: &[
+            tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
+            tenta_core_types::FrozenModelProfile::Qwen3827BMxfp4,
+            tenta_core_types::FrozenModelProfile::Qwen3827BNvfp4,
+        ],
+    },
+    repository: "tcclaviger/Qwen3.8-27B-DFlash2-FP8",
+    revision: "f02593d0ea2e3b7eedbb831fb26f465b1e6238bb",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 3_256,
+            sha256: "5b5668a00b26aaebd88c7e3d961f7d1cdef025867fee158dfccb84f29fd8caec",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 2_118_882_784,
+            sha256: "7dbb99a8d0120f502e66b256aa7c0866d933ceeee4a02463d9db591811e8404e",
+        },
+    ],
+};
+
+const TENCENT_QWEN38_27B_DSPINE: DrafterEntry = DrafterEntry {
+    id: "tencent-qwen3.8-27b-dspine-b16",
+    kind: DrafterKind::DSpine,
+    target: TargetIdentity {
+        architecture: "qwen35",
+        basename: "Qwen3.8-27B",
+        size_label: "27B",
+        frozen: &[
+            tenta_core_types::FrozenModelProfile::Qwen3827BQ4Km,
+            tenta_core_types::FrozenModelProfile::Qwen3827BMxfp4,
+        ],
+    },
+    repository: "tencent/Qwen3.8-27B-DSpine-b16",
+    revision: "ea909c0f5fab8865f9e14600334f55f7ce47308f",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 2_302,
+            sha256: "c2aa9e3ff22766ea7df0fa5b5f5f7d2035ae722671c6b7eb58b65578705e6815",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 4_051_831_880,
+            sha256: "ac90f1df842ea66b23e4224f3e86624add547526f689ffe9e9c6b7a5937116b1",
+        },
+    ],
+};
+
+/// **Tencent's DSpine drafter for the stock Qwen 3.8 27B Q4_K_M file** (TF-P02-104, Apple port slice
+/// A0): the same pinned files as [`TENCENT_QWEN38_27B_DSPINE`] under the stock target identity, last in
+/// the catalogue, chosen by `--drafter-id tencent-qwen3.8-27b-dspine-b16-stock` alone. Acceptance on
+/// that file's own residuals: `evidence/TF-P02-104/apple-dspine-a1-acceptance-20261109.md`.
+const TENCENT_QWEN38_27B_DSPINE_STOCK: DrafterEntry = DrafterEntry {
+    id: "tencent-qwen3.8-27b-dspine-b16-stock",
+    target: TargetIdentity {
+        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+        ..TENCENT_QWEN38_27B_DSPINE.target
+    },
+    ..TENCENT_QWEN38_27B_DSPINE
+};
+
+const MTP_QWEN38_27B_STOCK: DrafterEntry = DrafterEntry {
+    id: "mtp-qwen38-27b",
+    kind: DrafterKind::Mtp,
+    target: TargetIdentity {
+        architecture: "qwen35",
+        basename: "Qwen_Qwen3.8",
+        size_label: "27B",
+        frozen: &[tenta_core_types::FrozenModelProfile::Qwen3827BStockQ4Km],
+    },
+    repository: "",
+    revision: "",
+    license: "target-file",
+    files: &[],
+};
+
+/// **The catalogue entry named `id`**, the operator's explicit choice among the entries that
+/// draft for one target.
+#[must_use]
+pub fn drafter_by_id(
+    catalogue: &'static [DrafterEntry],
+    id: &str,
+) -> Option<&'static DrafterEntry> {
+    catalogue.iter().find(|entry| entry.id == id)
+}
+
+/// The largest single file an entry may pin: 64 GiB.
+pub const MAX_PINNED_FILE_BYTES: u64 = 64 << 30;
+
+/// The extensions an entry may download: data only.
+pub const ALLOWED_EXTENSIONS: &[&str] = &["safetensors", "gguf", "json"];
+
+/// Why an entry or a fetch was refused.
+#[derive(Debug)]
+pub enum DrafterError {
+    /// The entry itself is malformed.
+    Entry {
+        id: &'static str,
+        reason: &'static str,
+    },
+    /// The destination path already exists (a directory, a file or a symlink); a drafter is fetched
+    /// only into a directory this fetch creates.
+    DestinationExists(PathBuf),
+    /// A downloaded file is not the length the entry pins.
+    Length {
+        path: &'static str,
+        expected: u64,
+        found: u64,
+    },
+    /// A downloaded file's SHA-256 is not the one the entry pins.
+    Digest {
+        path: &'static str,
+        expected: &'static str,
+        found: String,
+    },
+    /// Downloads are switched off (`--no-download`); the text names what was refused.
+    DownloadsOff(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for DrafterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Entry { id, reason } => write!(formatter, "drafter entry {id}: {reason}"),
+            Self::DestinationExists(path) => write!(
+                formatter,
+                "{} already exists; a drafter is fetched only into a directory the fetch creates",
+                path.display()
+            ),
+            Self::Length {
+                path,
+                expected,
+                found,
+            } => write!(
+                formatter,
+                "{path} is {found} bytes where the catalogue pins {expected}"
+            ),
+            Self::Digest {
+                path,
+                expected,
+                found,
+            } => write!(
+                formatter,
+                "{path} has SHA-256 {found} where the catalogue pins {expected}"
+            ),
+            Self::DownloadsOff(text) => formatter.write_str(text),
+            Self::Io(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for DrafterError {}
+
+impl From<io::Error> for DrafterError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+fn is_lower_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_name_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+impl DrafterEntry {
+    /// Checks the entry's shape: an exact commit, a plain `owner/name`, and files that are data,
+    /// with safe relative names, nonzero bounded lengths and well-formed digests, none twice.
+    pub fn admit(&self) -> Result<(), DrafterError> {
+        let refuse = |reason| {
+            Err(DrafterError::Entry {
+                id: self.id,
+                reason,
+            })
+        };
+        if !is_name_segment(self.id) {
+            return refuse("its id is not a plain name");
+        }
+        if !self.kind.pins_files() {
+            // The weights are the target file's own: no repository, no commit, no download.
+            if !self.repository.is_empty() || !self.revision.is_empty() || !self.files.is_empty() {
+                return refuse(
+                    "a kind built from its target names no repository, revision or file",
+                );
+            }
+            if self.target.frozen.is_empty() {
+                return refuse("a kind built from its target names the frozen files it drafts for");
+            }
+            return Ok(());
+        }
+        if !is_lower_hex(self.revision, 40) {
+            return refuse("its revision is not an exact 40-digit commit");
+        }
+        let mut parts = self.repository.split('/');
+        let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+            return refuse("its repository is not owner/name");
+        };
+        if !is_name_segment(owner) || !is_name_segment(name) {
+            return refuse("its repository is not owner/name");
+        }
+        if self.files.is_empty() {
+            return refuse("it pins no file");
+        }
+        for (index, file) in self.files.iter().enumerate() {
+            if !file.path.split('/').all(is_name_segment) {
+                return refuse("a file path is not a plain relative path");
+            }
+            let extension = file.path.rsplit_once('.').map(|(_, extension)| extension);
+            if !extension.is_some_and(|extension| ALLOWED_EXTENSIONS.contains(&extension)) {
+                return refuse("a file is not .safetensors, .gguf or .json");
+            }
+            if file.bytes == 0 || file.bytes > MAX_PINNED_FILE_BYTES {
+                return refuse("a file length is zero or past the bound");
+            }
+            if !is_lower_hex(file.sha256, 64) {
+                return refuse("a file digest is not 64 lowercase hexadecimal digits");
+            }
+            if self.files.get(..index).is_some_and(|before| {
+                before
+                    .iter()
+                    .any(|other| other.path.eq_ignore_ascii_case(file.path))
+            }) {
+                return refuse("a file is pinned twice (compared case-insensitively)");
+            }
+        }
+        Ok(())
+    }
+
+    /// The download address of one of this entry's files, at the pinned commit.
+    #[must_use]
+    pub fn url_of(&self, file: &PinnedFile) -> String {
+        format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            self.repository, self.revision, file.path
+        )
+    }
+
+    /// Whether this entry drafts for a target with this metadata.
+    #[must_use]
+    pub fn drafts_for(&self, architecture: &str, basename: &str, size_label: &str) -> bool {
+        self.target.architecture.eq_ignore_ascii_case(architecture)
+            && self.target.basename.eq_ignore_ascii_case(basename)
+            && self.target.size_label.eq_ignore_ascii_case(size_label)
+    }
+}
+
+/// **The catalogue entry for a frozen target**, if any: an entry drafts for exactly the frozen
+/// files it names.
+#[must_use]
+pub fn drafter_for_frozen(
+    catalogue: &'static [DrafterEntry],
+    profile: tenta_core_types::FrozenModelProfile,
+) -> Option<&'static DrafterEntry> {
+    catalogue
+        .iter()
+        .find(|entry| entry.target.frozen.contains(&profile))
+}
+
+/// The catalogue entry for a target with this metadata, if any.
+#[must_use]
+pub fn drafter_for(
+    catalogue: &'static [DrafterEntry],
+    architecture: &str,
+    basename: &str,
+    size_label: &str,
+) -> Option<&'static DrafterEntry> {
+    catalogue
+        .iter()
+        .find(|entry| entry.drafts_for(architecture, basename, size_label))
+}
+
+/// How a file reaches the disk. The transport writes the body into `sink`, a file the caller
+/// created exclusively, and nothing else; it refuses a body longer than `max_bytes` where it can
+/// tell.
+pub trait Transport {
+    fn fetch(&mut self, url: &str, sink: &mut fs::File, max_bytes: u64) -> io::Result<()>;
+}
+
+/// Seconds `curl` may spend establishing a connection.
+const CONNECT_TIMEOUT_SECONDS: &str = "30";
+/// Seconds `curl` may spend on one whole file.
+const MAX_TIME_SECONDS: &str = "21600";
+
+/// The production transport: `curl`, HTTPS only, spawned with a fixed argument list and no shell,
+/// its standard output the sink.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CurlTransport;
+
+impl Transport for CurlTransport {
+    fn fetch(&mut self, url: &str, sink: &mut fs::File, max_bytes: u64) -> io::Result<()> {
+        if tenta_core_types::download::forbidden() {
+            return Err(io::Error::other(tenta_core_types::download::refusal(url)));
+        }
+        let status = std::process::Command::new("curl")
+            // `-q` must be the first argument: it keeps `~/.curlrc` from adding options.
+            .arg("-q")
+            .args([
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                CONNECT_TIMEOUT_SECONDS,
+                "--max-time",
+                MAX_TIME_SECONDS,
+                "--max-filesize",
+            ])
+            .arg(max_bytes.to_string())
+            .arg("--")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(sink.try_clone()?))
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("curl exited with {status}")))
+        }
+    }
+}
+
+/// The length and SHA-256 of a file, read in 1 MiB pieces.
+pub fn digest_file(path: &Path) -> io::Result<(u64, String)> {
+    digest_reader(&mut fs::File::open(path)?)
+}
+
+/// The length and SHA-256 of everything `reader` yields, read in 1 MiB pieces.
+fn digest_reader(file: &mut impl Read) -> io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    let mut length = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(buffer.get(..read).unwrap_or_default());
+        length = length.saturating_add(read as u64);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    Ok((length, hex))
+}
+
+/// Checks one file on disk against its pin.
+pub fn verify_file(path: &Path, pinned: &PinnedFile) -> Result<(), DrafterError> {
+    check_pin(digest_file(path)?, pinned)
+}
+
+fn check_pin((length, digest): (u64, String), pinned: &PinnedFile) -> Result<(), DrafterError> {
+    if length != pinned.bytes {
+        return Err(DrafterError::Length {
+            path: pinned.path,
+            expected: pinned.bytes,
+            found: length,
+        });
+    }
+    if digest != pinned.sha256 {
+        return Err(DrafterError::Digest {
+            path: pinned.path,
+            expected: pinned.sha256,
+            found: digest,
+        });
+    }
+    Ok(())
+}
+
+/// Checks a directory a fetch filled: every pinned file present and matching.
+pub fn verify(entry: &DrafterEntry, directory: &Path) -> Result<(), DrafterError> {
+    entry.admit()?;
+    for file in entry.files {
+        verify_file(&directory.join(file.path), file)?;
+    }
+    Ok(())
+}
+
+/// `O_NOFOLLOW` where the platform's value is known; `O_EXCL` alone already refuses a symlink.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos"
+)))]
+#[cfg_attr(not(unix), allow(dead_code))]
+const O_NOFOLLOW: i32 = 0;
+
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    // Windows has no mode bits: the directory inherits its parent's ACL, owner-only in a profile.
+    #[cfg(not(unix))]
+    fs::DirBuilder::new().create(path)
+}
+
+/// Creates `path` for writing and reading back: exclusively, without following a symlink, 0600.
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+    }
+    // `create_new` refuses an existing name, a link included; the profile's ACL keeps it private.
+    #[cfg(not(unix))]
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// **Downloads `entry` into `directory`**, a path that must not exist: the fetch creates it (mode
+/// 0700, its missing parents aside) and refuses an existing path of any kind, a symlink to a
+/// directory included. Every file is verified, from the open file the transport wrote, before it
+/// takes its final name. Answers the directory. A kind that pins no file ([`DrafterKind::Mtp`])
+/// downloads nothing and creates nothing. On any failure the directory and everything in it
+/// are removed, so a retry can use the same path.
+pub fn fetch(
+    entry: &DrafterEntry,
+    directory: &Path,
+    transport: &mut dyn Transport,
+    downloads_off: bool,
+) -> Result<PathBuf, DrafterError> {
+    entry.admit()?;
+    if !entry.kind.pins_files() {
+        // Nothing to download: no directory is created.
+        return Ok(directory.to_path_buf());
+    }
+    if downloads_off {
+        // Before the directory exists and before the transport is touched.
+        return Err(DrafterError::DownloadsOff(
+            tenta_core_types::download::refusal(&format!(
+                "the pinned drafter {} ({}@{})",
+                entry.id, entry.repository, entry.revision
+            )),
+        ));
+    }
+    if let Some(parent) = directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    match create_private_directory(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(DrafterError::DestinationExists(directory.to_path_buf()));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    match fetch_into(entry, directory, transport) {
+        Ok(()) => Ok(directory.to_path_buf()),
+        Err(error) => {
+            // The directory is this fetch's own, created a moment ago; `remove_dir_all` does not
+            // follow symlinks.
+            let _removed = fs::remove_dir_all(directory);
+            Err(error)
+        }
+    }
+}
+
+fn fetch_into(
+    entry: &DrafterEntry,
+    directory: &Path,
+    transport: &mut dyn Transport,
+) -> Result<(), DrafterError> {
+    for file in entry.files {
+        let target = directory.join(file.path);
+        if let Some(parent) = target.parent().filter(|parent| *parent != directory) {
+            // Each missing segment is created by this fetch with the same mode.
+            let mut built = directory.to_path_buf();
+            for segment in parent
+                .strip_prefix(directory)
+                .unwrap_or(parent)
+                .components()
+            {
+                built.push(segment);
+                match create_private_directory(&built) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        let mut partial = target.clone().into_os_string();
+        partial.push(".part");
+        let partial = PathBuf::from(partial);
+        let mut sink = create_private_file(&partial)?;
+        transport.fetch(&entry.url_of(file), &mut sink, file.bytes)?;
+        sink.seek(SeekFrom::Start(0))?;
+        check_pin(digest_reader(&mut sink)?, file)?;
+        drop(sink);
+        fs::rename(&partial, &target)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod drafter_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const BODY: &[u8] = b"not really a safetensors file";
+    /// SHA-256 of [`BODY`], computed independently with `sha256sum`.
+    const BODY_SHA256: &str = "3960fe6967e7a63aa2ccb8d28246b10b8cb0f27775d0f2847564246ad7da9510";
+
+    fn entry(files: &'static [PinnedFile]) -> DrafterEntry {
+        DrafterEntry {
+            id: "test-dflash",
+            kind: DrafterKind::DFlash,
+            target: TargetIdentity {
+                architecture: "qwen35",
+                basename: "Qwen3.8",
+                size_label: "27B",
+                frozen: &[],
+            },
+            repository: "example/drafter",
+            revision: "0123456789abcdef0123456789abcdef01234567",
+            license: "Apache-2.0",
+            files,
+        }
+    }
+
+    struct Memory(BTreeMap<String, Vec<u8>>);
+
+    impl Transport for Memory {
+        fn fetch(&mut self, url: &str, sink: &mut fs::File, _max: u64) -> io::Result<()> {
+            use std::io::Write;
+            let body = self
+                .0
+                .get(url)
+                .ok_or_else(|| io::Error::other("no such url"))?;
+            sink.write_all(body)
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("tenta-drafter-{name}-{}", std::process::id()));
+        let _cleared = fs::remove_dir_all(&directory);
+        directory
+    }
+
+    #[test]
+    fn the_shipped_catalogue_is_well_formed() {
+        for entry in CATALOGUE {
+            entry.admit().expect("a well-formed entry");
+        }
+    }
+
+    #[test]
+    fn the_body_digest_is_what_the_test_pins() {
+        let directory = scratch("digest");
+        fs::create_dir_all(&directory).expect("a scratch directory");
+        let path = directory.join("body");
+        fs::write(&path, BODY).expect("written");
+        let (length, digest) = digest_file(&path).expect("read back");
+        assert_eq!(length, BODY.len() as u64);
+        assert_eq!(digest, BODY_SHA256);
+        fs::remove_dir_all(&directory).expect("cleaned");
+    }
+
+    #[test]
+    fn malformed_entries_are_refused() {
+        const GOOD: &[PinnedFile] = &[PinnedFile {
+            path: "model.safetensors",
+            bytes: 29,
+            sha256: BODY_SHA256,
+        }];
+        entry(GOOD).admit().expect("the good entry");
+        let mut branch = entry(GOOD);
+        branch.revision = "main";
+        assert!(branch.admit().is_err(), "a branch name is not a pin");
+        let mut slash = entry(GOOD);
+        slash.repository = "a/b/c";
+        assert!(slash.admit().is_err());
+        for path in [
+            "../x.safetensors",
+            "run.py",
+            "model.bin",
+            ".hidden.json",
+            "a//b.gguf",
+        ] {
+            let files: &'static [PinnedFile] = Box::leak(Box::new([PinnedFile {
+                path,
+                bytes: 29,
+                sha256: BODY_SHA256,
+            }]));
+            assert!(entry(files).admit().is_err(), "{path} was admitted");
+        }
+        const UPPER: &[PinnedFile] = &[PinnedFile {
+            path: "model.safetensors",
+            bytes: 29,
+            sha256: "3960FE6967E7A63AA2CCB8D28246B10B8CB0F27775D0F2847564246AD7DA9510",
+        }];
+        assert!(entry(UPPER).admit().is_err());
+        const TWICE: &[PinnedFile] = &[
+            PinnedFile {
+                path: "a.json",
+                bytes: 1,
+                sha256: BODY_SHA256,
+            },
+            PinnedFile {
+                path: "a.json",
+                bytes: 1,
+                sha256: BODY_SHA256,
+            },
+        ];
+        assert!(entry(TWICE).admit().is_err());
+    }
+
+    #[test]
+    fn a_fetch_verifies_every_byte_and_keeps_nothing_that_fails() {
+        const FILES: &[PinnedFile] = &[PinnedFile {
+            path: "model.safetensors",
+            bytes: 29,
+            sha256: BODY_SHA256,
+        }];
+        let pinned = entry(FILES);
+        let url = pinned.url_of(&FILES[0]);
+        assert_eq!(
+            url,
+            "https://huggingface.co/example/drafter/resolve/0123456789abcdef0123456789abcdef01234567/model.safetensors"
+        );
+
+        let good = scratch("good");
+        let mut transport = Memory(BTreeMap::from([(url.clone(), BODY.to_vec())]));
+        fetch(&pinned, &good, &mut transport, false).expect("a verified fetch");
+        verify(&pinned, &good).expect("the directory verifies");
+        // Fetching again into the same, now existing, directory is refused and leaves it alone.
+        assert!(matches!(
+            fetch(&pinned, &good, &mut transport, false),
+            Err(DrafterError::DestinationExists(_))
+        ));
+        verify(&pinned, &good).expect("the refused fetch left the directory untouched");
+        fs::remove_dir_all(&good).expect("cleaned");
+
+        let tampered = scratch("tampered");
+        let mut body = BODY.to_vec();
+        body[0] ^= 1;
+        let mut transport = Memory(BTreeMap::from([(url.clone(), body)]));
+        assert!(matches!(
+            fetch(&pinned, &tampered, &mut transport, false),
+            Err(DrafterError::Digest { .. })
+        ));
+        assert!(
+            !tampered.exists(),
+            "a failed fetch left its directory behind, so a retry would be refused"
+        );
+        // The same path is usable again.
+        let mut transport = Memory(BTreeMap::from([(url.clone(), BODY.to_vec())]));
+        fetch(&pinned, &tampered, &mut transport, false).expect("the retry succeeds");
+        fs::remove_dir_all(&tampered).expect("cleaned");
+
+        let short = scratch("short");
+        let mut transport = Memory(BTreeMap::from([(url, BODY[..10].to_vec())]));
+        assert!(matches!(
+            fetch(&pinned, &short, &mut transport, false),
+            Err(DrafterError::Length { .. })
+        ));
+        assert!(!short.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_fetch_refuses_every_existing_destination_and_follows_no_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const FILES: &[PinnedFile] = &[PinnedFile {
+            path: "model.safetensors",
+            bytes: 29,
+            sha256: BODY_SHA256,
+        }];
+        let pinned = entry(FILES);
+        let url = pinned.url_of(&FILES[0]);
+        let mut transport = Memory(BTreeMap::from([(url, BODY.to_vec())]));
+
+        // An existing empty directory, a file and a symlink to a directory are all refused.
+        let root = scratch("existing");
+        fs::create_dir_all(&root).expect("a scratch root");
+        let empty = root.join("empty");
+        fs::create_dir(&empty).expect("an empty directory");
+        assert!(matches!(
+            fetch(&pinned, &empty, &mut transport, false),
+            Err(DrafterError::DestinationExists(_))
+        ));
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).expect("the symlink's target");
+        let link = root.join("link");
+        symlink(&elsewhere, &link).expect("a symlink");
+        assert!(matches!(
+            fetch(&pinned, &link, &mut transport, false),
+            Err(DrafterError::DestinationExists(_))
+        ));
+        assert_eq!(fs::read_dir(&elsewhere).expect("listed").count(), 0);
+
+        // The directory a fetch creates is private.
+        let fresh = root.join("fresh");
+        fetch(&pinned, &fresh, &mut transport, false).expect("a fetch");
+        let mode = fs::metadata(&fresh).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // A `.part` name already taken, as a symlink or as a file, is refused, not written through.
+        let victim = root.join("victim");
+        fs::write(&victim, b"keep").expect("a victim");
+        let planted = root.join("planted.part");
+        symlink(&victim, &planted).expect("a planted symlink");
+        assert!(create_private_file(&planted).is_err());
+        assert!(create_private_file(&victim).is_err());
+        assert_eq!(fs::read(&victim).expect("read"), b"keep");
+        fs::remove_dir_all(&root).expect("cleaned");
+    }
+
+    #[test]
+    fn a_pinned_path_taken_twice_in_another_case_is_refused() {
+        const FILES: &[PinnedFile] = &[
+            PinnedFile {
+                path: "Model.json",
+                bytes: 1,
+                sha256: BODY_SHA256,
+            },
+            PinnedFile {
+                path: "model.JSON",
+                bytes: 1,
+                sha256: BODY_SHA256,
+            },
+        ];
+        assert!(entry(FILES).admit().is_err());
+    }
+
+    #[test]
+    fn a_target_is_matched_by_its_metadata() {
+        const FILES: &[PinnedFile] = &[PinnedFile {
+            path: "model.safetensors",
+            bytes: 29,
+            sha256: BODY_SHA256,
+        }];
+        let entries: &'static [DrafterEntry] = Box::leak(Box::new([entry(FILES)]));
+        assert!(drafter_for(entries, "QWEN35", "qwen3.8", "27b").is_some());
+        assert!(drafter_for(entries, "qwen35", "Qwen3.8", "9B").is_none());
+        assert!(drafter_for(CATALOGUE, "llama", "Bielik", "7B").is_none());
+        assert!(drafter_for(CATALOGUE, "llama", "minitron-Bielik-7B-v3.0", "7B").is_some());
+    }
+
+    #[test]
+    fn the_frozen_qwen38_target_drafts_with_the_pinned_mirai_entry_and_bielik_with_its_dflash() {
+        use tenta_core_types::FrozenModelProfile;
+        let entry = drafter_for_frozen(CATALOGUE, FrozenModelProfile::Qwen3827BQ4Km)
+            .expect("the pinned entry");
+        assert_eq!(entry.id, "mirai-qwen3.8-27b-dflash2");
+        assert_eq!(
+            entry.url_of(&entry.files[1]),
+            "https://huggingface.co/trymirai/Qwen3.8-27B-M/resolve/\
+             8b878f57094a616c0ea4c214fe774af0cbfb4353/speculator/model.safetensors"
+        );
+        assert_eq!(
+            drafter_for_frozen(CATALOGUE, FrozenModelProfile::Bielik7BQ4Km)
+                .expect("the 7B entry")
+                .id,
+            "speakleash-bielik-minitron-7b-v3.0-dflash"
+        );
+        assert_eq!(
+            drafter_for_frozen(CATALOGUE, FrozenModelProfile::BielikQ4Km)
+                .expect("the 11B entry")
+                .id,
+            "speakleash-bielik-11b-v3.0-dflash"
+        );
+        assert!(drafter_for(CATALOGUE, "qwen35", "qwen3.8-27b", "27b").is_some());
+    }
+
+    /// **Mirai's drafter stays the one-stream default and Inco's FP8 one is chosen by its id**
+    /// (TF-P02-095): both draft for the frozen Qwen 3.8 27B, the first is what a `run` without a
+    /// choice takes, and
+    /// the second's pins are the hub's (`x-repo-commit`, `x-linked-etag`, `x-linked-size`).
+    #[test]
+    fn the_fp8_dflash2_entry_is_chosen_only_by_its_id() {
+        use tenta_core_types::FrozenModelProfile;
+        let ids: Vec<&str> = CATALOGUE
+            .iter()
+            .filter(|entry| {
+                entry
+                    .target
+                    .frozen
+                    .contains(&FrozenModelProfile::Qwen3827BQ4Km)
+            })
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "mirai-qwen3.8-27b-dflash2",
+                "incoai-qwen3.8-27b-dflash2-fp8",
+                "tencent-qwen3.8-27b-dspine-b16"
+            ]
+        );
+        let entry = drafter_by_id(CATALOGUE, "incoai-qwen3.8-27b-dflash2-fp8").expect("pinned");
+        assert_eq!(
+            entry.url_of(&entry.files[1]),
+            "https://huggingface.co/tcclaviger/Qwen3.8-27B-DFlash2-FP8/resolve/\
+             f02593d0ea2e3b7eedbb831fb26f465b1e6238bb/model.safetensors"
+        );
+        assert!(drafter_by_id(CATALOGUE, "no-such-drafter").is_none());
+    }
+
+    /// **The DSpine drafter is chosen by its id alone** (TF-P02-104): it drafts for both Qwen 3.8
+    /// 27B files, it and its stock twin are last in the catalogue, neither is a default of any
+    /// command, and its pins are the hub's at the resolved commit (`x-linked-etag` of the weights,
+    /// the computed SHA-256 of both); the twin pins the same files for the stock Q4_K_M identity
+    /// alone, whose default stays its MTP head.
+    #[test]
+    fn the_dspine_entry_is_chosen_only_by_its_id() {
+        use tenta_core_types::FrozenModelProfile;
+        let entry = drafter_by_id(CATALOGUE, "tencent-qwen3.8-27b-dspine-b16").expect("pinned");
+        assert!(entry.admit().is_ok());
+        let stock =
+            drafter_by_id(CATALOGUE, "tencent-qwen3.8-27b-dspine-b16-stock").expect("pinned");
+        assert!(stock.admit().is_ok());
+        let dspine: Vec<&str> = CATALOGUE
+            .iter()
+            .filter(|listed| listed.kind == DrafterKind::DSpine)
+            .map(|listed| listed.id)
+            .collect();
+        assert_eq!(dspine, [entry.id, stock.id]);
+        assert_ne!(SERVING_DEFAULT, entry.id);
+        assert_ne!(SERVING_DEFAULT, stock.id);
+        assert_eq!(stock.kind, DrafterKind::DSpine);
+        assert_eq!(stock.files, entry.files);
+        assert_eq!(
+            (stock.repository, stock.revision),
+            (entry.repository, entry.revision)
+        );
+        assert_eq!(
+            stock.target.frozen,
+            [FrozenModelProfile::Qwen3827BStockQ4Km]
+        );
+        assert_eq!(
+            drafter_for_frozen(CATALOGUE, FrozenModelProfile::Qwen3827BStockQ4Km)
+                .map(|chosen| chosen.id),
+            Some("mtp-qwen38-27b")
+        );
+        for profile in [
+            FrozenModelProfile::Qwen3827BQ4Km,
+            FrozenModelProfile::Qwen3827BMxfp4,
+        ] {
+            assert!(entry.target.frozen.contains(&profile), "{profile:?}");
+            assert_ne!(
+                drafter_for_frozen(CATALOGUE, profile).map(|chosen| chosen.id),
+                Some(entry.id)
+            );
+        }
+        assert_eq!(
+            entry.url_of(&entry.files[1]),
+            "https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16/resolve/\
+             ea909c0f5fab8865f9e14600334f55f7ce47308f/model.safetensors"
+        );
+    }
+
+    /// **`serve` defaults to DFlash 2 FP8 on both Qwen 3.8 27B files** (TF-P02-095 S10): the
+    /// serving default is a pinned entry that drafts for the Q4_K_M and the MXFP4 identity, and it
+    /// is not the catalogue's first, which one-stream commands keep.
+    #[test]
+    fn the_serving_default_is_dflash2_for_both_qwen38_files() {
+        use tenta_core_types::FrozenModelProfile;
+        let entry = drafter_by_id(CATALOGUE, SERVING_DEFAULT).expect("pinned");
+        assert_eq!(entry.id, "incoai-qwen3.8-27b-dflash2-fp8");
+        for profile in [
+            FrozenModelProfile::Qwen3827BQ4Km,
+            FrozenModelProfile::Qwen3827BMxfp4,
+        ] {
+            assert!(entry.target.frozen.contains(&profile), "{profile:?}");
+        }
+        assert_ne!(
+            CATALOGUE.first().map(|first| first.id),
+            Some(SERVING_DEFAULT)
+        );
+    }
+
+    /// **The stock Qwen 3.8 27B file drafts with its own MTP head and nothing else; every other
+    /// frozen file keeps the entry it had** (MTP slice S4a): the MTP entry pins no file, is last in
+    /// the catalogue (so `CATALOGUE.first()` and `SERVING_DEFAULT` are unchanged) and is found by
+    /// the stock identity alone.
+    #[test]
+    fn the_stock_file_drafts_with_its_mtp_head_and_the_other_files_are_unchanged() {
+        use tenta_core_types::FrozenModelProfile;
+        let stock = drafter_for_frozen(CATALOGUE, FrozenModelProfile::Qwen3827BStockQ4Km)
+            .expect("an entry");
+        assert_eq!(stock.id, "mtp-qwen38-27b");
+        assert_eq!(stock.kind, DrafterKind::Mtp);
+        assert!(stock.files.is_empty());
+        assert!(stock.admit().is_ok());
+        assert_eq!(stock.kind.name(), "mtp");
+        assert_eq!(
+            CATALOGUE
+                .iter()
+                .position(|entry| entry.id == "mtp-qwen38-27b"),
+            Some(2),
+            "the head precedes every entry that names the stock file"
+        );
+        assert_ne!(SERVING_DEFAULT, stock.id);
+        for profile in [
+            FrozenModelProfile::Qwen3827BQ4Km,
+            FrozenModelProfile::Qwen3827BMxfp4,
+        ] {
+            let chosen = drafter_for_frozen(CATALOGUE, profile).expect("an entry");
+            assert_eq!(chosen.kind, DrafterKind::DFlash, "{profile:?}");
+        }
+        assert_eq!(
+            CATALOGUE
+                .iter()
+                .filter(|entry| entry.kind == DrafterKind::Mtp)
+                .count(),
+            1
+        );
+        assert!(drafter_by_id(CATALOGUE, "mtp-qwen38-27b").is_some());
+    }
+
+    /// **An entry built from its target pins nothing, and a fetch of it downloads nothing.**
+    #[test]
+    fn a_kind_built_from_its_target_pins_nothing_and_fetches_nothing() {
+        let mut mtp = MTP_QWEN38_27B_STOCK;
+        assert!(mtp.admit().is_ok());
+        mtp.repository = "owner/name";
+        assert!(mtp.admit().is_err());
+        mtp.repository = "";
+        mtp.target = TargetIdentity {
+            frozen: &[],
+            ..mtp.target
+        };
+        assert!(mtp.admit().is_err());
+
+        struct Refusing;
+        impl Transport for Refusing {
+            fn fetch(&mut self, _url: &str, _sink: &mut fs::File, _max: u64) -> io::Result<()> {
+                Err(io::Error::other("an MTP head must not be downloaded"))
+            }
+        }
+        let directory = scratch("mtp-skip");
+        let answered =
+            fetch(&MTP_QWEN38_27B_STOCK, &directory, &mut Refusing, false).expect("skipped");
+        assert_eq!(answered, directory);
+        assert!(!directory.exists(), "no directory is created");
+        assert!(verify(&MTP_QWEN38_27B_STOCK, &directory).is_ok());
+    }
+
+    /// **`--no-download` stops a drafter fetch before any transport call and before the
+    /// directory exists**, and names the flag and the drafter.
+    ///
+    /// **Mutation.** Drop the `downloads_off` check from `fetch`: the transport is called.
+    #[test]
+    fn a_drafter_fetch_with_downloads_off_calls_no_transport_and_creates_nothing() {
+        struct Counting(usize);
+        impl Transport for Counting {
+            fn fetch(&mut self, _url: &str, _sink: &mut fs::File, _max: u64) -> io::Result<()> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+        const FILES: &[PinnedFile] = &[PinnedFile {
+            path: "model.safetensors",
+            bytes: 29,
+            sha256: BODY_SHA256,
+        }];
+        let pinned = entry(FILES);
+        let directory = scratch("downloads-off");
+        let mut transport = Counting(0);
+        let refused = fetch(&pinned, &directory, &mut transport, true)
+            .expect_err("refused")
+            .to_string();
+        assert_eq!(transport.0, 0);
+        assert!(
+            refused.starts_with("download refused by --no-download: "),
+            "{refused}"
+        );
+        assert!(refused.contains(pinned.id), "{refused}");
+        assert!(!directory.exists(), "a directory was created");
+    }
+}

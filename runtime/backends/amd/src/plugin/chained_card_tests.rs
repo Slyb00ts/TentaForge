@@ -1,0 +1,825 @@
+// =============================================================================
+// File: chained_card_tests.rs
+// Description: ABI 44 group 41 (chained greedy rounds) on one card: over a schedule where seats join, leave and are reused, every pick of a chained round equals the unchained step_greedy pick of a twin seat holding the same tokens, alone and in batches; a row behind a pick that was no token answers the no-token record and leaves the other rows bit-equal; a collect while the next round runs answers the same picks; every BUSY case has no effect.
+// Example: cargo test --release -p tenta-backend-amd --lib plugin::chained_card_tests -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+//! **In-process hosting**, through the adapter's own admission of every word. Each test loads its
+//! model through the words (the existing loaders' default paths), seats twin pairs that hold the same
+//! prompt, steps one side with `step_greedy` (every row a pick, the unchained road) and the other with
+//! `enqueue_step_greedy` / `collect_step_greedy`, and holds every pick of the second to the first's.
+//! Every test opens `/dev/kfd` and is `#[ignore]`d: a card runs one GPU process at a time.
+
+use super::async_card_tests::{load_qwen_file, step, try_load_qwen_spanning};
+use super::executor;
+use super::vision_card_tests::{Host, Resident, argmax, path};
+use std::time::Duration;
+use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
+use tenta_device::plugin::repr::{
+    BatchedStepRepr, CHAINED_TOKEN_GIVEN, CHAINED_TOKEN_PREVIOUS_PICK, ChainedStepRepr,
+    GreedyPickRepr, VerifyRunInput,
+};
+use tenta_device::plugin::status::Status;
+
+/// The 27B hybrid file every one-card test of the mixed engine loads.
+fn qwen38() -> std::path::PathBuf {
+    path(
+        "TENTA_QWEN38",
+        tenta_test_models::path("bench/qwen38-27b-Q4_K_M.gguf"),
+    )
+}
+
+/// The small hybrid file.
+fn qwen_small() -> std::path::PathBuf {
+    path(
+        "TENTA_QWEN_SMALL",
+        tenta_test_models::path("bench/Qwen3.5-0.8B-Q4_K_M.gguf"),
+    )
+}
+
+/// A deterministic draw.
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+fn chained(slot: u32, token: u32, position: u64, previous: bool) -> ChainedStepRepr {
+    ChainedStepRepr {
+        struct_size: std::mem::size_of::<ChainedStepRepr>(),
+        slot,
+        token: if previous { 0 } else { token },
+        position,
+        token_source: if previous {
+            CHAINED_TOKEN_PREVIOUS_PICK
+        } else {
+            CHAINED_TOKEN_GIVEN
+        },
+        reserved: 0,
+    }
+}
+
+/// `step_greedy` of `steps`, every row a pick: the unchained road's records.
+fn unchained(host: &mut Host, text: &Resident, steps: &[BatchedStepRepr]) -> Vec<GreedyPickRepr> {
+    let seat = host.seat(text, 0);
+    let flags = vec![1_u8; steps.len()];
+    let mut picks = vec![GreedyPickRepr::default(); steps.len()];
+    let mut marks = vec![0_u8; steps.len()];
+    let mut rows: Vec<&mut [f32]> = Vec::new();
+    let answered = host
+        .adapter
+        .step_greedy(
+            text.executable,
+            &seat,
+            steps,
+            &flags,
+            &mut rows,
+            &mut picks,
+            &mut marks,
+        )
+        .expect("step_greedy");
+    assert_eq!(answered, steps.len() as u64);
+    picks
+}
+
+/// Enqueues `ticket`; a refused round panics naming the device's recorded reason (ABI 42), the rule
+/// and the card that refused it.
+fn enqueue(host: &mut Host, text: &Resident, steps: &[ChainedStepRepr], ticket: u64) {
+    let seat = host.seat(text, 0);
+    if let Err(refusal) = host
+        .adapter
+        .enqueue_step_greedy(text.executable, &seat, steps, ticket)
+    {
+        let reason = host
+            .adapter
+            .refusal_reason(host.device)
+            .ok()
+            .and_then(|record| record.text().map(str::to_owned))
+            .unwrap_or_default();
+        panic!("ticket {ticket} enqueued: {refusal:?}: reason: {reason}");
+    }
+}
+
+fn collect(host: &mut Host, text: &Resident, ticket: u64, steps: usize) -> Vec<GreedyPickRepr> {
+    let mut picks = vec![GreedyPickRepr::default(); steps];
+    let written = host
+        .adapter
+        .collect_step_greedy(text.executable, ticket, &mut picks)
+        .unwrap_or_else(|refusal| panic!("ticket {ticket} collected: {refusal:?}"));
+    assert_eq!(written, steps as u64);
+    picks
+}
+
+/// `side` twin pairs holding the same prompt: pair `p` is reference seat `p` and chained seat
+/// `p + side`. Answers each pair's next token and position, the twins' prompts held equal.
+fn twins(
+    host: &mut Host,
+    text: &Resident,
+    prompts: &[Vec<u32>],
+    side: u32,
+    room: u64,
+    vocabulary: usize,
+) -> (Vec<u32>, Vec<u64>) {
+    let mut next = Vec::new();
+    let mut at = Vec::new();
+    for pair in 0..side {
+        let prompt = &prompts[pair as usize % prompts.len()];
+        for slot in [pair, pair + side] {
+            host.fresh_seat(text, slot, prompt.len() as u64 + room);
+        }
+        let first = host
+            .prompt(text, pair, prompt, 64, vocabulary)
+            .expect("the reference seat's prompt");
+        let twin = host
+            .prompt(text, pair + side, prompt, 64, vocabulary)
+            .expect("the chained seat's prompt");
+        assert_eq!(
+            argmax(&first),
+            argmax(&twin),
+            "pair {pair}: the twins agree"
+        );
+        next.push(argmax(&first));
+        at.push(prompt.len() as u64);
+    }
+    (next, at)
+}
+
+/// **The schedule both roads run** (the NVIDIA test's shape): round `r` steps the pairs a draw
+/// chooses, of a size cycling through `sizes`, in an order reversed every other draw, so seats join,
+/// leave and come back, and a round's rows stand in another order than the round before.
+fn schedule(side: u32, sizes: &[usize], rounds: usize) -> Vec<Vec<u32>> {
+    let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
+    (0..rounds)
+        .map(|round| {
+            let size = sizes[round % sizes.len()].min(side as usize).max(1);
+            let mut pairs: Vec<u32> = (0..side).collect();
+            for index in (1..pairs.len()).rev() {
+                let other = (draw.next() % (index as u64 + 1)) as usize;
+                pairs.swap(index, other);
+            }
+            pairs.truncate(size);
+            if draw.next().is_multiple_of(2) {
+                pairs.reverse();
+            }
+            pairs
+        })
+        .collect()
+}
+
+/// **Both roads over `schedule`**, the unchained one first: every round of the reference seats is
+/// stepped with `step_greedy` before any chained round is enqueued, because any other word on the
+/// model completes the chained rounds in flight into staging (ADR-0064 §2, group 41), after which a
+/// round can no longer read the one before it on the card and is answered `BUSY`. Then the chained
+/// road runs a round behind on the card: round `r`'s ticket is enqueued, then round `r - 1`'s
+/// collected, with no other word between. A pair the round before carried reads its pick on the card
+/// (`PREVIOUS_PICK`); any other is given the token its last collect answered. Every chained pick is
+/// held to the unchained pick of the same round and pair; after the last round a third, unchained,
+/// step of every pair is held equal too (the state the chained rounds left). With `pause`, every
+/// other collect waits first, so the next round is sometimes still queued and sometimes already
+/// running while the round before is read (T5).
+fn chained_matches_unchained(
+    host: &mut Host,
+    text: &Resident,
+    side: u32,
+    plan: &[Vec<u32>],
+    mut next: Vec<u32>,
+    mut at: Vec<u64>,
+    pause: Option<Duration>,
+) {
+    let mut ch_next = next.clone();
+    let mut ch_at = at.clone();
+    // the unchained road, every round, before any chained word
+    let mut expected: Vec<Vec<GreedyPickRepr>> = Vec::with_capacity(plan.len());
+    for pairs in plan {
+        let reference: Vec<BatchedStepRepr> = pairs
+            .iter()
+            .map(|&pair| step(pair, next[pair as usize], at[pair as usize]))
+            .collect();
+        let picks = unchained(host, text, &reference);
+        for (pair, pick) in pairs.iter().zip(&picks) {
+            next[*pair as usize] = pick.token;
+            at[*pair as usize] += 1;
+        }
+        expected.push(picks);
+    }
+    // the chained road: enqueue, then collect the round before, nothing else between
+    let mut live: Option<(u64, usize)> = None;
+    let mut compared = 0_usize;
+    for (round, pairs) in plan.iter().enumerate() {
+        let behind = live.map(|(_, before)| plan[before].clone());
+        let steps: Vec<ChainedStepRepr> = pairs
+            .iter()
+            .map(|&pair| {
+                let previous = behind
+                    .as_ref()
+                    .is_some_and(|carried| carried.contains(&pair));
+                chained(
+                    pair + side,
+                    ch_next[pair as usize],
+                    ch_at[pair as usize],
+                    previous,
+                )
+            })
+            .collect();
+        let ticket = 1_000 + round as u64;
+        enqueue(host, text, &steps, ticket);
+        for &pair in pairs {
+            ch_at[pair as usize] += 1;
+        }
+        if let Some((before, index)) = live.take() {
+            if let Some(pause) = pause.filter(|_| round % 2 == 1) {
+                std::thread::sleep(pause);
+            }
+            let carried = &plan[index];
+            let picks = collect(host, text, before, carried.len());
+            for ((pair, pick), want) in carried.iter().zip(&picks).zip(&expected[index]) {
+                assert_eq!(pick, want, "round {index} pair {pair}: the chained pick");
+                ch_next[*pair as usize] = pick.token;
+                compared += 1;
+            }
+        }
+        live = Some((ticket, round));
+    }
+    if let Some((before, index)) = live.take() {
+        let carried = &plan[index];
+        let picks = collect(host, text, before, carried.len());
+        for ((pair, pick), want) in carried.iter().zip(&picks).zip(&expected[index]) {
+            assert_eq!(pick, want, "the last round, pair {pair}");
+            ch_next[*pair as usize] = pick.token;
+            compared += 1;
+        }
+    }
+    assert_eq!(ch_at, at, "both roads stand at the same positions");
+    assert_eq!(ch_next, next, "and hold the same next tokens");
+    // the state check: one more unchained step on both sides
+    let all: Vec<u32> = (0..side).collect();
+    let reference: Vec<BatchedStepRepr> = all
+        .iter()
+        .map(|&pair| step(pair, next[pair as usize], at[pair as usize]))
+        .collect();
+    let mirrored: Vec<BatchedStepRepr> = all
+        .iter()
+        .map(|&pair| step(pair + side, ch_next[pair as usize], ch_at[pair as usize]))
+        .collect();
+    assert_eq!(
+        unchained(host, text, &reference),
+        unchained(host, text, &mirrored),
+        "the step after the chained rounds"
+    );
+    println!(
+        "chained-picks rounds={} picks_compared={compared} side={side}",
+        plan.len()
+    );
+}
+
+/// `qwen` loaded over `seats` seats of `context` positions, on one card or as the in-process
+/// tensor pair over the host's two cards.
+fn open_model(
+    qwen: &std::path::Path,
+    seats: u32,
+    context: u64,
+    ranks: usize,
+) -> (Host, Resident, usize, Vec<Vec<u32>>) {
+    match ranks {
+        1 => {
+            let mut host = Host::open();
+            let (text, vocabulary, prompts) = load_qwen_file(&mut host, qwen, seats, context);
+            (host, text, vocabulary, prompts)
+        }
+        // **the real pair, or a group of `ranks` rank engines emulated on one card** (`tp-emulate`,
+        // process-wide: such a test runs alone in its process)
+        _ => {
+            let mut host = if ranks == 2 {
+                Host::open_pair()
+            } else {
+                crate::diagnostics::tp_emulate(ranks).expect("an emulated group");
+                Host::open()
+            };
+            let (text, vocabulary, prompts) = try_load_qwen_spanning(
+                &mut host,
+                qwen,
+                seats,
+                context,
+                ranks == 2,
+                crate::kernels::working::CHUNK_TOKENS as u64,
+            )
+            .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+            (host, text, vocabulary, prompts)
+        }
+    }
+}
+
+/// The test of a file on one card (`ranks` one), on the pair (two) or on a group of `ranks` rank
+/// engines emulated on one card: `side` pairs, batches of `sizes`, `rounds` rounds, every other
+/// collect waiting `pause` first.
+fn chained_run(
+    qwen: &std::path::Path,
+    ranks: usize,
+    side: u32,
+    sizes: &[usize],
+    rounds: usize,
+    pause: Option<Duration>,
+) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    // a prompt and the rounds a seat, inside the pool a pair of the 27B holds at 26 seats
+    let context = (rounds as u64 + 128).next_multiple_of(256);
+    let (mut host, text, vocabulary, prompts) = open_model(qwen, 2 * side, context, ranks);
+    let (next, at) = twins(
+        &mut host,
+        &text,
+        &prompts,
+        side,
+        rounds as u64 + 16,
+        vocabulary,
+    );
+    let plan = schedule(side, sizes, rounds);
+    chained_matches_unchained(&mut host, &text, side, &plan, next, at, pause);
+}
+
+/// The one-card test of a file: `side` pairs, batches of `sizes`, `rounds` rounds.
+fn one_card(qwen: &std::path::Path, side: u32, sizes: &[usize], rounds: usize) {
+    chained_run(qwen, 1, side, sizes, rounds, None);
+}
+
+/// **T2, the 27B Q4_K_M on the pair**: 200 rounds over 13 pairs, batches of 1, 2, 3, 8 and 13, the
+/// row order reversed against the round before (sources resolved by seat).
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs the 19 GB Qwen 3.8 27B Q4_K_M file"]
+fn chained_greedy_picks_are_the_unchained_picks_on_the_tensor_pair() {
+    chained_run(&qwen38(), 2, 13, &[1, 2, 3, 8, 13], 200, None);
+}
+
+/// **T2, the 27B MXFP4 W4A4 on the pair** (the served configuration of the 2 x R9700 cells).
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs qwen38-27b-mxfp4-w4a4.gguf"]
+fn chained_greedy_picks_are_the_unchained_picks_on_the_tensor_pair_mxfp4() {
+    let qwen = path(
+        "TENTA_QWEN38_MXFP4",
+        tenta_test_models::path("bench/qwen38-27b-mxfp4-w4a4.gguf"),
+    );
+    chained_run(&qwen, 2, 13, &[1, 2, 8, 13], 200, None);
+}
+
+/// **T2, the 0.8B on the pair at 32 seats**.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn chained_greedy_picks_are_the_unchained_picks_on_the_tensor_pair_in_32_seats() {
+    chained_run(&qwen_small(), 2, 32, &[1, 8, 32], 200, None);
+}
+
+/// **T2 on a group of three rank engines** (the 0.8B, one card, `tp-emulate=3`, run alone): the
+/// chained rounds of a group past a pair, its bank's second page past the two-shot gathers', every
+/// rank's `ChainIds` reading its own selection page.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn chained_greedy_picks_are_the_unchained_picks_on_a_group_of_three() {
+    chained_run(&qwen_small(), 3, 8, &[1, 2, 3, 8], 200, None);
+}
+
+/// **T2 on a group of four rank engines** (`tp-emulate=4`, run alone).
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn chained_greedy_picks_are_the_unchained_picks_on_a_group_of_four() {
+    chained_run(&qwen_small(), 4, 8, &[1, 2, 3, 8], 200, None);
+}
+
+/// **T5 on a group of four**: a collect while the next round runs (`tp-emulate=4`, run alone).
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn a_collect_while_the_next_round_runs_answers_the_unchained_picks_on_a_group_of_four() {
+    chained_run(
+        &qwen_small(),
+        4,
+        3,
+        &[1, 2, 3],
+        300,
+        Some(Duration::from_millis(7)),
+    );
+}
+
+/// **T5 on the pair**: 500 rounds of pairs, every other collect waiting first, so a card's round
+/// is read while the next is still queued on both cards and while it already runs on one.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_collect_while_the_next_round_runs_answers_the_unchained_picks_on_the_tensor_pair() {
+    chained_run(
+        &qwen_small(),
+        2,
+        3,
+        &[1, 2, 3],
+        500,
+        Some(Duration::from_millis(7)),
+    );
+}
+
+/// **T3 on the pair, among two seats.**
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_no_token_row_among_two_seats_leaves_the_other_bit_equal_on_the_tensor_pair() {
+    a_no_token_row_leaves_the_other_rows_bit_equal(2, true);
+}
+
+/// **T3 on the pair, among five seats.**
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_no_token_row_among_five_seats_leaves_the_others_bit_equal_on_the_tensor_pair() {
+    a_no_token_row_leaves_the_other_rows_bit_equal(5, true);
+}
+
+/// **T1, the 27B**: 200 rounds over 8 pairs, batches of 1, 2, 3 and 8.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 19 GB Qwen 3.8 Q4_K_M file"]
+fn chained_greedy_picks_are_the_unchained_picks_on_one_card() {
+    one_card(&qwen38(), 8, &[1, 2, 3, 8], 200);
+}
+
+/// **T1, the 0.8B**: the same over 8 pairs.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn chained_greedy_picks_are_the_unchained_picks_on_one_card_small() {
+    one_card(&qwen_small(), 8, &[1, 2, 3, 8], 200);
+}
+
+/// **A chained step is the first word after a prompt, and it is queued** (the served road of a request
+/// that does not draft): a seat's clearing is enqueued behind the queue when its sequence starts and no
+/// word waits for it, and it stood as "a replay behind the queue" after the card had run it, so every
+/// chained step of the request was answered `BUSY` and ran unchained (Qwen3.5 4B decoded at 132.7 tokens
+/// a second where the chain decodes at 146). Two seats hold one prompt; the second's first word after it
+/// is a chained step, then a second one behind it reading the first's pick, and both answer the picks the
+/// unchained road answers on the first seat. Then the same with a third seat's sequence started between a
+/// prompt and its step (a chunk that decides nothing: its clearing is left behind and no row is read).
+///
+/// **Mutation caught:** the settle taken out of `decode_chained_submit` (the first `enqueue` panics
+/// naming "a replay behind the queue has not finished").
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_chained_step_is_queued_as_the_first_word_after_a_prompt() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let (mut host, text, vocabulary, prompts) = open_model(&qwen_small(), 4, 512, 1);
+    let prompt = &prompts[0];
+    let at = prompt.len() as u64;
+    for slot in [0, 1] {
+        host.fresh_seat(&text, slot, at + 16);
+    }
+    let reference = host
+        .prompt(&text, 0, prompt, 64, vocabulary)
+        .expect("the reference seat's prompt");
+    let row = host
+        .prompt(&text, 1, prompt, 64, vocabulary)
+        .expect("the chained seat's prompt");
+    let first = argmax(&reference);
+    assert_eq!(first, argmax(&row), "the twins agree");
+    // the chained seat's first word after its prompt, and the round behind it
+    enqueue(&mut host, &text, &[chained(1, first, at, false)], 1);
+    enqueue(&mut host, &text, &[chained(1, 0, at + 1, true)], 2);
+    let one = collect(&mut host, &text, 1, 1);
+    let two = collect(&mut host, &text, 2, 1);
+    let step = |slot: u32, token: u32, position: u64| BatchedStepRepr {
+        struct_size: std::mem::size_of::<BatchedStepRepr>(),
+        slot,
+        token,
+        position,
+    };
+    let plain_one = unchained(&mut host, &text, &[step(0, first, at)]);
+    let plain_two = unchained(&mut host, &text, &[step(0, plain_one[0].token, at + 1)]);
+    assert_eq!(
+        (one[0].token, one[0].value),
+        (plain_one[0].token, plain_one[0].value),
+        "the first chained pick"
+    );
+    assert_eq!(
+        (two[0].token, two[0].value),
+        (plain_two[0].token, plain_two[0].value),
+        "the pick behind it"
+    );
+    // a third seat starts its sequence with a chunk that decides nothing: its clearing is left behind
+    // the queue, no row is read, and the next word is a chained step of another seat
+    host.fresh_seat(&text, 2, at + 16);
+    let opening = &prompt[..prompt.len().min(8)];
+    assert!(
+        host.prefill(&text, 2, 0, opening, false, vocabulary)
+            .expect("the third seat's first chunk")
+            .is_none()
+    );
+    enqueue(
+        &mut host,
+        &text,
+        &[chained(1, two[0].token, at + 2, false)],
+        3,
+    );
+    let three = collect(&mut host, &text, 3, 1);
+    let plain_three = unchained(&mut host, &text, &[step(0, plain_two[0].token, at + 2)]);
+    assert_eq!(
+        (three[0].token, three[0].value),
+        (plain_three[0].token, plain_three[0].value),
+        "the chained pick behind another seat's clearing"
+    );
+}
+
+/// **T5, the slot lifetime**: 500 rounds of pairs on the 0.8B, every other collect waiting first,
+/// so the round behind is read while the next one is still queued and while it already runs.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_collect_while_the_next_round_runs_answers_the_unchained_picks() {
+    chained_run(
+        &qwen_small(),
+        1,
+        3,
+        &[1, 2, 3],
+        500,
+        Some(Duration::from_millis(7)),
+    );
+}
+
+/// **T3: a row behind a pick that was no token** among `side` pairs on one card: the middle chained
+/// seat's state is poisoned with `NaN`, so its first round answers the no-token pick; the second
+/// round, every row `PREVIOUS_PICK`, answers `OK`, that row the no-token record and every other row
+/// the unchained pick; a third unchained step on the other seats is bit-equal, nothing is fenced,
+/// and the poisoned seat, cut to nothing and given its prompt again, answers its twin's cold bits.
+fn a_no_token_row_leaves_the_other_rows_bit_equal(side: u32, pair: bool) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let (mut host, text, vocabulary, prompts) =
+        open_model(&qwen_small(), 2 * side, 1_024, if pair { 2 } else { 1 });
+    let (mut next, mut at) = twins(&mut host, &text, &prompts, side, 64, vocabulary);
+    let poisoned = side / 2;
+    executor::poison_seat_state_for_a_test(text.model.0.raw, (poisoned + side) as usize)
+        .expect("the seat's state poisoned");
+    let pairs: Vec<u32> = (0..side).collect();
+    let first: Vec<ChainedStepRepr> = pairs
+        .iter()
+        .map(|&pair| chained(pair + side, next[pair as usize], at[pair as usize], false))
+        .collect();
+    enqueue(&mut host, &text, &first, 1);
+    let second: Vec<ChainedStepRepr> = pairs
+        .iter()
+        .map(|&pair| chained(pair + side, 0, at[pair as usize] + 1, true))
+        .collect();
+    enqueue(&mut host, &text, &second, 2);
+    let one = collect(&mut host, &text, 1, pairs.len());
+    let two = collect(&mut host, &text, 2, pairs.len());
+    assert_eq!(
+        one[poisoned as usize].token,
+        GreedyPickRepr::NONE_TOKEN,
+        "the poisoned seat's own pick is no token"
+    );
+    assert_eq!(
+        two[poisoned as usize],
+        GreedyPickRepr::of_row(&[f32::NAN]),
+        "the row behind it answers the no-token record"
+    );
+    // the reference: two unchained steps of the other pairs
+    let others: Vec<u32> = pairs.iter().copied().filter(|&p| p != poisoned).collect();
+    let reference_one = unchained(
+        &mut host,
+        &text,
+        &others
+            .iter()
+            .map(|&pair| step(pair, next[pair as usize], at[pair as usize]))
+            .collect::<Vec<_>>(),
+    );
+    let reference_two = unchained(
+        &mut host,
+        &text,
+        &others
+            .iter()
+            .zip(&reference_one)
+            .map(|(&pair, pick)| step(pair, pick.token, at[pair as usize] + 1))
+            .collect::<Vec<_>>(),
+    );
+    for (index, &pair) in others.iter().enumerate() {
+        assert_eq!(
+            one[pair as usize], reference_one[index],
+            "pair {pair}, round one"
+        );
+        assert_eq!(
+            two[pair as usize], reference_two[index],
+            "pair {pair}, round two"
+        );
+        next[pair as usize] = reference_two[index].token;
+        at[pair as usize] += 2;
+    }
+    let third_reference = unchained(
+        &mut host,
+        &text,
+        &others
+            .iter()
+            .map(|&pair| step(pair, next[pair as usize], at[pair as usize]))
+            .collect::<Vec<_>>(),
+    );
+    let third_chained = unchained(
+        &mut host,
+        &text,
+        &others
+            .iter()
+            .map(|&pair| step(pair + side, next[pair as usize], at[pair as usize]))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        third_reference, third_chained,
+        "the third step of the other seats"
+    );
+    // the poisoned seat is reused: cut to nothing, its prompt again, the cold bits of its twin
+    let prompt = &prompts[poisoned as usize % prompts.len()];
+    host.fresh_seat(&text, poisoned + side, prompt.len() as u64 + 8);
+    host.fresh_seat(&text, poisoned, prompt.len() as u64 + 8);
+    let cold = host
+        .prompt(&text, poisoned + side, prompt, 64, vocabulary)
+        .expect("the reused seat's prompt");
+    let twin = host
+        .prompt(&text, poisoned, prompt, 64, vocabulary)
+        .expect("the twin's prompt");
+    assert_eq!(
+        cold.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+        twin.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+        "the reused seat answers the cold bits"
+    );
+    let token = argmax(&cold);
+    let position = prompt.len() as u64;
+    assert_eq!(
+        unchained(&mut host, &text, &[step(poisoned + side, token, position)]),
+        unchained(&mut host, &text, &[step(poisoned, token, position)]),
+        "and its first step"
+    );
+    println!("chained-no-token side={side} poisoned={poisoned} other_rows_equal=1");
+}
+
+/// **T3 among two seats.**
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_no_token_row_among_two_seats_leaves_the_other_bit_equal() {
+    a_no_token_row_leaves_the_other_rows_bit_equal(2, false);
+}
+
+/// **T3 among five seats.**
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_no_token_row_among_five_seats_leaves_the_others_bit_equal() {
+    a_no_token_row_leaves_the_other_rows_bit_equal(5, false);
+}
+
+/// **T6: the refusals have no effect.** On one pair: a `PREVIOUS_PICK` with no round live is
+/// `INVALID`; a third round is `BUSY`; a `GIVEN` step on a seat a round holds is `BUSY`, and so is
+/// a plain step of it; group 35's `collect_step` of a chained ticket is `INVALID`; a seat with a
+/// verify waiting for its commit is `BUSY`; a step past the workspace's window is `BUSY`. After each,
+/// the chained seat's next unchained step answers its twin's pick, so nothing of it moved.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn the_busy_and_invalid_rounds_have_no_effect() {
+    const WINDOW: u64 = 256;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = Host::open();
+    let side = 2;
+    let (text, vocabulary, prompts) = load_qwen_file(&mut host, &qwen_small(), 2 * side, WINDOW);
+    let room = WINDOW - prompts[0].len() as u64;
+    let (mut next, mut at) = twins(&mut host, &text, &prompts, 1, room, vocabulary);
+    let seat = host.seat(&text, 0);
+    let refused = |answer: Result<(), tenta_device::plugin::PluginRefusal>| {
+        answer.expect_err("refused").status()
+    };
+    let in_step = |host: &mut Host, next: &mut Vec<u32>, at: &mut Vec<u64>, why: &str| {
+        let reference = unchained(host, &text, &[step(0, next[0], at[0])]);
+        let mirrored = unchained(host, &text, &[step(1, next[0], at[0])]);
+        assert_eq!(reference, mirrored, "{why}: the next step after it");
+        next[0] = reference[0].token;
+        at[0] += 1;
+    };
+    // PREVIOUS_PICK with no round live
+    assert_eq!(
+        refused(host.adapter.enqueue_step_greedy(
+            text.executable,
+            &seat,
+            &[chained(1, 0, at[0], true)],
+            1
+        )),
+        Status::INVALID
+    );
+    in_step(&mut host, &mut next, &mut at, "no previous");
+    // two rounds live: a third, a given step on the held seat, a plain step on it
+    enqueue(&mut host, &text, &[chained(1, next[0], at[0], false)], 2);
+    enqueue(&mut host, &text, &[chained(1, 0, at[0] + 1, true)], 3);
+    assert_eq!(
+        refused(host.adapter.enqueue_step_greedy(
+            text.executable,
+            &seat,
+            &[chained(1, 0, at[0] + 2, true)],
+            4
+        )),
+        Status::BUSY,
+        "a third round"
+    );
+    let mut rows: [&mut [f32]; 0] = [];
+    assert_eq!(
+        host.adapter
+            .collect_step(text.executable, 2, &mut rows, &mut [])
+            .expect_err("group 35's collect of a chained ticket")
+            .status(),
+        Status::INVALID
+    );
+    let one = collect(&mut host, &text, 2, 1);
+    assert_eq!(
+        refused(host.adapter.enqueue_step_greedy(
+            text.executable,
+            &seat,
+            &[chained(1, one[0].token, at[0] + 1, false)],
+            5
+        )),
+        Status::BUSY,
+        "a given token on a held seat"
+    );
+    let mut scratch = vec![0.0_f32; vocabulary];
+    assert_eq!(
+        host.adapter
+            .step_rows(
+                text.executable,
+                &seat,
+                &[step(1, one[0].token, at[0] + 1)],
+                &mut [scratch.as_mut_slice()],
+                &mut [0],
+            )
+            .expect_err("a plain step of a held seat")
+            .status(),
+        Status::BUSY
+    );
+    let two = collect(&mut host, &text, 3, 1);
+    let reference = unchained(&mut host, &text, &[step(0, next[0], at[0])]);
+    let reference_two = unchained(&mut host, &text, &[step(0, reference[0].token, at[0] + 1)]);
+    assert_eq!(
+        (one[0], two[0]),
+        (reference[0], reference_two[0]),
+        "the two rounds"
+    );
+    next[0] = reference_two[0].token;
+    at[0] += 2;
+    in_step(&mut host, &mut next, &mut at, "after the two rounds");
+    // a seat with a verify waiting for its commit
+    let tokens = [next[0], 1, 2];
+    let mut verify_rows = vec![vec![0.0_f32; vocabulary]; tokens.len()];
+    {
+        let mut views: Vec<&mut [f32]> = verify_rows.iter_mut().map(Vec::as_mut_slice).collect();
+        host.adapter
+            .verify_rows(
+                text.executable,
+                &seat,
+                &[VerifyRunInput {
+                    slot: 1,
+                    first_position: at[0],
+                    tokens: &tokens,
+                }],
+                &mut views,
+            )
+            .expect("a verify on the chained seat");
+    }
+    assert_eq!(
+        refused(host.adapter.enqueue_step_greedy(
+            text.executable,
+            &seat,
+            &[chained(1, next[0], at[0], false)],
+            6
+        )),
+        Status::BUSY,
+        "a verify waiting"
+    );
+    host.adapter
+        .commit_verified(
+            &seat,
+            &[tenta_device::plugin::repr::CommitVerifiedRepr {
+                struct_size: std::mem::size_of::<tenta_device::plugin::repr::CommitVerifiedRepr>(),
+                slot: 1,
+                reserved: 0,
+                kept: 0,
+            }],
+        )
+        .expect("nothing kept");
+    in_step(&mut host, &mut next, &mut at, "after the verify");
+    // the window's edge: both seats walked to its last position, then a round past it
+    while at[0] + 1 < WINDOW {
+        in_step(&mut host, &mut next, &mut at, "towards the edge");
+    }
+    enqueue(&mut host, &text, &[chained(1, next[0], at[0], false)], 7);
+    assert_eq!(
+        refused(host.adapter.enqueue_step_greedy(
+            text.executable,
+            &seat,
+            &[chained(1, 0, at[0] + 1, true)],
+            8
+        )),
+        Status::BUSY,
+        "a round past the window"
+    );
+    let last = collect(&mut host, &text, 7, 1);
+    assert_eq!(
+        last,
+        unchained(&mut host, &text, &[step(0, next[0], at[0])]),
+        "the last position's pick"
+    );
+    println!("chained-busy refusals=7 every_one_without_effect=1");
+}

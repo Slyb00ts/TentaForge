@@ -1,0 +1,8 @@
+# A Hugging Face path the scheme does not know: refused at the second DeriveEntry (sorted order).
+format gguf
+artifact primary 2048
+tensor model.embed_tokens.weight gguf:F32 8,16 inner 0:0:512
+tensor model.unknown.weight gguf:F32 4 inner 0:512:16
+mapping derive-hf
+expect-registry Ok(2)
+expect-mapping UnknownContainerTensorName { scheme: "hugging-face-module-paths", name: "model.unknown.weight" }

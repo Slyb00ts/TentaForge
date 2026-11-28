@@ -1,0 +1,551 @@
+// =============================================================================
+// File: exchange_bf16_card_tests.rs
+// Description: The one-path rule on the AMD tensor group's BF16 exchange (TF-P02-104, owner
+//              decisions of 2026-11-08: the BF16 exchange on every group size), through the words:
+//              a seat's logits rows have the same bits when it steps alone (the single-row pass) and
+//              inside batches of 2 to 32 seats (passes of 16 and 32 rows with fewer real ones), on
+//              the 27B MXFP4 W4A4 loaded with no plan (the BF16 default) on the real pair and as
+//              groups of 3, 4 and 8 rank engines emulated on one card (`tp-emulate`); and under the
+//              exact `f32` exchange a group of 2 or 4 (depth-aligned) answers one card's rows bit
+//              for bit.
+// Example: cargo test --release -p tenta-backend-amd --lib plugin::exchange_bf16_card_tests::a_rows_bits_on_the_bf16_pair_are_the_same_alone_and_in_any_batch -- --ignored --exact --nocapture
+//          (each test alone in its own process: tp-emulate is process-wide)
+// =============================================================================
+
+//! **Twin seats.** Seat 0 and seat 1 hold the same prompt, each written by its own one-chunk
+//! prefill. Every step, seat 0 steps alone and seat 1 steps among `size - 1` other seats; their rows
+//! must be equal bit for bit, and both then take seat 0's greedy pick, so the next step starts from
+//! the same state. The other seats take their own picks. The test opens both cards and is ignored.
+
+use super::async_card_tests::{step, try_load_qwen_spanning};
+use super::executor;
+use super::vision_card_tests::{Host, path};
+use tenta_device::plugin::hosting::TrustedModelTransport;
+use tenta_device::plugin::repr::{
+    BatchedStepRepr, GreedyPickRepr, PrecisionRoleRepr, PrefillChunkInput, TensorCompositionRepr,
+    precision_role,
+};
+
+/// **Where a test's group runs**: the real pair, or `ranks` rank engines emulated on one card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    One,
+    Pair,
+    Emulated(usize),
+}
+
+impl Group {
+    fn ranks(self) -> u32 {
+        match self {
+            Self::One => 1,
+            Self::Pair => 2,
+            Self::Emulated(ranks) => ranks as u32,
+        }
+    }
+
+    /// The host of the group's cards, the emulation asked before the load (process-wide).
+    fn host(self) -> Host {
+        match self {
+            Self::One => Host::open(),
+            Self::Pair => Host::open_pair(),
+            Self::Emulated(ranks) => {
+                crate::diagnostics::tp_emulate(ranks).expect("an emulated group");
+                Host::open()
+            }
+        }
+    }
+}
+
+/// The plan of the exact `f32` exchange (`--exchange-precision f32`).
+fn f32_exchange_plan() -> Vec<PrecisionRoleRepr> {
+    vec![PrecisionRoleRepr::request(
+        precision_role::TENSOR_PARALLEL_EXCHANGE,
+        PrecisionRoleRepr::REQUIRED,
+        0,
+        [0; 4],
+    )]
+}
+
+fn qwen() -> std::path::PathBuf {
+    path(
+        "TENTA_QWEN38_MXFP4",
+        tenta_test_models::path("bench/qwen38-27b-mxfp4-w4a4.gguf"),
+    )
+}
+
+/// The small hybrid file, for the groups the 27B cannot hold emulated on one card (eight ranks).
+fn qwen_small() -> std::path::PathBuf {
+    path(
+        "TENTA_QWEN_SMALL",
+        tenta_test_models::path("bench/Qwen3.5-0.8B-Q4_K_M.gguf"),
+    )
+}
+
+/// **A row's bits on the BF16 pair are the same alone and in any batch**: 24 steps, each with seat 1
+/// in a batch of 2, 9, 16, 23 or 32 seats (the order of the batch reversed every other step), every
+/// row of seat 1 held to seat 0's lone row, bit for bit, and the composition holding BF16.
+///
+/// **Mutation caught:** a rounding, a sum order or a product shape that depends on the pass's width
+/// or on the other rows (the single-row pass's T1 products against the sixteen-token tiles), or a
+/// BF16 mirror whose padding tokens reach a real row.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs qwen38-27b-mxfp4-w4a4.gguf"]
+fn a_rows_bits_on_the_bf16_pair_are_the_same_alone_and_in_any_batch() {
+    twin_rows_alone_and_in_batches(Group::Pair, 33, &[2, 9, 16, 23, 32]);
+}
+
+/// **The same on a group of three rank engines** (one card, `tp-emulate=3`): the BF16 exchange of
+/// a group past a pair, its rank tree `(P0 + P1) + P2`, a row's bits alone and in batches.
+#[test]
+#[ignore = "opens /dev/kfd and needs qwen38-27b-mxfp4-w4a4.gguf; run alone (tp-emulate is process-wide)"]
+fn a_rows_bits_on_a_bf16_group_of_three_are_the_same_alone_and_in_any_batch() {
+    twin_rows_alone_and_in_batches(Group::Emulated(3), 17, &[2, 5, 9, 16]);
+}
+
+/// **The same on a group of four rank engines** (`tp-emulate=4`): the tree `(P0 + P1) + (P2 + P3)`.
+#[test]
+#[ignore = "opens /dev/kfd and needs qwen38-27b-mxfp4-w4a4.gguf; run alone (tp-emulate is process-wide)"]
+fn a_rows_bits_on_a_bf16_group_of_four_are_the_same_alone_and_in_any_batch() {
+    twin_rows_alone_and_in_batches(Group::Emulated(4), 17, &[2, 5, 9, 16]);
+}
+
+/// **The same on a group of eight rank engines** (`tp-emulate=8`, the 0.8B: eight ranks of the 27B
+/// do not fit one card): seven peers a list copy.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn a_rows_bits_on_a_bf16_group_of_eight_are_the_same_alone_and_in_any_batch() {
+    twin_rows_of(&qwen_small(), Group::Emulated(8), 17, &[2, 5, 9, 16]);
+}
+
+/// **Twin seats alone and in batches of `sizes`** on `group`, loaded with no plan (the BF16 default):
+/// every step seat 0 steps alone and seat 1 among the others; their rows equal bit for bit.
+fn twin_rows_alone_and_in_batches(group: Group, seats: u32, sizes: &[usize]) {
+    twin_rows_of(&qwen(), group, seats, sizes);
+}
+
+/// [`twin_rows_alone_and_in_batches`] over the model at `model`.
+fn twin_rows_of(model: &std::path::Path, group: Group, seats: u32, sizes: &[usize]) {
+    const STEPS: usize = 24;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = group.host();
+    let (text, vocabulary, prompts) = try_load_qwen_spanning(
+        &mut host,
+        model,
+        seats,
+        512,
+        group == Group::Pair,
+        crate::kernels::working::CHUNK_TOKENS as u64,
+    )
+    .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let seat = host.seat(&text, 0);
+    let composition = host
+        .adapter
+        .get_tensor_composition(&seat)
+        .expect("the composition");
+    assert_eq!(composition.ranks, group.ranks(), "{group:?}");
+    assert_eq!(
+        composition.exchange_encoding,
+        TensorCompositionRepr::ENCODING_BF16,
+        "a group loaded with no plan exchanges BF16 ({group:?})"
+    );
+    // seats 0 and 1 the twins, the rest the other prompts in turn
+    let prompt_of = |slot: u32| {
+        &prompts[if slot <= 1 {
+            0
+        } else {
+            slot as usize % prompts.len()
+        }]
+    };
+    let mut next = vec![0_u32; seats as usize];
+    let mut at = vec![0_u64; seats as usize];
+    for slot in 0..seats {
+        host.fresh_seat(&text, slot, prompt_of(slot).len() as u64 + STEPS as u64 + 8);
+        let seat = host.seat(&text, 0);
+        let chunk = [PrefillChunkInput {
+            slot,
+            decides: true,
+            decode_row: false,
+            first_position: 0,
+            tokens: prompt_of(slot),
+            prompt_end: prompt_of(slot).len() as u64,
+        }];
+        let mut row = vec![0.0_f32; vocabulary];
+        host.adapter
+            .prefill_rows(text.executable, &seat, &chunk, &mut [row.as_mut_slice()])
+            .expect("the prompt");
+        next[slot as usize] = GreedyPickRepr::of_row(&row).token;
+        at[slot as usize] = prompt_of(slot).len() as u64;
+    }
+    assert_eq!(next[0], next[1], "the twins' prompts answer one pick");
+    let rows_of = |host: &mut Host, steps: &[BatchedStepRepr]| -> Vec<Vec<f32>> {
+        let seat = host.seat(&text, 0);
+        let mut rows = vec![vec![0.0_f32; vocabulary]; steps.len()];
+        let mut presence = vec![0_u8; steps.len()];
+        {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            host.adapter
+                .step_rows(text.executable, &seat, steps, &mut views, &mut presence)
+                .expect("step_rows");
+        }
+        rows
+    };
+    let mut held = 0;
+    for round in 0..STEPS {
+        let size = sizes[round % sizes.len()];
+        let alone = rows_of(&mut host, &[step(0, next[0], at[0])]);
+        let mut batch: Vec<BatchedStepRepr> = (1..=size as u32)
+            .map(|slot| step(slot, next[slot as usize], at[slot as usize]))
+            .collect();
+        if round % 2 == 1 {
+            batch.reverse();
+        }
+        assert_eq!(batch.len(), size);
+        let rows = rows_of(&mut host, &batch);
+        let twin = batch
+            .iter()
+            .position(|entry| entry.slot == 1)
+            .expect("the twin rides in the batch");
+        let differing = alone[0]
+            .iter()
+            .zip(&rows[twin])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{group:?} step {round}: seat 1 in a batch of {size} differs from seat 0 alone in {differing} logits"
+        );
+        assert!(
+            alone[0].iter().all(|value| value.is_finite()),
+            "{group:?} step {round}: a finite row"
+        );
+        held += 1;
+        let pick = GreedyPickRepr::of_row(&alone[0]).token;
+        for (entry, row) in batch.iter().zip(&rows) {
+            let slot = entry.slot as usize;
+            next[slot] = if slot == 1 {
+                pick
+            } else {
+                GreedyPickRepr::of_row(row).token
+            };
+            at[slot] += 1;
+        }
+        next[0] = pick;
+        at[0] += 1;
+        println!(
+            "exchange-bf16 group={group:?} step={round} batch={size} twin_row=equal pick={pick}"
+        );
+    }
+    assert_eq!(held, STEPS);
+    println!("exchange-bf16 group={group:?} steps={STEPS} verdict=pass");
+    executor::reset();
+}
+
+/// **Under the exact exchange a depth-aligned group answers one card's rows** (ADR-0049 rule 3,
+/// canonical depth 3; TF-P02-104, the one exchange road): a prompt's deciding row and 16 greedy
+/// steps' rows of one seat on a group of `group` ranks loaded under `--exchange-precision f32`,
+/// every row bit for bit the rows one card answers for the same seat. Each group runs in a process
+/// of its own: the one-card rows are taken first in the same process.
+fn solo_rows_equal_one_card(group: Group) {
+    solo_rows_of(&qwen(), group);
+}
+
+/// [`solo_rows_equal_one_card`] over the model at `model`.
+fn solo_rows_of(model: &std::path::Path, group: Group) {
+    const STEPS: usize = 16;
+    let rows = |group: Group| -> Vec<Vec<f32>> {
+        let _lock = executor::plugin_lock();
+        executor::reset();
+        let mut host = group.host();
+        host.plan = Some(f32_exchange_plan());
+        let (text, vocabulary, prompts) = try_load_qwen_spanning(
+            &mut host,
+            model,
+            2,
+            512,
+            group == Group::Pair,
+            crate::kernels::working::CHUNK_TOKENS as u64,
+        )
+        .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+        if group != Group::One {
+            let seat = host.seat(&text, 0);
+            let composition = host
+                .adapter
+                .get_tensor_composition(&seat)
+                .expect("the composition");
+            assert_eq!(
+                composition.exchange_encoding,
+                TensorCompositionRepr::ENCODING_F32,
+                "{group:?} under the f32 plan"
+            );
+        }
+        let prompt = &prompts[0];
+        host.fresh_seat(&text, 0, prompt.len() as u64 + STEPS as u64 + 8);
+        let seat = host.seat(&text, 0);
+        let mut row = vec![0.0_f32; vocabulary];
+        host.adapter
+            .prefill_rows(
+                text.executable,
+                &seat,
+                &[PrefillChunkInput {
+                    slot: 0,
+                    decides: true,
+                    decode_row: false,
+                    first_position: 0,
+                    tokens: prompt,
+                    prompt_end: prompt.len() as u64,
+                }],
+                &mut [row.as_mut_slice()],
+            )
+            .expect("the prompt");
+        let mut held = vec![row.clone()];
+        for at in (prompt.len() as u64..).take(STEPS) {
+            let token = GreedyPickRepr::of_row(held.last().expect("a row")).token;
+            let mut rows = vec![vec![0.0_f32; vocabulary]];
+            let mut presence = vec![0_u8; 1];
+            {
+                let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+                host.adapter
+                    .step_rows(
+                        text.executable,
+                        &seat,
+                        &[step(0, token, at)],
+                        &mut views,
+                        &mut presence,
+                    )
+                    .expect("step_rows");
+            }
+            held.push(rows.remove(0));
+        }
+        executor::reset();
+        held
+    };
+    let one = rows(Group::One);
+    let grouped = rows(group);
+    for (index, (a, b)) in one.iter().zip(&grouped).enumerate() {
+        let differing = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{group:?} row {index}: {differing} logits differ from one card's"
+        );
+    }
+    println!(
+        "exchange-f32 group={group:?} rows={} equal-to-one-card verdict=pass",
+        one.len()
+    );
+}
+
+/// [`solo_rows_equal_one_card`] on the real pair.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs qwen38-27b-mxfp4-w4a4.gguf"]
+fn the_f32_pair_answers_one_cards_rows() {
+    solo_rows_equal_one_card(Group::Pair);
+}
+
+/// [`solo_rows_equal_one_card`] on a group of two rank engines emulated on one card.
+#[test]
+#[ignore = "opens /dev/kfd and needs qwen38-27b-mxfp4-w4a4.gguf; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_group_of_two_answers_one_cards_rows() {
+    solo_rows_equal_one_card(Group::Emulated(2));
+}
+
+/// [`solo_rows_equal_one_card`] on a group of four rank engines emulated on one card.
+#[test]
+#[ignore = "opens /dev/kfd and needs qwen38-27b-mxfp4-w4a4.gguf; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_group_of_four_answers_one_cards_rows() {
+    solo_rows_equal_one_card(Group::Emulated(4));
+}
+
+/// **A packed prompt pass answers what each chunk's own pass answers on a group** (TF-P02-100,
+/// ADR-0058; every group size, TF-P02-104): `seats` prompts prefilled in one `prefill_rows` call
+/// (their chunks narrower than a pass, packed into one pass) and the same prompts each in a call of
+/// its own on twin seats, every deciding row bit for bit the twin's, under the BF16 default.
+fn packed_prompts_equal_their_own_passes(model: &std::path::Path, group: Group, seats: u32) {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = group.host();
+    let (text, vocabulary, prompts) = try_load_qwen_spanning(
+        &mut host,
+        model,
+        2 * seats,
+        512,
+        group == Group::Pair,
+        crate::kernels::working::CHUNK_TOKENS as u64,
+    )
+    .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let prompt_of = |seat: u32| &prompts[seat as usize % prompts.len()];
+    let prefill = |host: &mut Host, slots: &[u32]| -> Vec<Vec<f32>> {
+        for slot in slots {
+            host.fresh_seat(&text, *slot, prompt_of(*slot).len() as u64 + 16);
+        }
+        let chunks: Vec<PrefillChunkInput<'_>> = slots
+            .iter()
+            .map(|slot| PrefillChunkInput {
+                slot: *slot,
+                decides: true,
+                decode_row: false,
+                first_position: 0,
+                tokens: prompt_of(*slot),
+                prompt_end: prompt_of(*slot).len() as u64,
+            })
+            .collect();
+        let mut rows = vec![vec![0.0_f32; vocabulary]; chunks.len()];
+        let seat = host.seat(&text, 0);
+        {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            host.adapter
+                .prefill_rows(text.executable, &seat, &chunks, &mut views)
+                .expect("the prompts");
+        }
+        rows
+    };
+    // the twins of seat `s` hold seat `s`'s prompt: `prompt_of` cycles over the prompts by seat, so
+    // twin `seats + s` is given prompt `s` by a seat whose index cycles alike
+    assert_eq!(
+        seats as usize % prompts.len(),
+        0,
+        "the twins' prompts are the seats'"
+    );
+    let packed = prefill(&mut host, &(0..seats).collect::<Vec<u32>>());
+    let mut held = 0;
+    for seat in 0..seats {
+        let alone = prefill(&mut host, &[seats + seat]);
+        let differing = packed[seat as usize]
+            .iter()
+            .zip(&alone[0])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{group:?} seat {seat}: the packed pass's row differs from its own pass's in {differing} logits"
+        );
+        assert!(alone[0].iter().all(|value| value.is_finite()));
+        held += 1;
+    }
+    println!("packed-prompts group={group:?} seats={held} equal-to-own-pass verdict=pass");
+    executor::reset();
+}
+
+/// [`packed_prompts_equal_their_own_passes`] on the real pair (the 0.8B).
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs Qwen3.5-0.8B-Q4_K_M.gguf"]
+fn a_packed_prompt_pass_answers_its_own_passes_on_the_pair() {
+    packed_prompts_equal_their_own_passes(&qwen_small(), Group::Pair, 6);
+}
+
+/// [`packed_prompts_equal_their_own_passes`] on three rank engines emulated on one card.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn a_packed_prompt_pass_answers_its_own_passes_on_a_group_of_three() {
+    packed_prompts_equal_their_own_passes(&qwen_small(), Group::Emulated(3), 6);
+}
+
+/// [`packed_prompts_equal_their_own_passes`] on four rank engines emulated on one card.
+#[test]
+#[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf; run alone (tp-emulate is process-wide)"]
+fn a_packed_prompt_pass_answers_its_own_passes_on_a_group_of_four() {
+    packed_prompts_equal_their_own_passes(&qwen_small(), Group::Emulated(4), 6);
+}
+
+/// **A two-shot forced on the real pair answers one-shot's rows** (TF-P02-104, the one road: two-shot
+/// moves which card sums which slice, never a bit): a prompt's deciding row and 16 greedy steps of a
+/// seat under the default one-shot, then the same prompt on a fresh seat with two-shot forced on
+/// both cards, every row bit for bit, under the BF16 default and the `f32` exchange.
+fn forced_two_shot_on_the_pair(model: &std::path::Path, f32_exchange: bool) {
+    use tenta_tensor_parallel::partition::ExchangeAlgorithm;
+    const STEPS: usize = 16;
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = Group::Pair.host();
+    if f32_exchange {
+        host.plan = Some(f32_exchange_plan());
+    }
+    let (text, vocabulary, prompts) = try_load_qwen_spanning(
+        &mut host,
+        model,
+        2,
+        512,
+        true,
+        crate::kernels::working::CHUNK_TOKENS as u64,
+    )
+    .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let raw = text.model.0.raw;
+    let rows_of = |host: &mut Host, slot: u32| -> Vec<Vec<f32>> {
+        let prompt = &prompts[0];
+        host.fresh_seat(&text, slot, prompt.len() as u64 + STEPS as u64 + 8);
+        let seat = host.seat(&text, 0);
+        let mut row = vec![0.0_f32; vocabulary];
+        host.adapter
+            .prefill_rows(
+                text.executable,
+                &seat,
+                &[PrefillChunkInput {
+                    slot,
+                    decides: true,
+                    decode_row: false,
+                    first_position: 0,
+                    tokens: prompt,
+                    prompt_end: prompt.len() as u64,
+                }],
+                &mut [row.as_mut_slice()],
+            )
+            .expect("the prompt");
+        let mut held = vec![row];
+        for at in (prompt.len() as u64..).take(STEPS) {
+            let token = GreedyPickRepr::of_row(held.last().expect("a row")).token;
+            let mut rows = vec![vec![0.0_f32; vocabulary]];
+            let mut presence = vec![0_u8; 1];
+            {
+                let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+                host.adapter
+                    .step_rows(
+                        text.executable,
+                        &seat,
+                        &[step(slot, token, at)],
+                        &mut views,
+                        &mut presence,
+                    )
+                    .expect("step_rows");
+            }
+            held.push(rows.remove(0));
+        }
+        held
+    };
+    let one_shot = rows_of(&mut host, 0);
+    executor::set_exchange_for_a_test(raw, ExchangeAlgorithm::TwoShot).expect("two-shot forced");
+    let two_shot = rows_of(&mut host, 1);
+    for (index, (a, b)) in one_shot.iter().zip(&two_shot).enumerate() {
+        let differing = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "f32={f32_exchange} row {index}: two-shot differs from one-shot in {differing} logits"
+        );
+    }
+    println!(
+        "two-shot-pair f32={f32_exchange} rows={} equal-to-one-shot verdict=pass",
+        one_shot.len()
+    );
+    executor::reset();
+}
+
+/// [`forced_two_shot_on_the_pair`] under the BF16 default, the 27B MXFP4.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs qwen38-27b-mxfp4-w4a4.gguf"]
+fn a_two_shot_forced_on_the_bf16_pair_answers_one_shots_rows() {
+    forced_two_shot_on_the_pair(&qwen(), false);
+}
+
+/// [`forced_two_shot_on_the_pair`] under the `f32` exchange, the 27B MXFP4.
+#[test]
+#[ignore = "opens /dev/kfd on both cards and needs qwen38-27b-mxfp4-w4a4.gguf"]
+fn a_two_shot_forced_on_the_f32_pair_answers_one_shots_rows() {
+    forced_two_shot_on_the_pair(&qwen(), true);
+}

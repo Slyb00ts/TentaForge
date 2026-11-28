@@ -1,0 +1,1614 @@
+// =============================================================================
+// File: stream.rs
+// Description: The routed-stream resident profile's metadata (`qwen4-exp`, kind 14, ADR-0016 amendment of 2026-11-12, ADR-0068): the stream block of metadata version 8 (the router record, the residual-stream and indexer constants, the expert unit's layout, the n-gram table's constants and every table shard record), the closed source table of Qwen3.8-Flash-Next, the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
+// Example: let metadata = stream_resident_metadata(block, shape, snapshot, &identity, &spans)?;
+// =============================================================================
+
+//! **What this module is.** `qwen4-exp` (profile kind 14, recipe kind 14, schedule class 5, the
+//! `decode-routed-stream` binding schema; ADR-0068 §13.4 and the ADR-0016 amendment of
+//! 2026-11-12): Qwen3.8-Flash-Next, a hybrid of Gated DeltaNet and sparse attention over a residual
+//! stream of four branches, a routed feed-forward of 512 experts a layer with a sigmoid-gated shared
+//! expert, an n-gram table read at layer index 1, and one MTP layer.
+//!
+//! **What is resident, and how.** Three format rows, one per tensor family:
+//!
+//! - **`1 → 1`**, BF16 kept row-major exactly as stored: the gated residual maps (owner decision of
+//!   2026-11-12), the router, the shared gate, the indexer, the GDN's small tensors, every norm, the
+//!   PLE projections, the MTP maps, the embedding and the head.
+//! - **`94 → 95`**, an **expert unit**: one expert's gate, up and down planes in the converted
+//!   file's `quark-unit/1` form (each plane's row-major codes, element `2j` in the low nibble, then
+//!   its E8M0 scales), re-laid at load into **`mxfp4-unit-r16`** (`tenta-w4a8`'s tile: 16 rows by
+//!   one block of 32 a 272-byte tile, the gate-and-up plane `2I × H` with the gate rows first, then
+//!   the down plane `H × I`), the same 2,613,248 page-padded bytes. A layer's units are one tensor
+//!   `[unit bytes, units]`.
+//! - **`180 → 95`**, a **dense MXFP4 matrix**: ggml's 17-byte blocks re-laid into the same tile, so
+//!   the one W4A8 product reads experts and dense projections alike.
+//!
+//! Code 95 (`mxfp4`, resident layout) names the `mxfp4-unit-r16` tile under this profile: the row's
+//! geometry (32-element blocks of 17 bytes, rows interleaved by 16) says so, as every profile's rows
+//! say what their destination codes hold.
+//!
+//! **What is not resident.** The n-gram table is read in place from its files (owner decision 4),
+//! never copied into the arena: the stream block records, for each of the 128 shards of each served
+//! variant (BF16 in the export's shards, `Q4_0` in the converted table file), the file, its SHA-256,
+//! where the shard lies, and the `tentaforge-model-tensor`/2 tree of the page-aligned region it
+//! touches. The page checks a reader holds a page to are keyed by the loading process and are not
+//! part of the artifact. The PLE's three `I64` buffers are the table's derivation, carried as the
+//! block's constants and checked by the producer, not sources.
+//!
+//! **Placement.** Every source is in the weights span, in source order (byte order of the names),
+//! each at the cursor rounded up to 4 KiB, so every expert unit starts and ends on a page in every
+//! home. The constants span holds the metadata section alone.
+
+use super::{
+    CONSTANTS_SPAN_KIND, ConstructorLayout, MAX_RESIDENT_LAYER_RECORDS, MAX_SOURCES,
+    ResidentLayerMetadata, ResidentMetadata, ResidentMetadataContext, ResidentMetadataSource,
+    ResidentPlaneReference, ResidentRegionMetadata, WEIGHTS_SPAN_KIND, align_up, is_zero,
+};
+use crate::{
+    ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, checked_add, checked_string_len,
+    refusal, try_vec_with_capacity,
+};
+use tenta_core_types::encoding_code::{MXFP4_RESIDENT, MXFP4_SOURCE};
+use tenta_core_types::{ContentHash, ModelShape, MoeShape, RecurrenceShape, StreamShape};
+
+use super::MoeMetadata;
+
+/// The domain of metadata version 8, which only this profile carries.
+pub const STREAM_METADATA_DOMAIN: &[u8; 27] = b"tentaforge-model-metadata/8";
+/// The routed-stream schedule (ADR-0068 §13.4): a class of its own.
+pub const STREAM_SCHEDULE_CLASS: u32 = 5;
+/// **The binding schema every routed-stream manifest names** (ADR-0068 §13.4): its own id, so no
+/// manifest of another class can be read as one of this class. Like `decode-v1` it has no fields.
+pub const STREAM_BINDING_SCHEMA_ID: &str = "decode-routed-stream";
+pub const STREAM_BINDING_SCHEMA_VERSION: u32 = 1;
+/// **The canonical hash of that schema**, `binding-schema`/1 over `tenta-plan`'s canonical writer
+/// (`BindingSchema::seal("decode-routed-stream", 1, [], [])`). Pinned here, because this crate does
+/// not depend on `tenta-plan`; `tenta-serving`'s test `the_stream_binding_schema_is_the_pinned_one`
+/// seals the schema and compares it with this digest.
+pub const STREAM_BINDING_SCHEMA_DIGEST: [u8; 32] = [
+    0x2a, 0xa6, 0x59, 0x95, 0x7e, 0x98, 0xe4, 0x88, 0xb3, 0xff, 0xb1, 0x99, 0xc9, 0x45, 0x6b, 0x9e,
+    0xbf, 0x4f, 0xcf, 0x6f, 0x34, 0x7b, 0xae, 0xd5, 0xd2, 0x14, 0x65, 0xe7, 0x63, 0xee, 0x56, 0xdf,
+];
+/// The architecture name a routed-stream manifest declares (the converted file's
+/// `general.architecture`).
+pub const STREAM_ARCHITECTURE: &str = "qwen4exp";
+/// A layer of Gated DeltaNet and a routed feed-forward (`layer_kind` 6).
+pub const ROUTED_RECURRENT_LAYER: u32 = 6;
+/// A layer of sparse attention (QSA) and a routed feed-forward (`layer_kind` 7): every fourth main
+/// layer, and the MTP layer.
+pub const ROUTED_SPARSE_ATTENTION_LAYER: u32 = 7;
+
+/// `qk_norm` of the router record: an RMS norm of each head of the query and the key, its weight
+/// zero-centred (the stored `w`, applied as `1 + w`).
+pub const QK_NORM_PER_HEAD_ZERO_CENTRED: u32 = 2;
+
+/// The encoding of a BF16 tensor kept as stored: fixed code 1, row-major, source and destination.
+pub const STREAM_BF16_ENCODING: u32 = 1;
+/// **The source encoding of an expert unit**: `mxfp4` row-major (registry ordinal 15, layout 0), the
+/// converted file's `quark-unit/1` planes, which the file stores in an `I8` container.
+pub const STREAM_UNIT_SOURCE: u32 = 94;
+
+/// The weights span's tensors start on a 4 KiB page, as every expert unit must.
+pub const STREAM_WEIGHT_ALIGNMENT: u64 = 4_096;
+/// Rows a resident tile interleaves (`mxfp4-unit-r16`).
+const TILE_ROW_GROUP: u64 = 16;
+/// Elements under one E8M0 scale.
+const TILE_BLOCK_ELEMENTS: u64 = 32;
+/// Bytes of one row's block in the tile, and of one ggml `MXFP4` block: sixteen code bytes and the
+/// E8M0 byte.
+const MX_ROW_BLOCK_BYTES: u64 = 17;
+/// Bytes of one resident tile: sixteen rows of one block.
+const TILE_BYTES: u64 = TILE_ROW_GROUP * MX_ROW_BLOCK_BYTES;
+/// An expert unit is padded to whole pages of this size.
+const UNIT_PAGE_BYTES: u64 = 4_096;
+/// The words of the stream record.
+const STREAM_WORDS: usize = 14;
+/// The words of the unit record.
+const UNIT_WORDS: usize = 6;
+/// The most shard records the block carries: 128 shards of up to four variants.
+const MAX_SHARD_RECORDS: usize = 512;
+/// The longest file name a shard record carries.
+const MAX_SHARD_FILE: usize = 128;
+
+/// `field_role` 61 to 64: the attention sub-block's gated residual (`attn_hyper_connection`): the
+/// write scalars, the grouped norm, the read map down and up.
+pub const ATTENTION_RESIDUAL_ROLES: [u32; 4] = [61, 62, 63, 64];
+/// `field_role` 65 to 68: the feed-forward sub-block's gated residual (`mlp_hyper_connection`).
+pub const FEED_FORWARD_RESIDUAL_ROLES: [u32; 4] = [65, 66, 67, 68];
+/// `field_role` 69: a layer's routed expert units, `[unit bytes, experts]`.
+pub const EXPERT_UNITS_ROLE: u32 = 69;
+/// `field_role` 70: a layer's shared expert unit, `[unit bytes, 1]`.
+pub const SHARED_EXPERT_UNIT_ROLE: u32 = 70;
+/// `field_role` 71: the router, `[hidden, experts]` BF16.
+pub const STREAM_ROUTER_ROLE: u32 = 71;
+/// `field_role` 72: the shared expert's sigmoid gate, `[hidden, 1]` BF16.
+pub const SHARED_EXPERT_GATE_ROLE: u32 = 72;
+/// `field_role` 73 to 81: a Gated DeltaNet layer's `in_proj_qkv`, `in_proj_z`, `out_proj` (MXFP4),
+/// `in_proj_a`, `in_proj_b`, `conv1d`, `A_log`, `dt_bias` and the output norm (BF16).
+pub const DELTA_NET_ROLES: [u32; 9] = [73, 74, 75, 76, 77, 78, 79, 80, 81];
+/// `field_role` 82 to 90: a sparse attention layer's `q_proj` (gated), `k_proj`, `v_proj`, `o_proj`
+/// (MXFP4), `q_norm`, `k_norm`, the indexer's `index_qk_proj` and its two norms (BF16).
+pub const SPARSE_ATTENTION_ROLES: [u32; 9] = [82, 83, 84, 85, 86, 87, 88, 89, 90];
+/// `field_role` 91 to 96: the n-gram layer's `key_proj`, `value_proj`, `conv1d` and its three norms
+/// (BF16), on the table layer alone.
+pub const NGRAM_LAYER_ROLES: [u32; 6] = [91, 92, 93, 94, 95, 96];
+/// The roles this profile names, every other profile refuses.
+pub const STREAM_ROLES: core::ops::RangeInclusive<u32> = 61..=96;
+
+/// **The router record of metadata version 8**: ADR-0066 §2's twenty words, as version 6 lays them,
+/// with this profile's one closed value: 512 experts, 10 used, 640 wide, one sigmoid-gated shared
+/// expert of 640, every main layer routed, a softmax over every expert renormalised over the chosen
+/// ten, scale 1.0, no bias, no groups, SwiGLU experts, a per-head zero-centred Q/K norm, rotate-half,
+/// ties to the lower index. The MTP layer's router has the same record.
+#[must_use]
+pub const fn flash_next_router() -> MoeMetadata {
+    MoeMetadata {
+        expert_count: 512,
+        top_k: 10,
+        expert_width: 640,
+        shared_experts: 1,
+        shared_width: 640,
+        shared_gate: 1,
+        moe_layers: 48,
+        leading_dense_layers: 0,
+        scoring: super::SCORING_SOFTMAX,
+        softmax_scope: super::SCOPE_ALL_EXPERTS,
+        normalise_topk: 1,
+        routed_scale_bits: 0x3f80_0000,
+        selection_bias: 0,
+        expert_groups: 0,
+        kept_groups: 0,
+        group_score: 0,
+        expert_form: super::EXPERT_FORM_SWIGLU,
+        qk_norm: QK_NORM_PER_HEAD_ZERO_CENTRED,
+        rotary_form: super::ROTARY_ROTATE_HALF,
+        tie_break: super::TIE_BREAK_LOWER_INDEX,
+    }
+}
+
+/// **The expert unit's layout** (ADR-0068 §4.1, `mxfp4-unit-r16`): the unit's page-padded bytes, the
+/// bytes of its two planes, the rows a tile interleaves and a tile's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamUnitLayout {
+    /// Bytes of one unit, padded to whole 4 KiB pages (2,613,248).
+    pub unit_bytes: u32,
+    /// Bytes of the two planes (2,611,200).
+    pub payload_bytes: u32,
+    /// Rows one tile interleaves (16).
+    pub tile_rows: u32,
+    /// Bytes of one tile (272).
+    pub tile_bytes: u32,
+    /// Bytes of the gate-and-up plane, `2I × H` (1,740,800).
+    pub gate_up_bytes: u32,
+    /// Bytes of the down plane, `H × I` (870,400).
+    pub down_bytes: u32,
+}
+
+impl StreamUnitLayout {
+    /// **The layout of an expert of `hidden` and `intermediate`**, both whole blocks and the planes'
+    /// rows whole tiles, or `None`.
+    #[must_use]
+    pub fn of(hidden: u64, intermediate: u64) -> Option<Self> {
+        if hidden == 0
+            || intermediate == 0
+            || !hidden.is_multiple_of(TILE_BLOCK_ELEMENTS)
+            || !intermediate.is_multiple_of(TILE_BLOCK_ELEMENTS)
+            || !hidden.is_multiple_of(TILE_ROW_GROUP)
+        {
+            return None;
+        }
+        let plane = |rows: u64, columns: u64| {
+            rows.checked_div(TILE_ROW_GROUP)?
+                .checked_mul(columns / TILE_BLOCK_ELEMENTS)?
+                .checked_mul(TILE_BYTES)
+        };
+        let gate_up = plane(intermediate.checked_mul(2)?, hidden)?;
+        let down = plane(hidden, intermediate)?;
+        let payload = gate_up.checked_add(down)?;
+        let unit = payload
+            .div_ceil(UNIT_PAGE_BYTES)
+            .checked_mul(UNIT_PAGE_BYTES)?;
+        Some(Self {
+            unit_bytes: u32::try_from(unit).ok()?,
+            payload_bytes: u32::try_from(payload).ok()?,
+            tile_rows: TILE_ROW_GROUP as u32,
+            tile_bytes: TILE_BYTES as u32,
+            gate_up_bytes: u32::try_from(gate_up).ok()?,
+            down_bytes: u32::try_from(down).ok()?,
+        })
+    }
+
+    /// The row groups of one unit's two planes: `(2I + H) / 16`.
+    #[must_use]
+    pub const fn row_groups(&self, hidden: u64, intermediate: u64) -> u64 {
+        (2 * intermediate + hidden) / TILE_ROW_GROUP
+    }
+
+    const fn words(&self) -> [u32; UNIT_WORDS] {
+        [
+            self.unit_bytes,
+            self.payload_bytes,
+            self.tile_rows,
+            self.tile_bytes,
+            self.gate_up_bytes,
+            self.down_bytes,
+        ]
+    }
+}
+
+/// **The n-gram table's constants** (F0 note §5.2): `heads` sub-tables of trigram and bigram ids
+/// hashed by `multipliers`, each `sizes[h]` rows at `offsets[h]`, the table padded to a multiple of
+/// `divisor`, the multipliers drawn from `seed`; `eos` is the end-of-text id the hash treats apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamTable {
+    /// The longest n-gram hashed (3: trigrams, then bigrams).
+    pub order: u32,
+    /// Sub-tables an n-gram order holds (8).
+    pub heads_per_order: u32,
+    /// The base the sub-table sizes are the primes above (20,000,000).
+    pub base: u64,
+    /// The row multiple the table is padded to (128).
+    pub divisor: u32,
+    /// The seed of the hash multipliers (1,234).
+    pub seed: u64,
+    /// Shards the table is cut into (128).
+    pub parts: u32,
+    /// The end-of-text id (248,044).
+    pub eos: u32,
+    /// Rows of each sub-table (one a head).
+    pub sizes: Vec<u64>,
+    /// The first row of each sub-table.
+    pub offsets: Vec<u64>,
+    /// The hash multipliers, one an order.
+    pub multipliers: Vec<u64>,
+}
+
+impl StreamTable {
+    /// **Qwen3.8-Flash-Next's table** (`config.json`; the derivation `tenta-serving`'s
+    /// `NgramDerivation::of_flash_next` computes, which its test compares with this one).
+    #[must_use]
+    pub fn flash_next() -> Self {
+        let sizes = vec![
+            20_000_003, 20_000_023, 20_000_033, 20_000_047, 20_000_059, 20_000_063, 20_000_069,
+            20_000_077, 20_000_081, 20_000_093, 20_000_107, 20_000_147, 20_000_153, 20_000_159,
+            20_000_161, 20_000_171,
+        ];
+        let mut offsets = Vec::with_capacity(sizes.len());
+        let mut total = 0_u64;
+        for size in &sizes {
+            offsets.push(total);
+            total += size;
+        }
+        Self {
+            order: 3,
+            heads_per_order: 8,
+            base: 20_000_000,
+            divisor: 128,
+            seed: 1_234,
+            parts: 128,
+            eos: 248_044,
+            sizes,
+            offsets,
+            multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+        }
+    }
+
+    /// The rows the table holds, padded to its divisor.
+    #[must_use]
+    pub fn padded_rows(&self) -> Option<u64> {
+        let total = self
+            .sizes
+            .iter()
+            .try_fold(0_u64, |total, size| total.checked_add(*size))?;
+        let divisor = u64::from(self.divisor);
+        total.div_ceil(divisor).checked_mul(divisor)
+    }
+}
+
+/// `encoding` of a shard record: the export's BF16 rows, read in place from its shards.
+pub const TABLE_ROWS_BF16: u32 = 0;
+/// `encoding` of a shard record: the converter's `Q4_0` rows (ADR-0068 §1.4), read in place from the
+/// table file.
+pub const TABLE_ROWS_Q4_0: u32 = 1;
+
+/// **Where one shard of one table variant lies** (owner decision 4: read in place): the file (named
+/// in its directory) and its SHA-256, the shard's first byte, its rows and stride, and the
+/// page-aligned region of the file it touches with that region's `tentaforge-model-tensor`/2 tree
+/// over 1 MiB leaves, which a load verifies before it reads a page of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamTableShard {
+    /// `TABLE_ROWS_BF16` or `TABLE_ROWS_Q4_0`.
+    pub encoding: u32,
+    /// The shard's index along the rows (`rows * shard` is its first row).
+    pub shard: u32,
+    pub file: String,
+    pub file_sha256: [u8; 32],
+    pub offset: u64,
+    pub rows: u64,
+    pub stride: u64,
+    pub region_offset: u64,
+    pub region_length: u64,
+    pub region_tree: [u8; 32],
+}
+
+impl StreamTableShard {
+    /// The bytes one row of `width` values takes under `encoding`, or `None` for another encoding.
+    #[must_use]
+    pub fn row_bytes(encoding: u32, width: u64) -> Option<u64> {
+        match encoding {
+            TABLE_ROWS_BF16 => width.checked_mul(2),
+            TABLE_ROWS_Q4_0 if width.is_multiple_of(TILE_BLOCK_ELEMENTS) => {
+                (width / TILE_BLOCK_ELEMENTS).checked_mul(18)
+            }
+            _ => None,
+        }
+    }
+
+    fn encode(&self, writer: &mut Writer) -> ExecutionArtifactResult<()> {
+        writer.u32(self.encoding);
+        writer.u32(self.shard);
+        writer.string_u16(&self.file)?;
+        writer.bytes(&self.file_sha256);
+        writer.u64(self.offset);
+        writer.u64(self.rows);
+        writer.u64(self.stride);
+        writer.u64(self.region_offset);
+        writer.u64(self.region_length);
+        writer.bytes(&self.region_tree);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> ExecutionArtifactResult<Self> {
+        let encoding = reader.u32()?;
+        let shard = reader.u32()?;
+        let file = reader.string_u16()?;
+        let digest = |reader: &mut Reader<'_>| -> ExecutionArtifactResult<[u8; 32]> {
+            reader
+                .take(32)?
+                .try_into()
+                .map_err(|_| refusal("a shard digest is truncated"))
+        };
+        let file_sha256 = digest(reader)?;
+        Ok(Self {
+            encoding,
+            shard,
+            file,
+            file_sha256,
+            offset: reader.u64()?,
+            rows: reader.u64()?,
+            stride: reader.u64()?,
+            region_offset: reader.u64()?,
+            region_length: reader.u64()?,
+            region_tree: digest(reader)?,
+        })
+    }
+
+    fn encoded_len(&self) -> ExecutionArtifactResult<usize> {
+        let mut length = 8;
+        checked_string_len(&mut length, &self.file)?;
+        checked_add(&mut length, 32 + 5 * 8 + 32)?;
+        Ok(length)
+    }
+
+    /// **Admits the record as shard `shard` of the variant `encoding`** of a table of `rows_per_shard`
+    /// rows a shard, `width` values a row: its rows, stride and the region it touches (the pages
+    /// from the shard's first byte to its last, a short last page only where the file ends).
+    fn admit(
+        &self,
+        encoding: u32,
+        shard: u32,
+        rows_per_shard: u64,
+        width: u64,
+    ) -> ExecutionArtifactResult<()> {
+        let stride = Self::row_bytes(encoding, width)
+            .ok_or_else(|| refusal("a table shard's encoding is not one this profile reads"))?;
+        let end = self
+            .rows
+            .checked_mul(stride)
+            .and_then(|length| length.checked_add(self.offset))
+            .ok_or_else(|| refusal("a table shard lies past the address space"))?;
+        let region_end = self
+            .region_offset
+            .checked_add(self.region_length)
+            .ok_or_else(|| refusal("a table shard's region overflows"))?;
+        let page_end = end
+            .div_ceil(UNIT_PAGE_BYTES)
+            .checked_mul(UNIT_PAGE_BYTES)
+            .ok_or_else(|| refusal("a table shard's region overflows"))?;
+        if self.encoding != encoding
+            || self.shard != shard
+            || self.rows != rows_per_shard
+            || self.stride != stride
+            || self.file.is_empty()
+            || self.file.len() > MAX_SHARD_FILE
+            || !self
+                .file
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b'/' && byte != b'\\')
+            || self.file.starts_with('.')
+            || is_zero(&self.file_sha256)
+            || is_zero(&self.region_tree)
+            || self.region_offset != self.offset / UNIT_PAGE_BYTES * UNIT_PAGE_BYTES
+            || region_end < end
+            || region_end > page_end
+            || self.region_length == 0
+        {
+            return Err(refusal(
+                "a table shard record is not the shard the table's constants place",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// **The stream block of metadata version 8**: the router record, the residual-stream and indexer
+/// constants (ABI 47's stream shape block, word for word), the expert unit's layout, the n-gram
+/// table's constants and every table shard record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamMetadata {
+    pub router: MoeMetadata,
+    pub stream: StreamShape,
+    pub unit: StreamUnitLayout,
+    pub table: StreamTable,
+    /// Every shard of every served variant: the 128 BF16 shards in order, then the 128 `Q4_0`
+    /// shards in order.
+    pub shards: Vec<StreamTableShard>,
+}
+
+/// **Qwen3.8-Flash-Next's stream shape** (ADR-0068 §13.1's column; the converter writes it word for
+/// word under `qwen4exp.stream.`).
+#[must_use]
+pub const fn flash_next_stream() -> StreamShape {
+    StreamShape {
+        branches: 4,
+        branch_rank: 320,
+        index_heads: 4,
+        index_kv_heads: 1,
+        index_head_dim: 128,
+        index_budget: 2_048,
+        index_block: 4,
+        table_layer: 1,
+        table_rows: 320_001_536,
+        table_width: 160,
+        table_heads: 16,
+        table_conv_kernel: 4,
+        table_conv_dilation: 3,
+        draft_layers: 1,
+    }
+}
+
+/// **The closed shape this version admits**: Qwen3.8-Flash-Next's text model (the converted file's
+/// header): 48 layers of width 2,560, every fourth sparse attention of 24 query heads over two key
+/// heads of 256 (a rotary of 64), the rest Gated DeltaNet of 16 key and 48 value heads of 128 with a
+/// kernel of 4; context 262,144; vocabulary 248,320; the router record's routed block and the
+/// stream block. `feed_forward` is the expert width (the model has no dense feed-forward).
+#[must_use]
+pub const fn flash_next_shape() -> ModelShape {
+    let router = flash_next_router();
+    ModelShape {
+        layers: 48,
+        hidden: 2_560,
+        feed_forward: 640,
+        query_heads: 24,
+        kv_heads: 2,
+        head_dim: 256,
+        kv_elements: 512,
+        rotary_dim: 64,
+        rope_base: 10_000_000.0,
+        epsilon: 1.0e-6,
+        context: 262_144,
+        vocabulary: 248_320,
+        recurrence: Some(RecurrenceShape {
+            state: 128,
+            key_heads: 16,
+            value_heads: 48,
+            conv_kernel: 4,
+            full_attention_interval: 4,
+        }),
+        moe: Some(MoeShape {
+            expert_count: router.expert_count as usize,
+            top_k: router.top_k as usize,
+            expert_width: router.expert_width as usize,
+            shared_experts: router.shared_experts as usize,
+            shared_width: router.shared_width as usize,
+            moe_layers: router.moe_layers as usize,
+            shared_gate: true,
+        }),
+        stream: Some(flash_next_stream()),
+    }
+}
+
+fn stream_words(stream: &StreamShape) -> [u64; STREAM_WORDS] {
+    [
+        stream.branches,
+        stream.branch_rank,
+        stream.index_heads,
+        stream.index_kv_heads,
+        stream.index_head_dim,
+        stream.index_budget,
+        stream.index_block,
+        stream.table_layer,
+        stream.table_rows,
+        stream.table_width,
+        stream.table_heads,
+        stream.table_conv_kernel,
+        stream.table_conv_dilation,
+        stream.draft_layers,
+    ]
+    .map(|word| word as u64)
+}
+
+impl StreamMetadata {
+    /// **The block of Qwen3.8-Flash-Next** with the shard records `shards`.
+    ///
+    /// # Errors
+    ///
+    /// A shape whose unit layout does not exist.
+    pub fn flash_next(shards: Vec<StreamTableShard>) -> ExecutionArtifactResult<Self> {
+        let shape = flash_next_shape();
+        Ok(Self {
+            router: flash_next_router(),
+            stream: flash_next_stream(),
+            unit: StreamUnitLayout::of(shape.hidden as u64, shape.feed_forward as u64)
+                .ok_or_else(|| refusal("the expert unit has no layout"))?,
+            table: StreamTable::flash_next(),
+            shards,
+        })
+    }
+
+    /// **Admits a block this version describes**: the router record, the stream shape, the unit
+    /// layout and the table's constants each Qwen3.8-Flash-Next's exactly (the profile is closed), and
+    /// the shard records the 128 BF16 shards then the 128 `Q4_0` shards of that table, the `Q4_0`
+    /// shards in one file, back to back.
+    pub fn admit(&self) -> ExecutionArtifactResult<()> {
+        let closed = Self::flash_next(Vec::new())?;
+        if self.router != closed.router
+            || self.stream != closed.stream
+            || self.unit != closed.unit
+            || self.table != closed.table
+        {
+            return Err(refusal(
+                "the stream block is not the one profile qwen4-exp defines",
+            ));
+        }
+        let parts = u64::from(self.table.parts);
+        let rows = self
+            .table
+            .padded_rows()
+            .filter(|rows| *rows == self.stream.table_rows as u64 && rows.is_multiple_of(parts))
+            .ok_or_else(|| refusal("the table's rows are not its shards' rows"))?;
+        let per_shard = rows / parts;
+        let variants = [TABLE_ROWS_BF16, TABLE_ROWS_Q4_0];
+        if self.shards.len() != variants.len() * self.table.parts as usize {
+            return Err(refusal(
+                "the stream block does not record every shard of both table variants",
+            ));
+        }
+        let width = self.stream.table_width as u64;
+        for (index, record) in self.shards.iter().enumerate() {
+            let variant = variants
+                .get(index / self.table.parts as usize)
+                .copied()
+                .ok_or_else(|| refusal("a shard record past the variants"))?;
+            let shard = u32::try_from(index % self.table.parts as usize)
+                .map_err(|_| refusal("a shard index exceeds limit"))?;
+            record.admit(variant, shard, per_shard, width)?;
+        }
+        let q4 = self
+            .shards
+            .get(self.table.parts as usize..)
+            .unwrap_or_default();
+        if q4.windows(2).any(|pair| {
+            matches!(pair, [left, right] if left.file != right.file
+                || left.file_sha256 != right.file_sha256
+                || left
+                    .rows
+                    .saturating_mul(left.stride)
+                    .saturating_add(left.offset)
+                    > right.offset)
+        }) {
+            return Err(refusal(
+                "the Q4_0 table shards are not one file, back to back",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The routed block of the shape this record determines.
+    #[must_use]
+    pub const fn moe_shape(&self) -> MoeShape {
+        self.router.moe_shape()
+    }
+
+    /// **The block's bytes as metadata version 8 holds them**, the shard records included (what a
+    /// model snapshot hashes).
+    ///
+    /// # Errors
+    ///
+    /// A shard record whose file name is too long to encode.
+    pub fn to_bytes(&self) -> ExecutionArtifactResult<Vec<u8>> {
+        let mut writer = Writer { bytes: Vec::new() };
+        self.encode(&mut writer)?;
+        Ok(writer.bytes)
+    }
+
+    /// **The fixed part of the block's bytes**: everything before the shard records' count (the
+    /// part the golden `qwen4-exp-stream-v8.bin` pins).
+    #[must_use]
+    pub fn fixed_bytes(&self) -> Vec<u8> {
+        let mut writer = Writer { bytes: Vec::new() };
+        self.encode_fixed(&mut writer);
+        writer.bytes
+    }
+
+    fn encode_fixed(&self, writer: &mut Writer) {
+        self.router.encode(writer);
+        for word in stream_words(&self.stream) {
+            writer.u64(word);
+        }
+        for word in self.unit.words() {
+            writer.u32(word);
+        }
+        writer.u32(self.table.order);
+        writer.u32(self.table.heads_per_order);
+        writer.u64(self.table.base);
+        writer.u32(self.table.divisor);
+        writer.u64(self.table.seed);
+        writer.u32(self.table.parts);
+        writer.u32(self.table.eos);
+        for value in self
+            .table
+            .sizes
+            .iter()
+            .chain(&self.table.offsets)
+            .chain(&self.table.multipliers)
+        {
+            writer.u64(*value);
+        }
+    }
+
+    pub(super) fn encode(&self, writer: &mut Writer) -> ExecutionArtifactResult<()> {
+        self.encode_fixed(writer);
+        writer.u32(
+            u32::try_from(self.shards.len()).map_err(|_| refusal("shard count exceeds limit"))?,
+        );
+        for shard in &self.shards {
+            shard.encode(writer)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode(reader: &mut Reader<'_>) -> ExecutionArtifactResult<Self> {
+        let router = MoeMetadata::decode(reader)?;
+        let mut words = [0_u64; STREAM_WORDS];
+        for word in &mut words {
+            *word = reader.u64()?;
+        }
+        let narrow = |value: u64| {
+            usize::try_from(value).map_err(|_| refusal("a stream word does not fit target"))
+        };
+        let [
+            branches,
+            branch_rank,
+            index_heads,
+            index_kv_heads,
+            index_head_dim,
+            index_budget,
+            index_block,
+            table_layer,
+            table_rows,
+            table_width,
+            table_heads,
+            table_conv_kernel,
+            table_conv_dilation,
+            draft_layers,
+        ] = words;
+        let stream = StreamShape {
+            branches: narrow(branches)?,
+            branch_rank: narrow(branch_rank)?,
+            index_heads: narrow(index_heads)?,
+            index_kv_heads: narrow(index_kv_heads)?,
+            index_head_dim: narrow(index_head_dim)?,
+            index_budget: narrow(index_budget)?,
+            index_block: narrow(index_block)?,
+            table_layer: narrow(table_layer)?,
+            table_rows: narrow(table_rows)?,
+            table_width: narrow(table_width)?,
+            table_heads: narrow(table_heads)?,
+            table_conv_kernel: narrow(table_conv_kernel)?,
+            table_conv_dilation: narrow(table_conv_dilation)?,
+            draft_layers: narrow(draft_layers)?,
+        };
+        let mut unit = [0_u32; UNIT_WORDS];
+        for word in &mut unit {
+            *word = reader.u32()?;
+        }
+        let [
+            unit_bytes,
+            payload_bytes,
+            tile_rows,
+            tile_bytes,
+            gate_up_bytes,
+            down_bytes,
+        ] = unit;
+        let order = reader.u32()?;
+        let heads_per_order = reader.u32()?;
+        let base = reader.u64()?;
+        let divisor = reader.u32()?;
+        let seed = reader.u64()?;
+        let parts = reader.u32()?;
+        let eos = reader.u32()?;
+        // The table's arrays are as long as the stream's heads and the order say; both are bounded
+        // before anything is allocated.
+        if stream.table_heads > 64 || order > 8 {
+            return Err(refusal("the table's head or order count exceeds limit"));
+        }
+        let mut values = |count: usize| -> ExecutionArtifactResult<Vec<u64>> {
+            let mut out = try_vec_with_capacity(count, "table constant allocation failed")?;
+            for _ in 0..count {
+                out.push(reader.u64()?);
+            }
+            Ok(out)
+        };
+        let sizes = values(stream.table_heads)?;
+        let offsets = values(stream.table_heads)?;
+        let multipliers = values(order as usize)?;
+        let count = reader.u32()? as usize;
+        if count > MAX_SHARD_RECORDS || count.saturating_mul(114) > reader.remaining() {
+            return Err(refusal("shard record count is too large"));
+        }
+        let mut shards = try_vec_with_capacity(count, "shard record allocation failed")?;
+        for _ in 0..count {
+            shards.push(StreamTableShard::decode(reader)?);
+        }
+        Ok(Self {
+            router,
+            stream,
+            unit: StreamUnitLayout {
+                unit_bytes,
+                payload_bytes,
+                tile_rows,
+                tile_bytes,
+                gate_up_bytes,
+                down_bytes,
+            },
+            table: StreamTable {
+                order,
+                heads_per_order,
+                base,
+                divisor,
+                seed,
+                parts,
+                eos,
+                sizes,
+                offsets,
+                multipliers,
+            },
+            shards,
+        })
+    }
+
+    /// The block's encoded length.
+    pub(super) fn encoded_len(&self, length: &mut usize) -> ExecutionArtifactResult<()> {
+        checked_add(length, MoeMetadata::encoded_len())?;
+        checked_add(length, STREAM_WORDS * 8 + UNIT_WORDS * 4)?;
+        checked_add(length, 4 + 4 + 8 + 4 + 8 + 4 + 4)?;
+        checked_add(
+            length,
+            (self.table.sizes.len() + self.table.offsets.len() + self.table.multipliers.len())
+                .checked_mul(8)
+                .ok_or_else(|| refusal("table constants length overflow"))?,
+        )?;
+        checked_add(length, 4)?;
+        for shard in &self.shards {
+            checked_add(length, shard.encoded_len()?)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a source is: BF16 kept as stored, a dense MXFP4 matrix, or a tensor of expert units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceFamily {
+    Bf16,
+    DenseMxfp4,
+    Units,
+}
+
+/// The name prefix of layer `ordinal`: `layers.L.` for a main layer, `mtp.layers.0.` for the MTP
+/// layer (the record after the main layers).
+fn layer_prefix(shape: &ModelShape, ordinal: u32) -> String {
+    if (ordinal as usize) < shape.layers {
+        format!("layers.{ordinal}.")
+    } else {
+        format!("mtp.layers.{}.", ordinal as usize - shape.layers)
+    }
+}
+
+/// The suffix (after the layer's prefix) a role names.
+fn role_suffix(role: u32) -> ExecutionArtifactResult<&'static str> {
+    Ok(match role {
+        61 => "attn_hyper_connection.block_inject_weight.weight",
+        62 => "attn_hyper_connection.hc_norm.weight",
+        63 => "attn_hyper_connection.input_mix_weight_down.weight",
+        64 => "attn_hyper_connection.input_mix_weight_up.weight",
+        65 => "mlp_hyper_connection.block_inject_weight.weight",
+        66 => "mlp_hyper_connection.hc_norm.weight",
+        67 => "mlp_hyper_connection.input_mix_weight_down.weight",
+        68 => "mlp_hyper_connection.input_mix_weight_up.weight",
+        EXPERT_UNITS_ROLE => "mlp.expert_units",
+        SHARED_EXPERT_UNIT_ROLE => "mlp.shared_expert_unit",
+        STREAM_ROUTER_ROLE => "mlp.gate.weight",
+        SHARED_EXPERT_GATE_ROLE => "mlp.shared_expert_gate.weight",
+        73 => "linear_attn.in_proj_qkv.weight",
+        74 => "linear_attn.in_proj_z.weight",
+        75 => "linear_attn.out_proj.weight",
+        76 => "linear_attn.in_proj_a.weight",
+        77 => "linear_attn.in_proj_b.weight",
+        78 => "linear_attn.conv1d.weight",
+        79 => "linear_attn.A_log",
+        80 => "linear_attn.dt_bias",
+        81 => "linear_attn.norm.weight",
+        82 => "self_attn.q_proj.weight",
+        83 => "self_attn.k_proj.weight",
+        84 => "self_attn.v_proj.weight",
+        85 => "self_attn.o_proj.weight",
+        86 => "self_attn.q_norm.weight",
+        87 => "self_attn.k_norm.weight",
+        88 => "self_attn.indexer.index_qk_proj.weight",
+        89 => "self_attn.indexer.q_layernorm.weight",
+        90 => "self_attn.indexer.k_layernorm.weight",
+        91 => "ple.key_proj.weight",
+        92 => "ple.value_proj.weight",
+        93 => "ple.conv1d.weight",
+        94 => "ple.norm_conv.weight",
+        95 => "ple.norm_key.weight",
+        96 => "ple.norm_query.weight",
+        _ => return Err(refusal("field role is not admitted under qwen4-exp")),
+    })
+}
+
+/// The number of layer records: the main layers and the drafter's.
+fn layer_records_count(shape: &ModelShape) -> ExecutionArtifactResult<u32> {
+    let stream = shape
+        .stream
+        .as_ref()
+        .ok_or_else(|| refusal("the shape carries no stream block"))?;
+    u32::try_from(shape.layers + stream.draft_layers).map_err(|_| refusal("layers exceed limit"))
+}
+
+/// **The `layer_kind` and roles of layer record `ordinal`**, in ascending role order: both gated
+/// residuals, the mixer's roles (sparse attention on every `full_attention_interval`-th main layer
+/// and on the MTP layer, Gated DeltaNet elsewhere), the routed feed-forward, and the n-gram layer's
+/// roles on the table layer.
+fn layer_roles(shape: &ModelShape, ordinal: u32) -> ExecutionArtifactResult<(u32, Vec<u32>)> {
+    let recurrence = shape
+        .recurrence
+        .as_ref()
+        .ok_or_else(|| refusal("the shape carries no recurrence"))?;
+    let stream = shape
+        .stream
+        .as_ref()
+        .ok_or_else(|| refusal("the shape carries no stream block"))?;
+    let main = (ordinal as usize) < shape.layers;
+    let sparse = !main || recurrence.attends(ordinal as usize);
+    let mut roles = Vec::with_capacity(32);
+    roles.extend(ATTENTION_RESIDUAL_ROLES);
+    roles.extend(FEED_FORWARD_RESIDUAL_ROLES);
+    roles.extend([
+        EXPERT_UNITS_ROLE,
+        SHARED_EXPERT_UNIT_ROLE,
+        STREAM_ROUTER_ROLE,
+        SHARED_EXPERT_GATE_ROLE,
+    ]);
+    if sparse {
+        roles.extend(SPARSE_ATTENTION_ROLES);
+    } else {
+        roles.extend(DELTA_NET_ROLES);
+    }
+    if main && ordinal as usize == stream.table_layer {
+        roles.extend(NGRAM_LAYER_ROLES);
+    }
+    let kind = if sparse {
+        ROUTED_SPARSE_ATTENTION_LAYER
+    } else {
+        ROUTED_RECURRENT_LAYER
+    };
+    Ok((kind, roles))
+}
+
+/// The names of the model's sources outside its layers.
+const GLOBAL_SOURCES: [&str; 12] = [
+    "embed_tokens.weight",
+    "hyper_connection_mixer.hc_norm.weight",
+    "hyper_connection_mixer.input_mix_weight_down.weight",
+    "hyper_connection_mixer.input_mix_weight_up.weight",
+    "lm_head.weight",
+    "mtp.fc_embedding.weight",
+    "mtp.fc_hidden.weight",
+    "mtp.hyper_connection_mixer.hc_norm.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+    "mtp.pre_fc_norm_embedding.weight",
+    "mtp.pre_fc_norm_hidden.weight",
+];
+
+/// **Every source name the shape determines**, in byte order (the order the metadata holds them and
+/// the constructor places them).
+pub fn stream_source_names(shape: &ModelShape) -> ExecutionArtifactResult<Vec<String>> {
+    let records = layer_records_count(shape)?;
+    let mut names = Vec::with_capacity(records as usize * 27 + GLOBAL_SOURCES.len());
+    for ordinal in 0..records {
+        let (_, roles) = layer_roles(shape, ordinal)?;
+        let prefix = layer_prefix(shape, ordinal);
+        for role in roles {
+            names.push(format!("{prefix}{}", role_suffix(role)?));
+        }
+    }
+    names.extend(GLOBAL_SOURCES.iter().map(|name| (*name).to_owned()));
+    names.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    Ok(names)
+}
+
+/// **A source's dimensions (GGUF order, innermost first) and family**, as the shape determines them.
+fn source_dimensions(
+    shape: &ModelShape,
+    name: &str,
+) -> ExecutionArtifactResult<(Vec<u64>, SourceFamily)> {
+    let wide = |value: usize| u64::try_from(value).map_err(|_| refusal("a width exceeds limit"));
+    let recurrence = shape
+        .recurrence
+        .as_ref()
+        .ok_or_else(|| refusal("the shape carries no recurrence"))?;
+    let stream = shape
+        .stream
+        .as_ref()
+        .ok_or_else(|| refusal("the shape carries no stream block"))?;
+    let moe = shape
+        .moe
+        .as_ref()
+        .ok_or_else(|| refusal("the shape carries no routed block"))?;
+    let hidden = wide(shape.hidden)?;
+    let branches = wide(stream.branches)?;
+    let width = hidden
+        .checked_mul(branches)
+        .ok_or_else(|| refusal("the stream width overflows"))?;
+    let rank = wide(stream.branch_rank)?;
+    let vocabulary = wide(shape.vocabulary)?;
+    let unit = StreamUnitLayout::of(hidden, wide(moe.expert_width)?)
+        .ok_or_else(|| refusal("the expert unit has no layout"))?;
+    let state = wide(recurrence.state)?;
+    let key_heads = wide(recurrence.key_heads)?;
+    let value_heads = wide(recurrence.value_heads)?;
+    let qkv = (2 * key_heads + value_heads)
+        .checked_mul(state)
+        .ok_or_else(|| refusal("the recurrence width overflows"))?;
+    let values = value_heads
+        .checked_mul(state)
+        .ok_or_else(|| refusal("the recurrence width overflows"))?;
+    let head_dim = wide(shape.head_dim)?;
+    let query = wide(shape.query_heads)?
+        .checked_mul(head_dim)
+        .ok_or_else(|| refusal("the query width overflows"))?;
+    let kv = wide(shape.kv_elements)?;
+    let index_dim = wide(stream.index_head_dim)?;
+    let index = wide(stream.index_heads + stream.index_kv_heads)?
+        .checked_mul(index_dim)
+        .ok_or_else(|| refusal("the indexer width overflows"))?;
+    let table_input = wide(stream.table_width)?
+        .checked_mul(wide(stream.table_heads)?)
+        .ok_or_else(|| refusal("the table width overflows"))?;
+    type Dimensions = ExecutionArtifactResult<(Vec<u64>, SourceFamily)>;
+    let bf16 = |dimensions: Vec<u64>| -> Dimensions { Ok((dimensions, SourceFamily::Bf16)) };
+    let mxfp4 = |inputs: u64, outputs: u64| -> Dimensions {
+        Ok((vec![inputs, outputs], SourceFamily::DenseMxfp4))
+    };
+    let mixer = |suffix: &str| -> Option<Dimensions> {
+        Some(match suffix {
+            "hc_norm.weight" => bf16(vec![width]),
+            "input_mix_weight_down.weight" => bf16(vec![width, rank]),
+            "input_mix_weight_up.weight" => bf16(vec![rank, width]),
+            _ => return None,
+        })
+    };
+    if let Some(suffix) = name
+        .strip_prefix("hyper_connection_mixer.")
+        .or_else(|| name.strip_prefix("mtp.hyper_connection_mixer."))
+    {
+        return mixer(suffix).unwrap_or_else(|| Err(refusal("a qwen4-exp source is unknown")));
+    }
+    match name {
+        "embed_tokens.weight" | "lm_head.weight" => return bf16(vec![hidden, vocabulary]),
+        "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight" => return bf16(vec![hidden, hidden]),
+        "mtp.pre_fc_norm_embedding.weight" => return bf16(vec![hidden]),
+        "mtp.pre_fc_norm_hidden.weight" => return bf16(vec![width]),
+        _ => {}
+    }
+    let records = layer_records_count(shape)?;
+    let role = (0..records)
+        .find_map(|ordinal| {
+            let suffix = name.strip_prefix(&layer_prefix(shape, ordinal))?;
+            let (_, roles) = layer_roles(shape, ordinal).ok()?;
+            roles
+                .into_iter()
+                .find(|role| role_suffix(*role).is_ok_and(|candidate| candidate == suffix))
+        })
+        .ok_or_else(|| refusal("a qwen4-exp source name is not canonical"))?;
+    match role {
+        61 | 65 => bf16(vec![width, branches]),
+        62 | 66 => bf16(vec![width]),
+        63 | 67 => bf16(vec![width, rank]),
+        64 | 68 => bf16(vec![rank, width]),
+        EXPERT_UNITS_ROLE => Ok((
+            vec![u64::from(unit.unit_bytes), wide(moe.expert_count)?],
+            SourceFamily::Units,
+        )),
+        SHARED_EXPERT_UNIT_ROLE => Ok((
+            vec![u64::from(unit.unit_bytes), wide(moe.shared_experts)?],
+            SourceFamily::Units,
+        )),
+        STREAM_ROUTER_ROLE => bf16(vec![hidden, wide(moe.expert_count)?]),
+        SHARED_EXPERT_GATE_ROLE => bf16(vec![hidden, 1]),
+        73 => mxfp4(hidden, qkv),
+        74 => mxfp4(hidden, values),
+        75 => mxfp4(values, hidden),
+        76 | 77 => bf16(vec![hidden, value_heads]),
+        78 => bf16(vec![wide(recurrence.conv_kernel)?, 1, qkv]),
+        79 | 80 => bf16(vec![value_heads]),
+        81 => bf16(vec![state]),
+        // The query projection is gated: the query and its gate, `2 · query` rows.
+        82 => mxfp4(hidden, 2 * query),
+        83 | 84 => mxfp4(hidden, kv),
+        85 => mxfp4(query, hidden),
+        86 | 87 => bf16(vec![head_dim]),
+        88 => bf16(vec![hidden, index]),
+        89 | 90 => bf16(vec![index_dim]),
+        91 => bf16(vec![table_input, width]),
+        92 => bf16(vec![table_input, hidden]),
+        93 => bf16(vec![wide(stream.table_conv_kernel)?, 1, width]),
+        94..=96 => bf16(vec![width]),
+        _ => Err(refusal("field role is not admitted under qwen4-exp")),
+    }
+}
+
+/// **Where a source lands, and its bytes in the file**: the expected record of one source, with
+/// `destination_offset` left to the constructor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Placement {
+    source_encoding: u32,
+    source_length: u64,
+    rows: u32,
+    columns: u32,
+    groups: u32,
+    group_shift: u32,
+    block_bytes: u32,
+    length: u64,
+    destination_encoding: u32,
+}
+
+/// **The placement rule of each family** (ADR-0016 amendment of 2026-11-12): a BF16 tensor `[c,
+/// r…]` is `r…` rows of `c` values as stored; a dense MXFP4 matrix `[in, out]` is ggml's `out · in /
+/// 32` blocks re-laid into `out / 16` row groups of `in / 32` tiles; a unit tensor `[unit bytes,
+/// units]` is that many units of the layout, each of `(2I + H) / 16` row groups.
+fn placement(
+    shape: &ModelShape,
+    dimensions: &[u64],
+    family: SourceFamily,
+) -> ExecutionArtifactResult<Placement> {
+    let narrow =
+        |value: u64| u32::try_from(value).map_err(|_| refusal("a dimension exceeds limit"));
+    let product = dimensions
+        .iter()
+        .try_fold(1_u64, |product, dimension| product.checked_mul(*dimension))
+        .filter(|product| *product > 0)
+        .ok_or_else(|| refusal("a qwen4-exp tensor has no elements or overflows"))?;
+    match (family, dimensions) {
+        (SourceFamily::Bf16, [columns, ..]) => {
+            let length = product
+                .checked_mul(2)
+                .ok_or_else(|| refusal("a tensor's length overflows"))?;
+            Ok(Placement {
+                source_encoding: STREAM_BF16_ENCODING,
+                source_length: length,
+                rows: narrow(product / columns)?,
+                columns: narrow(*columns)?,
+                groups: 0,
+                group_shift: 0,
+                block_bytes: 2,
+                length,
+                destination_encoding: STREAM_BF16_ENCODING,
+            })
+        }
+        (SourceFamily::DenseMxfp4, [columns, rows]) => {
+            if !columns.is_multiple_of(TILE_BLOCK_ELEMENTS) || !rows.is_multiple_of(TILE_ROW_GROUP)
+            {
+                return Err(refusal(
+                    "a dense MXFP4 matrix is not whole blocks of whole tiles",
+                ));
+            }
+            let length = (product / TILE_BLOCK_ELEMENTS)
+                .checked_mul(MX_ROW_BLOCK_BYTES)
+                .ok_or_else(|| refusal("a tensor's length overflows"))?;
+            Ok(Placement {
+                source_encoding: MXFP4_SOURCE,
+                source_length: length,
+                rows: narrow(*rows)?,
+                columns: narrow(*columns)?,
+                groups: narrow(rows / TILE_ROW_GROUP)?,
+                group_shift: 4,
+                block_bytes: MX_ROW_BLOCK_BYTES as u32,
+                length,
+                destination_encoding: MXFP4_RESIDENT,
+            })
+        }
+        (SourceFamily::Units, [unit_bytes, units]) => {
+            let moe = shape
+                .moe
+                .as_ref()
+                .ok_or_else(|| refusal("the shape carries no routed block"))?;
+            let layout = StreamUnitLayout::of(shape.hidden as u64, moe.expert_width as u64)
+                .filter(|layout| u64::from(layout.unit_bytes) == *unit_bytes)
+                .ok_or_else(|| refusal("a unit tensor's unit is not the layout's"))?;
+            Ok(Placement {
+                source_encoding: STREAM_UNIT_SOURCE,
+                source_length: product,
+                rows: narrow(*units)?,
+                columns: narrow(*unit_bytes)?,
+                groups: narrow(layout.row_groups(shape.hidden as u64, moe.expert_width as u64))?,
+                group_shift: 4,
+                block_bytes: MX_ROW_BLOCK_BYTES as u32,
+                length: product,
+                destination_encoding: MXFP4_RESIDENT,
+            })
+        }
+        _ => Err(refusal("a qwen4-exp tensor has the wrong rank")),
+    }
+}
+
+/// **The expected destination offset of every source** (in `sources` order, which is the
+/// constructor's) and the layout: each source at the weights cursor rounded up to 4 KiB; the
+/// constants span holds only the metadata, at its offset zero.
+fn constructor_offsets(
+    sources: &[ResidentMetadataSource],
+) -> ExecutionArtifactResult<(Vec<u64>, ConstructorLayout)> {
+    let mut offsets = Vec::with_capacity(sources.len());
+    let mut cursor = 0_u64;
+    for source in sources {
+        offsets.push(cursor);
+        cursor = align_up(
+            cursor
+                .checked_add(source.destination_length)
+                .ok_or_else(|| refusal("weight cursor overflow"))?,
+            STREAM_WEIGHT_ALIGNMENT,
+        )?;
+    }
+    Ok((
+        offsets,
+        ConstructorLayout {
+            weight_length: cursor,
+            metadata_offset: 0,
+        },
+    ))
+}
+
+fn index_of(sources: &[ResidentMetadataSource], name: &str) -> ExecutionArtifactResult<u32> {
+    sources
+        .binary_search_by(|source| source.name.as_bytes().cmp(name.as_bytes()))
+        .map_err(|_| refusal("a qwen4-exp source is missing"))
+        .and_then(|index| u32::try_from(index).map_err(|_| refusal("source index")))
+}
+
+/// **The layer records**: one a main layer and one the MTP layer, each naming its sources by role
+/// in ascending role order as planes (every source of this profile is in the weights span, so no
+/// record names a constant).
+fn layer_records(
+    shape: &ModelShape,
+    sources: &[ResidentMetadataSource],
+) -> ExecutionArtifactResult<Vec<ResidentLayerMetadata>> {
+    let records = layer_records_count(shape)?;
+    let mut layers = Vec::with_capacity(records as usize);
+    for ordinal in 0..records {
+        let (layer_kind, roles) = layer_roles(shape, ordinal)?;
+        let prefix = layer_prefix(shape, ordinal);
+        let mut planes = Vec::with_capacity(roles.len());
+        for role in roles {
+            planes.push(ResidentPlaneReference {
+                field_role: role,
+                source_index: index_of(sources, &format!("{prefix}{}", role_suffix(role)?))?,
+            });
+        }
+        layers.push(ResidentLayerMetadata {
+            layer_ordinal: ordinal,
+            layer_kind,
+            planes,
+            norms: Vec::new(),
+        });
+    }
+    Ok(layers)
+}
+
+/// The two regions of a decoder: prefill and decode, each holding the recurrent state and the
+/// cache of every layer record (state role 3, the hybrids').
+fn regions(shape: &ModelShape) -> ExecutionArtifactResult<Vec<ResidentRegionMetadata>> {
+    let layers = layer_records_count(shape)?;
+    Ok((0..2)
+        .map(|ordinal| ResidentRegionMetadata {
+            region_ordinal: ordinal,
+            region_kind: ordinal,
+            state_role: 3,
+            layer_start: 0,
+            layer_count: layers,
+        })
+        .collect())
+}
+
+/// Whether the context's binding schema is the routed-stream one, hash included.
+fn names_stream_binding(binding: &super::BindingSchemaExpectation) -> bool {
+    binding.id == STREAM_BINDING_SCHEMA_ID
+        && binding.version == STREAM_BINDING_SCHEMA_VERSION
+        && binding.hash.domain().name() == "binding-schema"
+        && binding.hash.domain().version() == 1
+        && *binding.hash.digest() == STREAM_BINDING_SCHEMA_DIGEST
+}
+
+/// **The rows the profile body carries**, by destination code then source code (ADR-0016
+/// amendment of 2026-11-12): BF16 as stored; the expert unit (`quark-unit/1` → `mxfp4-unit-r16`);
+/// ggml's MXFP4 blocks re-laid into the same tile.
+#[must_use]
+pub fn stream_format_recipes() -> Vec<ResidentFormatRecipe> {
+    let tile = |source_encoding: u32| ResidentFormatRecipe {
+        source_encoding,
+        destination_encoding: MXFP4_RESIDENT,
+        block_elements: TILE_BLOCK_ELEMENTS as u32,
+        block_bytes: MX_ROW_BLOCK_BYTES as u32,
+        interleave_rows: TILE_ROW_GROUP as u32,
+        row_padding_multiple: TILE_ROW_GROUP as u32,
+        scale_prefix_bytes: 0,
+        value_bytes: 16,
+        padding_byte: 0,
+        group_shift: 4,
+    };
+    vec![
+        ResidentFormatRecipe {
+            source_encoding: STREAM_BF16_ENCODING,
+            destination_encoding: STREAM_BF16_ENCODING,
+            block_elements: 1,
+            block_bytes: 2,
+            interleave_rows: 1,
+            row_padding_multiple: 1,
+            scale_prefix_bytes: 0,
+            value_bytes: 2,
+            padding_byte: 0,
+            group_shift: 0,
+        },
+        tile(STREAM_UNIT_SOURCE),
+        tile(MXFP4_SOURCE),
+    ]
+}
+
+/// **Holds a routed-stream metadata section to the amendment** and answers the constructor layout.
+pub(super) fn validate_structure(
+    metadata: &ResidentMetadata,
+    context: &ResidentMetadataContext<'_>,
+    formats: &[ResidentFormatRecipe],
+) -> ExecutionArtifactResult<ConstructorLayout> {
+    let block = metadata
+        .routed_stream
+        .as_ref()
+        .ok_or_else(|| refusal("a qwen4-exp manifest carries the stream block"))?;
+    block.admit()?;
+    let shape = &metadata.shape;
+    if metadata.metadata_version != 8
+        || metadata.speech.is_some()
+        || metadata.voice.is_some()
+        || metadata.vision.is_some()
+        || metadata.audio.is_some()
+        || metadata.moe.is_some()
+        || !metadata.attention_kinds.is_empty()
+        || metadata.embedding_scale_bits != 1.0_f32.to_bits()
+        || metadata.per_layer_input != 0
+        || metadata.architecture_name != STREAM_ARCHITECTURE
+        || metadata.schedule_class != STREAM_SCHEDULE_CLASS
+        || formats != stream_format_recipes().as_slice()
+        || shape.moe != Some(block.moe_shape())
+        || shape.stream != Some(block.stream)
+        || *shape != flash_next_shape()
+        || shape.layers + block.stream.draft_layers > MAX_RESIDENT_LAYER_RECORDS
+    {
+        return Err(refusal("the qwen4-exp metadata header is not canonical"));
+    }
+    if !names_stream_binding(context.expected_binding_schema) {
+        return Err(refusal(
+            "a qwen4-exp manifest is bound to the decode-routed-stream binding schema",
+        ));
+    }
+    if metadata.model_snapshot_hash != *context.expected_model_snapshot
+        || context.manifest.is_some_and(|manifest| {
+            manifest.profile != context.profile.descriptor()
+                || manifest.schedule_class != STREAM_SCHEDULE_CLASS
+        })
+    {
+        return Err(refusal("resident metadata identity is inconsistent"));
+    }
+    let names = stream_source_names(shape)?;
+    if metadata.sources.len() != names.len() || metadata.sources.len() > MAX_SOURCES {
+        return Err(refusal(
+            "the qwen4-exp source count does not match its shape",
+        ));
+    }
+    let (offsets, layout) = constructor_offsets(&metadata.sources)?;
+    let mut ranges = Vec::with_capacity(names.len());
+    for ((source, name), offset) in metadata.sources.iter().zip(&names).zip(offsets) {
+        if &source.name != name {
+            return Err(refusal("the qwen4-exp source name set is not canonical"));
+        }
+        let end = source
+            .source_byte_offset
+            .checked_add(source.source_byte_length)
+            .filter(|end| *end <= context.admitted_source.length)
+            .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
+        if source.source_artifact_hash != context.admitted_source.identity
+            || source.source_content_hash.domain().name() != "tentaforge-model-source"
+            || source.source_content_hash.domain().version() != 1
+            || is_zero(source.source_content_hash.digest())
+        {
+            return Err(refusal("source identity or bounds are invalid"));
+        }
+        let (dimensions, family) = source_dimensions(shape, name)?;
+        let expected = placement(shape, &dimensions, family)?;
+        if source.source_dimensions != dimensions
+            || source.source_encoding != expected.source_encoding
+            || source.source_byte_length != expected.source_length
+            || source.destination_encoding != expected.destination_encoding
+            || source.destination_span != WEIGHTS_SPAN_KIND
+            || source.destination_rows != expected.rows
+            || source.destination_columns != expected.columns
+            || source.destination_groups != expected.groups
+            || source.destination_group_shift != expected.group_shift
+            || source.destination_row_padding != 0
+            || source.destination_block_bytes != expected.block_bytes
+            || source.destination_alignment != STREAM_WEIGHT_ALIGNMENT
+            || source.destination_length != expected.length
+            || source.destination_offset != offset
+        {
+            return Err(refusal(
+                "the qwen4-exp source encoding or layout is invalid",
+            ));
+        }
+        ranges.push((source.source_byte_offset, end));
+    }
+    ranges.sort_unstable_by_key(|(offset, _)| *offset);
+    if ranges
+        .windows(2)
+        .any(|pair| matches!(pair, [left, right] if left.1 > right.0))
+    {
+        return Err(refusal("source ranges overlap"));
+    }
+    if metadata.layers != layer_records(shape, &metadata.sources)? {
+        return Err(refusal("the qwen4-exp layer records are not canonical"));
+    }
+    if metadata.head_source_index != index_of(&metadata.sources, "lm_head.weight")?
+        || metadata.output_norm_source_index
+            != index_of(&metadata.sources, "hyper_connection_mixer.hc_norm.weight")?
+        || metadata.embedding_source_index != index_of(&metadata.sources, "embed_tokens.weight")?
+        || metadata.regions != regions(shape)?
+    {
+        return Err(refusal("the qwen4-exp associations are not canonical"));
+    }
+    Ok(layout)
+}
+
+/// **One tensor as the file holds it**: its name, where its payload is, its dimensions (GGUF order)
+/// and source encoding, and the `tentaforge-model-source`/1 hash of its payload bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamSourceSpan {
+    pub name: String,
+    pub offset: u64,
+    pub length: u64,
+    pub dimensions: Vec<u64>,
+    pub encoding: u32,
+    pub content_hash: ContentHash,
+}
+
+/// **The resident metadata of a routed-stream file**: every tensor of `spans` held to the names,
+/// dimensions and encodings the shape determines, placed in constructor order. The result still
+/// passes through [`ResidentMetadata::encode`], which checks every rule again.
+pub fn stream_resident_metadata(
+    block: StreamMetadata,
+    shape: ModelShape,
+    model_snapshot_hash: ContentHash,
+    source_artifact_hash: &ContentHash,
+    spans: &[StreamSourceSpan],
+) -> ExecutionArtifactResult<ResidentMetadata> {
+    block.admit()?;
+    if shape != flash_next_shape()
+        || shape.moe != Some(block.moe_shape())
+        || shape.stream != Some(block.stream)
+    {
+        return Err(refusal("the shape is not one qwen4-exp admits"));
+    }
+    let names = stream_source_names(&shape)?;
+    if spans.len() != names.len() {
+        return Err(refusal(
+            "the file's tensors are not the set the qwen4-exp shape names",
+        ));
+    }
+    let mut sources = Vec::with_capacity(names.len());
+    for name in &names {
+        let span = spans
+            .iter()
+            .find(|span| &span.name == name)
+            .ok_or_else(|| refusal("the file lacks a tensor the qwen4-exp shape names"))?;
+        let (dimensions, family) = source_dimensions(&shape, name)?;
+        if span.dimensions != dimensions {
+            return Err(refusal("a qwen4-exp tensor is not the shape's dimensions"));
+        }
+        let placed = placement(&shape, &dimensions, family)?;
+        if span.encoding != placed.source_encoding || span.length != placed.source_length {
+            return Err(refusal(
+                "a qwen4-exp tensor's encoding or payload is not its family's",
+            ));
+        }
+        sources.push(ResidentMetadataSource {
+            name: name.clone(),
+            source_artifact_hash: source_artifact_hash.clone(),
+            source_byte_offset: span.offset,
+            source_byte_length: span.length,
+            source_dimensions: dimensions,
+            source_encoding: span.encoding,
+            source_content_hash: span.content_hash.clone(),
+            destination_span: WEIGHTS_SPAN_KIND,
+            destination_offset: 0,
+            destination_length: placed.length,
+            destination_rows: placed.rows,
+            destination_columns: placed.columns,
+            destination_groups: placed.groups,
+            destination_encoding: placed.destination_encoding,
+            destination_group_shift: placed.group_shift,
+            destination_row_padding: 0,
+            destination_block_bytes: placed.block_bytes,
+            destination_alignment: STREAM_WEIGHT_ALIGNMENT,
+        });
+    }
+    let (offsets, _) = constructor_offsets(&sources)?;
+    for (source, offset) in sources.iter_mut().zip(offsets) {
+        source.destination_offset = offset;
+    }
+    let layers = layer_records(&shape, &sources)?;
+    Ok(ResidentMetadata {
+        metadata_version: 8,
+        model_snapshot_hash,
+        architecture_name: STREAM_ARCHITECTURE.to_owned(),
+        shape,
+        attention_kinds: Vec::new(),
+        embedding_scale_bits: 1.0_f32.to_bits(),
+        per_layer_input: 0,
+        speech: None,
+        voice: None,
+        vision: None,
+        audio: None,
+        moe: None,
+        routed_stream: Some(block),
+        head_source_index: index_of(&sources, "lm_head.weight")?,
+        output_norm_source_index: index_of(&sources, "hyper_connection_mixer.hc_norm.weight")?,
+        embedding_source_index: index_of(&sources, "embed_tokens.weight")?,
+        sources,
+        layers,
+        schedule_class: STREAM_SCHEDULE_CLASS,
+        regions: regions(&shape)?,
+    })
+}
+
+/// **The weights arena's length** for metadata [`stream_resident_metadata`] laid out (the
+/// metadata section is at offset zero of the constants span).
+pub fn stream_layout(metadata: &ResidentMetadata) -> ExecutionArtifactResult<u64> {
+    Ok(constructor_offsets(&metadata.sources)?.1.weight_length)
+}
+
+/// **The finalized manifest of routed-stream metadata**: the two spans, one tensor a source
+/// (`leaves` in source order, each the `TREE_CHUNK_BYTES` leaves of the source's **resident** bytes,
+/// the expert units and dense MXFP4 matrices re-laid), the metadata section, and the two decoder
+/// regions, under the `decode-routed-stream` binding schema and schedule class 5.
+pub fn stream_manifest(
+    metadata: &ResidentMetadata,
+    metadata_bytes: &[u8],
+    profile: &crate::ResidentProfile,
+    binding: &super::BindingSchemaExpectation,
+    leaves: Vec<Vec<crate::ChunkDigest>>,
+) -> ExecutionArtifactResult<crate::ExecutionManifest> {
+    use crate::{ManifestTensorDescriptor, RegionDescriptor, SectionDescriptor, SpanDescriptor};
+    use sha2::{Digest, Sha256};
+    use tenta_core_types::SchemaId;
+    let derived = |name: &str, version: u32| -> ExecutionArtifactResult<ContentHash> {
+        Ok(ContentHash::new(
+            SchemaId::new(name, version).map_err(|_| refusal("a manifest schema is invalid"))?,
+            [0; 32],
+        ))
+    };
+    if !names_stream_binding(binding) {
+        return Err(refusal(
+            "a qwen4-exp manifest is bound to the decode-routed-stream binding schema",
+        ));
+    }
+    let weight_length = stream_layout(metadata)?;
+    if leaves.len() != metadata.sources.len() {
+        return Err(refusal("a source has no destination leaves"));
+    }
+    let metadata_length =
+        u64::try_from(metadata_bytes.len()).map_err(|_| refusal("metadata length"))?;
+    let spans = vec![
+        SpanDescriptor {
+            ordinal: 0,
+            kind: WEIGHTS_SPAN_KIND,
+            arena_offset: 0,
+            length: weight_length,
+            alignment: STREAM_WEIGHT_ALIGNMENT,
+            hash: derived("tentaforge-model-span", 2)?,
+        },
+        SpanDescriptor {
+            ordinal: 1,
+            kind: CONSTANTS_SPAN_KIND,
+            arena_offset: align_up(weight_length, 256)?,
+            length: metadata_length,
+            alignment: 256,
+            hash: derived("tentaforge-model-span", 2)?,
+        },
+    ];
+    let mut tensors = Vec::with_capacity(metadata.sources.len());
+    for (source, chunks) in metadata.sources.iter().zip(leaves) {
+        tensors.push(ManifestTensorDescriptor {
+            role: 0,
+            name: source.name.clone(),
+            dimensions: source.source_dimensions.clone(),
+            encoding: source.destination_encoding,
+            span: source.destination_span,
+            offset: source.destination_offset,
+            length: source.destination_length,
+            alignment: source.destination_alignment,
+            chunks,
+            hash: derived("tentaforge-model-tensor", 2)?,
+            provenance: "gguf".to_owned(),
+        });
+    }
+    let metadata_hash = ContentHash::new(
+        SchemaId::new("tentaforge-model-section", 1)
+            .map_err(|_| refusal("metadata section schema is invalid"))?,
+        Sha256::digest(metadata_bytes).into(),
+    );
+    let regions = (0..2)
+        .map(|ordinal| RegionDescriptor {
+            ordinal,
+            kind: ordinal,
+            section_start: 0,
+            section_count: 1,
+            state_role: 3,
+            hash: metadata.model_snapshot_hash.clone(),
+        })
+        .collect();
+    crate::ExecutionManifest {
+        profile: profile.descriptor(),
+        model_snapshot_hash: metadata.model_snapshot_hash.clone(),
+        binding_schema_id: binding.id.clone(),
+        binding_schema_version: binding.version,
+        binding_schema_hash: binding.hash.clone(),
+        schedule_class: STREAM_SCHEDULE_CLASS,
+        schedule_hash: metadata_hash.clone(),
+        spans,
+        tensors,
+        sections: vec![SectionDescriptor {
+            kind: super::METADATA_SECTION_KIND,
+            span: 1,
+            offset: 0,
+            length: metadata_length,
+            alignment: 8,
+            hash: metadata_hash,
+        }],
+        regions,
+    }
+    .with_derived_hashes()
+}
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod tests;

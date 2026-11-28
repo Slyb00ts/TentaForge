@@ -1,0 +1,955 @@
+// =============================================================================
+// File: pass_attention.rs
+// Description: The attention of one layer of a pass over a paged key/value pool, streamed or resident: every row's
+//              one-row decode attention of its own length, a prompt pass's rows in tiles that share their keys and
+//              values where the decode attention keeps its base split, and, where a seat's blocks past the card are
+//              staged in a ring, the three spans of its splits (the resident span over the layer's own pool, the ring
+//              span over the ring, the resident tail) and the parts of a span past the ring, combined once. Its
+//              inputs are device types only.
+// Example: PassAttention { stream, fd, .. }.pass(k_pool, v_pool, ring)?;
+// =============================================================================
+
+use super::{EngineError, FlashDecode, R, f, kv_stream, rows_of, write_target};
+use crate::driver::{Arg, DeviceBuffer, Function, Stream};
+use crate::emitter::kernels::{
+    attention, kv_e4m3, paged_flash, paged_flash_decode, paged_flash_split,
+};
+use crate::kernel::Target;
+use std::cell::Cell;
+
+/// **No tier below the pools** (`paged_flash_decode`'s `tier_k`, `tier_v`, `tier_from`): every table entry is read over
+/// the launch's own pools.
+const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
+
+/// **What a layer's pass attention reads and writes**: the queries, the pool table and its width, the rows' lengths, the
+/// split records' workspace and the output rows, the heads and widths, the pass's rows (`m`, `tokens_per` a seat, the
+/// pass's first positions) and the decode grid. `gate` is the hybrid's gated combine (its gated output and its gate
+/// rows), `prompt_tiles` whether a prompt pass's rows take the tile kernel (a pass of more than one row a seat that no
+/// verify or runs plan writes), `quantized` the output product's quantised rows (codes, block scales, block sums) that
+/// the combine of an ungated pass with no tiles and no ring writes in place of the output, where the kernels hold that
+/// combine. The cuts and the summation order follow the rows' own lengths, the pass's first
+/// positions, the ring's spans and the engine's own constants: the card's `target` (its split rule), the decode plan in
+/// `fd`, the workspace `work` and the decode grid. A caller fills those from the engine and the card, never from the
+/// batch.
+#[derive(Clone, Copy)]
+pub(crate) struct PassAttention<'a> {
+    pub(crate) stream: &'a Stream,
+    pub(crate) fd: &'a FlashDecode,
+    pub(crate) target: Target,
+    pub(crate) q: &'a DeviceBuffer,
+    pub(crate) table: &'a DeviceBuffer,
+    pub(crate) table_blocks: u32,
+    pub(crate) lens: &'a DeviceBuffer,
+    pub(crate) work: &'a DeviceBuffer,
+    pub(crate) out: &'a DeviceBuffer,
+    pub(crate) gate: Option<(&'a DeviceBuffer, &'a DeviceBuffer)>,
+    pub(crate) q_heads: u32,
+    pub(crate) kv_heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) m: u32,
+    pub(crate) tokens_per: u32,
+    pub(crate) pass_firsts: &'a [u32],
+    pub(crate) decode_grid: &'a Cell<u32>,
+    pub(crate) launched_grid: &'a Cell<u32>,
+    pub(crate) prompt_tiles: bool,
+    pub(crate) quantized: Option<(&'a DeviceBuffer, &'a DeviceBuffer, &'a DeviceBuffer)>,
+}
+
+impl PassAttention<'_> {
+    /// **The one-row tensor-core attention of rows `[rows_from, rows_to)`**: rows in launches of at most `plan.rows`, the
+    /// workspace reused in stream order, over an f16 or an E4M3 pool; a streamed row's splits in the spans of `ring`.
+    ///
+    /// `fused`: the combine writes the quantised rows (`quantized`) in place of the output, an ungated pass's only.
+    ///
+    /// # Errors
+    /// A launch the kernels refuse, or rows past the records a seat past the ring keeps.
+    pub(crate) fn decode_rows(
+        &self,
+        k_pool: &DeviceBuffer,
+        v_pool: &DeviceBuffer,
+        (rows_from, rows_to): (u32, u32),
+        ring: Option<&kv_stream::LayerRing<'_>>,
+        fused: bool,
+    ) -> R<()> {
+        let PassAttention {
+            stream,
+            fd,
+            q: qrow,
+            table: table_d,
+            table_blocks: max_blocks,
+            lens: len_d,
+            work: flash_work,
+            out: attn_out,
+            gate,
+            q_heads,
+            kv_heads,
+            head_dim,
+            decode_grid,
+            launched_grid,
+            ..
+        } = *self;
+        let gated = gate.is_some();
+        // an ungated pass reads no gate rows and writes no gated output
+        let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
+        // the rows in launches of at most `plan.rows`, the workspace reused in stream order
+        let (plan, mut first) = (fd.plan, rows_from);
+        let width = (q_heads * head_dim) as usize;
+        while first < rows_to {
+            let count = (rows_to - first).min(plan.rows);
+            let (first_row, rows) = (first as usize, count as usize);
+            let v_len = rows_of(&len_d, 1, first_row, rows)?;
+            let v_out = rows_of(
+                if gated { &attn_gated } else { &attn_out },
+                width,
+                first_row,
+                rows,
+            )?;
+            let v_gate = rows_of(&qgate, width, first_row, rows)?;
+            let grid = match decode_grid.get() {
+                0 => plan.splits,
+                grid => grid,
+            };
+            launched_grid.set(grid);
+            let record_floats =
+                (q_heads * plan.splits * paged_flash_split::split_record_floats(head_dim)) as usize;
+            // the records of rows `[from, from + count)`: the chunk's of the one workspace, or (a part of a
+            // seat past the ring) the rows' own, kept from part to part
+            let held = ring.filter(|ring| ring.part.is_some());
+            let work_of = |from: usize, count: usize| match held {
+                Some(ring) => {
+                    let first = from - ring.rows.0 as usize;
+                    if (first + count) * record_floats > ring.records_floats {
+                        return Err(EngineError(format!(
+                            "decode rows to {} of {record_floats} floats past the records a seat past \
+                             the ring keeps ({} floats)",
+                            first + count,
+                            ring.records_floats
+                        )));
+                    }
+                    rows_of(ring.records, record_floats, first, count)
+                }
+                None => rows_of(&flash_work, record_floats, from - first_row, count),
+            };
+            // one launch over the rows' splits, or (a streamed step) for each run of rows whose ring
+            // spans start at the same split, two spans of them: the first splits over the layer's own
+            // pool and the rest over the ring, each from its own first split, every record in its row's
+            // slots of the one workspace
+            let span = |(keys, values, (tier_k, tier_v, tier_from)): (
+                Arg<'_>,
+                Arg<'_>,
+                (u64, u64, u32),
+            ),
+                        (table, table_blocks): (&DeviceBuffer, u32),
+                        (from, count): (usize, usize),
+                        first_split: u32,
+                        splits: u32|
+             -> R<()> {
+                let fc = paged_flash_decode::paged_flash_decode_launch_config(
+                    count as u32,
+                    kv_heads,
+                    grid,
+                )
+                .ok_or("flash decode launch")?;
+                let mut grid = fc.grid;
+                grid[2] = splits;
+                fd.decode.launch(
+                    grid,
+                    fc.block,
+                    0,
+                    &[
+                        Arg::View(&rows_of(&qrow, width, from, count)?),
+                        keys,
+                        values,
+                        Arg::View(&rows_of(table, table_blocks as usize, from, count)?),
+                        Arg::View(&rows_of(&len_d, 1, from, count)?),
+                        Arg::View(&work_of(from, count)?),
+                        Arg::U32(q_heads),
+                        Arg::U32(kv_heads),
+                        Arg::U32(table_blocks),
+                        Arg::U32(1),
+                        Arg::U32(plan.splits),
+                        Arg::U32(plan.split),
+                        Arg::U32(first_split),
+                        f(1.0 / (head_dim as f32).sqrt()),
+                        Arg::U64(tier_k),
+                        Arg::U64(tier_v),
+                        Arg::U32(tier_from),
+                    ],
+                    Some(stream),
+                )?;
+                Ok(())
+            };
+            match ring {
+                Some(ring) => {
+                    // the pools, with the tier's bases where the step reads in place: a launch over the pool table
+                    // then reads a tier id over the mapping (`kv_stream::InPlaceSpan`)
+                    let pools = || {
+                        (
+                            Arg::Ptr(k_pool),
+                            Arg::Ptr(v_pool),
+                            ring.in_place.map_or(NO_TIER, |reads| {
+                                (reads.keys, reads.values, reads.tier_from)
+                            }),
+                        )
+                    };
+                    let firsts = &ring.decode_first_split[first_row..first_row + rows];
+                    let splits_of = &ring.row_split[first_row..first_row + rows];
+                    let tails = (first_row..first_row + rows)
+                        .zip(splits_of)
+                        .map(|(row, split)| ring.tail_first_split(row, *split, grid))
+                        .collect::<R<Vec<u32>>>()?;
+                    // a row's parts read in place, in splits (none for a row that reads nothing in place)
+                    let in_place_splits = (first_row..first_row + rows)
+                        .zip(splits_of)
+                        .map(|(row, split)| {
+                            let split = (*split).max(1);
+                            ring.in_place
+                                .and_then(|reads| reads.parts.get(row))
+                                .map_or_else(Vec::new, |parts| {
+                                    parts
+                                        .iter()
+                                        .map(|(from, end)| {
+                                            ((from / split).min(grid), (end / split).min(grid))
+                                        })
+                                        .collect::<Vec<(u32, u32)>>()
+                                })
+                        })
+                        .collect::<Vec<Vec<(u32, u32)>>>();
+                    let mut at = 0;
+                    while at < rows {
+                        let (zr, split, tail) = (firsts[at], splits_of[at], tails[at]);
+                        let in_place_parts = &in_place_splits[at];
+                        let run = (at..rows)
+                            .take_while(|r| {
+                                firsts[*r] == zr
+                                    && splits_of[*r] == split
+                                    && tails[*r] == tail
+                                    && in_place_splits[*r] == *in_place_parts
+                            })
+                            .count();
+                        let resident = zr.min(grid);
+                        let rows_run = (first_row + at, run);
+                        // a part of a span past the ring attends its own splits, the first the resident
+                        // span too, the last (or the one round of the whole span) the resident tail
+                        let (resident, ring_splits, tail) = match ring.part {
+                            None => (resident, resident..tail.max(resident), tail),
+                            Some(part) => (
+                                if part.is_first { resident } else { 0 },
+                                (part.first / split).min(grid)..part.end.div_ceil(split).min(grid),
+                                if part.is_last { tail } else { grid },
+                            ),
+                        };
+                        if resident > 0 {
+                            span(pools(), (&table_d, max_blocks), rows_run, 0, resident)?;
+                        }
+                        // **the parts read in place** (the one-depth tier's file mapped): the ring splits inside the
+                        // rows' parts are attended through the pool table, a card block over the pool and a tier block
+                        // over the mapping, the others over the ring through the ring table. The same splits in the
+                        // same records, so the combine is the copy road's.
+                        let mut next = ring_splits.start;
+                        let ring_end = ring_splits.end.max(ring_splits.start);
+                        let over_ring = |from: u32, splits: u32| {
+                            span(
+                                (Arg::Ptr(ring.keys), Arg::Ptr(ring.values), NO_TIER),
+                                (ring.table, ring.table_blocks),
+                                rows_run,
+                                from,
+                                splits,
+                            )
+                        };
+                        for &(from, end) in in_place_parts {
+                            let (from, end) =
+                                (from.clamp(next, ring_end), end.clamp(next, ring_end));
+                            if end <= from {
+                                continue;
+                            }
+                            if from > next {
+                                over_ring(next, from - next)?;
+                            }
+                            span(pools(), (&table_d, max_blocks), rows_run, from, end - from)?;
+                            next = end;
+                        }
+                        if ring_end > next {
+                            over_ring(next, ring_end - next)?;
+                        }
+                        if grid > tail {
+                            span(pools(), (&table_d, max_blocks), rows_run, tail, grid - tail)?;
+                        }
+                        at += run;
+                    }
+                    // the rows' records of every part are combined once, by the last
+                    if ring.part.is_some_and(|part| !part.is_last) {
+                        first += count;
+                        continue;
+                    }
+                }
+                None => {
+                    span(
+                        (Arg::Ptr(k_pool), Arg::Ptr(v_pool), NO_TIER),
+                        (&table_d, max_blocks),
+                        (first_row, rows),
+                        0,
+                        grid,
+                    )?;
+                }
+            }
+            let cc = paged_flash_split::paged_flash_combine_launch_config(count, q_heads, head_dim)
+                .ok_or("flash decode combine launch")?;
+            let records = work_of(first_row, rows)?;
+            if let (true, Some(combine), Some((xq, xd, xa))) =
+                (fused, &fd.combine_quantized, self.quantized)
+            {
+                // the rows' blocks of the quantised arrays: `width / 32` blocks and `width` bytes a row
+                let blocks = width / 32;
+                combine.launch(
+                    cc.grid,
+                    cc.block,
+                    0,
+                    &[
+                        Arg::View(&records),
+                        Arg::View(&v_len),
+                        Arg::View(&rows_of(xq, width / 4, first_row, rows)?),
+                        Arg::View(&rows_of(xd, blocks, first_row, rows)?),
+                        Arg::View(&rows_of(xa, blocks, first_row, rows)?),
+                        Arg::U32(q_heads),
+                        Arg::U32(plan.splits),
+                        Arg::U32(plan.split),
+                        Arg::U32(0),
+                        Arg::U32(0),
+                        Arg::U32(q_heads),
+                    ],
+                    Some(stream),
+                )?;
+            } else if let (true, Some(combine_gated)) = (gated, &fd.combine_gated) {
+                combine_gated.launch(
+                    cc.grid,
+                    cc.block,
+                    0,
+                    &[
+                        Arg::View(&records),
+                        Arg::View(&v_len),
+                        Arg::View(&v_out),
+                        Arg::View(&v_gate),
+                        Arg::U32(q_heads),
+                        Arg::U32(plan.splits),
+                        Arg::U32(plan.split),
+                        Arg::U32(0),
+                        Arg::U32(0),
+                        Arg::U32(q_heads),
+                    ],
+                    Some(stream),
+                )?;
+            } else {
+                fd.combine.launch(
+                    cc.grid,
+                    cc.block,
+                    0,
+                    &[
+                        Arg::View(&records),
+                        Arg::View(&v_len),
+                        Arg::View(&v_out),
+                        Arg::U32(q_heads),
+                        Arg::U32(plan.splits),
+                        Arg::U32(plan.split),
+                        Arg::U32(0),
+                        Arg::U32(0),
+                        Arg::U32(q_heads),
+                    ],
+                    Some(stream),
+                )?;
+            }
+            first += count;
+        }
+        Ok(())
+    }
+
+    /// **The attention of a pass in which every row has the bits of the one-row decode attention of its own length**: a
+    /// prompt pass's rows in tiles of 64 that share their keys and values where the decode attention keeps its base
+    /// split, the others row by row, over the rows `[lo, hi)` of the pass (a round of a streamed step, or every row).
+    /// Answers whether the combine wrote the quantised rows (`quantized`) in place of the output.
+    ///
+    /// # Errors
+    /// As [`Self::decode_rows`].
+    pub(crate) fn pass(
+        &self,
+        k_pool: &DeviceBuffer,
+        v_pool: &DeviceBuffer,
+        ring: Option<&kv_stream::LayerRing<'_>>,
+    ) -> R<bool> {
+        let PassAttention {
+            stream,
+            fd,
+            target,
+            q: qrow,
+            table: table_d,
+            table_blocks: max_blocks,
+            lens: len_d,
+            work: flash_work,
+            out: attn_out,
+            gate,
+            q_heads,
+            kv_heads,
+            head_dim,
+            m,
+            tokens_per,
+            pass_firsts,
+            prompt_tiles,
+            ..
+        } = *self;
+        let gated = gate.is_some();
+        // an ungated pass reads no gate rows and writes no gated output
+        let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
+        let (lo, hi) = ring.map_or((0, m), |ring| ring.rows);
+        let Some(tiles) = fd.prompt_tiles.as_ref().filter(|_| prompt_tiles) else {
+            let fused = ring.is_none()
+                && gate.is_none()
+                && self.quantized.is_some()
+                && fd.combine_quantized.is_some();
+            self.decode_rows(k_pool, v_pool, (lo, hi), ring, fused)?;
+            return Ok(fused);
+        };
+        let width = (q_heads * head_dim) as usize;
+        for run in paged_flash_split::prompt_runs(
+            target,
+            tokens_per,
+            pass_firsts,
+            kv_heads,
+            head_dim,
+            flash_work.len() / 4,
+        ) {
+            match run {
+                paged_flash_split::PromptAttentionRun::Rows { first_row, rows } => {
+                    let (from, to) = (first_row.max(lo), (first_row + rows).min(hi));
+                    if from < to {
+                        self.decode_rows(k_pool, v_pool, (from, to), ring, false)?;
+                    }
+                }
+                paged_flash_split::PromptAttentionRun::Tiles {
+                    first_tile,
+                    tiles: count,
+                    first_row,
+                    rows,
+                    splits,
+                    split,
+                } => {
+                    // the run's rows and tiles within `[lo, hi)` (a round holds whole seats, so whole tiles)
+                    let (from, to) = (first_row.max(lo), (first_row + rows).min(hi));
+                    if from >= to {
+                        continue;
+                    }
+                    let tps = tokens_per.div_ceil(paged_flash::PAGED_FLASH_ROWS);
+                    let tile_row = |tile: u32| {
+                        tile / tps * tokens_per + tile % tps * paged_flash::PAGED_FLASH_ROWS
+                    };
+                    let mut fc = paged_flash_split::paged_flash_split_launch_config(
+                        m, tokens_per, q_heads, splits,
+                    )
+                    .ok_or("paged flash split launch")?;
+                    fc.grid[1] = count;
+                    // a part of a seat past the ring: every head's records of the part's splits into the
+                    // rows' own records (the first part the resident span's too), the last part the one
+                    // combine of them all
+                    if let Some((ring, part)) =
+                        ring.and_then(|ring| ring.part.map(|part| (ring, part)))
+                    {
+                        let held =
+                            (q_heads * splits * paged_flash_split::split_record_floats(head_dim))
+                                as usize;
+                        // a whole row group at the decode width (a row reaching a doubling: its decode
+                        // rows and the tiles' share the round's records), else the run's own width
+                        let held = if ring.records_floats
+                            >= (ring.rows.1 - ring.rows.0) as usize * ring.row_records
+                        {
+                            ring.row_records
+                        } else {
+                            held
+                        };
+                        let first = (from - ring.rows.0) as usize;
+                        if (first + (to - from) as usize) * held > ring.records_floats {
+                            return Err(format!(
+                                "a prompt run of {splits} splits to row {} past the records a seat past \
+                                 the ring keeps ({} floats)",
+                                first + (to - from) as usize,
+                                ring.records_floats
+                            )
+                            .into());
+                        }
+                        let records = rows_of(ring.records, held, first, (to - from) as usize)?;
+                        let tile_first = (first_tile..first_tile + count)
+                            .find(|tile| tile_row(*tile) >= from)
+                            .unwrap_or(first_tile);
+                        let tiles_count = (first_tile..first_tile + count)
+                            .filter(|tile| (from..to).contains(&tile_row(*tile)))
+                            .count() as u32;
+                        let zr = (ring.ring_from[from as usize] / split).min(splits);
+                        let mut grid = fc.grid;
+                        grid[0] = q_heads;
+                        grid[1] = tiles_count;
+                        let launch = |keys: &DeviceBuffer,
+                                      values: &DeviceBuffer,
+                                      (table, table_blocks): (&DeviceBuffer, u32),
+                                      splits_from: u32,
+                                      splits_to: u32|
+                         -> R<()> {
+                            if splits_to <= splits_from {
+                                return Ok(());
+                            }
+                            let mut grid = grid;
+                            grid[2] = splits_to - splits_from;
+                            tiles.launch(
+                                grid,
+                                fc.block,
+                                fc.dynamic_shared_bytes,
+                                &[
+                                    Arg::Ptr(&qrow),
+                                    Arg::Ptr(keys),
+                                    Arg::Ptr(values),
+                                    Arg::Ptr(table),
+                                    Arg::Ptr(&len_d),
+                                    Arg::View(&records),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(kv_heads),
+                                    Arg::U32(table_blocks),
+                                    Arg::U32(tokens_per),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0u32.wrapping_sub(from)),
+                                    f(1.0 / (head_dim as f32).sqrt()),
+                                    Arg::U32(tile_first),
+                                    Arg::U32(0),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(splits_from),
+                                ],
+                                Some(stream),
+                            )?;
+                            Ok(())
+                        };
+                        if part.is_first {
+                            launch(k_pool, v_pool, (&table_d, max_blocks), 0, zr)?;
+                        }
+                        launch(
+                            ring.keys,
+                            ring.values,
+                            (ring.table, ring.table_blocks),
+                            (part.first / split).min(splits),
+                            part.end.div_ceil(split).min(splits),
+                        )?;
+                        if part.is_last {
+                            // the seat's resident tail, where a row of the run attends it
+                            let tail = (from..to)
+                                .map(|row| ring.tail_first_split(row as usize, split, splits))
+                                .collect::<R<Vec<u32>>>()?
+                                .into_iter()
+                                .min()
+                                .unwrap_or(splits);
+                            launch(k_pool, v_pool, (&table_d, max_blocks), tail, splits)?;
+                            let (first, count_rows) = (from as usize, (to - from) as usize);
+                            let v_len = rows_of(&len_d, 1, first, count_rows)?;
+                            let v_out = rows_of(
+                                if gated { &attn_gated } else { &attn_out },
+                                width,
+                                first,
+                                count_rows,
+                            )?;
+                            let v_gate = rows_of(&qgate, width, first, count_rows)?;
+                            let cc = paged_flash_split::paged_flash_combine_launch_config(
+                                to - from,
+                                q_heads,
+                                head_dim,
+                            )
+                            .ok_or("flash decode combine launch")?;
+                            match (gated, &fd.combine_gated) {
+                                (true, Some(combine_gated)) => combine_gated.launch(
+                                    cc.grid,
+                                    cc.block,
+                                    0,
+                                    &[
+                                        Arg::View(&records),
+                                        Arg::View(&v_len),
+                                        Arg::View(&v_out),
+                                        Arg::View(&v_gate),
+                                        Arg::U32(q_heads),
+                                        Arg::U32(splits),
+                                        Arg::U32(split),
+                                        Arg::U32(0),
+                                        Arg::U32(0),
+                                        Arg::U32(q_heads),
+                                    ],
+                                    Some(stream),
+                                )?,
+                                _ => fd.combine.launch(
+                                    cc.grid,
+                                    cc.block,
+                                    0,
+                                    &[
+                                        Arg::View(&records),
+                                        Arg::View(&v_len),
+                                        Arg::View(&v_out),
+                                        Arg::U32(q_heads),
+                                        Arg::U32(splits),
+                                        Arg::U32(split),
+                                        Arg::U32(0),
+                                        Arg::U32(0),
+                                        Arg::U32(q_heads),
+                                    ],
+                                    Some(stream),
+                                )?,
+                            }
+                        }
+                        continue;
+                    }
+                    let group = paged_flash_split::prompt_head_group(
+                        rows,
+                        splits,
+                        q_heads,
+                        head_dim,
+                        flash_work.len() / 4,
+                    );
+                    // the run's tiles, or (a streamed step) runs of tiles whose seats' ring spans start
+                    // at the same split and whose resident tails start at the same split: (first tile,
+                    // tiles, the first split of the ring span, the first of the tail)
+                    let tile_runs: Vec<(u32, u32, u32, u32)> = match ring {
+                        None => vec![(first_tile, count, splits, splits)],
+                        Some(ring) => {
+                            let mut runs: Vec<(u32, u32, u32, u32)> = Vec::new();
+                            for tile in (first_tile..first_tile + count)
+                                .filter(|tile| (from..to).contains(&tile_row(*tile)))
+                            {
+                                let first = tile_row(tile);
+                                let from = ring.ring_from[(tile / tps * tokens_per) as usize];
+                                let zr = if from == kv_stream::NOT_STREAMED {
+                                    splits
+                                } else {
+                                    (from / split).min(splits)
+                                };
+                                // the tile's rows: at most a tile's, within its seat's
+                                let seat_end = tile / tps * tokens_per + tokens_per;
+                                let tail = (first
+                                    ..(first + paged_flash::PAGED_FLASH_ROWS)
+                                        .min(seat_end)
+                                        .min(to))
+                                    .map(|row| ring.tail_first_split(row as usize, split, splits))
+                                    .collect::<R<Vec<u32>>>()?
+                                    .into_iter()
+                                    .min()
+                                    .unwrap_or(splits);
+                                match runs.last_mut() {
+                                    Some(run) if run.2 == zr && run.3 == tail => {
+                                        run.1 += 1;
+                                    }
+                                    _ => runs.push((tile, 1, zr, tail)),
+                                }
+                            }
+                            runs
+                        }
+                    };
+                    for head_first in (0..q_heads).step_by(group as usize) {
+                        let heads = group.min(q_heads - head_first);
+                        fc.grid[0] = heads;
+                        let span = |keys: &DeviceBuffer,
+                                    values: &DeviceBuffer,
+                                    (table, table_blocks): (&DeviceBuffer, u32),
+                                    (tile_first, tiles_count): (u32, u32),
+                                    first_split: u32,
+                                    splits_count: u32|
+                         -> R<()> {
+                            let mut grid = fc.grid;
+                            grid[1] = tiles_count;
+                            grid[2] = splits_count;
+                            tiles.launch(
+                                grid,
+                                fc.block,
+                                fc.dynamic_shared_bytes,
+                                &[
+                                    Arg::Ptr(&qrow),
+                                    Arg::Ptr(keys),
+                                    Arg::Ptr(values),
+                                    Arg::Ptr(table),
+                                    Arg::Ptr(&len_d),
+                                    Arg::Ptr(&flash_work),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(kv_heads),
+                                    Arg::U32(table_blocks),
+                                    Arg::U32(tokens_per),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0u32.wrapping_sub(first_row)),
+                                    f(1.0 / (head_dim as f32).sqrt()),
+                                    Arg::U32(tile_first),
+                                    Arg::U32(head_first),
+                                    Arg::U32(heads),
+                                    Arg::U32(first_split),
+                                ],
+                                Some(stream),
+                            )?;
+                            Ok(())
+                        };
+                        for &(tile_first, tiles_count, zr, tail) in &tile_runs {
+                            let part = (tile_first, tiles_count);
+                            if zr > 0 {
+                                span(k_pool, v_pool, (&table_d, max_blocks), part, 0, zr)?;
+                            }
+                            if let Some(ring) = ring.filter(|_| tail > zr) {
+                                span(
+                                    ring.keys,
+                                    ring.values,
+                                    (ring.table, ring.table_blocks),
+                                    part,
+                                    zr,
+                                    tail - zr,
+                                )?;
+                            }
+                            if splits > tail {
+                                span(
+                                    k_pool,
+                                    v_pool,
+                                    (&table_d, max_blocks),
+                                    part,
+                                    tail,
+                                    splits - tail,
+                                )?;
+                            }
+                        }
+                        // the combine of the run's rows within `[lo, hi)`, their records from
+                        // their rows of the run's workspace
+                        let (first, count_rows) = (from as usize, (to - from) as usize);
+                        let records = rows_of(
+                            &flash_work,
+                            (heads * splits * paged_flash_split::split_record_floats(head_dim))
+                                as usize,
+                            (from - first_row) as usize,
+                            count_rows,
+                        )?;
+                        let v_len = rows_of(&len_d, 1, first, count_rows)?;
+                        let v_out = rows_of(
+                            if gated { &attn_gated } else { &attn_out },
+                            width,
+                            first,
+                            count_rows,
+                        )?;
+                        let v_gate = rows_of(&qgate, width, first, count_rows)?;
+                        let cc = paged_flash_split::paged_flash_combine_launch_config(
+                            to - from,
+                            heads,
+                            head_dim,
+                        )
+                        .ok_or("flash decode combine launch")?;
+                        if let (true, Some(combine_gated)) = (gated, &fd.combine_gated) {
+                            combine_gated.launch(
+                                cc.grid,
+                                cc.block,
+                                0,
+                                &[
+                                    Arg::View(&records),
+                                    Arg::View(&v_len),
+                                    Arg::View(&v_out),
+                                    Arg::View(&v_gate),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0),
+                                    Arg::U32(head_first),
+                                    Arg::U32(heads),
+                                ],
+                                Some(stream),
+                            )?;
+                        } else {
+                            fd.combine.launch(
+                                cc.grid,
+                                cc.block,
+                                0,
+                                &[
+                                    Arg::View(&records),
+                                    Arg::View(&v_len),
+                                    Arg::View(&v_out),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0),
+                                    Arg::U32(head_first),
+                                    Arg::U32(heads),
+                                ],
+                                Some(stream),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// **A layer's attention in rounds**: a streamed step's rows in rounds whose ring blocks fit the ring, each staged in
+/// turn (`before_layer`, the round's writes and attention, `after_layer` over every attention layer's own pools);
+/// every other step is one round of every row with no ring.
+///
+/// # Errors
+/// A stage the ring refuses, or what `round` answers.
+pub(crate) fn layer_rounds<'p>(
+    kv: &kv_stream::KvStreamSide,
+    (ordinal, stream): (usize, &Stream),
+    pools: impl Fn() -> Vec<kv_stream::LayerPool<'p>>,
+    mut round: impl FnMut(Option<&kv_stream::LayerRing<'_>>) -> R<()>,
+) -> R<()> {
+    let streaming = kv.streaming.as_ref();
+    let rounds = streaming.map_or(1, kv_stream::Streaming::rounds);
+    for at in 0..rounds {
+        let ring_layer = streaming.and_then(|streaming| streaming.layer(ordinal, at));
+        let ring = ring_layer.as_ref();
+        if let Some(streaming) = streaming {
+            streaming.before_layer(ordinal, at, stream)?;
+        }
+        round(ring)?;
+        if let Some(streaming) = streaming {
+            streaming.after_layer((ordinal, at), stream, &pools())?;
+        }
+    }
+    Ok(())
+}
+
+/// **The round's rows whose keys and values go to the layer's own pool or (a streamed seat's) the ring**, in runs of
+/// consecutive rows `(first, rows, to)`: one run of every row of the pass's `m` where nothing is streamed.
+pub(crate) fn write_runs(
+    ring: Option<&kv_stream::LayerRing<'_>>,
+    m: u32,
+) -> Vec<(u32, u32, kv_stream::WriteTo)> {
+    match ring {
+        None => vec![(0, m, kv_stream::WriteTo::Pool)],
+        Some(ring) => {
+            let mut runs: Vec<(u32, u32, kv_stream::WriteTo)> = Vec::new();
+            for row in ring.rows.0..ring.rows.1 {
+                let to = ring.write_to(row as usize);
+                match runs.last_mut() {
+                    Some(run) if run.2 == to => run.1 += 1,
+                    _ => runs.push((row, 1, to)),
+                }
+            }
+            runs
+        }
+    }
+}
+
+/// The rows a key append reads: the projected keys and values, the rows' positions, the heads and the pool's block.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyRows<'a> {
+    pub(crate) keys: &'a DeviceBuffer,
+    pub(crate) values: &'a DeviceBuffer,
+    pub(crate) positions: &'a DeviceBuffer,
+    pub(crate) kv_heads: u32,
+    pub(crate) head_dim: u32,
+    pub(crate) block_positions: u32,
+}
+
+/// **The append that writes a round's keys and values**: into an f16 pool (the keys rotated before), or the quantising
+/// E4M3 append that rotates the keys and writes codes and scales.
+pub(crate) enum KeyAppend<'a> {
+    F16 {
+        append: &'a Function,
+    },
+    E4m3 {
+        append: &'a Function,
+        cos: &'a DeviceBuffer,
+        sin: &'a DeviceBuffer,
+        block_bytes: u32,
+    },
+}
+
+impl KeyAppend<'_> {
+    /// **Writes the runs' keys and values** into the layer's own pool `own` or the ring; a run to the spare slot writes
+    /// nothing here.
+    ///
+    /// # Errors
+    /// A launch the kernels refuse.
+    pub(crate) fn write(
+        &self,
+        rows: KeyRows<'_>,
+        runs: &[(u32, u32, kv_stream::WriteTo)],
+        ring: Option<&kv_stream::LayerRing<'_>>,
+        own: ([&DeviceBuffer; 3], u32),
+        stream: &Stream,
+    ) -> R<()> {
+        let KeyRows {
+            keys: kproj,
+            values: vproj,
+            positions: pos_d,
+            kv_heads,
+            head_dim,
+            block_positions,
+        } = rows;
+        match *self {
+            Self::E4m3 {
+                append,
+                cos: cos_d,
+                sin: sin_d,
+                block_bytes: cache_block_bytes,
+            } => {
+                // the keys are rotated; the quantising append writes codes and scales, the attention reads them
+                let kv_width = (kv_heads * head_dim) as usize;
+                for &(first, rows, to) in runs
+                    .iter()
+                    .filter(|run| run.2 != kv_stream::WriteTo::Scratch)
+                {
+                    let ([keys, values, table], table_blocks) = write_target(ring, to, own);
+                    let (first, count) = (first as usize, rows as usize);
+                    let ap =
+                        kv_e4m3::append_launch_config(rows, kv_heads).ok_or("append launch")?;
+                    append.launch(
+                        ap.grid,
+                        ap.block,
+                        0,
+                        &[
+                            Arg::View(&rows_of(&kproj, kv_width, first, count)?),
+                            Arg::View(&rows_of(&vproj, kv_width, first, count)?),
+                            Arg::Ptr(&cos_d),
+                            Arg::Ptr(&sin_d),
+                            Arg::View(&rows_of(&pos_d, 1, first, count)?),
+                            Arg::Ptr(keys),
+                            Arg::Ptr(values),
+                            Arg::View(&rows_of(table, table_blocks as usize, first, count)?),
+                            Arg::U32(kv_heads),
+                            Arg::U32(head_dim),
+                            Arg::U32(block_positions),
+                            Arg::U32(table_blocks),
+                            Arg::U32(cache_block_bytes),
+                            Arg::U32(rows),
+                        ],
+                        Some(stream),
+                    )?;
+                }
+            }
+            Self::F16 { append } => {
+                let kv_width = (kv_heads * head_dim) as usize;
+                for &(first, rows, to) in runs
+                    .iter()
+                    .filter(|run| run.2 != kv_stream::WriteTo::Scratch)
+                {
+                    let ([keys, values, table], table_blocks) = write_target(ring, to, own);
+                    let (first, count) = (first as usize, rows as usize);
+                    let ap = attention::append_launch_config(rows, kv_heads, head_dim)
+                        .ok_or("append launch")?;
+                    append.launch(
+                        ap.grid,
+                        ap.block,
+                        0,
+                        &[
+                            Arg::View(&rows_of(&kproj, kv_width, first, count)?),
+                            Arg::View(&rows_of(&vproj, kv_width, first, count)?),
+                            Arg::Ptr(keys),
+                            Arg::Ptr(values),
+                            Arg::View(&rows_of(table, table_blocks as usize, first, count)?),
+                            Arg::View(&rows_of(&pos_d, 1, first, count)?),
+                            Arg::U32(kv_heads),
+                            Arg::U32(head_dim),
+                            Arg::U32(block_positions),
+                            Arg::U32(table_blocks),
+                            Arg::U32(rows),
+                        ],
+                        Some(stream),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

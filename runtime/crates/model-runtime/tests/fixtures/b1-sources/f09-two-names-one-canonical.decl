@@ -1,0 +1,8 @@
+# Two spellings of one weight canonicalise to the same name: refused by map's contains_key.
+format gguf
+artifact primary 2048
+tensor layers.0.self_attn.q_proj.weight gguf:F16 16,8 inner 0:0:256
+tensor model.layers.0.self_attn.q_proj.weight gguf:F16 16,8 inner 0:256:256
+mapping derive-hf
+expect-registry Ok(2)
+expect-mapping TensorMappingMismatch { canonical_name: "blk.0.attn_q.weight" }

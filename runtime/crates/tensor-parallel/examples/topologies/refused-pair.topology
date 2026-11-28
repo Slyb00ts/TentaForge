@@ -1,0 +1,3 @@
+# A pair whose peer mapping is refused: every exchange goes through host memory, so the two cards
+# are two islands and never one tensor group the planner chooses.
+machine 0 cards=2 target=gfx1201 memory=32GiB links=host

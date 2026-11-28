@@ -1,0 +1,417 @@
+[package]
+name = "tenta-backend-amd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+amd = []
+# **The conformance examples' road to `RowVa::flat`, and the engine's lack of one.**
+#
+# The examples hold a flat identity row they built themselves and have no block table to map
+# through, so they need a `RowVa` no mapping produced. That constructor used to be plain `pub`, and
+# a critic wrote `RowVa::flat(self.block_table.va())` in `run_chunk` with all 213 tests green —
+# every folded dispatch of every layer then addressing row zero, which under a pool is this card's
+# founding corruption. The comment beside it argued such an edit would be "a visible lie"; nothing
+# checks for visible lies.
+#
+# Behind a feature the engine's build does not enable, that edit stops compiling. The gate's library
+# lint builds `--features amd`, so this is a compile error there rather than an assertion
+# someone can loosen.
+#
+# **What it costs, said plainly:** the library `--all-targets` run *skips* the examples below, because
+# their required features are absent. The gate compiles them in a separate examples-only lint step
+# (`--examples --features amd,conformance`, never run, so no /dev/kfd), and the card runs pass the same
+# features; the library lint build itself never has `conformance` on.
+conformance = []
+
+# Declared rather than auto-discovered, only so `required-features` can be attached. Every other
+# example in `examples/` is still found automatically.
+# The three host-side kernel probes ADR-0034 Stage 3 S6 moved out of `tools/tenta/src/session.rs`.
+# `conformance` because it reads the cache back through `RowVa::flat`'s neighbourhood, like the
+# other probes here.
+[[example]]
+name = "kernel-probes"
+required-features = ["amd", "conformance"]
+
+[[example]]
+name = "qwen38-ops"
+required-features = ["amd", "conformance"]
+
+# Dense qwen3's two new programs against the CPU reference (TF-P02-079). It opens the card.
+[[example]]
+name = "qwen3-ops"
+required-features = ["amd", "conformance"]
+
+# The Llama bidirectional encoders' four programs (TF-P02-079 Nemotron), each against host
+# arithmetic before the engine chains them.
+[[example]]
+name = "llama-bidirectional-ops"
+required-features = ["amd", "conformance"]
+
+# The MLX affine products and gather (TF-P02-079, the ADR-0016 amendment of 2026-10-07), each
+# against the independent reference on real tensors of the MLX files, and their bandwidth beside
+# the Q8_0 and Q4_K products. It opens the card.
+[[example]]
+name = "mlx-affine-ops"
+required-features = ["amd", "conformance"]
+
+# The NVFP4 products and the Q8_0 gather of TF-P02-068 phase C item 3, against the kernels' own
+# arithmetic on real tensors of the frozen file. It opens the card.
+[[example]]
+name = "nvfp4-gemm-f16"
+required-features = ["amd"]
+
+# The Quark W4A4 profile's MXFP4 and BF16 products, its activation quantization and its BF16
+# gather (TF-P02-095), against tenta_reference::mxfp4 on real tensors of the converted file, and
+# each product's bandwidth. It opens the card.
+[[example]]
+name = "mxfp4-ops"
+required-features = ["amd"]
+
+[[example]]
+name = "w4a8-bench"
+required-features = ["amd"]
+
+[[example]]
+name = "mxfp4-real-rows"
+required-features = ["amd"]
+
+[[example]]
+name = "top16-differential"
+required-features = ["amd"]
+
+# The FP16, FP8 and INT8 WMMA issue rates side by side (TF-P02-095 S4). It opens the card.
+[[example]]
+name = "wmma-rate"
+required-features = ["amd"]
+
+[[example]]
+name = "qwen38-device"
+required-features = ["amd", "conformance"]
+
+[[example]]
+name = "wide-narrow-differential"
+required-features = ["amd", "conformance"]
+
+# `TF-P02-029`'s point 109, on the serving side: one whole model step through
+# `AdapterModelStepExecutor` over this backend's own tables. Gated for the same **mechanism** as the
+# three above and not for the same reason: those three reach `RowVa::flat`, which the `conformance`
+# feature exists to withhold, and this one reaches neither feature's surface — it names no
+# `BACKEND_AVAILABLE` and no `RowVa` at all. What excludes it is this declaration and nothing in the
+# code, which is why it needs the card: the probe opens the device. The gate's library
+# `--all-targets` run passes `--features amd` without `conformance`, so it skips this example
+# while still building the `tenta-serving` edge below; the gate's examples-only lint step and the card
+# runs pass `--features amd,conformance`, where it compiles.
+[[example]]
+name = "plugin-serving-step"
+required-features = ["amd", "conformance"]
+
+# ADR-0034 Stage 1, witness one: one real model through the model group and through a direct engine
+# cut from the same manifest, compared bit for bit. Gated like the four above because it opens the
+# card; the gate's library `--all-targets` run skips it, while its examples-only lint step and
+# the card runs pass `--features amd,conformance`.
+[[example]]
+name = "plugin-model-differential"
+required-features = ["amd", "conformance"]
+
+# ADR-0034 Stage 2, finding 9: a model-bound serving executor's batched decode timed against the
+# same number of single decodes, on the card. Diagnostic; gated like the two above because it opens
+# the card.
+[[example]]
+name = "plugin-batched-decode"
+required-features = ["amd", "conformance"]
+
+# ADR-0034 Stage 2 on real prompts: two models resident on one card in one process, long greedy
+# answers through the model-bound serving executor, compared against each model alone and against
+# two seats batched. Diagnostic; gated like the three above because it opens the card.
+[[example]]
+name = "plugin-two-models-real"
+required-features = ["amd", "conformance"]
+
+# ADR-0034 Stage 3, slice S1: one real-prompt decode workload on the direct engine or through the
+# model-bound serving adapter, at several seat counts, with the load broken into its phases.
+# Diagnostic; gated like the four above because it opens the card.
+[[example]]
+name = "plugin-step-cost"
+required-features = ["amd", "conformance"]
+
+# Speculation phase 2: the rows of the verify word against single steps, bit for bit.
+[[example]]
+name = "verify-rows-differential"
+required-features = ["amd", "conformance"]
+
+# One prompt's prefill priced, with the per-program breakdown (TF-P02-095 S11).
+[[example]]
+name = "prefill-cost"
+required-features = ["amd", "conformance"]
+
+# Eight clients: the device side of one speculative round (plain step, verify pass, commits).
+[[example]]
+name = "verify-round-cost"
+required-features = ["amd", "conformance"]
+
+# Speculation phase 2: conformance check 28 (ABI 20 group 22) over real models on the card, in
+# both hosting modes.
+[[example]]
+name = "plugin-speculative-verify-conformance"
+required-features = ["amd", "conformance"]
+
+# ABI 22 group 24 (ADR-0050): a real model's compute-precision plan asked of this backend's tables
+# on the card, in this process and through a worker process, the two compared.
+[[example]]
+name = "plugin-precision-plan"
+required-features = ["amd", "conformance"]
+
+# ABI 23 group 25 (ADR-0013 amendment of 2026-10-22): a real model's tensor-span words — every
+# group's placement, a sealed group's links and rank ledgers — asked of this backend's tables on the
+# card, in this process and through a worker process, the two compared.
+[[example]]
+name = "plugin-tensor-span"
+required-features = ["amd", "conformance"]
+
+# TF-P02-021: a dense verify pass's attention on either road, against single steps and priced.
+[[example]]
+name = "verify-attention-cost"
+required-features = ["amd"]
+
+# TF-P02-095 S23: one prompt chunk's E4M3 attention over the half-precision and the FP8 cache.
+[[example]]
+name = "prompt-attention-fp8-cost"
+required-features = ["amd", "conformance"]
+
+# The DFlash drafter beside its target (TF-P02-021): greedy identity, acceptance and time.
+[[example]]
+name = "dflash-drafter"
+required-features = ["amd", "conformance"]
+
+# The target's residuals at the DSpine drafter's target layers, dumped for the CPU reference's
+# acceptance figure (TF-P02-104 S2).
+[[example]]
+name = "dspine-features"
+required-features = ["amd", "conformance"]
+
+# ABI 32/33 group 33 (ADR-0063): the greedy pick records beside the DFlash drafter, held to the rows.
+[[example]]
+name = "greedy-picks-drafter"
+required-features = ["amd", "conformance"]
+
+# ABI 32/33 group 33 (ADR-0063) on real models, in this process and through a worker.
+[[example]]
+name = "plugin-greedy-rows-check"
+required-features = ["amd", "conformance"]
+
+# K-quant encoder files through group 20 on the card, against the frozen references, in this process and through
+# a worker (TF-P02-137).
+[[example]]
+name = "plugin-encoder-kquant-check"
+required-features = ["amd", "conformance"]
+
+# Speculation phase 2: the single-token products over token zero of a tile, checked and priced.
+[[example]]
+name = "tile-column-products"
+required-features = ["amd", "conformance"]
+
+# TF-P02-104 path-fork audit: a row's product bits across pass widths, tile programs and places.
+[[example]]
+name = "product-row-exactness"
+required-features = ["amd", "conformance"]
+
+# TF-P02-104: the tile program (16, 32 or wide) per plane shape for an encode pass of 33 to 127 live tokens, timed on the card, bits asserted equal.
+[[example]]
+name = "product-tile-crossover"
+required-features = ["amd", "conformance"]
+
+# ADR-0039: the working set the plugin ABI predicts before a load, held to the placement ledger's
+# `working` after it, on the card; and conformance check 24's rule over this backend's own report.
+# Gated like the examples above because it opens the card.
+[[example]]
+name = "working-set-prediction"
+required-features = ["amd", "conformance"]
+
+[dependencies]
+# The capacity descriptor only. `default-features = false` leaves the cache runtime — classes,
+# keys, namespaces, the radix tree — out of the execution path, which needs the shape of its cache
+# and nothing else.
+tenta-cache = { path = "../../crates/cache", default-features = false }
+# **The shared pool manager's device traits** (ADR-0069 step 2b-1): the arenas' extents, the copy
+# queue, the compute queue's order and the host regions this backend implements
+# (`kernels::schedule::pool_device`), so one seat and key/value pool manager runs over every
+# backend's primitives. A leaf of no backend; it depends on `tenta-cache` alone.
+tenta-pool-runtime = { path = "../../crates/pool-runtime" }
+# The frozen model profiles only. `BIELIK_ROPE_FREQUENCY_BASE` used to be a second literal of the
+# number `FrozenModelProfile::BielikQ4Km::rope_frequency_base` declares, with nothing tying the two
+# together; it is now derived from that declaration, so this crate reads the profile at compile time.
+#
+# It is taken from the leaf and not from `tenta-model-formats`, which used to carry the type. This
+# crate parses no format: it knows a few constants about the frozen files. Depending on the reader
+# for them made `tenta` reach the format crate through this allowlisted crate rather than through
+# `tenta-serving` — `E139`, the conduit half — and the lead ruled on 2026-08-21 that opening a model
+# file is admission and must go through the one entry.
+tenta-core-types = { path = "../../crates/core-types" }
+# The plugin boundary of `TF-P02-011`. A backend depends on the device crate; the device crate
+# depends on no backend, and its own test proves that. This edge adds nothing to the measured
+# binary's dependency closure: `tenta-device` is already inside it through `tenta-serving`.
+tenta-device = { path = "../../crates/device" }
+# The one ADR-0016 transcode and the resident metadata codec, for `kernels::plan`: the plan builder
+# reads a portable manifest and the plugin's model group verifies destination bytes. The crate
+# depends on `tenta-core-types` and `sha2` only, both of which this backend already carries, so the
+# measured-path closure gains no new leaf and no serving or model-format concept reaches this crate.
+tenta-execution-artifact = { path = "../../crates/execution-artifact" }
+# **The placement arithmetic `TF-P02-068` phase C took out of `kernels::chunk`.** How many cache
+# blocks fit and which of them the card's own memory holds is a property of the engine, not of the
+# silicon (`PLAYBOOK-HARDWARE.md`); what this backend supplies is the granule, the page, the reading
+# of the card and the sizes. Since slice S4 the crate has one dependency, `tenta-placement-host` —
+# the pool and weight asks and the host rules, itself a leaf — which the serving core reaches too;
+# `data/measured-path.md` argues that reach as a `conduit` line. Neither crate names this backend,
+# so the edge cannot close a cycle.
+tenta-placement = { path = "../../crates/placement" }
+# **The neutral half of the engine's schedule** (TF-P02-077, B1): the seat-fold rule, then the pass
+# geometry and the dense plan, moved here one slice at a time so the Metal engine reads the same
+# rules. A leaf of no backend; the serving core does not reach it, so the binary's road to it is
+# this allowlisted crate alone and no conduit is argued.
+tenta-schedule = { path = "../../crates/schedule" }
+# The disk tier's spill file, staging check and slot ledger (ADR-0040), shared with the Metal
+# engine since TF-P02-077 Q9 step 2.
+tenta-spill = { path = "../../crates/spill" }
+# **The partition core of universal tensor parallelism** (ADR-0049, slice S24-1's backend half):
+# the floor partition of indivisible units, the feed-forward, recurrence, attention and vocabulary
+# shares and the barrier-AND fan-in. The tensor-parallel road cuts every rank's shards by these
+# rules rather than by a second, hard-wired reading of "half"; nothing of the crate's group runtime
+# or planner is called on the device path yet.
+tenta-tensor-parallel = { path = "../../crates/tensor-parallel" }
+# A Piper voice's tensors and convolution table rebuilt from the sealed arena, the host step between
+# its two runs (log durations to frames, clamped to the voice's bound) and the Philox noise every
+# backend draws (TF-P02-082, ABI 35 group 34); the same edge as the NVIDIA and Apple GPU backends'.
+tenta-tts = { path = "../../crates/tts" }
+# **The W4A8 expert product on the CPU** (TF-P02-138 slice F3d, ADR-0068 §6.2): a rank's miss
+# workers compute every expert the card does not hold with the one CPU definition every backend's
+# miss road and the CPU backend share, bit-equal to the card's product; `tenta-cpu-simd` for its
+# instruction-set token and the shared worker pool the miss workers split an expert over. Both are
+# leaves of no serving concept (`tenta-w4a8` depends on `tenta-cpu-simd` alone).
+tenta-w4a8 = { path = "../../crates/w4a8" }
+tenta-cpu-simd = { path = "../../crates/cpu-simd" }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../../crates/test-models" }
+# The W4A8 int8 expert product's definition, CPU kernels and golden fixtures (TF-P02-138 F3a): the
+# gfx1201 programs of `kernels::w4a8` are held to them bit for bit on the card. A development
+# dependency, so no shipped build of this backend reaches the CPU kernels.
+tenta-w4a8 = { path = "../../crates/w4a8" }
+tenta-cpu-simd = { path = "../../crates/cpu-simd" }
+# The contract's binary64 exp, tanh and logarithm the Piper VITS programs' CPU definitions are
+# written with (TF-P02-082): a dependency-free `no_std` crate, for the tests only.
+tenta-numerics = { path = "../../crates/numerics" }
+# `FrozenGguf`, `GgufLimits` and `MAX_PAYLOAD_READ_BYTES`, for the examples that open a real frozen
+# file to compare a kernel against an exact CPU reference. A development dependency is not compiled
+# into anything that depends on this crate, so it is not a road `tenta` can take: the measured-path
+# reachability walk follows `[dependencies]` only, and no probe is on the request flow.
+tenta-model-formats = { path = "../../crates/model-formats" }
+tenta-conformance = { path = "../../crates/conformance" }
+# The narrow state encodings of `TF-P02-067`, as the reference the eight-bit float converts of this
+# board are held to. A development dependency for the same reason as the two above: the probe is not
+# on the request flow, and the measured-path reachability walk follows `[dependencies]` only.
+tenta-state = { path = "../../crates/state" }
+# The host's own sampling pipeline, as the oracle the device sampler's reference is held to.
+# `kernels::sampling` is the semantics the gfx1201 nucleus sampler is written against, and a
+# reference nobody compares with the thing it references is a description. A development dependency
+# compiles into no dependent of this crate, so the measured-path reachability walk — which follows
+# `[dependencies]` only — is unchanged and no backend reaches a serving concept at run time.
+tenta-processors = { path = "../../crates/processors" }
+# The one definition of the generator's arithmetic, and `tenta_rng::device` — the decomposition of
+# its finalizer into the thirty-two bit operations a gfx1201 lane has. `kernels::sampling`'s tests
+# read both: one to prove that the point the reference is handed is the point the card derives from
+# a seed and a position, the other to hold the mnemonics that decomposition needs against the
+# sources in `asm/`.
+#
+# **A development dependency, and that is the right classification rather than a way round a rule.**
+# The kernel receives the seed and the position as arguments and computes the draw on the card, so
+# no shipped code in this crate ever evaluates `SplitMix64`: what needs the constant at build time
+# is `tenta-kernel-forge`, which emits the assembly and is in no binary's closure. The measured-path
+# reachability walk follows `[dependencies]` only, so this edge creates no conduit and the binary's
+# road to `tenta-rng` stays the one it already has — through `tenta-serving` and `tenta-processors`.
+tenta-rng = { path = "../../crates/rng" }
+tenta-structured-output = { path = "../../crates/structured-output" }
+tenta-reference = { path = "../../crates/reference" }
+# The tensor-graph kernels' oracle (TF-P02-080, profile version 2): the CPU backend's binary32 reference kernels, which
+# the on-card checks of Mul, Concat and Slice hold the gfx1201 gather programs to bit for bit, as NVIDIA's check does.
+# A development dependency: no shipped build of this backend reaches another backend.
+tenta-backend-cpu = { path = "../cpu" }
+# The JFK clip's log-mel for the Whisper engine's on-card checks (TF-P02-129), as the host computes it.
+tenta-audio = { path = "../../crates/audio" }
+tenta-quant = { path = "../../crates/quant" }
+# The vision tower's CPU oracle (ADR-0065): the on-card checks load the real mmproj through it (its
+# GGUF reading is the workspace's one reader) and compare the engine's rows with its rows; the host
+# builders' unit tests hold the merge order and the position interpolation to its own. A development
+# dependency, like `tenta-model-formats` above, so no backend build reaches a model format.
+tenta-vision-tower = { path = "../../crates/vision-tower" }
+# The execution bindings and slot contracts of chapter 22, for the tests that prove the AMD backend
+# region obeys the Chapter 22 bindings contract (ExecutionBindings, BatchIndexBinding, RequestSlotBinding).
+# A development dependency compiles into no shipped binary, so the measured-path reachability walk —
+# which follows `[dependencies]` only — is unchanged.
+tenta-executor = { path = "../../crates/executor" }
+# The plan schema and constraint types of chapter 22, for the tests that prove the AMD backend
+# region obeys the Chapter 22 bindings contract (ExecutionBindings, BatchIndexBinding, RequestSlotBinding).
+# A development dependency compiles into no shipped binary, so the measured-path reachability walk —
+# which follows `[dependencies]` only — is unchanged.
+tenta-plan = { path = "../../crates/plan" }
+# The tensor access mode of chapter 22, for the tests that prove the AMD backend
+# region obeys the Chapter 22 bindings contract (ExecutionBindings, BatchIndexBinding, RequestSlotBinding).
+# A development dependency compiles into no shipped binary, so the measured-path reachability walk —
+# which follows `[dependencies]` only — is unchanged.
+tenta-tensor = { path = "../../crates/tensor" }
+# The serving step executor of `TF-P02-029`'s point 106, so that one probe can drive a whole model
+# step over **this** backend's Plugin ABI tables instead of over the conforming fixture the serving
+# crate's own conformance uses. The edge points this way and not the other because a backend may know
+# the core while the core must not know a backend: `tenta-serving` depends on `tenta-device` and on
+# no backend crate, and that separation is what `AdapterModelStepExecutor` being generic over
+# `BackendAdapter` buys. A development dependency compiles into nothing that depends on this crate,
+# so the measured-path reachability walk — which follows `[dependencies]` only — reads no new edge
+# and no serving concept reaches this backend at run time.
+#
+# The `fixture` feature is named because the executor's options carry a `PinnedVersions`, and the one
+# this tree pins for probes is the fixture's.
+#
+# **What this edge costs, measured rather than assumed.** The one example that uses it declares
+# `required-features = ["amd", "conformance"]`, so the gate's library `--all-targets` run does
+# not build that example — but it does still build this dependency, and that is cargo's dev-dependency
+# rule rather than a feature left on: a package's `[dev-dependencies]` are needed by its test targets,
+# so they are compiled whether or not every gated target that names one is. Measured on this revision:
+# `cargo clippy -p tenta-backend-amd --all-targets --features amd -- -D warnings` checks
+# `tenta-serving`. The first version of this comment claimed the gate would not carry the dependency
+# at all, and the run that checks the claim is what corrected it.
+tenta-serving = { path = "../../crates/serving", features = ["fixture"] }
+# The ONNX reader and graph builder, so the card-free plan controls hold a real ONNX file's plan (the
+# YOLOX and PP-OCR detectors, a written Conv graph) to its pinned dispatches and buffers without a card.
+# Already in this package's development closure through `tenta-serving`; development only, so no
+# dependent of this crate and no measured path reaches it.
+tenta-model-runtime = { path = "../../crates/model-runtime" }
+# The conforming fixture's own `execute_tail`, so this crate's copy of ADR-0034's poison rule is
+# held against the rule rather than against a second reading of it. `tenta-device` is already a
+# `[dependency]`; this line adds the `fixture` feature for test and example builds only, which is
+# the same pattern `tenta-serving` above uses. The shipped library carries no fixture: a
+# `[dev-dependencies]` entry is not in any dependent's closure and the measured-path reachability
+# walk follows `[dependencies]` only.
+tenta-device = { path = "../../crates/device", features = ["fixture"] }
+# `CardBlocks::for_a_test`, the one value constructor for a card share, which this crate's own tests
+# need and no shipped build may have. `cfg(test)` is not set for a dependency, so the gate that
+# withheld it while the type lived in this crate cannot be the gate now that it does not; `fixture`
+# is off by default and is named here, in `[dev-dependencies]`, so it reaches this package's test
+# and example builds and nothing that depends on this crate. `tools/tenta` takes this backend as a
+# plain dependency, so the shipped binary has no road to it with or without `conformance`.
+tenta-placement = { path = "../../crates/placement", features = ["fixture"] }
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata.tentaforge]
+target_gating = "backend-specific platform, opt-in"
+capabilities = "none"
+
+[[example]]
+name = "gemma-ops"
+required-features = ["amd", "conformance"]

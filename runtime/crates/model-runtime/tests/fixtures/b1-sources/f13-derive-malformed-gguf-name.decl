@@ -1,0 +1,9 @@
+# A GGUF block name outside [a-z0-9._-] under GgufBlockNames: the first entry derives, the second
+# (`z.Weight`, upper-case W) is refused by CanonicalTensorName::new with its fixed 33-byte literal.
+format gguf
+artifact primary 1024
+tensor a.weight gguf:F32 4 inner 0:0:16
+tensor z.Weight gguf:F32 4 inner 0:16:16
+mapping derive-gguf
+expect-registry Ok(2)
+expect-mapping TensorMappingMismatch { canonical_name: "<malformed canonical tensor name>" }

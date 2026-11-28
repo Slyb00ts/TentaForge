@@ -1,0 +1,8 @@
+# Highest id is u32 MAX: the initial next_id = max + 1 overflows before the node loop; nothing is emitted.
+phase high
+node 0 TokenInput - U32 1,1 -
+node 1 TokenEmbedding:Q8_0 0 F32 1,1,16 -
+node 4294967295 GatedDeltaNet:Nvfp4,Q8_0,Q8_0,Q8_0 1 F32 1,1,16 Convolution,Recurrent
+expect-validation Ok
+expect-lowering NodeIdOverflow
+expect-emitted-before-refusal -

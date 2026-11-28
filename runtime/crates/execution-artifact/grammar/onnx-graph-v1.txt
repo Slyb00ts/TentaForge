@@ -1,0 +1,366 @@
+onnx-graph grammar, profile version 1
+
+This text is normative. ProfileRefRepr.body_hash of profile "onnx-graph" version 1 is
+ContentHash("onnx-graph-grammar", 1, SHA-256 of the exact bytes of this file). Any change to
+this file, including whitespace, is a new grammar and therefore a new profile version.
+
+1. Conventions
+
+1.1 Every integer is little-endian. u8, u16, u32, u64 are unsigned; i64 is two's complement.
+    f32 is the IEEE 754 binary32 bit pattern, stored as its u32.
+1.2 hash72 := digest[32] || name[32] || version:u32 || name_len:u32.
+    name_len is 1..=32; name[0..name_len] is ASCII in [a-z0-9-]; name[name_len..32] is zero;
+    version is at least 1. This is the manifest codec's own hash encoding.
+1.3 text16 := len:u16 || bytes[len]. Each use states its length range and byte set.
+1.4 ABSENT is the u32 value 0xFFFFFFFF.
+1.5 A reserved field is zero. A count is checked, in this order, against its cap (section 13),
+    against the bytes that remain in its section (count times the record's minimum size,
+    section 13), and against the parse budget (section 14), before any storage is reserved for
+    it; the first check that fails names the refusal. A record is parsed exactly: a body that ends inside a record, or that has
+    bytes after its last record, is refused.
+1.6 Nothing is optional and nothing has a default. One graph, source and specialisation has
+    exactly one head: every rule marked "canonical" removes a choice an encoder could otherwise
+    make, and every one is checked by the parser, except four choices the grammar leaves to the
+    producer and the goldens pin: the node order (section 7), the source positions named in
+    manifest provenance (section 11), the associativity and grouping of expressions (section 6),
+    and which equivalent expression a producer writes for one extent (section 6 refuses only the
+    identity forms).
+1.7 Parse order: sections are framed first (section 2), then section bodies are read in tag
+    order, except that section 4's expression bounds and the agreement of values with ports are
+    checked after section 6 has been read, because symbol bounds are declared by the input port
+    rows. A head shorter than a section frame or a declared section length is refused by the
+    framing (section 2) before any body is read. Within one value, the dimensions are checked in
+    order, and for each dimension: first its kind's own rule, then the kind 2 placement rule, then
+    the input-value rule, then the weight-value rule (section 6).
+
+2. Head
+
+head := preamble || section(1) || section(2) || ... || section(10)
+The head ends exactly after section 10.
+
+preamble := domain[24] || magic[8] || format_version:u32 || variant:u32
+  domain         = the 24 bytes "tentaforge-onnx-graph/1" followed by one zero byte
+  magic          = the 8 bytes "TFA-OXG1"
+  format_version = 1
+  variant        = 0: one portable artifact, unfused, shared by every backend.
+                   Every other value is refused by version 1 (open decision A of the
+                   TF-P02-080 decision sheet; a fused variant is a later profile version).
+
+section(t) := tag:u32 || reserved:u32 || length:u64 || body[length] || pad
+  tag     = t; sections appear in the order 1, 2, ..., 10, each exactly once; the head is at
+            most the head cap of section 13
+  length  = the body's byte length, without pad
+  pad     = zero bytes up to the next head offset that is a multiple of 8 (0..=7 bytes)
+
+Tags: 1 header, 2 operations, 3 attributes, 4 values, 5 nodes, 6 ports, 7 state, 8 classes,
+9 weights, 10 provenance.
+
+3. Section 1, header
+
+body := signature:hash72 || source_sha256[32] || source_length:u64
+  signature     = name "tensor-graph-signature", version 1: the ADR-0045 signature_hash of the
+                  port rows of section 6, recomputed by the parser and compared
+  source_sha256 = SHA-256 of the whole source document the head was produced from (provenance)
+  source_length = that document's byte length, at least 1
+
+4. Section 2, operations
+
+body := count:u32 || operation[count]
+operation := namespace:text16 || name:text16 || version:u32 || schema:hash72
+  namespace = 1..=32 bytes in [a-z0-9.]; namespace "onnx" is the operator domain the schema
+              text and the schema table spell "ai.onnx" (and the ONNX default domain "")
+  name      = 1..=64 bytes in [A-Za-z0-9_]
+  version   = at least 1 (the operation's since_version)
+  schema    = name "onnx-schema", version 1: the content hash of the operation's canonical
+              schema text
+count is 1..=cap. Canonical: operations strictly ascending by (namespace bytes, name bytes,
+version), bytes compared lexicographically with a proper prefix first; every operation is
+named by at least one node.
+
+5. Section 3, attributes
+
+body := count:u32 || record[count]
+record := operation:u32 || field_count:u32 || field[field_count]
+field := kind:u8 || payload
+  kind 1 int      payload := value:i64
+  kind 2 float    payload := value:f32            a NaN pattern is refused
+  kind 3 spelling payload := value:text16         1..=64 bytes in [A-Za-z0-9_]
+  kind 4 ints     payload := n:u32 || i64[n]       n is 0..=cap
+  kind 5 floats   payload := n:u32 || f32[n]       n is 0..=cap; a NaN pattern is refused
+  any other kind is refused
+operation is an index into section 2. The fields are the operation's normalized attribute
+record in its schema's attribute order, followed by its folded operands in operand order; which
+fields an operation has is fixed by its schema (named by the schema hash), not by this grammar.
+Canonical: no two records are equal byte for byte; records appear in order of first reference by
+section 5 (the node at position k names record r only if r <= 1 + the greatest record any
+earlier node named, the first node naming record 0); every record is named by at least one node,
+and every node names a record of its own operation.
+
+6. Section 4, values
+
+body := expression_count:u32 || expression[expression_count]
+        || value_count:u32 || input_count:u32 || weight_count:u32 || value[value_count]
+
+expression := op:u8 || operands
+  op 1 symbol    operands := symbol:u32                 symbol at least 1
+  op 2 add       operands := a:operand || b:operand
+  op 3 sub       operands := a:operand || b:operand
+  op 4 mul       operands := a:operand || b:operand
+  op 5 floordiv  operands := a:operand || divisor:u64    divisor at least 1
+  op 6 ceildiv   operands := a:operand || divisor:u64    divisor at least 1
+  op 7 max       operands := a:operand || b:operand
+  op 8 min       operands := a:operand || b:operand
+  any other op is refused
+operand := kind:u8 || payload:u64
+  kind 0 constant   payload = the constant, at least 1
+  kind 1 expression payload = an index of an earlier expression in this table
+Rules: an op 2, 3, 4, 7 or 8 expression has at least one expression operand, and an op 5 or 6
+expression's a is an expression operand (an all-constant expression is refused); the identity
+forms are refused: mul by the constant 1, floordiv or ceildiv by 1, and max or min of an
+expression with itself; every symbol is
+declared by an input port (section 6). Canonical operand order of the commutative ops 2 (add),
+4 (mul), 7 (max) and 8 (min): an expression operand comes before a constant operand, and of two
+expression operands the one with the lower index comes first (equal indices are allowed). Bounds: a symbol takes the [min, max] its input ports
+declare; add, sub, mul, floordiv, ceildiv, max and min map [min, max] bounds by checked u64
+interval arithmetic (sub: [a.min - b.max, a.max - b.min]); every expression's bounds lie in
+[1, 2^62], and a sub whose a.min - b.max is below 1 is refused.
+Canonical: expressions appear in post-order of first reference: walk the values in order and
+each value's dimensions in order; on reaching a dimension of kind 1, visit its expression; to
+visit an expression, first visit each of its expression operands in operand order, then place
+the expression if it is not yet placed. The table equals the placement order, so every
+expression is referenced and no two expressions are equal byte for byte.
+
+value := dtype:u32 || rank:u32 || dimension[rank]
+  dtype = an ADR-0045 tensor dtype code (66, 98, 80, 100, 68, 70, 64, 82, 96, 102, 104, 106)
+  rank  = 0..=8
+dimension := kind:u8 || payload:u64
+  kind 0 static          payload = the extent, at least 1
+  kind 1 expression      payload = an index into the expression table
+  kind 2 value-dependent payload = min:u64 || max:u64, with min <= max and max at least 1
+                         (the extent's bounds; min may be 0, max is the capacity bound)
+  any other kind is refused
+(kind 0 and kind 1 dimensions are 9 bytes, kind 2 dimensions 17 bytes)
+Values are ordered: input_count input values (value k is the value of input port k), then
+weight_count weight values, then the result values of the nodes. input_count equals the number
+of input ports. A weight value has only static dimensions. An input value's dimensions are
+static or name an op 1 (symbol) expression. A kind 2 dimension is legal only on a value that an
+output port names and no node reads. For every value the checked product of its dimensions' max
+bounds times its dtype width fits a u64.
+Canonical (weights): weight values appear in order of first reference: by node operands, node
+by node and operand by operand, then by output ports in port order; every weight value is
+referenced.
+
+7. Section 5, nodes
+
+body := count:u32 || node[count]
+node := operation:u32 || attributes:u32 || operand_count:u32 || operand:u32[operand_count]
+        || result_count:u32 || result:u32[result_count]
+  operation     = an index into section 2
+  attributes    = an index into section 3, whose record names the same operation
+  operand       = a value index, or ABSENT for an absent optional operand; the last operand is
+                  not ABSENT; a value index names an input value, a weight value or a result of
+                  an earlier node
+  result        = a value index, or ABSENT for an absent optional result; the last result is not
+                  ABSENT; result_count at least 1
+count is 1..=cap. The present results of the nodes, in node order and result order, are exactly
+the result values input_count + weight_count, input_count + weight_count + 1, ..., value_count -
+1, each once. The node order is the producer's canonical topological order (contract, section 3);
+the parser checks that it is topological.
+
+8. Section 6, ports
+
+body := input_count:u32 || output_count:u32 || row[input_count] || output[output_count]
+output := row || value:u32
+row := role:u32 || pair:u32 || dtype:u32 || rank:u32 || min:u64[8] || max:u64[8]
+       || symbol:u32[8] || value_dependent:u32
+A row is the 180-byte record of the ADR-0045 signature preimage, field for field.
+input_count and output_count are 1..=32. The ADR-0045 port rules are the host's admission of the
+same rows (the backend compares the received ports' signature with section 1); this grammar
+checks that every row agrees with its value:
+  - dtype and rank equal the value's;
+  - a static dimension d has min = max = d, symbol 0 and its value_dependent bit clear;
+  - a dimension naming an op 1 (symbol) expression has symbol = that symbol, [min, max] = the
+    symbol's bounds and its value_dependent bit clear;
+  - a dimension naming any other expression has symbol 0, [min, max] = the expression's bounds
+    and its value_dependent bit clear; it is legal on output ports only;
+  - a value-dependent dimension has symbol 0, [min, max] = its [min, max] and its
+    value_dependent bit set; it is legal on output ports only;
+  - entries at or past rank are zero;
+  - input port k has role 1 or 2 and its value is value k; an output port has role 1 or 3 and
+    names any value index below value_count;
+  - a role 1 row has pair 0; every role 2 and role 3 row is named by exactly one state pair
+    (section 7), and a role 3 output that no pair names is refused;
+  - a role 2 or role 3 row has value_dependent 0 (so a kind 2 dimension is legal only on a value
+    that a role 1 output port names);
+  - the two rows of a state pair (a role 2 input and the role 3 output that name each other) have
+    equal dtype, rank, min, max and symbol;
+  - the checked product of the row's max bounds times its dtype width is at most the transport
+    bound, 64 MiB + 4,096 = 67,112,960 bytes (ADR-0045).
+With these rules every row the parser accepts also passes the host's ADR-0045 port admission.
+section 1's signature equals SHA-256("TGS1" || input_count:u32 || output_count:u32 || every row,
+inputs then outputs) under name "tensor-graph-signature", version 1.
+Symbols: every dimension of the input rows that carries the same symbol declares the same
+[min, max] (otherwise refused). Canonical: the symbols are numbered 1, 2, 3, ... in order of
+first appearance, walking the input rows in port order and each row's dimensions in order; no
+other symbol occurs in an output row or an expression.
+
+9. Section 7, state
+
+body := count:u32 || pair[count]
+pair := input_port:u32 || output_port:u32 || initial:u32 || reserved:u32 || length:u64
+        || bytes[length]
+  initial 0: zeros; length = 0
+  initial 1: explicit little-endian bytes; the state-in port's value is static, length =
+             its element count times its dtype width, and at least one byte is non-zero
+             (canonical: an all-zero state is initial 0)
+  any other initial is refused
+There is exactly one pair per state-in port, in ascending input_port order; input_port has role
+2, output_port has role 3, and each names the other in its row's pair field. The pair is
+host-side metadata: the host fills the first call's state-in from it; the backend retains no
+state.
+
+10. Section 8, classes
+
+body := class[input port count]   one per input port, in port order
+class := kind:u32 || detail
+  kind 0 exact    detail := (empty); every dimension of the port has min = max
+  kind 1 runtime  detail := (empty); at least one dimension of the port has min < max
+                  (canonical: a fully static port is kind 0)
+  kind 2 bucketed detail := policy:u32 || axes:u32 || bucket_count:u32
+                            || extent:u64[bucket_count * popcount(axes)]
+     policy 1 = zero-high: the host's processor pads each axis in axes at its high end with
+              zero elements up to the bucket's extent before the request. Padding is applied
+              only by the host. A backend never pads, and any bucket it keeps internally is
+              exact (layer 1 of the ADR-0002 tensor-graph amendment).
+     any other policy is refused
+     axes: a non-zero bitmask of dimensions below rank whose min < max
+     bucket_count: 1..=cap; each bucket lists one extent per set bit of axes, ascending axis;
+     every extent lies in the dimension's [min, max]; buckets are strictly ascending
+     lexicographically; the last bucket's extents equal max
+  any other kind is refused
+A state-in port's class is 0 or 1.
+
+11. Section 9, weights
+
+body := manifest_length:u64 || manifest[manifest_length] || count:u32 || binding[count]
+binding := value:u32 || tensor:u32 || lineage:u32
+manifest is an ADR-0035 execution manifest (format 2, "TFA-MAN2"), decoded and validated by the
+manifest codec under its own limits, with these values fixed (the parse charge of section 14 is
+taken before the manifest codec runs):
+  profile             = name "onnx-graph", version 1, body_hash and schema_ref as the load's
+                        ProfileRefRepr
+  model_snapshot_hash = ContentHash("tentaforge-onnx-source", 1, section 1's source_sha256)
+  binding_schema_id   = "onnx-graph-weights"; binding_schema_version = 1
+  binding_schema_hash = section 1's signature
+  schedule_class      = 0; regions: none; schedule_hash as the codec derives it
+  sections: none
+  spans: none when count = 0; otherwise exactly span 0, kind 0, arena_offset 0, alignment 64,
+         length = the end of the last tensor rounded up to a multiple of 64
+  tensors: one per weight value, tensor k for weight k: role 0; name "w" followed by k as eight
+         decimal digits; dimensions = the value's extents; encoding = 0 for dtype 66, 1 for 70,
+         2 for 68, and the dtype code itself for every other dtype (refused if the codec does
+         not admit it as a weight encoding); span 0; length = element count times width;
+         alignment 64; offset 0 for tensor 0, else the previous tensor's end rounded up to a
+         multiple of 64; provenance "onnx-initializer " followed by the initializer's
+         position in the source graph's initializer list, or "onnx-constant " followed by the
+         source position of the Constant node whose value it is, in decimal without leading
+         zeros (the parser checks this syntax; the position itself is the producer's); chunks and hash as ADR-0035 derives them from the tensor's bytes
+count = weight_count; binding k has value = input_count + k, tensor = k and lineage = 0.
+lineage 0 means the tensor's bytes are the source initializer's bytes, unchanged, in
+little-endian order. Every other lineage value is refused by version 1.
+The weight bytes are not part of the head. They travel through write_model_chunk, component 0,
+offset relative to span 0, as for any model, and each write is checked against the manifest's
+leaves.
+
+12. Section 10, provenance
+
+body := schema_table:hash72 || pass_count:u32 || pass[pass_count]
+        || binding_count:u32 || binding[binding_count]
+pass := id:u32 || version:u32
+binding := symbol:text16 || value:u64
+  schema_table = name "onnx-schema-table", version 1; equal to the manifest profile's schema_ref
+  pass         = the v1 pass list, exactly (1, 1), (2, 1), (3, 1), (4, 1), (5, 1): Identity
+                 elimination, Constant elimination, shape-operand folding, symbol specialisation,
+                 static shape inference; listed whole whether or not a pass changed the graph
+  binding      = a specialisation binding of a source symbol: 1..=128 bytes in [!-~] (printable
+                 ASCII, no space); value at least 1; strictly ascending by symbol bytes
+
+13. Caps (version 1)
+
+head bytes                          67,100,032
+                                    = the ABI 18 worker frame (MAX_FRAME_PAYLOAD,
+                                      64 MiB + 4,096 = 67,112,960 bytes) minus the largest
+                                      BeginGraphLoad frame overhead (12,928 bytes: opcode 4,
+                                      device 16, load context 96, artifact hash 72, the head's
+                                      length prefix 8, the graph-load message 444 and 64 ports
+                                      of 192), so a head that loads in process also loads
+                                      through the worker
+operations                          1,024
+attribute records                   65,536
+fields per record                   64
+elements per ints or floats field   65,536
+expressions                         65,536
+values                              1,048,576
+nodes                               262,144
+operands per node, results per node 1,024
+state pairs                         32
+buckets per class                   256
+weights                             4,096 (the manifest codec's record cap)
+weights arena                       64 GiB (the manifest codec's MAX_ARENA_BYTES; the end of the
+                                    last tensor rounded up to 64)
+passes                              64
+bindings                            64
+
+Minimum record sizes, in bytes, for the remaining-bytes check of 1.5: operation 82, attribute
+record 8, expression 5, value 8, node 20, input port row 180, output port 184, state pair 24,
+weight binding 12, pass 8, specialisation binding 11, list element 8 (ints) or 4 (floats),
+operand or result 4, bucket extent 8.
+
+14. Parse budget (version 1)
+
+The parser charges a budget of four categories, (objects, text bytes, work, shape slots), and
+refuses with the category and the section when a charge would pass the limit. When a section's
+record count is read (operations, attribute records, expressions, values, nodes, port rows,
+state pairs, weight bindings, passes, specialisation bindings; the classes' count is the input
+port count), one object and one unit of work per announced record are charged at once, before
+any storage for those records is reserved. The rest of a record's charge is taken when the
+record's own inner counts and lengths (field_count, n, operand_count, result_count,
+bucket_count, length) have been read, before any array they announce is reserved or examined.
+Each line below is one record's total. Limits: objects 1,048,576; text bytes 1,048,576; work
+67,108,864; shape slots 8,388,608.
+  preamble                       (1, 0, 1, 0)
+  each section frame             (1, 0, 1, 0)
+  each operation                 (1, namespace + name bytes, 1, 0)
+  each attribute record          (1, 0, 1 + field_count, 0)
+  each spelling field            (0, its bytes, 1, 0)
+  each ints or floats field      (0, 0, 1 + n, 0)
+  each expression                (1, 0, 1, 0)
+  each value                     (1, 0, 1 + rank, rank)
+  each node                      (1, 0, 1 + operand_count + result_count, 0)
+  each port row                  (1, 0, 9, rank)
+  the signature recomputation    (0, 0, 1 + 3 * port count, 0)
+  each state pair                (1, 0, 1 + ceil(length / 64), 0)
+  each class                     (1, 0, 1 + bucket_count * popcount(axes), bucket_count * popcount(axes))
+  the manifest                   (1 + T, 0, 1 + T + ceil(manifest_length / 32), 0), where T is
+                                 section 4's weight_count; charged before the manifest codec
+                                 decodes anything, and the codec's decoded tensor count must
+                                 equal T. The manifest's tensor dimensions are not charged as
+                                 shape slots (the weight values already were); the codec's own
+                                 limits bound them.
+  each weight binding            (1, 0, 1, 0)
+  each pass                      (1, 0, 1, 0)
+  each specialisation binding    (1, symbol bytes, 1, 0)
+
+15. Identity
+
+The head's identity is ContentHash("tentaforge-onnx-graph", 1, SHA-256(head)). It is the
+ADR-0045 source_artifact_hash, and source_artifact_length is the head's byte length. It binds
+every weight byte through the manifest's ADR-0035 tensor tree hashes. Section digests are not
+identities; version 1 carries none.
+
+16. Known limits of version 1
+
+A string attribute is carried only as a spelling of 1..=64 bytes in [A-Za-z0-9_] (closed
+enumerations); a free-form string attribute (for example an Einsum equation) needs a later
+version. Expressions are the eight ops of section 6; an operation they cannot express needs a
+later version.

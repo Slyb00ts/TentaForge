@@ -1,0 +1,692 @@
+// =============================================================================
+// File: tests/speculation_policy.rs
+// Description: The speculation policy beside other requests (TF-P02-124): a round another
+//              request's draft made a verify pass charges a request only its own rows, so a
+//              request whose drafts are accepted less often still drafts in it; a request alone
+//              still pays the whole round, and a request whose drafts never pay adds no rows.
+//              Pure-function cases at the TF-P02-122 measured prices, and the scripted executor
+//              driven through the concurrent driver.
+// =============================================================================
+
+use super::{
+    AUTHORIZATION_HORIZON_SECONDS, ConcurrentWorld, SCRIPT_END_OF_SEQUENCE, ScriptedSteps,
+    credential, tenant,
+};
+use crate::auth::AuthenticationGate;
+use crate::concurrent::{ConcurrentServing, Turn};
+use crate::entry::ServingEntry;
+use crate::execute::{adaptive_draft_length, adaptive_draft_length_beside_verify};
+use crate::fixture::MODEL;
+use crate::ports::PromptTurn;
+use crate::quota::{TenantGovernor, TenantQuota};
+use crate::request::ServingRequest;
+
+/// What TF-P02-122 measured on Qwen 3.8 27B MXFP4 + DFlash 2 over the tensor pair at eight
+/// clients: a 24 ms plain round, about 0.36 ms a verify row (0.015 of it) and a verify round's
+/// premium beyond its rows of about 11 ms (0.47 of it); each request's share of a 32-row round is
+/// three drafted tokens.
+const ROW_COST: f64 = 0.015;
+const FIXED_COST: f64 = 0.47;
+const SHARE: usize = 3;
+
+/// Decayed counts that read as acceptance `rate`.
+fn accepting(rate: f64) -> Option<(f64, f64)> {
+    Some((rate * 10.0, (1.0 - rate) * 10.0))
+}
+
+/// **The TF-P02-122 straggler drafts beside seven drafting requests.** At 43% acceptance its
+/// share of three tokens does not pay a verify round's fixed price on its own, so alone in the
+/// decision it declines; beside a round that verifies anyway its rows are all it pays and it
+/// drafts. A request at 70% drafts either way.
+///
+/// **Mutation.** Value a run of one row at `1` beside a verify round (the old price, in
+/// `adaptive_draft_length_beside_verify`): the straggler declines again and this fails.
+#[test]
+fn the_straggler_drafts_beside_a_round_that_verifies_anyway() {
+    let straggler = accepting(0.43);
+    assert_eq!(
+        adaptive_draft_length(SHARE, straggler, Some(ROW_COST), FIXED_COST, (8, 0), false),
+        0,
+        "the measured straggler no longer declines on its own, so this case says nothing"
+    );
+    let beside =
+        adaptive_draft_length_beside_verify(SHARE, straggler, Some(ROW_COST), FIXED_COST, 8);
+    assert!(
+        beside >= 1,
+        "the straggler declined beside a verify round: {beside}"
+    );
+    let others = accepting(0.70);
+    assert!(adaptive_draft_length(SHARE, others, Some(ROW_COST), FIXED_COST, (8, 0), false) >= 1);
+    assert!(adaptive_draft_length_beside_verify(SHARE, others, Some(ROW_COST), FIXED_COST, 8) >= 1);
+}
+
+/// **A request whose drafts are never accepted adds no rows beside a verify round**, at eight
+/// clients and at 32, however cheap the rows: what declining keeps is real (32 clients lost 3.7%
+/// with every request drafting, TF-P02-122). Nor does one whose rows cost more than its tokens.
+///
+/// **Mutation.** Answer `limit` from `adaptive_draft_length_beside_verify` whatever the price:
+/// every case here drafts and this fails.
+#[test]
+fn a_draft_that_never_pays_adds_no_rows_beside_a_verify_round() {
+    for live in [8, 32] {
+        for row_cost in [0.0, ROW_COST] {
+            assert_eq!(
+                adaptive_draft_length_beside_verify(
+                    SHARE,
+                    accepting(0.0),
+                    Some(row_cost),
+                    FIXED_COST,
+                    live
+                ),
+                0,
+                "live={live} row_cost={row_cost}"
+            );
+        }
+    }
+    // At 32 clients a row costing a tenth of a plain round costs each request 3.2 of its share:
+    // 30% acceptance is far from paying for it.
+    assert_eq!(
+        adaptive_draft_length_beside_verify(1, accepting(0.3), Some(0.1), FIXED_COST, 32),
+        0
+    );
+}
+
+/// **A request alone pays the whole round, so its acceptance decides** (the lone straggler): at
+/// 43% acceptance a cheap round is worth its whole share and a dear one none of it.
+///
+/// **Mutation.** Drop `fixed` from the denominator of `best_draft_length`: the dear round drafts.
+#[test]
+fn a_request_alone_drafts_only_while_the_round_pays() {
+    let straggler = accepting(0.43);
+    assert!(adaptive_draft_length(15, straggler, Some(0.01), 0.1, (1, 0), false) >= 1);
+    assert_eq!(
+        adaptive_draft_length(15, straggler, Some(0.01), 1.0, (1, 0), false),
+        0
+    );
+}
+
+/// `clients` requests of one tenant at once over `steps`, of up to `ceiling` tokens each, with
+/// batching and speculation on or off.
+pub(super) fn speculating_world(
+    steps: ScriptedSteps,
+    clients: u32,
+    ceiling: u64,
+    speculating: bool,
+) -> ConcurrentWorld {
+    let mut world = ConcurrentWorld::built(steps, crate::execute::PrefixSharing::Disabled, true)
+        .expect("a batching world");
+    world.runtime = world.runtime.speculating(speculating);
+    let entry = ServingEntry::new(
+        AuthenticationGate::new().expect("a gate"),
+        crate::fixture::configuration_with_ceiling(ceiling).expect("a configuration"),
+        TenantGovernor::new().with(
+            tenant(),
+            TenantQuota::of(
+                clients * 4,
+                60,
+                clients,
+                1 << 30,
+                AUTHORIZATION_HORIZON_SECONDS,
+            )
+            .expect("a quota"),
+        ),
+    );
+    world.serving = ConcurrentServing::over(entry, &world.runtime).expect("a driver");
+    world
+}
+
+/// What one scripted run answers: each request's committed tokens by slot, and every verify
+/// pass as `(slot, run length)` per run.
+pub(super) type Run = (Vec<(u32, Vec<u32>)>, Vec<Vec<(u32, usize)>>);
+
+/// `scripts.len()` greedy requests over a verifying, drafting executor whose seat `i` drafts
+/// wrong at `wrong[i]`, rows priced at `row_cost` and rounds at `fixed`, run to the end.
+fn scripted(scripts: &[Vec<u32>], wrong: &[usize], prices: (f64, f64), speculating: bool) -> Run {
+    scripted_cut(scripts, wrong, prices, 1, speculating)
+}
+
+/// [`scripted`] over an executor whose verify round may make `calls` calls.
+fn scripted_cut(
+    scripts: &[Vec<u32>],
+    wrong: &[usize],
+    (row_cost, fixed): (f64, f64),
+    calls: usize,
+    speculating: bool,
+) -> Run {
+    let clients = u32::try_from(scripts.len()).expect("clients");
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts.to_vec())
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(wrong.to_vec())
+        .pricing_rows(row_cost)
+        .pricing_rounds(fixed)
+        .cutting_rounds(calls);
+    let mut world = speculating_world(steps, clients, 32, speculating);
+    for _ in 0..clients {
+        world
+            .seat(&ServingRequest::generation(
+                credential(),
+                MODEL,
+                vec![PromptTurn::of("user", "Witaj")],
+            ))
+            .expect("a request is seated");
+    }
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<(u32, Vec<u32>)> = world
+        .serving
+        .take_answers()
+        .iter()
+        .map(|answer| (answer.slot().get(), answer.committed_tokens().to_vec()))
+        .collect();
+    answers.sort();
+    let passes = world
+        .steps
+        .borrow()
+        .verify_passes
+        .iter()
+        .map(|pass| {
+            pass.iter()
+                .map(|(slot, _, tokens)| (*slot, tokens.len()))
+                .collect()
+        })
+        .collect();
+    (answers, passes)
+}
+
+/// Seat `seat`'s script: `length` tokens of the fixture's vocabulary, then the end of sequence.
+pub(super) fn script(seat: usize, length: usize) -> Vec<u32> {
+    let mut tokens: Vec<u32> = (0..length)
+        .map(|step| u32::try_from((seat * 3 + step * 7) % 5).expect("a token"))
+        .collect();
+    tokens.push(SCRIPT_END_OF_SEQUENCE);
+    tokens
+}
+
+/// Verify passes in which `slot` ran its next token alone while another seat verified a draft.
+fn plain_beside_drafts(passes: &[Vec<(u32, usize)>], slot: u32) -> usize {
+    passes
+        .iter()
+        .filter(|pass| {
+            pass.iter().any(|&(at, length)| at == slot && length == 1)
+                && pass.iter().any(|&(at, length)| at != slot && length > 1)
+        })
+        .count()
+}
+
+/// **Eight clients, one straggler: it drafts in the rounds the others verify, and every answer
+/// is speculation off's.** Seat 0's drafts are wrong at their second token (about half accepted),
+/// the other seven's never; at the TF-P02-122 prices the straggler's share does not pay a round on
+/// its own. Before TF-P02-124 it took a run of one row in every round the others drafted.
+///
+/// **Mutation.** Drop the driver's second gather (`offer_batched_decode`): seat 0 runs one row
+/// beside the others' drafts in most rounds and this fails.
+#[test]
+fn eight_clients_the_straggler_drafts_beside_the_others() {
+    let scripts: Vec<Vec<u32>> = (0..8).map(|seat| script(seat, 40)).collect();
+    let mut wrong = vec![99; 8];
+    wrong[0] = 1;
+    // At half its drafts accepted, the straggler's share of three pays `1.875 / 1.96` of a plain
+    // step on its own and `1.875 / 1.96` against `1 / 1.6` beside a round that verifies anyway.
+    let prices = (ROW_COST, 0.6);
+    let (plain, plain_passes) = scripted(&scripts, &wrong, prices, false);
+    let (speculated, passes) = scripted(&scripts, &wrong, prices, true);
+    assert!(plain_passes.is_empty(), "speculation off verified");
+    assert_eq!(plain.len(), 8);
+    assert_eq!(speculated, plain, "speculation changed an answer");
+    let straggler_drafts = passes
+        .iter()
+        .filter(|pass| pass.iter().any(|&(slot, length)| slot == 0 && length > 1))
+        .count();
+    let lonely = plain_beside_drafts(&passes, 0);
+    // The last positions of an answer leave no room to draft: at most one such round.
+    assert!(
+        lonely <= 1,
+        "the straggler ran one row beside drafting seats in {lonely} rounds \
+         (drafted in {straggler_drafts}): {passes:?}"
+    );
+    assert!(
+        straggler_drafts >= 5,
+        "the straggler hardly drafted: {passes:?}"
+    );
+}
+
+/// **32 clients, four of whose drafts are never accepted: those four add no rows, and every
+/// answer is speculation off's.** Their first draft is proposed (no acceptance is measured yet)
+/// and rejected; from then on a draft of theirs commits nothing beside the round it would widen.
+///
+/// **Mutation.** Answer `limit` from `adaptive_draft_length_beside_verify`: the four draft beside
+/// every verify round and this fails.
+#[test]
+fn thirty_two_clients_a_draft_that_never_pays_stays_one_row() {
+    let scripts: Vec<Vec<u32>> = (0..32).map(|seat| script(seat, 40)).collect();
+    let mut wrong = vec![99; 32];
+    for seat in [3, 11, 19, 27] {
+        wrong[seat] = 0;
+    }
+    let prices = (ROW_COST, FIXED_COST);
+    let (plain, _) = scripted(&scripts, &wrong, prices, false);
+    let (speculated, passes) = scripted(&scripts, &wrong, prices, true);
+    assert_eq!(plain.len(), 32);
+    assert_eq!(speculated, plain, "speculation changed an answer");
+    for slot in [3_u32, 11, 19, 27] {
+        let drafted = passes
+            .iter()
+            .filter(|pass| pass.iter().any(|&(at, length)| at == slot && length > 1))
+            .count();
+        assert!(
+            drafted <= 1,
+            "slot {slot} drafted {drafted} times with every draft rejected"
+        );
+    }
+    let others_drafted = passes
+        .iter()
+        .filter(|pass| pass.iter().any(|&(at, length)| at == 0 && length > 1))
+        .count();
+    assert!(others_drafted >= 5, "the accepted seats hardly drafted");
+}
+
+/// **A round is priced at its own seat count, or the nearest one measured both ways.** When a
+/// request finishes, the seat count it leaves has often never been measured; before TF-P02-124
+/// that left the costs unknown and every request on plain steps until the coordinated probe.
+///
+/// **Mutation.** Answer `seats` only when it was measured (`priced_seats`): the unmeasured counts
+/// answer `None` and this fails. Let a lone request fall back too: it answers `Some(4)` and fails.
+#[test]
+fn a_round_is_priced_at_the_nearest_measured_seat_count() {
+    use crate::execute::priced_seats_for_test as priced;
+    // Plain steps measured at 1, 4, 7 and 8 seats, verify passes at 1, 4 and 8.
+    let plain = [1, 4, 7, 8];
+    let verify = [1, 4, 8];
+    assert_eq!(priced(&plain, &verify, 8), Some(8));
+    assert_eq!(
+        priced(&plain, &verify, 7),
+        Some(8),
+        "7 has no verify measured"
+    );
+    assert_eq!(
+        priced(&plain, &verify, 6),
+        Some(8),
+        "4 and 8 are equally near: the wider"
+    );
+    assert_eq!(priced(&plain, &verify, 5), Some(4));
+    // Beside others, never a lone request's prices; alone, only its own.
+    assert_eq!(priced(&plain, &verify, 2), Some(4));
+    assert_eq!(priced(&plain, &verify, 1), Some(1));
+    assert_eq!(priced(&plain, &[4, 8], 1), None);
+    assert_eq!(priced(&plain, &[], 2), None);
+}
+
+/// **A request asked again beside a verify round never opens another verify call.** 32 clients
+/// over rounds of up to two 64-row calls: eight accept every draft and draft their share of three,
+/// 24 accept half and decline on their own, so the round holds 56 rows, one call. Each of the 24
+/// would draft one token at its own rows' price, but only eight rows are left in that call; a
+/// row past it opens a second call, a whole pass the row price does not cover (TF-P02-124: 32
+/// clients fell from 535 to 488 tok/s on the pair). Every answer is speculation off's.
+///
+/// **Mutation.** Give a request asked again its whole limit, not the room left
+/// (`limit.min(room)` in `draft_limit`): rounds of 80 rows, two calls, and this fails.
+#[test]
+fn thirty_two_clients_asked_again_stay_within_the_rounds_calls() {
+    let scripts: Vec<Vec<u32>> = (0..32).map(|seat| script(seat, 40)).collect();
+    let wrong: Vec<usize> = (0..32).map(|seat| if seat < 8 { 99 } else { 1 }).collect();
+    let prices = (ROW_COST, 0.6);
+    let (plain, _) = scripted_cut(&scripts, &wrong, prices, 2, false);
+    let (speculated, passes) = scripted_cut(&scripts, &wrong, prices, 2, true);
+    assert_eq!(plain.len(), 32);
+    assert_eq!(speculated, plain, "speculation changed an answer");
+    let rows = |pass: &Vec<(u32, usize)>| pass.iter().map(|&(_, length)| length).sum::<usize>();
+    let joined = passes
+        .iter()
+        .filter(|pass| pass.iter().any(|&(slot, length)| slot >= 8 && length > 1))
+        .count();
+    let wide = passes.iter().filter(|pass| rows(pass) > 64).count();
+    // The first round drafts every share (no acceptance is measured yet): two calls once.
+    assert!(wide <= 1, "{wide} rounds took a second call: {passes:?}");
+    assert!(
+        joined >= 5,
+        "the requests asked again hardly drafted: {passes:?}"
+    );
+}
+
+/// What one marked-or-not scripted run answered: the committed tokens by slot, every verify pass, what speculation and
+/// the round gate counted, and how many picks the executor handed out.
+type MarkedRun = (Run, Option<crate::execute::SpeculationCounts>, u64, u64);
+
+/// [`scripted`] over an executor that answers a marked seat with its pick or not (`picking`), returning the
+/// speculation tally as well.
+fn scripted_marked(
+    scripts: &[Vec<u32>],
+    wrong: &[usize],
+    prices: (f64, f64),
+    picking: bool,
+) -> MarkedRun {
+    let clients = u32::try_from(scripts.len()).expect("clients");
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts.to_vec())
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(wrong.to_vec())
+        .pricing_rows(prices.0)
+        .pricing_rounds(prices.1)
+        .cutting_rounds(1);
+    if picking {
+        steps = steps.picking();
+    }
+    let mut world = speculating_world(steps, clients, 32, true);
+    for _ in 0..clients {
+        world
+            .seat(&ServingRequest::generation(
+                credential(),
+                MODEL,
+                vec![PromptTurn::of("user", "Witaj")],
+            ))
+            .expect("a request is seated");
+    }
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<(u32, Vec<u32>)> = world
+        .serving
+        .take_answers()
+        .iter()
+        .map(|answer| (answer.slot().get(), answer.committed_tokens().to_vec()))
+        .collect();
+    answers.sort();
+    let passes = world
+        .steps
+        .borrow()
+        .verify_passes
+        .iter()
+        .map(|pass| {
+            pass.iter()
+                .map(|(slot, _, tokens)| (*slot, tokens.len()))
+                .collect()
+        })
+        .collect();
+    let counts = world.runtime.speculation_counts();
+    let picks = world.steps.borrow().picks_delivered;
+    let swept = world.steps.borrow().swept_marked;
+    ((answers, passes), counts, picks, swept)
+}
+
+/// **A marked seat's plain steps and its prompt-lookup verify rounds commit the unmarked road's tokens and count the
+/// same speculation** (ADR-0063, AMD's conditions 2 and 4): scripted seats whose drafts are accepted, rejected at a
+/// position and cut off by the end of the sequence (a seat that ends with a draft pending) run at one seat and at
+/// several, with the executor answering a marked seat with the pick of its row or not. The committed tokens, every verify
+/// pass, the verify steps, the drafted, accepted and row counts and the round gate's plain and verify rounds, which are
+/// what the gate prices from, are equal with the mark on and off; and the marked runs really took the pick road.
+///
+/// **Mutation.** Hand a seat a pick of the wrong token (the highest index of a tie), or mark a seat during its walk:
+/// a request commits another token or a verify pass differs.
+#[test]
+fn a_marked_seat_commits_the_unmarked_tokens_and_leaves_the_speculation_tally_alone() {
+    // (scripts, where each seat drafts wrong, row price and round price): cheap rounds draft everywhere, dear ones make the
+    // gate step plainly and verify only to probe, so plain steps and verify rounds interleave
+    let eight = |length: usize| (0..8).map(|seat| script(seat, length)).collect::<Vec<_>>();
+    type Case = (Vec<Vec<u32>>, Vec<usize>, (f64, f64));
+    let cases: [Case; 5] = [
+        (
+            vec![script(0, 24), script(1, 24)],
+            vec![usize::MAX, usize::MAX],
+            (0.015, 0.47),
+        ),
+        (
+            eight(30),
+            vec![usize::MAX, 4, 9, usize::MAX, 6, 12, usize::MAX, 3],
+            (0.3, 3.0),
+        ),
+        (eight(30), vec![usize::MAX; 8], (0.1, 1.0)),
+        // seats whose drafts are always wrong stop drafting while the others still do: they are swept into the
+        // others' verify passes as runs of one
+        (
+            vec![script(0, 30), script(1, 30), script(2, 30), script(3, 30)],
+            vec![usize::MAX, 0, usize::MAX, 0],
+            (0.015, 0.47),
+        ),
+        // seats whose sequences end inside their drafts
+        (
+            vec![script(0, 6), script(1, 22), script(2, 9), script(3, 30)],
+            vec![usize::MAX; 4],
+            (0.2, 2.0),
+        ),
+    ];
+    let mut interleaved = false;
+    let mut swept = false;
+    for (scripts, wrong, prices) in cases {
+        let plain = scripted_marked(&scripts, &wrong, prices, false);
+        let marked = scripted_marked(&scripts, &wrong, prices, true);
+        assert_eq!(plain.2, 0, "the unmarked run took the pick road");
+        assert_eq!(
+            marked.0,
+            plain.0,
+            "{} seats: tokens or verify passes moved",
+            scripts.len()
+        );
+        let (plain_counts, marked_counts) = (
+            plain.1.expect("speculation counts"),
+            marked.1.expect("speculation counts"),
+        );
+        interleaved |= marked.2 > 0 && plain_counts.verify_steps > 0;
+        // a verify pass of a run of one beside a drafted run: a plain seat swept in because another seat drafted
+        swept |=
+            marked.3 > 0
+                && plain.0.1.iter().any(|pass| {
+                    pass.iter().any(|(_, n)| *n == 1) && pass.iter().any(|(_, n)| *n > 1)
+                });
+        assert_eq!(
+            marked_counts,
+            plain_counts,
+            "{} seats: the tally or the gate's counts moved with the mark",
+            scripts.len()
+        );
+    }
+    assert!(
+        interleaved,
+        "no case both verified drafts and answered a step with a pick, so lookup never interleaved with marked steps"
+    );
+    assert!(
+        swept,
+        "no marked seat was swept into a verify pass as a run of one beside a drafted run, so the sweep path was never taken"
+    );
+}
+
+/// What a verify-pick run left behind: the answers and passes, the speculation counts, the slots of the runs answered with
+/// picks, and how many of those picks were of a row with no number in it.
+type VerifyPickRun = (
+    Run,
+    Option<crate::execute::SpeculationCounts>,
+    Vec<u32>,
+    u64,
+);
+
+/// [`scripted_marked`] for the verify word: the executor answers the multi-token runs of marked seats with picks
+/// (`picking`), seat `nan.0`'s `nan.1`-th row is nothing but `NaN`, and the seats named by `sampled` ask for a
+/// temperature (those are never marked).
+fn scripted_verify_picks(
+    scripts: &[Vec<u32>],
+    wrong: &[usize],
+    nan: Option<(usize, usize)>,
+    sampled: &[bool],
+    picking: bool,
+) -> VerifyPickRun {
+    let clients = u32::try_from(scripts.len()).expect("clients");
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts.to_vec())
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(wrong.to_vec())
+        .pricing_rows(0.015)
+        .pricing_rounds(0.47)
+        .cutting_rounds(1);
+    if picking {
+        steps = steps.verify_picking();
+    }
+    if let Some((seat, read)) = nan {
+        steps = steps.nan_row_at(seat, read);
+    }
+    let mut world = speculating_world(steps, clients, 32, true);
+    for seat in 0..scripts.len() {
+        let mut request =
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+        if sampled.get(seat).copied().unwrap_or(false) {
+            request = request.overriding(crate::config::ConfigKey::TemperatureMilli, 700);
+        }
+        world.seat(&request).expect("a request is seated");
+    }
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<(u32, Vec<u32>)> = world
+        .serving
+        .take_answers()
+        .iter()
+        .map(|answer| (answer.slot().get(), answer.committed_tokens().to_vec()))
+        .collect();
+    answers.sort();
+    let passes = world
+        .steps
+        .borrow()
+        .verify_passes
+        .iter()
+        .map(|pass| {
+            pass.iter()
+                .map(|(slot, _, tokens)| (*slot, tokens.len()))
+                .collect()
+        })
+        .collect();
+    let counts = world.runtime.speculation_counts();
+    let runs = world.steps.borrow().verify_pick_runs.clone();
+    let none = world.steps.borrow().verify_none_picks;
+    ((answers, passes), counts, runs, none)
+}
+
+/// **A verify walk over the picks of its rows accepts, corrects and commits what the walk over the rows does** (ADR-0063,
+/// ABI 33 `verify_greedy`): scripted greedy seats whose drafts are accepted, rejected at a position and cut off by the end
+/// of the sequence run at one seat and at several, with the executor answering a marked seat's verify runs with the
+/// picks of their rows or not. The committed tokens, every verify pass's shape and the speculation tally are equal with
+/// the picks on and off, and the picks really crossed.
+///
+/// **Mutation.** Compare a draft token with the pick's candidate count instead of its token, or take the bonus from the
+/// first row's pick: a request commits another token or the tally differs.
+#[test]
+fn a_verify_walk_over_picks_commits_the_rows_tokens_and_leaves_the_tally_alone() {
+    let eight = |length: usize| (0..8).map(|seat| script(seat, length)).collect::<Vec<_>>();
+    let cases: [(Vec<Vec<u32>>, Vec<usize>); 3] = [
+        (vec![script(0, 24), script(1, 24)], vec![usize::MAX; 2]),
+        (
+            eight(30),
+            vec![usize::MAX, 4, 9, usize::MAX, 6, 12, usize::MAX, 3],
+        ),
+        (
+            vec![script(0, 6), script(1, 22), script(2, 9), script(3, 30)],
+            vec![usize::MAX; 4],
+        ),
+    ];
+    for (scripts, wrong) in cases {
+        let off = scripted_verify_picks(&scripts, &wrong, None, &[], false);
+        let on = scripted_verify_picks(&scripts, &wrong, None, &[], true);
+        assert!(off.2.is_empty(), "the rows road took picks");
+        assert!(
+            !on.2.is_empty(),
+            "{} seats: no verify run took picks",
+            scripts.len()
+        );
+        assert_eq!(
+            on.0,
+            off.0,
+            "{} seats: tokens or pass shapes moved",
+            scripts.len()
+        );
+        assert_eq!(
+            on.1,
+            off.1,
+            "{} seats: the tally or the gate's counts moved",
+            scripts.len()
+        );
+    }
+}
+
+/// **A pick of a row with no number in it is never accepted nor emitted, and the request ends as the row road ends it**:
+/// seat zero's third row is nothing but `NaN`, so the walk over rows (`argmax` answers `None`) and the walk over picks
+/// (`NONE_TOKEN`) stop there accepting and correcting nothing, and step 19 refuses the row the same way.
+///
+/// **Mutation.** Read `NONE_TOKEN` as a token: the walk compares it with a draft token or emits it, and the answers differ.
+#[test]
+fn a_nan_only_pick_is_never_accepted_nor_emitted() {
+    let scripts = vec![script(0, 24), script(1, 24)];
+    let wrong = vec![usize::MAX; 2];
+    let off = scripted_verify_picks(&scripts, &wrong, Some((0, 7)), &[], false);
+    let on = scripted_verify_picks(&scripts, &wrong, Some((0, 7)), &[], true);
+    assert!(on.3 > 0, "no pick of a NaN-only row crossed");
+    assert_eq!(on.0, off.0, "tokens or pass shapes moved");
+    assert_eq!(on.1, off.1, "the tally moved");
+    assert!(
+        on.0.0.iter().all(
+            |(_, tokens)| !tokens.contains(&tenta_request_runtime::sample::RowPick::NONE_TOKEN)
+        ),
+        "a NONE_TOKEN was emitted"
+    );
+}
+
+/// **A mixed round: greedy and sampled seats in the same verify calls.** Seats one and three ask for a temperature, so their
+/// requests carry no mark and their runs cross as rows while the greedy seats' cross as picks; the answers, the pass
+/// shapes and the tally are the rows road's.
+///
+/// **Mutation.** Mark a sampled seat: its run is answered with picks, `select_pick_for_walk` refuses it and this fails.
+#[test]
+fn a_mixed_round_answers_greedy_runs_with_picks_and_sampled_runs_with_rows() {
+    let scripts: Vec<Vec<u32>> = (0..4).map(|seat| script(seat, 30)).collect();
+    let wrong = vec![usize::MAX, 5, usize::MAX, 8];
+    let sampled = [false, true, false, true];
+    let off = scripted_verify_picks(&scripts, &wrong, None, &sampled, false);
+    let on = scripted_verify_picks(&scripts, &wrong, None, &sampled, true);
+    assert!(!on.2.is_empty(), "no greedy run took picks");
+    let mut slots = on.2.clone();
+    slots.sort_unstable();
+    slots.dedup();
+    assert_eq!(slots, vec![0, 2], "only the greedy seats' runs took picks");
+    assert_eq!(on.0, off.0, "tokens or pass shapes moved");
+    assert_eq!(on.1, off.1, "the tally moved");
+}
+
+/// **A request alone in its round with prompts waiting drafts only where its tokens pay their
+/// delay** (TF-P02-104, 2026-11-14: the round gate's rule where the gate has no price at one seat).
+/// At 90 % acceptance, a drafter pass of 0.3 plain steps and 0.01 a row, eight drafts commit 6.13
+/// tokens in 1.38 plain steps: alone they draft; with ten prompts waiting they still serve
+/// (6.13 + 10) / 1.38 = 11.69 against 11; with twenty, 18.9 against 21, a plain step. Beside other
+/// requests the gate decides and the request's own price ignores the waiting prompts.
+///
+/// **Mutation.** Leave the waiting prompts out: twenty waiting draft eight and this fails.
+#[test]
+fn a_lone_request_with_prompts_waiting_drafts_only_where_its_tokens_pay_their_delay() {
+    let often = Some((9.0, 1.0));
+    assert_eq!(
+        adaptive_draft_length(8, often, Some(0.01), 0.3, (1, 0), false),
+        8
+    );
+    assert_eq!(
+        adaptive_draft_length(8, often, Some(0.01), 0.3, (1, 10), false),
+        8
+    );
+    assert_eq!(
+        adaptive_draft_length(8, often, Some(0.01), 0.3, (1, 20), false),
+        0
+    );
+    assert_eq!(
+        adaptive_draft_length(8, often, Some(0.01), 0.3, (8, 20), false),
+        adaptive_draft_length(8, often, Some(0.01), 0.3, (8, 0), false),
+        "beside others the waiting prompts are the gate's"
+    );
+}

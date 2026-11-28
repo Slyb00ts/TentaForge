@@ -1,0 +1,33 @@
+[package]
+name = "tenta-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# The evidence generator names `tenta_state::fixture` and `tenta_state::harness`, both of which are
+# behind `fixture`. Without this the crate's own per-package gate does not compile:
+# `cargo clippy -p tenta-state --all-targets -- -D warnings` and `cargo test -p tenta-state` both
+# tried to build this example with the feature off.
+[[example]]
+name = "state-report"
+path = "examples/state-report.rs"
+required-features = ["fixture"]
+
+[features]
+# The in-memory reference backend and the fixtures the tests drive it with. Behind a feature so the
+# shipped library carries no test double.
+fixture = []
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+tenta-device = { path = "../device" }
+tenta-memory = { path = "../memory" }
+tenta-quant = { path = "../quant" }
+tenta-plan = { path = "../plan" }
+tenta-ir = { path = "../ir" }
+tenta-tensor = { path = "../tensor" }

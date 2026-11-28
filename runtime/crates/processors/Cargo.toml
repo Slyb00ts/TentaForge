@@ -1,0 +1,35 @@
+[package]
+name = "tenta-processors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+# `KeyDependency::PreprocessorConfig` and the seven cache classes. A processor version enters a
+# cache key through that table; this crate does not keep a second one.
+tenta-cache = { path = "../cache" }
+# `ModelOutputTransformPipeline`, `OutputTransformStage` and the canonical order table of
+# `OutputTransformOrderingVersion`. The order is `tenta-ir`'s; this crate executes it.
+tenta-ir = { path = "../ir" }
+# The vocabulary token, the canonical encoder, the streaming detokenizer that owns stop strings,
+# and the sampler/RNG checkpoint slots this crate fills.
+tenta-request-runtime = { path = "../request-runtime" }
+# The token mask, the constraint contract and the grammar limits the sampling pipeline applies.
+tenta-structured-output = { path = "../structured-output" }
+# The generator's arithmetic: `SplitMix64`'s increment, its finalizer and the counter-based draw
+# built from them. A leaf with no dependencies of its own, so this edge puts nothing under a
+# sampling crate. What stays here is chapter 21's logical resource — branches, the consumption
+# counter, the checkpoint — and what moved out is the multiplication two other crates also needed.
+tenta-rng = { path = "../rng" }
+
+[dev-dependencies]
+# The model fingerprint the output transform order is part of. A dev dependency because this crate
+# executes a pipeline and does not build plans; the test proves the order reaches the fingerprint.
+tenta-device = { path = "../device" }
+tenta-plan = { path = "../plan" }
+tenta-quant = { path = "../quant" }

@@ -1,0 +1,20 @@
+[package]
+name = "tenta-autotune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+tenta-device = { path = "../device" }
+tenta-kernels = { path = "../kernels" }
+tenta-quant = { path = "../quant" }
+tenta-telemetry = { path = "../telemetry" }
+
+[dev-dependencies]
+tenta-kernels = { path = "../kernels", features = ["fixture"] }
+
+[lib]
+path = "src/lib.rs"

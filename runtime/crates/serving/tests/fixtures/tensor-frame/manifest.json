@@ -1,0 +1,641 @@
+{
+  "empty.frame": {
+    "bytes": 32,
+    "sha256": "7beeede5d41ba718226ddc08dbcfac8526cfb26eff255ef9e6c027a1976d3ad3",
+    "model": "",
+    "tensors": []
+  },
+  "all-dtypes.frame": {
+    "bytes": 1216,
+    "sha256": "8f40445aaa6fae29e1023942035fb9fd2c16a76fa8c998338d0f9c743de94ec8",
+    "model": "types",
+    "tensors": [
+      {
+        "dtype": 66,
+        "shape": [
+          2
+        ],
+        "payload_hex": "000000804523a17f",
+        "payload_range": [
+          1096,
+          1104
+        ]
+      },
+      {
+        "dtype": 98,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0000000000000080ffffffffffffff7f",
+        "payload_range": [
+          1104,
+          1120
+        ]
+      },
+      {
+        "dtype": 80,
+        "shape": [
+          2
+        ],
+        "payload_hex": "00000080ffffff7f",
+        "payload_range": [
+          1120,
+          1128
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          2
+        ],
+        "payload_hex": "00ff",
+        "payload_range": [
+          1128,
+          1130
+        ]
+      },
+      {
+        "dtype": 68,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0080557d",
+        "payload_range": [
+          1136,
+          1140
+        ]
+      },
+      {
+        "dtype": 70,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0080a57f",
+        "payload_range": [
+          1144,
+          1148
+        ]
+      },
+      {
+        "dtype": 64,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0000000000000080420000000000f07f",
+        "payload_range": [
+          1152,
+          1168
+        ]
+      },
+      {
+        "dtype": 82,
+        "shape": [
+          2
+        ],
+        "payload_hex": "807f",
+        "payload_range": [
+          1168,
+          1170
+        ]
+      },
+      {
+        "dtype": 96,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0080ff7f",
+        "payload_range": [
+          1176,
+          1180
+        ]
+      },
+      {
+        "dtype": 102,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0000ffff",
+        "payload_range": [
+          1184,
+          1188
+        ]
+      },
+      {
+        "dtype": 104,
+        "shape": [
+          2
+        ],
+        "payload_hex": "00000000ffffffff",
+        "payload_range": [
+          1192,
+          1200
+        ]
+      },
+      {
+        "dtype": 106,
+        "shape": [
+          2
+        ],
+        "payload_hex": "0000000000000000ffffffffffffffff",
+        "payload_range": [
+          1200,
+          1216
+        ]
+      }
+    ]
+  },
+  "ranks.frame": {
+    "bytes": 897,
+    "sha256": "dc3296562c6d12caa2c48e65d8fe55bbcb0ae468ab34bf6aa3f47f6083da1a1f",
+    "model": "rank🙂",
+    "tensors": [
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "a0",
+        "payload_range": [
+          832,
+          833
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1
+        ],
+        "payload_hex": "a1",
+        "payload_range": [
+          840,
+          841
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1
+        ],
+        "payload_hex": "a2",
+        "payload_range": [
+          848,
+          849
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1,
+          1
+        ],
+        "payload_hex": "a3",
+        "payload_range": [
+          856,
+          857
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "payload_hex": "a4",
+        "payload_range": [
+          864,
+          865
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "payload_hex": "a5",
+        "payload_range": [
+          872,
+          873
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "payload_hex": "a6",
+        "payload_range": [
+          880,
+          881
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "payload_hex": "a7",
+        "payload_range": [
+          888,
+          889
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "payload_hex": "a8",
+        "payload_range": [
+          896,
+          897
+        ]
+      }
+    ]
+  },
+  "zero-extents.frame": {
+    "bytes": 208,
+    "sha256": "a08ee483fa84aeb683431119760639f1ece602d0880e6cd124870bb50e4f4774",
+    "model": "zero",
+    "tensors": [
+      {
+        "dtype": 66,
+        "shape": [
+          0,
+          18446744073709551615,
+          18446744073709551615
+        ],
+        "payload_hex": "",
+        "payload_range": [
+          208,
+          208
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          2,
+          0
+        ],
+        "payload_hex": "",
+        "payload_range": [
+          208,
+          208
+        ]
+      }
+    ]
+  },
+  "max-name-and-count.frame": {
+    "bytes": 3353,
+    "sha256": "fc4fe1266d3fc621a808bd85f4a88193f83f70a3d951154f71c5d2b676ed7cf4",
+    "model": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxé",
+    "tensors": [
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "00",
+        "payload_range": [
+          3104,
+          3105
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "01",
+        "payload_range": [
+          3112,
+          3113
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "02",
+        "payload_range": [
+          3120,
+          3121
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "03",
+        "payload_range": [
+          3128,
+          3129
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "04",
+        "payload_range": [
+          3136,
+          3137
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "05",
+        "payload_range": [
+          3144,
+          3145
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "06",
+        "payload_range": [
+          3152,
+          3153
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "07",
+        "payload_range": [
+          3160,
+          3161
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "08",
+        "payload_range": [
+          3168,
+          3169
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "09",
+        "payload_range": [
+          3176,
+          3177
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "0a",
+        "payload_range": [
+          3184,
+          3185
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "0b",
+        "payload_range": [
+          3192,
+          3193
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "0c",
+        "payload_range": [
+          3200,
+          3201
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "0d",
+        "payload_range": [
+          3208,
+          3209
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "0e",
+        "payload_range": [
+          3216,
+          3217
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "0f",
+        "payload_range": [
+          3224,
+          3225
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "10",
+        "payload_range": [
+          3232,
+          3233
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "11",
+        "payload_range": [
+          3240,
+          3241
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "12",
+        "payload_range": [
+          3248,
+          3249
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "13",
+        "payload_range": [
+          3256,
+          3257
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "14",
+        "payload_range": [
+          3264,
+          3265
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "15",
+        "payload_range": [
+          3272,
+          3273
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "16",
+        "payload_range": [
+          3280,
+          3281
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "17",
+        "payload_range": [
+          3288,
+          3289
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "18",
+        "payload_range": [
+          3296,
+          3297
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "19",
+        "payload_range": [
+          3304,
+          3305
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "1a",
+        "payload_range": [
+          3312,
+          3313
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "1b",
+        "payload_range": [
+          3320,
+          3321
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "1c",
+        "payload_range": [
+          3328,
+          3329
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "1d",
+        "payload_range": [
+          3336,
+          3337
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "1e",
+        "payload_range": [
+          3344,
+          3345
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [],
+        "payload_hex": "1f",
+        "payload_range": [
+          3352,
+          3353
+        ]
+      }
+    ]
+  },
+  "inter-padding.frame": {
+    "bytes": 221,
+    "sha256": "38abe2e6f752068b9d46ff99d4b38551de37399aff9ce0217b079241d929277c",
+    "model": "pad",
+    "tensors": [
+      {
+        "dtype": 100,
+        "shape": [
+          3
+        ],
+        "payload_hex": "616263",
+        "payload_range": [
+          208,
+          211
+        ]
+      },
+      {
+        "dtype": 100,
+        "shape": [
+          5
+        ],
+        "payload_hex": "3132333435",
+        "payload_range": [
+          216,
+          221
+        ]
+      }
+    ]
+  },
+  "limit-header.bin": {
+    "bytes": 120,
+    "sha256": "ed5aa841abcdee654e55318568f29438598c6e5822f99509d507fbdcef6c2c84",
+    "payload_bytes": 67112840,
+    "purpose": "The independent 120-byte prefix for the exact transport-limit control."
+  }
+}

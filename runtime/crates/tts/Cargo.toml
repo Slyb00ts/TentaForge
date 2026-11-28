@@ -1,0 +1,13 @@
+[package]
+name = "tenta-tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Nothing else: the Piper file's weights, its config, the host-side steps between the network's
+# stages (durations to frame indices), the noise source and the WAV writer are pure functions of
+# bytes and numbers. The network itself runs on a backend.

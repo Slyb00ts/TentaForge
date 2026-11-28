@@ -1,0 +1,972 @@
+// =============================================================================
+// File: paged_flash.rs
+// Description: The causal attention of a prompt pass over the engine's paged half-precision key/value pool on the matrix
+//              unit, with half-precision probabilities: a tile of 64 query rows of one seat a block, key tiles of 64
+//              positions (32 for heads of 256) staged through the seat's block table, QK^T and P V as `mma.m16n8k16.f16` with an online
+//              softmax in the base-2 domain. Not the bits of `prompt_attention_f16` (that kernel is the decode
+//              attention's exact definition); an opt-in precision of the compute-precision plan, with its own invariances.
+// Example: paged_flash_prompt_f16(Target::Sm121a, 128)?
+// =============================================================================
+
+//! **Arithmetic.** Queries are the `f32` rows of the pass rounded to nearest-even `f16`; `S = Q K^T` accumulates in
+//! `f32` over the head width in 16-element steps; the score is `S * scale * log2(e)` (`scale` multiplied once, then the
+//! constant); a row's running maximum, running sum and output follow the usual online softmax over key tiles of 64
+//! (32 for heads of 256) **positions counted from zero** (the tile grid is the pool's, not the pass's), the probabilities `ex2.approx` of the
+//! shifted scores rounded to `f16` as they enter `P V` (`f32` accumulation), the output divided by the sum at the end.
+//! **Invariances.** A row's bits are a function of its own query, its seat's keys and values up to its length, and
+//! the head, nothing else: the tiles it meets are the same absolute tiles whatever chunk it sits in or rows sit beside
+//! it; a tile or lane past the row's length contributes an exact zero (its score is `-inf`, its probability `0`, and
+//! a key or value outside the row's tile range is zero-filled, never read), and the matrix unit mixes no two rows.
+//!
+//! **Layout.** Pool `[block][kv_head][position_in_block (16)][head_dim]` `f16`, a seat's table row `table[seat_row *
+//! max_blocks ..]` (the row of the seat's first pass row); row `r` attends to positions `0 .. lens[r]`. Rows are grouped
+//! by seat, `per_seat` consecutive each. `q`, `out` `f32` `[row][q_heads * head_dim]`.
+
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::kernel::{ArgKind, LaunchConfig, Target};
+
+/// Query rows a block covers.
+pub const PAGED_FLASH_ROWS: u32 = 64;
+/// Key positions a tile covers for heads of `head_dim`: four pool blocks, two for heads wider than 144 (whose key and
+/// value tiles of 64 would not fit the static shared memory, and whose output fragments leave no registers for wider
+/// scores). Part of the numerics of a row, and one rule for every kernel of the family.
+pub(super) const fn key_tile(head_dim: u32) -> u32 {
+    if head_dim > 144 { 32 } else { 64 }
+}
+
+/// What the matrix unit accumulates `Q K^T` and `P V` in, in the split attention kernels (the decode kernel and the prompt
+/// tile kernel always agree). `F16` keeps the accumulators in half precision (the scores are converted to `f32` before the
+/// scale and the softmax, the running output is rescaled in `f16x2` and converted to `f32` for the record); `F32` accumulates
+/// in single precision. Part of the numerics of a row: the architecture's rule names the default
+/// (`FlashSplitRule::accumulate`), a compute-precision plan may ask for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AttentionAccumulate {
+    F32,
+    F16,
+}
+
+impl AttentionAccumulate {
+    /// The suffix a kernel name carries.
+    pub(super) const fn suffix(self) -> &'static str {
+        match self {
+            Self::F32 => "",
+            Self::F16 => "_acc16",
+        }
+    }
+}
+
+/// Zeroes a pair of half accumulators.
+pub(super) fn emit_half_zero(k: &mut KernelBuilder, acc: [Reg; 2]) {
+    k.line(format!("mov.b32 {}, 0;", acc[0]));
+    k.line(format!("mov.b32 {}, 0;", acc[1]));
+}
+
+/// `acc += a * b` on the matrix unit with half accumulators (`mma.m16n8k16`, f16 operands).
+pub(super) fn emit_mma_half(k: &mut KernelBuilder, acc: [Reg; 2], a: [Reg; 4], b: [Reg; 2]) {
+    k.line(format!(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{{},{}}}, {{{},{},{},{}}}, {{{},{}}}, {{{},{}}};",
+        acc[0], acc[1], a[0], a[1], a[2], a[3], b[0], b[1], acc[0], acc[1]
+    ));
+}
+
+/// Converts a pair of half accumulators to the four `f32` values of the fragment (the same element order). A half
+/// accumulator that overflowed (an infinity, or the NaN of an infinity times zero) is saturated to the largest finite half,
+/// so one overflowing score or sum never turns a whole row into NaN; a value inside the half range is unchanged.
+pub(super) fn emit_half_to_f32(k: &mut KernelBuilder, acc: [Reg; 2], out: [Reg; 4]) {
+    let (lo, hi) = (k.reg(RegClass::B16), k.reg(RegClass::B16));
+    k.line(format!("mov.b32 {{{lo}, {hi}}}, {};", acc[0]));
+    k.line(format!("cvt.f32.f16 {}, {lo};", out[0]));
+    k.line(format!("cvt.f32.f16 {}, {hi};", out[1]));
+    k.line(format!("mov.b32 {{{lo}, {hi}}}, {};", acc[1]));
+    k.line(format!("cvt.f32.f16 {}, {lo};", out[2]));
+    k.line(format!("cvt.f32.f16 {}, {hi};", out[3]));
+    for value in out {
+        k.line(format!("min.f32 {value}, {value}, 0f477FE000;"));
+        k.line(format!("max.f32 {value}, {value}, 0fC77FE000;"));
+    }
+}
+
+/// Rescales half accumulators by the online softmax's correction of the fragment's two rows (`alpha0`, `alpha1`, `f32`),
+/// rounded to half once.
+pub(super) fn emit_half_rescale(k: &mut KernelBuilder, acc: &[[Reg; 2]], alpha0: Reg, alpha1: Reg) {
+    let (ah0, ah1) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+    k.line(format!("cvt.rn.f16x2.f32 {ah0}, {alpha0}, {alpha0};"));
+    k.line(format!("cvt.rn.f16x2.f32 {ah1}, {alpha1}, {alpha1};"));
+    for h in acc {
+        k.line(format!("mul.rn.f16x2 {}, {}, {ah0};", h[0], h[0]));
+        k.line(format!("mul.rn.f16x2 {}, {}, {ah1};", h[1], h[1]));
+    }
+}
+
+/// Splits the number `piece` of a 16-byte piece of a key and value tile into its key row `key` and its part `part` of
+/// the row (`parts` of them to a row): shifts where `parts` is a power of two, else a division.
+pub(super) fn emit_piece_split(k: &mut KernelBuilder, key: Reg, part: Reg, piece: Reg, parts: u32) {
+    if parts.is_power_of_two() {
+        k.line(format!(
+            "shr.u32 {key}, {piece}, {};",
+            parts.trailing_zeros()
+        ));
+        k.line(format!("and.b32 {part}, {piece}, {};", parts - 1));
+    } else {
+        k.line(format!("div.u32 {key}, {piece}, {parts};"));
+        k.line(format!("mul.lo.u32 {part}, {key}, {parts};"));
+        k.line(format!("sub.u32 {part}, {piece}, {part};"));
+    }
+}
+/// Positions in a pool block.
+const FLASH_BLOCK_POSITIONS: u32 = 16;
+
+/// Whether [`paged_flash_prompt_f16`] is built for heads of `head_dim`: a multiple of 16 from 64 to 256, and past 144 a
+/// multiple of 32 (a key tile of 32 positions loads whole 16-byte pieces to 128 threads only then).
+#[must_use]
+pub const fn paged_flash_supports(head_dim: u32) -> bool {
+    head_dim.is_multiple_of(16)
+        && head_dim >= 64
+        && head_dim <= 256
+        && (head_dim <= 144 || head_dim.is_multiple_of(32))
+}
+
+/// The launch for `m` rows of `per_seat` a seat and `q_heads` heads: grid `(q_heads, seats * ceil(per_seat / 64))`,
+/// block `(128, 1, 1)`.
+#[must_use]
+pub fn paged_flash_launch_config(m: u32, per_seat: u32, q_heads: u32) -> Option<LaunchConfig> {
+    if m == 0 || per_seat == 0 || q_heads == 0 || !m.is_multiple_of(per_seat) {
+        return None;
+    }
+    let tiles = u64::from(m / per_seat) * u64::from(per_seat.div_ceil(PAGED_FLASH_ROWS));
+    (tiles <= 65_535).then_some(LaunchConfig {
+        grid: [q_heads, u32::try_from(tiles).ok()?, 1],
+        block: [128, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// The registers the E4M3 staging of one piece (eight codes of one row) uses.
+#[derive(Clone, Copy)]
+pub(super) struct E4m3Stage {
+    words: [Reg; 2],
+    scale: Reg,
+    shifted: Reg,
+    pair16: Reg,
+    half2: Reg,
+    lo16: Reg,
+    hi16: Reg,
+    lo: Reg,
+    hi: Reg,
+    out: [Reg; 4],
+}
+
+impl E4m3Stage {
+    pub(super) fn new(k: &mut KernelBuilder) -> Self {
+        Self {
+            words: [k.reg(RegClass::B32), k.reg(RegClass::B32)],
+            scale: k.reg(RegClass::F32),
+            shifted: k.reg(RegClass::B32),
+            pair16: k.reg(RegClass::B16),
+            half2: k.reg(RegClass::B32),
+            lo16: k.reg(RegClass::B16),
+            hi16: k.reg(RegClass::B16),
+            lo: k.reg(RegClass::F32),
+            hi: k.reg(RegClass::F32),
+            out: [
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+            ],
+        }
+    }
+}
+
+/// The registers and constants the E4M3 staging of a key and value tile reads and writes.
+#[derive(Clone, Copy)]
+pub(super) struct E4m3TileStage {
+    pub(super) target: Target,
+    pub(super) d: u32,
+    pub(super) tile_bytes: u32,
+    pub(super) parts: u32,
+    pub(super) per_thread: u32,
+    pub(super) pitch: u32,
+    pub(super) tid: Reg,
+    pub(super) piece: Reg,
+    pub(super) key: Reg,
+    pub(super) part: Reg,
+    pub(super) pos: Reg,
+    pub(super) inside: Reg,
+    pub(super) size: Reg,
+    pub(super) tmp: Reg,
+    pub(super) tmp2: Reg,
+    pub(super) ta: Reg,
+    pub(super) tbase: Reg,
+    pub(super) blk: Reg,
+    pub(super) kv_heads: Reg,
+    pub(super) kvh: Reg,
+    pub(super) wide: Reg,
+    pub(super) src_k: Reg,
+    pub(super) src_v: Reg,
+    pub(super) dst: Reg,
+    pub(super) sbase: Reg,
+    pub(super) kp: Reg,
+    pub(super) vp: Reg,
+    pub(super) ts: Reg,
+    pub(super) kmax: Reg,
+    pub(super) e: E4m3Stage,
+}
+
+impl E4m3TileStage {
+    /// Emits the keys and values of the tile at `ts` of the pool rows of the seat's table into shared memory as halves, a
+    /// position past `kmax` zero-filled.
+    pub(super) fn emit(&self, k: &mut KernelBuilder) {
+        let Self {
+            target,
+            d,
+            tile_bytes,
+            parts,
+            per_thread,
+            pitch,
+            tid,
+            piece,
+            key,
+            part,
+            pos,
+            inside,
+            size,
+            tmp,
+            tmp2,
+            ta,
+            tbase,
+            blk,
+            kv_heads,
+            kvh,
+            wide,
+            src_k,
+            src_v,
+            dst,
+            sbase,
+            kp,
+            vp,
+            ts,
+            kmax,
+            e,
+        } = *self;
+        for j in 0..per_thread {
+            k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
+            emit_piece_split(k, key, part, piece, parts);
+            k.line(format!("add.u32 {pos}, {ts}, {key};"));
+            k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+            // the position the copy names stays inside what the seat holds
+            k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
+            k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+            k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+            k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
+            k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
+            // ((blk * kv_heads + kvh) * 16 + pos % 16) row
+            k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+            k.line(format!(
+                "and.b32 {tmp2}, {pos}, {};",
+                FLASH_BLOCK_POSITIONS - 1
+            ));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            {
+                // the row's byte offset, then K and V in turn: two code words, the scale, eight halves
+                k.line(format!("mul.wide.u32 {wide}, {tmp}, {};", d + 4));
+                for (pool, base_dst) in [(kp, 0u32), (vp, tile_bytes)] {
+                    k.line(format!("add.u64 {src_k}, {wide}, {pool};"));
+                    k.line(format!("mad.wide.u32 {src_v}, {part}, 8, {src_k};"));
+                    k.line(format!("mov.b32 {}, 0;", e.words[0]));
+                    k.line(format!("mov.b32 {}, 0;", e.words[1]));
+                    k.line(format!("mov.b32 {}, 0f00000000;", e.scale));
+                    k.line(format!(
+                        "@{inside} ld.global.nc.u32 {}, [{src_v}];",
+                        e.words[0]
+                    ));
+                    k.line(format!(
+                        "@{inside} ld.global.nc.u32 {}, [{src_v}+4];",
+                        e.words[1]
+                    ));
+                    k.line(format!(
+                        "@{inside} ld.global.nc.f32 {}, [{src_k}+{d}];",
+                        e.scale
+                    ));
+                    if target != Target::Sm121a {
+                        k.line(format!("mul.rn.f32 {}, {}, 0f43800000;", e.scale, e.scale));
+                    }
+                    for (i, word) in e.words.iter().enumerate() {
+                        for half in 0..2usize {
+                            if target == Target::Sm121a {
+                                k.line(format!("shr.u32 {}, {word}, {};", e.shifted, 16 * half));
+                                k.line(format!("cvt.u16.u32 {}, {};", e.pair16, e.shifted));
+                                k.line(format!("cvt.rn.f16x2.e4m3x2 {}, {};", e.half2, e.pair16));
+                                k.line(format!("mov.b32 {{{}, {}}}, {};", e.lo16, e.hi16, e.half2));
+                                k.line(format!("cvt.f32.f16 {}, {};", e.lo, e.lo16));
+                                k.line(format!("cvt.f32.f16 {}, {};", e.hi, e.hi16));
+                            } else {
+                                // the portable profile has no E4M3 conversion: a pair of codes becomes a pair of
+                                // halves by placing each code's seven magnitude bits under an f16 exponent field
+                                // (the value divided by 2^8, exact, subnormals included; the scale carries the 2^8)
+                                let selector = if half == 0 { "0x4140" } else { "0x4342" };
+                                k.line(format!("prmt.b32 {}, {word}, 0, {selector};", e.shifted));
+                                k.line(format!("and.b32 {}, {}, 0x007f007f;", e.half2, e.shifted));
+                                k.line(format!("shl.b32 {}, {}, 7;", e.half2, e.half2));
+                                k.line(format!(
+                                    "and.b32 {}, {}, 0x00800080;",
+                                    e.shifted, e.shifted
+                                ));
+                                k.line(format!("shl.b32 {}, {}, 8;", e.shifted, e.shifted));
+                                k.line(format!(
+                                    "or.b32 {}, {}, {};",
+                                    e.shifted, e.shifted, e.half2
+                                ));
+                                k.line(format!(
+                                    "mov.b32 {{{}, {}}}, {};",
+                                    e.lo16, e.hi16, e.shifted
+                                ));
+                                k.line(format!("cvt.f32.f16 {}, {};", e.lo, e.lo16));
+                                k.line(format!("cvt.f32.f16 {}, {};", e.hi, e.hi16));
+                            }
+                            k.line(format!("mul.rn.f32 {}, {}, {};", e.lo, e.lo, e.scale));
+                            k.line(format!("mul.rn.f32 {}, {}, {};", e.hi, e.hi, e.scale));
+                            k.line(format!(
+                                "cvt.rn.f16x2.f32 {}, {}, {};",
+                                e.out[2 * i + half],
+                                e.hi,
+                                e.lo
+                            ));
+                        }
+                    }
+                    k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
+                    k.line(format!("mad.lo.u32 {dst}, {part}, 16, {dst};"));
+                    if base_dst != 0 {
+                        k.line(format!("add.u32 {dst}, {dst}, {base_dst};"));
+                    }
+                    k.line(format!(
+                        "st.shared.v4.b32 [{dst}], {{{},{},{},{}}};",
+                        e.out[0], e.out[1], e.out[2], e.out[3]
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Builds `paged_flash_prompt_f16_d{head_dim}`. Parameters `q, k_pool, v_pool, table, lens, out`, `q_heads`, `kv_heads`,
+/// `max_blocks`, `per_seat`, `scale` (`f32`).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_prompt_f16(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
+    paged_flash_prompt(target, head_dim, false)
+}
+
+/// Builds `paged_flash_prompt_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim` code
+/// bytes then one `f32` scale (stride `head_dim + 4`, four-byte aligned); a staged element is the code's value times
+/// the row's scale in `f32`, rounded to nearest-even `f16`, so everything after the staging is the `f16` kernel's.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_prompt_e4m3(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
+    paged_flash_prompt(target, head_dim, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKernel, EmitError> {
+    if !paged_flash_supports(head_dim) {
+        return Err(EmitError::BadOperand(
+            "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
+        ));
+    }
+    let d = head_dim;
+    let key_tile = key_tile(d);
+    let ksteps = d / 16;
+    let ntiles_d = d / 8;
+    let pitch = d * 2 + 16;
+    let tile_bytes = key_tile * pitch;
+    let parts = if e4m3 { d / 8 } else { d * 2 / 16 }; // pieces a key: 16 bytes of f16, or 8 E4M3 codes
+    let per_thread = key_tile * parts / 128;
+    let mut k = KernelBuilder::new(
+        target,
+        &format!(
+            "paged_flash_prompt_{}_d{d}",
+            if e4m3 { "e4m3" } else { "f16" }
+        ),
+    )?;
+    k.exact_block([128, 1, 1])?;
+    k.shared(2 * tile_bytes, 0);
+    for name in ["q", "k_pool", "v_pool", "table", "lens", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["q_heads", "kv_heads", "max_blocks", "per_seat"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    k.param("scale", ArgKind::F32)?;
+    let (q, kp, vp, table, lens, out) = (
+        k.ld_param("q")?,
+        k.ld_param("k_pool")?,
+        k.ld_param("v_pool")?,
+        k.ld_param("table")?,
+        k.ld_param("lens")?,
+        k.ld_param("out")?,
+    );
+    let (q_heads, kv_heads, max_blocks, per_seat) = (
+        k.ld_param("q_heads")?,
+        k.ld_param("kv_heads")?,
+        k.ld_param("max_blocks")?,
+        k.ld_param("per_seat")?,
+    );
+    let scale = k.ld_param("scale")?;
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+
+    let (tid, lane, wid, g, t) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (head, tile, tps, seat, first, valid, seat_row, base_row) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (group, kvh, tmp, tmp2) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {g}, {lane}, 2;"));
+    k.line(format!("and.b32 {t}, {lane}, 3;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("mov.u32 {tile}, %ctaid.y;"));
+    k.line(format!(
+        "add.u32 {tps}, {per_seat}, {};",
+        PAGED_FLASH_ROWS - 1
+    ));
+    k.line(format!("shr.u32 {tps}, {tps}, 6;"));
+    k.line(format!("div.u32 {seat}, {tile}, {tps};"));
+    k.line(format!("mul.lo.u32 {tmp}, {seat}, {tps};"));
+    k.line(format!("sub.u32 {first}, {tile}, {tmp};"));
+    k.line(format!("shl.b32 {first}, {first}, 6;"));
+    k.line(format!("sub.u32 {valid}, {per_seat}, {first};"));
+    k.line(format!("min.u32 {valid}, {valid}, {PAGED_FLASH_ROWS};"));
+    k.line(format!("mul.lo.u32 {seat_row}, {seat}, {per_seat};"));
+    k.line(format!("add.u32 {base_row}, {seat_row}, {first};"));
+    k.line(format!("div.u32 {group}, {q_heads}, {kv_heads};"));
+    k.line(format!("div.u32 {kvh}, {head}, {group};"));
+
+    // this lane's two rows (clamped into the tile), their lengths and validity
+    let (lr0, lr1, gr0, gr1, len0, len1, kmax) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (ok0, ok1) = (p(&mut k), p(&mut k));
+    let (la, lb) = (rd(&mut k), rd(&mut k));
+    k.line(format!("mad.lo.u32 {lr0}, {wid}, 16, {g};"));
+    k.line(format!("add.u32 {lr1}, {lr0}, 8;"));
+    k.line(format!("setp.lt.u32 {ok0}, {lr0}, {valid};"));
+    k.line(format!("setp.lt.u32 {ok1}, {lr1}, {valid};"));
+    k.line(format!("sub.u32 {tmp}, {valid}, 1;"));
+    k.line(format!("min.u32 {gr0}, {lr0}, {tmp};"));
+    k.line(format!("min.u32 {gr1}, {lr1}, {tmp};"));
+    k.line(format!("add.u32 {gr0}, {gr0}, {base_row};"));
+    k.line(format!("add.u32 {gr1}, {gr1}, {base_row};"));
+    k.line(format!("mad.wide.u32 {la}, {gr0}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {len0}, [{la}];"));
+    k.line(format!("mad.wide.u32 {lb}, {gr1}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {len1}, [{lb}];"));
+    // the block's longest row is its last valid one
+    k.line(format!("add.u32 {tmp}, {base_row}, {valid};"));
+    k.line(format!("sub.u32 {tmp}, {tmp}, 1;"));
+    k.line(format!("mad.wide.u32 {la}, {tmp}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {kmax}, [{la}];"));
+
+    // Q fragments: the f32 rows rounded to half
+    let afr: Vec<[Reg; 4]> = (0..ksteps)
+        .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+        .collect();
+    {
+        let (a0, a1) = (rd(&mut k), rd(&mut k));
+        let (lo, hi) = (fr(&mut k), fr(&mut k));
+        for (gr, a) in [(gr0, a0), (gr1, a1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
+        }
+        for (ks, f) in afr.iter().enumerate() {
+            let off = ks as u32 * 64;
+            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 32), (a1, 32)]
+                .into_iter()
+                .enumerate()
+            {
+                k.line(format!(
+                    "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
+                    off + extra
+                ));
+                k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+            }
+        }
+    }
+    // the table row of the seat
+    let tbase = rd(&mut k);
+    k.line(format!("mul.lo.u32 {tmp}, {seat_row}, {max_blocks};"));
+    k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
+
+    // state
+    let o: Vec<[Reg; 4]> = (0..ntiles_d)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    for c in &o {
+        for reg in c {
+            k.line(format!("mov.b32 {reg}, 0f00000000;"));
+        }
+    }
+    let (m0, m1, l0, l1) = (fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k));
+    k.line(format!("mov.b32 {m0}, 0fFF800000;"));
+    k.line(format!("mov.b32 {m1}, 0fFF800000;"));
+    k.line(format!("mov.b32 {l0}, 0f00000000;"));
+    k.line(format!("mov.b32 {l1}, 0f00000000;"));
+    let (sbase, vbase) = (r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
+    let scale2 = fr(&mut k);
+    k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
+    let s: Vec<[Reg; 4]> = (0..key_tile / 8)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    let pfr: Vec<[Reg; 4]> = (0..key_tile / 16)
+        .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+        .collect();
+    let more = p(&mut k);
+    let bfr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    let (bits, other_bits, other) = (r(&mut k), r(&mut k), fr(&mut k));
+    let ts = r(&mut k);
+    k.line(format!("mov.u32 {ts}, 0;"));
+
+    // the staging registers
+    let (piece, key, part, pos, blk, dst, size) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (inside, wide) = (p(&mut k), rd(&mut k));
+    let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
+    let e = E4m3Stage::new(&mut k);
+    // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
+    // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
+    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool| {
+        for j in 0..per_thread {
+            k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
+            emit_piece_split(k, key, part, piece, parts);
+            k.line(format!("add.u32 {pos}, {tile}, {key};"));
+            k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+            k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
+            k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+            k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+            k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
+            k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
+            k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+            k.line(format!(
+                "and.b32 {tmp2}, {pos}, {};",
+                FLASH_BLOCK_POSITIONS - 1
+            ));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
+            k.line(format!(
+                "add.u64 {src_k}, {wide}, {};",
+                if values { vp } else { kp }
+            ));
+            k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
+            k.line(format!("mad.lo.u32 {dst}, {part}, 16, {dst};"));
+            if values {
+                k.line(format!("add.u32 {dst}, {dst}, {tile_bytes};"));
+            }
+            k.line(format!(
+                "cp.async.cg.shared.global [{dst}], [{src_k}], 16, {size};"
+            ));
+        }
+        k.line("cp.async.commit_group;");
+    };
+    // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
+    // while its scores are formed, the next tile's keys while its probabilities meet the values.
+    if !e4m3 {
+        copy_f16(&mut k, ts, false);
+    }
+    let next_ts = r(&mut k);
+
+    k.label("TILES")?;
+    k.line(format!("setp.ge.u32 {more}, {ts}, {kmax};"));
+    k.line(format!("@{more} bra FINISH;"));
+    // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
+    if e4m3 {
+        E4m3TileStage {
+            target,
+            d,
+            tile_bytes,
+            parts,
+            per_thread,
+            pitch,
+            tid,
+            piece,
+            key,
+            part,
+            pos,
+            inside,
+            size,
+            tmp,
+            tmp2,
+            ta,
+            tbase,
+            blk,
+            kv_heads,
+            kvh,
+            wide,
+            src_k,
+            src_v,
+            dst,
+            sbase,
+            kp,
+            vp,
+            ts,
+            kmax,
+            e,
+        }
+        .emit(&mut k);
+        k.line("bar.sync 0;");
+    } else {
+        copy_f16(&mut k, ts, true);
+        // the tile's keys are in (its values may still be on their way)
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+    }
+    // ---- S = Q K^T ----
+    for c in &s {
+        for reg in c {
+            k.line(format!("mov.b32 {reg}, 0f00000000;"));
+        }
+    }
+    {
+        let kaddr = r(&mut k);
+        k.line(format!("mad.lo.u32 {kaddr}, {g}, {pitch}, {sbase};"));
+        k.line(format!("mad.lo.u32 {kaddr}, {t}, 4, {kaddr};"));
+        for ks in 0..ksteps {
+            for (nt, c) in s.iter().enumerate() {
+                let off = nt as u32 * 8 * pitch + ks * 32;
+                k.line(format!("ld.shared.b32 {}, [{kaddr}+{off}];", bfr[0]));
+                k.line(format!("ld.shared.b32 {}, [{kaddr}+{}];", bfr[1], off + 16));
+                k.mma_f16_m16n8k16_to(*c, afr[ks as usize], [bfr[0], bfr[1]], *c)?;
+            }
+        }
+    }
+    for c in &s {
+        for reg in c {
+            k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
+        }
+    }
+    if !e4m3 {
+        // every warp has read the keys: the next tile's go in their place
+        k.line("bar.sync 0;");
+        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        copy_f16(&mut k, next_ts, false);
+    }
+    // ---- the mask: a key at or past the row's length scores -inf ----
+    {
+        let (key, bad) = (r(&mut k), p(&mut k));
+        for (nt, c) in s.iter().enumerate() {
+            for (i, reg) in c.iter().enumerate() {
+                k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
+                k.line(format!(
+                    "add.u32 {key}, {key}, {};",
+                    nt as u32 * 8 + (i as u32 & 1)
+                ));
+                k.line(format!(
+                    "setp.ge.u32 {bad}, {key}, {};",
+                    if i < 2 { len0 } else { len1 }
+                ));
+                k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
+            }
+        }
+    }
+    // ---- online softmax ----
+    let (tmax0, tmax1, mnew0, mnew1, alpha0, alpha1, msafe0, msafe1) = (
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+    );
+    k.line(format!("mov.b32 {tmax0}, 0fFF800000;"));
+    k.line(format!("mov.b32 {tmax1}, 0fFF800000;"));
+    for c in &s {
+        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[0]));
+        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[1]));
+        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[2]));
+        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[3]));
+    }
+    for tm in [tmax0, tmax1] {
+        for offset in [1u32, 2] {
+            k.line(format!("mov.b32 {bits}, {tm};"));
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("mov.b32 {other}, {other_bits};"));
+            k.line(format!("max.f32 {tm}, {tm}, {other};"));
+        }
+    }
+    let neg_inf = p(&mut k);
+    for (tmax, m, mnew, msafe, alpha) in [
+        (tmax0, m0, mnew0, msafe0, alpha0),
+        (tmax1, m1, mnew1, msafe1, alpha1),
+    ] {
+        k.line(format!("max.f32 {mnew}, {m}, {tmax};"));
+        k.line(format!("setp.eq.f32 {neg_inf}, {mnew}, 0fFF800000;"));
+        k.line(format!("selp.f32 {msafe}, 0f00000000, {mnew}, {neg_inf};"));
+        k.line(format!("sub.rn.f32 {alpha}, {m}, {msafe};"));
+        k.line(format!("ex2.approx.ftz.f32 {alpha}, {alpha};"));
+        k.line(format!("mov.b32 {m}, {mnew};"));
+    }
+    for c in &s {
+        for (i, reg) in c.iter().enumerate() {
+            let msafe = if i < 2 { msafe0 } else { msafe1 };
+            k.line(format!("sub.rn.f32 {reg}, {reg}, {msafe};"));
+            k.line(format!("ex2.approx.ftz.f32 {reg}, {reg};"));
+        }
+    }
+    k.line(format!("mul.rn.f32 {l0}, {l0}, {alpha0};"));
+    k.line(format!("mul.rn.f32 {l1}, {l1}, {alpha1};"));
+    for c in &s {
+        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[0]));
+        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[1]));
+        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[2]));
+        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[3]));
+    }
+    for c in &o {
+        k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[0], c[0]));
+        k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[1], c[1]));
+        k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[2], c[2]));
+        k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[3], c[3]));
+    }
+    // ---- P as half A fragments ----
+    for (kk, frag) in pfr.iter().enumerate() {
+        let (lo, hi) = (&s[2 * kk], &s[2 * kk + 1]);
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[0], lo[1], lo[0]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[1], lo[3], lo[2]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[2], hi[1], hi[0]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[3], hi[3], hi[2]
+        ));
+    }
+    if !e4m3 {
+        // the tile's values are in (the next keys may still be on their way)
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+    }
+    // ---- O += P V ----
+    {
+        let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("shr.u32 {m}, {lane}, 3;"));
+        k.line(format!("and.b32 {rr}, {lane}, 7;"));
+        k.line(format!("and.b32 {tmp}, {m}, 1;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 8, {rr};"));
+        k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {vbase};"));
+        k.line(format!("shr.u32 {tmp}, {m}, 1;"));
+        k.line(format!("mad.lo.u32 {base}, {tmp}, 16, {base};"));
+        for (kk, frag) in pfr.iter().enumerate() {
+            for ndp in 0..d / 16 {
+                let off = kk as u32 * 16 * pitch + ndp * 32;
+                k.line(format!("add.u32 {vaddr}, {base}, {off};"));
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{},{},{},{}}}, [{vaddr}];",
+                    bfr[0], bfr[1], bfr[2], bfr[3]
+                ));
+                k.mma_f16_m16n8k16_to(
+                    o[2 * ndp as usize],
+                    *frag,
+                    [bfr[0], bfr[1]],
+                    o[2 * ndp as usize],
+                )?;
+                k.mma_f16_m16n8k16_to(
+                    o[2 * ndp as usize + 1],
+                    *frag,
+                    [bfr[2], bfr[3]],
+                    o[2 * ndp as usize + 1],
+                )?;
+            }
+        }
+    }
+    k.line("bar.sync 0;");
+    k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    k.line("bra TILES;");
+
+    // ---- the sums over the quad, the output divided, stored for the rows the tile holds ----
+    k.label("FINISH")?;
+    if !e4m3 {
+        // the copy of the keys past the last tile, never read
+        k.line("cp.async.wait_all;");
+    }
+    for l in [l0, l1] {
+        for offset in [1u32, 2] {
+            k.line(format!("mov.b32 {bits}, {l};"));
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("mov.b32 {other}, {other_bits};"));
+            k.line(format!("add.rn.f32 {l}, {l}, {other};"));
+        }
+    }
+    let (inv0, inv1) = (fr(&mut k), fr(&mut k));
+    k.line(format!("rcp.rn.f32 {inv0}, {l0};"));
+    k.line(format!("rcp.rn.f32 {inv1}, {l1};"));
+    {
+        let (a0, a1) = (rd(&mut k), rd(&mut k));
+        for (gr, a) in [(gr0, a0), (gr1, a1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {out};"));
+        }
+        for (nd, c) in o.iter().enumerate() {
+            let off = nd as u32 * 32;
+            k.line(format!("mul.rn.f32 {}, {}, {inv0};", c[0], c[0]));
+            k.line(format!("mul.rn.f32 {}, {}, {inv0};", c[1], c[1]));
+            k.line(format!("mul.rn.f32 {}, {}, {inv1};", c[2], c[2]));
+            k.line(format!("mul.rn.f32 {}, {}, {inv1};", c[3], c[3]));
+            k.line(format!(
+                "@{ok0} st.global.v2.f32 [{a0}+{off}], {{{},{}}};",
+                c[0], c[1]
+            ));
+            k.line(format!(
+                "@{ok1} st.global.v2.f32 [{a1}+{off}], {{{},{}}};",
+                c[2], c[3]
+            ));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flash_kernels_build_for_every_served_head_width_and_refuse_the_others() {
+        for d in [176, 208, 240] {
+            assert!(!paged_flash_supports(d), "{d}");
+            assert!(paged_flash_prompt_f16(Target::Sm86, d).is_err(), "{d}");
+        }
+        for d in (64..=256).step_by(16).filter(|d| paged_flash_supports(*d)) {
+            for target in [Target::Sm86, Target::Sm121a] {
+                for kernel in [
+                    paged_flash_prompt_f16(target, d),
+                    paged_flash_prompt_e4m3(target, d),
+                    crate::emitter::kernels::paged_flash_split::paged_flash_prompt_split_f16(
+                        target,
+                        d,
+                        AttentionAccumulate::F32,
+                    ),
+                    crate::emitter::kernels::paged_flash_split::paged_flash_prompt_split_e4m3(
+                        target,
+                        d,
+                        AttentionAccumulate::F32,
+                    ),
+                    crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_f16(
+                        target,
+                        d,
+                        AttentionAccumulate::F32,
+                    ),
+                    crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_e4m3(
+                        target,
+                        d,
+                        AttentionAccumulate::F32,
+                    ),
+                ] {
+                    kernel.expect("builds");
+                }
+            }
+        }
+        // pieces of a key tile: shifted where the count to a row is a power of two, else divided
+        for (parts, shifted) in [(8, true), (10, false), (14, false), (16, true)] {
+            let mut k = KernelBuilder::new(Target::Sm86, "piece_split").expect("a builder");
+            let (key, part, piece) = (
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+                k.reg(RegClass::B32),
+            );
+            emit_piece_split(&mut k, key, part, piece, parts);
+            k.line("ret;");
+            let text = k.finish().expect("a kernel").image.text().to_owned();
+            assert_eq!(text.contains("shr.u32"), shifted, "{parts}");
+            assert_eq!(text.contains("div.u32"), !shifted, "{parts}");
+        }
+        for refused in [0, 16, 32, 48, 72, 100, 264, 320] {
+            assert!(!paged_flash_supports(refused), "{refused}");
+        }
+        // the tile origin is one rule of the width: 64 positions up to 144, 32 above
+        assert_eq!(
+            (key_tile(128), key_tile(144), key_tile(160), key_tile(256)),
+            (64, 64, 32, 32)
+        );
+    }
+
+    #[test]
+    fn the_paged_flash_kernel_builds_for_its_head_widths() {
+        for d in [64, 128] {
+            let kernel = paged_flash_prompt_f16(Target::Sm121a, d).expect("builds");
+            assert_eq!(kernel.descriptor.bounds.exact_block, Some([128, 1, 1]));
+            let e4m3 = paged_flash_prompt_e4m3(Target::Sm121a, d).expect("builds");
+            assert!(e4m3.image.text().contains("cvt.rn.f16x2.e4m3x2"));
+            let portable = paged_flash_prompt_e4m3(Target::Sm86, d).expect("builds");
+            assert!(!portable.image.text().contains("e4m3x2"));
+        }
+        let wide = paged_flash_prompt_f16(Target::Sm121a, 256).expect("builds");
+        assert!(wide.image.text().contains("paged_flash_prompt_f16_d256"));
+        assert!(paged_flash_prompt_f16(Target::Sm121a, 72).is_err());
+        assert!(!paged_flash_supports(72));
+    }
+
+    #[test]
+    fn the_launch_covers_every_tile_of_every_seat() {
+        assert_eq!(
+            paged_flash_launch_config(256 * 3, 256, 32)
+                .expect("a launch")
+                .grid,
+            [32, 12, 1]
+        );
+        assert_eq!(
+            paged_flash_launch_config(130, 130, 8)
+                .expect("a launch")
+                .grid,
+            [8, 3, 1]
+        );
+        assert!(paged_flash_launch_config(10, 4, 8).is_none());
+    }
+}

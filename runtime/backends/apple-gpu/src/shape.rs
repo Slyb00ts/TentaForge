@@ -1,0 +1,1565 @@
+// =============================================================================
+// File: shape.rs
+// Description: Kernel shapes this backend computes, validated before anything reaches the device.
+// Example: let shape = GemvShape::new(BlockFormat::Q4K, 5120, 17408)?; shape.weight_bytes()
+// =============================================================================
+//! These checks hold on every platform, so they are compiled and tested off macOS too.
+
+use tenta_quant::{
+    K_QUANT_ELEMENTS, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
+    Q8_0_ELEMENTS,
+};
+
+use crate::error::MetalError;
+
+/// Bytes in one `f32` or `u32`.
+const ELEMENT_BYTES: usize = 4;
+/// The widest attention head the decode kernel holds: eight elements per lane.
+pub const MAX_ATTENTION_WIDTH: u32 = 256;
+/// The largest element count a kernel indexes with a 32-bit thread index. Kernels step an index
+/// by up to 1024 threads at a time, so a count closer to `u32::MAX` than that would wrap the index
+/// and loop or skip elements; the margin keeps every step below the wrap.
+pub const MAX_INDEXED_ELEMENTS: u32 = u32::MAX - 4096;
+
+fn indexed(kernel: &'static str, factors: &[u32]) -> Result<u32, MetalError> {
+    factors
+        .iter()
+        .try_fold(1u32, |product, factor| product.checked_mul(*factor))
+        .filter(|elements| *elements <= MAX_INDEXED_ELEMENTS)
+        .ok_or_else(|| {
+            invalid(kernel)(format!(
+                "{factors:?} is more than {MAX_INDEXED_ELEMENTS} indexed elements"
+            ))
+        })
+}
+
+fn invalid(kernel: &'static str) -> impl Fn(String) -> MetalError {
+    move |reason| MetalError::InvalidShape { kernel, reason }
+}
+
+fn bytes_of(kernel: &'static str, factors: &[u32]) -> Result<usize, MetalError> {
+    factors
+        .iter()
+        .try_fold(ELEMENT_BYTES, |product, factor| {
+            product.checked_mul(*factor as usize)
+        })
+        .ok_or_else(|| invalid(kernel)(format!("{factors:?} overflows")))
+}
+
+/// A GGUF block encoding a weight matrix is stored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFormat {
+    Q4K,
+    /// `Q5_K`: 176 bytes a block of 256 — `d`, `dmin`, twelve packed bytes of scales and minima,
+    /// 32 bytes of fifth bits, 128 bytes of low nibbles (the published layout, ADR-0016 code 121
+    /// keeps the blocks whole).
+    Q5K,
+    Q6K,
+    Q80,
+    /// ADR-0016's resident Q8 (destination code 6): a 256-element step of eight fp16 scales and
+    /// 256 values stored XOR `0x80`, 272 bytes.
+    Q8Step,
+    /// Exact affine resident steps: F32 scale/bias pairs followed by half-split code chunks.
+    Affine(tenta_execution_artifact::AffineResident),
+    /// Resident BF16 (destination code 71): a 256-element step of 512 bytes, the values' bits in
+    /// the half-precision product's lane order (`bf16_resident_offset`).
+    Bf16,
+    /// Resident MXFP4 (destination code 95): eight E8M0 scales then 128 bytes of E2M1 codes,
+    /// 136 bytes a 256-element step (`relay_mxfp4_step`).
+    Mxfp4,
+    /// Resident NVFP4 (destination code 5): sixteen E4M3 group scales then 128 bytes of E2M1
+    /// codes, 144 bytes a 256-element step (`pack_nvfp4_row`).
+    Nvfp4,
+}
+
+/// The largest row-group shift a matrix layout takes: ADR-0016 interleaves rows by 32.
+pub const MAX_GROUP_SHIFT: u32 = 5;
+
+impl BlockFormat {
+    pub const fn block_elements(self) -> u32 {
+        match self {
+            Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Q8Step
+            | Self::Bf16
+            | Self::Mxfp4
+            | Self::Nvfp4 => K_QUANT_ELEMENTS as u32,
+            Self::Q80 => Q8_0_ELEMENTS as u32,
+            Self::Affine(_) => 128,
+        }
+    }
+
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q4K => Q4_K_BLOCK_BYTES,
+            Self::Q5K => Q5_K_BLOCK_BYTES,
+            Self::Q6K => Q6_K_BLOCK_BYTES,
+            Self::Q80 => Q8_0_BLOCK_BYTES,
+            // Eight Q8_0 blocks re-laid: their eight fp16 scales together, then their 256 values.
+            Self::Q8Step => 8 * Q8_0_BLOCK_BYTES,
+            Self::Affine(setting) => setting.step_bytes(),
+            Self::Bf16 => tenta_execution_artifact::BF16_STEP_BYTES,
+            Self::Mxfp4 => tenta_execution_artifact::MXFP4_STEP_BYTES,
+            Self::Nvfp4 => tenta_execution_artifact::NVFP4_STEP_BYTES,
+        }
+    }
+}
+
+/// A block-encoded matrix of `rows` rows, each `columns` long, multiplied by one `f32` vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvShape {
+    format: BlockFormat,
+    rows: u32,
+    columns: u32,
+    /// log2 of the rows a group holds its blocks together for; zero is row after row.
+    group_shift: u32,
+}
+
+impl GemvShape {
+    pub fn new(format: BlockFormat, rows: u32, columns: u32) -> Result<Self, MetalError> {
+        let refuse = invalid(match format {
+            BlockFormat::Q4K => "q4_k_product",
+            BlockFormat::Q5K => "q5_k_product",
+            BlockFormat::Q6K => "q6_k_product",
+            BlockFormat::Q80 => "q8_0_product",
+            BlockFormat::Q8Step => "q8_step_product",
+            BlockFormat::Affine(_) => "affine_product",
+            BlockFormat::Bf16 => "bf16_product",
+            BlockFormat::Mxfp4 => "mxfp4_product",
+            BlockFormat::Nvfp4 => "nvfp4_product",
+        });
+        if rows == 0 || columns == 0 {
+            return Err(refuse(format!("{rows} rows by {columns} columns is empty")));
+        }
+        let elements = format.block_elements();
+        if !columns.is_multiple_of(elements) {
+            return Err(refuse(format!(
+                "{columns} columns is not a whole number of {elements}-element blocks"
+            )));
+        }
+        let shape = Self {
+            format,
+            rows,
+            columns,
+            group_shift: 0,
+        };
+        shape
+            .checked_weight_bytes()
+            .ok_or_else(|| refuse(format!("{rows} rows by {columns} columns overflows")))?;
+        Ok(shape)
+    }
+
+    /// **The same matrix in ADR-0016's interleaved layout**: rows in groups of `1 << shift`, each
+    /// group holding one step of all its rows together. A row count that is not a whole number of
+    /// groups reads the first `rows` rows of a layout padded to whole groups — the recurrence's 16
+    /// gate rows inside the 32-row group the producer stores them in — and the weights it requires
+    /// are the padded layout's. Refused for a shift past [`MAX_GROUP_SHIFT`].
+    pub fn with_group_shift(self, shift: u32) -> Result<Self, MetalError> {
+        if shift > MAX_GROUP_SHIFT {
+            return Err(invalid("gemv")(format!(
+                "a group of 2^{shift} rows is past the 2^{MAX_GROUP_SHIFT} ADR-0016 groups by"
+            )));
+        }
+        let shape = Self {
+            group_shift: shift,
+            ..self
+        };
+        shape
+            .checked_weight_bytes()
+            .ok_or_else(|| invalid("gemv")(format!("{} padded rows overflow", self.rows)))?;
+        Ok(shape)
+    }
+
+    pub const fn group_shift(self) -> u32 {
+        self.group_shift
+    }
+
+    pub const fn format(self) -> BlockFormat {
+        self.format
+    }
+
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub const fn columns(self) -> u32 {
+        self.columns
+    }
+
+    pub const fn blocks_per_row(self) -> u32 {
+        self.columns / self.format.block_elements()
+    }
+
+    pub fn weight_bytes(self) -> usize {
+        self.checked_weight_bytes()
+            .expect("checked when the shape was made")
+    }
+
+    pub const fn input_bytes(self) -> usize {
+        self.columns as usize * ELEMENT_BYTES
+    }
+
+    pub const fn output_bytes(self) -> usize {
+        self.rows as usize * ELEMENT_BYTES
+    }
+
+    /// The rows the layout stores: whole groups of `1 << group_shift`.
+    const fn stored_rows(self) -> usize {
+        let group = 1_usize << self.group_shift;
+        (self.rows as usize).div_ceil(group) * group
+    }
+
+    fn checked_weight_bytes(self) -> Option<usize> {
+        self.stored_rows()
+            .checked_mul(self.blocks_per_row() as usize)?
+            .checked_mul(self.format.block_bytes())
+    }
+}
+
+/// `rows` rows of `columns` `f32`s, each normalised by its root mean square and scaled by one
+/// shared weight vector.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RmsNormShape {
+    rows: u32,
+    columns: u32,
+    epsilon: f32,
+    /// Elements from one input row's start to the next: `columns` unless set by
+    /// [`RmsNormShape::with_input_stride`]. The output is always contiguous.
+    input_stride: u32,
+}
+
+impl RmsNormShape {
+    pub fn new(rows: u32, columns: u32, epsilon: f32) -> Result<Self, MetalError> {
+        let refuse = invalid("rms_norm_f32");
+        if rows == 0 || columns == 0 {
+            return Err(refuse(format!("{rows} rows by {columns} columns is empty")));
+        }
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(refuse(format!(
+                "epsilon {epsilon} is not a positive finite number"
+            )));
+        }
+        bytes_of("rms_norm_f32", &[rows, columns])?;
+        indexed("rms_norm_f32", &[columns])?;
+        Ok(Self {
+            rows,
+            columns,
+            epsilon,
+            input_stride: columns,
+        })
+    }
+
+    /// **The same norm over input rows `stride` elements apart** — a head's query inside Qwen's
+    /// interleaved `[query | gate]` projection is read at stride 512 and written contiguously, which
+    /// de-interleaves it in the same pass. The stride is at least the row.
+    pub fn with_input_stride(self, stride: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("rms_norm_f32");
+        if stride < self.columns {
+            return Err(refuse(format!(
+                "an input stride of {stride} is shorter than a row of {}",
+                self.columns
+            )));
+        }
+        bytes_of("rms_norm_f32", &[self.rows, stride])?;
+        Ok(Self {
+            input_stride: stride,
+            ..self
+        })
+    }
+
+    pub const fn input_stride(self) -> u32 {
+        self.input_stride
+    }
+
+    /// The input bytes the last row ends at.
+    pub const fn input_bytes(self) -> usize {
+        ((self.rows as usize - 1) * self.input_stride as usize + self.columns as usize)
+            * ELEMENT_BYTES
+    }
+
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub const fn columns(self) -> u32 {
+        self.columns
+    }
+
+    pub const fn epsilon(self) -> f32 {
+        self.epsilon
+    }
+
+    pub const fn matrix_bytes(self) -> usize {
+        self.rows as usize * self.columns as usize * ELEMENT_BYTES
+    }
+
+    pub const fn weight_bytes(self) -> usize {
+        self.columns as usize * ELEMENT_BYTES
+    }
+}
+
+/// The number of `u32`s a fill writes over a buffer of `bytes`.
+pub fn fill_elements(bytes: usize) -> Result<u32, MetalError> {
+    let refuse = invalid("fill_u32");
+    if !bytes.is_multiple_of(ELEMENT_BYTES) {
+        return Err(refuse(format!(
+            "{bytes} bytes is not a whole number of u32s"
+        )));
+    }
+    let count = u32::try_from(bytes / ELEMENT_BYTES)
+        .map_err(|_| refuse(format!("{bytes} bytes is more than u32::MAX elements")))?;
+    indexed("fill_u32", &[count])
+}
+
+/// `count` `f32`s combined element by element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElementwiseShape {
+    count: u32,
+}
+
+impl ElementwiseShape {
+    pub fn new(count: u32) -> Result<Self, MetalError> {
+        if count == 0 {
+            return Err(invalid("elementwise")("no elements".to_owned()));
+        }
+        indexed("elementwise", &[count])?;
+        Ok(Self { count })
+    }
+
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+
+    pub const fn bytes(self) -> usize {
+        self.count as usize * ELEMENT_BYTES
+    }
+}
+
+/// Which elements of a head a rotary pair joins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotaryPairing {
+    /// Element `p` with `p + rotary_width / 2`, as Qwen and NeoX lay a head out.
+    Split,
+    /// Element `2p` with `2p + 1`.
+    Adjacent,
+}
+
+/// `rows` rows of `heads` heads of `head_width` `f32`s, whose first `rotary_width` elements rotate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotaryShape {
+    rows: u32,
+    heads: u32,
+    head_width: u32,
+    rotary_width: u32,
+    pairing: RotaryPairing,
+}
+
+impl RotaryShape {
+    pub fn new(
+        rows: u32,
+        heads: u32,
+        head_width: u32,
+        rotary_width: u32,
+        pairing: RotaryPairing,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("rotary_f32");
+        if rows == 0 || heads == 0 || rotary_width == 0 {
+            return Err(refuse(format!(
+                "{rows} rows, {heads} heads, {rotary_width} rotary elements is empty"
+            )));
+        }
+        if !rotary_width.is_multiple_of(2) || rotary_width > head_width {
+            return Err(refuse(format!(
+                "{rotary_width} rotary elements is odd or wider than a {head_width}-element head"
+            )));
+        }
+        bytes_of("rotary_f32", &[rows, heads, head_width])?;
+        indexed("rotary_f32", &[rows, heads, rotary_width / 2])?;
+        indexed("rotary_f32", &[rows, rotary_width])?;
+        Ok(Self {
+            rows,
+            heads,
+            head_width,
+            rotary_width,
+            pairing,
+        })
+    }
+
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub const fn heads(self) -> u32 {
+        self.heads
+    }
+
+    pub const fn head_width(self) -> u32 {
+        self.head_width
+    }
+
+    pub const fn pairs(self) -> u32 {
+        self.rotary_width / 2
+    }
+
+    pub const fn pairing(self) -> RotaryPairing {
+        self.pairing
+    }
+
+    pub const fn values_bytes(self) -> usize {
+        self.rows as usize * self.heads as usize * self.head_width as usize * ELEMENT_BYTES
+    }
+
+    pub const fn table_bytes(self) -> usize {
+        self.rows as usize * self.pairs() as usize * 2 * ELEMENT_BYTES
+    }
+
+    /// The `(cos, sin)` table for one position per row, computed on the host exactly as the CPU
+    /// reference computes it: frequency `base^(-2p / rotary_width)`, angle `position * frequency`.
+    pub fn table(self, base: f32, positions: &[u32]) -> Result<Vec<f32>, MetalError> {
+        let refuse = invalid("rotary_f32");
+        if positions.len() != self.rows as usize {
+            return Err(refuse(format!(
+                "{} positions for {} rows",
+                positions.len(),
+                self.rows
+            )));
+        }
+        if !base.is_finite() || base <= 0.0 {
+            return Err(refuse(format!(
+                "frequency base {base} is not positive and finite"
+            )));
+        }
+        let mut table = Vec::with_capacity(self.table_bytes() / ELEMENT_BYTES);
+        for position in positions {
+            for pair in 0..self.pairs() {
+                let frequency = base.powf(-((2 * pair) as f32) / self.rotary_width as f32);
+                let (sin, cos) = (*position as f32 * frequency).sin_cos();
+                table.extend([cos, sin]);
+            }
+        }
+        Ok(table)
+    }
+
+    /// The `(cos, sin)` table for three position ids a row (`[t, row, col]`, the IMROPE layout of
+    /// the Qwen 3.8 language model): pair `p` turns by the id of the stream
+    /// [`tenta_schedule::imrope::imrope_stream`] names for it, at the frequency `p` has in
+    /// [`Self::table`]. A row whose three ids are equal gets exactly that row of [`Self::table`].
+    pub fn table_ids(self, base: f32, ids: &[[u32; 3]]) -> Result<Vec<f32>, MetalError> {
+        let refuse = invalid("rotary_f32");
+        if ids.len() != self.rows as usize {
+            return Err(refuse(format!(
+                "{} position triples for {} rows",
+                ids.len(),
+                self.rows
+            )));
+        }
+        if !base.is_finite() || base <= 0.0 {
+            return Err(refuse(format!(
+                "frequency base {base} is not positive and finite"
+            )));
+        }
+        let mut table = Vec::with_capacity(self.table_bytes() / ELEMENT_BYTES);
+        for row in ids {
+            for pair in 0..self.pairs() {
+                let frequency = base.powf(-((2 * pair) as f32) / self.rotary_width as f32);
+                let position = row[tenta_schedule::imrope::imrope_stream(pair as usize)];
+                let (sin, cos) = (position as f32 * frequency).sin_cos();
+                table.extend([cos, sin]);
+            }
+        }
+        Ok(table)
+    }
+}
+
+/// The bytes of one whole greedy pick record (`GreedyPickRepr`: token, candidates, value bits,
+/// reserved), as `pick_rows_f32` writes it.
+pub const PICK_RECORD_BYTES: usize = 16;
+
+/// **What `pick_rows_f32` writes a picked row**: the whole 16-byte record, or its token alone (a
+/// drafter's next token, read by the next gather of the same command buffer or by the host).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickRecord {
+    Whole,
+    Token,
+}
+
+impl PickRecord {
+    /// The words written a picked row.
+    pub const fn words(self) -> u32 {
+        match self {
+            Self::Whole => 4,
+            Self::Token => 1,
+        }
+    }
+}
+
+/// **The greedy pick of `picks` rows of a buffer of `f32` rows `width` wide**
+/// (`GreedyPickRepr::of_row` of each), the rows named by a list of row indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickShape {
+    picks: u32,
+    width: u32,
+    record: PickRecord,
+}
+
+impl PickShape {
+    pub fn new(picks: u32, width: u32, record: PickRecord) -> Result<Self, MetalError> {
+        if picks == 0 || width == 0 {
+            return Err(invalid("pick_rows_f32")(format!(
+                "{picks} picks of rows {width} wide"
+            )));
+        }
+        indexed("pick_rows_f32", &[width])?;
+        Ok(Self {
+            picks,
+            width,
+            record,
+        })
+    }
+
+    pub const fn picks(self) -> u32 {
+        self.picks
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn record(self) -> PickRecord {
+        self.record
+    }
+
+    /// The bytes of one row of values.
+    pub const fn row_bytes(self) -> usize {
+        self.width as usize * ELEMENT_BYTES
+    }
+
+    /// The bytes of the row index list.
+    pub const fn index_bytes(self) -> usize {
+        self.picks as usize * ELEMENT_BYTES
+    }
+
+    /// The bytes the picks write.
+    pub const fn output_bytes(self) -> usize {
+        self.picks as usize * self.record.words() as usize * ELEMENT_BYTES
+    }
+}
+
+/// The bytes of one sampling-parameter record as `sample_rows_f32` reads it (`SampleParams`: the
+/// scale, the nucleus mass, the top-k bound, a zero word, the seed and the generator counter).
+pub const SAMPLE_PARAMS_BYTES: usize = 32;
+
+/// **The sampled pick of `picks` rows of a buffer of `f32` rows `width` wide**
+/// (`SampledPickRepr::of_row` of each under its own parameters). One list buffer carries the row
+/// index of pick `p` at word `index_base + p` and, from byte `params_offset`, the
+/// [`SAMPLE_PARAMS_BYTES`] record of pick `p` at record `p`; pick `p` writes its 16-byte record at
+/// record `record_base + p`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleShape {
+    picks: u32,
+    width: u32,
+    record_base: u32,
+    index_base: u32,
+    params_offset: u32,
+}
+
+impl SampleShape {
+    pub fn new(
+        picks: u32,
+        width: u32,
+        record_base: u32,
+        index_base: u32,
+        params_offset: u32,
+    ) -> Result<Self, MetalError> {
+        if picks == 0 || width == 0 || !params_offset.is_multiple_of(8) {
+            return Err(invalid("sample_rows_f32")(format!(
+                "{picks} picks of rows {width} wide, parameters at byte {params_offset}"
+            )));
+        }
+        indexed("sample_rows_f32", &[width])?;
+        Ok(Self {
+            picks,
+            width,
+            record_base,
+            index_base,
+            params_offset,
+        })
+    }
+
+    pub const fn picks(self) -> u32 {
+        self.picks
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn record_base(self) -> u32 {
+        self.record_base
+    }
+
+    pub const fn index_base(self) -> u32 {
+        self.index_base
+    }
+
+    pub const fn params_offset(self) -> u32 {
+        self.params_offset
+    }
+
+    /// The bytes of one row of values.
+    pub const fn row_bytes(self) -> usize {
+        self.width as usize * ELEMENT_BYTES
+    }
+
+    /// The bytes the list buffer must hold: the indices and the parameters.
+    pub const fn list_bytes(self) -> usize {
+        let indices = (self.index_base as usize + self.picks as usize) * ELEMENT_BYTES;
+        let params = self.params_offset as usize + self.picks as usize * SAMPLE_PARAMS_BYTES;
+        if indices > params { indices } else { params }
+    }
+
+    /// The bytes the records end at (the base included).
+    pub const fn output_bytes(self) -> usize {
+        (self.record_base as usize + self.picks as usize) * PICK_RECORD_BYTES
+    }
+}
+
+/// `tokens` rows of a `vocabulary`-row block-encoded table, dequantised to `f32` rows of
+/// `columns`: the embedding gather.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatherShape {
+    format: BlockFormat,
+    vocabulary: u32,
+    columns: u32,
+    tokens: u32,
+    /// As [`GemvShape::group_shift`]: zero is the row-major table, five ADR-0016's interleaved one
+    /// (the tied `Q6_K` embedding of the Qwen3.5 hybrid, code 8).
+    group_shift: u32,
+}
+
+impl GatherShape {
+    pub fn new(
+        format: BlockFormat,
+        vocabulary: u32,
+        columns: u32,
+        tokens: u32,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("rows_f32");
+        if matches!(format, BlockFormat::Q80) {
+            return Err(refuse(format!("{format:?} rows have no gather kernel")));
+        }
+        if tokens == 0 {
+            return Err(refuse("no tokens".to_owned()));
+        }
+        let table = GemvShape::new(format, vocabulary, columns).map_err(|error| match error {
+            MetalError::InvalidShape { reason, .. } => refuse(reason),
+            other => other,
+        })?;
+        bytes_of("rows_f32", &[tokens, columns])?;
+        Ok(Self {
+            format: table.format(),
+            vocabulary,
+            columns,
+            tokens,
+            group_shift: 0,
+        })
+    }
+
+    pub const fn format(self) -> BlockFormat {
+        self.format
+    }
+
+    pub const fn vocabulary(self) -> u32 {
+        self.vocabulary
+    }
+
+    /// **The same gather over ADR-0016's interleaved table** (see [`GemvShape::with_group_shift`]).
+    pub fn with_group_shift(self, shift: u32) -> Result<Self, MetalError> {
+        GemvShape::new(self.format, self.vocabulary, self.columns)?.with_group_shift(shift)?;
+        Ok(Self {
+            group_shift: shift,
+            ..self
+        })
+    }
+
+    pub const fn group_shift(self) -> u32 {
+        self.group_shift
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    pub const fn blocks_per_row(self) -> u32 {
+        self.columns / self.format.block_elements()
+    }
+
+    pub const fn table_bytes(self) -> usize {
+        let group = 1_usize << self.group_shift;
+        (self.vocabulary as usize).div_ceil(group)
+            * group
+            * self.blocks_per_row() as usize
+            * self.format.block_bytes()
+    }
+
+    pub const fn token_bytes(self) -> usize {
+        self.tokens as usize * ELEMENT_BYTES
+    }
+
+    pub const fn output_bytes(self) -> usize {
+        self.tokens as usize * self.columns as usize * ELEMENT_BYTES
+    }
+}
+
+/// `tokens` query rows of `query_heads` heads against a cache of `kv_heads` heads, every head
+/// `width` `f32`s. Query row `t` sits at position `history + t` and attends causally to positions
+/// `0 ..= history + t`; decode is one row. Scores are multiplied by `scale` (the model's query
+/// scale; the reference models use `1 / sqrt(width)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttentionShape {
+    query_heads: u32,
+    kv_heads: u32,
+    width: u32,
+    tokens: u32,
+    history: u32,
+    scale: f32,
+}
+
+/// Whole-input attention, bidirectional or causal, optionally limited to an inclusive sliding
+/// radius, over `rows` query rows of one or several inputs laid one after another. The inputs and
+/// the query rows each owns are named by `tiles` (see `EncoderTile` in the kernel source): a tile
+/// is up to [`ENCODER_TILE_ROWS`] rows of one input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EncoderAttentionShape {
+    pub(crate) query_heads: u32,
+    pub(crate) kv_heads: u32,
+    pub(crate) width: u32,
+    pub(crate) rows: u32,
+    pub(crate) tiles: u32,
+    /// The cache positions the inputs span from the table's first entry: what the table is
+    /// checked for.
+    pub(crate) reach: u32,
+    pub(crate) radius: u32,
+    pub(crate) scale: f32,
+    pub(crate) causal: bool,
+}
+
+/// The query rows one tile of an encoder attention dispatch owns, at most.
+pub const ENCODER_TILE_ROWS: u32 = 64;
+
+impl EncoderAttentionShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        query_heads: u32,
+        kv_heads: u32,
+        width: u32,
+        rows: u32,
+        tiles: u32,
+        reach: u32,
+        radius: Option<u32>,
+        scale: f32,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("encoder_attention_paged_f16");
+        if query_heads == 0
+            || kv_heads == 0
+            || rows == 0
+            || tiles == 0
+            || reach == 0
+            || !query_heads.is_multiple_of(kv_heads)
+        {
+            return Err(refuse(
+                "empty or incompatible attention heads/rows".to_owned(),
+            ));
+        }
+        if width == 0 || width > 512 || !scale.is_finite() || scale <= 0.0 {
+            return Err(refuse(
+                "unsupported head width or attention scale".to_owned(),
+            ));
+        }
+        indexed("encoder_attention_paged_f16", &[rows, tiles])?;
+        bytes_of("encoder_attention_paged_f16", &[rows, query_heads, width])?;
+        bytes_of("encoder_attention_paged_f16", &[rows, kv_heads, width])?;
+        Ok(Self {
+            query_heads,
+            kv_heads,
+            width,
+            rows,
+            tiles,
+            reach,
+            radius: radius.unwrap_or(u32::MAX),
+            scale,
+            causal: false,
+        })
+    }
+
+    /// Every query reads only keys up to its own position when the model declares causal attention.
+    pub const fn with_causal(self, causal: bool) -> Self {
+        Self { causal, ..self }
+    }
+
+    pub const fn query_bytes(self) -> usize {
+        self.rows as usize * self.query_heads as usize * self.width as usize * ELEMENT_BYTES
+    }
+
+    /// The bytes of the tile table this shape reads: five words a tile.
+    pub const fn tile_bytes(self) -> usize {
+        self.tiles as usize * ENCODER_TILE_WORDS * 4
+    }
+}
+
+/// The words of one tile of an encoder attention dispatch: `row_base`, `tokens`, `block_base`,
+/// `first`, `rows`.
+pub const ENCODER_TILE_WORDS: usize = 5;
+
+impl AttentionShape {
+    pub fn new(
+        query_heads: u32,
+        kv_heads: u32,
+        width: u32,
+        tokens: u32,
+        history: u32,
+        scale: f32,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("attention_f32");
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(refuse(format!(
+                "scale {scale} is not a positive finite number"
+            )));
+        }
+        if query_heads == 0 || kv_heads == 0 || width == 0 || tokens == 0 {
+            return Err(refuse(format!(
+                "{query_heads} query heads, {kv_heads} key heads, width {width}, \
+                 {tokens} tokens is empty"
+            )));
+        }
+        if !query_heads.is_multiple_of(kv_heads) {
+            return Err(refuse(format!(
+                "{query_heads} query heads do not divide into {kv_heads} key heads"
+            )));
+        }
+        if width > MAX_ATTENTION_WIDTH {
+            return Err(refuse(format!(
+                "width {width} exceeds {MAX_ATTENTION_WIDTH}"
+            )));
+        }
+        let positions = history
+            .checked_add(tokens)
+            .filter(|positions| *positions <= MAX_INDEXED_ELEMENTS)
+            .ok_or_else(|| refuse(format!("{history} + {tokens} positions overflows")))?;
+        bytes_of("attention_f32", &[positions, kv_heads, width])?;
+        bytes_of("attention_f32", &[tokens, query_heads, width])?;
+        Ok(Self {
+            query_heads,
+            kv_heads,
+            width,
+            tokens,
+            history,
+            scale,
+        })
+    }
+
+    pub const fn query_heads(self) -> u32 {
+        self.query_heads
+    }
+
+    pub const fn kv_heads(self) -> u32 {
+        self.kv_heads
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    pub const fn history(self) -> u32 {
+        self.history
+    }
+
+    pub const fn scale(self) -> f32 {
+        self.scale
+    }
+
+    pub const fn query_bytes(self) -> usize {
+        self.tokens as usize * self.query_heads as usize * self.width as usize * ELEMENT_BYTES
+    }
+
+    /// The cache rows the last query row reads: every position up to and including its own.
+    pub const fn cache_bytes(self) -> usize {
+        (self.history as usize + self.tokens as usize)
+            * self.kv_heads as usize
+            * self.width as usize
+            * ELEMENT_BYTES
+    }
+}
+
+/// `tokens` rows of `row_elements` `f32`s written into a cache at rows `first_row ..`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppendShape {
+    row_elements: u32,
+    first_row: u32,
+    tokens: u32,
+}
+
+impl AppendShape {
+    pub fn new(row_elements: u32, first_row: u32, tokens: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("kv_append_f32");
+        if row_elements == 0 || tokens == 0 {
+            return Err(refuse(format!(
+                "{tokens} rows of {row_elements} elements is empty"
+            )));
+        }
+        indexed("kv_append_f32", &[tokens, row_elements])?;
+        let rows = first_row
+            .checked_add(tokens)
+            .ok_or_else(|| refuse(format!("rows from {first_row} plus {tokens} overflow")))?;
+        bytes_of("kv_append_f32", &[rows, row_elements])?;
+        Ok(Self {
+            row_elements,
+            first_row,
+            tokens,
+        })
+    }
+
+    pub const fn count(self) -> u32 {
+        self.tokens * self.row_elements
+    }
+
+    /// The first cache element written: 64 bits, since a cache can hold more than `u32::MAX`.
+    pub const fn first_element(self) -> u64 {
+        self.first_row as u64 * self.row_elements as u64
+    }
+
+    /// The kernel's `AppendParams`: the element count, then the first element as its low and
+    /// high 32-bit words.
+    pub const fn words(self) -> [u32; 3] {
+        let first = self.first_element();
+        [self.count(), first as u32, (first >> 32) as u32]
+    }
+
+    pub const fn source_bytes(self) -> usize {
+        self.count() as usize * ELEMENT_BYTES
+    }
+
+    /// The cache bytes the last written row ends at.
+    pub const fn cache_bytes(self) -> usize {
+        (self.first_row as usize + self.tokens as usize)
+            * self.row_elements as usize
+            * ELEMENT_BYTES
+    }
+}
+
+/// Bytes in one `half` cache element.
+const HALF_BYTES: usize = 2;
+/// Bytes of one FP8 scale (`f32`), kept for every position and key head.
+const FP8_SCALE_BYTES: usize = 4;
+
+/// **How a paged cache stores a row** (ADR-0050, the plan's `kv-cache-key` / `kv-cache-value`
+/// roles): `Half` is two bytes an element, the format every cache had before ABI 29's follow-up;
+/// `Fp8` is one E4M3 byte an element under one `f32` scale a position and key head of `head_width`
+/// elements (`max |x| / 448`), the scales after the codes of each block, so a block stays one byte
+/// range that a copy of whole blocks moves without knowing the format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCacheFormat {
+    Half,
+    Fp8 { head_width: u32 },
+}
+
+/// Which plane of a paged cache a dispatch reads or writes: a pair of formats may store its keys and
+/// its values differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvPlane {
+    Key,
+    Value,
+}
+
+/// **A paged key or value cache**: `blocks` blocks of `block_positions` positions, each position
+/// one row of `row_elements` elements (every key-value head of one layer) in the cache's
+/// [`KvCacheFormat`]. A sequence's position `p` lives in block `table[p / block_positions]`; the
+/// table is the caller's, and every kernel that reads it is refused unless each entry it will read
+/// names a block below `blocks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvPaging {
+    row_elements: u32,
+    block_positions: u32,
+    blocks: u32,
+    format: KvCacheFormat,
+}
+
+impl KvPaging {
+    /// A half-precision cache.
+    pub fn new(row_elements: u32, block_positions: u32, blocks: u32) -> Result<Self, MetalError> {
+        Self::with_format(row_elements, block_positions, blocks, KvCacheFormat::Half)
+    }
+
+    pub fn with_format(
+        row_elements: u32,
+        block_positions: u32,
+        blocks: u32,
+        format: KvCacheFormat,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("paged cache");
+        if row_elements == 0 || block_positions == 0 || blocks == 0 {
+            return Err(refuse(format!(
+                "{blocks} blocks of {block_positions} positions of {row_elements} elements is empty"
+            )));
+        }
+        if let KvCacheFormat::Fp8 { head_width } = format {
+            // Eight codes are read as one word pair, and a position's scales start four-byte aligned.
+            if head_width == 0
+                || !head_width.is_multiple_of(8)
+                || !row_elements.is_multiple_of(head_width)
+                || !block_positions.is_multiple_of(4)
+            {
+                return Err(refuse(format!(
+                    "a row of {row_elements} elements is not whole FP8 heads of {head_width} \
+                     (a multiple of 8) in blocks of {block_positions} positions"
+                )));
+            }
+        }
+        // Every element index a kernel forms is a 64-bit row times the row width; the cache's
+        // byte length must also fit this host.
+        let paging = Self {
+            row_elements,
+            block_positions,
+            blocks,
+            format,
+        };
+        paging
+            .plane_block_bytes_checked()
+            .and_then(|(keys, values)| keys.max(values).checked_mul(blocks as usize))
+            .ok_or_else(|| refuse("the cache's byte length overflows".to_owned()))?;
+        Ok(paging)
+    }
+
+    /// The same cache cut for `blocks` blocks.
+    pub fn with_blocks(self, blocks: u32) -> Result<Self, MetalError> {
+        Self::with_format(self.row_elements, self.block_positions, blocks, self.format)
+    }
+
+    pub const fn row_elements(self) -> u32 {
+        self.row_elements
+    }
+
+    pub const fn block_positions(self) -> u32 {
+        self.block_positions
+    }
+
+    pub const fn blocks(self) -> u32 {
+        self.blocks
+    }
+
+    pub const fn format(self) -> KvCacheFormat {
+        self.format
+    }
+
+    /// The bytes of one block of the key plane and of the value plane, or `None` past 64 bits.
+    fn plane_block_bytes_checked(self) -> Option<(usize, usize)> {
+        let positions = self.block_positions as usize;
+        let row = self.row_elements as usize;
+        let full = positions.checked_mul(row)?;
+        Some(match self.format {
+            KvCacheFormat::Half => {
+                let bytes = full.checked_mul(HALF_BYTES)?;
+                (bytes, bytes)
+            }
+            KvCacheFormat::Fp8 { head_width } => {
+                let heads = row / head_width as usize;
+                let bytes =
+                    full.checked_add(positions.checked_mul(heads)?.checked_mul(FP8_SCALE_BYTES)?)?;
+                (bytes, bytes)
+            }
+        })
+    }
+
+    /// The bytes of one block of the key cache.
+    pub const fn key_block_bytes(self) -> usize {
+        let positions = self.block_positions as usize;
+        let row = self.row_elements as usize;
+        match self.format {
+            KvCacheFormat::Half => positions * row * HALF_BYTES,
+            KvCacheFormat::Fp8 { head_width } => {
+                positions * row + positions * (row / head_width as usize) * FP8_SCALE_BYTES
+            }
+        }
+    }
+
+    /// The bytes of one block of the value cache.
+    pub const fn value_block_bytes(self) -> usize {
+        let positions = self.block_positions as usize;
+        let row = self.row_elements as usize;
+        match self.format {
+            KvCacheFormat::Half => positions * row * HALF_BYTES,
+            KvCacheFormat::Fp8 { head_width } => {
+                positions * row + positions * (row / head_width as usize) * FP8_SCALE_BYTES
+            }
+        }
+    }
+
+    /// The bytes of the whole key cache.
+    pub const fn key_cache_bytes(self) -> usize {
+        self.key_block_bytes() * self.blocks as usize
+    }
+
+    /// The bytes of the whole value cache.
+    pub const fn value_cache_bytes(self) -> usize {
+        self.value_block_bytes() * self.blocks as usize
+    }
+
+    /// The table entries a sequence of `positions` positions reads.
+    pub const fn table_entries(self, positions: u32) -> u32 {
+        positions.div_ceil(self.block_positions)
+    }
+
+    /// **Checks a table for `positions` positions**: long enough, and every entry it will read
+    /// names a block of this cache. `table` is the table's bytes, little-endian `u32`s.
+    pub fn admit_table(self, table: &[u8], positions: u32) -> Result<(), MetalError> {
+        let refuse = invalid("paged cache");
+        let entries = self.table_entries(positions) as usize;
+        let needed = entries * ELEMENT_BYTES;
+        let bytes = table.get(..needed).ok_or_else(|| {
+            refuse(format!(
+                "the block table holds {} bytes where {needed} are needed for {positions} positions",
+                table.len()
+            ))
+        })?;
+        for (index, entry) in bytes.as_chunks::<ELEMENT_BYTES>().0.iter().enumerate() {
+            let block = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+            if block >= self.blocks {
+                return Err(refuse(format!(
+                    "table entry {index} names block {block} of a {}-block cache",
+                    self.blocks
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// **The carry the prompt's attention keeps between two parts of a span** (`crate::kernels::PromptPart`, ADR-0069 B3):
+/// each SIMD group of sixteen rows of each of `query_heads` heads, 32 lanes of four floats and half a head of `width`
+/// of accumulation. One figure for the kernel's admission and for the working set's price.
+#[must_use]
+pub const fn prompt_carry_bytes(query_heads: usize, tokens: usize, width: usize) -> usize {
+    query_heads * tokens.div_ceil(16) * 32 * (4 + width / 2) * std::mem::size_of::<f32>()
+}
+
+/// `tokens` rows of `row_elements` `f32`s appended to a paged half cache at positions
+/// `first_position ..`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedAppendShape {
+    paging: KvPaging,
+    first_position: u32,
+    tokens: u32,
+}
+
+impl PagedAppendShape {
+    pub fn new(paging: KvPaging, first_position: u32, tokens: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("kv_append_paged_f16");
+        if tokens == 0 {
+            return Err(refuse("no rows".to_owned()));
+        }
+        indexed("kv_append_paged_f16", &[tokens, paging.row_elements()])?;
+        first_position
+            .checked_add(tokens)
+            .ok_or_else(|| refuse(format!("{first_position} + {tokens} positions overflow")))?;
+        Ok(Self {
+            paging,
+            first_position,
+            tokens,
+        })
+    }
+
+    pub const fn paging(self) -> KvPaging {
+        self.paging
+    }
+
+    pub const fn first_position(self) -> u32 {
+        self.first_position
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    /// One past the last position written.
+    pub const fn positions(self) -> u32 {
+        self.first_position + self.tokens
+    }
+
+    pub const fn count(self) -> u32 {
+        self.tokens * self.paging.row_elements()
+    }
+
+    pub const fn source_bytes(self) -> usize {
+        self.count() as usize * ELEMENT_BYTES
+    }
+}
+
+/// `rows` rows of `width` `f32`s, each divided by `max(|row|, epsilon)` in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct L2NormShape {
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+    /// Rows `group_rows` at a time sit contiguously, groups `group_stride` elements apart: by
+    /// default one group of all rows. Qwen's query and key heads are the first rows of every
+    /// token's `[token][10240]` projection row.
+    group_rows: u32,
+    group_stride: u32,
+}
+
+impl L2NormShape {
+    pub fn new(rows: u32, width: u32, epsilon: f32) -> Result<Self, MetalError> {
+        let refuse = invalid("l2_norm_f32");
+        if rows == 0 || width == 0 {
+            return Err(refuse(format!("{rows} rows of {width} is empty")));
+        }
+        if !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(refuse(format!(
+                "epsilon {epsilon} is not a positive finite number"
+            )));
+        }
+        bytes_of("l2_norm_f32", &[rows, width])?;
+        indexed("l2_norm_f32", &[width])?;
+        Ok(Self {
+            rows,
+            width,
+            epsilon,
+            group_rows: rows,
+            group_stride: rows * width,
+        })
+    }
+
+    /// **The same norm over rows in groups**: `group_rows` contiguous rows, groups `group_stride`
+    /// elements apart (at least a group's own length); the rows divide into whole groups.
+    pub fn grouped(self, group_rows: u32, group_stride: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("l2_norm_f32");
+        if group_rows == 0 || !self.rows.is_multiple_of(group_rows) {
+            return Err(refuse(format!(
+                "{} rows are not whole groups of {group_rows}",
+                self.rows
+            )));
+        }
+        group_rows
+            .checked_mul(self.width)
+            .filter(|group| *group <= group_stride)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "a group of {group_rows} rows of {} is wider than a stride of {group_stride}",
+                    self.width
+                ))
+            })?;
+        indexed("l2_norm_f32", &[self.rows / group_rows, group_stride])?;
+        Ok(Self {
+            group_rows,
+            group_stride,
+            ..self
+        })
+    }
+
+    pub const fn group_rows(self) -> u32 {
+        self.group_rows
+    }
+
+    pub const fn group_stride(self) -> u32 {
+        self.group_stride
+    }
+
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn epsilon(self) -> f32 {
+        self.epsilon
+    }
+
+    /// The bytes the last row ends at.
+    pub const fn bytes(self) -> usize {
+        ((self.rows / self.group_rows - 1) as usize * self.group_stride as usize
+            + self.group_rows as usize * self.width as usize)
+            * ELEMENT_BYTES
+    }
+}
+
+/// `rows` rows of `width` `f32`s, each multiplied in place by the logistic of a gate row read at
+/// `gate_stride` elements per row: Qwen's attention output gate, read from the gate half of its
+/// interleaved `[query | gate]` projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateShape {
+    rows: u32,
+    width: u32,
+    gate_stride: u32,
+}
+
+impl GateShape {
+    pub fn new(rows: u32, width: u32, gate_stride: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("sigmoid_gate_f32");
+        if rows == 0 || width == 0 {
+            return Err(refuse(format!("{rows} rows of {width} is empty")));
+        }
+        if gate_stride < width {
+            return Err(refuse(format!(
+                "a gate stride of {gate_stride} is shorter than a row of {width}"
+            )));
+        }
+        indexed("sigmoid_gate_f32", &[rows, width])?;
+        bytes_of("sigmoid_gate_f32", &[rows, gate_stride])?;
+        Ok(Self {
+            rows,
+            width,
+            gate_stride,
+        })
+    }
+
+    pub const fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn gate_stride(self) -> u32 {
+        self.gate_stride
+    }
+
+    pub const fn count(self) -> u32 {
+        self.rows * self.width
+    }
+
+    pub const fn value_bytes(self) -> usize {
+        self.count() as usize * ELEMENT_BYTES
+    }
+
+    /// The gate bytes the last row ends at.
+    pub const fn gate_bytes(self) -> usize {
+        ((self.rows as usize - 1) * self.gate_stride as usize + self.width as usize) * ELEMENT_BYTES
+    }
+}
+
+/// The widest causal convolution kernel: `CONV_MAX_KERNEL` in the source.
+pub const MAX_CONV_KERNEL: u32 = 8;
+
+/// `tokens` rows of `channels` convolved causally with a `kernel`-tap filter per channel, then
+/// passed through SiLU; a history of `kernel - 1` rows carries the window across calls. A 1-tap
+/// filter is refused: it would have an empty history, and a buffer of zero bytes is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvShape {
+    tokens: u32,
+    channels: u32,
+    kernel: u32,
+}
+
+impl ConvShape {
+    pub fn new(tokens: u32, channels: u32, kernel: u32) -> Result<Self, MetalError> {
+        let refuse = invalid("causal_conv_silu_f32");
+        if tokens == 0 || channels == 0 {
+            return Err(refuse(format!(
+                "{tokens} rows of {channels} channels is empty"
+            )));
+        }
+        if !(2..=MAX_CONV_KERNEL).contains(&kernel) {
+            return Err(refuse(format!(
+                "a kernel of {kernel} taps is outside 2..={MAX_CONV_KERNEL}"
+            )));
+        }
+        bytes_of("causal_conv_silu_f32", &[tokens, channels])?;
+        bytes_of("causal_conv_silu_f32", &[channels, kernel])?;
+        indexed("causal_conv_silu_f32", &[channels])?;
+        Ok(Self {
+            tokens,
+            channels,
+            kernel,
+        })
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    pub const fn channels(self) -> u32 {
+        self.channels
+    }
+
+    pub const fn kernel(self) -> u32 {
+        self.kernel
+    }
+
+    pub const fn rows_bytes(self) -> usize {
+        self.tokens as usize * self.channels as usize * ELEMENT_BYTES
+    }
+
+    pub const fn weight_bytes(self) -> usize {
+        self.channels as usize * self.kernel as usize * ELEMENT_BYTES
+    }
+
+    pub const fn history_bytes(self) -> usize {
+        (self.kernel as usize - 1) * self.channels as usize * ELEMENT_BYTES
+    }
+}
+
+/// The widest recurrence head: four threads per value column, each holding up to 32 of its rows in
+/// registers (`DELTA_SPLIT` and `DELTA_MAX_ROWS` in the source). Qwen's heads are 128 wide. Holding
+/// 64 rows a thread, for heads up to 256, measured 2.2 times slower at decode on the M4, so wider
+/// heads are refused rather than run slowly.
+pub const MAX_DELTA_WIDTH: u32 = 128;
+
+/// The gated delta rule over `tokens` steps: `value_heads` heads of state `width x width`, whose
+/// queries and keys come from `key_heads` heads tiled across them (`value head % key_heads`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeltaShape {
+    tokens: u32,
+    key_heads: u32,
+    value_heads: u32,
+    width: u32,
+    query_scale: f32,
+}
+
+impl DeltaShape {
+    pub fn new(
+        tokens: u32,
+        key_heads: u32,
+        value_heads: u32,
+        width: u32,
+        query_scale: f32,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("gated_delta_f32");
+        if tokens == 0 || key_heads == 0 || value_heads == 0 || width == 0 {
+            return Err(refuse(format!(
+                "{tokens} tokens, {key_heads} key heads, {value_heads} value heads, \
+                 width {width} is empty"
+            )));
+        }
+        if width > MAX_DELTA_WIDTH {
+            return Err(refuse(format!("width {width} exceeds {MAX_DELTA_WIDTH}")));
+        }
+        if !query_scale.is_finite() || query_scale <= 0.0 {
+            return Err(refuse(format!(
+                "query scale {query_scale} is not a positive finite number"
+            )));
+        }
+        let channels = key_heads
+            .checked_mul(2)
+            .and_then(|keys| keys.checked_add(value_heads))
+            .and_then(|heads| heads.checked_mul(width))
+            .ok_or_else(|| refuse("the channel count overflows".to_owned()))?;
+        bytes_of("gated_delta_f32", &[tokens, channels])?;
+        bytes_of("gated_delta_f32", &[value_heads, width, width])?;
+        bytes_of("gated_delta_f32", &[tokens, value_heads, width])?;
+        Ok(Self {
+            tokens,
+            key_heads,
+            value_heads,
+            width,
+            query_scale,
+        })
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    pub const fn key_heads(self) -> u32 {
+        self.key_heads
+    }
+
+    pub const fn value_heads(self) -> u32 {
+        self.value_heads
+    }
+
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub const fn query_scale(self) -> f32 {
+        self.query_scale
+    }
+
+    /// Channels of one mixed row: query and key blocks of the key heads, then the value block.
+    pub const fn channels(self) -> u32 {
+        (2 * self.key_heads + self.value_heads) * self.width
+    }
+
+    pub const fn mixed_bytes(self) -> usize {
+        self.tokens as usize * self.channels() as usize * ELEMENT_BYTES
+    }
+
+    pub const fn gate_bytes(self) -> usize {
+        self.tokens as usize * self.value_heads as usize * ELEMENT_BYTES
+    }
+
+    pub const fn head_bytes(self) -> usize {
+        self.value_heads as usize * ELEMENT_BYTES
+    }
+
+    pub const fn state_bytes(self) -> usize {
+        self.value_heads as usize * self.width as usize * self.width as usize * ELEMENT_BYTES
+    }
+
+    pub const fn output_bytes(self) -> usize {
+        self.tokens as usize * self.value_heads as usize * self.width as usize * ELEMENT_BYTES
+    }
+}
+
+/// `tokens` `f32` input rows multiplied by a block-encoded matrix of `rows` rows of `columns`: the
+/// prefill projection, answering `tokens` rows of `rows` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemmShape {
+    matrix: GemvShape,
+    tokens: u32,
+}
+
+impl GemmShape {
+    pub fn new(
+        format: BlockFormat,
+        tokens: u32,
+        rows: u32,
+        columns: u32,
+    ) -> Result<Self, MetalError> {
+        let refuse = invalid("matrix_product");
+        if tokens == 0 {
+            return Err(refuse("no tokens".to_owned()));
+        }
+        let matrix = GemvShape::new(format, rows, columns).map_err(|error| match error {
+            MetalError::InvalidShape { reason, .. } => refuse(reason),
+            other => other,
+        })?;
+        bytes_of("matrix_product", &[tokens, columns])?;
+        bytes_of("matrix_product", &[tokens, rows])?;
+        indexed("matrix_product", &[rows])?;
+        indexed("matrix_product", &[tokens])?;
+        Ok(Self { matrix, tokens })
+    }
+
+    /// The same product over the interleaved layout. See [`GemvShape::with_group_shift`].
+    pub fn with_group_shift(self, shift: u32) -> Result<Self, MetalError> {
+        Ok(Self {
+            matrix: self.matrix.with_group_shift(shift)?,
+            ..self
+        })
+    }
+
+    pub const fn matrix(self) -> GemvShape {
+        self.matrix
+    }
+
+    pub const fn tokens(self) -> u32 {
+        self.tokens
+    }
+
+    pub const fn input_bytes(self) -> usize {
+        self.tokens as usize * self.matrix.columns() as usize * ELEMENT_BYTES
+    }
+
+    pub const fn output_bytes(self) -> usize {
+        self.tokens as usize * self.matrix.rows() as usize * ELEMENT_BYTES
+    }
+}

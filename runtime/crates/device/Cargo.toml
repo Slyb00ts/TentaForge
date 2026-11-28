@@ -1,0 +1,31 @@
+[package]
+name = "tenta-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+original-static-entry = []
+# The conformance plugins: real `#[repr(C)]` tables, including the deliberately broken ones. Behind
+# a feature so the shipped library carries none of them.
+fixture = ["dep:tenta-execution-artifact"]
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+# The generator a sampled pick draws with (ABI 45 group 42): `SampledPickRepr::of_row`, the one
+# definition of the device-side draw, takes its bits from the same `counter_draw` the host sampler does.
+tenta-rng = { path = "../rng" }
+sha2 = { workspace = true }
+# The `onnx-graph` head codec, for the fixture only (TF-P02-080 S3, decision S3-7): the fixture
+# parses a real head to accept it, including the cap head of S2-C20. The shipped library does not
+# depend on it.
+tenta-execution-artifact = { path = "../execution-artifact", optional = true }
+
+[dev-dependencies]
+# The crate's own fixture plugins, for the integration test. A dev-dependency on self is how a
+# feature is turned on for tests without turning it on for the shipped library.
+tenta-device = { path = ".", features = ["fixture"] }

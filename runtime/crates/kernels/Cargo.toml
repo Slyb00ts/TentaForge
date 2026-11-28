@@ -1,0 +1,32 @@
+[package]
+name = "tenta-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-compiler = { path = "../compiler" }
+tenta-core-types = { path = "../core-types" }
+tenta-device = { path = "../device" }
+tenta-ir = { path = "../ir" }
+tenta-memory = { path = "../memory" }
+tenta-plan = { path = "../plan" }
+tenta-quant = { path = "../quant" }
+
+[dev-dependencies]
+tenta-compiler = { path = "../compiler", features = ["fixture"] }
+tenta-tensor = { path = "../tensor" }
+
+[features]
+# The keyed-digest signature verifier used by the tests and the evidence example. Off by default so
+# the shipped library carries no verifier that could be mistaken for a public-key one.
+fixture = ["tenta-compiler/fixture"]
+
+[lib]
+path = "src/lib.rs"
+
+[[example]]
+name = "selection-matrix"
+required-features = ["fixture"]

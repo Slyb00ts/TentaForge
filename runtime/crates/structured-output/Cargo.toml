@@ -1,0 +1,24 @@
+[package]
+name = "tenta-structured-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+# The vocabulary token, the canonical encoder and the constraint checkpoint slot are
+# `TF-P02-016`/`TF-P02-019`'s. This crate fills the slot; it does not define a second one.
+tenta-request-runtime = { path = "../request-runtime" }
+# The production tokenizer. The `TokenVocabulary` implementation for it has to live on this side of
+# the edge: the trait and all four of its types are here, and putting the `impl` in the tokenizer
+# would point that crate at this one and, through it, at six more it has no business knowing about.
+tenta-tokenizer = { path = "../tokenizer" }
+
+[dev-dependencies]
+# `examples/real-vocabulary-conformance.rs` names the frozen profile it opens; nothing in the
+# library reads a model file.
+tenta-model-formats = { path = "../model-formats" }

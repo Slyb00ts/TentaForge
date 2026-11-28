@@ -1,0 +1,711 @@
+// =============================================================================
+// File: template.rs
+// Description: The versioned conversation template: part of the model configuration, covered by
+//              the bundle signature, and renderable only inside the sandbox.
+// Example: template.render(&coverage, &conversation, options, &sandbox)?
+// =============================================================================
+
+//! Chapter 20: *"Chat templates cover Jinja, ChatML, roles, multimodal placeholders, BOS/EOS
+//! and generation prompts. They are part of the model configuration."* — **part of the model
+//! configuration**, not data that arrives beside the model. That is what makes the two rules below
+//! rules rather than options.
+//!
+//! ## The signature covers the template, and the check is first
+//!
+//! [`ConversationTemplate::render`] calls [`AssertedBundleCoverage::require`] as its first
+//! statement, before it looks at the source. A template outside the signature is *rejected*, never
+//! applied with a warning, and the ordering is visible in the function body rather than promised in
+//! a comment: the source is not read until the requirement has returned.
+//!
+//! What is compared is the **digest**, not the name. A template that kept its name and changed a
+//! character is a different template, and the signature was taken over the one it was taken over.
+//!
+//! ## The sandbox covers its effects
+//!
+//! The card puts it exactly: the signature answers for provenance, the sandbox answers for
+//! consequences. A signed template can still loop for ever, so every rendering — Jinja and ChatML
+//! alike — happens inside [`Sandbox::run`], and there is no other public function in this crate
+//! that reads a template body.
+//!
+//! ## One rule about generation prompts and end-of-sequence tokens
+//!
+//! A generation prompt says *the assistant turn begins here*; an end-of-sequence token says *the
+//! sequence is over*. Emitting both would ask the model to continue a sequence that has ended, so
+//! when a generation prompt is appended the end-of-sequence token is not. The rule is stated in
+//! [`crate::policy`] where both values are defined, and applied once, here.
+
+use crate::chat::TemplateData;
+use crate::chat::{
+    Conversation, ModalityInput, ResolvedPlaceholder, RoleSet, resolve_placeholders,
+};
+use crate::error::{TemplateRefusal, TemplateResult};
+use crate::jinja::Value;
+use crate::policy::{BosEosPolicy, GenerationPrompt};
+use crate::provenance::Provenance;
+use crate::{chatml, jinja};
+use std::fmt;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_processors::{AssertedBundleCoverage, Sandbox, SandboxUsage, SignedComponentRole};
+use tenta_request_runtime::canonical::CanonicalWriter;
+
+/// The schema version of the template digest encoding.
+pub const CONVERSATION_TEMPLATE_SCHEMA_VERSION: u32 = 1;
+/// The longest a template name may be.
+pub const MAX_TEMPLATE_NAME_BYTES: u64 = 128;
+/// The longest a template source may be.
+///
+/// One number, in one place. A bound passed in at each call site would be a bound that two callers
+/// could disagree about for the same bundle.
+pub const MAX_TEMPLATE_SOURCE_BYTES: u64 = 256 * 1024;
+
+/// Which template form a template is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum TemplateFormat {
+    /// The Jinja subset of [`crate::jinja`].
+    Jinja,
+    /// The ChatML rendering of [`crate::chatml`]. A declared format, so it carries no body.
+    ChatMl,
+}
+
+impl TemplateFormat {
+    pub const ALL: &'static [Self] = &[Self::Jinja, Self::ChatMl];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jinja => "jinja",
+            Self::ChatMl => "chatml",
+        }
+    }
+
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Jinja => 0,
+            Self::ChatMl => 1,
+        }
+    }
+
+    /// The format a wire code names, or nothing. Never a default.
+    #[must_use]
+    pub fn from_code(code: u32) -> Option<Self> {
+        Self::ALL.get(code as usize).copied()
+    }
+
+    /// The format a spelling names, or nothing.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|format| format.as_str() == text)
+    }
+
+    /// The format a spelling names, refusing an unknown one.
+    pub fn require(text: &str) -> TemplateResult<Self> {
+        Self::parse(text).ok_or_else(|| TemplateRefusal::UnknownTemplateFormat {
+            spelling: text.to_owned(),
+        })
+    }
+
+    /// Whether this format reads a body at all.
+    #[must_use]
+    pub const fn carries_body(self) -> bool {
+        match self {
+            Self::Jinja => true,
+            Self::ChatMl => false,
+        }
+    }
+
+    /// Whether a rendering in this format writes its own generation prompt.
+    ///
+    /// A ChatML rendering is a format and not a program: it emits turns and stops, so it has no way
+    /// to open the assistant turn and the crate appends the declared prompt for it.
+    ///
+    /// A Jinja template *is* a program, and `add_generation_prompt` is a name in its environment —
+    /// [`ConversationTemplate::root_scope`] puts it there. Every chat template a model file
+    /// declares uses it: Bielik's 209-byte template ends with
+    /// `{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}`. Appending a
+    /// second copy after the body would put the assistant header in the prompt twice, which is a
+    /// shape no model was trained on — so the answer here is which side writes it, and only one
+    /// side does.
+    #[must_use]
+    pub const fn writes_its_own_generation_prompt(self) -> bool {
+        match self {
+            Self::Jinja => true,
+            Self::ChatMl => false,
+        }
+    }
+}
+
+impl fmt::Display for TemplateFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Which revision of one template this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TemplateVersion(u32);
+
+impl TemplateVersion {
+    #[must_use]
+    pub const fn new(version: u32) -> Self {
+        Self(version)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for TemplateVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "v{}", self.0)
+    }
+}
+
+/// What a request asks of one rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderOptions {
+    /// Whether to append the template's generation prompt. Refused if the template declares none.
+    pub add_generation_prompt: bool,
+    /// The non-text inputs the conversation's placeholders refer to.
+    pub modality_inputs: Vec<ModalityInput>,
+    /// The functions the request declares, one map each (`{"type":"function","function":{…}}`).
+    /// Empty supplies no `tools` name: the template sees it as not given.
+    pub tools: Vec<TemplateData>,
+    /// Extra named values for the template (`enable_thinking`, `reasoning_effort`, …). A name that
+    /// is one of the template environment's own (`messages`, `bos_token`, …) is refused.
+    pub variables: Vec<(String, TemplateData)>,
+}
+
+impl RenderOptions {
+    /// The options of a plain rendering: no generation prompt and no modality inputs.
+    ///
+    /// A named constructor rather than `Default`, because whether a prompt opens the assistant turn
+    /// changes what the model does next.
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self {
+            add_generation_prompt: false,
+            modality_inputs: Vec::new(),
+            tools: Vec::new(),
+            variables: Vec::new(),
+        }
+    }
+
+    /// The options of a rendering that asks the model to continue.
+    #[must_use]
+    pub const fn continuing() -> Self {
+        Self {
+            add_generation_prompt: true,
+            modality_inputs: Vec::new(),
+            tools: Vec::new(),
+            variables: Vec::new(),
+        }
+    }
+
+    /// The same options with the request's tool declarations supplied.
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<TemplateData>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// The same options with extra template variables supplied.
+    #[must_use]
+    pub fn with_variables(mut self, variables: Vec<(String, TemplateData)>) -> Self {
+        self.variables = variables;
+        self
+    }
+
+    /// The same options with modality inputs supplied.
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: Vec<ModalityInput>) -> Self {
+        self.modality_inputs = inputs;
+        self
+    }
+}
+
+/// Who wrote one part of a rendered prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptOrigin {
+    /// The template, the BOS/EOS policy, the generation prompt or a modality marker: the
+    /// deployment's own text, whose control markers are the model's markers.
+    Template,
+    /// A conversation's content or a tool name: a client's text, whose marker-looking spellings
+    /// are text and never markers.
+    Content,
+}
+
+/// What one rendering produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedPrompt {
+    /// The prompt text, exactly as the tokenizer will see it.
+    pub text: String,
+    /// The byte ranges of [`Self::text`] that a client wrote, in order, disjoint and on character
+    /// boundaries — checked by [`ConversationTemplate::render`] before it returns. Everything
+    /// outside them is [`PromptOrigin::Template`].
+    pub content: Vec<std::ops::Range<usize>>,
+    /// Every placeholder, paired with the input that fills it.
+    pub placeholders: Vec<ResolvedPlaceholder>,
+    /// What the evaluation spent, so an operator can see how close a template ran to its budget.
+    pub usage: SandboxUsage,
+}
+
+impl RenderedPrompt {
+    /// The prompt as consecutive parts, each with who wrote it. Empty parts are skipped.
+    ///
+    /// Concatenated in order the parts are [`Self::text`]. Ranges that do not describe the text
+    /// (out of order, past its end or inside a character) are
+    /// [`TemplateRefusal::ContentProvenanceLost`], never a part read as the template's.
+    pub fn segments(&self) -> TemplateResult<Vec<(PromptOrigin, &str)>> {
+        segments_of(&self.text, &self.content)
+    }
+}
+
+/// The parts of `text` split at the content ranges, refusing ranges that do not describe it.
+fn segments_of<'a>(
+    text: &'a str,
+    content: &[std::ops::Range<usize>],
+) -> TemplateResult<Vec<(PromptOrigin, &'a str)>> {
+    let lost = |reason| TemplateRefusal::ContentProvenanceLost { reason };
+    let mut parts = Vec::with_capacity(content.len().saturating_mul(2).saturating_add(1));
+    let mut cursor = 0_usize;
+    for range in content {
+        if range.start < cursor || range.end < range.start {
+            return Err(lost("the content ranges are not in order"));
+        }
+        let before = text
+            .get(cursor..range.start)
+            .ok_or_else(|| lost("a content range starts outside the text or inside a character"))?;
+        let inside = text
+            .get(range.clone())
+            .ok_or_else(|| lost("a content range ends outside the text or inside a character"))?;
+        if !before.is_empty() {
+            parts.push((PromptOrigin::Template, before));
+        }
+        if !inside.is_empty() {
+            parts.push((PromptOrigin::Content, inside));
+        }
+        cursor = range.end;
+    }
+    let rest = text
+        .get(cursor..)
+        .ok_or_else(|| lost("the last content range ends outside the text"))?;
+    if !rest.is_empty() {
+        parts.push((PromptOrigin::Template, rest));
+    }
+    Ok(parts)
+}
+
+/// A conversation template, as the model configuration holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationTemplate {
+    name: String,
+    version: TemplateVersion,
+    format: TemplateFormat,
+    source: String,
+    bos_eos: BosEosPolicy,
+    generation_prompt: Option<GenerationPrompt>,
+    permitted_roles: RoleSet,
+}
+
+impl ConversationTemplate {
+    /// Takes a template, bounding its source and refusing a body a format would never read.
+    ///
+    /// The source bound is [`MAX_TEMPLATE_SOURCE_BYTES`] and the check happens before the source is
+    /// kept, so an over-long template is refused without being held.
+    pub fn new(
+        name: &str,
+        version: TemplateVersion,
+        format: TemplateFormat,
+        source: &str,
+        bos_eos: BosEosPolicy,
+        generation_prompt: Option<GenerationPrompt>,
+        permitted_roles: RoleSet,
+    ) -> TemplateResult<Self> {
+        if name.is_empty() || name.len() as u64 > MAX_TEMPLATE_NAME_BYTES {
+            return Err(TemplateRefusal::SourceTooLong {
+                bytes: name.len() as u64,
+                allowed: MAX_TEMPLATE_NAME_BYTES,
+            });
+        }
+        if source.len() as u64 > MAX_TEMPLATE_SOURCE_BYTES {
+            return Err(TemplateRefusal::SourceTooLong {
+                bytes: source.len() as u64,
+                allowed: MAX_TEMPLATE_SOURCE_BYTES,
+            });
+        }
+        if !format.carries_body() && !source.is_empty() {
+            return Err(TemplateRefusal::FormatCarriesBody { format });
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            version,
+            format,
+            source: source.to_owned(),
+            bos_eos,
+            generation_prompt,
+            permitted_roles,
+        })
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> TemplateVersion {
+        self.version
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> TemplateFormat {
+        self.format
+    }
+
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn bos_eos(&self) -> &BosEosPolicy {
+        &self.bos_eos
+    }
+
+    #[must_use]
+    pub const fn generation_prompt(&self) -> Option<&GenerationPrompt> {
+        self.generation_prompt.as_ref()
+    }
+
+    #[must_use]
+    pub const fn permitted_roles(&self) -> &RoleSet {
+        &self.permitted_roles
+    }
+
+    /// The template's content hash: every field that changes what it renders.
+    ///
+    /// This is what the bundle signature covers and what `KeyDependency::ChatTemplate` carries into
+    /// a token-prefix cache key. A field added to the struct and not added here would be a field
+    /// that could change without invalidating either, so `template_digest_covers_every_field`
+    /// drives one mutation per field and fails if the digest stands still.
+    pub fn digest(&self) -> TemplateResult<ContentHash> {
+        let mut writer = CanonicalWriter::new();
+        writer.u32(CONVERSATION_TEMPLATE_SCHEMA_VERSION);
+        writer.text(&self.name);
+        writer.u32(self.version.get());
+        writer.u32(self.format.code());
+        writer.text(&self.source);
+        writer.u32(u32::from(self.bos_eos.add_bos()));
+        writer.u32(u32::from(self.bos_eos.add_eos()));
+        writer.text(self.bos_eos.bos());
+        writer.text(self.bos_eos.eos());
+        match &self.generation_prompt {
+            Some(prompt) => {
+                writer.u32(1);
+                writer.text(prompt.as_str());
+            }
+            None => writer.u32(0),
+        }
+        let roles: Vec<_> = self.permitted_roles.iter().collect();
+        writer.list(roles.len());
+        for role in roles {
+            writer.u32(role.code());
+        }
+        let domain = SchemaId::new(
+            "conversation-template",
+            CONVERSATION_TEMPLATE_SCHEMA_VERSION,
+        )?;
+        Ok(writer.hash(domain)?)
+    }
+
+    /// Renders the conversation.
+    ///
+    /// The first statement is the coverage check, and the source is not read until it has returned.
+    /// The whole evaluation then happens inside `sandbox.run`, which is the only place a
+    /// [`tenta_processors::SandboxSession`] exists.
+    pub fn render(
+        &self,
+        coverage: &AssertedBundleCoverage,
+        conversation: &Conversation,
+        options: RenderOptions,
+        sandbox: &Sandbox,
+    ) -> TemplateResult<RenderedPrompt> {
+        // The signature check, before anything reads the template.
+        coverage.require(
+            SignedComponentRole::ChatTemplate,
+            &self.name,
+            &self.digest()?,
+        )?;
+
+        // The evaluation is one call, and every refusal inside it is a `TemplateRefusal`. The
+        // closure hands it back as the outcome's *value* rather than as the sandbox's error,
+        // because `Sandbox::run` is generic over the value and not over the error — flattening a
+        // template refusal into a sandbox one would lose which of the two happened.
+        let outcome =
+            sandbox.run(|session| Ok(self.render_body(conversation, &options, session)))?;
+        let (placeholders, content) = outcome.value?;
+        // Checked once here, so a prompt handed out always splits: see `RenderedPrompt::segments`.
+        segments_of(&outcome.output, &content)?;
+
+        Ok(RenderedPrompt {
+            text: outcome.output,
+            content,
+            placeholders,
+            usage: outcome.usage,
+        })
+    }
+
+    /// Everything the rendering does, inside the session.
+    ///
+    /// Private and taking a [`tenta_processors::SandboxSession`], so it is reachable only from
+    /// inside [`Sandbox::run`].
+    fn render_body(
+        &self,
+        conversation: &Conversation,
+        options: &RenderOptions,
+        session: &mut tenta_processors::SandboxSession,
+    ) -> TemplateResult<(Vec<ResolvedPlaceholder>, Vec<std::ops::Range<usize>>)> {
+        let resolved = resolve_placeholders(conversation, &options.modality_inputs, session)?;
+
+        if self.bos_eos.add_bos() {
+            session.emit(self.bos_eos.bos())?;
+        }
+
+        // The content ranges are offsets into the session's whole output, so the BOS above and the
+        // generation prompt below — both the deployment's — sit outside every one of them.
+        let content = match self.format {
+            TemplateFormat::Jinja => {
+                let scope = self.root_scope(conversation, options, session)?;
+                jinja::evaluate(&self.source, &scope, session)?
+            }
+            TemplateFormat::ChatMl => {
+                chatml::evaluate(conversation, &self.permitted_roles, session)?
+            }
+        };
+
+        // A generation prompt opens the turn the model continues, so it excludes the
+        // end-of-sequence token. This is the one place that rule is written; `render` does not
+        // check it a second time before entering the sandbox, because two places that must agree
+        // about one rule is the shape this tree has been bitten by.
+        //
+        // **Which side writes the prompt is the format's answer, not this function's.** See
+        // [`TemplateFormat::writes_its_own_generation_prompt`]: a Jinja body has already emitted
+        // its own opener from the `add_generation_prompt` name in its scope, and emitting a second
+        // one here was a defect this path carried until a template that really declares one was
+        // wired to it. What does not change is the exclusion: whoever wrote the prompt, the
+        // end-of-sequence token is not appended on top of it.
+        if options.add_generation_prompt {
+            if !self.format.writes_its_own_generation_prompt() {
+                let prompt = self
+                    .generation_prompt
+                    .as_ref()
+                    .ok_or(TemplateRefusal::GenerationPromptNotDeclared)?;
+                session.emit(prompt.as_str())?;
+            }
+        } else if self.bos_eos.add_eos() {
+            session.emit(self.bos_eos.eos())?;
+        }
+        Ok((resolved, content))
+    }
+
+    /// The Jinja render environment.
+    ///
+    /// The names below are the whole environment. A template naming anything else is
+    /// [`TemplateRefusal::UnknownVariable`], which is why the list is short and written down.
+    ///
+    /// ## The declared optionals, and why each one is here
+    ///
+    /// [`DECLARED_OPTIONAL_NAMES`] and [`DECLARED_OPTIONAL_MESSAGE_KEYS`] are supplied as
+    /// [`Value::Unset`]: names this build **knows about and cannot fill**, because the capability
+    /// behind each one does not exist in this tree yet. A template may ask whether they were
+    /// supplied and may take the branch for "no"; using one for anything else is
+    /// [`TemplateRefusal::OptionalNotSupplied`] naming the missing capability.
+    ///
+    /// **This is not a general licence for undefined names.** A name outside both lists is
+    /// [`TemplateRefusal::UnknownVariable`] wherever it appears, `is defined` included. The
+    /// difference is who decided: these six were written down here, each against a capability with
+    /// an owner. `decisions/ADR-0007-declared-optional-template-names.md` carries the argument for
+    /// and against, and `an_undeclared_name_is_still_refused_even_under_is_defined` is the test that
+    /// the general hole stayed shut.
+    fn root_scope(
+        &self,
+        conversation: &Conversation,
+        options: &RenderOptions,
+        session: &mut tenta_processors::SandboxSession,
+    ) -> TemplateResult<Vec<(String, Value)>> {
+        let mut messages = Vec::with_capacity(conversation.messages().len());
+        for message in conversation.messages() {
+            session.step()?;
+            self.permitted_roles.require(message.role())?;
+            let content = crate::chat::message_content(message, session)?;
+            // The role is this crate's vocabulary (`ChatRole::as_str`), so it is the template's
+            // text; the content and a tool's name are the client's.
+            let mut entries = vec![
+                (
+                    "role".to_owned(),
+                    Value::Text(message.role().as_str().to_owned(), Provenance::none()),
+                ),
+                ("content".to_owned(), content),
+            ];
+            if let Some(name) = message.tool_name() {
+                entries.push((
+                    "tool_name".to_owned(),
+                    Value::Text(name.to_owned(), Provenance::whole(name.len())),
+                ));
+            }
+            for (key, reason) in DECLARED_OPTIONAL_MESSAGE_KEYS {
+                if *key == "tool_calls" && !message.tool_calls().is_empty() {
+                    let calls = message
+                        .tool_calls()
+                        .iter()
+                        .map(|call| {
+                            Value::template_map(vec![
+                                (
+                                    "id".to_owned(),
+                                    Value::Text(call.id.clone(), Provenance::whole(call.id.len())),
+                                ),
+                                (
+                                    "type".to_owned(),
+                                    Value::Text("function".to_owned(), Provenance::none()),
+                                ),
+                                (
+                                    "function".to_owned(),
+                                    Value::template_map(vec![
+                                        (
+                                            "name".to_owned(),
+                                            Value::Text(
+                                                call.name.clone(),
+                                                Provenance::whole(call.name.len()),
+                                            ),
+                                        ),
+                                        ("arguments".to_owned(), Value::of(&call.arguments)),
+                                    ]),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    entries.push(((*key).to_owned(), Value::List(calls)));
+                    continue;
+                }
+                entries.push(((*key).to_owned(), Value::Unset(reason)));
+            }
+            messages.push(Value::template_map(entries));
+        }
+        let mut scope = vec![
+            ("messages".to_owned(), Value::List(messages)),
+            (
+                "bos_token".to_owned(),
+                Value::Text(self.bos_eos.bos().to_owned(), Provenance::none()),
+            ),
+            (
+                "eos_token".to_owned(),
+                Value::Text(self.bos_eos.eos().to_owned(), Provenance::none()),
+            ),
+            (
+                "add_generation_prompt".to_owned(),
+                Value::Bool(options.add_generation_prompt),
+            ),
+            (
+                "generation_prompt".to_owned(),
+                Value::Text(
+                    self.generation_prompt
+                        .as_ref()
+                        .map_or_else(String::new, |prompt| prompt.as_str().to_owned()),
+                    Provenance::none(),
+                ),
+            ),
+        ];
+        // **`tools` is the request's own field, never a template variable** (ADR-0051): a
+        // `chat_template_kwargs` that named it would hand the template tool declarations the
+        // request did not declare, past the checks its `tools` field takes.
+        if options.variables.iter().any(|(name, _)| name == "tools") {
+            return Err(TemplateRefusal::UnknownVariable {
+                path: "tools (a template variable cannot replace the request's own tools)"
+                    .to_owned(),
+            });
+        }
+        for (name, reason) in DECLARED_OPTIONAL_NAMES {
+            if *name == "tools" && !options.tools.is_empty() {
+                scope.push((
+                    "tools".to_owned(),
+                    Value::List(options.tools.iter().map(Value::of).collect()),
+                ));
+            } else if let Some((_, given)) = options.variables.iter().find(|(n, _)| n == name) {
+                scope.push(((*name).to_owned(), Value::of(given)));
+            } else {
+                scope.push(((*name).to_owned(), Value::Unset(reason)));
+            }
+        }
+        for (name, given) in &options.variables {
+            if DECLARED_OPTIONAL_NAMES
+                .iter()
+                .any(|(declared, _)| declared == name)
+            {
+                continue;
+            }
+            if scope.iter().any(|(existing, _)| existing == name) {
+                return Err(TemplateRefusal::UnknownVariable {
+                    path: format!(
+                        "{name} (a template variable cannot replace the environment's own name)"
+                    ),
+                });
+            }
+            scope.push((name.clone(), Value::of(given)));
+        }
+        Ok(scope)
+    }
+}
+
+/// The top-level names this build declares and does not supply, each with the capability that would
+/// fill it.
+///
+/// **Every entry is a capability with an owner, not a convenience.** The list grows when a card
+/// lands a name this build can answer, and shrinks to nothing when they all have. A template naming
+/// something outside this list and outside [`ConversationTemplate::root_scope`]'s supplied names is
+/// still refused by name.
+const DECLARED_OPTIONAL_NAMES: &[(&str, &str)] = &[
+    (
+        "tools",
+        "this build has no tool-declaration field on the wire — `PromptTurn` carries a role and \
+         content only, and the field is `TF-P02-024`'s",
+    ),
+    (
+        "enable_thinking",
+        "this build has no request field that turns a model's reasoning mode on or off, so the \
+         model's own declared default stands",
+    ),
+    (
+        "preserve_thinking",
+        "this build carries no reasoning content on a prior assistant turn, so there is none to \
+         preserve or drop",
+    ),
+    (
+        "reasoning_effort",
+        "this build has no request field for a reasoning effort, so a template that offers one \
+         falls back to its own default",
+    ),
+];
+
+/// The per-message keys this build declares and does not supply.
+///
+/// A message reaches this crate as [`crate::chat::ChatMessage`], which carries a role, content
+/// segments and — for a tool turn — a tool name. The two keys below are what a chat template asks
+/// of an assistant turn and this build has nowhere to hold.
+const DECLARED_OPTIONAL_MESSAGE_KEYS: &[(&str, &str)] = &[
+    (
+        "reasoning_content",
+        "a `ChatMessage` has no reasoning field — an assistant turn carries content segments and \
+         nothing else",
+    ),
+    (
+        "tool_calls",
+        "a `ChatMessage` cannot represent a tool call; the wire field is `TF-P02-024`'s",
+    ),
+];

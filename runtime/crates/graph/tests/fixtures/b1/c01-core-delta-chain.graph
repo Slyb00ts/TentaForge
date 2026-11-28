@@ -1,0 +1,6 @@
+phase core
+node 0 TokenInput - U32 1,1 -
+node 1 EmbeddingGather:Q8_0 0 F32 1,1,16 -
+node 2 DeltaConvolution 1 F32 1,1,16 Convolution
+node 3 DeltaRecurrentUpdate:Nvfp4,Q8_0,Q8_0,Q8_0 2 F32 1,1,16 Recurrent
+expect-validation Ok

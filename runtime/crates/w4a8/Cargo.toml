@@ -1,0 +1,19 @@
+[package]
+name = "tenta-w4a8"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The one reviewed SIMD boundary (TF-P02-092 CG0): detection, the level tokens and the lane types,
+# so this crate stays `forbid(unsafe_code)`. No other dependency.
+tenta-cpu-simd = { path = "../cpu-simd" }
+
+[dev-dependencies]
+# The independent scalar definition (ADR-0002; ADR-0050 amendment of 2026-11-12 §10): every
+# kernel of this crate is held to its bits.
+tenta-reference = { path = "../reference" }

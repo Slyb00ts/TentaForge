@@ -1,0 +1,22 @@
+[package]
+name = "tenta-spill"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# **The disk tier's file and its checks, for every backend** (ADR-0040; TF-P02-077 Q9 step 2):
+# the unnamed spill file a load writes streamed weights to, the page-aligned buffer it is read back
+# into, the per-leaf comparison against the manifest before a device may read a staged layer, and
+# the two-slot handoff ledger. Moved out of `backends/amd` so the Metal engine streams with the same
+# code. No device, queue or buffer of any backend is named here.
+[dependencies]
+# The manifest's leaves (`ChunkDigest`, `TREE_CHUNK_BYTES`): a leaf of `tenta-core-types` and `sha2`.
+tenta-execution-artifact = { path = "../execution-artifact" }
+# `SPILL_PAGE`, the page a streamed unit starts on; that crate depends on nothing.
+tenta-placement-host = { path = "../placement-host" }
+# The leaf hash, the one `tenta-execution-artifact` writes the manifest with.
+sha2 = { workspace = true }

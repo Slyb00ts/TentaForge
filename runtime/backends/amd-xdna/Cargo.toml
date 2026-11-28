@@ -1,0 +1,20 @@
+[package]
+name = "tenta-backend-amd-xdna"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+amd-xdna = []
+
+[dependencies]
+tenta-core-types = { path = "../../crates/core-types" }
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata.tentaforge]
+target_gating = "Linux AMD XDNA2, opt-in"
+capabilities = "none"

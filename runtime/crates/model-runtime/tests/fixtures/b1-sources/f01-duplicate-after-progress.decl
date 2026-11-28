@@ -1,0 +1,9 @@
+# A duplicate name after two registered tensors: refused at RegisterTensor declared index 2.
+format gguf
+artifact primary 2048
+tensor a.weight gguf:F32 4 inner 0:0:16
+tensor b.weight gguf:F32 4 inner 0:16:16
+tensor a.weight gguf:F32 4 inner 0:32:16
+mapping derive-gguf
+expect-registry DuplicateSourceTensor { name: "a.weight" }
+expect-mapping -

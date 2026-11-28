@@ -1,0 +1,561 @@
+// =============================================================================
+// File: nvfp4_gemm_identity.rs
+// Description: Every NVFP4 W4A4 product kernel a pass may take (the tile-major decode products, the tiled, deep and
+//              wide tiles, the software-pipelined tiles) answers a row the same bytes at every row count where the
+//              engine's choice or a launch's shape moves, and a row alone the bytes it has inside any pass, on the
+//              card's own architecture. Hardware, run by hand.
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test nvfp4_gemm_identity -- --ignored --nocapture --test-threads=1
+//          (one test at a time: each opens the card)
+// =============================================================================
+#![cfg(any(target_os = "linux", target_os = "windows"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::type_complexity,
+    clippy::chunks_exact_to_as_chunks
+)]
+
+use std::sync::Arc;
+
+use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
+use tenta_backend_nvidia::emitter::kernels::mxfp4_gemm as g;
+use tenta_backend_nvidia::emitter::{EmitError, PtxKernel};
+use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
+
+fn load(card: &Arc<Card>, kernel: Result<PtxKernel, EmitError>) -> (Arc<LoadedModule>, Function) {
+    let kernel = kernel.expect("the kernel is emitted");
+    let module = card.load_ptx(kernel.image.text()).expect("the module");
+    let function = module
+        .function(&kernel.descriptor.name)
+        .expect("the function");
+    (module, function)
+}
+
+fn upload(card: &Arc<Card>, data: &[u8]) -> DeviceBuffer {
+    let buffer = card.alloc(data.len().max(16)).expect("a buffer");
+    buffer.write(data).expect("write");
+    buffer
+}
+
+/// The row counts where the engine's choice among the kernels or a launch's shape moves: the decode product's
+/// last (8) and the tile's first (9), a 64-token block's and a 128-token block's edges, the first pipelined pass
+/// (256), tails of 1, 64, 65 and 127 tokens past whole 128-token tiles, the prompt's 462-row pass, a long
+/// contraction's first pipelined pass (512), the tail of 64 rows from which a pass past 512 is pipelined (575, 576),
+/// and a whole pass (1,024).
+const ROW_COUNTS: [usize; 21] = [
+    1, 8, 9, 128, 129, 255, 256, 257, 320, 321, 383, 384, 462, 511, 512, 513, 575, 576, 577, 1023,
+    1024,
+];
+
+/// **Every NVFP4 product kernel answers a row the same bytes, at every row count and alone** (the owner's rule
+/// for a kernel chosen by a pass's row count). For the feed-forward's two real shapes (`K` 5,120 into 17,408
+/// columns, 17,408 into 5,120) and a small shape whose columns are not whole 128-row tiles, over weights and
+/// activations with random codes, saturated codes, zero scale bytes and the E4M3 `NaN` scale byte, and a tensor
+/// scale that is not a power of two: the tiled kernel's answer over 1,024 rows is the reference; at each row count
+/// of [`ROW_COUNTS`] every kernel that takes the shape answers the reference's first rows byte for byte; and rows
+/// taken alone (one-row passes over a copy of the row) answer the bytes they have inside the pass.
+///
+/// **Mutation.** Read a step's scale word from the other step (`sa[cb][i][1 - step]` in the pipelined body): the
+/// pipelined kernels differ from the reference at every row count from 1.
+#[test]
+#[ignore = "opens card 0"]
+fn every_nvfp4_product_kernel_answers_a_row_the_same_bytes() {
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    assert_eq!(
+        card.info().compute_capability,
+        (12, 1),
+        "the block-scaled FP4 matrix unit is sm_121a's"
+    );
+    let t = Target::Sm121a;
+    type Config = Box<dyn Fn(u32, u32, u32) -> Option<LaunchConfig>>;
+    let ok = |c: Result<LaunchConfig, g::GemmShapeRefusal>| c.ok();
+    let kernels: Vec<(&str, (Arc<LoadedModule>, Function), Config)> = vec![
+        (
+            "decode",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major(t, 1)),
+            Box::new(move |k, n, m| ok(g::launch_config(k, n, m))),
+        ),
+        (
+            "decode x4",
+            load(&card, g::nvfp4_w4a4_gemm_tile_major(t, 4)),
+            Box::new(move |k, n, m| {
+                (k / 64)
+                    .is_multiple_of(4)
+                    .then(|| ok(g::launch_config(k, n, m)))?
+            }),
+        ),
+        (
+            "tiled",
+            load(&card, g::nvfp4_w4a4_gemm_tiled(t)),
+            Box::new(move |k, n, m| ok(g::launch_config_tiled(k, n, m))),
+        ),
+        (
+            "deep",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_deep(t)),
+            Box::new(move |k, n, m| ok(g::launch_config_tiled_deep(k, n, m, true))),
+        ),
+        (
+            "wide",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_wide(t)),
+            Box::new(move |k, n, m| ok(g::launch_config_tiled_wide(k, n, m, true))),
+        ),
+        (
+            "pipelined 128:3:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2)),
+            Box::new(move |k, n, m| ok(g::launch_config_nvfp4_pipelined(k, n, m, 128, 3))),
+        ),
+        (
+            "pipelined 128:3:1",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 1)),
+            Box::new(move |k, n, m| ok(g::launch_config_nvfp4_pipelined(k, n, m, 128, 3))),
+        ),
+    ];
+    let mut state = 0x243f_6a88_85a3_08d3_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let most = *ROW_COUNTS.last().expect("a row count");
+    let scale2 = 0.012_3_f32;
+    let mut compared = 0_usize;
+    for (k, n) in [(5120_usize, 17_408_usize), (17_408, 5120), (1024, 208)] {
+        // codes: random nibbles, with runs of the saturated code (7 and its negative, 0xf)
+        let mut codes = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| match (i / 97) % 11 {
+                    0 => 0x77,
+                    1 => 0xff,
+                    _ => (next() >> 33) as u8,
+                })
+                .collect()
+        };
+        let w_codes = codes(n * k / 2);
+        let x_codes = codes(most * k / 2);
+        // scale bytes: unsigned E4M3 of a plausible range; every ninth row holds a zero scale byte and every
+        // thirteenth the `NaN` byte 0x7f
+        let mut scales = |rows: usize| -> Vec<u8> {
+            let a_row = k / 16;
+            (0..rows * a_row)
+                .map(|i| match ((i / a_row) % 9, (i / a_row) % 13, i % a_row) {
+                    (3, _, 5) => 0,
+                    (_, 4, 7) => 0x7f,
+                    _ => 20 + (next() % 60) as u8,
+                })
+                .collect()
+        };
+        let w_scales = scales(n);
+        let x_scales = scales(most);
+        let wd = upload(&card, &g::tile_major_repack(&w_codes, n, k));
+        let ws = upload(&card, &w_scales);
+        let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
+        let out = card.alloc(most * n * 4).expect("the output");
+        let run = |function: &Function,
+                   config: &LaunchConfig,
+                   x: (&DeviceBuffer, &DeviceBuffer),
+                   m: usize| {
+            out.fill(0xee).expect("fill");
+            function
+                .launch(
+                    config.grid,
+                    config.block,
+                    config.dynamic_shared_bytes,
+                    &[
+                        Arg::Ptr(&wd),
+                        Arg::Ptr(&ws),
+                        Arg::Ptr(x.0),
+                        Arg::Ptr(x.1),
+                        Arg::Ptr(&out),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(m as u32),
+                        Arg::U32(scale2.to_bits()),
+                    ],
+                    None,
+                )
+                .expect("the launch");
+            card.synchronize().expect("the wait");
+            let mut host = vec![0_u8; m * n * 4];
+            out.read(&mut host).expect("read");
+            host
+        };
+        let tiled = &kernels[2];
+        let reference = run(
+            &tiled.1.1,
+            &tiled.2(k as u32, n as u32, most as u32).expect("the tiled launch"),
+            (&xd, &xs),
+            most,
+        );
+        // the operands reach the answer: numbers, and the `NaN` of a `NaN` scale byte
+        let values = || {
+            reference
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        assert!(
+            values().any(f32::is_nan),
+            "K {k} N {n}: no NaN reached an output"
+        );
+        assert!(
+            values().filter(|v| v.is_finite() && *v != 0.0).count() > most * n / 2,
+            "K {k} N {n}: the outputs are not numbers"
+        );
+        for m in ROW_COUNTS {
+            for (name, (_, function), config) in &kernels {
+                let Some(config) = config(k as u32, n as u32, m as u32) else {
+                    continue;
+                };
+                let got = run(function, &config, (&xd, &xs), m);
+                let differing = got.iter().zip(&reference).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    differing, 0,
+                    "K {k} N {n}: {name} over {m} rows differs from the tiled kernel's rows in {differing} bytes"
+                );
+                compared += 1;
+            }
+        }
+        // rows alone: a copy of the row as a one-row pass, through every kernel
+        for row in [0_usize, 1, 7, 100, 461, 1023] {
+            let alone = (
+                upload(&card, &x_codes[row * k / 2..(row + 1) * k / 2]),
+                upload(&card, &x_scales[row * k / 16..(row + 1) * k / 16]),
+            );
+            for (name, (_, function), config) in &kernels {
+                let Some(config) = config(k as u32, n as u32, 1) else {
+                    continue;
+                };
+                let got = run(function, &config, (&alone.0, &alone.1), 1);
+                assert!(
+                    got == reference[row * n * 4..(row + 1) * n * 4],
+                    "K {k} N {n}: row {row} alone through {name} is not the row inside the pass"
+                );
+                compared += 1;
+            }
+        }
+        eprintln!("K {k} N {n}: every kernel equal at every row count and alone");
+    }
+    eprintln!("{compared} passes compared");
+}
+
+/// **What each NVFP4 prompt kernel costs at the feed-forward's shapes** (a measurement, printed): the tiled, deep
+/// and wide tiles and the pipelined ones, twenty launches each after five, at 1,024 and 462 rows.
+#[test]
+#[ignore = "opens card 0; a measurement"]
+fn the_time_of_each_nvfp4_prompt_kernel() {
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let kernels: Vec<(
+        &str,
+        (Arc<LoadedModule>, Function),
+        Box<dyn Fn(u32, u32, u32) -> Option<LaunchConfig>>,
+    )> = vec![
+        (
+            "tiled",
+            load(&card, g::nvfp4_w4a4_gemm_tiled(t)),
+            Box::new(|k, n, m| g::launch_config_tiled(k, n, m).ok()),
+        ),
+        (
+            "deep",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_deep(t)),
+            Box::new(|k, n, m| g::launch_config_tiled_deep(k, n, m, true).ok()),
+        ),
+        (
+            "wide",
+            load(&card, g::nvfp4_w4a4_gemm_tiled_wide(t)),
+            Box::new(|k, n, m| g::launch_config_tiled_wide(k, n, m, true).ok()),
+        ),
+        (
+            "pipelined 128:3:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 3).ok()),
+        ),
+        (
+            "pipelined 128:3:1",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 1)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 3).ok()),
+        ),
+        (
+            "pipelined 128:4:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 4, 2)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 128, 4).ok()),
+        ),
+        (
+            "pipelined 64:3:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 64, 3, 2)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 64, 3).ok()),
+        ),
+        (
+            "pipelined 64:4:2",
+            load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 64, 4, 2)),
+            Box::new(|k, n, m| g::launch_config_nvfp4_pipelined(k, n, m, 64, 4).ok()),
+        ),
+    ];
+    let mut state = 0x1357_9bdf_2468_ace0_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (k, n) in [(5120_usize, 17_408_usize), (17_408, 5120)] {
+        let w: Vec<u8> = (0..n * k / 2).map(|_| (next() >> 33) as u8).collect();
+        let wd = upload(&card, &g::tile_major_repack(&w, n, k));
+        let ws = upload(
+            &card,
+            &(0..n * k / 16)
+                .map(|_| 20 + (next() % 60) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let xd = upload(
+            &card,
+            &(0..1024 * k / 2)
+                .map(|_| (next() >> 33) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let xs = upload(
+            &card,
+            &(0..1024 * k / 16)
+                .map(|_| 20 + (next() % 60) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let out = card.alloc(1024 * n * 4).expect("the output");
+        for m in [
+            1024_u32, 462, 129, 192, 256, 257, 320, 321, 384, 512, 513, 544, 576, 577, 640,
+        ] {
+            for (name, (_, function), config) in &kernels {
+                let Some(config) = config(k as u32, n as u32, m) else {
+                    continue;
+                };
+                let launch = || {
+                    function
+                        .launch(
+                            config.grid,
+                            config.block,
+                            config.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(&wd),
+                                Arg::Ptr(&ws),
+                                Arg::Ptr(&xd),
+                                Arg::Ptr(&xs),
+                                Arg::Ptr(&out),
+                                Arg::U32(k as u32),
+                                Arg::U32(n as u32),
+                                Arg::U32(m),
+                                Arg::U32(0.012_3_f32.to_bits()),
+                            ],
+                            None,
+                        )
+                        .expect("the launch");
+                };
+                for _ in 0..5 {
+                    launch();
+                }
+                card.synchronize().expect("the wait");
+                let started = std::time::Instant::now();
+                for _ in 0..100 {
+                    launch();
+                }
+                card.synchronize().expect("the wait");
+                eprintln!(
+                    "K {k} N {n} M {m}: {name:18} {:8.1} us",
+                    started.elapsed().as_secs_f64() * 1e6 / 100.0
+                );
+            }
+        }
+    }
+}
+
+/// **The fused feed-forward kernel answers the bytes of the two products followed by the quantiser.**
+/// `nvfp4_w4a4_gemm_pipelined_silu` (gate and up in one kernel, `silu(gate) * up` quantised in its epilogue, no `f32`
+/// row) against `nvfp4_w4a4_gemm_pipelined` for the gate and for the up weights and then
+/// `nvfp4_silu_quantize_f32` over their two rows: the NVFP4 code bytes and the E4M3 block scales, byte for byte, at
+/// the feed-forward's real shape and a small one, at row counts across a launch's edges, each weight with its own
+/// tensor scale. The operands give blocks of every kind the quantiser distinguishes: numbers, a `NaN` (the `NaN`
+/// scale byte in the activations and in a weight row: scale byte `0x7f`, zero codes), all-zero blocks (sixteen gate
+/// rows whose scales are zero: scale zero, zero codes) and blocks under the least E4M3 (sixteen up rows of the
+/// smallest scale).
+///
+/// **Mutation.** Take a block's largest magnitude over the lane's own two values alone (drop the butterfly): the
+/// scale bytes differ.
+#[test]
+#[ignore = "opens card 0"]
+fn the_fused_feed_forward_equals_the_two_products_and_the_quantiser() {
+    use tenta_backend_nvidia::emitter::kernels::mxfp4_quantize as q;
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let (_a, product) = load(&card, g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2));
+    let (_b, quantiser) = load(&card, q::nvfp4_silu_quantize_f32(t));
+    let (_c, fused) = load(&card, g::nvfp4_w4a4_gemm_pipelined_silu(t, 128, 3));
+    let mut state = 0x6a09_e667_f3bc_c908_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (gate_scale2, up_scale2) = (0.012_3_f32, 0.004_56_f32);
+    let mut compared = 0_usize;
+    for (k, n) in [(5120_usize, 17_408_usize), (1024, 320)] {
+        let most = 1024_usize;
+        let mut codes =
+            |len: usize| -> Vec<u8> { (0..len).map(|_| (next() >> 33) as u8).collect() };
+        let (gate_codes, up_codes, x_codes) =
+            (codes(n * k / 2), codes(n * k / 2), codes(most * k / 2));
+        let a_row = k / 16;
+        // weight row `row`'s scale bytes: `special` picks whole rows of zeros or of the least scale
+        let mut scales = |rows: usize, special: &dyn Fn(usize) -> Option<u8>| -> Vec<u8> {
+            (0..rows * a_row)
+                .map(
+                    |i| match (special(i / a_row), (i / a_row) % 37, i % a_row) {
+                        (Some(byte), _, _) => byte,
+                        (None, 5, 9) => 0x7f,
+                        // scales of 0.25 to 2, so the gate is of the order of one and the blocks spread over the codes
+                        _ => 40 + (next() % 24) as u8,
+                    },
+                )
+                .collect()
+        };
+        let gate_scales = scales(n, &|row| (16..32).contains(&(row % 256)).then_some(0));
+        let up_scales = scales(n, &|row| (96..112).contains(&(row % 256)).then_some(1));
+        let x_scales = scales(most, &|_| None);
+        let gd = upload(&card, &g::tile_major_repack(&gate_codes, n, k));
+        let ud = upload(&card, &g::tile_major_repack(&up_codes, n, k));
+        let (gs, us) = (upload(&card, &gate_scales), upload(&card, &up_scales));
+        let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
+        let gate_out = card.alloc(most * n * 4).expect("the gate row");
+        let up_out = card.alloc(most * n * 4).expect("the up row");
+        let buffers = || {
+            (
+                card.alloc(most * n / 2).expect("codes"),
+                card.alloc(most * n / 16).expect("scales"),
+            )
+        };
+        let (want_codes, want_scales) = buffers();
+        let (got_codes, got_scales) = buffers();
+        let read = |buffer: &DeviceBuffer, len: usize| {
+            let mut host = vec![0_u8; len];
+            buffer.read(&mut host).expect("read");
+            host
+        };
+        for m in [
+            1_usize, 8, 127, 128, 129, 256, 257, 321, 462, 512, 576, 1023, 1024,
+        ] {
+            for buffer in [&want_codes, &want_scales, &got_codes, &got_scales] {
+                buffer.fill(0xee).expect("fill");
+            }
+            let config = g::launch_config_nvfp4_pipelined(k as u32, n as u32, m as u32, 128, 3)
+                .expect("the product's launch");
+            for (data, scale, out, scale2) in [
+                (&gd, &gs, &gate_out, gate_scale2),
+                (&ud, &us, &up_out, up_scale2),
+            ] {
+                product
+                    .launch(
+                        config.grid,
+                        config.block,
+                        config.dynamic_shared_bytes,
+                        &[
+                            Arg::Ptr(data),
+                            Arg::Ptr(scale),
+                            Arg::Ptr(&xd),
+                            Arg::Ptr(&xs),
+                            Arg::Ptr(out),
+                            Arg::U32(k as u32),
+                            Arg::U32(n as u32),
+                            Arg::U32(m as u32),
+                            Arg::U32(scale2.to_bits()),
+                        ],
+                        None,
+                    )
+                    .expect("a product");
+            }
+            let quantise = q::launch_config(n as u32, m as u32).expect("the quantiser's launch");
+            quantiser
+                .launch(
+                    quantise.grid,
+                    quantise.block,
+                    0,
+                    &[
+                        Arg::Ptr(&gate_out),
+                        Arg::Ptr(&up_out),
+                        Arg::Ptr(&want_codes),
+                        Arg::Ptr(&want_scales),
+                        Arg::U32(n as u32),
+                        Arg::U32(m as u32),
+                    ],
+                    None,
+                )
+                .expect("the quantiser");
+            let config =
+                g::launch_config_nvfp4_pipelined_silu(k as u32, n as u32, m as u32, 128, 3)
+                    .expect("the fused launch");
+            fused
+                .launch(
+                    config.grid,
+                    config.block,
+                    config.dynamic_shared_bytes,
+                    &[
+                        Arg::Ptr(&gd),
+                        Arg::Ptr(&gs),
+                        Arg::Ptr(&ud),
+                        Arg::Ptr(&us),
+                        Arg::Ptr(&xd),
+                        Arg::Ptr(&xs),
+                        Arg::Ptr(&got_codes),
+                        Arg::Ptr(&got_scales),
+                        Arg::U32(k as u32),
+                        Arg::U32(n as u32),
+                        Arg::U32(m as u32),
+                        Arg::U32(gate_scale2.to_bits()),
+                        Arg::U32(up_scale2.to_bits()),
+                    ],
+                    None,
+                )
+                .expect("the fused kernel");
+            card.synchronize().expect("the wait");
+            let (wc, ws) = (read(&want_codes, m * n / 2), read(&want_scales, m * n / 16));
+            let (gc, gsb) = (read(&got_codes, m * n / 2), read(&got_scales, m * n / 16));
+            // every kind of block is there
+            assert!(ws.contains(&0x7f), "K {k} N {n} M {m}: no NaN block");
+            assert!(ws.contains(&0), "K {k} N {n} M {m}: no zero block");
+            let numbers = ws
+                .iter()
+                .filter(|b| !matches!(**b, 0 | 0x7e | 0x7f))
+                .count();
+            assert!(
+                numbers > ws.len() / 3,
+                "K {k} N {n} M {m}: {numbers} of {} blocks are numbers under the saturated scale",
+                ws.len()
+            );
+            let differing = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+            assert_eq!(
+                differing(&gsb, &ws),
+                0,
+                "K {k} N {n} M {m}: the scale bytes differ"
+            );
+            assert_eq!(
+                differing(&gc, &wc),
+                0,
+                "K {k} N {n} M {m}: the code bytes differ"
+            );
+            // nothing past the pass's rows is written
+            assert!(
+                read(&got_codes, most * n / 2)[m * n / 2..]
+                    .iter()
+                    .all(|b| *b == 0xee),
+                "K {k} N {n} M {m}: codes written past the pass"
+            );
+            assert!(
+                read(&got_scales, most * n / 16)[m * n / 16..]
+                    .iter()
+                    .all(|b| *b == 0xee),
+                "K {k} N {n} M {m}: scales written past the pass"
+            );
+            compared += 1;
+        }
+        eprintln!("K {k} N {n}: the fused kernel equals the products and the quantiser");
+    }
+    eprintln!("{compared} passes compared");
+}

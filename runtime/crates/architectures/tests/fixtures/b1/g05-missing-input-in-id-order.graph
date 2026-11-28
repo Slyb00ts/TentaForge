@@ -1,0 +1,5 @@
+# Missing inputs are found while walking nodes in ascending id order, not position order.
+phase high
+node 5 TokenEmbedding:Q4K 9 F32 1,4,16 -
+node 1 TokenEmbedding:Q4K 8 F32 1,4,16 -
+expect-validation MissingInput { node: NodeId(1), input: NodeId(8) }

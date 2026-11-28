@@ -1,0 +1,5 @@
+# Ids are sparse public values; nothing allocates by id.
+phase high
+node 4294967293 TokenInput - U32 1,4 -
+node 4294967294 TokenEmbedding:Q4K 4294967293 F32 1,4,16 -
+expect-validation Ok

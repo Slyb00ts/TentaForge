@@ -1,0 +1,58 @@
+[package]
+name = "tenta-model-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-architectures = { path = "../architectures" }
+tenta-compiler = { path = "../compiler" }
+tenta-execution-artifact = { path = "../execution-artifact" }
+tenta-core-types = { path = "../core-types" }
+tenta-graph = { path = "../graph" }
+tenta-ir = { path = "../ir" }
+tenta-kernels = { path = "../kernels" }
+tenta-model-formats = { path = "../model-formats" }
+tenta-tokenizer = { path = "../tokenizer" }
+tenta-memory = { path = "../memory" }
+tenta-plan = { path = "../plan" }
+tenta-quant = { path = "../quant" }
+tenta-request-runtime = { path = "../request-runtime" }
+tenta-security = { path = "../security" }
+tenta-state = { path = "../state" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }
+# The ABI 18 signature and snapshot functions, for control C14 of the S2 harness (TF-P02-080):
+# the producer's identity hashes checked against the host's own recomputation.
+tenta-device = { path = "../device" }
+# The axis-name type the multimodal sequence assembly is keyed by, needed only to build a fixture
+# spec; the library itself never names it.
+tenta-tensor = { path = "../tensor" }
+# `src/fixture.rs` is compiled under `cfg(test)` and uses `tenta_kernels::fixture`, which is behind
+# that crate's own `fixture` feature. `cfg(test)` does not turn a dependency's feature on, so the
+# test build needs it named here — the same shape `tenta-autotune` uses.
+tenta-kernels = { path = "../kernels", features = ["fixture"] }
+
+[features]
+# The keyed-digest verifier and the complete signed-bundle fixture used by tests and by
+# `tenta-adapters`. Off by default so the shipped library carries no verifier that could be
+# mistaken for a public-key one.
+fixture = ["tenta-kernels/fixture"]
+
+[lib]
+path = "src/lib.rs"
+
+[[example]]
+name = "bundle-extension-flow"
+required-features = ["fixture"]
+
+[[example]]
+name = "format-pair-canonical"
+
+[[bin]]
+name = "tenta-checkpoint-converter"
+path = "src/bin/checkpoint-converter.rs"

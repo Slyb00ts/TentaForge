@@ -1,0 +1,60 @@
+[package]
+name = "tenta-placement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+# **The test constructors: `CardBlocks::for_a_test`, for a share no arithmetic produced;
+# `Placement::for_a_test` and `KvPool::for_a_test`, for a report no engine made;
+# `BudgetBaseline::for_a_test`, for a baseline no device was read for; and
+# `split_a_given_pool_for_a_test`, the split of a pool a test names.**
+#
+# It is off by default and is enabled only through a `[dev-dependencies]` entry — `backends/amd`'s
+# and `tools/tenta`'s — so it exists in a package's test and example builds and in nothing a
+# `[dependencies]` walk reaches. **Including that package's own library while those are built**:
+# Cargo unifies a development dependency's features into it, so `backends/amd`'s production code
+# could call a forge under `cargo test` or `--all-targets` and compile. The builds that refuse it
+# are the ones without development dependencies: `cargo build -p tenta-backend-amd`, and the
+# shipped-binary audit in `tools/tenta`'s suite, which `scripts/gate.sh --full` runs — a gate of
+# the changed members alone does not, when only the backend changed (TF-P02-068 slice S2). `tools/tenta` takes `tenta-backend-amd` as a plain dependency and
+# this crate as a development one only, so the shipped binary — with `--features amd,conformance`
+# or without — has no road to any of the five. That is the same pattern `tenta-model-formats`
+# uses for its tiny-file constructors.
+#
+# It replaces a `#[cfg(test)]` constructor, which cannot work across a crate boundary: `cfg(test)`
+# is set for the crate being tested and not for its dependencies, so `CardBlocks`'s private field
+# would be unreachable from the backend's own tests. What the old gate bought and this one keeps is
+# that no build anybody ships can mint a card share; what it no longer covers is this crate's own
+# reverse-dependency examples, which are compiled with development dependencies by cargo's rule.
+fixture = []
+
+[dependencies]
+# **The host half of placement, for the asks** (TF-P02-068 phase C, slice S4). `KvPoolSize` and
+# `WeightsOnCard` are what a host writes and what crosses the plugin ABI as two words, so they live
+# in the half a host may reach; this crate re-exports them and decides against them. The edge runs
+# this way and only this way: while it exists, Cargo refuses the reverse as a cycle, so the host
+# half can never name, re-export or wrap a reading, a placer, a decision, a baseline, a plan or a
+# device share. That crate has no dependencies itself (`the_host_half_depends_on_nothing`).
+tenta-placement-host = { path = "../placement-host" }
+
+# Otherwise no dependencies.
+#
+# The disposition of 2026-09-24 authorises `tenta-core-types` and `tenta-cache`
+# with `default-features = false`; the arithmetic (slice S1) is handed byte counts and answers block
+# counts, the two reports (slice S2) are figures read off a backend's allocations, and the decisions
+# (slice S3) take a reading, a placer and the cache table's figures through traits and closures the
+# backend supplies — so none of them names either crate. S3 did take the `tenta-cache` edge for the
+# device's share of a cache half, and gave it back: `task-validator`'s E139 reads every edge whatever
+# its features, the binary's development edge to this crate would then have carried it to nine crates
+# the serving core also reaches, and each would have needed a `conduit` line for an edge slice S4
+# removes. The backend's wrapper takes the table and reads its two figures instead. A leaf with no
+# edges cannot close a cycle.
+#
+# And no edge to `tenta-device`, which is why the reports' ABI projections stay in the backend: the
+# structures they answer are the ABI's, and the disposition does not authorise that edge.

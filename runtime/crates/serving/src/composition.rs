@@ -1,0 +1,897 @@
+// =============================================================================
+// File: composition.rs
+// Description: The identity of what a sealed model is composed as (ABI 24 group 26, ADR-0049
+//              decision 10): the backend's answer held to the span the host declared, one line for
+//              the operator, and the model's pinned versions recorded against it.
+// Example: let pins = composed_versions(&pins, &composition)?;
+// =============================================================================
+
+//! **Why the composition is part of the pins.** A model run as a tensor group of three cards adds
+//! its partial sums in another order than one card, and answers other bits (ADR-0049 ruling O1:
+//! groups of 1, 2, 4 and 8 share one card's bits only for the MXFP4 contractions the canonical depth
+//! cuts; every other product, and every other group size, is reproducible per topology only). The
+//! model's own versions — its file, its tokenizer, its configuration — are the same whatever it is
+//! composed as, so anything keyed by them alone (a request's pins, which `still_current` holds every
+//! step to; the semantic fingerprint a result cache is keyed by) would mix two compositions'
+//! answers. (An admitted model's snapshot hash is a pre-load identity over the uncomposed pins: it
+//! names the model before any load composed it.) The host therefore records the composition the backend answers
+//! (`get_tensor_composition`) inside the configuration pin of a model that is a tensor group:
+//! [`composed_versions`]. A model that is no group — one card, or a span of layer stages, each layer
+//! whole on one card and so one card's bits — keeps the pins it always had, byte for byte.
+//!
+//! **What the identity covers**: the group's size, its attention layout and grid, its sum rule, the
+//! canonical depth, the exchange algorithm of every pass class and the precision partials cross in
+//! — the facts the backend's load settled. One-shot and two-shot answer the same bits by
+//! construction (ADR-0049 decision 4: both end in the rank tree), so keying on the measured
+//! algorithm is conservative: a restart that measures the other algorithm misses rather than mixes.
+//!
+//! **What it does not cover**: an order the backend fixes from the model's shape and its own build, which the
+//! answer does not name (the decode attention's position streams, a function of the rank's query heads). Within
+//! one process that order is one for the model; across builds the pins move with [`COMPOSITION_VERSION`] and a
+//! persistent tier's rows with the executable's bytes (`prefix_persist::computation_identity`).
+
+use std::io;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_device::plugin::repr::{
+    PrecisionCapabilityRepr, PrecisionRoleRepr, TensorCompositionRepr, TensorPlacementRepr,
+    precision_role,
+};
+use tenta_request_runtime::intake::PinnedVersions;
+use tenta_security::CanonicalWriter;
+
+/// The domain a composition's identity is hashed under.
+const COMPOSITION_DOMAIN: &str = "tensor-composition";
+/// The domain a configuration pin recorded against a composition is hashed under.
+const COMPOSED_CONFIGURATION_DOMAIN: &str = "composed-configuration";
+/// The version of both hashes. It moves when a backend's summation order changes under an unchanged composition
+/// (version 2: the NVIDIA decode attention takes 32 or 64 position streams on a rank of few query heads; version 3: 16
+/// on a rank of many; version 4: the NVIDIA tensor group's prompt attention is the key-split half-probability one by
+/// default; version 5: the NVIDIA tensor group's exchange carries BF16 values by default; version 6: the NVIDIA decode
+/// flash attention of a rank of one or two key heads cuts a row into finer position splits; version 7: a rank of one
+/// key head cuts a row of more than 32,768 positions into up to 128 splits instead of 64; version 8: an encoder that
+/// multiplies Q8 activation blocks on the integer unit records that choice in its pins; version 9: a graph whose
+/// convolutions multiply `f16` operands on the matrix unit records the format in its configuration pin; version 10: an
+/// encoder whose attention runs in half precision on the matrix unit records the format in its pins, and EmbeddingGemma 2's
+/// attention does by default; version 11: the NVIDIA graph engine's global average pool sums a plane in one fixed tree order, so every graph
+/// loaded under a plan records it; version 12: the AMD tensor pair's exchange carries BF16 values by default; version 13: the
+/// AMD FP8 cache attention leaves each slice's record in half precision; version 14: the AMD FP8 cache attention cuts a
+/// stepping row into slices by its own length, doubling the slice past 128 on the pair's cards; version 15: past 256;
+/// version 16: an AMD hybrid tensor group of more than two cards exchanges BF16 values by default, summed by the rank tree),
+/// so a pin, a cache address or a persisted row from before the change never matches one after it.
+const COMPOSITION_VERSION: u32 = 16;
+/// The domain a configuration pin recorded against an encoder's activation format is hashed under.
+const ACTIVATION_DOMAIN: &str = "encoder-activation";
+/// The domain a graph's configuration pin recorded against the format its convolutions multiply in is hashed under.
+const GRAPH_CONV_DOMAIN: &str = "graph-conv-operands";
+
+fn hashing(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("hashing a tensor composition: {error}"))
+}
+
+/// **Holds the backend's composition to the span the host declared** (ABI 24): a tensor span of
+/// `ranks` cards (one for a load that declared no group) answers that many ranks, and a group
+/// answers the layout and grid its placement answered (`placement`, rank zero's answer to the
+/// declared size; `None` for a load whose placement the host did not ask, an emulated group). A
+/// composition that is not the declared one is refused by name: the pool was cut, and the pins
+/// would be recorded, against the declared group.
+///
+/// # Errors
+///
+/// The two figures that differ, by name.
+pub fn admit_composition(
+    composition: &TensorCompositionRepr,
+    ranks: usize,
+    placement: Option<&TensorPlacementRepr>,
+) -> io::Result<()> {
+    let answered = usize::try_from(composition.ranks).unwrap_or(usize::MAX);
+    // a load that declared no group may still be one the backend's developer mode runs as a group
+    // of rank engines on one card (emulation): the host records what was run
+    if ranks > 1 && answered != ranks {
+        return Err(io::Error::other(format!(
+            "the backend composed the model as {answered} ranks and the span declared {ranks}"
+        )));
+    }
+    if let Some(placement) = placement
+        && (
+            composition.layout,
+            composition.key_groups,
+            composition.slices,
+        ) != (placement.layout, placement.key_groups, placement.slices)
+    {
+        return Err(io::Error::other(format!(
+            "the backend composed the group's attention as layout {} {}x{} and its placement \
+             answered layout {} {}x{}",
+            composition.layout,
+            composition.key_groups,
+            composition.slices,
+            placement.layout,
+            placement.key_groups,
+            placement.slices
+        )));
+    }
+    Ok(())
+}
+
+/// **Holds the exchange a group answers to what the backend advertised** (ABI 24 admits the codes
+/// `bf16` and `f16` beside `f32` and `e4m3-block16` without a version bump, so the capability row of
+/// the `tensor-parallel-exchange` role is what says which a backend computes): a tensor group whose
+/// composition names an exchange encoding that is neither the exact `f32` one nor advertised by the
+/// role's row (or by no row) is refused by name. One card has no exchange and is never refused.
+///
+/// # Errors
+///
+/// The encoding the composition answers and the fact that the backend did not advertise it.
+pub fn admit_exchange_advertised(
+    composition: &TensorCompositionRepr,
+    capabilities: &[PrecisionCapabilityRepr],
+) -> io::Result<()> {
+    let encoding = composition.exchange_encoding;
+    if !composition.is_group() || encoding == TensorCompositionRepr::ENCODING_F32 {
+        return Ok(());
+    }
+    let advertised = capabilities
+        .iter()
+        .find(|row| row.role == precision_role::TENSOR_PARALLEL_EXCHANGE)
+        .is_some_and(|row| row.computes(encoding));
+    if advertised {
+        return Ok(());
+    }
+    let name = TensorCompositionRepr::precision_name(encoding, composition.exchange_block)
+        .map_or_else(|| encoding.to_string(), str::to_owned);
+    Err(io::Error::other(format!(
+        "the backend composed the group's exchange as {name} (encoding {encoding}) and its capability row for \
+         tensor-parallel-exchange does not advertise it"
+    )))
+}
+
+/// **The identity of a group's composition**, or `None` for a model that is no group: every field
+/// [`TensorCompositionRepr`] answers, in its order, hashed under one domain.
+///
+/// # Errors
+///
+/// The hash's own refusal.
+pub fn composition_identity(
+    composition: &TensorCompositionRepr,
+) -> io::Result<Option<ContentHash>> {
+    if !composition.is_group() {
+        return Ok(None);
+    }
+    let mut writer = CanonicalWriter::new();
+    writer.text(COMPOSITION_DOMAIN);
+    for word in [
+        composition.ranks,
+        composition.layout,
+        composition.key_groups,
+        composition.slices,
+        composition.sum_rule,
+        composition.canonical_depth,
+        composition.step_exchange,
+        composition.verify_exchange,
+        composition.chunk_exchange,
+        composition.exchange_encoding,
+        composition.exchange_block,
+    ] {
+        writer.u32(word);
+    }
+    let schema = SchemaId::new(COMPOSITION_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
+    writer.hash(schema).map(Some).map_err(hashing)
+}
+
+/// **`pins` recorded against what the model is composed as**: unchanged for a model that is no
+/// group; for a tensor group, the configuration pin replaced by the hash of the old one and the
+/// composition's [`composition_identity`], so two compositions of one model never share a pin (and
+/// nothing keyed by the pins — a request's `still_current`, a semantic fingerprint — mixes them),
+/// while the model and processor pins and the context window stay what admission
+/// derived.
+///
+/// # Errors
+///
+/// The hash's own refusal.
+pub fn composed_versions(
+    pins: &PinnedVersions,
+    composition: &TensorCompositionRepr,
+) -> io::Result<PinnedVersions> {
+    let Some(identity) = composition_identity(composition)? else {
+        return Ok(pins.clone());
+    };
+    let mut writer = CanonicalWriter::new();
+    writer.text(COMPOSED_CONFIGURATION_DOMAIN);
+    writer.digest(pins.configuration());
+    writer.digest(&identity);
+    let schema =
+        SchemaId::new(COMPOSED_CONFIGURATION_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
+    let configuration = writer.hash(schema).map_err(hashing)?;
+    Ok(PinnedVersions::pin(
+        pins.model().clone(),
+        pins.processors().clone(),
+        configuration,
+        pins.context_window(),
+    ))
+}
+
+/// **`pins` recorded against the format an encoder computes in, and against half-precision attention accumulators** (the `prompt-activation`, `decode-activation`,
+/// `attention-qk` and `attention-pv` roles of its effective plan, ABI 22): a model whose products multiply Q8 activation
+/// blocks or `int8` activations (the Apple GPU's W8A8 prompt product) answers other bits than one that rounds its activations
+/// to half or `f32` precision, and an encoder whose
+/// attention runs in half precision answers other bits than one on the `f32` kernels, so the configuration pin is replaced
+/// by the hash of the old one and the four roles' encodings, and nothing keyed by the pins (a request's `still_current`,
+/// a result cache) mixes the formats. A model with no activation format of its own (a decoder), and an encoder on half or
+/// `f32` activations with an `f32` attention, keeps the pins it always had, byte for byte.
+///
+/// # Errors
+///
+/// The hash's own refusal.
+pub fn activation_versions(
+    pins: &PinnedVersions,
+    plan: &[PrecisionRoleRepr],
+) -> io::Result<PinnedVersions> {
+    let encoding_of = |which: u32| {
+        plan.iter()
+            .find(|entry| entry.role == which)
+            .map(|entry| entry.encoding)
+    };
+    let (prompt, decode) = (
+        encoding_of(precision_role::PROMPT_ACTIVATION),
+        encoding_of(precision_role::DECODE_ACTIVATION),
+    );
+    let (query_key, probability_value) = (
+        encoding_of(precision_role::ATTENTION_QK),
+        encoding_of(precision_role::ATTENTION_PV),
+    );
+    let has_format =
+        |encoding: Option<u32>| encoding.is_some_and(|e| e != PrecisionRoleRepr::NATIVE);
+    let half_attention =
+        [query_key, probability_value].contains(&Some(tenta_core_types::encoding_code::PLAN_FP16));
+    // integer products: Q8 activation blocks (the CPU) or `int8` activations under a scale a token (the Apple GPU's W8A8
+    // prompt product), each other bits than the half-precision or `f32` products
+    let integer = [
+        tenta_core_types::encoding_code::PLAN_Q8_BLOCKS,
+        tenta_core_types::encoding_code::PLAN_INT8,
+    ]
+    .iter()
+    .any(|code| prompt == Some(*code) || decode == Some(*code));
+    // the attention's accumulation: half-precision accumulators, or the block-capped split rule (its blocks are the answer's first
+    // parameter); a model on neither keeps the pins it had
+    let accumulate = plan
+        .iter()
+        .find(|entry| entry.role == precision_role::ATTENTION_ACCUMULATE);
+    let half_accumulate = accumulate.is_some_and(|entry| {
+        entry.encoding == tenta_core_types::encoding_code::PLAN_FP16 || entry.parameters[0] != 0
+    });
+    // the decode passes' activations rounded to E4M3 (the `decode-activation` FP8 option, TF-P02-104): every step and verify
+    // row answers other bits than the native MXFP4 activations do
+    let fp8_decode = decode == Some(tenta_core_types::encoding_code::PLAN_FP8_E4M3);
+    if !integer
+        && !half_accumulate
+        && !fp8_decode
+        && !((has_format(prompt) || has_format(decode)) && half_attention)
+    {
+        return Ok(pins.clone());
+    }
+    let mut writer = CanonicalWriter::new();
+    writer.text(ACTIVATION_DOMAIN);
+    writer.digest(pins.configuration());
+    for encoding in [prompt, decode, query_key, probability_value] {
+        writer.u32(encoding.unwrap_or(PrecisionRoleRepr::NATIVE));
+    }
+    if let Some(entry) = accumulate.filter(|_| half_accumulate) {
+        writer.u32(entry.encoding);
+        writer.u32(u32::try_from(entry.parameters[0]).unwrap_or(u32::MAX));
+    }
+    let schema = SchemaId::new(ACTIVATION_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
+    let configuration = writer.hash(schema).map_err(hashing)?;
+    Ok(PinnedVersions::pin(
+        pins.model().clone(),
+        pins.processors().clone(),
+        configuration,
+        pins.context_window(),
+    ))
+}
+
+/// **A graph's `configuration` pin recorded against the plan it loaded under** (the `prompt-activation` and `decode-activation`
+/// roles, ABI 22): a graph whose convolutions round their operands to half precision answers other bits than one that
+/// computes in `f32`, and the NVIDIA engine's order of sums (the global average pool's fixed tree) is part of the composition
+/// version, so a graph that loaded under a plan has the hash of the old pin, the two roles' encodings and the version, and nothing
+/// keyed by the pins mixes two compositions. A graph under no plan (a backend the host sends none) keeps the pin it always had, byte for byte.
+///
+/// # Errors
+///
+/// The hash's own refusal.
+pub fn graph_conv_configuration(
+    configuration: &ContentHash,
+    plan: &[PrecisionRoleRepr],
+) -> io::Result<ContentHash> {
+    let encoding_of = |which: u32| {
+        plan.iter()
+            .find(|entry| entry.role == which)
+            .map(|entry| entry.encoding)
+    };
+    let (prompt, decode) = (
+        encoding_of(precision_role::PROMPT_ACTIVATION),
+        encoding_of(precision_role::DECODE_ACTIVATION),
+    );
+    if prompt.is_none() && decode.is_none() {
+        return Ok(configuration.clone());
+    }
+    let mut writer = CanonicalWriter::new();
+    writer.text(GRAPH_CONV_DOMAIN);
+    writer.digest(configuration);
+    for encoding in [prompt, decode] {
+        writer.u32(encoding.unwrap_or(PrecisionRoleRepr::NATIVE));
+    }
+    let schema = SchemaId::new(GRAPH_CONV_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
+    writer.hash(schema).map_err(hashing)
+}
+
+/// **The composition as the startup line spells it**: `ranks=N layout=<..> sum=<..>
+/// canonical_depth=d exchange=step:<..>,verify:<..>,chunk:<..> exchange_precision=<..>`, or
+/// `ranks=1 canonical_depth=d` for a model that is no group.
+#[must_use]
+pub fn composition_label(composition: &TensorCompositionRepr) -> String {
+    use TensorCompositionRepr as Composition;
+    if !composition.is_group() {
+        return format!("ranks=1 canonical_depth={}", composition.canonical_depth);
+    }
+    let layout = match TensorPlacementRepr::layout_name(composition.layout) {
+        Some("grid") => format!("grid:{}x{}", composition.key_groups, composition.slices),
+        Some(name) => name.to_owned(),
+        None => composition.layout.to_string(),
+    };
+    let word = |name: Option<&'static str>| name.unwrap_or("?");
+    format!(
+        "ranks={} layout={layout} sum={} canonical_depth={} exchange=step:{},verify:{},chunk:{} \
+         exchange_precision={}",
+        composition.ranks,
+        word(Composition::sum_name(composition.sum_rule)),
+        composition.canonical_depth,
+        word(Composition::exchange_name(composition.step_exchange)),
+        word(Composition::exchange_name(composition.verify_exchange)),
+        word(Composition::exchange_name(composition.chunk_exchange)),
+        word(exchange_precision(composition)),
+    )
+}
+
+/// **A group's exchange encoding, as `exchange_precision=` of [`composition_label`] names it**
+/// (`bf16`, `f32`, ...); `None` for one card, which exchanges nothing, or a code this build does
+/// not name. The one word the label and `GET /v1/stats` both read.
+#[must_use]
+pub fn exchange_precision(composition: &TensorCompositionRepr) -> Option<&'static str> {
+    if !composition.is_group() {
+        return None;
+    }
+    TensorCompositionRepr::precision_name(composition.exchange_encoding, composition.exchange_block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TensorCompositionRepr as Composition;
+
+    fn pins() -> PinnedVersions {
+        crate::fixture::versions()
+    }
+
+    /// **A group's exchange encoding the backend did not advertise is refused**: BF16 and f16 are admitted by the
+    /// composition's layout check without a version bump, so this check against the capability row is what keeps a
+    /// backend from answering a wire it never claimed. The exact `f32` exchange and one card need no row.
+    /// **Mutation caught:** the row not consulted, the role not matched, or one card refused.
+    #[test]
+    fn an_exchange_the_backend_did_not_advertise_is_refused() {
+        use PrecisionCapabilityRepr as Row;
+        let with_encoding = |encoding, block| Composition {
+            exchange_encoding: encoding,
+            exchange_block: block,
+            ..pair()
+        };
+        let bf16 = with_encoding(Composition::ENCODING_BF16, 0);
+        let f16 = with_encoding(Composition::ENCODING_F16, 0);
+        let e4m3 = with_encoding(Composition::ENCODING_E4M3, Composition::E4M3_BLOCK);
+        let nvidia = [
+            Row::native(precision_role::KV_CACHE_KEY).with(Composition::ENCODING_BF16),
+            Row::native(precision_role::TENSOR_PARALLEL_EXCHANGE)
+                .with(Composition::ENCODING_BF16)
+                .with(Composition::ENCODING_F32),
+        ];
+        let amd = [Row::native(precision_role::TENSOR_PARALLEL_EXCHANGE)
+            .with(Composition::ENCODING_F32)
+            .with(Composition::ENCODING_E4M3)];
+        // advertised wires pass
+        assert!(admit_exchange_advertised(&bf16, &nvidia).is_ok());
+        assert!(admit_exchange_advertised(&e4m3, &amd).is_ok());
+        // the exact exchange needs no row, even for a backend whose row names nothing else
+        let bare = [Row::native(precision_role::TENSOR_PARALLEL_EXCHANGE)];
+        assert!(admit_exchange_advertised(&pair(), &bare).is_ok());
+        assert!(admit_exchange_advertised(&pair(), &[]).is_ok());
+        // a wire the row does not advertise is refused, and so is one with no row at all
+        let refused =
+            admit_exchange_advertised(&bf16, &amd).expect_err("amd never advertised bf16");
+        assert!(refused.to_string().contains("bf16"), "{refused}");
+        assert!(admit_exchange_advertised(&f16, &nvidia).is_err());
+        assert!(admit_exchange_advertised(&e4m3, &nvidia).is_err());
+        assert!(admit_exchange_advertised(&bf16, &bare).is_err());
+        assert!(admit_exchange_advertised(&bf16, &[]).is_err());
+        // another role's advertisement does not count
+        let wrong_role =
+            [Row::native(precision_role::KV_CACHE_KEY).with(Composition::ENCODING_BF16)];
+        assert!(admit_exchange_advertised(&bf16, &wrong_role).is_err());
+        // one card has no exchange
+        let one_card = Composition {
+            exchange_encoding: Composition::ENCODING_BF16,
+            ..Composition::single(3)
+        };
+        assert!(admit_exchange_advertised(&one_card, &[]).is_ok());
+    }
+
+    fn pair() -> Composition {
+        Composition {
+            struct_size: std::mem::size_of::<Composition>(),
+            ranks: 2,
+            layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+            key_groups: 1,
+            slices: 1,
+            sum_rule: Composition::SUM_PAIR,
+            canonical_depth: 3,
+            step_exchange: Composition::EXCHANGE_PAIR,
+            verify_exchange: Composition::EXCHANGE_PAIR,
+            chunk_exchange: Composition::EXCHANGE_PAIR,
+            exchange_encoding: Composition::ENCODING_F32,
+            exchange_block: 0,
+            reserved: 0,
+        }
+    }
+
+    fn three() -> Composition {
+        Composition {
+            ranks: 3,
+            sum_rule: Composition::SUM_RANK_TREE,
+            step_exchange: Composition::EXCHANGE_ONE_SHOT,
+            verify_exchange: Composition::EXCHANGE_ONE_SHOT,
+            chunk_exchange: Composition::EXCHANGE_TWO_SHOT,
+            ..pair()
+        }
+    }
+
+    /// **An encoder on Q8 activation blocks has pins of its own**; every other format keeps the pins it always had.
+    ///
+    /// **Mutation.** Fold the half-precision or `f32` format, ignore either role, or leave the encodings out of the hash: a
+    /// row below fails.
+    #[test]
+    fn q8_activation_blocks_give_an_encoder_pins_of_its_own() {
+        let pins = pins();
+        let plan = |prompt, decode| {
+            [
+                PrecisionRoleRepr::request(
+                    precision_role::PROMPT_ACTIVATION,
+                    PrecisionRoleRepr::PREFERRED,
+                    prompt,
+                    [0; 4],
+                ),
+                PrecisionRoleRepr::request(
+                    precision_role::DECODE_ACTIVATION,
+                    PrecisionRoleRepr::PREFERRED,
+                    decode,
+                    [0; 4],
+                ),
+            ]
+        };
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        // half precision, f32 and the native choice of a model with no format: the pins admission made
+        for (prompt, decode) in [
+            (fp16, fp16),
+            (0, 0),
+            (PrecisionRoleRepr::NATIVE, PrecisionRoleRepr::NATIVE),
+        ] {
+            assert_eq!(
+                activation_versions(&pins, &plan(prompt, decode)).expect("pins"),
+                pins
+            );
+        }
+        assert_eq!(activation_versions(&pins, &[]).expect("pins"), pins);
+        let q8 = activation_versions(&pins, &plan(9, 9)).expect("pins");
+        assert_ne!(q8, pins);
+        // the W8A8 prompt product's `int8` activations are their own identity too
+        let int8 = tenta_core_types::encoding_code::PLAN_INT8;
+        let w8a8 =
+            activation_versions(&pins, &plan(int8, PrecisionRoleRepr::NATIVE)).expect("pins");
+        assert_ne!(w8a8, pins);
+        assert_ne!(w8a8, q8);
+        assert_eq!(q8.model(), pins.model());
+        assert_eq!(q8.context_window(), pins.context_window());
+        // either role alone, and each pair, is its own identity
+        let prompt_only = activation_versions(&pins, &plan(9, fp16)).expect("pins");
+        let decode_only = activation_versions(&pins, &plan(fp16, 9)).expect("pins");
+        assert_ne!(prompt_only, q8);
+        assert_ne!(decode_only, q8);
+        assert_ne!(prompt_only, decode_only);
+        // the decode passes' E4M3 activations (TF-P02-104) are their own identity, whatever the prompt's; the prompt's
+        // E4M3 products alone keep the pins (the W4A4 model's declared default, unchanged)
+        let e4m3 = tenta_core_types::encoding_code::PLAN_FP8_E4M3;
+        let fp8_decode = activation_versions(&pins, &plan(e4m3, e4m3)).expect("pins");
+        assert_ne!(fp8_decode, pins);
+        assert_ne!(
+            activation_versions(&pins, &plan(PrecisionRoleRepr::NATIVE, e4m3)).expect("pins"),
+            fp8_decode
+        );
+        assert_eq!(
+            activation_versions(&pins, &plan(e4m3, PrecisionRoleRepr::NATIVE)).expect("pins"),
+            pins
+        );
+        // a group's composition and its encoder format compose
+        let grouped = composed_versions(&pins, &pair()).expect("pins");
+        assert_ne!(
+            activation_versions(&grouped, &plan(9, 9)).expect("pins"),
+            q8
+        );
+    }
+
+    /// **A graph under a plan has a configuration pin of its own, one for each pair of encodings**; no plan keeps the pin.
+    ///
+    /// **Mutation.** Fold another format into half precision, ignore either role, or leave the encodings out of the hash: a row below fails.
+    #[test]
+    fn a_graph_under_a_plan_has_a_configuration_pin_of_its_own() {
+        let configuration = pins().configuration().clone();
+        let plan = |prompt, decode| {
+            [
+                PrecisionRoleRepr::request(
+                    precision_role::PROMPT_ACTIVATION,
+                    PrecisionRoleRepr::PREFERRED,
+                    prompt,
+                    [0; 4],
+                ),
+                PrecisionRoleRepr::request(
+                    precision_role::DECODE_ACTIVATION,
+                    PrecisionRoleRepr::PREFERRED,
+                    decode,
+                    [0; 4],
+                ),
+            ]
+        };
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        // no plan: the pin the graph always had; a graph under any plan records its encodings and the composition version
+        assert_eq!(
+            graph_conv_configuration(&configuration, &[]).expect("pin"),
+            configuration
+        );
+        let f32_pin = graph_conv_configuration(&configuration, &plan(0, 0)).expect("pin");
+        assert_ne!(f32_pin, configuration);
+        for (prompt, decode) in [
+            (PrecisionRoleRepr::NATIVE, PrecisionRoleRepr::NATIVE),
+            (9, 9),
+            (1, 1),
+        ] {
+            assert_ne!(
+                graph_conv_configuration(&configuration, &plan(prompt, decode)).expect("pin"),
+                f32_pin
+            );
+        }
+        let half = graph_conv_configuration(&configuration, &plan(fp16, fp16)).expect("pin");
+        assert_ne!(half, configuration);
+        let one_role = graph_conv_configuration(&configuration, &plan(fp16, 0)).expect("pin");
+        assert_ne!(one_role, half);
+        assert_ne!(one_role, configuration);
+    }
+
+    /// **An encoder's attention precision is part of its pins**: half-precision attention beside a format the model computes
+    /// its products in has pins of its own, the `f32` kernels do not move an encoder on half activations, and a decoder
+    /// (no activation format) keeps its pins whatever its attention.
+    ///
+    /// **Mutation.** Ignore either attention role, fold a decoder, or leave the attention encodings out of the hash: a row
+    /// below fails.
+    #[test]
+    fn half_precision_attention_gives_an_encoder_pins_of_its_own() {
+        let pins = pins();
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let plan = |activation, query_key, probability_value| {
+            [
+                PrecisionRoleRepr::request(
+                    precision_role::PROMPT_ACTIVATION,
+                    PrecisionRoleRepr::PREFERRED,
+                    activation,
+                    [0; 4],
+                ),
+                PrecisionRoleRepr::request(
+                    precision_role::DECODE_ACTIVATION,
+                    PrecisionRoleRepr::PREFERRED,
+                    activation,
+                    [0; 4],
+                ),
+                PrecisionRoleRepr::request(
+                    precision_role::ATTENTION_QK,
+                    PrecisionRoleRepr::PREFERRED,
+                    query_key,
+                    [0; 4],
+                ),
+                PrecisionRoleRepr::request(
+                    precision_role::ATTENTION_PV,
+                    PrecisionRoleRepr::PREFERRED,
+                    probability_value,
+                    [0; 4],
+                ),
+            ]
+        };
+        // an encoder on half activations: the f32 attention keeps the pins, the half one has its own
+        assert_eq!(
+            activation_versions(&pins, &plan(fp16, 0, 0)).expect("pins"),
+            pins
+        );
+        let half = activation_versions(&pins, &plan(fp16, fp16, fp16)).expect("pins");
+        assert_ne!(half, pins);
+        assert_ne!(
+            activation_versions(&pins, &plan(fp16, fp16, 0)).expect("pins"),
+            half
+        );
+        // a decoder (native activations) keeps its pins whatever the attention
+        for attention in [0, fp16] {
+            assert_eq!(
+                activation_versions(
+                    &pins,
+                    &plan(PrecisionRoleRepr::NATIVE, attention, attention)
+                )
+                .expect("pins"),
+                pins
+            );
+        }
+        // Q8 blocks: the attention format separates the two, and each differs from the half-activation pins
+        let q8_half = activation_versions(&pins, &plan(9, fp16, fp16)).expect("pins");
+        let q8_f32 = activation_versions(&pins, &plan(9, 0, 0)).expect("pins");
+        assert_ne!(q8_half, q8_f32);
+        assert_ne!(q8_f32, pins);
+        assert_ne!(q8_half, half);
+    }
+
+    /// **A decoder whose attention accumulates in half precision has pins of its own**; one that accumulates in `f32` or
+    /// names no width keeps the pins it always had.
+    #[test]
+    fn half_precision_accumulators_give_a_decoder_pins_of_its_own() {
+        let pins = pins();
+        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let accumulate = |encoding, blocks| {
+            [PrecisionRoleRepr::request(
+                precision_role::ATTENTION_ACCUMULATE,
+                PrecisionRoleRepr::PREFERRED,
+                encoding,
+                [blocks, 0, 0, 0],
+            )]
+        };
+        let sm86 = activation_versions(&pins, &accumulate(fp16, 192)).expect("pins");
+        let sm86_exact = activation_versions(&pins, &accumulate(0, 192)).expect("pins");
+        assert_ne!(sm86, pins);
+        assert_ne!(sm86_exact, pins);
+        assert_ne!(sm86, sm86_exact);
+        // the GB10's and the earlier cap's answers (single precision, no blocks) and a native word keep the pins byte for byte
+        for (encoding, blocks) in [(0, 0), (PrecisionRoleRepr::NATIVE, 0)] {
+            assert_eq!(
+                activation_versions(&pins, &accumulate(encoding, blocks)).expect("pins"),
+                pins
+            );
+        }
+    }
+
+    /// **One card keeps its pins byte for byte; every composition of a group has pins of its own**,
+    /// which `still_current` then refuses to continue across.
+    ///
+    /// **Mutation.** Drop any field from [`composition_identity`]'s list, or fold one card's
+    /// composition: a row below fails.
+    #[test]
+    fn a_composition_gives_a_group_pins_of_its_own() {
+        let pins = pins();
+        let single = Composition::single(3);
+        assert_eq!(composed_versions(&pins, &single).expect("pins"), pins);
+        assert_eq!(composition_identity(&single).expect("identity"), None);
+        let pair_pins = composed_versions(&pins, &pair()).expect("pins");
+        assert_ne!(pair_pins, pins);
+        assert_eq!(pair_pins.model(), pins.model());
+        assert_eq!(pair_pins.processors(), pins.processors());
+        assert_eq!(pair_pins.context_window(), pins.context_window());
+        assert!(pins.still_current(&pair_pins).is_err());
+        assert_eq!(
+            composed_versions(&pins, &pair()).expect("pins"),
+            pair_pins,
+            "the same composition, the same pins"
+        );
+        let mut seen = vec![
+            pins.configuration().clone(),
+            pair_pins.configuration().clone(),
+        ];
+        let changed: [(&str, Composition); 11] = [
+            ("three ranks", three()),
+            (
+                "a grid",
+                Composition {
+                    layout: TensorPlacementRepr::LAYOUT_GRID,
+                    key_groups: 1,
+                    slices: 3,
+                    ..three()
+                },
+            ),
+            (
+                "whole attention",
+                Composition {
+                    layout: TensorPlacementRepr::LAYOUT_WHOLE,
+                    ..three()
+                },
+            ),
+            (
+                "another grid",
+                Composition {
+                    layout: TensorPlacementRepr::LAYOUT_GRID,
+                    key_groups: 3,
+                    slices: 1,
+                    ranks: 3,
+                    ..three()
+                },
+            ),
+            (
+                "depth one",
+                Composition {
+                    canonical_depth: 1,
+                    ..pair()
+                },
+            ),
+            (
+                "a two-shot step",
+                Composition {
+                    step_exchange: Composition::EXCHANGE_TWO_SHOT,
+                    ..three()
+                },
+            ),
+            (
+                "a two-shot verify pass",
+                Composition {
+                    verify_exchange: Composition::EXCHANGE_TWO_SHOT,
+                    ..three()
+                },
+            ),
+            (
+                "a one-shot chunk",
+                Composition {
+                    chunk_exchange: Composition::EXCHANGE_ONE_SHOT,
+                    ..three()
+                },
+            ),
+            (
+                "the E4M3 exchange",
+                Composition {
+                    exchange_encoding: Composition::ENCODING_E4M3,
+                    exchange_block: Composition::E4M3_BLOCK,
+                    ..pair()
+                },
+            ),
+            (
+                "four ranks",
+                Composition {
+                    ranks: 4,
+                    ..three()
+                },
+            ),
+            (
+                "thirty-two ranks",
+                Composition {
+                    ranks: 32,
+                    layout: TensorPlacementRepr::LAYOUT_GRID,
+                    key_groups: 4,
+                    slices: 8,
+                    ..three()
+                },
+            ),
+        ];
+        for (case, composition) in changed {
+            let composed = composed_versions(&pins, &composition).expect("pins");
+            assert!(
+                !seen.contains(composed.configuration()),
+                "{case}: a composition shares another's pins"
+            );
+            seen.push(composed.configuration().clone());
+        }
+    }
+
+    /// **A pin from before the decode attention's stream count moved matches nothing now**: the identity of a
+    /// composition, the configuration pin recorded against it, a prefix cache's block root and a persisted row's pins
+    /// digest are each another value from the one the build before the change computed for the same inputs
+    /// (literals taken from that build).
+    ///
+    /// **Mutation.** Put any of the four versions back: its row below fails.
+    #[test]
+    fn a_pin_from_before_the_stream_count_does_not_match() {
+        let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let four = Composition {
+            ranks: 4,
+            sum_rule: Composition::SUM_RANK_TREE,
+            step_exchange: Composition::EXCHANGE_ONE_SHOT,
+            verify_exchange: Composition::EXCHANGE_ONE_SHOT,
+            chunk_exchange: Composition::EXCHANGE_TWO_SHOT,
+            ..pair()
+        };
+        let pins = pins();
+        let composed = composed_versions(&pins, &four).expect("pins");
+        let identity = composition_identity(&four)
+            .expect("identity")
+            .expect("a group");
+        assert_ne!(
+            hex(identity.digest()),
+            "95ef6725321e71b8dfce0cfef5959e0b7c92c2d1534e219c47ffbd9bfcd94e94"
+        );
+        assert_ne!(
+            hex(identity.digest()),
+            "6fd41c22b56a60857ba111fc46bd535096ee7d26eec533a7d9b1ebad3190c699"
+        );
+        assert_ne!(
+            hex(composed.configuration().digest()),
+            "d3d916a54e6cfbac51871bd584729f2c85ecfe5556bbd53cf2d8ed69e83998ec"
+        );
+        assert_ne!(
+            hex(composed.configuration().digest()),
+            "9275929a56cc12234233325924b2e257cf07795804cc6dce443926569ec054be"
+        );
+        let root = crate::prefix_cache::root_key(&pins, crate::prefix_cache::PrefixScope::All);
+        assert_ne!(
+            hex(&root),
+            "04b2bddf595685c6139928ccd8d043d4d9fb071fce28ad0de5994a9609eac1ee"
+        );
+        assert_ne!(
+            hex(&root),
+            "6c77e907e0d338cc4ac0223d9b68166a65c8a43b3db7b13a7acecc5d9e98a585"
+        );
+        assert_ne!(
+            hex(&crate::prefix_tiers::pins_digest(&pins, &[7_u8; 32])),
+            "6c58c39665f1b9ae48687199bb37e3622b1806d814afb81009447429d5d2af5c"
+        );
+        assert_ne!(
+            hex(&crate::prefix_tiers::pins_digest(&pins, &[7_u8; 32])),
+            "f3cf3102986d47400f447f2a7bc8bd38979ebf804a5fbdf3b7e898c54aab8f3b"
+        );
+    }
+
+    /// **The backend's composition is held to the declared span**: its rank count, and its layout
+    /// and grid against the placement the host cut the pool beside.
+    #[test]
+    fn a_composition_unlike_the_declared_span_is_refused_by_name() {
+        let placement = TensorPlacementRepr {
+            layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+            key_groups: 1,
+            slices: 1,
+            ..TensorPlacementRepr::UNWRITTEN
+        };
+        assert!(admit_composition(&pair(), 2, Some(&placement)).is_ok());
+        assert!(admit_composition(&Composition::single(3), 1, None).is_ok());
+        // an emulated group on one card declared no span: what ran is recorded
+        assert!(admit_composition(&three(), 1, None).is_ok());
+        let ranks = admit_composition(&three(), 2, Some(&placement)).expect_err("ranks");
+        assert!(ranks.to_string().contains("3 ranks"), "{ranks}");
+        let grid = TensorPlacementRepr {
+            layout: TensorPlacementRepr::LAYOUT_GRID,
+            key_groups: 1,
+            slices: 2,
+            ..placement
+        };
+        let layout = admit_composition(&pair(), 2, Some(&grid)).expect_err("layout");
+        assert!(layout.to_string().contains("placement"), "{layout}");
+    }
+
+    #[test]
+    fn the_line_names_every_fact() {
+        assert_eq!(
+            composition_label(&Composition::single(3)),
+            "ranks=1 canonical_depth=3"
+        );
+        assert_eq!(
+            composition_label(&pair()),
+            "ranks=2 layout=key-heads sum=pair canonical_depth=3 \
+             exchange=step:pair,verify:pair,chunk:pair exchange_precision=f32"
+        );
+        let grid = Composition {
+            ranks: 6,
+            layout: TensorPlacementRepr::LAYOUT_GRID,
+            key_groups: 2,
+            slices: 3,
+            exchange_encoding: Composition::ENCODING_E4M3,
+            exchange_block: Composition::E4M3_BLOCK,
+            ..three()
+        };
+        assert_eq!(
+            composition_label(&grid),
+            "ranks=6 layout=grid:2x3 sum=rank-tree canonical_depth=3 \
+             exchange=step:one-shot,verify:one-shot,chunk:two-shot exchange_precision=e4m3-block16"
+        );
+    }
+}

@@ -1,0 +1,39 @@
+# Expected output of the synthetic attention architecture (architectures unit test
+# synthetic_architecture with an Attention mixer, gate Q8_0) at build_high_graph(4),
+# and its expected lowering.
+phase high
+node 0 TokenInput - U32 1,4 -
+node 1 TokenEmbedding:Q8_0 0 F32 1,4,32 -
+node 2 RmsNorm 1 F32 1,4,32 -
+node 3 Projection:Query:Nvfp4 2 F32 1,4,32 -
+node 4 Projection:Key:Nvfp4 2 F32 1,4,16 -
+node 5 Projection:Value:Nvfp4 2 F32 1,4,16 -
+node 6 Rotary:Sectioned:1,1,0,0 3 F32 1,4,32 -
+node 7 Rotary:Sectioned:1,1,0,0 4 F32 1,4,16 -
+node 8 CausalAttention:Q8_0 6,7,5 F32 1,4,32 KvCache
+node 9 Projection:AttentionOutput:Nvfp4 8 F32 1,4,32 -
+node 10 ResidualAdd 1,9 F32 1,4,32 -
+node 11 RmsNorm 10 F32 1,4,32 -
+node 12 GatedSiluMlp:Nvfp4,Nvfp4,Nvfp4 11 F32 1,4,32 -
+node 13 ResidualAdd 10,12 F32 1,4,32 -
+node 14 RmsNorm 13 F32 1,4,32 -
+node 15 LogitsProjection:Q8_0 14 F32 1,4,128 -
+expect-validation Ok
+core 0 TokenInput - U32 1,4 -
+core 1 EmbeddingGather:Q8_0 0 F32 1,4,32 -
+core 2 RmsNorm 1 F32 1,4,32 -
+core 3 QuantizedProjection:Query:Nvfp4 2 F32 1,4,32 -
+core 4 QuantizedProjection:Key:Nvfp4 2 F32 1,4,16 -
+core 5 QuantizedProjection:Value:Nvfp4 2 F32 1,4,16 -
+core 6 Rotary:Sectioned:1,1,0,0 3 F32 1,4,32 -
+core 7 Rotary:Sectioned:1,1,0,0 4 F32 1,4,16 -
+core 8 KvCausalAttention:Q8_0 6,7,5 F32 1,4,32 KvCache
+core 9 QuantizedProjection:AttentionOutput:Nvfp4 8 F32 1,4,32 -
+core 10 Add 1,9 F32 1,4,32 -
+core 11 RmsNorm 10 F32 1,4,32 -
+core 12 GatedSilu:Nvfp4,Nvfp4,Nvfp4 11 F32 1,4,32 -
+core 13 Add 10,12 F32 1,4,32 -
+core 14 RmsNorm 13 F32 1,4,32 -
+core 15 LogitsProjection:Q8_0 14 F32 1,4,128 -
+expect-lowering Ok
+expect-capabilities QuantizedProjection,Rotary,KvState,CausalAttention,GatedSilu

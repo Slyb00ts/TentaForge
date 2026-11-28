@@ -1,0 +1,881 @@
+// =============================================================================
+// File: whisper_runner.rs
+// Description: The Whisper engine's dispatch road on one card (TF-P02-129): its own code buffer of the seven Whisper programs, its own queue and completion signal, a host-memory argument arena, and the typed argument blocks of every program with the geometry each is dispatched with.
+// Example: let mut runner = WhisperRunner::open(&context)?; runner.push(WhisperKernel::LayerNorm, rows, &args.bytes())?; runner.flush()?;
+// =============================================================================
+
+//! **One chain a word.** The engine pushes the dispatches of one word (an encoder window, a decoder
+//! step) and flushes them as one submission: every packet carries the barrier bit (each reads what
+//! the one before it wrote), the first acquires and the last releases at system scope, and only the
+//! last signals. A chain longer than the argument arena is flushed in parts, each waited for.
+//!
+//! **Bounds.** Every program forms its byte offsets in 32 bits from a 64-bit base. The product's
+//! builder refuses an extent whose last byte is at or past 2³² before anything is dispatched; the row
+//! programs' builders bound the row width, and the engine bounds their rows, seats, tokens and
+//! positions (a token, a position and a seat are device data the programs read unchecked).
+
+use std::io;
+use std::time::Duration;
+
+use crate::aql::{FenceScope, KernelDispatchPacket};
+use crate::emitter::Emitter;
+use crate::emitter::whisper_program::{
+    WHISPER_FLASH_D80_HEAD_WIDTH, WHISPER_FLASH_QUERY_TILES, WHISPER_GEMM_DECODE_STEPS,
+    WHISPER_GEMM_GELU, WHISPER_GEMM_GELU_TANH, WHISPER_GEMM_HALF, WHISPER_GEMM_HALF_TRANSPOSED,
+    WHISPER_MODULE_BYTES, WHISPER_ROTARY_HEAD_WIDTH, WHISPER_ROTARY_KERNARG_BYTES,
+    WHISPER_ROTARY_PAIRS, WHISPER_ROW_CHUNKS, WhisperKernel,
+};
+use crate::memory::{MemoryBuffer, MemoryKind};
+use crate::queue::{CompletionSignal, NativeQueue};
+use crate::submit::NativeContext;
+
+/// Bytes one dispatch's argument block is given in the arena.
+const KERNARG_SLOT: usize = 128;
+/// Dispatches the arena holds before a chain is flushed in parts.
+const KERNARG_SLOTS: usize = 4096;
+/// How long one submission may run before it is reported lost.
+const DEADLINE: Duration = Duration::from_secs(120);
+/// The exclusive bound of every byte offset a program forms.
+const OFFSET_LIMIT: u64 = 1 << 32;
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
+}
+
+/// **The dispatch road**: code, queue, signal and the argument arena of one engine on one card.
+pub(crate) struct WhisperRunner {
+    queue: NativeQueue,
+    signal: CompletionSignal,
+    _code: MemoryBuffer,
+    descriptors: [u64; WhisperKernel::COUNT],
+    kernargs: MemoryBuffer,
+    /// The dispatches pushed since the last flush: the program, its workgroups, its slot and
+    /// whether it waits for every dispatch before it (the barrier bit).
+    pending: Vec<(WhisperKernel, u32, usize, bool)>,
+    /// Dispatches submitted since the runner opened, for the timing lines.
+    dispatched: u64,
+    /// **The checks' per-dispatch profile**: when set, every push is flushed alone and its wall
+    /// time added to its program's and workgroups' entry. Test builds only.
+    #[cfg(test)]
+    pub(crate) profile: Option<std::collections::BTreeMap<(WhisperKernel, u32), (u32, f64)>>,
+    /// The checks' split of a flush: seconds publishing the packets, seconds waiting for the card.
+    #[cfg(test)]
+    pub(crate) split: (f64, f64),
+}
+
+impl WhisperRunner {
+    /// Emits the seven programs into a code buffer of their own on `context`'s card and opens a
+    /// queue.
+    ///
+    /// # Errors
+    /// An emitter refusal or a device allocation or queue refusal.
+    pub(crate) fn open(context: &NativeContext) -> io::Result<Self> {
+        let mut code = MemoryBuffer::allocate(
+            context,
+            crate::emitter::whisper_program::WHISPER_CODE_BYTES,
+            MemoryKind::DeviceCode,
+        )?;
+        code.zero()?;
+        let mut descriptors = [0_u64; WhisperKernel::COUNT];
+        for kernel in WhisperKernel::ALL {
+            let module = kernel
+                .build(Emitter::gfx1201())
+                .map_err(|error| io::Error::other(format!("{kernel:?}: {error:?}")))?;
+            let base = WHISPER_MODULE_BYTES * kernel.index() as u64;
+            code.write(
+                usize::try_from(base).map_err(io::Error::other)?,
+                &module.image,
+            )?;
+            descriptors[kernel.index()] = code.va() + base + module.descriptor_offset;
+        }
+        let mut kernargs = MemoryBuffer::allocate(
+            context,
+            (KERNARG_SLOT * KERNARG_SLOTS) as u64,
+            MemoryKind::HostData,
+        )?;
+        kernargs.zero()?;
+        let queue = NativeQueue::create(context)?;
+        let signal = queue.create_signal()?;
+        Ok(Self {
+            queue,
+            signal,
+            _code: code,
+            descriptors,
+            kernargs,
+            pending: Vec::new(),
+            dispatched: 0,
+            #[cfg(test)]
+            profile: None,
+            #[cfg(test)]
+            split: (0.0, 0.0),
+        })
+    }
+
+    /// The bytes this runner holds on the card and in host memory: code and arguments.
+    pub(crate) const fn bytes() -> (u64, u64) {
+        (
+            crate::emitter::whisper_program::WHISPER_CODE_BYTES,
+            (KERNARG_SLOT * KERNARG_SLOTS) as u64,
+        )
+    }
+
+    /// Queues one dispatch of `workgroups` workgroups reading `args`.
+    ///
+    /// # Errors
+    /// An argument block of another length than the program reads, no workgroup, or a refusal of
+    /// the flush a full arena makes.
+    pub(crate) fn push(
+        &mut self,
+        kernel: WhisperKernel,
+        workgroups: u32,
+        args: &[u8],
+    ) -> io::Result<()> {
+        self.queue_dispatch(kernel, workgroups, args, true)
+    }
+
+    /// [`Self::push`] for a dispatch that reads nothing the dispatch before it writes and writes
+    /// nothing it reads (the key and value products beside the query's): its packet carries no
+    /// barrier, so the packet processor may run it beside that one. The next barrier orders every
+    /// consumer behind both.
+    pub(crate) fn push_beside(
+        &mut self,
+        kernel: WhisperKernel,
+        workgroups: u32,
+        args: &[u8],
+    ) -> io::Result<()> {
+        self.queue_dispatch(kernel, workgroups, args, false)
+    }
+
+    fn queue_dispatch(
+        &mut self,
+        kernel: WhisperKernel,
+        workgroups: u32,
+        args: &[u8],
+        barrier: bool,
+    ) -> io::Result<()> {
+        if args.len() != usize::from(kernel.kernarg_bytes()) || workgroups == 0 {
+            return Err(invalid("a Whisper dispatch of another argument block"));
+        }
+        if workgroups
+            .checked_mul(u32::from(kernel.threads()))
+            .is_none()
+        {
+            return Err(invalid("a Whisper dispatch past the grid's width"));
+        }
+        // A full arena flushes first, which also orders a dispatch beside its predecessor.
+        if self.pending.len() == KERNARG_SLOTS {
+            self.flush()?;
+        }
+        let slot = self.pending.len();
+        self.kernargs.write(slot * KERNARG_SLOT, args)?;
+        self.pending.push((kernel, workgroups, slot, barrier));
+        #[cfg(test)]
+        if self.profile.is_some() {
+            let began = std::time::Instant::now();
+            self.flush()?;
+            let seconds = began.elapsed().as_secs_f64();
+            if let Some(entry) = self.profile.as_mut() {
+                let cell = entry.entry((kernel, workgroups)).or_insert((0, 0.0));
+                cell.0 += 1;
+                cell.1 += seconds;
+            }
+        }
+        Ok(())
+    }
+
+    /// **Forgets every queued dispatch**: a word that failed part way through its chain leaves
+    /// nothing for the next word's flush to run.
+    pub(crate) fn discard(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Submits every queued dispatch as one chain and waits for it.
+    ///
+    /// # Errors
+    /// A packet the queue refuses, or a chain that faults or outlives [`DEADLINE`].
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        #[cfg(test)]
+        let began = std::time::Instant::now();
+        self.signal.arm()?;
+        let last = pending.len() - 1;
+        let mut submitted = None;
+        for (position, (kernel, workgroups, slot, barrier)) in pending.iter().copied().enumerate() {
+            let threads = kernel.threads();
+            let packet = KernelDispatchPacket::new(
+                [threads, 1, 1],
+                [workgroups * u32::from(threads), 1, 1],
+                self.descriptors[kernel.index()],
+                self.kernargs.va() + (slot * KERNARG_SLOT) as u64,
+                if position == last {
+                    self.signal.va()
+                } else {
+                    0
+                },
+            )
+            .map_err(|error| io::Error::other(format!("a Whisper packet: {error:?}")))?;
+            let acquire = if position == 0 {
+                FenceScope::System
+            } else {
+                FenceScope::Agent
+            };
+            let release = if position == last {
+                FenceScope::System
+            } else {
+                FenceScope::Agent
+            };
+            let mut packet = packet.with_fence_scopes(acquire, release);
+            // the last packet signals the chain's end, so it always waits for every one before it
+            if !barrier && position != last {
+                packet = packet.without_barrier();
+            }
+            packet.group_segment_size = kernel.group_segment();
+            submitted = Some(self.queue.publish_deferred(packet)?);
+        }
+        let Some(submitted) = submitted else {
+            return Ok(());
+        };
+        self.queue.commit_deferred(submitted)?;
+        #[cfg(test)]
+        let committed = std::time::Instant::now();
+        self.queue
+            .wait_completion(&self.signal, submitted, DEADLINE)?;
+        #[cfg(test)]
+        {
+            self.split.0 += (committed - began).as_secs_f64();
+            self.split.1 += committed.elapsed().as_secs_f64();
+        }
+        self.dispatched += pending.len() as u64;
+        Ok(())
+    }
+}
+
+/// The last byte offset `rows` rows of `stride` elements of `width` bytes reach, refused at or past
+/// [`OFFSET_LIMIT`].
+fn admit_extent(rows: u64, stride: u64, columns: u64, width: u64) -> io::Result<()> {
+    let last = rows
+        .checked_sub(1)
+        .and_then(|r| r.checked_mul(stride))
+        .and_then(|e| e.checked_add(columns))
+        .and_then(|e| e.checked_mul(width))
+        .ok_or_else(|| invalid("a Whisper extent overflows"))?;
+    if last >= OFFSET_LIMIT {
+        return Err(invalid("a Whisper extent past 32-bit offsets"));
+    }
+    Ok(())
+}
+
+/// How a product stores its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GemmStore {
+    /// `f32`, row-major `C[m][n]`; with a residual, `C = R + value`.
+    Single,
+    /// Half precision, row-major.
+    Half,
+    /// Half precision, transposed: `C[n][m]` at `n · ldc + m`.
+    HalfTransposed,
+}
+
+/// Which GELU a product's epilogue applies when it applies one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum GeluForm {
+    /// `0.5 x (1 + erf(x / √2))` by Abramowitz and Stegun 7.1.28 (Whisper's).
+    #[default]
+    Erf,
+    /// `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))`, as `x / (1 + e^{−2u})` (the vision tower's,
+    /// ADR-0065).
+    Tanh,
+}
+
+/// **One product's arguments**: `C[m][n] = Σₖ W[n][k] · X[m][k]` (+ bias[n], GELU, + R[m][n]),
+/// `batches` times at the given element strides.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GemmArgs {
+    pub w: u64,
+    pub x: u64,
+    pub c: u64,
+    pub bias: u64,
+    pub residual: u64,
+    pub n: u32,
+    pub m: u32,
+    pub k: u32,
+    pub ldw: u32,
+    pub ldx: u32,
+    pub ldc: u32,
+    pub gelu: bool,
+    /// The GELU `gelu` applies; the erf form unless set.
+    pub gelu_form: GeluForm,
+    pub store: GemmStore,
+    pub batches: u32,
+    pub batch_w: u32,
+    pub batch_x: u32,
+    pub batch_c: u32,
+}
+
+impl GemmArgs {
+    /// A single product of `n` weight rows by `m` activation rows over `k`, packed rows.
+    pub(crate) const fn plain(w: u64, x: u64, c: u64, n: u32, m: u32, k: u32) -> Self {
+        Self {
+            w,
+            x,
+            c,
+            bias: 0,
+            residual: 0,
+            n,
+            m,
+            k,
+            ldw: k,
+            ldx: k,
+            ldc: n.next_multiple_of(8),
+            gelu: false,
+            gelu_form: GeluForm::Erf,
+            store: GemmStore::Single,
+            batches: 1,
+            batch_w: 0,
+            batch_x: 0,
+            batch_c: 0,
+        }
+    }
+
+    /// The weight and activation tiles a wave of `kernel` covers.
+    const fn tiles(kernel: WhisperKernel) -> (u32, u32) {
+        match kernel {
+            WhisperKernel::Gemm4x1 => (4, 1),
+            WhisperKernel::Gemm1x1s8 => (1, 1),
+            _ => (4, 4),
+        }
+    }
+
+    /// The argument block and the workgroups of `kernel` (one of the two products).
+    ///
+    /// # Errors
+    /// A shape the program cannot take: a zero extent, `k` not a multiple of 16, a row stride
+    /// below its row, an extent past 32-bit offsets, or another program.
+    pub(crate) fn encode(&self, kernel: WhisperKernel) -> io::Result<(Vec<u8>, u32)> {
+        if !matches!(
+            kernel,
+            WhisperKernel::Gemm4x4 | WhisperKernel::Gemm4x1 | WhisperKernel::Gemm1x1s8
+        ) {
+            return Err(invalid("a product's arguments for another program"));
+        }
+        if self.residual != 0 && self.store != GemmStore::Single {
+            return Err(invalid("a Whisper product's residual on a half store"));
+        }
+        if self.n == 0
+            || self.m == 0
+            || self.k == 0
+            || self.batches == 0
+            || !self.k.is_multiple_of(16)
+            || (kernel == WhisperKernel::Gemm1x1s8
+                && !self.k.is_multiple_of(16 * WHISPER_GEMM_DECODE_STEPS))
+            || self.ldw < self.k
+        {
+            return Err(invalid("a Whisper product of another shape"));
+        }
+        let (tw, tx) = Self::tiles(kernel);
+        let tiles_n = self.n.div_ceil(16 * tw);
+        let tiles_m = self.m.div_ceil(16 * tx);
+        let tiles = tiles_n
+            .checked_mul(tiles_m)
+            .ok_or_else(|| invalid("a Whisper product of too many tiles"))?;
+        let workgroups = tiles
+            .checked_mul(self.batches)
+            .ok_or_else(|| invalid("a Whisper product of too many tiles"))?;
+        let b = u64::from(self.batches);
+        let last_w = u64::from(self.batch_w) * (b - 1);
+        let last_x = u64::from(self.batch_x) * (b - 1);
+        let last_c = u64::from(self.batch_c) * (b - 1);
+        admit_extent(1, 0, last_w + u64::from(self.n) * u64::from(self.ldw), 2)?;
+        admit_extent(1, 0, last_x + u64::from(self.m) * u64::from(self.ldx), 2)?;
+        let (c_rows, c_columns) = match self.store {
+            GemmStore::HalfTransposed => (self.n.next_multiple_of(8), self.m),
+            _ => (self.m, self.n.next_multiple_of(8)),
+        };
+        // An activation row may overlap the next (a convolution reads three input rows as one span
+        // of `k`), so `ldx` is any stride; the extent check below bounds the last row it reaches.
+        if self.ldc < c_columns {
+            return Err(invalid("a Whisper product's output stride below its row"));
+        }
+        let c_width = if self.store == GemmStore::Single {
+            4
+        } else {
+            2
+        };
+        admit_extent(
+            1,
+            0,
+            last_c + u64::from(c_rows) * u64::from(self.ldc),
+            c_width,
+        )?;
+        let gelu = match self.gelu_form {
+            GeluForm::Erf => WHISPER_GEMM_GELU,
+            GeluForm::Tanh => WHISPER_GEMM_GELU | WHISPER_GEMM_GELU_TANH,
+        };
+        let flags = (u32::from(self.gelu) * gelu)
+            | match self.store {
+                GemmStore::Single => 0,
+                GemmStore::Half => WHISPER_GEMM_HALF,
+                GemmStore::HalfTransposed => WHISPER_GEMM_HALF_TRANSPOSED,
+            };
+        let mut bytes = Vec::with_capacity(usize::from(kernel.kernarg_bytes()));
+        for word in [self.w, self.x, self.c, self.bias, self.residual] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for word in [
+            self.n,
+            self.m,
+            self.k,
+            self.ldw,
+            self.ldx,
+            self.ldc,
+            flags,
+            tiles_n,
+            tiles,
+            self.batch_w,
+            self.batch_x,
+            self.batch_c,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.resize(usize::from(kernel.kernarg_bytes()), 0);
+        Ok((bytes, workgroups))
+    }
+}
+
+/// Refuses a row width the row programs do not hold: a multiple of 128 up to `128 · ROW_CHUNKS`.
+fn admit_row(width: u32) -> io::Result<()> {
+    if width == 0 || !width.is_multiple_of(128) || width > 128 * WHISPER_ROW_CHUNKS {
+        return Err(invalid("a Whisper row of another width"));
+    }
+    Ok(())
+}
+
+/// **LayerNorm's arguments**: `rows` rows of `width` (`f32` in, half out).
+pub(crate) fn layer_norm_args(
+    x: u64,
+    gain: u64,
+    bias: u64,
+    y: u64,
+    width: u32,
+    epsilon: f32,
+) -> io::Result<Vec<u8>> {
+    admit_row(width)?;
+    let mut bytes = Vec::with_capacity(48);
+    for word in [x, gain, bias, y] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&(1.0 / width as f32).to_le_bytes());
+    bytes.extend_from_slice(&epsilon.to_le_bytes());
+    bytes.resize(48, 0);
+    Ok(bytes)
+}
+
+/// `log₂ e`, which the softmax and the attention fold into their scale.
+const LOG2_E: f32 = std::f32::consts::LOG2_E;
+
+/// **The decoder attention's arguments.** `rows` and `heads` give `rows · heads` workgroups.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttentionArgs {
+    pub q: u64,
+    pub keys: u64,
+    pub values: u64,
+    pub seats: u64,
+    pub lengths: u64,
+    pub out: u64,
+    pub heads: u32,
+    pub d: u32,
+    pub seat_stride: u32,
+    pub scale: f32,
+}
+
+impl AttentionArgs {
+    pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
+        if self.heads == 0 || self.d != 64 * self.heads {
+            return Err(invalid("a Whisper attention of another head width"));
+        }
+        let mut bytes = Vec::with_capacity(64);
+        for word in [
+            self.q,
+            self.keys,
+            self.values,
+            self.seats,
+            self.lengths,
+            self.out,
+        ] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        for word in [self.heads, self.d, self.seat_stride] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&(self.scale * LOG2_E).to_le_bytes());
+        Ok(bytes)
+    }
+}
+
+/// **The encoder's flash attention's arguments** (S4): every head of `positions` queries over
+/// `positions` keys. `q` and `k` hold `positions` rounded up to 32 rows, the padding finite; `vt`
+/// is `d` rows of `padded` keys, zeros past the positions. Answers the block and the workgroups.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flash_args(
+    q: u64,
+    k: u64,
+    vt: u64,
+    out: u64,
+    positions: u32,
+    d: u32,
+    padded: u32,
+    heads: u32,
+    scale: f32,
+) -> io::Result<(Vec<u8>, u32)> {
+    flash_block(64, q, k, vt, out, positions, d, padded, heads, scale)
+}
+
+/// **The vision tower's flash attention's arguments** (ADR-0065, [`WhisperKernel::FlashD80`]):
+/// [`flash_args`] over heads padded to 80, `d` being `80 · heads`. The padded channels of `q` and
+/// `k` hold zeros, so a score is the 72-wide head's; `scale` is the caller's (`1 / √72`). Any key
+/// count the 32-bit offsets admit: the program holds no keys.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn flash_d80_args(
+    q: u64,
+    k: u64,
+    vt: u64,
+    out: u64,
+    positions: u32,
+    d: u32,
+    padded: u32,
+    heads: u32,
+    scale: f32,
+) -> io::Result<(Vec<u8>, u32)> {
+    flash_block(
+        WHISPER_FLASH_D80_HEAD_WIDTH,
+        q,
+        k,
+        vt,
+        out,
+        positions,
+        d,
+        padded,
+        heads,
+        scale,
+    )
+}
+
+/// The flash attention's block over heads of `head_width`.
+#[allow(clippy::too_many_arguments)]
+fn flash_block(
+    head_width: u32,
+    q: u64,
+    k: u64,
+    vt: u64,
+    out: u64,
+    positions: u32,
+    d: u32,
+    padded: u32,
+    heads: u32,
+    scale: f32,
+) -> io::Result<(Vec<u8>, u32)> {
+    if positions == 0
+        || heads == 0
+        || heads.checked_mul(head_width) != Some(d)
+        || !padded.is_multiple_of(16)
+        || padded < positions.next_multiple_of(16)
+    {
+        return Err(invalid("a Whisper flash attention of another shape"));
+    }
+    let groups = positions.div_ceil(16 * WHISPER_FLASH_QUERY_TILES);
+    admit_extent(
+        1,
+        0,
+        u64::from(groups * 16 * WHISPER_FLASH_QUERY_TILES) * u64::from(d),
+        2,
+    )?;
+    admit_extent(1, 0, u64::from(d) * u64::from(padded), 2)?;
+    let mut bytes = Vec::with_capacity(64);
+    for word in [q, k, vt, out] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    for word in [positions, d, padded, heads] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&(scale * LOG2_E).to_le_bytes());
+    bytes.extend_from_slice(&groups.to_le_bytes());
+    bytes.resize(64, 0);
+    let workgroups = groups
+        .checked_mul(heads)
+        .ok_or_else(|| invalid("a Whisper flash attention of too many heads"))?;
+    Ok((bytes, workgroups))
+}
+
+/// **The vision tower's rotary's arguments** (ADR-0065, [`WhisperKernel::RotaryTable`]): `rows`
+/// rows of `stride` half elements, `heads` heads of 80 at the start of each row, rotated in place by
+/// `table`, a row of 36 `f32` cosines then 36 sines a row. Answers the block and the workgroups
+/// (`rows · heads`).
+///
+/// # Errors
+/// No row or head, heads past the row, an odd stride (a pair is one aligned dword) or an extent
+/// past 32-bit offsets.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rotary_table_args(
+    x: u64,
+    table: u64,
+    rows: u32,
+    heads: u32,
+    stride: u32,
+) -> io::Result<(Vec<u8>, u32)> {
+    if rows == 0
+        || heads == 0
+        || !stride.is_multiple_of(2)
+        || u64::from(heads) * u64::from(WHISPER_ROTARY_HEAD_WIDTH) > u64::from(stride)
+    {
+        return Err(invalid("a Whisper rotary of another shape"));
+    }
+    admit_extent(u64::from(rows), u64::from(stride), u64::from(stride), 2)?;
+    admit_extent(
+        u64::from(rows),
+        u64::from(2 * WHISPER_ROTARY_PAIRS),
+        u64::from(2 * WHISPER_ROTARY_PAIRS),
+        4,
+    )?;
+    let workgroups = rows
+        .checked_mul(heads)
+        .ok_or_else(|| invalid("a Whisper rotary of too many heads"))?;
+    let mut bytes = Vec::with_capacity(usize::from(WHISPER_ROTARY_KERNARG_BYTES));
+    for word in [x, table] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    for word in [rows, heads, stride] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.resize(usize::from(WHISPER_ROTARY_KERNARG_BYTES), 0);
+    Ok((bytes, workgroups))
+}
+
+/// **The token gather's arguments.**
+pub(crate) fn embed_args(
+    embedding: u64,
+    positions_table: u64,
+    tokens: u64,
+    positions: u64,
+    x: u64,
+    d: u32,
+) -> io::Result<Vec<u8>> {
+    admit_row(d)?;
+    let mut bytes = Vec::with_capacity(48);
+    for word in [embedding, positions_table, tokens, positions, x] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&d.to_le_bytes());
+    bytes.resize(48, 0);
+    Ok(bytes)
+}
+
+/// **The key and value store's arguments.**
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kv_store_args(
+    keys: u64,
+    values: u64,
+    cache_keys: u64,
+    cache_values: u64,
+    seats: u64,
+    positions: u64,
+    d: u32,
+    seat_stride: u32,
+) -> io::Result<Vec<u8>> {
+    admit_row(d)?;
+    let mut bytes = Vec::with_capacity(64);
+    for word in [keys, values, cache_keys, cache_values, seats, positions] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&d.to_le_bytes());
+    bytes.extend_from_slice(&seat_stride.to_le_bytes());
+    bytes.resize(64, 0);
+    Ok(bytes)
+}
+
+/// `f32` to half precision bits, rounded to nearest even (the programs' `v_cvt_f16_f32`).
+#[must_use]
+pub(crate) fn half_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent == 0xff {
+        return sign | 0x7c00 | if mantissa != 0 { 0x200 } else { 0 };
+    }
+    let unbiased = exponent - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased >= -14 {
+        let half_exponent = (unbiased + 15) as u32;
+        let mut half = (half_exponent << 10) | (mantissa >> 13);
+        let rest = mantissa & 0x1fff;
+        if rest > 0x1000 || (rest == 0x1000 && half & 1 == 1) {
+            half += 1;
+        }
+        return sign | half as u16;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    let full = mantissa | 0x0080_0000;
+    let shift = (-14 - unbiased + 13) as u32;
+    let mut half = full >> shift;
+    let rest = full & ((1 << shift) - 1);
+    let middle = 1 << (shift - 1);
+    if rest > middle || (rest == middle && half & 1 == 1) {
+        half += 1;
+    }
+    sign | half as u16
+}
+
+/// Half precision bits to `f32`, exactly (the checks' reading of a half output, and the vision
+/// tower's test that a weight is exact in half).
+#[must_use]
+pub(crate) fn half_value(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f32::from(bits & 0x3ff);
+    match exponent {
+        0 => sign * mantissa * 2.0_f32.powi(-24),
+        31 => {
+            if mantissa == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + mantissa / 1024.0) * 2.0_f32.powi(exponent - 15),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_rounding_is_nearest_even_and_exact_back() {
+        for value in [
+            0.0_f32,
+            1.0,
+            -2.5,
+            65504.0,
+            1e-5,
+            6.0e-8,
+            0.333_333,
+            1.0 + 1.0 / 2048.0,
+        ] {
+            let bits = half_bits(value);
+            let back = half_value(bits);
+            assert!(
+                (back - value).abs() <= value.abs() * 1e-3 + 6e-8,
+                "{value} {back}"
+            );
+        }
+        // a tie rounds to even: 1 + 2^-11 is halfway between 1 and 1 + 2^-10
+        assert_eq!(half_bits(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(half_bits(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(half_bits(70000.0), 0x7c00);
+    }
+
+    #[test]
+    fn a_product_refuses_what_its_program_cannot_take() {
+        let plain = GemmArgs::plain(0x1000, 0x2000, 0x3000, 64, 16, 48);
+        assert!(plain.encode(WhisperKernel::Gemm4x4).is_ok());
+        let mut odd = plain;
+        odd.k = 40;
+        assert!(odd.encode(WhisperKernel::Gemm4x4).is_err());
+        assert!(plain.encode(WhisperKernel::LayerNorm).is_err());
+        let (bytes, groups) = GemmArgs::plain(1, 1, 1, 130, 33, 16)
+            .encode(WhisperKernel::Gemm4x4)
+            .expect("encodes");
+        assert_eq!(bytes.len(), 96);
+        // 130 columns are three tiles of 64, 33 rows one tile of 64
+        assert_eq!(groups, 3);
+        let (_, groups) = GemmArgs::plain(1, 1, 1, 130, 33, 16)
+            .encode(WhisperKernel::Gemm4x1)
+            .expect("encodes");
+        assert_eq!(groups, 9);
+    }
+
+    /// The epilogue's flags word (offset `0x40`): the erf GELU alone by default, the tanh form beside
+    /// it when asked, nothing without `gelu`.
+    #[test]
+    fn the_gelu_form_is_a_flag_beside_the_gelu() {
+        let flags = |args: GemmArgs| {
+            let (bytes, _) = args.encode(WhisperKernel::Gemm4x4).expect("encodes");
+            u32::from_le_bytes(bytes[0x40..0x44].try_into().expect("four bytes"))
+        };
+        let mut args = GemmArgs::plain(1, 1, 1, 64, 16, 32);
+        assert_eq!(args.gelu_form, GeluForm::Erf);
+        assert_eq!(flags(args), 0);
+        args.gelu_form = GeluForm::Tanh;
+        assert_eq!(flags(args), 0);
+        args.gelu = true;
+        assert_eq!(flags(args), WHISPER_GEMM_GELU | WHISPER_GEMM_GELU_TANH);
+        args.gelu_form = GeluForm::Erf;
+        assert_eq!(flags(args), WHISPER_GEMM_GELU);
+        args.store = GemmStore::Half;
+        args.gelu_form = GeluForm::Tanh;
+        assert_eq!(
+            flags(args),
+            WHISPER_GEMM_GELU | WHISPER_GEMM_GELU_TANH | WHISPER_GEMM_HALF
+        );
+    }
+
+    /// **The flash attention over heads of 80** takes the vision tower's 16,384 positions of 16
+    /// heads, and refuses a row that is not whole heads of 80 or an extent past 32-bit offsets.
+    #[test]
+    fn the_d80_flash_attention_admits_its_shapes() {
+        let (bytes, groups) =
+            flash_d80_args(1, 2, 3, 4, 16_384, 1280, 16_384, 16, 0.1).expect("encodes");
+        assert_eq!(
+            bytes.len(),
+            usize::from(WhisperKernel::FlashD80.kernarg_bytes())
+        );
+        assert_eq!(groups, 16_384 / 32 * 16);
+        assert_eq!(
+            u32::from_le_bytes(bytes[0x24..0x28].try_into().expect("d")),
+            1280
+        );
+        let (_, groups) = flash_d80_args(1, 2, 3, 4, 17, 1280, 32, 16, 0.1).expect("encodes");
+        assert_eq!(groups, 16);
+        // whole heads of 80, not of 64 or 72
+        assert!(flash_d80_args(1, 2, 3, 4, 17, 1024, 32, 16, 0.1).is_err());
+        assert!(flash_d80_args(1, 2, 3, 4, 17, 1152, 32, 16, 0.1).is_err());
+        assert!(flash_args(1, 2, 3, 4, 17, 1280, 32, 16, 0.1).is_err());
+        // padded keys short of the positions, and a plane past 32-bit offsets
+        assert!(flash_d80_args(1, 2, 3, 4, 17, 1280, 16, 16, 0.1).is_err());
+        assert!(flash_d80_args(1, 2, 3, 4, 2_000_000, 1280, 2_000_000, 16, 0.1).is_err());
+    }
+
+    /// **The rotary's block**: the pointers, then rows, heads and stride; `rows · heads`
+    /// workgroups; refused without rows or heads, with heads past the row or an odd stride.
+    #[test]
+    fn the_rotary_admits_whole_heads_inside_an_even_row() {
+        let (bytes, groups) = rotary_table_args(0x1000, 0x2000, 100, 16, 1280).expect("encodes");
+        assert_eq!(
+            bytes.len(),
+            usize::from(WhisperKernel::RotaryTable.kernarg_bytes())
+        );
+        assert_eq!(groups, 1600);
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("word"));
+        assert_eq!((word(0x10), word(0x14), word(0x18)), (100, 16, 1280));
+        assert_eq!(
+            u64::from_le_bytes(bytes[0x08..0x10].try_into().expect("table")),
+            0x2000
+        );
+        assert!(rotary_table_args(1, 1, 3, 2, 250).is_ok());
+        assert!(rotary_table_args(1, 1, 0, 16, 1280).is_err());
+        assert!(rotary_table_args(1, 1, 100, 0, 1280).is_err());
+        assert!(rotary_table_args(1, 1, 100, 17, 1280).is_err());
+        assert!(rotary_table_args(1, 1, 100, 16, 1281).is_err());
+        assert!(rotary_table_args(1, 1, 2_000_000, 16, 1280).is_err());
+    }
+}

@@ -1,0 +1,4 @@
+# 2^20 * (2^20 + 1) elements exceeds MAX_TENSOR_ELEMENTS = 2^40.
+phase high
+node 0 TokenInput - U32 1048576,1048577 -
+expect-validation InvalidTensor(ElementCountLimit(1099512676352))

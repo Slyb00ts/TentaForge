@@ -1,0 +1,8 @@
+# An unnamed tensor after one registered tensor.
+format gguf
+artifact primary 1024
+tensor a.weight gguf:F32 4 inner 0:0:16
+tensor "" gguf:F32 4 inner 0:16:16
+mapping derive-gguf
+expect-registry SourceGeometryInvalid("unnamed source binding")
+expect-mapping -

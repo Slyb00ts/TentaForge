@@ -1,0 +1,37 @@
+[package]
+name = "tenta-tensor-processors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+# The full-row CTC decode (`CtcDecoder::decode`, `RecognizerProfile::bind`): the oracle the pick decode equals bit for bit. Not in the served
+# build; the crate's own tests and the dev-dependencies that compare against it turn it on.
+row-oracle = []
+
+[dependencies]
+# `tenta-exp` v1, the one binary64 exponential every box size is computed with (TF-P02-080 S4,
+# decisions S4-7 and S4-10).
+tenta-numerics = { path = "../numerics" }
+# The shared reviewed SIMD boundary (TF-P02-092 CG0): the JPEG decoder's kernels dispatch through it
+# and stay `forbid(unsafe_code)` here (TF-P02-080 slice B2).
+tenta-cpu-simd = { path = "../cpu-simd" }
+# `image-decode` v1 (owner decision 2026-10-09, ADR-0047 task-level vision amendment): PNG files
+# decoded on the host into packed rgb8, header first, into caller-funded buffers. JPEG is decoded
+# by the crate's own `jpeg` module (TF-P02-080 slice B1).
+png.workspace = true
+
+[dev-dependencies]
+tenta-tensor-processors = { path = ".", features = ["row-oracle"] }
+# The `image-decode` v1 JPEG oracle (zune-jpeg 0.5.15, scalar, strict): the differential controls
+# compare the project-owned decoder with it byte for byte. Test-only since slice B1.
+zune-jpeg.workspace = true
+zune-core.workspace = true
+# The golden digests (the S4 oracle writes SHA-256 of every tensor and every answer).
+sha2.workspace = true
+# SplitMix64's finalizer: the oracle's seeded frames and head outputs are SplitMix64 draws.
+tenta-rng = { path = "../rng" }

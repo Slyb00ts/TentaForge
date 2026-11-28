@@ -1,0 +1,475 @@
+// =============================================================================
+// File: precision.rs
+// Description: This backend's side of ABI 22 group 24 (ADR-0050): the precision roles the Metal
+//              engines compute, a requested plan resolved into one model's cache format and
+//              prompt pass, and the effective plan of a sealed model.
+// Example: let (planned, answers) = precision::resolve_plan(&plan, Some(&shape))?;
+// =============================================================================
+
+//! **What the Metal engines compute, as plan roles** (ADR-0050, "Backends"):
+//!
+//! - `kv-cache-key` and `kv-cache-value`: native, FP16 or FP8 E4M3, **as a pair** (fp16 beside
+//!   fp16, or fp8-e4m3 beside fp8-e4m3: one byte a value under an `f32` scale a position and key
+//!   head, [`crate::shape::KvCacheFormat::Fp8`]). The dense and the hybrid engine hold both;
+//! - `prompt-pass`: the rows one prompt pass is cut for, a whole number of blocks from one block to
+//!   [`METAL_PROMPT_PASS`];
+//! - `recurrent-state`: native (the state is `f32`);
+//! - `prompt-activation`: native, or `int8` (registry row-major code [`INT8`]) **as an operator's
+//!   required entry** (`--prompt-precision w8a8`, owner decision of 2026-11-09): the W8A8 prompt
+//!   product of `hybrid::i8` — a prompt chunk's Q4_K and Q6_K products (the feed-forward's down
+//!   projection excepted) on int8 activations under a scale a token against an int8 copy of each
+//!   plane with a scale a row, on the matrix units. Not exact: an opt-in, never a default. The
+//!   hybrid and the dense decoders compute it; an encoder is refused here, and a model whose
+//!   engine finds no plane to take it, a device whose probe found no matrix units, or a dense
+//!   run whose layers stream is refused by name when its engine is cut. A preferred `int8` entry
+//!   is answered native (`not-computed`): whether the planes take it is known only at the cut;
+//! - `weight-storage`, `decode-activation`, `vocabulary-head`, `attention-qk` and `attention-pv`:
+//!   native only. The Metal kernels read the quantized weights in the manifest's own formats
+//!   against `f32` or half activations; there is no W4A8 product, no MXFP4 head and no FP8 prompt
+//!   attention to ask for;
+//! - `pool-accounting` (ABI 50): native with `parameters[0] = 1`, the one-budget accounting
+//!   ([`PoolMode::OneBudget`]): a sequence's records are drawn from the pool's one budget and the
+//!   working set prices no slope in the seats but the tables an id holds. Absent is the accounting of
+//!   every other pool kind. A load's plan names it exactly when its workspace's pool kind is
+//!   `POOL_ONE_BUDGET` (`executor::AppleBackend::set_precision_plan` refuses either mismatch);
+//! - `kv-disk-store` (ABI 66, ADR-0050 amendment of 2026-11-22): native with `parameters[0]` the disk bytes the load
+//!   may keep a sequence's key/value blocks in below the device, never zero (absent is no disk tier), echoed as asked
+//!   in the answer and the effective plan; the files are made in the directory group 46 set on the load. Any other
+//!   spelling is refused. The tier itself is not built yet (ADR-0069 B3, commits 2 and 3);
+//! - `tensor-parallel-exchange`: not a row. One memory has no second device to exchange with, so a
+//!   plan naming it is answered `NATIVE` with reason `SINGLE_DEVICE` (a required one is refused).
+//!
+//! The plan is the only road to the cache pair: INT4 keys are not computed (the developer road
+//! was deleted 2026-11-09).
+
+use crate::placement::{CacheKind, METAL_BLOCK_POSITIONS, METAL_PROMPT_PASS, PoolMode};
+use tenta_core_types::encoding_code::{
+    PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8,
+};
+use tenta_device::plugin::repr::{
+    ModelShapeRepr, PrecisionCapabilityRepr as Row, PrecisionRoleRepr as Role,
+    precision_role as role,
+};
+
+/// Fixed code 0: `f32`.
+const STATE_F32: u32 = 0;
+
+/// `pool-accounting`'s one value (ABI 50): the one-budget accounting.
+const ONE_BUDGET: u64 = 1;
+
+/// **The capability rows this backend answers** (ADR-0050 decision 2), roles in increasing order.
+#[must_use]
+pub(crate) fn capability_rows() -> Vec<Row> {
+    vec![
+        Row::native(role::WEIGHT_STORAGE),
+        Row::native(role::PROMPT_ACTIVATION).with(INT8),
+        Row::native(role::DECODE_ACTIVATION),
+        Row::native(role::VOCABULARY_HEAD),
+        Row::native(role::ATTENTION_QK),
+        Row::native(role::ATTENTION_PV),
+        Row::native(role::KV_CACHE_KEY).with(FP16).with(FP8_E4M3),
+        Row::native(role::KV_CACHE_VALUE).with(FP16).with(FP8_E4M3),
+        Row::native(role::RECURRENT_STATE).with(STATE_F32),
+        Row::native(role::PROMPT_PASS).with_parameter(METAL_BLOCK_POSITIONS, METAL_PROMPT_PASS),
+        Row::native(role::POOL_ACCOUNTING).with_parameter(ONE_BUDGET, ONE_BUDGET),
+        // `kv-disk-store` (role 21, ADR-0069 B3): every step family that binds the pool's blocks reads a seat on disk
+        // through the stream window (the dense and hybrid passes: step, prompt, verify_batch); a model whose seats rewind
+        // holds it too, its steps asking the shared write word first (ADR-0069's amendment of 2026-11-25)
+        Row::native(role::KV_DISK_STORE),
+    ]
+}
+
+/// **What a plan chose for one model**: the cache its engine is cut in and the rows of a prompt
+/// pass, and the answer to each entry the host named, in the host's order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoadPrecision {
+    /// The format the plan asked the pool's caches be cut in, the one the engine's pool is cut in.
+    pub(crate) cache: CacheKind,
+    /// The rows of a prompt pass the plan named; `None` is the workspace policy's own cut.
+    pub(crate) pass: Option<u64>,
+    /// **Whether the plan requires the W8A8 prompt product** (`int8` prompt activations,
+    /// `--prompt-precision w8a8`): handed to the engine when it is cut, which refuses the seal by
+    /// name where it cannot compute it.
+    pub(crate) prompt_int8: bool,
+    /// **Whether the plan names the one-budget accounting** (`pool-accounting`, ABI 50): the working
+    /// set it prices is [`PoolMode::OneBudget`]'s.
+    pub(crate) one_budget: bool,
+    /// **The cap on the model's own account of the device's budget** (ABI 52, `pool-accounting`'s `parameters[1]`, the
+    /// model's `@budget`); zero for none.
+    pub(crate) account_cap: u64,
+    /// **The disk bytes of the key/value disk tier** (`kv-disk-store`, ABI 66, `parameters[0]`); `None` where the plan
+    /// named no disk tier.
+    pub(crate) kv_disk_bytes: Option<u64>,
+    /// **Whether the key/value disk tier is sealed** (`kv-disk-store`'s `parameters[1]`, ADR-0050 amendment of
+    /// 2026-11-23: [`role::KV_DISK_SEAL_NONE`], the default, or [`role::KV_DISK_SEAL_AES_256_GCM`]).
+    pub(crate) kv_disk_seal: u64,
+    /// The answers to the plan's entries, in the plan's order; empty for a load with no plan.
+    pub(crate) answers: Vec<Role>,
+}
+
+impl LoadPrecision {
+    /// The accounting the plan prices a working set under: one budget where it names
+    /// `pool-accounting`, every other pool kind's where it does not.
+    #[must_use]
+    pub(crate) const fn pool_mode(&self) -> PoolMode {
+        if self.one_budget {
+            PoolMode::OneBudget
+        } else {
+            PoolMode::Seats
+        }
+    }
+
+    /// **The effective plan** (`get_precision_plan`): one entry for each row of
+    /// [`capability_rows`] (`pool-accounting` and `kv-disk-store` only where the plan named them), in increasing role order, with the requirement the plan asked (zero for
+    /// a role it did not name) and the format that runs. `policy_pass` is the workspace policy's cut,
+    /// the pass of a load that named none.
+    #[must_use]
+    pub(crate) fn effective(&self, policy_pass: u64) -> Vec<Role> {
+        capability_rows()
+            .iter()
+            // `pool-accounting` has no zero (absent is the other accounting): a plan that did not
+            // name it has no entry for it
+            .filter(|row| row.role != role::POOL_ACCOUNTING || self.one_budget)
+            // nor has `kv-disk-store` (absent is no disk tier)
+            .filter(|row| row.role != role::KV_DISK_STORE || self.kv_disk_bytes.is_some())
+            .map(|row| {
+                let asked = self.answers.iter().find(|answer| answer.role == row.role);
+                let mut entry = Role::request(
+                    row.role,
+                    asked.map_or(Role::UNNAMED, |answer| answer.requirement),
+                    asked.map_or(Role::NATIVE, |answer| answer.encoding),
+                    asked.map_or([0; 4], |answer| answer.parameters),
+                );
+                entry.reason = asked.map_or(Role::REASON_HONOURED, |answer| answer.reason);
+                match row.role {
+                    role::PROMPT_ACTIVATION => {
+                        entry.encoding = if self.prompt_int8 { INT8 } else { Role::NATIVE };
+                    }
+                    // **The code the cache runs, asked or not** (2026-11-19): FP8 E4M3 where the plan turned it
+                    // on, else half precision by its registry code, never `NATIVE`. The host prices a pool block
+                    // from this answer at the seal, and `NATIVE` for a cache that was asked FP8 and runs half
+                    // precision would be priced as the FP8 pair. The answer at plan time
+                    // ([`planned_answer`]) is unchanged: there an answer that says honoured computes what was asked.
+                    role::KV_CACHE_KEY | role::KV_CACHE_VALUE => {
+                        entry.encoding = if self.cache == CacheKind::Fp8 {
+                            FP8_E4M3
+                        } else {
+                            FP16
+                        };
+                    }
+                    role::PROMPT_PASS => {
+                        entry.encoding = Role::NATIVE;
+                        entry.parameters = [
+                            self.pass(policy_pass),
+                            crate::placement::METAL_REUSE_GRID,
+                            0,
+                            0,
+                        ];
+                    }
+                    role::KV_DISK_STORE => {
+                        entry.encoding = Role::NATIVE;
+                        entry.parameters =
+                            [self.kv_disk_bytes.unwrap_or(0), self.kv_disk_seal, 0, 0];
+                    }
+                    _ => {}
+                }
+                entry
+            })
+            .collect()
+    }
+
+    /// The rows a prompt pass is cut for under a workspace policy that cuts `policy_pass`.
+    #[must_use]
+    pub(crate) fn pass(&self, policy_pass: u64) -> u64 {
+        self.pass.unwrap_or(policy_pass)
+    }
+}
+
+/// Whether `rows` is a pass this backend cuts: a whole number of blocks, one block to its longest.
+const fn is_pass(rows: u64) -> bool {
+    rows >= METAL_BLOCK_POSITIONS
+        && rows <= METAL_PROMPT_PASS
+        && rows.is_multiple_of(METAL_BLOCK_POSITIONS)
+}
+
+/// The cache kind a plan code names: native and `fp16` half precision, FP8 E4M3 the eight-bit one;
+/// `None` for any other code.
+const fn cache_code(code: u32) -> Option<CacheKind> {
+    match code {
+        Role::NATIVE | FP16 => Some(CacheKind::Half),
+        FP8_E4M3 => Some(CacheKind::Fp8),
+        _ => None,
+    }
+}
+
+/// **A requested plan resolved** (ADR-0050 decision 3): what the plan asks of this backend and the
+/// answer to each entry. A required entry this backend does not compute is the `Err`, naming it.
+///
+/// `shape`, where the caller knows it (a load's snapshot, a working-set question), holds the FP8
+/// cache to the shapes that can hold it ([`CacheKind::holds`]): a preferred FP8 cache a shape cannot
+/// hold falls back to half precision with `NOT_IN_MODEL`; a required one is refused here.
+///
+/// # Errors
+///
+/// The first required entry that is not computed or of an unknown role.
+#[cfg(test)]
+pub(crate) fn resolve_plan(
+    plan: &[Role],
+    shape: Option<&ModelShapeRepr>,
+) -> Result<LoadPrecision, String> {
+    resolve_plan_of(plan, shape, None)
+}
+
+/// **Whether a model is an encoder**, whose engine cuts a half-precision cache whatever a plan asks: its shape is an
+/// encoder family's (`crate::encoder_layout::EncoderFamily`) and its schedule class, where the caller knows it, is the
+/// mixed one (the class the encoder engine is cut for; a dense decoder of such a shape would cut the FP8 cache).
+fn is_encoder(shape: Option<&ModelShapeRepr>, schedule_class: Option<u32>) -> bool {
+    shape.is_some_and(|shape| crate::encoder_layout::EncoderFamily::of(shape).is_some())
+        && schedule_class.is_none_or(|class| class == tenta_schedule::mixed::SCHEDULE_MIXED)
+}
+
+/// **Whether a model is a speech model or a vision tower (schedule class 2) or a voice (class 3)**, whose engines cut
+/// a half-precision cache too.
+fn is_side_model(schedule_class: Option<u32>) -> bool {
+    schedule_class.is_some_and(|class| {
+        class == crate::model_load::SPEECH_SCHEDULE_CLASS
+            || class == crate::model_load::VOICE_SCHEDULE_CLASS
+    })
+}
+
+/// [`resolve_plan`] for a model whose manifest's schedule class the caller knows (a load; a working-set question
+/// asked beside the manifest): the FP8 cache is then also held to the engines that cut it, so the load-time answer
+/// and the effective plan agree with what the engine holds.
+///
+/// On an encoder ([`is_encoder`]), a speech model, a vision tower and a voice ([`is_side_model`]) a preferred FP8
+/// cache answers half precision and a required one is refused here, by name, instead of run in half precision. (The
+/// host sends a tower and a voice no cache roles since its `1e4fa0446`; a speech model served alone gets the
+/// operator's own `--kv-cache`, required.)
+///
+/// # Errors
+///
+/// As [`resolve_plan`].
+pub(crate) fn resolve_plan_of(
+    plan: &[Role],
+    shape: Option<&ModelShapeRepr>,
+    schedule_class: Option<u32>,
+) -> Result<LoadPrecision, String> {
+    let named = |id: u32| plan.iter().find(|entry| entry.role == id);
+    let refuse = |entry: &Role, why: &str| {
+        Err(format!(
+            "the plan requires {} in encoding {} with parameters {:?}, which this backend {why}",
+            role::name(entry.role).unwrap_or("an unknown role"),
+            entry.encoding,
+            entry.parameters
+        ))
+    };
+    // **The cache pair**: what the pool can be cut in, or half precision.
+    let key = named(role::KV_CACHE_KEY);
+    let value = named(role::KV_CACHE_VALUE);
+    let pair = match (
+        key.map_or(Some(CacheKind::Half), |entry| cache_code(entry.encoding)),
+        value.map_or(Some(CacheKind::Half), |entry| cache_code(entry.encoding)),
+    ) {
+        (Some(keys), Some(values)) if keys == values => Some(keys),
+        _ => None,
+    };
+    let kind = match pair {
+        Some(kind) => kind,
+        None => {
+            for entry in [key, value].into_iter().flatten() {
+                if entry.requirement == Role::REQUIRED && entry.encoding != Role::NATIVE {
+                    return refuse(entry, "does not compute as a key and value pair");
+                }
+            }
+            CacheKind::Half
+        }
+    };
+    // **The FP8 cache only where the shape's heads can hold it, and only on an engine that cuts it.**
+    let half_only = is_encoder(shape, schedule_class) || is_side_model(schedule_class);
+    let not_in_model =
+        kind == CacheKind::Fp8 && (half_only || shape.is_some_and(|shape| !kind.holds(shape)));
+    if not_in_model {
+        for entry in [key, value].into_iter().flatten() {
+            if entry.requirement == Role::REQUIRED && entry.encoding == FP8_E4M3 {
+                return refuse(
+                    entry,
+                    if half_only {
+                        "does not compute for this model (an encoder, a speech model, a vision tower \
+                         and a voice cut a half-precision cache; the FP8 cache is the dense and hybrid \
+                         decoders')"
+                    } else {
+                        "does not compute for this model's shape (an FP8 cache keeps a scale for \
+                         every key head, read as eight codes at a time: a head of a multiple of eight \
+                         elements, at most 256)"
+                    },
+                );
+            }
+        }
+    }
+    let cache = if not_in_model { CacheKind::Half } else { kind };
+    // **The W8A8 prompt product**: an operator's required `int8` entry, on a decoder.
+    let prompt_int8 = match named(role::PROMPT_ACTIVATION) {
+        Some(entry)
+            if entry.encoding == INT8
+                && entry.requirement == Role::REQUIRED
+                && entry.parameters == [0; 4] =>
+        {
+            if shape.is_some_and(|shape| crate::encoder_layout::EncoderFamily::of(shape).is_some())
+            {
+                return refuse(
+                    entry,
+                    "does not compute for an encoder (the W8A8 prompt product is the dense and \
+                     hybrid decoders' prompt pass)",
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+    // **The prompt pass.**
+    let pass = match named(role::PROMPT_PASS) {
+        Some(entry) if entry.parameters[0] == 0 => None,
+        Some(entry) if is_pass(entry.parameters[0]) => Some(entry.parameters[0]),
+        Some(entry) if entry.requirement == Role::REQUIRED => {
+            return refuse(
+                entry,
+                &format!(
+                    "does not cut (a whole number of blocks of {METAL_BLOCK_POSITIONS} \
+                     positions, up to its longest pass of {METAL_PROMPT_PASS})"
+                ),
+            );
+        }
+        _ => None,
+    };
+    // **The accounting** (`pool-accounting`): its one spelling is `NATIVE` with `parameters[0] = 1` and, since ABI 52,
+    // `parameters[1]` the cap on the model's own account (zero for none); any other is refused.
+    let (one_budget, account_cap) = match named(role::POOL_ACCOUNTING) {
+        None => (false, 0),
+        Some(entry)
+            if entry.encoding == Role::NATIVE
+                && entry.parameters[0] == ONE_BUDGET
+                && entry.parameters[2..] == [0, 0] =>
+        {
+            (true, entry.parameters[1])
+        }
+        Some(entry) => {
+            return refuse(
+                entry,
+                "does not compute (the one-budget accounting is NATIVE with parameters [1, cap, 0, 0])",
+            );
+        }
+    };
+    // **The key/value disk tier** (`kv-disk-store`, ABI 66): its one spelling is `NATIVE` with a non-zero byte count in
+    // `parameters[0]`, the seal in `parameters[1]` (none or AES-256-GCM, ADR-0050 amendment of 2026-11-23) and no other
+    // parameter, the crate's `admit_precision_plan` rule; any other is refused.
+    let (kv_disk_bytes, kv_disk_seal) = match named(role::KV_DISK_STORE) {
+        None => (None, role::KV_DISK_SEAL_NONE),
+        Some(entry)
+            if entry.encoding == Role::NATIVE
+                && entry.parameters[0] > 0
+                && matches!(
+                    entry.parameters[1],
+                    role::KV_DISK_SEAL_NONE | role::KV_DISK_SEAL_AES_256_GCM
+                )
+                && entry.parameters[2..] == [0, 0] =>
+        {
+            (Some(entry.parameters[0]), entry.parameters[1])
+        }
+        Some(entry) => {
+            return refuse(
+                entry,
+                "does not compute (the key/value disk tier is NATIVE with parameters [bytes, seal, 0, 0], bytes \
+                 never zero, the seal 0 or 1)",
+            );
+        }
+    };
+    // **The answer to each entry.**
+    let rows = capability_rows();
+    let mut answers = Vec::with_capacity(plan.len());
+    for entry in plan {
+        let answer = match rows.iter().find(|row| row.role == entry.role) {
+            None if entry.role == role::TENSOR_PARALLEL_EXCHANGE => {
+                if entry.requirement == Role::REQUIRED {
+                    return refuse(entry, "does not compute on one device");
+                }
+                Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_SINGLE_DEVICE)
+            }
+            None => {
+                if entry.requirement == Role::REQUIRED {
+                    return refuse(entry, "does not know");
+                }
+                Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_UNKNOWN_ROLE)
+            }
+            Some(row) => planned_answer(entry, row, cache, pass, not_in_model, prompt_int8),
+        };
+        if entry.requirement == Role::REQUIRED && !answer.honoured() {
+            return refuse(entry, "does not compute beside the rest of the plan");
+        }
+        answers.push(answer);
+    }
+    Ok(LoadPrecision {
+        cache,
+        pass,
+        prompt_int8,
+        one_budget,
+        account_cap,
+        kv_disk_bytes,
+        kv_disk_seal,
+        answers,
+    })
+}
+
+/// The answer to one known role at plan time.
+fn planned_answer(
+    entry: &Role,
+    row: &Row,
+    cache: CacheKind,
+    pass: Option<u64>,
+    not_in_model: bool,
+    prompt_int8: bool,
+) -> Role {
+    match entry.role {
+        // only an operator's required entry turns the W8A8 product on ([`resolve_plan`])
+        role::PROMPT_ACTIVATION if entry.encoding == INT8 => {
+            if prompt_int8 {
+                Role::answer(entry, INT8, [0; 4], Role::REASON_HONOURED)
+            } else {
+                Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+            }
+        }
+        role::KV_CACHE_KEY | role::KV_CACHE_VALUE => {
+            let (code, reason) = if cache == CacheKind::Fp8 {
+                (FP8_E4M3, Role::REASON_HONOURED)
+            } else if not_in_model && entry.encoding == FP8_E4M3 {
+                // a downgrade names the code that runs (half precision), as the effective plan does
+                (FP16, Role::REASON_NOT_IN_MODEL)
+            } else if entry.encoding == FP16 {
+                (FP16, Role::REASON_HONOURED)
+            } else if entry.encoding == Role::NATIVE {
+                // an answer that says honoured answers what was asked (the host holds it so)
+                (Role::NATIVE, Role::REASON_HONOURED)
+            } else {
+                (FP16, Role::REASON_NOT_COMPUTED)
+            };
+            Role::answer(entry, code, [0; 4], reason)
+        }
+        role::PROMPT_PASS => match (entry.parameters[0], pass) {
+            (0, _) => Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_HONOURED),
+            (asked, Some(rows)) if asked == rows => {
+                Role::answer(entry, Role::NATIVE, [rows, 0, 0, 0], Role::REASON_HONOURED)
+            }
+            _ => Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED),
+        },
+        // [`resolve_plan`] refused every other spelling
+        role::POOL_ACCOUNTING | role::KV_DISK_STORE => {
+            Role::answer(entry, Role::NATIVE, entry.parameters, Role::REASON_HONOURED)
+        }
+        _ => {
+            if row.computes(entry.encoding) && entry.parameters == [0; 4] {
+                Role::answer(entry, entry.encoding, [0; 4], Role::REASON_HONOURED)
+            } else {
+                Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+            }
+        }
+    }
+}

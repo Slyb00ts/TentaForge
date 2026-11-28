@@ -1,0 +1,3632 @@
+// =============================================================================
+// File: precision.rs
+// Description: The start-up precision options of `tenta serve` and `tenta run`, and their resolution
+//              against the model's own declared default.
+// Example: let resolved = precision::resolve(&options, &[profile], true)?;
+// =============================================================================
+
+//! **Exact or FP8 is a start-up option, and by default it follows from the model** (TF-P02-095
+//! S21).
+//!
+//! `--precision {auto,exact,fp8}` chooses the parts at once — `fp8` is the FP8 prompt products, the
+//! FP8 decode head and the FP8 cache — and `--prompt-precision`, `--decode-precision` and
+//! `--kv-cache` each override one. `auto` — the default — is the model's
+//! own declaration in the frozen catalogue (`FrozenModelProfile::default_precision`): a file whose
+//! products read four-bit MX activations is served with FP8 activations, which are finer than its
+//! own, and every other file on the exact path. What is resolved here becomes each model's
+//! **compute-precision plan** ([`plan_of`], ABI 22 group 24, ADR-0050): an option's part is
+//! *required*, the model's default *preferred*. The plan crosses the Plugin ABI at every load, so a
+//! worker-hosted backend receives it as an in-process one does, and the backend's answer — what it
+//! will compute, and after the load what it computed (`get_precision_plan`) — is what the run prints
+//! and checks, never the backend's own state.
+
+use tenta_serving::plugin::{PrecisionRoleRepr as Role, precision_role as role};
+use tenta_serving::{ActivationFormat, FrozenModelProfile, PrecisionLineage};
+
+/// The prompt pass's products.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Prompt {
+    Exact,
+    Fp8,
+    /// The activations quantised to `Q8` blocks, the K-quant weights' integer dot products (the CPU backend's decoders; `--prompt-precision q8`). The CPU's dense and hybrid decoders take
+    /// it without being asked (owner decisions of 2026-11-06 and 2026-11-07); `--prompt-precision exact` is their opt-out.
+    Q8,
+    /// The activations quantised to `int8` under one scale a token against an `int8` copy of each K-quant plane with a scale
+    /// a row (the Apple GPU W8A8 prompt product, `--prompt-precision w8a8`; owner decision of 2026-11-09: a supported option,
+    /// never a default). Required in the plan, so a backend that does not compute it refuses it by name.
+    W8a8,
+}
+
+/// The decode passes' head and exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decode {
+    Exact,
+    /// The MXFP4 head with an exact BF16 rerank of each slice's sixteen largest logits.
+    Fp8,
+    /// That, and a tensor-parallel pair's verify partials crossing the bus as E4M3.
+    Fp8Exchange,
+}
+
+/// The key and value cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvCache {
+    F16,
+    Fp8,
+}
+
+/// How the recurrent state of a hybrid model is stored (`--state-precision`): `exact` (no entry in the plan: the
+/// backend's own, which on NVIDIA is a sixteen-bit float, owner direction of 2026-10-31), a sixteen-bit float asked
+/// for (`fp16`, `bf16`: halves the state's bytes and traffic and rounds it every token), or `f32` (the opt-out: the
+/// state in single precision, required).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatePrecision {
+    F32,
+    Fp16,
+    Bf16,
+}
+
+/// How the prompt attention is computed (`--attention-precision`): `exact` (the default and no entry in the plan: the
+/// backend's own, which on NVIDIA is half-precision operands and probabilities on the matrix unit with f32 accumulation,
+/// as AMD's exact; owner decision of 2026-10-30), `f16` (that, required), or `f32` (the f32-probability attention on the
+/// CUDA cores, a diagnostic: NVIDIA's dense engine, its hybrid engine on one card and its tensor groups, 3x to 9x slower at long context).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionPrecision {
+    F16,
+    F32,
+}
+
+/// What the attention's two matrix products accumulate in (`--attention-accumulate`): `native` (the default and no entry in
+/// the plan: the backend's own, which on NVIDIA's sm_86 is half precision, owner decision of 2026-11-05, and `f32` elsewhere),
+/// `f16` (half-precision accumulators, required) or `f32` (the exact accumulation, required).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccumulateWidth {
+    F16,
+    F32,
+}
+
+/// What a tensor group's partials cross the bus as (`--exchange-precision`): `native` (the default and no entry in the
+/// plan: the backend's own, which on NVIDIA (owner decision of 2026-10-31) and on an AMD hybrid group of any size (owner
+/// decisions of 2026-11-08) is every partial rounded to BF16 and summed in `f32` by the rank tree), `bf16` (that,
+/// required) or `f32` (the exact exchange, required).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExchangeFormat {
+    Bf16,
+    F32,
+}
+
+/// What a step or verify pass's MXFP4 products read (`--decode-activation-precision`, ADR-0050 role
+/// `decode-activation`, TF-P02-104): `exact`, the checkpoint's MXFP4 activation blocks (a required native
+/// entry), or `fp8`, each token's row rounded to E4M3 under one scale `max |x| / 448` (the W4A8 decode
+/// numerics; a required entry). Nothing written writes no entry: the backend's own, the exact path.
+/// `--precision` never names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeActivationFormat {
+    Exact,
+    Fp8,
+    /// A decode token's products and the vocabulary head read `Q8` activation blocks against the weights' own integer
+    /// codes (the CPU decoders; a required entry, so a backend or a decoder that does not compute it refuses it by name).
+    Q8,
+}
+
+/// `--precision`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Umbrella {
+    Auto,
+    Exact,
+    Fp8,
+}
+
+/// What a command line that writes `--kv-cache` both bare and for a model by name is told.
+pub(crate) const KV_CACHE_ONE_FORM: &str = "--kv-cache is written either once for every model (`--kv-cache fp8`) or \
+     for models by name (`--kv-cache <model>=fp8`), not both: write the one form";
+
+impl KvCache {
+    /// The cache `--kv-cache` names by `word`.
+    pub(crate) fn of_word(word: &str) -> Option<Self> {
+        match word {
+            "f16" => Some(Self::F16),
+            "fp8" => Some(Self::Fp8),
+            _ => None,
+        }
+    }
+}
+
+/// **What the operator wrote**, each `None` when they wrote nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) umbrella: Option<Umbrella>,
+    pub(crate) prompt: Option<Prompt>,
+    pub(crate) decode: Option<Decode>,
+    pub(crate) kv_cache: Option<KvCache>,
+    /// **Whether `--kv-cache` was written for a model by name** (`--kv-cache <model>=<c>`): the values are the command
+    /// line's own list, a model's read into [`Self::kv_cache`] where its plan is resolved; this says only that the
+    /// option was written, so a command that opens no engine refuses it as it refuses the bare form.
+    pub(crate) kv_cache_named: bool,
+    /// `--state-precision`: `Some(None)` is written `exact`.
+    pub(crate) state: Option<Option<StatePrecision>>,
+    /// `--attention-precision`: `Some(None)` is written `exact`.
+    pub(crate) attention: Option<Option<AttentionPrecision>>,
+    /// `--exchange-precision`: `Some(None)` is written `native`.
+    pub(crate) exchange: Option<Option<ExchangeFormat>>,
+    /// `--attention-accumulate`: `Some(None)` is written `native`.
+    pub(crate) accumulate: Option<Option<AccumulateWidth>>,
+    /// `--drafter-split`: `Some(true)` is written `group`, `Some(false)` `one-card`.
+    pub(crate) drafter_split: Option<bool>,
+    /// `--decode-activation-precision`.
+    pub(crate) decode_activation: Option<DecodeActivationFormat>,
+}
+
+impl Options {
+    /// Whether any of the four options was written.
+    pub(crate) const fn any(&self) -> bool {
+        self.umbrella.is_some()
+            || self.prompt.is_some()
+            || self.decode.is_some()
+            || self.kv_cache.is_some()
+            || self.kv_cache_named
+            || self.state.is_some()
+            || self.attention.is_some()
+            || self.exchange.is_some()
+            || self.accumulate.is_some()
+            || self.drafter_split.is_some()
+            || self.decode_activation.is_some()
+    }
+
+    /// Reads one option's value into this set, refusing a value it does not know and an option
+    /// written twice.
+    pub(crate) fn read(&mut self, option: &str, value: &str) -> Result<(), String> {
+        let twice = || format!("{option} is named once");
+        let unknown = |values: &str| format!("{option} {value} is not one of {values}");
+        match option {
+            "--precision" => {
+                if self.umbrella.is_some() {
+                    return Err(twice());
+                }
+                self.umbrella = Some(match value {
+                    "auto" => Umbrella::Auto,
+                    "exact" => Umbrella::Exact,
+                    "fp8" => Umbrella::Fp8,
+                    _ => return Err(unknown("auto, exact, fp8")),
+                });
+            }
+            "--prompt-precision" => {
+                if self.prompt.is_some() {
+                    return Err(twice());
+                }
+                self.prompt = Some(match value {
+                    "exact" => Prompt::Exact,
+                    "fp8" => Prompt::Fp8,
+                    "q8" => Prompt::Q8,
+                    "w8a8" => Prompt::W8a8,
+                    _ => return Err(unknown("exact, fp8, q8, w8a8")),
+                });
+            }
+            "--decode-precision" => {
+                if self.decode.is_some() {
+                    return Err(twice());
+                }
+                self.decode = Some(match value {
+                    "exact" => Decode::Exact,
+                    "fp8" => Decode::Fp8,
+                    "fp8-exchange" => Decode::Fp8Exchange,
+                    _ => return Err(unknown("exact, fp8, fp8-exchange")),
+                });
+            }
+            "--kv-cache" => {
+                if self.kv_cache.is_some() {
+                    return Err(twice());
+                }
+                if self.kv_cache_named {
+                    return Err(KV_CACHE_ONE_FORM.to_owned());
+                }
+                self.kv_cache = Some(KvCache::of_word(value).ok_or_else(|| unknown("f16, fp8"))?);
+            }
+            "--state-precision" => {
+                if self.state.is_some() {
+                    return Err(twice());
+                }
+                self.state = Some(match value {
+                    "exact" => None,
+                    "f32" => Some(StatePrecision::F32),
+                    "fp16" => Some(StatePrecision::Fp16),
+                    "bf16" => Some(StatePrecision::Bf16),
+                    _ => return Err(unknown("exact, f32, fp16, bf16")),
+                });
+            }
+            "--attention-precision" => {
+                if self.attention.is_some() {
+                    return Err(twice());
+                }
+                self.attention = Some(match value {
+                    "exact" => None,
+                    "f16" => Some(AttentionPrecision::F16),
+                    "f32" => Some(AttentionPrecision::F32),
+                    _ => return Err(unknown("exact, f16, f32")),
+                });
+            }
+            "--drafter-split" => {
+                if self.drafter_split.is_some() {
+                    return Err(twice());
+                }
+                self.drafter_split = Some(match value {
+                    "one-card" => false,
+                    "group" => true,
+                    _ => return Err(unknown("one-card, group")),
+                });
+            }
+            "--attention-accumulate" => {
+                if self.accumulate.is_some() {
+                    return Err(twice());
+                }
+                self.accumulate = Some(match value {
+                    "native" => None,
+                    "f16" => Some(AccumulateWidth::F16),
+                    "f32" => Some(AccumulateWidth::F32),
+                    _ => return Err(unknown("native, f16, f32")),
+                });
+            }
+            "--exchange-precision" => {
+                if self.exchange.is_some() {
+                    return Err(twice());
+                }
+                self.exchange = Some(match value {
+                    "native" => None,
+                    "bf16" => Some(ExchangeFormat::Bf16),
+                    "f32" => Some(ExchangeFormat::F32),
+                    _ => return Err(unknown("native, bf16, f32")),
+                });
+            }
+            "--decode-activation-precision" => {
+                if self.decode_activation.is_some() {
+                    return Err(twice());
+                }
+                self.decode_activation = Some(match value {
+                    "exact" => DecodeActivationFormat::Exact,
+                    "fp8" => DecodeActivationFormat::Fp8,
+                    "q8" => DecodeActivationFormat::Q8,
+                    _ => return Err(unknown("exact, fp8, q8")),
+                });
+            }
+            other => return Err(format!("{other} is not a precision option")),
+        }
+        Ok(())
+    }
+}
+
+/// **Who chose a part.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chooser {
+    /// Its own option, or `--precision exact|fp8`.
+    Option,
+    /// The model's declared default (`--precision auto`, or nothing written).
+    Model,
+    /// The exact path because nothing else applies: the model declares no lossy default, the
+    /// models of one server disagree, the command takes no precision, or the backend computes only
+    /// the exact path.
+    Exact,
+}
+
+impl Chooser {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Option => "option",
+            Self::Model => "model",
+            Self::Exact => "exact-default",
+        }
+    }
+}
+
+/// **The resolved precision of a process**, each part with who chose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Resolved {
+    pub(crate) prompt: (Prompt, Chooser),
+    pub(crate) decode: (Decode, Chooser),
+    pub(crate) kv_cache: (KvCache, Chooser),
+    /// The recurrent state's storage when an option lowered it; `None` is exact.
+    pub(crate) state: Option<StatePrecision>,
+    /// The prompt attention's precision when an option lowered it; `None` is exact.
+    pub(crate) attention: Option<AttentionPrecision>,
+    /// The tensor group exchange's format when an option named one; `None` is the backend's own.
+    pub(crate) exchange: Option<ExchangeFormat>,
+    /// The attention products' accumulation width when an option named one; `None` is the backend's own.
+    pub(crate) accumulate: Option<AccumulateWidth>,
+    /// Where a tensor group's drafter computes when an option named it (`--drafter-split`): `Some(true)` split over the
+    /// group's cards, `Some(false)` on its one card; `None` is the backend's own (AMD: the split where it applies).
+    pub(crate) drafter_split: Option<bool>,
+    /// A step or verify pass's MXFP4 products' activations when an option named them; `None` is the backend's own.
+    pub(crate) decode_activation: Option<DecodeActivationFormat>,
+}
+
+impl Resolved {
+    /// The exact path, chosen by nobody.
+    pub(crate) const EXACT: Self = Self {
+        prompt: (Prompt::Exact, Chooser::Exact),
+        decode: (Decode::Exact, Chooser::Exact),
+        kv_cache: (KvCache::F16, Chooser::Exact),
+        state: None,
+        attention: None,
+        exchange: None,
+        accumulate: None,
+        drafter_split: None,
+        decode_activation: None,
+    };
+
+    /// Whether the state is asked for in a sixteen-bit float (`f32` is the opt-out, not a lowering).
+    pub(crate) const fn state_lowered(&self) -> bool {
+        matches!(
+            self.state,
+            Some(StatePrecision::Fp16 | StatePrecision::Bf16)
+        )
+    }
+
+    /// Whether any part answers differently from the exact path.
+    pub(crate) fn is_lossy(&self) -> bool {
+        self.prompt.0 != Prompt::Exact
+            || self.decode.0 != Decode::Exact
+            || self.kv_cache.0 != KvCache::F16
+            || self.state_lowered()
+            || self.attention == Some(AttentionPrecision::F16)
+            || self.exchange == Some(ExchangeFormat::Bf16)
+            || self.accumulate == Some(AccumulateWidth::F16)
+            || self.narrows_decode_activations()
+    }
+
+    /// Whether an operator's `--decode-activation-precision` names a product that is not the exact one.
+    const fn narrows_decode_activations(&self) -> bool {
+        matches!(
+            self.decode_activation,
+            Some(DecodeActivationFormat::Fp8 | DecodeActivationFormat::Q8)
+        )
+    }
+
+    /// The umbrella word the three parts amount to: `exact`, `fp8` for exactly what
+    /// `--precision fp8` names (FP8 prompt products, the FP8 decode head, the FP8 cache), `mixed`
+    /// for anything else.
+    pub(crate) fn summary(&self) -> &'static str {
+        if !self.is_lossy() {
+            "exact"
+        } else if self.prompt.0 == Prompt::Fp8
+            && self.decode.0 == Decode::Fp8
+            && self.kv_cache.0 == KvCache::Fp8
+            && !self.state_lowered()
+            && !self.narrows_decode_activations()
+        {
+            "fp8"
+        } else if self.prompt.0 == Prompt::Exact
+            && self.decode.0 == Decode::Exact
+            && self.kv_cache.0 == KvCache::Fp8
+            && !self.state_lowered()
+            && self.attention != Some(AttentionPrecision::F16)
+            && self.exchange != Some(ExchangeFormat::Bf16)
+            && self.accumulate != Some(AccumulateWidth::F16)
+            && !self.narrows_decode_activations()
+        {
+            // the FP8 cache alone: what `--precision fp8` names on a backend whose FP8 is the cache
+            "fp8-cache"
+        } else {
+            "mixed"
+        }
+    }
+}
+
+use tenta_serving::plugin::{PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_MXFP4 as MXFP4};
+
+use tenta_serving::plugin::PLAN_Q8_BLOCKS as Q8_BLOCKS;
+
+use tenta_serving::plugin::PLAN_INT8 as INT8;
+
+/// `f32` as a plan format: fixed code 0 (the exact product of the CPU encoders).
+const F32_ACTIVATION: u32 = 0;
+
+/// The plan's requirement word for a part `chooser` chose: an option's is required, the model's
+/// default and the exact path nobody chose are preferred.
+const fn requirement(chooser: Chooser) -> u32 {
+    match chooser {
+        Chooser::Option => Role::REQUIRED,
+        Chooser::Model | Chooser::Exact => Role::PREFERRED,
+    }
+}
+
+/// **The compute-precision plan of every model this process loads** (ABI 22, ADR-0050): each part
+/// as its roles, in increasing role order, and the prompt pass of `pass` rows. An option's part is
+/// required and the model's default preferred; the attention operands follow the prompt products
+/// (one mode on AMD) and the E4M3 exchange — a tensor-parallel group's — is preferred, so one card's
+/// level-one answer is not a refusal; an operator's `--exchange-precision` is required.
+/// The requirement of the attention entries: required for an operator's half precision and for the `f32` an operator's
+/// `exact` asks the encoders for, else preferred.
+fn attention_requirement(resolved: &Resolved, exact_f32: bool) -> u32 {
+    if resolved.attention.is_some() || exact_f32 {
+        Role::REQUIRED
+    } else {
+        Role::PREFERRED
+    }
+}
+
+/// The attention entries' encoding: half precision when the operator asked, else the prompt's.
+fn attention_encoding(resolved: &Resolved, prompt: u32, exact_f32: bool) -> u32 {
+    if exact_f32 {
+        0
+    } else if let Some(attention) = resolved.attention {
+        match attention {
+            AttentionPrecision::F16 => FP16,
+            AttentionPrecision::F32 => 0,
+        }
+    } else if prompt == Q8_BLOCKS || prompt == INT8 {
+        // the attention's products are not the activations of the weights' integer dot products
+        Role::NATIVE
+    } else {
+        prompt
+    }
+}
+
+/// **The decode-activation entry of a decoder whose backend decodes in the integer product by default, for a plan
+/// that names none** (the CPU on a target whose row of `backend::INTEGER_DECODE_BY_TARGET` is on; owner decision
+/// of 2026-11-25, ADR-0050 amendment of 2026-11-26): a decode token's products and the vocabulary head read `Q8`
+/// activation blocks against the weights' own codes, as the prompt's do since 2026-11-06. The caller asks it for a
+/// model that decodes (never for an encoder, whose one product a decode entry would choose) and inserts the answer in
+/// role order.
+///
+/// - The entry is **preferred**: a model whose decode the backend computes in the exact product only (Whisper) answers
+///   it native, not computed, and starts.
+/// - `--decode-precision exact` (or `--precision exact`) is the way back: no entry, and a decoder whose decode is a mode
+///   of its own answers an unnamed role in the exact product.
+/// - An operator's exact prompt with nothing written about the decode writes no entry either: the decode is exact with
+///   it, and a decoder with one product for a whole program is never asked two.
+/// - A plan that already names the role (an operator's `--decode-activation-precision`) is left as it is.
+#[must_use]
+pub(crate) fn integer_decode_entry(resolved: &Resolved, plan: &[Role]) -> Option<Role> {
+    let of = |id: u32| plan.iter().find(|entry| entry.role == id);
+    let exact_prompt = of(role::PROMPT_ACTIVATION).is_some_and(|entry| {
+        entry.encoding == F32_ACTIVATION && entry.requirement == Role::REQUIRED
+    });
+    if of(role::DECODE_ACTIVATION).is_some()
+        || resolved.decode == (Decode::Exact, Chooser::Option)
+        || exact_prompt
+    {
+        return None;
+    }
+    Some(Role::request(
+        role::DECODE_ACTIVATION,
+        Role::PREFERRED,
+        Q8_BLOCKS,
+        [0; 4],
+    ))
+}
+
+/// **The `decode_activation=` word of a run's precision line**: an operator's `--decode-activation-precision`, else what
+/// the plan asks of the backend ([`integer_decode_entry`]), else `native`.
+#[must_use]
+pub(crate) fn decode_activation_word(resolved: &Resolved, plan: &[Role]) -> &'static str {
+    let asked = plan
+        .iter()
+        .find(|entry| entry.role == role::DECODE_ACTIVATION)
+        .map(|entry| entry.encoding);
+    match (resolved.decode_activation, asked) {
+        (Some(DecodeActivationFormat::Exact), _) => "exact/option",
+        (Some(DecodeActivationFormat::Fp8), _) => "fp8/option",
+        (Some(DecodeActivationFormat::Q8), _) => "q8/option",
+        (None, Some(_)) => "q8/backend-default",
+        (None, None) => "native",
+    }
+}
+
+#[must_use]
+pub(crate) fn plan_of(
+    resolved: &Resolved,
+    pass: usize,
+    exact_is_f32: bool,
+    exact_attention_f32: bool,
+) -> Vec<Role> {
+    let prompt = if resolved.prompt.0 == Prompt::Fp8 {
+        FP8_E4M3
+    } else if resolved.prompt.0 == Prompt::Q8 {
+        Q8_BLOCKS
+    } else if resolved.prompt.0 == Prompt::W8a8 {
+        INT8
+    } else if exact_is_f32 && resolved.prompt.1 == Chooser::Option {
+        // an operator's `exact` on a backend whose native products are not the exact ones (the CPU encoders): `f32` activations
+        F32_ACTIVATION
+    } else {
+        Role::NATIVE
+    };
+    let head = if resolved.decode.0 == Decode::Exact {
+        Role::NATIVE
+    } else {
+        MXFP4
+    };
+    let cache = match resolved.kv_cache.0 {
+        KvCache::F16 => FP16,
+        KvCache::Fp8 => FP8_E4M3,
+    };
+    let mut plan = vec![Role::request(
+        role::PROMPT_ACTIVATION,
+        requirement(resolved.prompt.1),
+        prompt,
+        [0; 4],
+    )];
+    if let Some(decode_activation) = resolved.decode_activation {
+        // an operator's option: required, one scale a token (`parameters[0]` zero)
+        plan.push(Role::request(
+            role::DECODE_ACTIVATION,
+            Role::REQUIRED,
+            match decode_activation {
+                DecodeActivationFormat::Exact => Role::NATIVE,
+                DecodeActivationFormat::Fp8 => FP8_E4M3,
+                DecodeActivationFormat::Q8 => Q8_BLOCKS,
+            },
+            [0; 4],
+        ));
+    }
+    plan.extend([
+        Role::request(
+            role::VOCABULARY_HEAD,
+            requirement(resolved.decode.1),
+            head,
+            [0; 4],
+        ),
+        // an operator's half-precision attention is required (the two products are one mode); otherwise the prompt's format
+        Role::request(
+            role::ATTENTION_QK,
+            attention_requirement(resolved, exact_attention_f32),
+            attention_encoding(resolved, prompt, exact_attention_f32),
+            [0; 4],
+        ),
+        Role::request(
+            role::ATTENTION_PV,
+            attention_requirement(resolved, exact_attention_f32),
+            attention_encoding(resolved, prompt, exact_attention_f32),
+            [0; 4],
+        ),
+        Role::request(
+            role::KV_CACHE_KEY,
+            requirement(resolved.kv_cache.1),
+            cache,
+            [0; 4],
+        ),
+        Role::request(
+            role::KV_CACHE_VALUE,
+            requirement(resolved.kv_cache.1),
+            cache,
+            [0; 4],
+        ),
+    ]);
+    if let Some(state) = resolved.state {
+        // an operator's option: required, in the role order (after the cache, before the exchange)
+        plan.push(Role::request(
+            role::RECURRENT_STATE,
+            Role::REQUIRED,
+            match state {
+                StatePrecision::F32 => 0,
+                StatePrecision::Fp16 => FP16,
+                StatePrecision::Bf16 => 1,
+            },
+            [0; 4],
+        ));
+    }
+    if let Some(exchange) = resolved.exchange {
+        plan.push(Role::request(
+            role::TENSOR_PARALLEL_EXCHANGE,
+            Role::REQUIRED,
+            match exchange {
+                ExchangeFormat::Bf16 => 1,
+                ExchangeFormat::F32 => 0,
+            },
+            [0; 4],
+        ));
+    }
+    if resolved.decode.0 == Decode::Fp8Exchange {
+        plan.push(Role::request(
+            role::TENSOR_PARALLEL_EXCHANGE,
+            Role::PREFERRED,
+            FP8_E4M3,
+            [
+                role::EXCHANGE_VERIFY_PARTIALS,
+                0,
+                role::E4M3_BLOCK16_FEATURES,
+                0,
+            ],
+        ));
+    }
+    plan.push(Role::request(
+        role::PROMPT_PASS,
+        Role::PREFERRED,
+        Role::NATIVE,
+        [pass as u64, 0, 0, 0],
+    ));
+    if let Some(accumulate) = resolved.accumulate {
+        plan.push(Role::request(
+            role::ATTENTION_ACCUMULATE,
+            Role::REQUIRED,
+            match accumulate {
+                AccumulateWidth::F16 => FP16,
+                AccumulateWidth::F32 => 0,
+            },
+            [0; 4],
+        ));
+    }
+    // **Where a tensor group's drafter computes** (TF-P02-104 S4): preferred, since the split is decided where the
+    // drafter attaches and a group or drafter it does not fit keeps the drafter on its card, saying why
+    if let Some(split) = resolved.drafter_split {
+        plan.push(Role::request(
+            role::DRAFTER_SPLIT,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [u64::from(split), 0, 0, 0],
+        ));
+    }
+    plan
+}
+
+/// The most requests the server speculates for in one round, which the `verify-lanes` role asks a backend to hold a
+/// verification copy of the recurrent state for (the 4090's measurement: a gain of at most 1.9 % at 8 clients and
+/// 0.8 % at 16 with every request copying, `evidence/TF-P02-104/README.md`).
+pub(crate) const SPECULATING_REQUESTS: u64 = 8;
+
+/// **The `verify-lanes` request** (ADR-0050 amendment of 2026-10-28): how many seats the host will have a multi-token
+/// run pending at once. Zero when speculation is off (the backend allocates no lane and refuses `verify_rows` by
+/// name), else [`SPECULATING_REQUESTS`] (a backend holds fewer when it has fewer seats). Preferred: a backend that
+/// does not know the role answers it unknown and prices nothing for it.
+#[must_use]
+pub(crate) fn verify_lanes_request(speculation: bool) -> Role {
+    Role::request(
+        role::VERIFY_LANES,
+        Role::PREFERRED,
+        Role::NATIVE,
+        [if speculation { SPECULATING_REQUESTS } else { 0 }, 0, 0, 0],
+    )
+}
+
+/// **The plan of a drafter's load** (ABI 22): only its prompt pass, the target's, which the
+/// drafter's captures are cut for.
+#[must_use]
+pub(crate) fn drafter_plan_of(pass: usize) -> Vec<Role> {
+    let mut plan = vec![Role::request(
+        role::PROMPT_PASS,
+        Role::PREFERRED,
+        Role::NATIVE,
+        [pass as u64, 0, 0, 0],
+    )];
+    // a drafter cut under its target's one budget names the same accounting
+    if drafter_budget().is_some() {
+        plan.push(Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        ));
+    }
+    plan
+}
+
+/// **Whether a backend that offers no plan group can serve `plan`**: it computes the native path
+/// only, so every required entry must be native (or FP16, the native cache); a preferred lossy entry
+/// is served natively.
+///
+/// # Errors
+///
+/// The first required lossy entry, named.
+pub(crate) fn native_only(plan: &[Role]) -> Result<(), String> {
+    match plan.iter().find(|entry| {
+        entry.requirement == Role::REQUIRED && !matches!(entry.encoding, Role::NATIVE | FP16)
+    }) {
+        Some(entry) => Err(format!(
+            "the plan requires {} in encoding {}, and this backend computes each model's own \
+             arithmetic only (it offers no compute-precision group)",
+            role::name(entry.role).unwrap_or("an unknown role"),
+            entry.encoding
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The reason word of a plan answer.
+fn reason_word(reason: u32) -> String {
+    Role::reason_name(reason).map_or_else(|| format!("reason-{reason}"), str::to_owned)
+}
+
+/// The encoding word of a plan answer: the codes a plan names today by name, the rest by number.
+fn encoding_word(encoding: u32) -> String {
+    match encoding {
+        Role::NATIVE => "native".to_owned(),
+        0 => "f32".to_owned(),
+        9 => "q8-blocks".to_owned(),
+        INT8 => "int8".to_owned(),
+        1 => "bf16".to_owned(),
+        FP16 => "fp16".to_owned(),
+        FP8_E4M3 => "fp8-e4m3".to_owned(),
+        74 => "fp8-e5m2".to_owned(),
+        84 => "int4".to_owned(),
+        92 => "nvfp4".to_owned(),
+        MXFP4 => "mxfp4".to_owned(),
+        other => format!("code-{other}"),
+    }
+}
+
+/// **One plan answer, as the run's line prints it**: `role=encoding[:parameters]/reason` a role, the parameters up to the
+/// last nonzero one joined by commas (`pool-accounting=native:1,6442450944/honoured`: a model's account cap, ABI 52,
+/// AMD's ask of 2026-11-17), none where every one is zero.
+#[must_use]
+pub(crate) fn plan_fields(answer: &[Role]) -> String {
+    answer
+        .iter()
+        .map(|entry| {
+            let name = role::name(entry.role)
+                .map_or_else(|| format!("role-{}", entry.role), str::to_owned);
+            let written = entry
+                .parameters
+                .iter()
+                .rposition(|parameter| *parameter != 0)
+                .map_or(0, |last| last + 1);
+            let parameter = if written == 0 {
+                String::new()
+            } else {
+                format!(
+                    ":{}",
+                    entry.parameters[..written]
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            };
+            format!(
+                "{name}={}{parameter}/{}",
+                encoding_word(entry.encoding),
+                reason_word(entry.reason)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The graph models whose detections and text held against the exact `f32` convolutions with `f16` operand pairs (the accuracy
+/// guard of `evidence/TF-P02-104/graph-conv-tensor-core-sm86-20261104.md`): these run their convolutions on the matrix unit where
+/// nothing is written. Every other graph model (a voice, a file not measured) keeps the exact kernels.
+const SIXTEEN_BIT_CONV_GRAPHS: &[&str] = &["yolox", "ppocr-v5-detection"];
+
+/// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, as the
+/// two activation roles. An operator's `--precision exact` requires `f32`; otherwise the model's own default is preferred:
+/// half precision for a graph in [`SIXTEEN_BIT_CONV_GRAPHS`], `f32` for any other. The backend's answer names what ran.
+pub(crate) fn graph_plan(model: &str, options: &Options) -> Vec<Role> {
+    let (requirement, encoding) = if options.umbrella == Some(Umbrella::Exact) {
+        (Role::REQUIRED, F32_ACTIVATION)
+    } else if SIXTEEN_BIT_CONV_GRAPHS.contains(&model) {
+        (Role::PREFERRED, FP16)
+    } else {
+        (Role::PREFERRED, F32_ACTIVATION)
+    };
+    [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+        .into_iter()
+        .map(|which| Role::request(which, requirement, encoding, [0; 4]))
+        .collect()
+}
+
+/// Whether a graph load under `realization` is sent a compute-precision plan: only the NVIDIA backend reads one (the other backends
+/// compute their one path), so a graph on any other backend keeps the configuration pin it always had.
+pub(crate) fn sends_graph_plan(realization: &str) -> bool {
+    realization == tenta_serving::graph::NVIDIA_REALIZATION_ID
+}
+
+/// The grid a shared prefix may end on that the backend declared in its effective plan's
+/// prompt-pass entry (`parameters[1]`, ADR-0052 amendment); zero when it declared none.
+static REUSE_GRID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Keeps the declared reuse grid of the last load, or zero.
+pub(crate) fn keep_reuse_grid(plan: Option<&[Role]>) {
+    let grid = plan
+        .and_then(|plan| plan.iter().find(|entry| entry.role == role::PROMPT_PASS))
+        .map_or(0, |entry| entry.parameters[1] as usize);
+    REUSE_GRID.store(grid, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The grid [`keep_reuse_grid`] kept.
+pub(crate) fn declared_reuse_grid() -> usize {
+    REUSE_GRID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// **What the engines compute, as the backend's effective plan says** (ABI 22
+/// `get_precision_plan`): the S21 words of each part, with the reason a part differs from what was
+/// asked.
+#[must_use]
+pub(crate) fn effective_of(plan: &[Role]) -> Effective {
+    let of = |id: u32| plan.iter().find(|entry| entry.role == id);
+    let reason = |entry: Option<&Role>| {
+        entry
+            .filter(|entry| !entry.honoured())
+            .map(|entry| reason_word_static(entry.reason))
+    };
+    let prompt_entry = of(role::PROMPT_ACTIVATION);
+    let prompt = if prompt_entry.is_some_and(|entry| entry.encoding == FP8_E4M3) {
+        "fp8"
+    } else if prompt_entry.is_some_and(|entry| entry.encoding == Q8_BLOCKS) {
+        // the CPU decoders' integer products (activations quantised to Q8 blocks): not the exact path, and the line says so
+        "q8"
+    } else if prompt_entry.is_some_and(|entry| entry.encoding == INT8) {
+        // the Apple GPU's W8A8 prompt product (activations quantised to int8 under a scale a token)
+        "w8a8"
+    } else {
+        "exact"
+    };
+    let head = of(role::VOCABULARY_HEAD);
+    let exchange = of(role::TENSOR_PARALLEL_EXCHANGE);
+    let decode = match (
+        head.is_some_and(|entry| entry.encoding == MXFP4),
+        exchange.is_some_and(|entry| entry.encoding == FP8_E4M3),
+    ) {
+        (true, true) => "fp8-exchange",
+        (true, false) => "fp8",
+        _ => "exact",
+    };
+    let kv_cache = if of(role::KV_CACHE_KEY).is_some_and(|entry| entry.encoding == FP8_E4M3) {
+        "fp8"
+    } else {
+        "f16"
+    };
+    Effective {
+        prompt: (prompt, reason(prompt_entry)),
+        decode: (decode, reason(head)),
+        kv_cache,
+        exchange: "none",
+        chunk: of(role::PROMPT_PASS).map_or(0, |entry| entry.parameters[0] as usize),
+        decode_activation: match of(role::DECODE_ACTIVATION).map(|entry| entry.encoding) {
+            Some(FP8_E4M3) => "fp8",
+            // the CPU decoders' integer product for a decode token and the head: not the exact path, and the line says so
+            Some(Q8_BLOCKS) => "q8",
+            _ => "exact",
+        },
+    }
+}
+
+/// **What a sealed model's plan says for the mixed-round decision** (TF-P02-128, review M2): whether every compute part
+/// the effective plan names is exact (the prompt pass's activations, the decode head and the exchange: no FP8 or W4A8
+/// prompt products, no lossy FP8 head, no compressed exchange), and the key/value cache encoding (`"f16"` or
+/// `"fp8"`). A backend's mixed-round proof holds for the exact compute plan and the cache encodings it names; a backend
+/// that offers no plan computes the native path (exact, f16). A prompt chunk's row reads the exact head (ADR-0058 §2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ServedMixedPlan {
+    pub(crate) exact_compute: bool,
+    pub(crate) kv_cache: &'static str,
+}
+
+#[must_use]
+pub(crate) fn served_mixed_plan(plan: Option<&[Role]>) -> ServedMixedPlan {
+    plan.map_or(
+        ServedMixedPlan {
+            exact_compute: true,
+            kv_cache: "f16",
+        },
+        |plan| {
+            let effective = effective_of(plan);
+            ServedMixedPlan {
+                exact_compute: effective.prompt.0 == "exact"
+                    && effective.decode.0 == "exact"
+                    && effective.decode_activation != "q8",
+                kv_cache: effective.kv_cache,
+            }
+        },
+    )
+}
+
+/// **The widest verify pass a sealed model's serving shapes** (`batch-invariance-20261023`,
+/// fix 1): [`tenta_serving::execute::COMPRESSED_EXCHANGE_PASS_ROWS`] for a model whose tensor group
+/// exchanges its partials in E4M3 (`--decode-precision fp8-exchange`), as its composition (ABI 24)
+/// answers after the load, and zero — the serving default — for every other model.
+pub(crate) fn widest_verify_pass(
+    session: &crate::plugin_session::PluginSession,
+) -> std::io::Result<usize> {
+    Ok(session
+        .composition()?
+        .filter(compresses_exchange)
+        .map_or(0, |_| tenta_serving::execute::COMPRESSED_EXCHANGE_PASS_ROWS))
+}
+
+/// Whether a composition is a tensor group whose exchange is compressed.
+pub(crate) fn compresses_exchange(
+    composition: &tenta_serving::plugin::TensorCompositionRepr,
+) -> bool {
+    composition.ranks > 1
+        && composition.exchange_encoding
+            == tenta_serving::plugin::TensorCompositionRepr::ENCODING_E4M3
+}
+
+/// **Whether this process's load plan asks a tensor group to compress its exchange**, before any
+/// load: the slot count a server derives is held to the compressed exchange's width then
+/// ([`tenta_serving::execute::COMPRESSED_EXCHANGE_PASS_ROWS`]), so no batched step is wider than
+/// the exchange compresses either.
+pub(crate) fn plan_compresses_exchange() -> bool {
+    load_plan().is_some_and(|plan| {
+        plan.iter()
+            .any(|entry| entry.role == role::TENSOR_PARALLEL_EXCHANGE && entry.encoding == FP8_E4M3)
+    })
+}
+
+/// **Whether this process's load plan asks for the lossy decode head** (`--decode-precision fp8`, the W4A4
+/// MXFP4 model's declared `auto`): its verify passes read an MXFP4 copy of the head, which an AMD drafter's
+/// attach builds ([`crate::backend::drafter_attach_bytes`]). No plan (a test) asks for none.
+pub(crate) fn plan_lossy_head() -> bool {
+    load_plan().is_some_and(|plan| {
+        plan.iter()
+            .any(|entry| entry.role == role::VOCABULARY_HEAD && entry.encoding == MXFP4)
+    })
+}
+
+/// [`reason_word`] for the reasons version 1 names, as a static word.
+fn reason_word_static(reason: u32) -> &'static str {
+    Role::reason_name(reason).unwrap_or("unnamed-reason")
+}
+
+/// **Refuses a required entry the backend's effective plan did not honour** (ADR-0050 rule 4): a
+/// run that asked for one thing must not serve another. A developer variable's outcome is the
+/// variable's (`DEVELOPER_OVERRIDE`), never a refusal; a preferred part may fall back, and the line
+/// says why.
+///
+/// # Errors
+///
+/// The role, what ran instead and why.
+pub(crate) fn plan_honoured(effective: &[Role]) -> Result<(), String> {
+    match effective
+        .iter()
+        .find(|entry| entry.requirement == Role::REQUIRED && !entry.honoured())
+    {
+        Some(entry) => Err(format!(
+            "the plan requires {}, and the backend computes it {} ({}); nothing is served. \
+             Choose the exact part for it, or --precision auto to let the model fall back",
+            role::name(entry.role).unwrap_or("an unknown role"),
+            encoding_word(entry.encoding),
+            reason_word(entry.reason)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// **What a load was offered of the two key/value stores below its device, and what its backend's pool took** (ADR-0069
+/// amendment of 2026-11-25, decision 6: a grant is an offer, the echo is the take). Read off the plan the load was sent
+/// and the backend's effective plan after it: a store the pool took is echoed with its bytes (`kv-host-store` and
+/// `kv-disk-store`, `parameters[0]`), one it cut nothing from is absent or echoed zero (a pool whose engine streams
+/// nothing for this model, a grant under one extent or one slot). A host store
+/// one load was offered whole and took less of is given back to the RAM plan
+/// (`memory_ceiling::hold_kv_host_store_to`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoresTaken {
+    pub(crate) host_asked: u64,
+    pub(crate) host_taken: u64,
+    pub(crate) disk_asked: u64,
+    pub(crate) disk_taken: u64,
+}
+
+impl StoresTaken {
+    /// The two stores of the plan `asked` of a load and of its backend's `effective` answer.
+    pub(crate) fn of(asked: &[Role], effective: &[Role]) -> Self {
+        let bytes = |plan: &[Role], role: u32| {
+            plan.iter()
+                .find(|entry| entry.role == role)
+                .map_or(0, |entry| entry.parameters[0])
+        };
+        Self {
+            host_asked: bytes(asked, role::KV_HOST_STORE),
+            host_taken: bytes(effective, role::KV_HOST_STORE),
+            disk_asked: bytes(asked, role::KV_DISK_STORE),
+            disk_taken: bytes(effective, role::KV_DISK_STORE),
+        }
+    }
+
+    /// Whether the load was offered either store (its line is printed then).
+    pub(crate) const fn offered(&self) -> bool {
+        self.host_asked > 0 || self.disk_asked > 0
+    }
+
+    /// The line's fields: `host_asked= host_taken= disk_asked= disk_taken=`, in bytes.
+    pub(crate) fn fields(&self) -> String {
+        format!(
+            "host_asked={} host_taken={} disk_asked={} disk_taken={}",
+            self.host_asked, self.host_taken, self.disk_asked, self.disk_taken
+        )
+    }
+
+    /// **Refuses a written disk tier the pool took nothing of**: the role is written only under `--nvme` (no byte goes
+    /// to disk unless it is written), so a start that would serve without it serves something the operator did not
+    /// ask for. A host store offered and not taken is no refusal: it is the default's offer, and its line says so.
+    ///
+    /// # Errors
+    ///
+    /// The bytes written and that none were taken.
+    pub(crate) fn written_tier_taken(&self) -> Result<(), String> {
+        if self.disk_asked > 0 && self.disk_taken == 0 {
+            return Err(format!(
+                "--nvme names a key/value disk tier of {} bytes and this model's pool took none of it (its engine \
+                 streams no key/value below the device for this model, or the store it would lie below holds no \
+                 slot); nothing is served. Serve without the key/value disk tier, or give the tier's store room (--ram, a larger --nvme)",
+                self.disk_asked
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Resolved {
+    /// What the operator's options say of the tensor group's exchange: `native` (the backend's own, named after the load
+    /// by `effective_exchange`), `bf16`, `f32` or the compressed `e4m3-block16` of `--decode-precision fp8-exchange`.
+    pub(crate) const fn exchange_word(&self) -> &'static str {
+        match (self.exchange, self.decode.0) {
+            (Some(ExchangeFormat::Bf16), _) => "bf16",
+            (Some(ExchangeFormat::F32), _) => "f32",
+            (None, Decode::Fp8Exchange) => "e4m3-block16",
+            (None, _) => "native",
+        }
+    }
+}
+
+impl Prompt {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Fp8 => "fp8",
+            Self::Q8 => "q8",
+            Self::W8a8 => "w8a8",
+        }
+    }
+}
+
+impl Decode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Fp8 => "fp8",
+            Self::Fp8Exchange => "fp8-exchange",
+        }
+    }
+}
+
+impl KvCache {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Fp8 => "fp8",
+        }
+    }
+}
+
+/// **The parts a model's declared default precision chooses**, each chosen by the model.
+fn declared_of(lineage: &PrecisionLineage) -> Resolved {
+    Resolved {
+        prompt: (
+            if lineage.prompt_fp8 {
+                Prompt::Fp8
+            } else {
+                Prompt::Exact
+            },
+            Chooser::Model,
+        ),
+        decode: (
+            match lineage.decode_level {
+                0 => Decode::Exact,
+                1 => Decode::Fp8,
+                _ => Decode::Fp8Exchange,
+            },
+            Chooser::Model,
+        ),
+        kv_cache: (
+            if lineage.cache_fp8 {
+                KvCache::Fp8
+            } else {
+                KvCache::F16
+            },
+            Chooser::Model,
+        ),
+        state: None,
+        attention: None,
+        exchange: None,
+        accumulate: None,
+        drafter_split: None,
+        decode_activation: None,
+    }
+}
+
+/// **The model-derived default of a set of models**: the one every model declares, the exact path
+/// when they all declare it or two disagree. The second answer says whether they disagreed: two
+/// declarations that resolve to the same parts agree, whatever their profiles say.
+fn model_default(models: &[FrozenModelProfile]) -> (Option<Resolved>, bool) {
+    let parts = |resolved: &Resolved| (resolved.prompt.0, resolved.decode.0, resolved.kv_cache.0);
+    let declared = |profile: &FrozenModelProfile| {
+        profile
+            .default_precision()
+            .map(declared_of)
+            .filter(Resolved::is_lossy)
+    };
+    let mut answers = models.iter().map(declared);
+    let Some(first) = answers.next() else {
+        return (None, false);
+    };
+    let exact = parts(&Resolved::EXACT);
+    let key = |answer: &Option<Resolved>| answer.as_ref().map_or(exact, parts);
+    if answers.all(|other| key(&other) == key(&first)) {
+        (first, false)
+    } else {
+        (None, true)
+    }
+}
+
+/// **Resolves the options against the models a process serves.**
+///
+/// `takes_precision` is false for every command but `serve` and `run` (and for a backend that
+/// computes only the exact path): those resolve to the exact path, and an option written for them
+/// is refused rather than ignored. A lossy prompt or decode part asked for a model whose products
+/// do not read MXFP4 activations is refused too: there is nothing for it to narrow, and answering a
+/// request for FP8 with the exact path would be a run that asked for one thing and got another.
+/// `cache_alone` is true for a backend whose FP8 is the key/value cache alone: `--precision fp8` names that cache,
+/// a model's declared default does not apply, and an FP8 prompt or decode part is refused by name.
+///
+/// # Errors
+///
+/// An option the command does not take, an FP8 part for a model that has no MXFP4 products, or an FP8 prompt or decode part on
+/// a `cache_alone` backend.
+pub(crate) fn resolve(
+    options: &Options,
+    models: &[FrozenModelProfile],
+    takes_precision: bool,
+    cache_alone: bool,
+) -> Result<Resolved, String> {
+    if !takes_precision {
+        // the recurrent state's storage is the one option a backend that computes the exact path only may take
+        // (it answers the plan: a backend that offers no plan group refuses a lowered state by name)
+        let others = Options {
+            state: None,
+            attention: None,
+            exchange: None,
+            accumulate: None,
+            drafter_split: None,
+            decode_activation: None,
+            ..*options
+        };
+        if others.any() {
+            return Err(
+                "--precision, --prompt-precision, --decode-precision and --kv-cache are options of \
+                 `tenta serve` and `tenta run` on the amd, apple-gpu, cpu and nvidia backends"
+                    .to_owned(),
+            );
+        }
+        let mut resolved = Resolved::EXACT;
+        if let Some(state) = options.state {
+            resolved.state = state;
+        }
+        if let Some(attention) = options.attention {
+            resolved.attention = attention;
+        }
+        if let Some(exchange) = options.exchange {
+            resolved.exchange = exchange;
+        }
+        if let Some(accumulate) = options.accumulate {
+            resolved.accumulate = accumulate;
+        }
+        if options.drafter_split.is_some() {
+            resolved.drafter_split = options.drafter_split;
+        }
+        // **The decode passes' activations are an instrument's too** (TF-P02-104): `tenta agreement` holds the option's
+        // tokens to the native path's, the one part changed; a backend that offers no such row refuses the required entry
+        resolved.decode_activation = options.decode_activation;
+        if resolved.decode_activation == Some(DecodeActivationFormat::Fp8)
+            && let Some(model) = models
+                .iter()
+                .find(|model| model.activation_format() != ActivationFormat::Mxfp4Block32)
+        {
+            return Err(format!(
+                "--decode-activation-precision fp8 narrows the MXFP4 products of a W4A4 model, and {model:?} has none"
+            ));
+        }
+        return Ok(resolved);
+    }
+    // a backend whose FP8 is the cache alone answers the exact path where nothing is written, whatever a model declares
+    let declared = if cache_alone {
+        None
+    } else {
+        model_default(models).0
+    };
+    let mut resolved = match options.umbrella {
+        Some(Umbrella::Exact) => Resolved {
+            prompt: (Prompt::Exact, Chooser::Option),
+            decode: (Decode::Exact, Chooser::Option),
+            kv_cache: (KvCache::F16, Chooser::Option),
+            state: None,
+            attention: None,
+            exchange: None,
+            accumulate: None,
+            drafter_split: None,
+            decode_activation: None,
+        },
+        // **`fp8` is the measured default's three parts** (owner, 2026-10-19): the FP8 prompt
+        // products, the FP8 decode head and the FP8 cache. `--kv-cache f16` takes the cache back
+        // (also measured); the E4M3 exchange (`--decode-precision fp8-exchange`) is its own option.
+        Some(Umbrella::Fp8) if cache_alone => Resolved {
+            prompt: (Prompt::Exact, Chooser::Option),
+            decode: (Decode::Exact, Chooser::Option),
+            kv_cache: (KvCache::Fp8, Chooser::Option),
+            state: None,
+            attention: None,
+            exchange: None,
+            accumulate: None,
+            drafter_split: None,
+            decode_activation: None,
+        },
+        Some(Umbrella::Fp8) => Resolved {
+            prompt: (Prompt::Fp8, Chooser::Option),
+            decode: (Decode::Fp8, Chooser::Option),
+            kv_cache: (KvCache::Fp8, Chooser::Option),
+            state: None,
+            attention: None,
+            exchange: None,
+            accumulate: None,
+            drafter_split: None,
+            decode_activation: None,
+        },
+        Some(Umbrella::Auto) | None => declared.unwrap_or(Resolved::EXACT),
+    };
+    if let Some(prompt) = options.prompt {
+        resolved.prompt = (prompt, Chooser::Option);
+    }
+    if let Some(decode) = options.decode {
+        resolved.decode = (decode, Chooser::Option);
+    }
+    if let Some(kv_cache) = options.kv_cache {
+        resolved.kv_cache = (kv_cache, Chooser::Option);
+    }
+    if let Some(state) = options.state {
+        resolved.state = state;
+    }
+    if let Some(attention) = options.attention {
+        resolved.attention = attention;
+    }
+    if let Some(exchange) = options.exchange {
+        resolved.exchange = exchange;
+    }
+    if let Some(accumulate) = options.accumulate {
+        resolved.accumulate = accumulate;
+    }
+    if options.drafter_split.is_some() {
+        resolved.drafter_split = options.drafter_split;
+    }
+    resolved.decode_activation = options.decode_activation;
+    if resolved.exchange.is_some() && resolved.decode.0 == Decode::Fp8Exchange {
+        return Err(
+            "--exchange-precision and --decode-precision fp8-exchange both name the exchange's format; \
+             write one of them"
+                .to_owned(),
+        );
+    }
+    if cache_alone && (resolved.prompt.0 != Prompt::Exact || resolved.decode.0 != Decode::Exact) {
+        return Err("this backend computes the FP8 (E4M3) key/value cache alone: \
+             --prompt-precision and --decode-precision fp8 are options of the amd and apple-gpu backends; \
+             use --kv-cache fp8 or --precision fp8"
+            .to_owned());
+    }
+    if cache_alone && resolved.decode_activation == Some(DecodeActivationFormat::Fp8) {
+        return Err(
+            "this backend computes the FP8 (E4M3) key/value cache alone: \
+             --decode-activation-precision fp8 is an option of the amd backend"
+                .to_owned(),
+        );
+    }
+    let narrows_products = resolved.prompt.0 == Prompt::Fp8
+        || resolved.decode.0 != Decode::Exact
+        || resolved.decode_activation == Some(DecodeActivationFormat::Fp8);
+    if narrows_products
+        && let Some(model) = models
+            .iter()
+            .find(|model| model.activation_format() != ActivationFormat::Mxfp4Block32)
+    {
+        return Err(format!(
+            "FP8 prompt or decode precision narrows the MXFP4 products of a W4A4 model, and \
+             {model:?} has none; serve it with --precision exact (or --precision auto)"
+        ));
+    }
+    Ok(resolved)
+}
+
+/// The margin [`weights_may_stream`] keeps above a file's length: the host tier's own reserve and
+/// the driver's headroom, which the placement subtracts from host memory before it holds weights.
+const STREAM_MARGIN_BYTES: u64 = 4 << 30;
+
+/// **Whether a prompt the start-up withdrew stays withdrawn once the model's card was read**
+/// ([`Withdrawn`]): its weights may still stream where `lengths` (its files) pass the host room the
+/// prediction read and what the card leaves this server under its ceiling (`card_room`) less the
+/// files of the server's other models (`others`). A card whose memory is the host's own
+/// (`card_room` none) adds nothing: the prediction already read that memory.
+pub(crate) fn prompt_stays_withdrawn(
+    lengths: &[u64],
+    host_room: Option<u64>,
+    card_room: Option<u64>,
+    others: u64,
+) -> bool {
+    let Some(card_room) = card_room else {
+        return true;
+    };
+    let room = host_room
+        .unwrap_or(0)
+        .saturating_add(card_room.saturating_sub(others));
+    lengths
+        .iter()
+        .any(|length| weights_may_stream(*length, Some(room)))
+}
+
+/// **Whether a model of `length` bytes may stream its weights from disk** on a host whose memory
+/// (or declared host budget) is `room`, predicted before the placement that decides it: only a
+/// model whose host weights pass what host memory may hold streams, and its host weights are at
+/// most the whole file. Conservative — a card that holds the weights never streams them — and an
+/// unread room is taken as one that may not hold them.
+pub(crate) fn weights_may_stream(length: u64, room: Option<u64>) -> bool {
+    room.is_none_or(|room| length.saturating_add(STREAM_MARGIN_BYTES) > room)
+}
+
+/// **Why `auto` resolved as it did**, for the run's line: the model's declaration, or the exact
+/// path because the models of one server disagree or declare none.
+pub(crate) fn auto_reason(models: &[FrozenModelProfile]) -> &'static str {
+    match model_default(models) {
+        (Some(_), _) => "model-declared",
+        (None, true) => "models-disagree",
+        (None, false) => "model-declares-exact",
+    }
+}
+
+/// **What the engines compute, as the backend's effective plan reported after the load** (M1; ABI
+/// 22, [`effective_of`]): each product part's word with the reason it differs from the plan, the
+/// cache and the rows of a prompt pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Effective {
+    pub(crate) prompt: (&'static str, Option<&'static str>),
+    pub(crate) decode: (&'static str, Option<&'static str>),
+    pub(crate) kv_cache: &'static str,
+    /// What a tensor group's exchange carries (`bf16`, `f16`, `f32`, `e4m3-block16`), as the sealed model's composition
+    /// answers it; `none` for one card, which has no exchange. [`effective_of`] leaves `none` and [`Effective::composed`]
+    /// names the wire.
+    pub(crate) exchange: &'static str,
+    pub(crate) chunk: usize,
+    /// What a step or verify pass's products read (`decode-activation`): `fp8` (AMD's MXFP4 products under a scale a
+    /// token), `q8` (the CPU decoders' integer product) or `exact`.
+    pub(crate) decode_activation: &'static str,
+}
+
+impl Effective {
+    /// This answer with the exchange the sealed model's composition (ABI 24) names: the group's wire, or `none` for a model
+    /// that is no group.
+    #[must_use]
+    pub(crate) fn composed(
+        self,
+        composition: Option<&tenta_serving::plugin::TensorCompositionRepr>,
+    ) -> Self {
+        use tenta_serving::plugin::TensorCompositionRepr as Composition;
+        let exchange = composition
+            .filter(|composition| composition.is_group())
+            .and_then(|composition| {
+                Composition::precision_name(
+                    composition.exchange_encoding,
+                    composition.exchange_block,
+                )
+            })
+            .unwrap_or("none");
+        Self { exchange, ..self }
+    }
+}
+
+/// The evaluation that measured the W4A4 model's FP8 product parts one by one (TF-P02-095 S21).
+const QUALITY_62: &str = "evidence/TF-P02-095/s21-precision/quality-62.md";
+
+/// The evaluation that measured the three parts together and the f16-cache variant.
+const QUALITY_CACHE: &str = "evidence/TF-P02-095/s21-precision/quality-cache-fp8.md";
+
+/// **The quality profile that measured exactly this combination** (TF-P02-095 S21, M2), for the
+/// line a run prints: the W4A4 model's 62-problem records — the declared default's own profile
+/// for the three FP8 parts together, the row of the prompt and decode parts with the f16 cache,
+/// and the row of each product part alone — the cache's state-encoding profile for the FP8 cache
+/// alone, `none` for the exact path, and `unmeasured` for any other combination. An operator's explicit option needs no
+/// admitting profile (ADR-0016 amendment of 2026-10-19); the line says what measured it, if
+/// anything did.
+pub(crate) fn quality_profile(
+    prompt: &str,
+    decode: &str,
+    kv_cache: &str,
+    models: &[FrozenModelProfile],
+) -> String {
+    let mxfp4 = !models.is_empty()
+        && models
+            .iter()
+            .all(|model| model.activation_format() == ActivationFormat::Mxfp4Block32);
+    let declared = models
+        .iter()
+        .find_map(|model| model.default_precision())
+        .filter(|lineage| {
+            lineage.prompt_fp8 == (prompt == "fp8")
+                && u32::from(lineage.decode_level)
+                    == match decode {
+                        "fp8" => 1,
+                        "fp8-exchange" => 2,
+                        _ => 0,
+                    }
+                && lineage.cache_fp8 == (kv_cache == "fp8")
+        });
+    match (prompt, decode, kv_cache) {
+        ("exact", "exact", "f16") => "none".to_owned(),
+        ("exact", "exact", "fp8") => {
+            "state-encoding:resident-key-fp8-e4m3,resident-value-fp8-e4m3".to_owned()
+        }
+        _ if !mxfp4 => "unmeasured".to_owned(),
+        _ if declared.is_some() => declared.map_or_else(String::new, |lineage| {
+            format!("{}#model-declared-default", lineage.quality.evidence)
+        }),
+        ("fp8", "fp8", "f16") => format!("{QUALITY_CACHE}#prompt-decode-fp8-cache-f16"),
+        ("fp8", "exact", "f16") => format!("{QUALITY_62}#prompt-fp8"),
+        ("exact", "fp8", "f16") => format!("{QUALITY_62}#decode-fp8-identical-texts"),
+        _ => "unmeasured".to_owned(),
+    }
+}
+
+/// **What [`resolve`] answered for this process**, the models it read and the developer variables
+/// set, kept at start-up for the check after each load.
+#[derive(Clone, Debug)]
+pub(crate) struct Startup {
+    pub(crate) resolved: Resolved,
+    pub(crate) models: Vec<FrozenModelProfile>,
+    /// The rows a prompt pass is cut for: the serving composition's, and the plan's `prompt-pass`.
+    pub(crate) pass: usize,
+    /// The plan every model of this process is loaded under ([`plan_of`]).
+    pub(crate) plan: Vec<Role>,
+}
+
+/// **Every served model's own [`Startup`], by model name** (AMD's decision of 2026-11-17: a model's precision is its own, so
+/// a 0.8B beside a 27B leaves the 27B its declared numerics, pass and plan): one entry for a server of one model.
+static STARTUPS: std::sync::OnceLock<Vec<(String, Startup)>> = std::sync::OnceLock::new();
+
+/// The entry of [`STARTUPS`] every reader answers for, set by [`select`] before each model's placement, load, seal and
+/// composition.
+static SELECTED_MODEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// **A model-chosen FP8 prompt the start-up withdrew, kept to be given back** (2026-11-24). The withdrawal is predicted
+/// before any device is read, from host memory alone ([`weights_may_stream`]), and since `--ram` became the host tiers'
+/// ceiling a small `--ram` is an ordinary choice: a card that holds every weight then lost the model's prompt mode and its
+/// 2,048-row pass (AMD's served cells of 2026-11-23 and 24: the same prompt's first token in 143.7 s against 52.5 s, and a
+/// staged request's in 287 s against 131 s). `serve` reads its card under the ceiling right after it opens the device and
+/// gives the prompt back where the card's room holds the weights ([`give_the_prompt_back`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Withdrawn {
+    /// The record and the line the model would have had with its prompt kept.
+    pub(crate) kept: Startup,
+    pub(crate) line: String,
+    /// The model's weight files' lengths and the host room the prediction read.
+    pub(crate) lengths: Vec<u64>,
+    pub(crate) host_room: Option<u64>,
+}
+
+/// Every model's [`Withdrawn`], in [`STARTUPS`]'s order; none for a model whose prompt was not withdrawn.
+static WITHDRAWN: std::sync::OnceLock<Vec<Option<Withdrawn>>> = std::sync::OnceLock::new();
+
+/// The models whose withdrawn prompt was given back ([`give_the_prompt_back`]).
+static PROMPT_KEPT: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps every model's [`Withdrawn`], once, beside [`keep_startups`] and in its order.
+pub(crate) fn keep_withdrawn(withdrawn: Vec<Option<Withdrawn>>) {
+    let _ = WITHDRAWN.set(withdrawn);
+}
+
+/// Model `index`'s withdrawn prompt, where one was withdrawn and not given back yet.
+pub(crate) fn withdrawn(index: usize) -> Option<&'static Withdrawn> {
+    if prompt_kept(index) {
+        return None;
+    }
+    WITHDRAWN.get()?.get(index)?.as_ref()
+}
+
+fn prompt_kept(index: usize) -> bool {
+    PROMPT_KEPT
+        .lock()
+        .is_ok_and(|kept| kept.get(index).copied().unwrap_or(false))
+}
+
+/// **Gives model `index` its withdrawn prompt back**: every later reader ([`startup`], [`serving_pass`], [`load_plan`],
+/// [`recorded`]) answers the record with the prompt kept. Answers the line to print, or none where nothing was
+/// withdrawn, or where a setter already replanned the model (its plan was built on the withdrawn one: the prompt stays
+/// withdrawn, the safe answer).
+pub(crate) fn give_the_prompt_back(index: usize) -> Option<&'static str> {
+    let withdrawn = withdrawn(index)?;
+    let replanned = REPLANNED
+        .lock()
+        .is_ok_and(|plans| plans.get(index).is_some_and(Option::is_some));
+    if replanned {
+        return None;
+    }
+    let mut kept = PROMPT_KEPT.lock().ok()?;
+    if kept.len() <= index {
+        kept.resize(index + 1, false);
+    }
+    *kept.get_mut(index)? = true;
+    drop(kept);
+    if let Ok(mut lines) = RECORDED.lock()
+        && let Some(line) = lines.get_mut(index)
+    {
+        line.clone_from(&withdrawn.line);
+    }
+    Some(withdrawn.line.as_str())
+}
+
+/// Model `index`'s record: with its prompt kept where it was given back, else as the start-up resolved it.
+fn startup_of(index: usize) -> Option<&'static Startup> {
+    let kept = prompt_kept(index)
+        .then(|| WITHDRAWN.get()?.get(index)?.as_ref())
+        .flatten()
+        .map(|withdrawn| &withdrawn.kept);
+    kept.or_else(|| STARTUPS.get()?.get(index).map(|(_, startup)| startup))
+}
+
+/// Keeps one model's [`Startup`] (a server of one model, a run, a test), once.
+pub(crate) fn keep_startup(startup: Startup) {
+    keep_startups(vec![(String::new(), startup)]);
+}
+
+/// Keeps every served model's own [`Startup`], once, the first selected.
+pub(crate) fn keep_startups(startups: Vec<(String, Startup)>) {
+    let models = startups.len();
+    if STARTUPS.set(startups).is_ok()
+        && let Ok(mut replanned) = REPLANNED.lock()
+    {
+        *replanned = vec![None; models];
+    }
+}
+
+/// **Selects model `name`'s [`Startup`]** for every later reader ([`startup`], [`serving_pass`], [`load_plan`]); a name no
+/// model has, or a process of one model, keeps the selection.
+pub(crate) fn select(name: &str) {
+    if let Some(index) = STARTUPS
+        .get()
+        .and_then(|startups| startups.iter().position(|(model, _)| model == name))
+    {
+        SELECTED_MODEL.store(index, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// **Whether `name` is a served model with a [`Startup`] of its own** (a server of several models; a process of one
+/// model keeps its one startup under no name): what a reader that is asked about one model by name selects before
+/// it reads that model's pass, plan or cache pair.
+pub(crate) fn names_a_model(name: &str) -> bool {
+    STARTUPS
+        .get()
+        .is_some_and(|startups| startups.iter().any(|(model, _)| model == name))
+}
+
+fn selected() -> usize {
+    SELECTED_MODEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The selection now, for [`restore_selection`] after a reader that walks every model.
+pub(crate) fn selection() -> usize {
+    selected()
+}
+
+/// **The selection put back when this goes out of scope**, on every exit of a reader that walks the models
+/// ([`hold_selection`]): a `?` in such a reader left another model selected, harmless where the error ends the start
+/// and wrong where a caller reads the refusal as "does not fit" and goes on (the review of 89298d773).
+pub(crate) struct HeldSelection(usize);
+
+impl Drop for HeldSelection {
+    fn drop(&mut self) {
+        restore_selection(self.0);
+    }
+}
+
+/// Holds the selection now, to be put back when the answer is dropped.
+pub(crate) fn hold_selection() -> HeldSelection {
+    HeldSelection(selected())
+}
+
+/// Puts back a selection [`selection`] answered.
+pub(crate) fn restore_selection(index: usize) {
+    SELECTED_MODEL.store(index, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The selected model's [`Startup`]; `None` before [`keep_startup`] (a test).
+pub(crate) fn startup() -> Option<&'static Startup> {
+    let models = STARTUPS.get()?.len();
+    startup_of(if selected() < models { selected() } else { 0 })
+}
+
+/// The exact path's prompt pass, the rows every frozen answer of this tree was taken at.
+pub(crate) const EXACT_PASS: usize = 256;
+
+/// The FP8 prompt mode's pass (TF-P02-095 S17, where its products were measured).
+pub(crate) const FP8_PASS: usize = 2_048;
+
+/// **The prompt pass a resolution cuts**: 2,048 rows for the FP8 prompt products,
+/// and for the exact path `wide` where the composition names a wider exact pass
+/// ([`crate::backend::wide_exact_pass`]: an NVIDIA tensor group with its prefix cache off or with snapshots inside its pass, or one big
+/// card serving hybrid models), else 256.
+pub(crate) fn pass_of(resolved: &Resolved, wide: Option<usize>) -> usize {
+    if resolved.prompt.0 == Prompt::Fp8 {
+        FP8_PASS
+    } else {
+        wide.unwrap_or(EXACT_PASS)
+    }
+}
+
+/// **The prompt pass this process's serving composition cuts**: the start-up plan's, or the exact
+/// path's before one was kept (a test).
+pub(crate) fn serving_pass() -> usize {
+    startup().map_or(EXACT_PASS, |startup| startup.pass)
+}
+
+/// **The plan of every model this process loads**, or `None` before one was kept (a test), which
+/// loads every model on the native path without sending a plan.
+pub(crate) fn load_plan() -> Option<&'static [Role]> {
+    plan_of_model(selected())
+}
+
+/// Model `index`'s plan: as a setter replanned it, else its start-up plan.
+fn plan_of_model(index: usize) -> Option<&'static [Role]> {
+    let changed = REPLANNED
+        .lock()
+        .ok()
+        .and_then(|plans| plans.get(index).copied().flatten());
+    changed.or_else(|| startup_of(index).map(|startup| startup.plan.as_slice()))
+}
+
+/// Each model's plan after a setter replaced an entry (leaked: a plan is a few entries and the choice is made once or a
+/// few times at start-up), else its start-up plan.
+static REPLANNED: std::sync::Mutex<Vec<Option<&'static [Role]>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// **Replans every model** (`every`, a setter that asks "every later load") or the selected one alone, each plan through
+/// `change`. A process that kept no start-up plan (a test) keeps none.
+fn replan(every: bool, change: impl Fn(&[Role]) -> Vec<Role>) {
+    let models = STARTUPS.get().map_or(0, Vec::len);
+    let indexes: Vec<usize> = if every {
+        (0..models).collect()
+    } else {
+        vec![selected()]
+    };
+    for index in indexes {
+        let Some(current) = plan_of_model(index) else {
+            continue;
+        };
+        let plan = change(current);
+        if let Ok(mut plans) = REPLANNED.lock()
+            && let Some(slot) = plans.get_mut(index)
+        {
+            *slot = Some(Box::leak(plan.into_boxed_slice()));
+        }
+    }
+}
+
+/// **Asks every later load for the one-budget accounting** (the `pool-accounting` entry, ABI 50, ADR-0050 amendment of
+/// 2026-11-14): REQUIRED, `NATIVE`, `[1, 0, 0, 0]`, never a zero. Written only for a server whose backend declares
+/// `one-budget-pool` and whose pool the host cuts as one byte budget; the workspace policy's pool kind follows it
+/// ([`names_pool_accounting`]), so the two are one statement. A process that kept no start-up plan (a test) keeps none.
+pub(crate) fn set_pool_accounting() {
+    replan(true, |current| {
+        let mut plan = current.to_vec();
+        let asked = Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        );
+        match plan
+            .iter_mut()
+            .find(|entry| entry.role == role::POOL_ACCOUNTING)
+        {
+            Some(entry) => *entry = asked,
+            None => insert_in_role_order(&mut plan, asked),
+        }
+        plan
+    });
+}
+
+/// **Whether a model of `profile` holds no key/value cache**: a vision tower (one forward over an image's patches) and a
+/// voice (no seat, no window, no pool). A Whisper decoder attends over a cache of its own and is not one.
+fn holds_no_cache(profile: &str) -> bool {
+    matches!(
+        profile,
+        tenta_serving::vision_artifact::VISION_PROFILE
+            | tenta_serving::piper_artifact::PIPER_PROFILE
+    )
+}
+
+/// **The plan a side load asks for, in a pool of its own** (`own_pool`) **or not**: `plan` without the entries that
+/// name something the side model does not have.
+///
+/// - **In a pool of its own** (ABI 50: `pool-accounting` and `kv-host-store` are written exactly beside
+///   `POOL_ONE_BUDGET`): without those two. A vision tower (`--mmproj`) and a speech model are cut in a pool of their
+///   own (image rows, the whole workspace), never in the text model's byte budget, so a backend told either entry
+///   beside their pool kind refuses the plan (the CPU tower on the GB10, 2026-11-18).
+/// - **A model that holds no key/value cache** ([`holds_no_cache`]): without the `kv-cache-key` and `kv-cache-value`
+///   roles, whatever its pool. The plan is the text model's, and under `--kv-cache fp8` it carries a REQUIRED FP8 cache;
+///   a tower was sent it, has no cache to cut, and its backend could only answer it honoured (refusing it would refuse
+///   the tower beside every decoder served that way), so its effective plan named an FP8 cache that does not exist (the
+///   Mac's reading of 2026-11-19). A role the plan does not name is the backend's own, which for these models is none.
+///
+/// - **A speech model keeps the two cache roles as the plan has them**, required where the operator required them:
+///   its decoder attends over a cache of its own, `tenta` serves a speech model alone, so `--kv-cache fp8` beside it
+///   is the operator's word for that model, and a backend that does not compute it refuses the load by name
+///   (ADR-0050: a required role not computed is refused).
+///
+/// - **A model that holds no key/value cache is not sent a decoder's integer decode** (`decode-activation` = `Q8`
+///   blocks): it has no decode pass, and the CPU's one-product loads read either activation role as their product's, so
+///   a tower beside a decoder asked `--prompt-precision exact --decode-activation-precision q8` would be refused for a
+///   word that is not about it. Any other `decode-activation` entry is kept as it was.
+///
+/// Every other entry is kept, in order: the roles a side model does read (its activations, its attention's operands
+/// and accumulation) are the plan's, and the roles it has no use for but its backend may still size by (the verify
+/// lanes, the prompt pass) are left for each backend to say.
+pub(crate) fn side_load_plan<'a>(
+    plan: &'a [Role],
+    profile: &str,
+    own_pool: bool,
+) -> std::borrow::Cow<'a, [Role]> {
+    let no_cache = holds_no_cache(profile);
+    let dropped = |entry: &Role| {
+        (own_pool
+            && matches!(
+                entry.role,
+                role::POOL_ACCOUNTING | role::KV_HOST_STORE | role::KV_DISK_STORE
+            ))
+            || (no_cache && matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
+            // a decoder's integer decode (`Q8` blocks, the CPU's word) names a decode pass these models do not have, and
+            // a model with one product would read it as that product's
+            || (no_cache && entry.role == role::DECODE_ACTIVATION && entry.encoding == Q8_BLOCKS)
+    };
+    if !plan.iter().any(dropped) {
+        return std::borrow::Cow::Borrowed(plan);
+    }
+    std::borrow::Cow::Owned(
+        plan.iter()
+            .filter(|entry| !dropped(entry))
+            .copied()
+            .collect(),
+    )
+}
+
+/// **The plan the load of `profile` under `policy` asks for**: a vision tower's, a speech model's or a voice's load its
+/// [`side_load_plan`] (a tower or a speech model in a pool kind other than `POOL_ONE_BUDGET` is in a pool of its own);
+/// every other load `plan` itself, so a text model whose policy and plan disagree is still refused by name by its
+/// backend (a host mistake, never hidden here).
+pub(crate) fn plan_under<'a>(
+    plan: &'a [Role],
+    policy: &tenta_serving::plugin::WorkspacePolicyRepr,
+    profile: &str,
+) -> std::borrow::Cow<'a, [Role]> {
+    let side = matches!(
+        profile,
+        tenta_serving::vision_artifact::VISION_PROFILE
+            | tenta_serving::whisper_artifact::WHISPER_PROFILE
+    );
+    let own_pool =
+        side && policy.pool_kind != tenta_serving::plugin::WorkspacePolicyRepr::POOL_ONE_BUDGET;
+    if side || holds_no_cache(profile) {
+        side_load_plan(plan, profile, own_pool)
+    } else {
+        std::borrow::Cow::Borrowed(plan)
+    }
+}
+
+/// **Caps the next load's own account of its device's budget at `bytes`** (`pool-accounting`'s `parameters[1]`, ABI 52, a
+/// model's `@budget`; zero for none): set before each model's load where the accounting is named.
+pub(crate) fn set_account_cap(bytes: u64) {
+    // the selected model's own account, never another's
+    replan(false, |current| {
+        let mut plan = current.to_vec();
+        if let Some(entry) = plan
+            .iter_mut()
+            .find(|entry| entry.role == role::POOL_ACCOUNTING)
+        {
+            entry.parameters[1] = bytes;
+        }
+        plan
+    });
+}
+
+/// **States the next load's room on its device outside its one budget `P`** (`pool-accounting`'s `parameters[2]`, ABI 64,
+/// ADR-0050 amendment of 2026-11-21: what the device ceiling leaves it; zero for none): set before each model's load where
+/// the accounting is named, for a backend that reads it (the CPU, whose prepared Q8 tiles are held to it).
+pub(crate) fn set_device_room(bytes: u64) {
+    replan(false, |current| {
+        let mut plan = current.to_vec();
+        if let Some(entry) = plan
+            .iter_mut()
+            .find(|entry| entry.role == role::POOL_ACCOUNTING)
+        {
+            entry.parameters[2] = bytes;
+        }
+        plan
+    });
+}
+
+/// **Asks every later load for a host key/value store of `bytes`** (the `kv-host-store` entry, role 19, ADR-0050 amendment
+/// of 2026-11-14): REQUIRED, `NATIVE`, `[bytes, 0, 0, 0]`, never a zero (zero removes the entry). Written only for a
+/// backend that lists the role, beside the one byte budget; the backend registers the store's pages on demand up to it.
+pub(crate) fn set_kv_host_store(bytes: u64) {
+    kv_host_store_in(true, bytes);
+}
+
+/// **Asks the selected model's own load for a host key/value store of `bytes`** ([`set_kv_host_store`] for one model of
+/// several on one card; zero removes the entry): set before each model's load.
+pub(crate) fn set_model_kv_host_store(bytes: u64) {
+    kv_host_store_in(false, bytes);
+}
+
+fn kv_host_store_in(every: bool, bytes: u64) {
+    replan(every, |current| {
+        let mut plan: Vec<Role> = current
+            .iter()
+            .copied()
+            .filter(|entry| entry.role != role::KV_HOST_STORE)
+            .collect();
+        if bytes > 0 {
+            insert_in_role_order(
+                &mut plan,
+                Role::request(
+                    role::KV_HOST_STORE,
+                    Role::REQUIRED,
+                    Role::NATIVE,
+                    [bytes, 0, 0, 0],
+                ),
+            );
+        }
+        plan
+    });
+}
+
+/// **Asks every later load for a key/value disk store of `bytes`** (the `kv-disk-store` entry, role 21, ADR-0050
+/// amendments of 2026-11-22 and 2026-11-23): REQUIRED, `NATIVE`, `[bytes, seal, 0, 0]`, the bytes never a zero (zero
+/// removes the entry), the seal `KV_DISK_SEAL_AES_256_GCM` under `--nvme-seal on` and `KV_DISK_SEAL_NONE` otherwise.
+/// Written only for a backend that lists the role, under `--nvme` alone; the backend makes its file in the load's disk
+/// directory (group 46), seals it where the role asks, and streams a request's oldest blocks into it. The host holds
+/// the role to its echo, so a backend that does not seal a tier asked sealed refuses the load by name.
+pub(crate) fn set_kv_disk_store(bytes: u64, directory: Option<std::path::PathBuf>, sealed: bool) {
+    set_kv_disk_store_row(bytes, directory, kv_disk_store_row(bytes, sealed));
+}
+
+/// **The `kv-disk-store` entry of `bytes`, sealed or not** ([`set_kv_disk_store`]).
+fn kv_disk_store_row(bytes: u64, sealed: bool) -> Role {
+    Role::request(
+        role::KV_DISK_STORE,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [
+            bytes,
+            if sealed {
+                role::KV_DISK_SEAL_AES_256_GCM
+            } else {
+                role::KV_DISK_SEAL_NONE
+            },
+            0,
+            0,
+        ],
+    )
+}
+
+fn set_kv_disk_store_row(bytes: u64, directory: Option<std::path::PathBuf>, row: Role) {
+    if let Ok(mut kept) = KV_DISK_DIRECTORY.lock() {
+        *kept = directory.filter(|_| bytes > 0);
+    }
+    replan(true, |current| {
+        let mut plan: Vec<Role> = current
+            .iter()
+            .copied()
+            .filter(|entry| entry.role != role::KV_DISK_STORE)
+            .collect();
+        if bytes > 0 {
+            insert_in_role_order(&mut plan, row);
+        }
+        plan
+    });
+}
+
+/// The directory the loads' own disk files are made in ([`set_kv_disk_store`]).
+static KV_DISK_DIRECTORY: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// **The directory the load of `profile` under `policy` is told** (group 46 `set_disk_directory`, before its first
+/// write): `None` where the plan that load is sent asks for no key/value disk store.
+pub(crate) fn kv_disk_directory(
+    policy: &tenta_serving::plugin::WorkspacePolicyRepr,
+    profile: &str,
+) -> Option<std::path::PathBuf> {
+    // (the plan this very load is sent, [`plan_under`]: a tower or a speech model beside the served model is sent no
+    // store and is told no directory; the review of this change, its latent High)
+    let asked = plan_under(load_plan()?, policy, profile)
+        .iter()
+        .any(|entry| entry.role == role::KV_DISK_STORE && entry.parameters[0] > 0);
+    if !asked {
+        return None;
+    }
+    KV_DISK_DIRECTORY.lock().ok().and_then(|kept| kept.clone())
+}
+
+/// The key/value disk store the plan asks the selected model's load for ([`set_kv_disk_store`]), zero for none.
+pub(crate) fn kv_disk_store_planned() -> u64 {
+    load_plan()
+        .and_then(|plan| plan.iter().find(|entry| entry.role == role::KV_DISK_STORE))
+        .map_or(0, |entry| entry.parameters[0])
+}
+
+/// **The move pool every later load was told** ([`set_move_pool`]): `None` before the host told a load any (a backend that
+/// does not list `move-pool`, or a test), `Some(0)` where it told a listing backend there is none.
+static MOVE_POOL: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// **Tells every later load its move pool of `bytes`** (the `move-pool` entry, role 20, ADR-0050 amendment of 2026-11-18):
+/// REQUIRED, `NATIVE`, `[bytes, 0, 0, 0]`, never a zero (zero removes the entry, and no pool will be reserved). Written only
+/// for a backend that lists the role, before the first load; the reservation after the load is capped at it
+/// ([`planned_move_pool`]).
+pub(crate) fn set_move_pool(bytes: u64) {
+    if let Ok(mut planned) = MOVE_POOL.lock() {
+        *planned = Some(bytes);
+    }
+    replan(true, |current| with_move_pool(current, bytes));
+}
+
+/// What [`set_move_pool`] told the loads, for the reservation's cap.
+pub(crate) fn planned_move_pool() -> Option<u64> {
+    MOVE_POOL.lock().ok().and_then(|planned| *planned)
+}
+
+/// **`plan` with its `move-pool` entry of `bytes`**, in role order, or with none where `bytes` is zero.
+pub(crate) fn with_move_pool(plan: &[Role], bytes: u64) -> Vec<Role> {
+    let mut plan: Vec<Role> = plan
+        .iter()
+        .copied()
+        .filter(|entry| entry.role != role::MOVE_POOL)
+        .collect();
+    if bytes > 0 {
+        insert_in_role_order(
+            &mut plan,
+            Role::request(
+                role::MOVE_POOL,
+                Role::REQUIRED,
+                Role::NATIVE,
+                [bytes, 0, 0, 0],
+            ),
+        );
+    }
+    plan
+}
+
+/// The `P` a drafter's load is cut under (its target's), where its backend takes the drafter's rings from the target's
+/// budget ([`set_drafter_budget`]); zero before one is set.
+static DRAFTER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// **Names the byte budget the drafter's own load is cut under** (the memory plan's S4b): a drafter's rings are records of
+/// its target card's `P`, so its load names the same pool kind and the same accounting as its target.
+pub(crate) fn set_drafter_budget(bytes: u64) {
+    DRAFTER_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The budget [`set_drafter_budget`] named, if any.
+pub(crate) fn drafter_budget() -> Option<u64> {
+    Some(DRAFTER_BUDGET.load(std::sync::atomic::Ordering::Relaxed)).filter(|bytes| *bytes > 0)
+}
+
+/// Whether the plan every load is sent names the one-budget accounting ([`set_pool_accounting`]).
+pub(crate) fn names_pool_accounting() -> bool {
+    load_plan().is_some_and(|plan| plan.iter().any(|entry| entry.role == role::POOL_ACCOUNTING))
+}
+
+/// `entry` placed before the first entry of a greater role (a plan's roles are strictly increasing).
+pub(crate) fn insert_in_role_order(plan: &mut Vec<Role>, entry: Role) {
+    let at = plan
+        .iter()
+        .position(|other| other.role > entry.role)
+        .unwrap_or(plan.len());
+    plan.insert(at, entry);
+}
+
+/// The lines [`record`] kept, one a model in [`STARTUPS`]'s order, for the lines a server and a run print per model.
+static RECORDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps the next model's precision line, for [`recorded`] (one a model, in the order they were resolved).
+pub(crate) fn record(line: String) {
+    RECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(line);
+}
+
+/// **The precision the selected model resolved**, as its start-up line printed it; `precision=exact` for a process that
+/// resolved none (a test).
+pub(crate) fn recorded() -> String {
+    let lines = RECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    lines
+        .get(selected())
+        .or_else(|| lines.first())
+        .map_or_else(|| "precision=exact".to_owned(), Clone::clone)
+}
+
+/// What the engines computed, as [`record_effective`] kept it after each model's last load, one a model.
+static EFFECTIVE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps the `effective_*` fields the backend's report gave after the selected model's load, replacing its last.
+pub(crate) fn record_effective(fields: String) {
+    let mut effective = EFFECTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let index = selected();
+    if effective.len() <= index {
+        effective.resize(index + 1, String::new());
+    }
+    effective[index] = fields;
+}
+
+/// The first four fields of [`recorded`] — the umbrella word and the three parts with who chose
+/// each — its `exchange=` field, and the `effective_*` fields the engines reported after the
+/// load, for the line every served model and every run prints.
+pub(crate) fn recorded_parts() -> String {
+    let line = recorded();
+    let mut parts: Vec<String> = line.split(' ').take(4).map(str::to_owned).collect();
+    parts.extend(
+        line.split(' ')
+            .filter(|field| field.starts_with("exchange="))
+            .map(str::to_owned),
+    );
+    let effective = EFFECTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(selected())
+        .cloned()
+        .unwrap_or_default();
+    if !effective.is_empty() {
+        parts.push(effective);
+    }
+    parts.join(" ")
+}
+
+/// **The `effective_*` fields of a load's report**: each part's word, the reason an engine fell
+/// back, a one-card `fp8-exchange` named as the level 1 it ran, and the profile that measured what
+/// ran.
+pub(crate) fn effective_fields(
+    resolved: &Resolved,
+    effective: &Effective,
+    models: &[FrozenModelProfile],
+) -> String {
+    let mut fields = format!("effective_prompt={}", effective.prompt.0);
+    if let Some(reason) = effective.prompt.1 {
+        fields.push_str(&format!(" effective_prompt_reason={reason}"));
+    }
+    fields.push_str(&format!(" effective_decode={}", effective.decode.0));
+    if let Some(reason) = effective.decode.1 {
+        fields.push_str(&format!(" effective_decode_reason={reason}"));
+    } else if resolved.decode.0 == Decode::Fp8Exchange && effective.decode.0 == "fp8" {
+        fields.push_str(" effective_decode_reason=one-card-runs-level-1-no-exchange");
+    }
+    fields.push_str(&format!(
+        " effective_kv_cache={} effective_exchange={} effective_prefill_chunk={} effective_quality_profile={}",
+        effective.kv_cache,
+        effective.exchange,
+        effective.chunk,
+        quality_profile(
+            effective.prompt.0,
+            effective.decode.0,
+            effective.kv_cache,
+            models
+        )
+    ));
+    fields.push_str(&format!(
+        " effective_decode_activation={}",
+        effective.decode_activation
+    ));
+    fields
+}
+
+#[cfg(test)]
+mod tests {
+    /// **The `kv-disk-store` entry carries the operator's seal** (ADR-0050 amendment of 2026-11-23): the bytes and
+    /// `KV_DISK_SEAL_NONE` by default, `KV_DISK_SEAL_AES_256_GCM` under `--nvme-seal on`, REQUIRED and `NATIVE`, and
+    /// both spellings pass the one admission the two sides share.
+    ///
+    /// **Mutation.** Write the seal's code for an unsealed store, or leave it out of a sealed one: this fails.
+    #[test]
+    fn the_kv_disk_store_entry_carries_the_operators_seal() {
+        use super::{Role, role};
+        for (sealed, seal) in [
+            (false, role::KV_DISK_SEAL_NONE),
+            (true, role::KV_DISK_SEAL_AES_256_GCM),
+        ] {
+            let row = super::kv_disk_store_row(2 << 30, sealed);
+            assert_eq!(
+                (row.role, row.requirement, row.encoding, row.parameters),
+                (
+                    role::KV_DISK_STORE,
+                    Role::REQUIRED,
+                    Role::NATIVE,
+                    [2 << 30, seal, 0, 0]
+                )
+            );
+            assert!(
+                tenta_serving::plugin::admit_precision_plan(
+                    &[row],
+                    tenta_serving::plugin::GroupFunction::SetPrecisionPlan
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    /// **A model that holds no key/value cache is not asked the cache roles** (the Mac's reading of 2026-11-19: under
+    /// `--kv-cache fp8` a vision tower was sent the text model's REQUIRED FP8 cache, has none to cut, and its effective
+    /// plan named a cache that does not exist): a tower and a voice lose the two cache roles in any pool, a speech
+    /// model keeps them (its decoder has a cache), a text model's plan is untouched, and the plan a side model is
+    /// priced under is the plan its load asks.
+    ///
+    /// **Mutation.** Keep the cache roles for a tower, drop them for a speech or a text model: a row below fails.
+    #[test]
+    fn a_model_with_no_cache_is_not_asked_the_cache_roles() {
+        use super::{FP8_E4M3, Role, plan_under, role, side_load_plan};
+        use tenta_serving::plugin::WorkspacePolicyRepr;
+        use tenta_serving::{
+            piper_artifact::PIPER_PROFILE, vision_artifact::VISION_PROFILE,
+            whisper_artifact::WHISPER_PROFILE,
+        };
+        let storage = Role::request(role::WEIGHT_STORAGE, Role::PREFERRED, Role::NATIVE, [0; 4]);
+        let operands = Role::request(role::ATTENTION_QK, Role::PREFERRED, Role::NATIVE, [0; 4]);
+        let keys = Role::request(role::KV_CACHE_KEY, Role::REQUIRED, FP8_E4M3, [0; 4]);
+        let values = Role::request(role::KV_CACHE_VALUE, Role::REQUIRED, FP8_E4M3, [0; 4]);
+        let accounting = Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        );
+        let mut plan = vec![storage, operands, keys, values, accounting];
+        plan.sort_by_key(|entry| entry.role);
+        let roles = |plan: &[Role]| plan.iter().map(|entry| entry.role).collect::<Vec<_>>();
+        let policy = |pool_kind| WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind,
+            pool_reserved: 0,
+            pool_value: 0,
+            weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats: 1,
+            seats_reserved: 0,
+            selected_context: 64,
+            prefill_chunk_tokens: 64,
+        };
+        let own = policy(WorkspacePolicyRepr::POOL_POSITIONS);
+        let one_budget = policy(WorkspacePolicyRepr::POOL_ONE_BUDGET);
+        // a tower: no cache roles in any pool; the one-budget entries only in a pool of its own
+        assert_eq!(
+            roles(&plan_under(&plan, &own, VISION_PROFILE)),
+            vec![role::WEIGHT_STORAGE, role::ATTENTION_QK]
+        );
+        assert_eq!(
+            roles(&plan_under(&plan, &one_budget, VISION_PROFILE)),
+            vec![
+                role::WEIGHT_STORAGE,
+                role::ATTENTION_QK,
+                role::POOL_ACCOUNTING
+            ]
+        );
+        // a voice: no cache roles; the rest as written
+        assert_eq!(
+            roles(&plan_under(&plan, &own, PIPER_PROFILE)),
+            vec![
+                role::WEIGHT_STORAGE,
+                role::ATTENTION_QK,
+                role::POOL_ACCOUNTING
+            ]
+        );
+        // a speech model's decoder has a cache: its roles stay, required as the operator wrote them (it is served
+        // alone, so the flag is its own, and a backend that does not compute it refuses by name)
+        let speech = plan_under(&plan, &own, WHISPER_PROFILE);
+        assert_eq!(
+            roles(&speech),
+            vec![
+                role::WEIGHT_STORAGE,
+                role::ATTENTION_QK,
+                role::KV_CACHE_KEY,
+                role::KV_CACHE_VALUE
+            ]
+        );
+        assert!(
+            speech
+                .iter()
+                .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
+                .all(|entry| entry.requirement == Role::REQUIRED && entry.encoding == FP8_E4M3),
+            "a speech model's required cache was loosened"
+        );
+        // a text model: the plan itself
+        assert_eq!(
+            roles(&plan_under(&plan, &own, "a-text-profile")),
+            roles(&plan)
+        );
+        // the pricing question asks what the load asks
+        assert_eq!(
+            roles(&side_load_plan(&plan, VISION_PROFILE, true)),
+            roles(&plan_under(&plan, &own, VISION_PROFILE))
+        );
+    }
+
+    /// **A side load in its own pool is never told the one-budget entries, a text load always keeps its plan** (ABI 50:
+    /// `pool-accounting` and `kv-host-store` exactly beside `POOL_ONE_BUDGET`; the 2026-11-18 CPU `--mmproj` start, whose
+    /// tower in a pool of image rows was asked the text model's accounting and refused at its plan): a tower's or a speech
+    /// model's load outside one budget drops both entries, every other entry kept in order; under one budget, and for any
+    /// text model whatever its pool kind, the plan is unchanged, so a backend still refuses a text load whose policy and
+    /// plan disagree.
+    ///
+    /// **Mutation.** Keep the entries for a side load, drop them for a text load or under one budget, or leave
+    /// `kv-host-store` in: a row below fails.
+    #[test]
+    fn a_side_load_in_its_own_pool_is_not_asked_the_one_budget_entries() {
+        use super::{Role, role};
+        use tenta_serving::plugin::WorkspacePolicyRepr;
+        use tenta_serving::{vision_artifact::VISION_PROFILE, whisper_artifact::WHISPER_PROFILE};
+        let accounting = Role::request(
+            role::POOL_ACCOUNTING,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1, 0, 0, 0],
+        );
+        let store = Role::request(
+            role::KV_HOST_STORE,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [1 << 30, 0, 0, 0],
+        );
+        let storage = Role::request(role::WEIGHT_STORAGE, Role::PREFERRED, Role::NATIVE, [0; 4]);
+        let mut plan = vec![storage, accounting, store];
+        plan.sort_by_key(|entry| entry.role);
+        let policy = |pool_kind| WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind,
+            pool_reserved: 0,
+            pool_value: 0,
+            weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats: 1,
+            seats_reserved: 0,
+            selected_context: 64,
+            prefill_chunk_tokens: 64,
+        };
+        for profile in [VISION_PROFILE, WHISPER_PROFILE] {
+            for kind in [
+                WorkspacePolicyRepr::POOL_WHOLE,
+                WorkspacePolicyRepr::POOL_POSITIONS,
+            ] {
+                assert_eq!(
+                    &*super::plan_under(&plan, &policy(kind), profile),
+                    &[storage][..],
+                    "{profile} in pool kind {kind}"
+                );
+            }
+            assert_eq!(
+                &*super::plan_under(
+                    &plan,
+                    &policy(WorkspacePolicyRepr::POOL_ONE_BUDGET),
+                    profile
+                ),
+                &plan[..]
+            );
+        }
+        for kind in [
+            WorkspacePolicyRepr::POOL_POSITIONS,
+            WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        ] {
+            assert_eq!(
+                &*super::plan_under(&plan, &policy(kind), "amd-qwen38-mixed"),
+                &plan[..]
+            );
+        }
+    }
+
+    /// **Only the NVIDIA realization is sent a graph plan**, so the configuration pin of a graph on the CPU, AMD or Apple backend is untouched.
+    ///
+    /// **Mutation.** Send the plan to another backend's realization: its row below fails.
+    #[test]
+    fn only_the_nvidia_realization_is_sent_a_graph_plan() {
+        use tenta_serving::graph::{
+            AMD_REALIZATION_ID, APPLE_GPU_REALIZATION_ID, CPU_REALIZATION_ID, NVIDIA_REALIZATION_ID,
+        };
+        assert!(super::sends_graph_plan(NVIDIA_REALIZATION_ID));
+        for other in [
+            CPU_REALIZATION_ID,
+            AMD_REALIZATION_ID,
+            APPLE_GPU_REALIZATION_ID,
+        ] {
+            assert!(!super::sends_graph_plan(other), "{other}");
+        }
+    }
+
+    /// **Only a tensor group whose composition exchanges E4M3 shapes its verify passes narrower**
+    /// (`batch-invariance-20261023`, fix 1): one card, an `f32` group and an E4M3 one.
+    /// **Mutation caught:** the rank count or the encoding not read.
+    #[test]
+    fn only_a_compressed_exchange_narrows_the_verify_pass() {
+        use tenta_serving::plugin::TensorCompositionRepr as Composition;
+        let of = |ranks, exchange_encoding| Composition {
+            ranks,
+            exchange_encoding,
+            ..Composition::UNWRITTEN
+        };
+        assert!(!super::compresses_exchange(&of(
+            1,
+            Composition::ENCODING_F32
+        )));
+        assert!(!super::compresses_exchange(&of(
+            1,
+            Composition::ENCODING_E4M3
+        )));
+        assert!(!super::compresses_exchange(&of(
+            2,
+            Composition::ENCODING_F32
+        )));
+        assert!(super::compresses_exchange(&of(
+            2,
+            Composition::ENCODING_E4M3
+        )));
+        assert_eq!(tenta_serving::execute::COMPRESSED_EXCHANGE_PASS_ROWS, 32);
+    }
+
+    use super::*;
+
+    const MXFP4: FrozenModelProfile = FrozenModelProfile::Qwen3827BMxfp4;
+    const Q4: FrozenModelProfile = FrozenModelProfile::Qwen3827BQ4Km;
+
+    fn options(words: &[(&str, &str)]) -> Result<Options, String> {
+        let mut options = Options::default();
+        for (option, value) in words {
+            options.read(option, value)?;
+        }
+        Ok(options)
+    }
+
+    /// **`auto` is what the model declares**: the W4A4 MXFP4 model's 62-problem profiles admitted
+    /// the FP8 prompt products, the FP8 decode head and the FP8 cache, so it resolves to them *by
+    /// the model*; every other model declares nothing and resolves to the exact path by default.
+    #[test]
+    fn auto_follows_the_model() {
+        let auto = resolve(&Options::default(), &[MXFP4], true, false).expect("auto");
+        assert_eq!(auto.prompt, (Prompt::Fp8, Chooser::Model));
+        assert_eq!(auto.decode, (Decode::Fp8, Chooser::Model));
+        assert_eq!(auto.kv_cache, (KvCache::Fp8, Chooser::Model));
+        assert!(auto.is_lossy());
+        assert_eq!(auto.summary(), "fp8");
+        assert_eq!(auto_reason(&[MXFP4]), "model-declared");
+        let named = resolve(
+            &options(&[("--precision", "auto")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        );
+        assert_eq!(named, Ok(auto));
+        for model in [
+            Q4,
+            FrozenModelProfile::BielikQ4Km,
+            FrozenModelProfile::Qwen36Nvfp4,
+            FrozenModelProfile::Qwen35_4BQ4Km,
+        ] {
+            let resolved = resolve(&Options::default(), &[model], true, false).expect("auto");
+            assert_eq!(resolved, Resolved::EXACT, "{model:?}");
+            assert_eq!(resolved.summary(), "exact");
+            assert_eq!(auto_reason(&[model]), "model-declares-exact");
+        }
+        let measured = MXFP4.default_precision().expect("declared");
+        assert_eq!(declared_of(measured), auto);
+    }
+
+    /// **On a backend whose FP8 is the cache alone** (NVIDIA) `--precision fp8` is the FP8 cache with exact products, the
+    /// model's declared default does not apply, and an FP8 prompt or decode part is refused by name.
+    #[test]
+    fn fp8_is_the_cache_alone_where_the_backend_computes_no_fp8_products() {
+        let fp8 = resolve(
+            &options(&[("--precision", "fp8")]).unwrap(),
+            &[MXFP4],
+            true,
+            true,
+        )
+        .expect("fp8");
+        assert_eq!(fp8.prompt.0, Prompt::Exact);
+        assert_eq!(fp8.decode.0, Decode::Exact);
+        assert_eq!(fp8.kv_cache, (KvCache::Fp8, Chooser::Option));
+        assert_eq!(fp8.summary(), "fp8-cache");
+        let auto = resolve(&Options::default(), &[MXFP4], true, true).expect("auto");
+        assert_eq!(auto, Resolved::EXACT);
+        for words in [
+            [("--prompt-precision", "fp8")],
+            [("--decode-precision", "fp8")],
+        ] {
+            assert!(resolve(&options(&words).unwrap(), &[MXFP4], true, true).is_err());
+        }
+        let plan = plan_of(&fp8, 512, false, false);
+        let cache = |which| plan.iter().find(|entry| entry.role == which).unwrap();
+        assert_eq!(cache(role::KV_CACHE_KEY).encoding, FP8_E4M3);
+        assert_eq!(cache(role::KV_CACHE_KEY).requirement, Role::REQUIRED);
+        assert_eq!(cache(role::PROMPT_ACTIVATION).encoding, Role::NATIVE);
+    }
+
+    /// **`--precision exact` beats the model's default**, and a fine option beats the umbrella.
+    #[test]
+    fn an_option_beats_the_model() {
+        let exact = resolve(
+            &options(&[("--precision", "exact")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("exact");
+        assert!(!exact.is_lossy());
+        assert_eq!(exact.prompt.1, Chooser::Option);
+        let fp8 = resolve(
+            &options(&[("--precision", "fp8")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("fp8");
+        assert_eq!(fp8.summary(), "fp8");
+        assert_eq!(fp8.prompt, (Prompt::Fp8, Chooser::Option));
+        assert_eq!(fp8.decode, (Decode::Fp8, Chooser::Option));
+        assert_eq!(fp8.kv_cache, (KvCache::Fp8, Chooser::Option));
+        // `--kv-cache f16` takes the cache back
+        let f16_cache = resolve(
+            &options(&[("--precision", "fp8"), ("--kv-cache", "f16")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("fp8 and the f16 cache");
+        assert_eq!(f16_cache.kv_cache, (KvCache::F16, Chooser::Option));
+        assert_eq!(f16_cache.summary(), "mixed");
+        let mixed = resolve(
+            &options(&[
+                ("--precision", "exact"),
+                ("--decode-precision", "fp8-exchange"),
+            ])
+            .unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("mixed");
+        assert_eq!(mixed.prompt, (Prompt::Exact, Chooser::Option));
+        assert_eq!(mixed.decode, (Decode::Fp8Exchange, Chooser::Option));
+        let kv = resolve(
+            &options(&[("--kv-cache", "f16")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("kv");
+        assert_eq!(kv.prompt, (Prompt::Fp8, Chooser::Model));
+        assert_eq!(kv.kv_cache, (KvCache::F16, Chooser::Option));
+        let prompt_only = resolve(
+            &options(&[("--prompt-precision", "fp8")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("prompt");
+        assert_eq!(prompt_only.prompt, (Prompt::Fp8, Chooser::Option));
+        assert_eq!(prompt_only.decode, (Decode::Fp8, Chooser::Model));
+        let decode_exact = resolve(
+            &options(&[("--decode-precision", "exact")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("decode exact");
+        assert_eq!(decode_exact.prompt, (Prompt::Fp8, Chooser::Model));
+        assert_eq!(decode_exact.decode, (Decode::Exact, Chooser::Option));
+    }
+
+    /// **FP8 products on a model that has no MXFP4 products are refused**, and the FP8 cache alone
+    /// is not (the backend answers for its engine).
+    #[test]
+    fn fp8_products_need_an_mxfp4_model() {
+        for words in [
+            &[("--precision", "fp8")][..],
+            &[("--prompt-precision", "fp8")][..],
+            &[("--decode-precision", "fp8")][..],
+        ] {
+            let refused =
+                resolve(&options(words).unwrap(), &[Q4], true, false).expect_err("refused");
+            assert!(refused.contains("MXFP4"), "{refused}");
+            // one model without them on a server of several is enough
+            assert!(resolve(&options(words).unwrap(), &[MXFP4, Q4], true, false).is_err());
+        }
+        let kv = resolve(
+            &options(&[("--kv-cache", "fp8")]).unwrap(),
+            &[Q4],
+            true,
+            false,
+        )
+        .expect("kv");
+        assert_eq!(kv.kv_cache, (KvCache::Fp8, Chooser::Option));
+        assert_eq!(kv.prompt.0, Prompt::Exact);
+    }
+
+    /// **Models that disagree resolve `auto` to the exact path**, saying why.
+    #[test]
+    fn disagreeing_models_resolve_to_exact() {
+        assert_eq!(
+            resolve(&Options::default(), &[MXFP4, Q4], true, false),
+            Ok(Resolved::EXACT)
+        );
+        assert_eq!(auto_reason(&[MXFP4, Q4]), "models-disagree");
+        // two models that both resolve to the exact path agree
+        assert_eq!(
+            auto_reason(&[Q4, FrozenModelProfile::BielikQ4Km]),
+            "model-declares-exact"
+        );
+        let exact_lineage = PrecisionLineage {
+            prompt_fp8: false,
+            decode_level: 0,
+            cache_fp8: false,
+            ..*MXFP4.default_precision().expect("declared")
+        };
+        // a declaration of the exact path is no lossy default, so it agrees with none
+        assert!(!declared_of(&exact_lineage).is_lossy());
+        assert_eq!(
+            resolve(&Options::default(), &[MXFP4, MXFP4], true, false)
+                .expect("agree")
+                .prompt,
+            (Prompt::Fp8, Chooser::Model)
+        );
+    }
+
+    /// **The plan is the resolution, part by part** (ABI 22): an option's part required, the
+    /// model's default preferred, the attention operands following the prompt products, the
+    /// exchange only for `fp8-exchange` and always preferred, the pass last.
+    #[test]
+    fn the_plan_is_the_resolution() {
+        let auto = resolve(&Options::default(), &[MXFP4], true, false).expect("auto");
+        let plan = plan_of(&auto, pass_of(&auto, None), false, false);
+        tenta_serving::plugin::admit_precision_plan(
+            &plan,
+            tenta_serving::plugin::GroupFunction::SetPrecisionPlan,
+        )
+        .expect("an admitted plan");
+        let of =
+            |plan: &[Role], id: u32| *plan.iter().find(|entry| entry.role == id).expect("role");
+        assert_eq!(
+            (
+                of(&plan, role::PROMPT_ACTIVATION).encoding,
+                of(&plan, role::PROMPT_ACTIVATION).requirement
+            ),
+            (FP8_E4M3, Role::PREFERRED)
+        );
+        assert_eq!(of(&plan, role::VOCABULARY_HEAD).encoding, super::MXFP4);
+        assert_eq!(of(&plan, role::ATTENTION_PV).encoding, FP8_E4M3);
+        assert_eq!(of(&plan, role::KV_CACHE_VALUE).encoding, FP8_E4M3);
+        assert_eq!(of(&plan, role::PROMPT_PASS).parameters[0], 2_048);
+        assert!(
+            plan.iter()
+                .all(|entry| entry.role != role::TENSOR_PARALLEL_EXCHANGE)
+        );
+        let exact = resolve(
+            &options(&[("--precision", "exact")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("exact");
+        let plan = plan_of(&exact, pass_of(&exact, None), false, false);
+        assert_eq!(
+            (
+                of(&plan, role::PROMPT_ACTIVATION).encoding,
+                of(&plan, role::PROMPT_ACTIVATION).requirement
+            ),
+            (Role::NATIVE, Role::REQUIRED)
+        );
+        assert_eq!(of(&plan, role::KV_CACHE_KEY).encoding, FP16);
+        assert_eq!(of(&plan, role::PROMPT_PASS).parameters[0], 256);
+        let exchange = resolve(
+            &options(&[("--decode-precision", "fp8-exchange")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("exchange");
+        let plan = plan_of(&exchange, 2_048, false, false);
+        let tp = of(&plan, role::TENSOR_PARALLEL_EXCHANGE);
+        assert_eq!(
+            (tp.encoding, tp.requirement, tp.parameters[2]),
+            (FP8_E4M3, Role::PREFERRED, 16)
+        );
+        assert_eq!(of(&plan, role::VOCABULARY_HEAD).requirement, Role::REQUIRED);
+        // a wider exact pass (an NVIDIA tensor group with its cache off) is the exact path's alone: the FP8 pass
+        // keeps its own
+        assert_eq!(pass_of(&exact, Some(1_024)), 1_024);
+        assert_eq!(pass_of(&auto, Some(1_024)), pass_of(&auto, None));
+        // a backend with no plan group serves only a plan whose required parts are native
+        assert!(native_only(&plan_of(&exact, 256, false, false)).is_ok());
+        assert!(native_only(&plan_of(&auto, 2_048, false, false)).is_ok());
+        let fp8 = resolve(
+            &options(&[("--precision", "fp8")]).unwrap(),
+            &[MXFP4],
+            true,
+            false,
+        )
+        .expect("fp8");
+        assert!(native_only(&plan_of(&fp8, 2_048, false, false)).is_err());
+    }
+
+    /// **The move pool is one entry of the plan, REQUIRED and its bytes** (the `move-pool` role, ADR-0050 amendment of
+    /// 2026-11-18): written in role order beside the other entries, the plan still admitted; written again it replaces
+    /// itself; zero removes it, and the plan is as it was.
+    ///
+    /// **Mutation.** Append the entry out of order, keep a zero entry, or write it PREFERRED: this fails.
+    #[test]
+    fn the_move_pool_is_one_required_entry_of_the_plan() {
+        let before = vec![
+            Role::request(role::PROMPT_PASS, Role::PREFERRED, Role::NATIVE, [0; 4]),
+            Role::request(
+                role::KV_HOST_STORE,
+                Role::REQUIRED,
+                Role::NATIVE,
+                [1 << 30, 0, 0, 0],
+            ),
+        ];
+        let written = with_move_pool(&before, 3 << 28);
+        assert_eq!(written.len(), 3);
+        assert_eq!(
+            written[2],
+            Role::request(
+                role::MOVE_POOL,
+                Role::REQUIRED,
+                Role::NATIVE,
+                [3 << 28, 0, 0, 0]
+            )
+        );
+        tenta_serving::plugin::admit_precision_plan(
+            &written,
+            tenta_serving::plugin::GroupFunction::SetPrecisionPlan,
+        )
+        .expect("the plan is admitted");
+        let again = with_move_pool(&written, 1 << 28);
+        assert_eq!(again.len(), 3);
+        assert_eq!(again[2].parameters, [1 << 28, 0, 0, 0]);
+        assert_eq!(with_move_pool(&again, 0), before);
+    }
+
+    /// **The host reads what a load took of the stores it was offered** (ADR-0069 amendment of 2026-11-25, decision 6):
+    /// a store echoed with its bytes is taken, one absent from the effective plan or echoed zero is not; a host store
+    /// offered and not taken is said and served, a written disk tier not taken is refused by name; a load offered
+    /// neither prints nothing.
+    ///
+    /// **Mutation.** Read the take off the plan asked instead of the backend's answer, or refuse an untaken host
+    /// store: this fails.
+    #[test]
+    fn a_load_is_held_to_the_stores_its_pool_took() {
+        let row =
+            |id: u32, bytes: u64| Role::request(id, Role::REQUIRED, Role::NATIVE, [bytes, 0, 0, 0]);
+        let asked = [
+            row(role::KV_HOST_STORE, 8 << 30),
+            row(role::KV_DISK_STORE, 64 << 30),
+        ];
+        let both = StoresTaken::of(&asked, &asked);
+        assert_eq!(
+            both,
+            StoresTaken {
+                host_asked: 8 << 30,
+                host_taken: 8 << 30,
+                disk_asked: 64 << 30,
+                disk_taken: 64 << 30,
+            }
+        );
+        assert!(both.offered() && both.written_tier_taken().is_ok());
+        assert_eq!(
+            both.fields(),
+            "host_asked=8589934592 host_taken=8589934592 disk_asked=68719476736 disk_taken=68719476736"
+        );
+        // the disk tier absent from the answer, and echoed zero: refused by name either way
+        for effective in [
+            vec![row(role::KV_HOST_STORE, 8 << 30)],
+            vec![
+                row(role::KV_HOST_STORE, 8 << 30),
+                row(role::KV_DISK_STORE, 0),
+            ],
+        ] {
+            let taken = StoresTaken::of(&asked, &effective);
+            assert_eq!((taken.host_taken, taken.disk_taken), (8 << 30, 0));
+            let refused = taken.written_tier_taken().expect_err("no tier taken");
+            assert!(
+                refused.contains("--nvme") && refused.contains("68719476736"),
+                "{refused}"
+            );
+        }
+        // a host store offered and not taken (an engine that streams nothing for the model): said, served
+        let host_only = [row(role::KV_HOST_STORE, 8 << 30)];
+        let untaken = StoresTaken::of(&host_only, &[]);
+        assert_eq!((untaken.host_asked, untaken.host_taken), (8 << 30, 0));
+        assert!(untaken.offered() && untaken.written_tier_taken().is_ok());
+        // offered neither
+        let none = StoresTaken::of(&[], &asked);
+        assert!(!none.offered() && none.written_tier_taken().is_ok());
+    }
+
+    /// **M1 over the ABI: a required entry the effective plan did not honour is refused**; a
+    /// preferred one falls back; a developer variable's outcome is the variable's. Removing the
+    /// guard of [`plan_honoured`] fails this test.
+    #[test]
+    fn an_unhonoured_required_part_is_refused_and_a_model_default_falls_back() {
+        let answer = |id: u32, requirement: u32, encoding: u32, reason: u32| {
+            Role::answer(
+                &Role::request(id, requirement, encoding, [0; 4]),
+                encoding,
+                [0; 4],
+                reason,
+            )
+        };
+        let head =
+            |requirement, reason| answer(role::VOCABULARY_HEAD, requirement, Role::NATIVE, reason);
+        let refused = plan_honoured(&[head(Role::REQUIRED, Role::REASON_AWAITING_DRAFTER)])
+            .expect_err("no drafter");
+        assert!(
+            refused.contains("vocabulary-head") && refused.contains("no-drafter"),
+            "{refused}"
+        );
+        assert!(plan_honoured(&[head(Role::PREFERRED, Role::REASON_AWAITING_DRAFTER)]).is_ok());
+        assert!(plan_honoured(&[head(Role::REQUIRED, Role::REASON_DEVELOPER_OVERRIDE)]).is_ok());
+        assert!(plan_honoured(&[head(Role::REQUIRED, Role::REASON_HONOURED)]).is_ok());
+        // the effective plan's words are the S21 line's
+        let effective = effective_of(&[
+            answer(
+                role::PROMPT_ACTIVATION,
+                Role::PREFERRED,
+                Role::NATIVE,
+                Role::REASON_WEIGHTS_STREAM,
+            ),
+            answer(
+                role::VOCABULARY_HEAD,
+                Role::PREFERRED,
+                super::MXFP4,
+                Role::REASON_HONOURED,
+            ),
+            answer(
+                role::KV_CACHE_KEY,
+                Role::UNNAMED,
+                FP8_E4M3,
+                Role::REASON_HONOURED,
+            ),
+            answer(
+                role::TENSOR_PARALLEL_EXCHANGE,
+                Role::PREFERRED,
+                Role::NATIVE,
+                Role::REASON_SINGLE_DEVICE,
+            ),
+            Role::answer(
+                &Role::request(role::PROMPT_PASS, Role::PREFERRED, Role::NATIVE, [0; 4]),
+                Role::NATIVE,
+                [2_048, 0, 0, 0],
+                Role::REASON_HONOURED,
+            ),
+        ]);
+        assert_eq!(effective.prompt, ("exact", Some("weights-stream")));
+        assert_eq!(effective.decode, ("fp8", None));
+        assert_eq!((effective.kv_cache, effective.chunk), ("fp8", 2_048));
+        let auto = resolve(&Options::default(), &[MXFP4], true, false).expect("auto");
+        let fields = effective_fields(&auto, &effective, &[MXFP4]);
+        assert!(
+            fields.contains("effective_prompt=exact effective_prompt_reason=weights-stream"),
+            "{fields}"
+        );
+        // a role's parameters print up to the last nonzero one: a model's account cap shows beside the accounting word
+        let mut accounting = head(Role::REQUIRED, Role::REASON_AWAITING_DRAFTER);
+        accounting.parameters = [1, 6 << 30, 0, 0];
+        assert!(plan_fields(&[accounting]).contains(":1,6442450944/"));
+        accounting.parameters = [1, 0, 0, 0];
+        assert!(plan_fields(&[accounting]).contains(":1/"));
+        let line = plan_fields(&[head(Role::REQUIRED, Role::REASON_AWAITING_DRAFTER)]);
+        assert_eq!(line, "vocabulary-head=native/no-drafter");
+    }
+
+    /// **M2: the profile printed is the one that measured exactly that combination**, `unmeasured`
+    /// where none did.
+    #[test]
+    fn the_quality_profile_is_the_combinations_own() {
+        let profile = |prompt, decode, cache| quality_profile(prompt, decode, cache, &[MXFP4]);
+        assert_eq!(profile("exact", "exact", "f16"), "none");
+        assert_eq!(
+            profile("fp8", "fp8", "fp8"),
+            "evidence/TF-P02-095/s21-precision/quality-cache-fp8.md#model-declared-default"
+        );
+        assert!(
+            profile("fp8", "fp8", "f16")
+                .ends_with("quality-cache-fp8.md#prompt-decode-fp8-cache-f16")
+        );
+        assert!(
+            profile("exact", "fp8", "f16").ends_with("quality-62.md#decode-fp8-identical-texts")
+        );
+        assert!(profile("fp8", "exact", "f16").ends_with("quality-62.md#prompt-fp8"));
+        assert_eq!(
+            profile("exact", "exact", "fp8"),
+            "state-encoding:resident-key-fp8-e4m3,resident-value-fp8-e4m3"
+        );
+        for (prompt, decode, cache) in [
+            ("fp8", "fp8-exchange", "f16"),
+            ("exact", "fp8-exchange", "fp8"),
+            ("exact", "fp8", "fp8"),
+            ("mixed", "fp8", "f16"),
+        ] {
+            assert_eq!(
+                profile(prompt, decode, cache),
+                "unmeasured",
+                "{prompt} {decode} {cache}"
+            );
+        }
+        // a model with no MXFP4 products has no product profile at all
+        assert_eq!(quality_profile("fp8", "fp8", "f16", &[Q4]), "unmeasured");
+        assert_eq!(quality_profile("exact", "exact", "f16", &[Q4]), "none");
+    }
+
+    /// **The streaming prediction is conservative**: a room that holds the file and its margin does
+    /// not stream, one that does not — or one that was not read — may.
+    #[test]
+    fn weights_may_stream_where_host_memory_cannot_hold_the_file() {
+        let file = 17 << 30;
+        assert!(!weights_may_stream(file, Some(64 << 30)));
+        assert!(weights_may_stream(file, Some(18 << 30)));
+        assert!(weights_may_stream(file, Some(0)));
+        assert!(weights_may_stream(file, None));
+    }
+
+    /// **A withdrawn prompt is given back where the card holds the weights, and only there**: the files against the host
+    /// room the prediction read and what the card leaves, less the files of the other models; a card whose memory is the
+    /// host's own adds nothing.
+    ///
+    /// **Mutation.** Leave the card's room out, count it for a one-memory card, forget the other models, read the
+    /// first file alone, or drop the margin: this fails.
+    #[test]
+    fn a_withdrawn_prompt_stays_withdrawn_only_where_the_weights_may_still_stream() {
+        let gib = |count: u64| count << 30;
+        // AMD's cell of 2026-11-23: a 17 GiB file, `--ram 3GiB`, a 20 GiB ceiling on the card
+        assert!(weights_may_stream(gib(17), Some(gib(3))));
+        assert!(!prompt_stays_withdrawn(
+            &[gib(17)],
+            Some(gib(3)),
+            Some(gib(20)),
+            0
+        ));
+        // a card that leaves too little: the weights may pass the two rooms (the margin counted)
+        assert!(prompt_stays_withdrawn(
+            &[gib(17)],
+            Some(gib(3)),
+            Some(gib(17)),
+            0
+        ));
+        assert!(!prompt_stays_withdrawn(
+            &[gib(17)],
+            Some(gib(3)),
+            Some(gib(18)),
+            0
+        ));
+        // the server's other models hold their files on the card
+        assert!(prompt_stays_withdrawn(
+            &[gib(17)],
+            Some(gib(3)),
+            Some(gib(20)),
+            gib(4)
+        ));
+        // a host room nobody read holds nothing; the card alone may hold the file
+        assert!(prompt_stays_withdrawn(&[gib(17)], None, Some(gib(20)), 0));
+        assert!(!prompt_stays_withdrawn(&[gib(17)], None, Some(gib(21)), 0));
+        // every file of the model is asked
+        assert!(prompt_stays_withdrawn(
+            &[gib(1), gib(30)],
+            Some(gib(3)),
+            Some(gib(20)),
+            0
+        ));
+        // a card whose memory is the host's own: the prediction read that memory already
+        assert!(prompt_stays_withdrawn(&[gib(17)], Some(gib(3)), None, 0));
+    }
+
+    /// **A command that takes no precision is exact, and refuses the options.**
+    #[test]
+    fn other_commands_are_exact_and_refuse_the_options() {
+        assert_eq!(
+            resolve(&Options::default(), &[MXFP4], false, false),
+            Ok(Resolved::EXACT)
+        );
+        let refused = resolve(
+            &options(&[("--precision", "exact")]).unwrap(),
+            &[MXFP4],
+            false,
+            false,
+        )
+        .expect_err("refused");
+        assert!(refused.contains("tenta serve"), "{refused}");
+    }
+
+    /// **The parser reads the four options' words and refuses everything else.**
+    #[test]
+    fn the_options_parse_their_words() {
+        let all = options(&[
+            ("--precision", "fp8"),
+            ("--prompt-precision", "exact"),
+            ("--decode-precision", "fp8-exchange"),
+            ("--kv-cache", "f16"),
+        ])
+        .expect("parsed");
+        assert_eq!(
+            all,
+            Options {
+                umbrella: Some(Umbrella::Fp8),
+                prompt: Some(Prompt::Exact),
+                decode: Some(Decode::Fp8Exchange),
+                kv_cache: Some(KvCache::F16),
+                kv_cache_named: false,
+                state: None,
+                attention: None,
+                exchange: None,
+                accumulate: None,
+                drafter_split: None,
+                decode_activation: None,
+            }
+        );
+        assert!(all.any());
+        assert!(!Options::default().any());
+        for (option, value) in [
+            ("--precision", "fp16"),
+            ("--prompt-precision", "auto"),
+            ("--decode-precision", "fp4"),
+            ("--kv-cache", "int4"),
+        ] {
+            let refused = options(&[(option, value)]).expect_err("refused");
+            assert!(
+                refused.contains(option) && refused.contains(value),
+                "{refused}"
+            );
+        }
+        let twice =
+            options(&[("--precision", "exact"), ("--precision", "fp8")]).expect_err("twice");
+        assert!(twice.contains("named once"), "{twice}");
+    }
+
+    /// **`--state-precision` is the recurrent state's storage, an operator's option and a required plan entry**:
+    /// `exact` writes nothing, `fp16` and `bf16` ask for the lowered state; a backend that computes only the exact path
+    /// (it takes no other precision option) still takes this one and answers the plan; the other options stay refused
+    /// there.
+    #[test]
+    fn the_recurrent_state_is_an_option_and_a_required_plan_entry() {
+        let exact = options(&[("--state-precision", "exact")]).expect("exact");
+        assert_eq!(exact.state, Some(None));
+        let f32_written = options(&[("--state-precision", "f32")]).expect("f32");
+        assert_eq!(f32_written.state, Some(Some(StatePrecision::F32)));
+        let resolved_f32 = resolve(&f32_written, &[MXFP4], false, false).expect("f32 taken");
+        assert!(
+            !resolved_f32.is_lossy(),
+            "f32 is the opt-out, not a lowering"
+        );
+        let entry = plan_of(&resolved_f32, EXACT_PASS, false, false)
+            .into_iter()
+            .find(|entry| entry.role == role::RECURRENT_STATE)
+            .expect("a state entry");
+        assert_eq!((entry.requirement, entry.encoding), (Role::REQUIRED, 0));
+        let bf16 = options(&[("--state-precision", "bf16")]).expect("bf16");
+        assert_eq!(bf16.state, Some(Some(StatePrecision::Bf16)));
+        assert!(bf16.any());
+        let refused = options(&[("--state-precision", "fp8")]).expect_err("fp8");
+        assert!(
+            refused.contains("--state-precision") && refused.contains("fp8"),
+            "{refused}"
+        );
+        let twice = options(&[("--state-precision", "fp16"), ("--state-precision", "bf16")])
+            .expect_err("twice");
+        assert!(twice.contains("named once"), "{twice}");
+
+        // a backend that takes no precision option takes this one
+        let resolved = resolve(&bf16, &[MXFP4], false, false).expect("taken");
+        assert_eq!(resolved.state, Some(StatePrecision::Bf16));
+        assert!(resolved.is_lossy());
+        assert_eq!(resolved.summary(), "mixed");
+        assert_eq!(
+            resolve(&exact, &[MXFP4], false, false)
+                .expect("exact")
+                .state,
+            None
+        );
+        let other = options(&[("--state-precision", "bf16"), ("--kv-cache", "fp8")]).expect("both");
+        assert!(
+            resolve(&other, &[MXFP4], false, false).is_err(),
+            "the others stay refused"
+        );
+
+        // the plan names the state, required, in role order
+        let plan = plan_of(&resolved, EXACT_PASS, false, false);
+        let entry = plan
+            .iter()
+            .find(|entry| entry.role == role::RECURRENT_STATE)
+            .expect("a state entry");
+        assert_eq!((entry.requirement, entry.encoding), (Role::REQUIRED, 1));
+        let roles: Vec<u32> = plan.iter().map(|entry| entry.role).collect();
+        assert!(roles.windows(2).all(|pair| pair[0] < pair[1]), "{roles:?}");
+        let fp16 = resolve(
+            &options(&[("--state-precision", "fp16")]).unwrap(),
+            &[MXFP4],
+            false,
+            false,
+        )
+        .expect("fp16");
+        let entry = plan_of(&fp16, EXACT_PASS, false, false)
+            .into_iter()
+            .find(|entry| entry.role == role::RECURRENT_STATE)
+            .expect("a state entry");
+        assert_eq!(entry.encoding, FP16);
+        // the exact path writes none
+        assert!(
+            plan_of(&Resolved::EXACT, EXACT_PASS, false, false)
+                .iter()
+                .all(|entry| entry.role != role::RECURRENT_STATE)
+        );
+    }
+
+    /// **An operator's `exact` asks the encoders for the `f32` attention**: a required `f32` pair where the process serves
+    /// encoders only, and the preferred native entry otherwise; the attention option beats it.
+    ///
+    /// **Mutation.** Ask `f32` of a process that serves a decoder, make it preferred, or drop either product: a row below fails.
+    #[test]
+    fn exact_asks_the_encoders_for_the_f32_attention() {
+        for which in [role::ATTENTION_QK, role::ATTENTION_PV] {
+            let asked = plan_of(&Resolved::EXACT, 256, false, true);
+            let entry = asked.iter().find(|e| e.role == which).expect("entry");
+            assert_eq!((entry.requirement, entry.encoding), (Role::REQUIRED, 0));
+            let not_asked = plan_of(&Resolved::EXACT, 256, false, false);
+            let entry = not_asked.iter().find(|e| e.role == which).expect("entry");
+            assert_eq!(
+                (entry.requirement, entry.encoding),
+                (Role::PREFERRED, Role::NATIVE)
+            );
+        }
+    }
+
+    #[test]
+    fn the_attention_option_is_a_required_half_precision_pair_in_the_plan() {
+        let on = options(&[("--attention-precision", "f16")]).expect("f16");
+        assert_eq!(on.attention, Some(Some(AttentionPrecision::F16)));
+        assert!(on.any());
+        let exact = options(&[("--attention-precision", "exact")]).expect("exact");
+        assert_eq!(exact.attention, Some(None));
+        assert!(options(&[("--attention-precision", "fp8")]).is_err());
+        // f32 is the diagnostic way back to the f32-probability attention: a required f32 pair, not a lowered path
+        let f32_pair = options(&[("--attention-precision", "f32")]).expect("f32");
+        assert_eq!(f32_pair.attention, Some(Some(AttentionPrecision::F32)));
+        let mut back = Resolved::EXACT;
+        back.attention = Some(AttentionPrecision::F32);
+        assert!(!back.is_lossy());
+        let back_plan = plan_of(&back, 256, false, false);
+        for which in [role::ATTENTION_QK, role::ATTENTION_PV] {
+            let entry = back_plan.iter().find(|e| e.role == which).expect("entry");
+            assert_eq!((entry.requirement, entry.encoding), (Role::REQUIRED, 0));
+        }
+        assert!(
+            options(&[
+                ("--attention-precision", "f16"),
+                ("--attention-precision", "exact")
+            ])
+            .is_err()
+        );
+        let mut resolved = Resolved::EXACT;
+        resolved.attention = Some(AttentionPrecision::F16);
+        assert!(resolved.is_lossy());
+        let plan = plan_of(&resolved, 256, false, false);
+        for which in [role::ATTENTION_QK, role::ATTENTION_PV] {
+            let entry = plan
+                .iter()
+                .find(|entry| entry.role == which)
+                .expect("an attention entry");
+            assert_eq!((entry.requirement, entry.encoding), (Role::REQUIRED, FP16));
+        }
+        let exact_plan = plan_of(&Resolved::EXACT, 256, false, false);
+        let entry = exact_plan
+            .iter()
+            .find(|entry| entry.role == role::ATTENTION_QK)
+            .expect("entry");
+        assert_eq!(
+            (entry.requirement, entry.encoding),
+            (Role::PREFERRED, Role::NATIVE)
+        );
+    }
+
+    #[test]
+    fn the_exchange_option_is_a_required_entry_naming_its_format() {
+        let bf16 = options(&[("--exchange-precision", "bf16")]).expect("bf16");
+        assert_eq!(bf16.exchange, Some(Some(ExchangeFormat::Bf16)));
+        assert!(bf16.any());
+        let native = options(&[("--exchange-precision", "native")]).expect("native");
+        assert_eq!(native.exchange, Some(None));
+        assert!(options(&[("--exchange-precision", "fp8")]).is_err());
+        assert!(
+            options(&[
+                ("--exchange-precision", "f32"),
+                ("--exchange-precision", "bf16")
+            ])
+            .is_err()
+        );
+        let entry_of = |exchange| {
+            let mut resolved = Resolved::EXACT;
+            resolved.exchange = exchange;
+            plan_of(&resolved, 256, false, false)
+                .into_iter()
+                .find(|entry| entry.role == role::TENSOR_PARALLEL_EXCHANGE)
+        };
+        assert!(entry_of(None).is_none());
+        let bf16 = entry_of(Some(ExchangeFormat::Bf16)).expect("a bf16 entry");
+        assert_eq!((bf16.requirement, bf16.encoding), (Role::REQUIRED, 1));
+        let f32 = entry_of(Some(ExchangeFormat::F32)).expect("an f32 entry");
+        assert_eq!((f32.requirement, f32.encoding), (Role::REQUIRED, 0));
+        // the exact exchange is no lossy part; the BF16 one is named
+        let mut exact = Resolved::EXACT;
+        exact.exchange = Some(ExchangeFormat::F32);
+        assert!(!exact.is_lossy());
+        exact.exchange = Some(ExchangeFormat::Bf16);
+        assert!(exact.is_lossy());
+        // two options naming the exchange's format are refused
+        let both = options(&[
+            ("--exchange-precision", "f32"),
+            ("--decode-precision", "fp8-exchange"),
+        ])
+        .expect("both parse");
+        assert!(resolve(&both, &[], true, false).is_err());
+    }
+
+    /// **The exchange is named on the start-up line and in the effective fields**: the asked word (`native` where
+    /// nothing was written, which on NVIDIA is the BF16 wire), and the wire the backend's effective plan reports
+    /// (`none` on one card). An explicit `bf16` answers differently from the exact path (lossy), an explicit `f32` does
+    /// not, and the unwritten default stays unflagged because the host cannot know the backend's own wire: the
+    /// effective fields are what say it.
+    /// **Mutation caught:** a wire mapped to another word, or the unnamed role read as `f32`.
+    #[test]
+    fn the_exchange_is_named_asked_and_effective() {
+        let mut resolved = Resolved::EXACT;
+        assert_eq!(resolved.exchange_word(), "native");
+        resolved.exchange = Some(ExchangeFormat::Bf16);
+        assert_eq!(resolved.exchange_word(), "bf16");
+        assert!(resolved.is_lossy());
+        assert_eq!(resolved.summary(), "mixed");
+        resolved.exchange = Some(ExchangeFormat::F32);
+        assert_eq!(resolved.exchange_word(), "f32");
+        assert!(!resolved.is_lossy());
+        assert_eq!(resolved.summary(), "exact");
+        let mut compressed = Resolved::EXACT;
+        compressed.decode = (Decode::Fp8Exchange, Chooser::Option);
+        assert_eq!(compressed.exchange_word(), "e4m3-block16");
+
+        use tenta_serving::plugin::TensorCompositionRepr as Composition;
+        let wire = |ranks, exchange_encoding, exchange_block| {
+            let composition = Composition {
+                ranks,
+                exchange_encoding,
+                exchange_block,
+                ..Composition::UNWRITTEN
+            };
+            effective_of(&[]).composed(Some(&composition)).exchange
+        };
+        assert_eq!(wire(2, Composition::ENCODING_BF16, 0), "bf16");
+        assert_eq!(wire(2, Composition::ENCODING_F32, 0), "f32");
+        assert_eq!(wire(4, Composition::ENCODING_F16, 0), "f16");
+        assert_eq!(
+            wire(2, Composition::ENCODING_E4M3, Composition::E4M3_BLOCK),
+            "e4m3-block16"
+        );
+        assert_eq!(wire(1, Composition::ENCODING_BF16, 0), "none");
+        assert_eq!(effective_of(&[]).composed(None).exchange, "none");
+
+        let mut effective = effective_of(&[]);
+        effective.exchange = "bf16";
+        let fields = effective_fields(&Resolved::EXACT, &effective, &[]);
+        assert!(
+            fields.contains(" effective_exchange=bf16 effective_prefill_chunk="),
+            "{fields}"
+        );
+    }
+
+    /// **`--decode-activation-precision` is a required `decode-activation` entry in role order, its own part**
+    /// (TF-P02-104): `fp8` asks E4M3 with one scale a token, `exact` the native blocks, nothing written writes no entry;
+    /// `--precision fp8` never names it; it is lossy and printed; a model without MXFP4 products and a backend whose FP8 is
+    /// the cache alone refuse it; a second spelling and an unknown word are refused.
+    ///
+    /// **Mutation caught:** the entry left out, written preferred, or out of role order; the umbrella taking it.
+    #[test]
+    fn the_decode_activation_option_is_a_required_entry_of_its_own() {
+        let of = |words: &[(&str, &str)], models: &[FrozenModelProfile]| {
+            resolve(&options(words).expect("parsed"), models, true, false)
+        };
+        let entry = |resolved: &Resolved| {
+            let plan = plan_of(resolved, EXACT_PASS, false, false);
+            assert!(plan.windows(2).all(|pair| pair[0].role < pair[1].role));
+            plan.into_iter()
+                .find(|entry| entry.role == role::DECODE_ACTIVATION)
+                .map(|entry| (entry.requirement, entry.encoding, entry.parameters))
+        };
+        let fp8 = of(&[("--decode-activation-precision", "fp8")], &[MXFP4]).expect("fp8");
+        assert_eq!(entry(&fp8), Some((Role::REQUIRED, FP8_E4M3, [0; 4])));
+        assert!(fp8.is_lossy());
+        // beside the model's declared default (FP8 prompt products, head and cache) the summary is mixed
+        assert_eq!(fp8.summary(), "mixed");
+        let exact = of(&[("--decode-activation-precision", "exact")], &[MXFP4]).expect("exact");
+        assert_eq!(entry(&exact), Some((Role::REQUIRED, Role::NATIVE, [0; 4])));
+        for nothing in [
+            of(&[], &[MXFP4]).expect("nothing"),
+            of(&[("--precision", "fp8")], &[MXFP4]).expect("umbrella"),
+        ] {
+            assert_eq!(entry(&nothing), None);
+            assert_eq!(nothing.decode_activation, None);
+        }
+        assert!(of(&[("--decode-activation-precision", "fp8")], &[Q4]).is_err());
+        assert!(
+            resolve(
+                &options(&[("--decode-activation-precision", "fp8")]).expect("parsed"),
+                &[MXFP4],
+                true,
+                true
+            )
+            .is_err()
+        );
+        // an instrument (a command that takes no other precision) takes it alone, over the exact path
+        let instrument = resolve(
+            &options(&[("--decode-activation-precision", "fp8")]).expect("parsed"),
+            &[MXFP4],
+            false,
+            false,
+        )
+        .expect("an instrument");
+        assert_eq!(entry(&instrument), Some((Role::REQUIRED, FP8_E4M3, [0; 4])));
+        assert_eq!(instrument.prompt.0, Prompt::Exact);
+        assert!(
+            resolve(
+                &options(&[("--decode-activation-precision", "fp8")]).expect("parsed"),
+                &[Q4],
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                &options(&[
+                    ("--decode-activation-precision", "fp8"),
+                    ("--prompt-precision", "fp8")
+                ])
+                .expect("parsed"),
+                &[MXFP4],
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(options(&[("--decode-activation-precision", "fp4")]).is_err());
+        assert!(
+            options(&[
+                ("--decode-activation-precision", "fp8"),
+                ("--decode-activation-precision", "exact")
+            ])
+            .is_err()
+        );
+        // the effective plan reads the backend's answer
+        let answered = [Role::answer(
+            &Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, FP8_E4M3, [0; 4]),
+            FP8_E4M3,
+            [0; 4],
+            Role::REASON_HONOURED,
+        )];
+        let effective = effective_of(&answered);
+        assert_eq!(effective.decode_activation, "fp8");
+        assert!(
+            effective_fields(&fp8, &effective, &[MXFP4])
+                .ends_with(" effective_decode_activation=fp8")
+        );
+        assert_eq!(effective_of(&[]).decode_activation, "exact");
+    }
+
+    /// **`--attention-accumulate` is a required plan entry, kept in role order beside the verify lanes**; `native` writes none.
+    #[test]
+    fn the_accumulation_option_is_a_required_entry_in_role_order() {
+        let of = |word: &str| {
+            resolve(
+                &options(&[("--attention-accumulate", word)]).expect("parsed"),
+                &[],
+                true,
+                false,
+            )
+            .expect("resolved")
+        };
+        assert!(
+            !plan_of(&of("native"), EXACT_PASS, false, false)
+                .iter()
+                .any(|entry| entry.role == role::ATTENTION_ACCUMULATE)
+        );
+        for (word, encoding) in [("f16", FP16), ("f32", 0)] {
+            let mut plan = plan_of(&of(word), EXACT_PASS, false, false);
+            insert_in_role_order(&mut plan, verify_lanes_request(true));
+            assert!(plan.windows(2).all(|pair| pair[0].role < pair[1].role));
+            let entry = plan
+                .iter()
+                .find(|entry| entry.role == role::ATTENTION_ACCUMULATE)
+                .expect("the entry");
+            assert_eq!(
+                (entry.requirement, entry.encoding),
+                (Role::REQUIRED, encoding)
+            );
+            assert!(plan.windows(2).all(|pair| pair[0].role <= pair[1].role));
+        }
+        assert!(options(&[("--attention-accumulate", "f8")]).is_err());
+    }
+
+    /// **`--drafter-split` is a preferred `drafter-split` entry, after every other role** (TF-P02-104 S4): `group` asks `1`,
+    /// `one-card` `0`, nothing written no entry; another word and the option twice are refused.
+    ///
+    /// **Mutation caught:** the entry written required (a backend that does not list the role would refuse the load), or
+    /// the two words swapped.
+    #[test]
+    fn the_drafter_split_option_is_a_preferred_entry() {
+        let of = |words: &[(&str, &str)]| {
+            plan_of(
+                &resolve(&options(words).expect("parsed"), &[], true, false).expect("resolved"),
+                EXACT_PASS,
+                false,
+                false,
+            )
+        };
+        assert!(
+            !of(&[])
+                .iter()
+                .any(|entry| entry.role == role::DRAFTER_SPLIT)
+        );
+        for (word, asked) in [("group", 1), ("one-card", 0)] {
+            let plan = of(&[("--drafter-split", word)]);
+            let entry = plan
+                .iter()
+                .find(|entry| entry.role == role::DRAFTER_SPLIT)
+                .expect("the entry");
+            assert_eq!(
+                (entry.requirement, entry.encoding, entry.parameters),
+                (Role::PREFERRED, Role::NATIVE, [asked, 0, 0, 0])
+            );
+            assert!(plan.windows(2).all(|pair| pair[0].role < pair[1].role));
+        }
+        assert!(options(&[("--drafter-split", "both")]).is_err());
+        assert!(options(&[("--drafter-split", "group"), ("--drafter-split", "group")]).is_err());
+    }
+
+    /// **The effective prompt names the integer product** (owner decision of 2026-11-06, the CPU hybrid decoder): a backend that answers the prompt activation in `Q8` blocks is reported as `q8`,
+    /// not as the exact path, and is not a plan whose mixed rounds the exact proof covers.
+    ///
+    /// **Mutation caught:** a `q8` answer folded into `exact` in the run's line.
+    #[test]
+    fn an_integer_prompt_is_reported_as_q8() {
+        let plan = [Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            Q8_BLOCKS,
+            [0; 4],
+        )];
+        assert_eq!(effective_of(&plan).prompt.0, "q8");
+        assert!(!served_mixed_plan(Some(&plan)).exact_compute);
+    }
+
+    /// **A CPU decoder's integer decode** (owner decision of 2026-11-25, ADR-0050 amendment of 2026-11-26).
+    /// `--decode-activation-precision q8` writes the required `Q8` entry, lossy in the summary; its `exact` stays the
+    /// required native entry. Where the backend's architecture row is on, a decoder's plan with nothing written about
+    /// the decode gains a preferred `Q8` entry, in role order, whatever the command (an instrument's default is the
+    /// server's); `--decode-precision exact`, `--precision exact` and an operator's exact prompt write none, and an
+    /// operator's own entry is left as written. The run's line names what was asked, the effective line a `Q8` answer as
+    /// `q8`, and such a plan is not one the exact mixed-round proof covers. The site asks the default for a decoder on
+    /// a backend whose row is on, and x86-64's row is off, as measured. A side model without a cache is not sent the
+    /// integer decode.
+    ///
+    /// **Mutation caught (2026-11-26):** the default written required; written beside an operator's exact prompt, beside
+    /// `--decode-precision exact` or over an operator's own entry; the `q8` word not counted as lossy; a `Q8` answer
+    /// folded into `exact` in the effective line or in the mixed-round reading; the site asking it for an encoder or
+    /// without the row; x86-64's row turned on; a tower sent the integer decode.
+    #[test]
+    fn a_cpu_decoders_integer_decode_is_the_operators_word_or_its_architectures_row() {
+        let planned = |words: &[(&str, &str)], takes: bool, row: bool| {
+            let resolved =
+                resolve(&options(words).expect("parsed"), &[Q4], takes, false).expect("resolved");
+            let mut plan = plan_of(&resolved, EXACT_PASS, true, false);
+            if row && let Some(entry) = integer_decode_entry(&resolved, &plan) {
+                insert_in_role_order(&mut plan, entry);
+            }
+            assert!(plan.windows(2).all(|pair| pair[0].role < pair[1].role));
+            (
+                plan.iter()
+                    .find(|entry| entry.role == role::DECODE_ACTIVATION)
+                    .map(|entry| (entry.requirement, entry.encoding, entry.parameters)),
+                decode_activation_word(&resolved, &plan),
+            )
+        };
+        let integer = (
+            Some((Role::PREFERRED, Q8_BLOCKS, [0; 4])),
+            "q8/backend-default",
+        );
+        let none = (None, "native");
+        // where the row is on
+        assert_eq!(planned(&[], true, true), integer);
+        assert_eq!(
+            planned(&[], false, true),
+            integer,
+            "an instrument's default"
+        );
+        assert_eq!(
+            planned(&[("--prompt-precision", "q8")], true, true),
+            integer
+        );
+        assert_eq!(planned(&[("--kv-cache", "f16")], true, true), integer);
+        assert_eq!(
+            planned(&[("--decode-precision", "exact")], true, true),
+            none
+        );
+        assert_eq!(planned(&[("--precision", "exact")], true, true), none);
+        assert_eq!(
+            planned(&[("--prompt-precision", "exact")], true, true),
+            none
+        );
+        // the operator's words, whatever the row
+        for row in [false, true] {
+            assert_eq!(
+                planned(&[("--decode-activation-precision", "q8")], true, row),
+                (Some((Role::REQUIRED, Q8_BLOCKS, [0; 4])), "q8/option")
+            );
+            assert_eq!(
+                planned(
+                    &[
+                        ("--prompt-precision", "exact"),
+                        ("--decode-activation-precision", "q8")
+                    ],
+                    true,
+                    row
+                ),
+                (Some((Role::REQUIRED, Q8_BLOCKS, [0; 4])), "q8/option")
+            );
+            assert_eq!(
+                planned(&[("--decode-activation-precision", "exact")], true, row),
+                (Some((Role::REQUIRED, Role::NATIVE, [0; 4])), "exact/option")
+            );
+        }
+        // where it is off, nothing written writes nothing
+        assert_eq!(planned(&[], true, false), none);
+        let q8 = resolve(
+            &options(&[("--decode-activation-precision", "q8")]).expect("parsed"),
+            &[Q4],
+            true,
+            false,
+        )
+        .expect("q8");
+        assert!(q8.is_lossy());
+        assert_eq!(q8.summary(), "mixed");
+        assert!(options(&[("--decode-activation-precision", "q4")]).is_err());
+        // the effective plan reads the backend's answer
+        let answered = [Role::answer(
+            &Role::request(role::DECODE_ACTIVATION, Role::PREFERRED, Q8_BLOCKS, [0; 4]),
+            Q8_BLOCKS,
+            [0; 4],
+            Role::REASON_HONOURED,
+        )];
+        let effective = effective_of(&answered);
+        assert_eq!(effective.decode_activation, "q8");
+        assert!(
+            effective_fields(&Resolved::EXACT, &effective, &[Q4])
+                .ends_with(" effective_decode_activation=q8")
+        );
+        assert!(!served_mixed_plan(Some(&answered)).exact_compute);
+        // a decode the backend did not compute in integers (Whisper: native, not computed) reads exact
+        let declined = [Role::answer(
+            &Role::request(role::DECODE_ACTIVATION, Role::PREFERRED, Q8_BLOCKS, [0; 4]),
+            Role::NATIVE,
+            [0; 4],
+            Role::REASON_NOT_COMPUTED,
+        )];
+        assert_eq!(effective_of(&declined).decode_activation, "exact");
+        // a side model without a cache is not sent the integer decode; a speech model, and any other decode word, keep theirs
+        let integer_decode =
+            Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, Q8_BLOCKS, [0; 4]);
+        let narrowed = Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, FP8_E4M3, [0; 4]);
+        let prompt = Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::REQUIRED,
+            F32_ACTIVATION,
+            [0; 4],
+        );
+        for profile in [
+            tenta_serving::vision_artifact::VISION_PROFILE,
+            tenta_serving::piper_artifact::PIPER_PROFILE,
+        ] {
+            assert_eq!(
+                side_load_plan(&[prompt, integer_decode], profile, false).as_ref(),
+                &[prompt]
+            );
+            assert_eq!(
+                side_load_plan(&[prompt, narrowed], profile, false).as_ref(),
+                &[prompt, narrowed]
+            );
+        }
+        assert_eq!(
+            side_load_plan(&[prompt, integer_decode], "a-speech-model", false).as_ref(),
+            &[prompt, integer_decode]
+        );
+        // the site: a decoder, on a backend whose architecture's row is on
+        let site: String = include_str!("main.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(site.contains(
+            "if arguments.backend.decodes_in_integers_by_default() && !all_encoders && let Some(entry) = \
+             precision::integer_decode_entry(&resolved, &plan) { precision::insert_in_role_order(&mut plan, entry); }"
+        ));
+        assert!(site.contains("precision::decode_activation_word(&resolved, &plan),"));
+        // the rows as measured: x86-64 loses a tenth of its decode to the integer product (7950X, 2026-11-26); the
+        // GB10 gains a tenth to a quarter (2026-11-26); an Apple CPU has no served cell
+        use crate::backend::integer_decode_on;
+        for os in ["linux", "windows", "macos"] {
+            assert!(!integer_decode_on("x86_64", os), "x86-64 on {os}");
+            assert_eq!(
+                integer_decode_on("aarch64", os),
+                os == "linux",
+                "aarch64 on {os}"
+            );
+            assert!(
+                !integer_decode_on("riscv64", os),
+                "an architecture without a row"
+            );
+        }
+        // the host's own target reads its row, and only the CPU backend asks it
+        assert_eq!(
+            crate::backend::Backend::Cpu.decodes_in_integers_by_default(),
+            cfg!(all(target_arch = "aarch64", target_os = "linux"))
+        );
+        assert!(!crate::backend::Backend::Amd.decodes_in_integers_by_default());
+    }
+
+    /// **`--prompt-precision w8a8` is a required `int8` prompt activation** (owner decision of 2026-11-09: the Apple GPU W8A8
+    /// prompt product is an option, never a default): the plan requires the registry's row-major `int8` code for the prompt
+    /// activation, the attention entries stay the model's own, the pass is the exact path's, and the effective line names
+    /// `w8a8` when the backend answers `int8`. A backend whose `fp8` is the cache alone (NVIDIA) refuses it by name before
+    /// anything loads; nobody who does not write the flag is asked for it.
+    ///
+    /// **Mutation caught:** `w8a8` sent preferred (a backend would fall back silently), sent as `Q8` blocks or as the
+    /// attention's encoding, folded into `exact` in the run's line, or admitted by the NVIDIA resolution.
+    #[test]
+    fn w8a8_is_a_required_int8_prompt_activation() {
+        let w8a8 = resolve(
+            &options(&[("--prompt-precision", "w8a8")]).unwrap(),
+            &[Q4],
+            true,
+            false,
+        )
+        .expect("w8a8");
+        assert_eq!(w8a8.prompt, (Prompt::W8a8, Chooser::Option));
+        assert_eq!(w8a8.prompt.0.as_str(), "w8a8");
+        assert_eq!(w8a8.summary(), "mixed");
+        let plan = plan_of(&w8a8, pass_of(&w8a8, None), false, false);
+        tenta_serving::plugin::admit_precision_plan(
+            &plan,
+            tenta_serving::plugin::GroupFunction::SetPrecisionPlan,
+        )
+        .expect("an admitted plan");
+        let of = |id: u32| *plan.iter().find(|entry| entry.role == id).expect("role");
+        let prompt = of(role::PROMPT_ACTIVATION);
+        assert_eq!(
+            (prompt.encoding, prompt.requirement),
+            (INT8, Role::REQUIRED)
+        );
+        assert_eq!(of(role::ATTENTION_QK).encoding, Role::NATIVE);
+        assert_eq!(of(role::ATTENTION_PV).encoding, Role::NATIVE);
+        assert_eq!(of(role::PROMPT_PASS).parameters[0], EXACT_PASS as u64);
+        assert!(native_only(&plan).is_err());
+        let effective = [Role::answer(&prompt, INT8, [0; 4], Role::REASON_HONOURED)];
+        assert_eq!(effective_of(&effective).prompt.0, "w8a8");
+        assert!(plan_honoured(&effective).is_ok());
+        assert!(!served_mixed_plan(Some(&effective)).exact_compute);
+        assert!(plan_fields(&effective).contains("prompt-activation=int8/"));
+        // the NVIDIA backend computes no prompt product but its own: refused by name
+        let refused = resolve(
+            &options(&[("--prompt-precision", "w8a8")]).unwrap(),
+            &[Q4],
+            true,
+            true,
+        )
+        .expect_err("refused");
+        assert!(refused.contains("--prompt-precision"), "{refused}");
+        // the default asks nothing of it
+        let plain = resolve(&Options::default(), &[Q4], true, false).expect("auto");
+        let plan = plan_of(&plain, pass_of(&plain, None), false, false);
+        assert!(plan.iter().all(|entry| entry.encoding != INT8));
+    }
+}

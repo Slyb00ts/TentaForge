@@ -1,0 +1,176 @@
+// =============================================================================
+// File: record_layout.rs
+// Description: Where a seat's recurrent state and convolution window sit in the hybrid engine's state records: one record a slot, its own stride with a tail page, and the one address function every dispatch reads them through.
+// Example: cargo test -p tenta-backend-amd --lib record_layout
+// =============================================================================
+
+//! **One record a slot.** A slot of the state pool (`state_pages`: a seat's own recurrence or a
+//! verify shadow) is one record: the recurrent state of every recurrent layer this card walks,
+//! layer after layer, then the convolution window of every such layer, then a tail page. Records
+//! sit [`RecordLayout::stride`] bytes apart, so slot `i` starts at `base + i x stride`.
+//!
+//! **The tail page is the record's own.** The chunked delta rule keeps two state loads in flight
+//! and reads up to [`STATE_TAIL_BYTES`] past the last row it walks; that read lands inside the
+//! record (in its windows or its tail), never in a neighbour's bytes, so a record placed alone in
+//! a reserved range with nothing mapped beside it is read without a fault (ADR-0067 step 2, the
+//! memory plan's section 3.1). Before this layout the over-read was covered by one 4 KiB tail after
+//! the last slot of a single buffer, which holds only while every slot is mapped.
+//!
+//! **Only where bytes sit changes.** Every address of a state, a window or a fold delta between two
+//! seats is computed here; the kernels add what they are told to the base they are told, so a row's
+//! bits do not depend on the layout.
+
+use crate::memory::PAGE_BYTES;
+
+/// **How far past its last row a state walk reads**: the chunked rule's second load in flight.
+pub(crate) const STATE_TAIL_BYTES: u64 = 4_096;
+
+/// **The layout of the state records of one engine on one card**: `slots` records of `layers`
+/// recurrent layers, each layer `state_span` state elements and `window_span` window elements of
+/// four bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordLayout {
+    slots: usize,
+    layers: usize,
+    state_span: usize,
+    window_span: usize,
+    align: u64,
+    stride: u64,
+}
+
+impl RecordLayout {
+    /// The layout of `slots` records, each rounded up to a whole number of `align` bytes (a page,
+    /// or the granule a record is mapped in); `align` of zero is a page.
+    #[must_use]
+    pub(crate) const fn new(
+        slots: usize,
+        layers: usize,
+        state_span: usize,
+        window_span: usize,
+        align: u64,
+    ) -> Self {
+        let align = if align == 0 { PAGE_BYTES } else { align };
+        let held = (layers as u64) * ((state_span + window_span) as u64) * 4 + STATE_TAIL_BYTES;
+        Self {
+            slots,
+            layers,
+            state_span,
+            window_span,
+            align,
+            stride: held.div_ceil(align) * align,
+        }
+    }
+
+    /// Records the layout holds.
+    #[must_use]
+    pub(crate) const fn slots(&self) -> usize {
+        self.slots
+    }
+
+    /// The bytes a record is rounded up to a whole number of.
+    #[must_use]
+    pub(crate) const fn align(&self) -> u64 {
+        self.align
+    }
+
+    /// Bytes from one record's start to the next: its state, its windows and its tail, rounded.
+    #[must_use]
+    pub(crate) const fn stride(&self) -> u64 {
+        self.stride
+    }
+
+    /// **Bytes the records take**, every slot's whole stride; a layout of no recurrent layer holds
+    /// nothing.
+    #[must_use]
+    pub(crate) const fn bytes(&self) -> u64 {
+        if self.layers == 0 {
+            0
+        } else {
+            self.slots as u64 * self.stride
+        }
+    }
+
+    /// Offset of slot `slot`'s record from the records' base.
+    #[must_use]
+    pub(crate) const fn slot(&self, slot: usize) -> u64 {
+        slot as u64 * self.stride()
+    }
+
+    /// Offset of recurrent layer `layer`'s state of slot `slot`.
+    #[must_use]
+    pub(crate) const fn state(&self, slot: usize, layer: usize) -> u64 {
+        self.slot(slot) + (layer * self.state_span * 4) as u64
+    }
+
+    /// Offset of recurrent layer `layer`'s window of slot `slot`: past every layer's state.
+    #[must_use]
+    pub(crate) const fn window(&self, slot: usize, layer: usize) -> u64 {
+        self.slot(slot) + ((self.layers * self.state_span + layer * self.window_span) * 4) as u64
+    }
+
+    /// Bytes of one slot's states, every layer's, contiguous from [`Self::state`] of layer zero.
+    #[must_use]
+    pub(crate) const fn states_bytes(&self) -> usize {
+        self.layers * self.state_span * 4
+    }
+
+    /// Bytes of one slot's windows, every layer's, contiguous from [`Self::window`] of layer zero.
+    #[must_use]
+    pub(crate) const fn windows_bytes(&self) -> usize {
+        self.layers * self.window_span * 4
+    }
+
+    /// **What a fold entry adds to its lead's state or window address** to reach slot `to`'s from
+    /// slot `from`'s, at the same layer: the records' distance, wrapping as the card's add does.
+    #[must_use]
+    pub(crate) const fn delta(&self, from: usize, to: usize) -> u64 {
+        self.slot(to).wrapping_sub(self.slot(from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A record holds its state, its windows and the over-read, and no two records meet**: the
+    /// 27B's own figures on one card (48 recurrent layers, 24 value heads of 128 x 128, a window of
+    /// 3 x 10,240) give a record of 81,395,712 bytes and a tail page, a page-rounded stride of
+    /// 81,399,808 and a granule-rounded one of 39 granules; every layer's state and window lies
+    /// inside its own slot's stride with the tail after the last window.
+    ///
+    /// **Mutation caught:** a stride without the tail (the last state's over-read reaches the next
+    /// record), windows addressed from the slot's start (they overlap the states), or a delta that
+    /// ignores the stride.
+    #[test]
+    fn a_record_holds_its_state_its_windows_and_its_tail() {
+        let (layers, state_span, window_span) = (48, 24 * 128 * 128, 3 * 10_240);
+        let page = RecordLayout::new(4, layers, state_span, window_span, 0);
+        assert_eq!(page.stride(), 81_395_712 + 4_096);
+        assert_eq!(page.bytes(), 4 * (81_395_712 + 4_096));
+        let granule = RecordLayout::new(4, layers, state_span, window_span, 2 << 20);
+        assert_eq!(granule.stride(), 39 * (2 << 20));
+        for layout in [page, granule] {
+            for slot in 0..4 {
+                let start = layout.slot(slot);
+                let end = start + layout.stride();
+                for layer in 0..layers {
+                    let state = layout.state(slot, layer);
+                    assert!(state >= start && state + (state_span * 4) as u64 <= end);
+                    let window = layout.window(slot, layer);
+                    assert!(window >= layout.state(slot, layers - 1) + (state_span * 4) as u64);
+                    assert!(window + (window_span * 4) as u64 + STATE_TAIL_BYTES <= end);
+                }
+                // the last state's over-read stays in its own record
+                let last = layout.state(slot, layers - 1) + (state_span * 4) as u64;
+                assert!(last + STATE_TAIL_BYTES <= end);
+                assert_eq!(
+                    layout.window(slot, 0),
+                    layout.state(slot, 0) + layout.states_bytes() as u64
+                );
+            }
+            assert_eq!(layout.delta(3, 1), 0u64.wrapping_sub(2 * layout.stride()));
+            assert_eq!(layout.delta(1, 3), 2 * layout.stride());
+        }
+        assert_eq!(RecordLayout::new(4, 0, 0, 0, 0).bytes(), 0);
+    }
+}

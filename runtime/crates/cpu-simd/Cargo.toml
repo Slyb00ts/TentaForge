@@ -1,0 +1,13 @@
+[package]
+name = "tenta-cpu-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# No dependencies, not even for tests (TF-P02-092 CG0, owner decision 2026-10-12). This crate is
+# the one reviewed `unsafe` boundary for CPU SIMD and the CPU worker pool; everything it needs is in
+# `std`, so its review covers every line that runs.

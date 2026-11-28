@@ -1,0 +1,13 @@
+[package]
+name = "tenta-execution-artifact"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,4 @@
+phase high
+node 1 TokenEmbedding:Q4K 0 F32 1,4,16 -
+node 0 TokenInput - U32 1,4 -
+expect-validation NonTopologicalInput { node: NodeId(1), input: NodeId(0) }

@@ -1,0 +1,13 @@
+[package]
+name = "tenta-tensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+tenta-quant = { path = "../quant" }
+
+[lib]
+path = "src/lib.rs"

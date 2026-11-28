@@ -1,0 +1,1920 @@
+// =============================================================================
+// File: attention_flash_wide.rs
+// Description: The prompt attention of a head of two hundred and fifty-six elements on the matrix unit. One wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles, which is the shape the reference runs and the shape this tree's Bielik prefill already has at half the head width. The head is twice as wide, so the key and value operands are staged eight dimension tiles at a time instead of being held whole.
+// Example: kernel-forge attention-flash-wide backends/amd/asm/attention_flash_wide_gfx1201_v1.s
+// =============================================================================
+
+use super::BLOCK_POSITIONS;
+use crate::asm::Source;
+
+/// Query tokens and keys in one matrix tile.
+const TILE: usize = 16;
+/// **Workgroups the DFlash drafter's attention cuts each head's key walk into** (TF-P02-095 S18):
+/// thirty-two heads of a draft block were thirty-two workgroups of one wave on sixty-four compute
+/// units, each walking a window of up to 2,048 keys one dependent tile at a time.
+pub const DFLASH_KEY_SPLITS: usize = 8;
+/// Bytes one split of one head publishes its accumulator in: eight dimension tiles of 32 lanes'
+/// eight values.
+const SPLIT_SLOT: usize = 8 * 32 * 8 * 4;
+/// Bytes one split of one head publishes its maximum and total in, a pair a lane.
+const SPLIT_PAIR: usize = 32 * 8;
+/// **The scratch one draft dispatch's splits publish through**, a seat's region: every head's
+/// splits' accumulators, then their maxima and totals, then one arrival counter a head.
+pub const DFLASH_SPLIT_REGION: usize =
+    (32 * DFLASH_KEY_SPLITS * (SPLIT_SLOT + SPLIT_PAIR) + 32 * 4).next_multiple_of(4096);
+/// Where the scratch region of a split draft attention lives in its argument block: the eight
+/// bytes after the block-table row.
+pub const DFLASH_SPLIT_ARGUMENT: usize = 40;
+/// Elements one cache position occupies: the key heads of one position, side by side. The same
+/// for both geometries below, which is what lets them share the cache programs.
+const KV_STRIDE: usize = 1024;
+
+/// **A model's attention shape, multiplied into the machine code.** Every field appears as an
+/// immediate, so a program emitted for one geometry addresses that model's buffers and no other.
+#[derive(Clone, Copy)]
+struct Geometry {
+    /// Elements of one head.
+    head_dim: usize,
+    /// Elements one token of the query occupies: the query heads side by side.
+    query_stride: usize,
+    /// Query heads sharing one key head.
+    group: usize,
+    /// Query heads.
+    heads: usize,
+    /// Elements one cache position occupies: the key heads side by side.
+    kv_stride: usize,
+    /// Whether a query sees only the keys up to its own position. A bidirectional encoder's does
+    /// not: every query sees every key of the chunk (TF-P02-079, Nemotron).
+    causal: bool,
+    /// Inclusive local attention radius, or the whole input.
+    radius: Option<usize>,
+    /// Two waves sum partial scores across a physically wider head.
+    split_head: bool,
+    /// The model can define attention scores without the usual width scaling.
+    unit_scale: bool,
+    /// **A workgroup is the query heads sharing one key head** (TF-P02-095 S17): one wave a head,
+    /// the same sixteen query tokens, and each key tile staged once through the group segment for
+    /// all of them instead of read by every wave from memory.
+    grouped: bool,
+    /// **Workgroups a head's key walk is cut into** (TF-P02-095 S18): one walks every key tile; more
+    /// walk a run of them each, publish their partial maximum, total and accumulator, and the last
+    /// to arrive folds them in split order.
+    key_splits: usize,
+    /// **One sequence slice of a tensor-parallel grid** (ADR-0049 slice S24-8): the card's cache
+    /// holds every `s`-th block of a seat, compacted, so the walk reads its table entry by entry
+    /// while the true position of tile `i` is `16·(c + i·s)` (`c` and `s` arguments), which is what
+    /// the causal bound and the walk's end read. Nothing is normalized: the record of every query
+    /// and head is its accumulator, maximum and total, for the merge across the slices.
+    grid: bool,
+}
+
+impl Geometry {
+    const fn dim_tiles(self) -> usize {
+        self.head_dim / if self.split_head { 2 * TILE } else { TILE }
+    }
+
+    /// Dimension tiles of the key or the value staged at once.
+    ///
+    /// **This is what the width costs.** At two hundred and fifty-six the output accumulator alone
+    /// is a hundred and twenty-eight registers and the query sixty-four, so the operands are staged
+    /// in halves through one scratch area that the key uses first and the value uses after the
+    /// softmax. At one hundred and twenty-eight the same halving leaves room to spare.
+    const fn stage(self) -> usize {
+        self.dim_tiles() / 2
+    }
+}
+
+/// `qwen35`'s full-attention layers: twenty-four heads of two hundred and fifty-six over four key
+/// heads.
+const QWEN35: Geometry = Geometry {
+    head_dim: 256,
+    query_stride: 6144,
+    group: 6,
+    heads: 24,
+    kv_stride: KV_STRIDE,
+    causal: true,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: true,
+    key_splits: 1,
+    grid: false,
+};
+
+/// **One card's share of `qwen35`'s heads on a tensor-parallel group** (TF-P02-095 S13 for the
+/// pair; ADR-0049 slice S24-7 for every share shape): `key_heads` key heads of two hundred and
+/// fifty-six and their six query heads each, compact, so a card's cache row is the key heads it
+/// holds. Every head's arithmetic is [`QWEN35`]'s; only the head count and the strides it
+/// addresses by change. Two key heads is the pair's twelve-head program, byte for byte; one is a
+/// group of four's (and the one-key-head cards of a group of three).
+const fn qwen35_share(key_heads: usize) -> Geometry {
+    Geometry {
+        head_dim: 256,
+        query_stride: key_heads * 6 * 256,
+        group: 6,
+        heads: key_heads * 6,
+        kv_stride: key_heads * 256,
+        causal: true,
+        radius: None,
+        split_head: false,
+        unit_scale: false,
+        grouped: true,
+        key_splits: 1,
+        grid: false,
+    }
+}
+
+/// **Qwen3.5's small hybrids' full-attention layers** (0.8B: 8 heads over 2 key heads, 4B: 16 over 4):
+/// gated heads of 256 with four query heads to a key head, a compact cache row of `key_heads` key heads.
+/// Every head's arithmetic is [`QWEN35`]'s; only the group, the head count and the strides it
+/// addresses by change.
+const fn qwen35_small(key_heads: usize) -> Geometry {
+    Geometry {
+        head_dim: 256,
+        query_stride: key_heads * 4 * 256,
+        group: 4,
+        heads: key_heads * 4,
+        kv_stride: key_heads * 256,
+        causal: true,
+        radius: None,
+        split_head: false,
+        unit_scale: false,
+        grouped: true,
+        key_splits: 1,
+        grid: false,
+    }
+}
+
+/// **One sequence slice of a tensor-parallel grid over `qwen35`'s heads** (ADR-0049 slice S24-8):
+/// the key-head group's `key_heads` key heads of 256 and their six query heads each — every key
+/// head (the twenty-four-head geometry), two or one — over the slice's blocks of the cache. Every
+/// head's arithmetic in a tile is [`QWEN35`]'s; the walk and the epilogue are the slice's.
+const fn qwen35_grid(key_heads: usize) -> Geometry {
+    Geometry {
+        grid: true,
+        ..qwen35_share(key_heads)
+    }
+}
+
+/// **Dense `qwen3`'s layers** (TF-P02-079): sixteen heads of one hundred and twenty-eight over
+/// eight key heads, which is Jina embeddings v5 small and Qwen3-Reranker 0.6B. The cache row is the
+/// same thousand and twenty-four elements, so the append and the block table are shared.
+const QWEN3: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 2048,
+    group: 2,
+    heads: 16,
+    kv_stride: KV_STRIDE,
+    causal: true,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+};
+
+/// **The routed engine's layers** (OLMoE-1B-7B, ADR-0066 amendment of 2026-11-05): sixteen heads of
+/// one hundred and twenty-eight over sixteen key heads, **one query head a key head**, a query and a
+/// cache row of 2,048. The query-to-key ratio is [`Geometry::group`], one here; every head's
+/// arithmetic is [`QWEN3`]'s, and only the group, the cache row and the file change.
+const MHA128: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 2048,
+    group: 1,
+    heads: 16,
+    kv_stride: 2048,
+    causal: true,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+};
+
+/// **Qwen3-Reranker 4B's layers** (TF-P02-079 slice 4): thirty-two heads of one hundred and
+/// twenty-eight over the same eight key heads, so four query heads share one; the same cache row.
+const QWEN3_32: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 4096,
+    group: 4,
+    heads: 32,
+    kv_stride: KV_STRIDE,
+    causal: true,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+};
+
+/// **The Llama 3.2 1B encoders' layers, bidirectional** (TF-P02-079, Nemotron): thirty-two heads
+/// of sixty-four over eight key heads, four query heads to a key head, a cache row of five hundred
+/// and twelve, and no causal mask — every query of the chunk sees every key of it.
+const LLAMA_BIDIRECTIONAL: Geometry = Geometry {
+    head_dim: 64,
+    query_stride: 2048,
+    group: 4,
+    heads: 32,
+    kv_stride: 512,
+    causal: false,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+};
+
+/// **The DFlash drafter's attention** (TF-P02-021): thirty-two heads of one hundred and
+/// twenty-eight over eight key heads, every query of a draft block over every key of the seat's
+/// drafter context and of the block itself, no causal mask, and the publisher's window: a key at
+/// most 2047 positions from the query on either side (half of its 4095-position window). The
+/// scores are scaled by one over the square root of the head width, as the drafter declares.
+const DFLASH: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 4096,
+    group: 4,
+    heads: 32,
+    kv_stride: KV_STRIDE,
+    causal: false,
+    radius: Some(2047),
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: DFLASH_KEY_SPLITS,
+    grid: false,
+};
+
+/// **Workgroups the DSpine drafter's attention cuts each head's key walk into** (TF-P02-104 S3): its
+/// window is four times DFlash's, so the walk is cut four times finer than [`DFLASH_KEY_SPLITS`]
+/// would leave it, about 512 keys a split at a full window.
+pub const DSPINE_KEY_SPLITS: usize = 16;
+/// **The scratch one DSpine draft dispatch's splits publish through**, a seat's region, laid out as
+/// [`DFLASH_SPLIT_REGION`]'s at [`DSPINE_KEY_SPLITS`].
+pub const DSPINE_SPLIT_REGION: usize =
+    (32 * DSPINE_KEY_SPLITS * (SPLIT_SLOT + SPLIT_PAIR) + 32 * 4).next_multiple_of(4096);
+/// **The DSpine drafter's window** (`sliding_window` 8192, FlashAttention `window_left = 8191`): a
+/// query sees the keys at most this many positions behind it.
+pub const DSPINE_RADIUS: usize = 8191;
+
+/// **The DSpine drafter's attention** (TF-P02-104 S3, `sglang_dspine/layers/attention.py:107-193` of
+/// the publisher's code): DFlash's geometry, thirty-two heads of one hundred and twenty-eight over
+/// eight key heads, but **causal** — a block row sees the drafter context and the block's rows up to
+/// its own — and within a one-sided window: a key at most [`DSPINE_RADIUS`] positions behind the
+/// query.
+const DSPINE: Geometry = Geometry {
+    head_dim: 128,
+    query_stride: 4096,
+    group: 4,
+    heads: 32,
+    kv_stride: KV_STRIDE,
+    causal: true,
+    radius: Some(DSPINE_RADIUS),
+    split_head: false,
+    unit_scale: false,
+    grouped: false,
+    key_splits: DSPINE_KEY_SPLITS,
+    grid: false,
+};
+
+/// **One rank's share of the DSpine drafter's heads over a tensor pair** (TF-P02-104 S4, the drafter
+/// split over the group's cards by key head): sixteen heads of 128 over four key heads, a query row of
+/// 2,048 and a cache row of 512; everything else [`DSPINE`]'s, so a head answers what it answers on one
+/// card.
+const DSPINE_H16: Geometry = Geometry {
+    query_stride: 2048,
+    heads: 16,
+    kv_stride: 512,
+    ..DSPINE
+};
+
+/// The same over a group of four: eight heads over two key heads, rows of 1,024 and 256.
+const DSPINE_H8: Geometry = Geometry {
+    query_stride: 1024,
+    heads: 8,
+    kv_stride: 256,
+    ..DSPINE
+};
+
+/// **Workgroups one seat of the all-seats DSpine attention takes at `heads`**, as a shift: a tile of
+/// sixteen rows, the heads and [`DSPINE_KEY_SPLITS`] splits.
+#[must_use]
+pub const fn dspine_seat_shift(heads: usize) -> u32 {
+    (heads * DSPINE_KEY_SPLITS).trailing_zeros()
+}
+
+const GEMMA_SLIDING: Geometry = Geometry {
+    head_dim: 256,
+    query_stride: 1024,
+    group: 2,
+    heads: 4,
+    kv_stride: 512,
+    causal: false,
+    radius: Some(512),
+    split_head: false,
+    unit_scale: true,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+};
+
+const GEMMA_FULL: Geometry = Geometry {
+    head_dim: 512,
+    query_stride: 2048,
+    group: 4,
+    heads: 4,
+    kv_stride: 512,
+    causal: false,
+    radius: None,
+    split_head: true,
+    unit_scale: true,
+    grouped: false,
+    key_splits: 1,
+    grid: false,
+};
+
+pub fn write_gemma_sliding() -> String {
+    emit(GEMMA_SLIDING, false)
+}
+
+/// The DFlash drafter's block attention: [`DFLASH`].
+pub fn write_dflash() -> String {
+    emit(DFLASH, false)
+}
+
+/// The DSpine drafter's block attention: [`DSPINE`].
+pub fn write_dspine() -> String {
+    emit(DSPINE, false)
+}
+
+/// **The DSpine drafter's block attention over every seat of a draft in one dispatch** (TF-P02-104
+/// S4): [`write_dspine`]'s program behind a prologue that reads, from the dispatch's only argument
+/// (`0x0`, a table of [`SEAT_RECORD_BYTES`]-byte records), the arguments a dispatch of that seat
+/// alone would carry, and the workgroup's own identifier within its seat. Workgroup `w` is seat
+/// `w >> DSPINE_SEAT_SHIFT`, its workgroup `w mod 2^DSPINE_SEAT_SHIFT` (a block of sixteen rows over
+/// thirty-two heads and [`DSPINE_KEY_SPLITS`] splits), so every seat runs the instructions a dispatch
+/// of it alone runs over the same arguments: the same bits.
+pub fn write_dspine_seats() -> String {
+    emit_with(DSPINE, false, true)
+}
+
+/// [`write_dspine_seats`] over one rank's heads of a tensor pair ([`DSPINE_H16`]).
+pub fn write_dspine_seats_h16() -> String {
+    emit_with(DSPINE_H16, false, true)
+}
+
+/// [`write_dspine_seats`] over one rank's heads of a group of four ([`DSPINE_H8`]).
+pub fn write_dspine_seats_h8() -> String {
+    emit_with(DSPINE_H8, false, true)
+}
+
+/// The one-seat program at a rank's heads, which the all-seats one is held to (never a program of its own).
+#[cfg(test)]
+fn write_dspine_at(heads: usize) -> String {
+    match heads {
+        16 => emit(DSPINE_H16, false),
+        8 => emit(DSPINE_H8, false),
+        _ => write_dspine(),
+    }
+}
+
+/// Bytes of one seat's record of [`write_dspine_seats`]' table: a dispatch's argument block as the
+/// host lays it, the split region at `0x28` included.
+pub const SEAT_RECORD_BYTES: usize = 64;
+/// Workgroups one seat of [`write_dspine_seats`] takes, as a shift: a tile of sixteen rows, thirty-two
+/// heads and sixteen splits.
+pub const DSPINE_SEAT_SHIFT: u32 = 9;
+const _: () = assert!(1 << DSPINE_SEAT_SHIFT == 32 * DSPINE_KEY_SPLITS);
+const _: () = assert!(DSPINE_SEAT_SHIFT == dspine_seat_shift(32));
+
+/// The source of the all-seats DSpine attention over `heads` of a rank's share.
+const fn dspine_seats_file(heads: usize) -> &'static str {
+    match heads {
+        16 => "attention_flash_dspine_seats_h16_gfx1201_v1.s",
+        _ => "attention_flash_dspine_seats_h8_gfx1201_v1.s",
+    }
+}
+
+pub fn write_gemma_full() -> String {
+    emit(GEMMA_FULL, false)
+}
+
+/// Bytes one position of the four-bit key cache occupies at this row width, and where its scales
+/// begin. The row `kv_pack_int4` and `kv_append_batched_int4` write.
+const INT4_ROW_BYTES: usize = KV_STRIDE / 2 + KV_STRIDE / INT4_BLOCK_ELEMENTS * 2;
+const INT4_SCALE_PLANE: usize = KV_STRIDE / 2;
+/// Elements one block of the four-bit cache holds under one scale.
+const INT4_BLOCK_ELEMENTS: usize = 32;
+
+pub fn write() -> String {
+    emit(QWEN35, false)
+}
+
+/// The same prompt attention over a four-bit key cache and an eight-bit float value cache.
+pub fn write_narrow() -> String {
+    emit(QWEN35, true)
+}
+
+/// **The same prompt attention at dense `qwen3`'s geometry** (TF-P02-079), half-precision cache.
+pub fn write_qwen3() -> String {
+    emit(QWEN3, false)
+}
+
+/// **The same prompt attention over one card's half of `qwen35`'s heads** on a tensor-parallel
+/// pair (TF-P02-095 S13): twelve heads over two key heads.
+pub fn write_qwen35_pair() -> String {
+    emit(qwen35_share(2), false)
+}
+
+/// **The same prompt attention over one card's key head of `qwen35`** on a tensor-parallel group
+/// (ADR-0049 slice S24-7): six heads over one key head.
+pub fn write_qwen35_share_h6() -> String {
+    emit(qwen35_share(1), false)
+}
+
+/// **The prompt attention of Qwen3.5 0.8B's full-attention layers**: 8 heads of 256 over 2 key heads.
+pub fn write_qwen35_small_q8() -> String {
+    emit(qwen35_small(2), false)
+}
+
+/// **The prompt attention of Qwen3.5 4B's full-attention layers**: 16 heads of 256 over 4 key heads.
+pub fn write_qwen35_small_q16() -> String {
+    emit(qwen35_small(4), false)
+}
+
+/// **One sequence slice of a tensor-parallel grid's prompt attention over `key_heads` of `qwen35`'s
+/// key heads** (ADR-0049 slice S24-8): four, two or one key heads, the slice's blocks, records of
+/// the partial softmax instead of the attended rows.
+pub fn write_qwen35_grid(key_heads: usize) -> String {
+    emit(qwen35_grid(key_heads), false)
+}
+
+/// The source file of [`write_qwen35_grid`] at `key_heads`.
+pub const fn qwen35_grid_file(key_heads: usize) -> &'static str {
+    match key_heads {
+        4 => "attention_flash_wide_grid_gfx1201_v1.s",
+        2 => "attention_flash_wide_grid_h12_gfx1201_v1.s",
+        _ => "attention_flash_wide_grid_h6_gfx1201_v1.s",
+    }
+}
+
+/// **The same prompt attention at the routed engine's geometry** ([`MHA128`]): sixteen heads of 128
+/// over sixteen key heads, a cache row of 2,048.
+pub fn write_mha128() -> String {
+    emit(MHA128, false)
+}
+
+/// **The same prompt attention at Qwen3-Reranker 4B's geometry**: thirty-two heads over eight.
+pub fn write_qwen3_32() -> String {
+    emit(QWEN3_32, false)
+}
+
+/// **The same body over heads of sixty-four with no causal mask**, for the Llama bidirectional
+/// encoders.
+pub fn write_llama_bidirectional() -> String {
+    emit(LLAMA_BIDIRECTIONAL, false)
+}
+
+fn emit(geometry: Geometry, narrow: bool) -> String {
+    emit_with(geometry, narrow, false)
+}
+
+// The geometry's fields keep the names the program body has always used for its constants.
+#[allow(clippy::too_many_lines, non_snake_case)]
+fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
+    let Geometry {
+        head_dim: HEAD_DIM,
+        query_stride: QUERY_STRIDE,
+        group: GROUP,
+        heads: HEADS,
+        kv_stride: KV_ROW,
+        causal: CAUSAL,
+        radius,
+        split_head,
+        unit_scale,
+        grouped,
+        key_splits: _,
+        grid,
+    } = geometry;
+    assert!(
+        !grid || (CAUSAL && radius.is_none() && !split_head && !narrow && geometry.key_splits == 1),
+        "a grid slice's walk is the causal half-precision walk's"
+    );
+    let grouped = grouped && !narrow;
+    /// Bytes one staged operand of a key tile occupies in the group segment: a lane's sixteen.
+    const SLOT: usize = 512;
+    let DIM_TILES = geometry.dim_tiles();
+    // operands of a staged key tile (and as many of the value) each wave of a group loads
+    let share = DIM_TILES.div_ceil(GROUP);
+    const STAGE_INDEX: [&str; 4] = ["s48", "s52", "s53", "s63"];
+    let STAGE = geometry.stage();
+    assert!(!grouped || (share <= STAGE_INDEX.len() && 8 * share <= 4 * STAGE));
+    // **A narrower stage, and it is what makes the widening fit.** At eight dimension tiles the
+    // scratch is thirty-two registers and this kernel already stands two short of the file; at four
+    // it is sixteen, and the sixteen it gives back are what the widening's constants, the block
+    // scale and its address live in. A stage is then thirty-two elements a lane, which is exactly
+    // one block, so a stage stands under one scale.
+    let stage = if narrow { DIM_TILES / 4 } else { STAGE };
+    let qf = 8;
+    let o = qf + 4 * DIM_TILES;
+    let s = o + 8 * DIM_TILES;
+    let kv = s + 8;
+    // **The operand bank is also the query's scratch**, which takes sixteen registers — two
+    // dimension tiles in single precision — whatever the stage. At a head of sixty-four a stage is
+    // eight registers, and the query's loads ran on into the softmax registers and its own address.
+    let maxv = kv + (4 * stage).max(16);
+    let den = maxv + 1;
+    let kaddr = den + 1;
+    let vaddr = kaddr + 1;
+    let qaddr = vaddr + 1;
+    let keyidx = qaddr + 1;
+    let qidx = keyidx + 1;
+    let negbig = qidx + 1;
+    let tmp = negbig + 1;
+    // Only the narrow variant carries these: where this lane's block scales are read from, the four
+    // a key tile needs, and the three constants the widening runs on.
+    let saddr = tmp + 6;
+    let spare = saddr + 1;
+    let block_scale = spare + 1;
+    let bias = block_scale + 1;
+    let minus = bias + 1;
+    // Where the shifted row maximum and the shift itself live; both are the narrow variant's and
+    // both stand above every register the widening keeps.
+    let shifted = minus + 1;
+    let shift = shifted + 1;
+    // **Where the lane's part of the key and value addresses lives.** The address itself is built
+    // once a tile from a block of the table plus these, so they are held rather than advanced.
+    //
+    // The half-precision variant spends the narrow variant's scale registers on them, and that is
+    // the whole of its room: its widening stage is eight dimension tiles, which puts its topmost
+    // register at `v255`, the last of the file. The narrow variant stages four and stops at `v244`,
+    // so the three bases its own addressing needs — nibbles, scale plane, values — have room; it
+    // keeps the region folded into its pointer until it is given the same treatment
+    // (`TF-P02-068` step two).
+    // The narrow variant declares two hundred and forty-eight registers and reaches `v244`, so its
+    // three bases are the three above it; the half-precision one spends the scale registers it does
+    // not carry. Neither needs a wider declaration.
+    let (kbase, sbase, vbase) = if narrow {
+        (shift + 1, shift + 2, shift + 3)
+    } else {
+        (tmp + 6, tmp + 6, tmp + 7)
+    };
+    let tile_shift = TILE.ilog2();
+    // The score is scaled by one over the square root of the head width, which this width makes an
+    // exact power of two.
+    let scale = format!(
+        "{:#010x}",
+        if unit_scale {
+            1.0f32
+        } else {
+            1.0f32 / (HEAD_DIM as f32).sqrt()
+        }
+        .to_bits()
+    );
+
+    let mut out = if grid {
+        Source::new(
+            qwen35_grid_file(HEADS / GROUP),
+            &format!(
+                "Project-owned gfx1201 causal grouped-query prompt attention over one sequence slice of a tensor-parallel grid (ADR-0049 S24-8): {HEADS} heads of two hundred and fifty-six elements over {} key heads, six query heads to a key head, a cache row of {KV_ROW}, on half-precision matrix instructions. The card's cache holds every s-th block of the seat, compacted: the walk reads the slice's table entry by entry while the causal bound and the walk's end read each tile's true position, 16 * (c + i * s). Each query's record is its unnormalized accumulator, then its running maximum and total, for the merge across the slices.",
+                HEADS / GROUP
+            ),
+        )
+    } else if HEAD_DIM == 128 && CAUSAL && radius.is_some() && seats && HEADS != 32 {
+        Source::new(
+            dspine_seats_file(HEADS),
+            &format!(
+                "Project-owned gfx1201 DSpine drafter block attention over every seat of a draft in one dispatch, over one rank's share of a tensor group's heads: {HEADS} heads of one hundred and twenty-eight elements over {} key heads, the thirty-two-head program's body emitted at this geometry behind the same seat prologue, so every head and seat answers the bits it answers on one card.",
+                HEADS / GROUP
+            ),
+        )
+    } else if HEAD_DIM == 128 && CAUSAL && radius.is_some() && !seats && HEADS != 32 {
+        Source::new(
+            "attention_flash_dspine_share_gfx1201_v1.s",
+            "Project-owned gfx1201 DSpine drafter block attention over one rank's share of a tensor group's heads (test only).",
+        )
+    } else if HEAD_DIM == 128 && CAUSAL && radius.is_some() && seats {
+        Source::new(
+            "attention_flash_dspine_seats_gfx1201_v1.s",
+            "Project-owned gfx1201 DSpine drafter block attention over every seat of a draft in one dispatch: a prologue reads each workgroup's seat record (the arguments a dispatch of that seat alone carries) and its workgroup within the seat, then the single-seat program runs unchanged, so a seat's rows are the bits they are alone.",
+        )
+    } else if HEAD_DIM == 128 && CAUSAL && radius.is_some() {
+        Source::new(
+            "attention_flash_dspine_gfx1201_v1.s",
+            "Project-owned gfx1201 DSpine drafter block attention: thirty-two heads of one hundred and twenty-eight elements over eight key heads, causal, every query of the block over the seat's drafter context and the block's rows up to its own, a key at most 8191 positions behind its query, the walk cut into sixteen splits folded in split order, scores scaled by one over the square root of the head width, half-precision cache through the block table.",
+        )
+    } else if HEAD_DIM == 128 && !CAUSAL {
+        Source::new(
+            "attention_flash_dflash_gfx1201_v1.s",
+            "Project-owned gfx1201 DFlash drafter block attention: thirty-two heads of one hundred and twenty-eight elements over eight key heads, no causal mask, every query of the block over the seat's drafter context and the block within an inclusive radius of 2047 positions, scores scaled by one over the square root of the head width, half-precision cache through the block table.",
+        )
+    } else if radius.is_some() {
+        Source::new(
+            "attention_flash_gemma_sliding_gfx1201_v1.s",
+            "Project-owned gfx1201 Gemma bidirectional sliding attention: four heads of 256 over two key heads, inclusive radius 512, unscaled scores and a 512-element cache row.",
+        )
+    } else if split_head {
+        Source::new(
+            "attention_flash_gemma_full_gfx1201_v1.s",
+            "Project-owned gfx1201 Gemma bidirectional full attention: two waves split a head of 512, exchange their partial scores through 2048 bytes of LDS, and each write 256 output elements using the same unscaled softmax.",
+        )
+    } else if HEAD_DIM == 64 && !CAUSAL {
+        Source::new(
+            "attention_flash_h64x32_bidirectional_gfx1201_v1.s",
+            "Project-owned gfx1201 bidirectional grouped-query prompt attention at the Llama 3.2 1B encoders' geometry: thirty-two heads of sixty-four elements over eight key heads, four query heads to a key head, a cache row of five hundred and twelve, on half-precision matrix instructions. The causal program's body with the causal bound replaced by the chunk's: every query sees every key from the chunk's first position to its last, and none past it.",
+        )
+    } else if HEAD_DIM == 256 && HEADS == 8 && GROUP == 4 {
+        Source::new(
+            "attention_flash_wide_q8_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention at Qwen3.5 0.8B's full-attention geometry: eight heads of two hundred and fifty-six elements over two key heads, four query heads to a key head, a cache row of five hundred and twelve, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 256 && HEADS == 16 && GROUP == 4 {
+        Source::new(
+            "attention_flash_wide_q16_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention at Qwen3.5 4B's full-attention geometry: sixteen heads of two hundred and fifty-six elements over four key heads, four query heads to a key head, a cache row of one thousand and twenty-four, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 256 && HEADS == 12 {
+        Source::new(
+            "attention_flash_wide_h12_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention over one card's half of a tensor-parallel pair's heads: twelve heads of two hundred and fifty-six elements over two key heads, six query heads to a key head, a cache row of five hundred and twelve, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry, so every head answers what it answers: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 256 && HEADS == 6 {
+        Source::new(
+            "attention_flash_wide_h6_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention over one card's key head of a tensor-parallel group's heads (ADR-0049 S24-7): six heads of two hundred and fifty-six elements over one key head, a cache row of two hundred and fifty-six, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry, so every head answers what it answers: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 128 && GROUP == 1 {
+        Source::new(
+            "attention_flash_mha128_gfx1201_v1.s",
+            "Project-owned gfx1201 causal prompt attention at the routed engine's geometry (OLMoE, ADR-0066): sixteen heads of one hundred and twenty-eight elements over sixteen key heads, one query head to a key head, a query and a cache row of two thousand and forty-eight, on half-precision matrix instructions. The sixteen-head program's body, block-tabled cache and arguments, emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 128 && HEADS == 32 {
+        Source::new(
+            "attention_flash_h128x32_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention at Qwen3-Reranker 4B's geometry: thirty-two heads of one hundred and twenty-eight elements over eight key heads, four query heads to a key head, on half-precision matrix instructions. The sixteen-head program's body, block-tabled cache and arguments, emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 128 {
+        Source::new(
+            "attention_flash_h128_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention at dense qwen3's geometry: sixteen heads of one hundred and twenty-eight elements over eight key heads, on half-precision matrix instructions. The block-tabled cache and the arguments are the two-hundred-and-fifty-six-element program's, and so is the program body: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if narrow {
+        Source::new(
+            "attention_flash_wide_int4k_fp8v_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention over a head of two hundred and fifty-six elements, a four-bit integer key cache and an eight-bit float value cache. A key tile arrives as nibbles under a block scale and is widened into the operand in registers, with the depth permuted so a lane's hundred and twenty-eight elements are contiguous; the value tile enters v_wmma_f32_16x16x16_fp8_fp8 in the format it is stored in, which narrows the softmax weights with it, and the output store undoes the dimension interleaving that leaves.",
+        )
+    } else {
+        Source::new(
+            "attention_flash_wide_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention over a head of two hundred and fifty-six elements on half-precision matrix instructions. One wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles; the first product is oriented to produce the transposed score, so its accumulator is already the second product's operand. The key and the value are staged eight dimension tiles at a time through one scratch area, because at this head width they do not fit in registers whole.",
+        )
+    };
+    if seats {
+        out.comment(
+            "the seat's record: s[0:1] from here names it, as a dispatch of the seat alone",
+        );
+        out.line("s_load_dwordx2 s[12:13], s[0:1], 0x0");
+        out.line("s_waitcnt lgkmcnt(0)");
+        out.line(&format!(
+            "s_lshr_b32 s14, ttmp9, {}",
+            dspine_seat_shift(HEADS)
+        ));
+        out.line(&format!(
+            "s_lshl_b32 s14, s14, {}",
+            SEAT_RECORD_BYTES.trailing_zeros()
+        ));
+        out.line("s_add_u32 s0, s12, s14");
+        out.line("s_addc_u32 s1, s13, 0");
+    }
+    // s[4:5] out, s[6:7] query, s[8:9] key cache, s[10:11] value cache, s14 the position the chunk
+    // starts at, s18 the first element of this layer's cache, s16 tokens in the chunk
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dword s14, s[0:1], 0x30");
+    out.line("s_load_dword s18, s[0:1], 0x34");
+    out.line("s_load_dword s16, s[0:1], 0x38");
+    // **The row of the block table this dispatch's seat owns**, at an offset nothing else uses.
+    // Every cache address below is an entry of this row shifted to the block it names; the seat
+    // itself never reaches this kernel, which is what lets the table be a pool rather than the
+    // identity (`TF-P02-068` step two, the shape `attention_decode_fused` already has).
+    out.line("s_load_dwordx2 s[40:41], s[0:1], 0x20");
+    if grid {
+        out.comment("the card's slice and the slices of its key-head group");
+        out.line("s_load_dwordx2 s[60:61], s[0:1], 0x40");
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line("v_and_b32 v1, 31, v0");
+    out.line("v_and_b32 v2, 15, v1");
+    out.line("v_lshrrev_b32 v3, 4, v1");
+    out.comment(
+        "The head count is not a power of two here, so the tile of queries and the head come",
+    );
+    out.comment("out of a division rather than a shift and a mask.");
+    if seats {
+        out.comment("the workgroup within its seat");
+        out.line(&format!(
+            "s_and_b32 s19, ttmp9, {}",
+            (1u32 << dspine_seat_shift(HEADS)) - 1
+        ));
+    } else {
+        out.line("s_mov_b32 s19, ttmp9");
+    }
+    if grouped {
+        out.comment("a workgroup is a key head's query heads over one tile: wave w the head");
+        out.comment("key head * group + w");
+        out.line("v_lshrrev_b32 v5, 5, v0");
+        out.line("v_readfirstlane_b32 s48, v5");
+        out.divide("s19", &format!("{}", HEADS / GROUP), 5, 6, 4);
+        out.line("v_readfirstlane_b32 s30, v5");
+        out.line("v_readfirstlane_b32 s31, v6");
+        out.line(&format!("s_mul_i32 s20, s31, {GROUP}"));
+        out.line("s_add_u32 s20, s20, s48");
+        out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
+    } else if unit_scale {
+        out.line(&format!("s_lshr_b32 s30, s19, {}", HEADS.ilog2()));
+        out.line(&format!("s_and_b32 s20, {}, s19", HEADS - 1));
+    } else {
+        if geometry.key_splits > 1 {
+            out.comment("the split of the head's key walk this workgroup takes, then its head");
+            out.line(&format!("s_and_b32 s58, s19, {}", geometry.key_splits - 1));
+            out.line(&format!(
+                "s_lshr_b32 s19, s19, {}",
+                geometry.key_splits.ilog2()
+            ));
+        }
+        out.divide("s19", &format!("{HEADS}"), 5, 6, 4);
+        out.line("v_readfirstlane_b32 s30, v5");
+        out.line("v_readfirstlane_b32 s20, v6");
+    }
+    if !grouped {
+        out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
+        out.comment("the key head these query heads share");
+        if unit_scale {
+            out.line(&format!("s_lshr_b32 s31, s20, {}", GROUP.ilog2()));
+        } else {
+            out.divide("s20", &format!("{GROUP}"), 5, 6, 4);
+            out.line("v_readfirstlane_b32 s31, v5");
+        }
+    }
+    out.line(&format!("s_mul_i32 s22, s31, {HEAD_DIM}"));
+    out.line("s_add_u32 s22, s18, s22");
+    if narrow {
+        out.comment(
+            "**Two pools, two units.** The value row is a byte an element, so the element base is",
+        );
+        out.comment(
+            "already the byte base; the key row is counted in bytes because four bits an element is",
+        );
+        out.comment(
+            "not a shift of an element index, so the layer's first position is recovered from the",
+        );
+        out.comment("element base and multiplied by the packed row instead.");
+        out.line(&format!("s_lshr_b32 s34, s18, {}", KV_STRIDE.ilog2()));
+        out.line(&format!("s_mul_i32 s35, s34, {INT4_ROW_BYTES}"));
+        out.line(&format!("s_mul_i32 s36, s31, {}", HEAD_DIM / 2));
+        out.line("s_add_u32 s37, s35, s36");
+        out.line(&format!(
+            "s_mul_i32 s36, s31, {}",
+            HEAD_DIM / INT4_BLOCK_ELEMENTS * 2
+        ));
+        out.line(&format!("s_add_u32 s36, s36, {INT4_SCALE_PLANE}"));
+        out.line("s_add_u32 s38, s35, s36");
+    }
+    out.line(&format!("s_mul_i32 s23, s20, {HEAD_DIM}"));
+    if split_head {
+        out.line("v_lshrrev_b32 v5, 5, v0");
+        out.line("v_readfirstlane_b32 s47, v5");
+        out.line("s_nop 1");
+        out.line("s_lshl_b32 s47, s47, 8");
+        out.line("s_add_u32 s22, s22, s47");
+        out.line("s_add_u32 s23, s23, s47");
+    }
+    out.comment("this lane's query, absolute, and the first key its row of the score tile holds");
+    out.line(&format!("v_lshlrev_b32 v{keyidx}, 3, v3"));
+    out.line(&format!("v_add_u32 v{qidx}, s21, v2"));
+    out.line(&format!("v_add_u32 v{qidx}, s14, v{qidx}"));
+    out.line(&format!("v_mov_b32 v{negbig}, 0xf149f2ca"));
+    out.comment("the identity lane pattern, so the exchange swaps the two halves of the wave");
+    out.comment("rather than broadcasting one lane of them");
+    out.line("s_mov_b32 s28, 0x76543210");
+    out.line("s_mov_b32 s29, 0xfedcba98");
+    out.comment(
+        "A tile can run past the last token of the chunk. Its rows are held to the last token",
+    );
+    out.comment(
+        "there is, so nothing they read leaves the buffer, and their answers are not stored.",
+    );
+    out.line("s_sub_u32 s17, s16, 1");
+    out.line(&format!("v_add_u32 v{tmp}, s21, v2"));
+    out.line(&format!("v_min_u32 v{}, s17, v{tmp}", tmp + 1));
+    out.comment("query operand: loaded as single precision, converted once");
+    out.line(&format!(
+        "v_mul_u32_u24 v{qaddr}, {QUERY_STRIDE}, v{}",
+        tmp + 1
+    ));
+    out.line(&format!("v_add_u32 v{qaddr}, s23, v{qaddr}"));
+    // **The depth may be permuted, as long as both operands are permuted alike.** The product sums
+    // over the depth, so which slot of an operand carries which element is free — and the narrow
+    // variant spends that freedom on making a lane's hundred and twenty-eight elements *contiguous*
+    // in the cache, which turns sixteen strided loads a key tile into four. The query is laid out to
+    // match, here, once.
+    out.line(&format!(
+        "v_lshlrev_b32 v{tmp}, {}, v3",
+        if narrow { 7 } else { 3 }
+    ));
+    out.line(&format!("v_add_u32 v{qaddr}, v{tmp}, v{qaddr}"));
+    out.line(&format!("v_lshlrev_b32 v{qaddr}, 2, v{qaddr}"));
+    let query_stride = if narrow { 32 } else { 64 };
+    let scratch = kv;
+    for pair in 0..DIM_TILES / 2 {
+        for half in 0..2 {
+            let dimension = 2 * pair + half;
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{qaddr}, s[6:7] offset:{}",
+                scratch + 8 * half,
+                scratch + 8 * half + 3,
+                query_stride * dimension
+            ));
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{qaddr}, s[6:7] offset:{}",
+                scratch + 8 * half + 4,
+                scratch + 8 * half + 7,
+                query_stride * dimension + 16
+            ));
+        }
+        out.line("s_waitcnt vmcnt(0)");
+        for half in 0..2 {
+            let dimension = 2 * pair + half;
+            for index in 0..8 {
+                out.line(&format!(
+                    "v_cvt_f16_f32 v{0}, v{0}",
+                    scratch + 8 * half + index
+                ));
+            }
+            for index in 0..4 {
+                let (low, high) = if narrow {
+                    (index, index + 4)
+                } else {
+                    (2 * index, 2 * index + 1)
+                };
+                out.line(&format!(
+                    "v_pack_b32_f16 v{}, v{}, v{}",
+                    qf + 4 * dimension + index,
+                    scratch + 8 * half + low,
+                    scratch + 8 * half + high
+                ));
+            }
+        }
+    }
+    out.comment(
+        "key operand address: key is the lane modulo sixteen, eight dimensions of one position",
+    );
+    if narrow {
+        // The lane's part only; where the tile lies comes from the block table, once a tile.
+        out.line(&format!("v_mul_u32_u24 v{kbase}, {INT4_ROW_BYTES}, v2"));
+        out.line(&format!("v_add_u32 v{kbase}, s37, v{kbase}"));
+        out.line(&format!("v_lshlrev_b32 v{tmp}, 6, v3"));
+        out.line(&format!("v_add_u32 v{kbase}, v{tmp}, v{kbase}"));
+        out.comment(
+            "and the four block scales this lane's hundred and twenty-eight elements stand under",
+        );
+        out.line(&format!("v_mul_u32_u24 v{sbase}, {INT4_ROW_BYTES}, v2"));
+        out.line(&format!("v_add_u32 v{sbase}, s38, v{sbase}"));
+        out.line(&format!("v_lshlrev_b32 v{tmp}, 3, v3"));
+        out.line(&format!("v_add_u32 v{sbase}, v{tmp}, v{sbase}"));
+        out.line(&format!("v_mov_b32 v{bias}, 0x64006400"));
+        out.line(&format!("v_mov_b32 v{minus}, 0xe408e408"));
+    } else {
+        // **The lane's part of the address, and only that.** Which position of the tile this lane
+        // reads, which head it shares and which eight dimensions it holds do not move from tile to
+        // tile; where the tile *is* comes from the block table, once a tile, below. The version
+        // before folded the two together and then added a stride, which is the second road to a
+        // region that kept this engine on the identity table.
+        out.line(&format!("v_mul_u32_u24 v{kbase}, {KV_ROW}, v2"));
+        out.line(&format!("v_add_u32 v{kbase}, s22, v{kbase}"));
+        out.line(&format!("v_lshlrev_b32 v{tmp}, 3, v3"));
+        out.line(&format!("v_add_u32 v{kbase}, v{tmp}, v{kbase}"));
+        out.line(&format!("v_lshlrev_b32 v{kbase}, 1, v{kbase}"));
+    }
+    out.comment("transposed value operand: donor lane D covers position 8*(D/16) + D mod 8");
+    out.comment("and dimension 8*((D/8) mod 2)");
+    out.line(&format!("v_lshrrev_b32 v{tmp}, 4, v1"));
+    out.line(&format!("v_lshlrev_b32 v{tmp}, 3, v{tmp}"));
+    out.line(&format!("v_and_b32 v{}, 7, v1", tmp + 1));
+    out.line(&format!("v_add_u32 v{tmp}, v{}, v{tmp}", tmp + 1));
+    out.line(&format!("v_mul_u32_u24 v{vbase}, {KV_ROW}, v{tmp}"));
+    out.line(&format!("v_add_u32 v{vbase}, s22, v{vbase}"));
+    out.line(&format!("v_lshrrev_b32 v{tmp}, 3, v1"));
+    out.line(&format!("v_and_b32 v{tmp}, 1, v{tmp}"));
+    out.line(&format!(
+        "v_lshlrev_b32 v{tmp}, {}, v{tmp}",
+        if narrow { 4 } else { 3 }
+    ));
+    out.line(&format!("v_add_u32 v{vbase}, v{tmp}, v{vbase}"));
+    if !narrow {
+        out.line(&format!("v_lshlrev_b32 v{vbase}, 1, v{vbase}"));
+    }
+    if narrow {
+        out.comment(
+            "**Eight binades of headroom for the weights**, one instruction a tile below. `e4m3`",
+        );
+        out.comment(
+            "reaches down to two to the minus ninth, so a weight five and a half binades under the",
+        );
+        out.comment(
+            "row's maximum would flush to zero five binades earlier than it needs to; subtracting",
+        );
+        out.comment(
+            "eight natural logarithms of two from the maximum multiplies every weight by two",
+        );
+        out.comment("hundred and fifty-six, and the denominator carries the same shift.");
+        out.line(&format!("v_mov_b32 v{shift}, 0x40b17218"));
+    }
+    out.line(&format!("v_mov_b32 v{maxv}, v{negbig}"));
+    out.line(&format!("v_mov_b32 v{den}, 0"));
+    for index in 0..8 * DIM_TILES {
+        out.line(&format!("v_mov_b32 v{}, 0", o + index));
+    }
+    if CAUSAL {
+        out.comment(
+            "key tiles this wave must walk: every position up to the last query of its tile",
+        );
+        out.comment(
+            "Counted from the tile's **last** query, not its first: a chunk that does not start on",
+        );
+        out.comment(
+            "a tile boundary would otherwise stop one tile short of what its last row can see.",
+        );
+        out.line("s_add_u32 s24, s14, s21");
+        out.line(&format!("s_add_u32 s25, s24, {}", TILE - 1));
+        out.line(&format!("s_lshr_b32 s25, s25, {tile_shift}"));
+        out.line("s_add_u32 s25, s25, 1");
+    } else {
+        out.comment("bidirectional: every key tile of the chunk, from position zero to its last");
+        out.line("s_add_u32 s46, s14, s16");
+        out.line(&format!("s_add_u32 s25, s46, {}", TILE - 1));
+        out.line(&format!("s_lshr_b32 s25, s25, {tile_shift}"));
+    }
+    if let Some(radius) = radius {
+        out.line("s_add_u32 s24, s14, s21");
+        if !CAUSAL {
+            out.comment("the walk's end: the radius past the tile's last query, or the chunk's");
+            out.line(&format!("s_add_u32 s25, s24, {}", radius + TILE));
+            out.line("s_min_u32 s25, s25, s46");
+            out.line(&format!("s_add_u32 s25, s25, {}", TILE - 1));
+            out.line(&format!("s_lshr_b32 s25, s25, {tile_shift}"));
+        } else {
+            out.comment("causal: the walk ends where the causal bound above put it; the window");
+            out.comment("only moves its start, the radius before the tile's first query");
+        }
+        out.line(&format!("s_sub_u32 s26, s24, {radius}"));
+        out.line(&format!("s_cmp_lt_u32 s24, {radius}"));
+        out.line("s_cselect_b32 s26, 0, s26");
+        out.line(&format!("s_lshr_b32 s27, s26, {tile_shift}"));
+        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+    } else if grid {
+        out.comment(
+            "**The slice's walk**: s27 counts the slice's own tiles, which its table holds one after",
+        );
+        out.comment(
+            "another, and s26 is the true position of tile s27, 16 * (c + s27 * s); the walk ends",
+        );
+        out.comment("at the first tile past the last query of this tile, counted in positions.");
+        out.line("s_mov_b32 s27, 0");
+        out.line(&format!("s_lshl_b32 s26, s60, {tile_shift}"));
+        out.line(&format!("s_lshl_b32 s62, s61, {tile_shift}"));
+        out.line(&format!("s_lshl_b32 s25, s25, {tile_shift}"));
+    } else {
+        out.line("s_mov_b32 s26, 0");
+        out.line("s_mov_b32 s27, 0");
+    }
+    if grouped {
+        out.comment(
+            "this lane's sixteen bytes of every staged operand, and the buffer a tile takes",
+        );
+        out.line(&format!("v_lshlrev_b32 v{qaddr}, 4, v1"));
+        out.line("s_mov_b32 s50, 0");
+        out.comment(
+            "this wave's share of a tile: key and value operands w, w + group, w + 2 group, ... clamped to the last",
+        );
+        for (j, register) in STAGE_INDEX.iter().enumerate().skip(1).take(share - 1) {
+            out.line(&format!("s_add_u32 {register}, s48, {}", j * GROUP));
+        }
+        // only an operand index that can pass the last dimension tile is clamped
+        for (j, register) in STAGE_INDEX.iter().enumerate().skip(1).take(share - 1) {
+            if j * GROUP + GROUP - 1 > DIM_TILES - 1 {
+                out.line(&format!(
+                    "s_min_u32 {register}, {register}, {}",
+                    DIM_TILES - 1
+                ));
+            }
+        }
+    }
+    if geometry.key_splits > 1 {
+        let splits = geometry.key_splits;
+        out.comment("this split's run of the key tiles: an even share, the last split's shorter");
+        out.line("s_sub_u32 s56, s25, s27");
+        out.line(&format!("s_add_u32 s56, s56, {}", splits - 1));
+        out.line(&format!("s_lshr_b32 s56, s56, {}", splits.ilog2()));
+        out.line("s_mul_i32 s57, s56, s58");
+        out.line("s_add_u32 s27, s27, s57");
+        out.line("s_add_u32 s59, s27, s56");
+        out.line("s_min_u32 s25, s25, s59");
+        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        out.comment("a split with no tile of its own publishes an empty sum");
+        out.line("s_cmp_ge_u32 s27, s25");
+        out.line("s_cbranch_scc1 .Lwalked");
+    }
+    if grid {
+        out.comment("a slice that holds no tile this query tile reaches publishes an empty sum");
+        out.line("s_cmp_ge_u32 s26, s25");
+        out.line("s_cbranch_scc1 .Lwalked");
+    }
+    out.label(".Lkeytile");
+    if narrow {
+        out.comment(
+            "**Where this tile is, from the block table**, in the three units this cache is",
+        );
+        out.comment(
+            "counted in: the packed key row and its scale plane are bytes of a row that is",
+        );
+        out.comment(
+            "not a power of two, so the block's offset is a multiply; a value is a byte an",
+        );
+        out.comment("element, so it is a shift. One entry places all three.");
+        out.line(&format!("s_lshr_b32 s42, s26, {}", BLOCK_POSITIONS.ilog2()));
+        out.line("s_lshl_b32 s42, s42, 2");
+        out.line("s_load_dword s43, s[40:41], s42");
+        out.line("s_waitcnt lgkmcnt(0)");
+        out.line(&format!(
+            "s_mul_i32 s44, s43, {}",
+            BLOCK_POSITIONS as usize * INT4_ROW_BYTES
+        ));
+        out.line(&format!("v_add_u32 v{kaddr}, s44, v{kbase}"));
+        out.line(&format!("v_add_u32 v{saddr}, s44, v{sbase}"));
+        out.line(&format!(
+            "s_lshl_b32 s45, s43, {}",
+            BLOCK_POSITIONS.ilog2() + KV_STRIDE.ilog2()
+        ));
+        out.line(&format!("v_add_u32 v{vaddr}, s45, v{vbase}"));
+    }
+    if !narrow {
+        out.comment(
+            "**Where this tile is, from the block table.** A tile is sixteen positions and a block",
+        );
+        out.comment(
+            "is sixteen positions, and the walk starts at zero, so a tile is exactly one block and",
+        );
+        out.comment("one entry places it; the lane's own part is added to it and nothing is");
+        out.comment("advanced from tile to tile.");
+        if grid {
+            out.comment("a slice's table holds its own blocks one after another: entry s27");
+            out.line("s_lshl_b32 s42, s27, 2");
+        } else {
+            out.line(&format!("s_lshr_b32 s42, s26, {}", BLOCK_POSITIONS.ilog2()));
+            out.line("s_lshl_b32 s42, s42, 2");
+        }
+        out.line("s_load_dword s43, s[40:41], s42");
+        out.line("s_waitcnt lgkmcnt(0)");
+        out.line(&format!(
+            "s_lshl_b32 s43, s43, {}",
+            BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + 1
+        ));
+        out.line(&format!("v_add_u32 v{kaddr}, s43, v{kbase}"));
+        out.line(&format!("v_add_u32 v{vaddr}, s43, v{vbase}"));
+    }
+    if grouped {
+        out.comment(
+            "**The tile, staged once for the group**: this wave's three key and three value",
+        );
+        out.comment(
+            "operands from memory, each into its slot of the tile's buffer, which every wave",
+        );
+        out.comment("then reads as it read the memory");
+        for (j, index) in STAGE_INDEX.iter().take(share).enumerate() {
+            out.line(&format!("s_lshl_b32 s54, {index}, 5"));
+            out.line(&format!("v_add_u32 v{tmp}, s54, v{kaddr}"));
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{tmp}, s[8:9]",
+                kv + 4 * j,
+                kv + 4 * j + 3
+            ));
+            out.line(&format!("v_add_u32 v{tmp}, s54, v{vaddr}"));
+            out.line(&format!(
+                "global_load_tr_b128 v[{}:{}], v{tmp}, s[10:11]",
+                kv + 4 * share + 4 * j,
+                kv + 4 * share + 3 + 4 * j
+            ));
+        }
+        out.line("s_waitcnt vmcnt(0)");
+        for (j, index) in STAGE_INDEX.iter().take(share).enumerate() {
+            out.line(&format!("s_lshl_b32 s54, {index}, {}", SLOT.ilog2()));
+            out.line("s_add_u32 s54, s54, s50");
+            out.line(&format!("v_add_u32 v{tmp}, s54, v{qaddr}"));
+            out.line(&format!(
+                "ds_store_b128 v{tmp}, v[{}:{}]",
+                kv + 4 * j,
+                kv + 4 * j + 3
+            ));
+            out.line(&format!(
+                "ds_store_b128 v{tmp}, v[{}:{}] offset:{}",
+                kv + 4 * share + 4 * j,
+                kv + 4 * share + 3 + 4 * j,
+                DIM_TILES * SLOT
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        out.comment("the tile's buffer, which the key and value reads below address");
+        out.line(&format!("v_add_u32 v{kaddr}, s50, v{qaddr}"));
+    }
+    for index in 0..8 {
+        out.line(&format!("v_mov_b32 v{}, 0", s + index));
+    }
+    let stages = DIM_TILES / stage;
+    for group in 0..stages {
+        if narrow {
+            out.comment(
+                "a stage's whole share of the key tile, in one load and a quarter of the bytes",
+            );
+            out.line(&format!(
+                "global_load_dwordx4 v[{kv}:{}], v{kaddr}, s[8:9] offset:{}",
+                kv + 3,
+                stage * 4 * group
+            ));
+            out.line(&format!(
+                "global_load_ushort v{spare}, v{saddr}, s[8:9] offset:{}",
+                2 * group
+            ));
+            out.line("s_waitcnt vmcnt(0)");
+            out.comment(
+                "**The widening, in place.** The four dwords of nibbles sit at the bottom of the",
+            );
+            out.comment(
+                "operand bank and are consumed from the top down, so the four halves a dword becomes",
+            );
+            out.comment(
+                "never overwrite a dword that has not been read yet — and a stage is thirty-two",
+            );
+            out.comment(
+                "elements a lane, which is exactly one block, so it stands under one scale.",
+            );
+            out.line(&format!(
+                "v_perm_b32 v{block_scale}, v{spare}, v{spare}, 0x01000100"
+            ));
+            for slot in (0..stage).rev() {
+                let raw = kv + slot;
+                out.line(&format!("v_xor_b32 v{raw}, 0x88888888, v{raw}"));
+                for index in (0..4).rev() {
+                    let slot_register = kv + 4 * slot + index;
+                    if index == 0 {
+                        out.line(&format!(
+                            "v_and_or_b32 v{slot_register}, v{raw}, 0x000f000f, v{bias}"
+                        ));
+                    } else {
+                        out.line(&format!(
+                            "v_lshrrev_b32 v{slot_register}, {}, v{raw}",
+                            4 * index
+                        ));
+                        out.line(&format!(
+                            "v_and_or_b32 v{slot_register}, v{slot_register}, 0x000f000f, v{bias}"
+                        ));
+                    }
+                }
+                for index in 0..4 {
+                    let slot_register = kv + 4 * slot + index;
+                    out.line(&format!(
+                        "v_pk_add_f16 v{slot_register}, v{slot_register}, v{minus}"
+                    ));
+                    out.line(&format!(
+                        "v_pk_mul_f16 v{slot_register}, v{slot_register}, v{block_scale}"
+                    ));
+                }
+            }
+        } else if grouped {
+            for slot in 0..stage {
+                let dimension = group * stage + slot;
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v{kaddr} offset:{}",
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    SLOT * dimension
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
+        } else {
+            for slot in 0..stage {
+                let dimension = group * stage + slot;
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{kaddr}, s[8:9] offset:{}",
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    32 * dimension
+                ));
+            }
+            out.line("s_waitcnt vmcnt(0)");
+        }
+        for slot in 0..stage {
+            let dimension = group * stage + slot;
+            out.line(&format!(
+                "v_wmma_f32_16x16x16_f16 v[{s}:{}], v[{}:{}], v[{}:{}], v[{s}:{}]",
+                s + 7,
+                kv + 4 * slot,
+                kv + 4 * slot + 3,
+                qf + 4 * dimension,
+                qf + 4 * dimension + 3,
+                s + 7
+            ));
+        }
+    }
+    if split_head {
+        out.line(&format!("v_lshlrev_b32 v{tmp}, 5, v0"));
+        out.line(&format!("ds_store_b128 v{tmp}, v[{s}:{}]", s + 3));
+        out.line(&format!(
+            "ds_store_b128 v{tmp}, v[{}:{}] offset:16",
+            s + 4,
+            s + 7
+        ));
+        out.line("s_waitcnt lgkmcnt(0)");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        out.line(&format!("v_xor_b32 v{tmp}, 1024, v{tmp}"));
+        out.line(&format!("ds_load_b128 v[{kv}:{}], v{tmp}", kv + 3));
+        out.line(&format!(
+            "ds_load_b128 v[{}:{}], v{tmp} offset:16",
+            kv + 4,
+            kv + 7
+        ));
+        out.line("s_waitcnt lgkmcnt(0)");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        for index in 0..8 {
+            out.line(&format!(
+                "v_add_f32 v{0}, v{0}, v{1}",
+                s + index,
+                kv + index
+            ));
+        }
+    }
+    for index in 0..8 {
+        out.line(&format!("v_mul_f32 v{0}, {scale}, v{0}", s + index));
+    }
+    if CAUSAL {
+        out.comment(
+            "causal bound without a branch: a key past this lane's query is pushed out of range",
+        );
+    } else {
+        out.comment(
+            "the chunk's bound without a branch: a key past the chunk's last is pushed out of range",
+        );
+    }
+    out.line(&format!("v_add_u32 v{tmp}, s26, v{keyidx}"));
+    for index in 0..8 {
+        out.line(&format!("v_add_u32 v{}, {index}, v{tmp}", tmp + 1));
+        if CAUSAL {
+            out.line(&format!("v_cmp_le_u32_e32 vcc_lo, v{}, v{qidx}", tmp + 1));
+        } else {
+            out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s46, v{}", tmp + 1));
+        }
+        out.line(&format!(
+            "v_cndmask_b32_e32 v{0}, v{negbig}, v{0}, vcc_lo",
+            s + index
+        ));
+        if let Some(radius) = radius {
+            out.line(&format!("v_sub_u32 v{}, v{}, v{qidx}", tmp + 2, tmp + 1));
+            out.line(&format!("v_sub_u32 v{}, v{qidx}, v{}", tmp + 3, tmp + 1));
+            out.line(&format!(
+                "v_min_u32 v{}, v{}, v{}",
+                tmp + 2,
+                tmp + 2,
+                tmp + 3
+            ));
+            out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, {radius}, v{}", tmp + 2));
+            out.line(&format!(
+                "v_cndmask_b32_e32 v{0}, v{negbig}, v{0}, vcc_lo",
+                s + index
+            ));
+        }
+    }
+    out.comment("row maximum: eight registers of this lane, then the other half of the wave");
+    out.line(&format!("v_max3_f32 v{tmp}, v{s}, v{}, v{}", s + 1, s + 2));
+    out.line(&format!(
+        "v_max3_f32 v{tmp}, v{tmp}, v{}, v{}",
+        s + 3,
+        s + 4
+    ));
+    out.line(&format!(
+        "v_max3_f32 v{tmp}, v{tmp}, v{}, v{}",
+        s + 5,
+        s + 6
+    ));
+    out.line(&format!("v_max_f32 v{tmp}, v{tmp}, v{}", s + 7));
+    out.line(&format!("v_permlanex16_b32 v{}, v{tmp}, s28, s29", tmp + 1));
+    out.line(&format!("v_max_f32 v{tmp}, v{tmp}, v{}", tmp + 1));
+    out.line(&format!("v_max_f32 v{}, v{maxv}, v{tmp}", tmp + 2));
+    out.line(&format!("v_sub_f32 v{}, v{maxv}, v{}", tmp + 3, tmp + 2));
+    out.line(&format!("v_mul_f32 v{0}, 0x3fb8aa3b, v{0}", tmp + 3));
+    out.line(&format!("v_exp_f32 v{0}, v{0}", tmp + 3));
+    out.line(&format!("v_mov_b32 v{maxv}, v{}", tmp + 2));
+    out.comment("every exponential in one run: it pairs with vector arithmetic but not with a");
+    out.comment("matrix instruction");
+    let subtracted = if narrow {
+        out.line(&format!("v_sub_f32 v{shifted}, v{}, v{shift}", tmp + 2));
+        shifted
+    } else {
+        tmp + 2
+    };
+    for index in 0..8 {
+        out.line(&format!(
+            "v_sub_f32 v{0}, v{0}, v{1}",
+            s + index,
+            subtracted
+        ));
+    }
+    for index in 0..8 {
+        out.line(&format!("v_mul_f32 v{0}, 0x3fb8aa3b, v{0}", s + index));
+    }
+    for index in 0..8 {
+        out.line(&format!("v_exp_f32 v{0}, v{0}", s + index));
+    }
+    out.line(&format!("v_add_f32 v{}, v{s}, v{}", tmp + 4, s + 1));
+    for index in 2..8 {
+        out.line(&format!("v_add_f32 v{0}, v{0}, v{1}", tmp + 4, s + index));
+    }
+    out.line(&format!(
+        "v_permlanex16_b32 v{}, v{}, s28, s29",
+        tmp + 5,
+        tmp + 4
+    ));
+    out.line(&format!("v_add_f32 v{0}, v{0}, v{1}", tmp + 4, tmp + 5));
+    out.line(&format!("v_mul_f32 v{den}, v{den}, v{}", tmp + 3));
+    out.line(&format!("v_add_f32 v{den}, v{den}, v{}", tmp + 4));
+    out.comment(
+        "the weights become the second product's operand where they already sit; the scratch",
+    );
+    out.comment("the key staged through is free by now and holds the conversion");
+    if narrow {
+        out.comment(
+            "**Eight bits on both sides, because the instruction takes no other pairing.** A weight",
+        );
+        out.comment(
+            "is `exp(s - max)` and lies in `(0, 1]`, so it is shifted eight binades before it",
+        );
+        out.comment("narrows; the denominator is summed from the same shifted weights.");
+        for pair in 0..2 {
+            out.line(&format!(
+                "v_cvt_pk_fp8_f32 v{}, v{}, v{}",
+                s + pair,
+                s + 4 * pair,
+                s + 4 * pair + 1
+            ));
+            out.line(&format!(
+                "v_cvt_pk_fp8_f32 v{}, v{}, v{} op_sel:[0,0,1]",
+                s + pair,
+                s + 4 * pair + 2,
+                s + 4 * pair + 3
+            ));
+        }
+    } else {
+        for index in 0..8 {
+            out.line(&format!("v_cvt_f16_f32 v{}, v{}", kv + index, s + index));
+        }
+        for index in 0..4 {
+            out.line(&format!(
+                "v_pack_b32_f16 v{}, v{}, v{}",
+                s + index,
+                kv + 2 * index,
+                kv + 2 * index + 1
+            ));
+        }
+    }
+    if grouped {
+        out.comment(
+            "**The rescale only when a row's maximum moved**: a factor of one leaves every",
+        );
+        out.comment("output as it is, so a tile no row of which rose skips the multiplications");
+        out.line(&format!("v_cmp_neq_f32_e32 vcc_lo, 1.0, v{}", tmp + 3));
+        out.line("s_cbranch_vccz .Lunscaled");
+    }
+    for index in 0..8 * DIM_TILES {
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v{1}", o + index, tmp + 3));
+    }
+    if grouped {
+        out.label(".Lunscaled");
+    }
+    for group in 0..stages {
+        if narrow {
+            out.comment(
+                "**One unit is two dimensions of one position**, so a load covers two dimension",
+            );
+            out.comment(
+                "tiles and one `v_perm_b32` an output register separates the even bytes from the",
+            );
+            out.comment(
+                "odd; the dimension axis then comes out interleaved for the store to undo.",
+            );
+            for half in 0..2 {
+                let load = group * 2 + half;
+                out.line(&format!(
+                    "global_load_tr_b128 v[{}:{}], v{vaddr}, s[10:11] offset:{}",
+                    kv + 4 * half,
+                    kv + 4 * half + 3,
+                    32 * load
+                ));
+            }
+            out.line("s_waitcnt vmcnt(0)");
+            for half in 0..2 {
+                let raw = kv + 4 * half;
+                let split = kv + 8 + 4 * half;
+                for (parity, mask) in [(0usize, "0x06040200"), (1, "0x07050301")] {
+                    for word in 0..2 {
+                        out.line(&format!(
+                            "v_perm_b32 v{}, v{}, v{}, {mask}",
+                            split + 2 * parity + word,
+                            raw + 2 * word + 1,
+                            raw + 2 * word
+                        ));
+                    }
+                }
+            }
+            for half in 0..2 {
+                for parity in 0..2 {
+                    let split = kv + 8 + 4 * half + 2 * parity;
+                    let accumulator = o + 8 * (4 * group + 2 * half + parity);
+                    out.line(&format!(
+                        "v_wmma_f32_16x16x16_fp8_fp8 v[{accumulator}:{}], v[{split}:{}], v[{s}:{}], v[{accumulator}:{}]",
+                        accumulator + 7,
+                        split + 1,
+                        s + 1,
+                        accumulator + 7
+                    ));
+                }
+            }
+        } else {
+            for slot in 0..stage {
+                let dimension = group * stage + slot;
+                if grouped {
+                    out.line(&format!(
+                        "ds_load_b128 v[{}:{}], v{kaddr} offset:{}",
+                        kv + 4 * slot,
+                        kv + 4 * slot + 3,
+                        SLOT * (DIM_TILES + dimension)
+                    ));
+                } else {
+                    out.line(&format!(
+                        "global_load_tr_b128 v[{}:{}], v{vaddr}, s[10:11] offset:{}",
+                        kv + 4 * slot,
+                        kv + 4 * slot + 3,
+                        32 * dimension
+                    ));
+                }
+            }
+            if grouped {
+                out.line("s_wait_dscnt 0x0");
+            } else {
+                out.line("s_waitcnt vmcnt(0)");
+            }
+            for slot in 0..stage {
+                let dimension = group * stage + slot;
+                out.line(&format!(
+                    "v_wmma_f32_16x16x16_f16 v[{0}:{1}], v[{2}:{3}], v[{s}:{4}], v[{0}:{1}]",
+                    o + 8 * dimension,
+                    o + 8 * dimension + 7,
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    s + 3
+                ));
+            }
+        }
+    }
+    if grouped {
+        out.line(&format!("s_xor_b32 s50, s50, {}", 2 * DIM_TILES * SLOT));
+    }
+    if grid {
+        out.line("s_add_u32 s26, s26, s62");
+        out.line("s_add_u32 s27, s27, 1");
+        out.line("s_cmp_lt_u32 s26, s25");
+    } else {
+        out.line(&format!("s_add_u32 s26, s26, {TILE}"));
+        out.line("s_add_u32 s27, s27, 1");
+        out.line("s_cmp_lt_u32 s27, s25");
+    }
+    out.line("s_cbranch_scc1 .Lkeytile");
+    if geometry.key_splits > 1 {
+        split_fold(&mut out, geometry, o, maxv, den, DIM_TILES);
+    }
+    if grid {
+        out.label(".Lwalked");
+        grid_records(&mut out, o, maxv, den, qaddr, tmp, DIM_TILES);
+        return out.finish();
+    }
+    out.comment("the output transposed back by the address rather than by a shuffle");
+    out.line(&format!("v_rcp_f32 v{tmp}, v{den}"));
+    for index in 0..8 * DIM_TILES {
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v{tmp}", o + index));
+    }
+    out.comment("a row past the last token of the chunk is computed and not stored");
+    out.line(&format!("v_add_u32 v{tmp}, s21, v2"));
+    out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{tmp}"));
+    out.line("s_and_saveexec_b32 s33, vcc_lo");
+    out.line("s_cbranch_execz .Ldone");
+    out.line(&format!("v_mul_u32_u24 v{qaddr}, {QUERY_STRIDE}, v{tmp}"));
+    out.line(&format!("v_add_u32 v{qaddr}, s23, v{qaddr}"));
+    out.line(&format!(
+        "v_lshlrev_b32 v{tmp}, {}, v3",
+        if narrow { 4 } else { 3 }
+    ));
+    out.line(&format!("v_add_u32 v{qaddr}, v{tmp}, v{qaddr}"));
+    out.line(&format!("v_lshlrev_b32 v{qaddr}, 2, v{qaddr}"));
+    if narrow {
+        out.comment(
+            "**The interleaving of the dimension axis is undone here and costs nothing.** A tile's",
+        );
+        out.comment(
+            "accumulator holds every second dimension, so a register is stored by itself rather",
+        );
+        out.comment("than four at a time — once for the whole wave, outside the tile loop.");
+        for load in 0..DIM_TILES / 2 {
+            for parity in 0..2 {
+                for register in 0..8 {
+                    out.line(&format!(
+                        "global_store_dword v{qaddr}, v{}, s[4:5] offset:{}",
+                        o + 8 * (2 * load + parity) + register,
+                        128 * load + 8 * register + 4 * parity
+                    ));
+                }
+            }
+        }
+    } else {
+        for dimension in 0..DIM_TILES {
+            out.line(&format!(
+                "global_store_dwordx4 v{qaddr}, v[{}:{}], s[4:5] offset:{}",
+                o + 8 * dimension,
+                o + 8 * dimension + 3,
+                64 * dimension
+            ));
+            out.line(&format!(
+                "global_store_dwordx4 v{qaddr}, v[{}:{}], s[4:5] offset:{}",
+                o + 8 * dimension + 4,
+                o + 8 * dimension + 7,
+                64 * dimension + 16
+            ));
+        }
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    out.label(".Ldone");
+    out.line("s_mov_b32 exec_lo, s33");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// Elements of one grid record: a query head's 256 accumulator elements, its maximum and total, and
+/// two of padding, so a record is a whole number of 16-byte quads (1,040 bytes).
+pub const GRID_RECORD: usize = 260;
+
+/// **A grid slice's records** (ADR-0049 slice S24-8): every query row of the tile that is a token
+/// of the chunk stores its unnormalized accumulator into its record, then — lanes of the first half
+/// of the wave, which hold the row's maximum and total as both halves do — the maximum and the total
+/// after it. The records are head-major, `[head][row][260]` with `s16` rows a head, so the heads one
+/// card of the key-head group merges are one run of them.
+fn grid_records(
+    out: &mut Source,
+    o: usize,
+    maxv: usize,
+    den: usize,
+    qaddr: usize,
+    tmp: usize,
+    dim_tiles: usize,
+) {
+    assert_eq!(
+        den,
+        maxv + 1,
+        "the maximum and the total are one pair of registers"
+    );
+    out.comment("a row past the last token of the chunk is computed and not stored");
+    out.line(&format!("v_add_u32 v{tmp}, s21, v2"));
+    out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{tmp}"));
+    out.line("s_and_saveexec_b32 s33, vcc_lo");
+    out.line("s_cbranch_execz .Ldone");
+    out.comment("record (head, row) of the head-major records: head * (rows * 260) + row * 260");
+    out.line(&format!("s_mul_i32 s63, s16, {GRID_RECORD}"));
+    out.line("s_mul_i32 s63, s63, s20");
+    out.line(&format!("v_mul_u32_u24 v{qaddr}, {GRID_RECORD}, v{tmp}"));
+    out.line(&format!("v_add_u32 v{qaddr}, s63, v{qaddr}"));
+    out.line(&format!("v_lshlrev_b32 v{tmp}, 3, v3"));
+    out.line(&format!("v_add_u32 v{qaddr}, v{tmp}, v{qaddr}"));
+    out.line(&format!("v_lshlrev_b32 v{qaddr}, 2, v{qaddr}"));
+    for dimension in 0..dim_tiles {
+        out.line(&format!(
+            "global_store_dwordx4 v{qaddr}, v[{}:{}], s[4:5] offset:{}",
+            o + 8 * dimension,
+            o + 8 * dimension + 3,
+            64 * dimension
+        ));
+        out.line(&format!(
+            "global_store_dwordx4 v{qaddr}, v[{}:{}], s[4:5] offset:{}",
+            o + 8 * dimension + 4,
+            o + 8 * dimension + 7,
+            64 * dimension + 16
+        ));
+    }
+    out.comment("the row's maximum and total, once: from the first half of the wave");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v3");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_store_dwordx2 v{qaddr}, v[{maxv}:{den}], s[4:5] offset:{}",
+        256 * 4
+    ));
+    out.line("s_waitcnt vmcnt(0)");
+    out.label(".Ldone");
+    out.line("s_mov_b32 exec_lo, s33");
+    out.line("s_endpgm");
+}
+
+/// **The splits of a head's key walk, folded** (TF-P02-095 S18): every split publishes its
+/// lanes' accumulator, maximum and total into its slot of the region at `DFLASH_SPLIT_ARGUMENT`
+/// and announces itself on the head's counter; the split that arrives last folds every split in
+/// split order — each total and accumulator scaled by `exp(max - M)` against the largest maximum
+/// `M` and summed — resets the counter, and stores the head as the walk alone would. The others
+/// end. Each lane folds only the values its own lane published, so the fragment layout is the
+/// walk's throughout.
+fn split_fold(
+    out: &mut Source,
+    geometry: Geometry,
+    o: usize,
+    maxv: usize,
+    den: usize,
+    dim_tiles: usize,
+) {
+    let splits = geometry.key_splits;
+    let heads = geometry.heads;
+    let pairs_at = heads * splits * SPLIT_SLOT;
+    let counters_at = pairs_at + heads * splits * SPLIT_PAIR;
+    let (address, pair, held, one, old, factor, top) = (144, 145, 150, 146, 147, 148, 149);
+    let partial = 152;
+    assert!(
+        partial + 8 * dim_tiles <= 256,
+        "the fold's registers outgrow the file"
+    );
+    out.label(".Lwalked");
+    out.comment("s[48:49] the region, s50 the head's slot among the query tiles' heads, s51 this");
+    out.comment("split's slot");
+    out.line(&format!(
+        "s_load_dwordx2 s[48:49], s[0:1], {DFLASH_SPLIT_ARGUMENT:#x}"
+    ));
+    out.line(&format!("s_mul_i32 s50, s30, {heads}"));
+    out.line("s_add_u32 s50, s50, s20");
+    out.line(&format!("s_mul_i32 s51, s50, {splits}"));
+    out.line("s_add_u32 s51, s51, s58");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.comment("this split's accumulator, a dimension tile at a time, and its maximum and total");
+    out.line(&format!("s_mul_i32 s52, s51, {SPLIT_SLOT}"));
+    out.line(&format!("v_lshlrev_b32 v{address}, 5, v1"));
+    out.line(&format!("v_add_u32 v{address}, s52, v{address}"));
+    for dimension in 0..dim_tiles {
+        out.line(&format!(
+            "global_store_dwordx4 v{address}, v[{}:{}], s[48:49] scope:SCOPE_DEV",
+            o + 8 * dimension,
+            o + 8 * dimension + 3
+        ));
+        out.line(&format!(
+            "global_store_dwordx4 v{address}, v[{}:{}], s[48:49] offset:16 scope:SCOPE_DEV",
+            o + 8 * dimension + 4,
+            o + 8 * dimension + 7
+        ));
+        out.line(&format!("v_add_u32 v{address}, 1024, v{address}"));
+    }
+    out.line(&format!("s_mul_i32 s53, s51, {SPLIT_PAIR}"));
+    out.line(&format!("s_add_u32 s53, s53, {pairs_at}"));
+    out.line(&format!("v_lshlrev_b32 v{pair}, 3, v1"));
+    out.line(&format!("v_add_u32 v{pair}, s53, v{pair}"));
+    assert_eq!(
+        den,
+        maxv + 1,
+        "the maximum and the total are one pair of registers"
+    );
+    out.line(&format!(
+        "global_store_dwordx2 v{pair}, v[{maxv}:{den}], s[48:49] scope:SCOPE_DEV"
+    ));
+    out.comment("published before announced: a release at device scope");
+    out.line("global_wb scope:SCOPE_DEV");
+    out.line("s_wait_storecnt 0x0");
+    out.line("s_lshl_b32 s54, s50, 2");
+    out.line(&format!("s_add_u32 s54, s54, {counters_at}"));
+    out.line(&format!("v_mov_b32 v{address}, s54"));
+    out.line(&format!("v_mov_b32 v{one}, 1"));
+    out.line("v_cmp_eq_u32 vcc_lo, 0, v1");
+    out.line("s_and_saveexec_b32 s55, vcc_lo");
+    out.line(&format!(
+        "global_atomic_add_u32 v{old}, v{address}, v{one}, s[48:49] th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+    ));
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_mov_b32 exec_lo, s55");
+    out.comment("an acquire at device scope: what the other splits published, not a cached copy");
+    out.line("global_inv scope:SCOPE_DEV");
+    out.line(&format!("v_readfirstlane_b32 s53, v{old}"));
+    out.line("s_add_u32 s53, s53, 1");
+    out.line(&format!("s_cmp_lg_u32 s53, {splits}"));
+    out.line("s_cbranch_scc1 .Lsplitend");
+    out.comment("the last split: the largest maximum, then every split scaled to it, in order");
+    out.line(&format!("s_mul_i32 s52, s50, {}", splits * SPLIT_PAIR));
+    out.line(&format!("s_add_u32 s52, s52, {pairs_at}"));
+    out.line(&format!("v_lshlrev_b32 v{pair}, 3, v1"));
+    out.line(&format!("v_add_u32 v{pair}, s52, v{pair}"));
+    out.line(&format!("v_mov_b32 v{top}, 0xff800000"));
+    for split in 0..splits {
+        out.line(&format!(
+            "global_load_dwordx2 v[{held}:{}], v{pair}, s[48:49] offset:{} scope:SCOPE_DEV",
+            held + 1,
+            split * SPLIT_PAIR
+        ));
+        out.line("s_wait_loadcnt 0x0");
+        out.line(&format!("v_max_f32 v{top}, v{top}, v{held}"));
+    }
+    out.line(&format!("v_mov_b32 v{den}, 0"));
+    for index in 0..8 * dim_tiles {
+        out.line(&format!("v_mov_b32 v{}, 0", o + index));
+    }
+    out.line(&format!("s_mul_i32 s52, s50, {}", splits * SPLIT_SLOT));
+    out.line(&format!("v_lshlrev_b32 v{address}, 5, v1"));
+    out.line(&format!("v_add_u32 v{address}, s52, v{address}"));
+    for split in 0..splits {
+        out.line(&format!(
+            "global_load_dwordx2 v[{held}:{}], v{pair}, s[48:49] offset:{} scope:SCOPE_DEV",
+            held + 1,
+            split * SPLIT_PAIR
+        ));
+        for dimension in 0..dim_tiles {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{address}, s[48:49] scope:SCOPE_DEV",
+                partial + 8 * dimension,
+                partial + 8 * dimension + 3
+            ));
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{address}, s[48:49] offset:16 scope:SCOPE_DEV",
+                partial + 8 * dimension + 4,
+                partial + 8 * dimension + 7
+            ));
+            out.line(&format!("v_add_u32 v{address}, 1024, v{address}"));
+        }
+        out.line("s_wait_loadcnt 0x0");
+        out.line(&format!("v_sub_f32 v{factor}, v{held}, v{top}"));
+        out.line(&format!("v_mul_f32 v{factor}, 0x3fb8aa3b, v{factor}"));
+        out.line(&format!("v_exp_f32 v{factor}, v{factor}"));
+        out.line("s_nop 1");
+        out.line(&format!("v_fmac_f32 v{den}, v{}, v{factor}", held + 1));
+        for index in 0..8 * dim_tiles {
+            out.line(&format!(
+                "v_fmac_f32 v{}, v{}, v{factor}",
+                o + index,
+                partial + index
+            ));
+        }
+    }
+    out.comment("the counter back to zero for the next dispatch: every other split has passed it");
+    out.line(&format!("v_mov_b32 v{address}, s54"));
+    out.line(&format!("v_mov_b32 v{one}, 0"));
+    out.line("v_cmp_eq_u32 vcc_lo, 0, v1");
+    out.line("s_and_saveexec_b32 s55, vcc_lo");
+    out.line(&format!(
+        "global_store_dword v{address}, v{one}, s[48:49] scope:SCOPE_DEV"
+    ));
+    out.line("s_mov_b32 exec_lo, s55");
+    out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
+    out.line("s_branch .Lsplitfolded");
+    out.label(".Lsplitend");
+    out.line("s_endpgm");
+    out.label(".Lsplitfolded");
+}
+
+#[cfg(test)]
+mod tests {
+    /// The emitted instructions, comments dropped.
+    fn instructions(source: &str) -> Vec<String> {
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// **The bidirectional program bounds every query by the chunk's last key, not its own
+    /// position** (TF-P02-079 Nemotron review MEDIUM-4, mutant M2): its key loop runs to the tile
+    /// holding `first + count` (`s14 + s16`, kept in `s46`), and each key past `s46` is pushed out
+    /// with `v_cmp_gt_u32 s46, key`; no key is compared with the query's own index, which is what a
+    /// causal mask does. The causal programs keep their per-query compare.
+    ///
+    /// The card example `llama-bidirectional-ops` checks the answer; this checks, on the CPU, that
+    /// the mask is the one a bidirectional encoder needs — a causal mask written into the generator
+    /// and the committed program alike passes every other CPU test.
+    ///
+    /// **Mutation caught:** the causal compare or the causal loop count in the bidirectional
+    /// geometry, or the chunk bound taken from anything but `first + count`.
+    /// **The all-seats program is the one-seat program behind its prologue** (TF-P02-104 S4): past
+    /// the instructions that point the argument block at the workgroup's seat record and cut its
+    /// identifier within the seat, every instruction is the one-seat program's, in order, so a seat
+    /// computes the bits a dispatch of it alone computes over the same arguments.
+    ///
+    /// **Mutation caught:** a seat shift other than the workgroups a seat takes, a record stride
+    /// other than the host's, the identifier read whole, or any instruction of the body changed.
+    #[test]
+    fn the_seats_attention_is_the_one_seat_attention_behind_its_prologue() {
+        for (heads, seats_text) in [
+            (32, super::write_dspine_seats()),
+            (16, super::write_dspine_seats_h16()),
+            (8, super::write_dspine_seats_h8()),
+        ] {
+            seats_attention_is_one_seats(heads, &seats_text);
+        }
+        assert_eq!(1 << super::DSPINE_SEAT_SHIFT, 32 * super::DSPINE_KEY_SPLITS);
+        assert_eq!(
+            1 << super::dspine_seat_shift(16),
+            16 * super::DSPINE_KEY_SPLITS
+        );
+        assert_eq!(
+            1 << super::dspine_seat_shift(8),
+            8 * super::DSPINE_KEY_SPLITS
+        );
+        assert_eq!(super::SEAT_RECORD_BYTES, 64);
+    }
+
+    fn seats_attention_is_one_seats(heads: usize, seats_text: &str) {
+        let one = instructions(&super::write_dspine_at(heads));
+        let seats = instructions(seats_text);
+        let shift = super::dspine_seat_shift(heads);
+        let prologue = [
+            "s_load_dwordx2 s[12:13], s[0:1], 0x0".to_owned(),
+            "s_wait_kmcnt 0x0".to_owned(),
+            format!("s_lshr_b32 s14, ttmp9, {shift}"),
+            "s_lshl_b32 s14, s14, 6".to_owned(),
+            "s_add_u32 s0, s12, s14".to_owned(),
+            "s_addc_u32 s1, s13, 0".to_owned(),
+        ];
+        let at = seats
+            .windows(prologue.len())
+            .position(|window| window == prologue)
+            .expect("the seat prologue");
+        assert!(
+            one[..at] == seats[..at] && !one[..at].iter().any(|line| line.starts_with("s_load")),
+            "the prologue stands before the program's first load"
+        );
+        let body: Vec<String> = seats[..at]
+            .iter()
+            .chain(&seats[at + prologue.len()..])
+            .map(|line| {
+                if *line == format!("s_and_b32 s19, ttmp9, {}", (1_u32 << shift) - 1) {
+                    "s_mov_b32 s19, ttmp9".to_owned()
+                } else {
+                    line.clone()
+                }
+            })
+            .collect();
+        assert_eq!(body, one, "{heads} heads");
+    }
+
+    #[test]
+    fn the_bidirectional_program_masks_by_the_chunk_and_never_by_the_query() {
+        let bidirectional = instructions(&super::write_llama_bidirectional());
+        let chunk_end = bidirectional
+            .iter()
+            .filter(|line| line.as_str() == "s_add_u32 s46, s14, s16")
+            .count();
+        assert_eq!(chunk_end, 1, "the chunk's end is first + count, once");
+        assert!(
+            bidirectional
+                .iter()
+                .any(|line| line == "s_add_u32 s25, s46, 15"),
+            "the key loop runs to the tile holding the chunk's last key"
+        );
+        let chunk_compares = bidirectional
+            .iter()
+            .filter(|line| line.starts_with("v_cmp_gt_u32_e32 vcc_lo, s46, "))
+            .count();
+        assert_eq!(
+            chunk_compares, 8,
+            "each of a lane's eight keys is held to the chunk's end"
+        );
+        assert!(
+            !bidirectional
+                .iter()
+                .any(|line| line.starts_with("v_cmp_le_u32_e32 vcc_lo, ")),
+            "a key compared with the query's own index is a causal mask"
+        );
+        for causal in [super::write_qwen3(), super::write_qwen3_32()] {
+            let causal = instructions(&causal);
+            assert_eq!(
+                causal
+                    .iter()
+                    .filter(|line| line.starts_with("v_cmp_le_u32_e32 vcc_lo, "))
+                    .count(),
+                8,
+                "a causal program keeps its per-query compare"
+            );
+            assert!(!causal.iter().any(|line| line.contains("s46")));
+        }
+    }
+}

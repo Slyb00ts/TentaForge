@@ -1,0 +1,6665 @@
+// =============================================================================
+// File: backend.rs
+// Description: The one file of this binary that names a backend crate. Everything else reaches the
+//              device through here, so a second backend is one file to write rather than a search.
+// Example: use crate::backend::{WINDOW_SHAPE, open_primary_context};
+// =============================================================================
+
+//! **The binary's whole view of a backend, written down in one place.**
+//!
+//! `ADR-0005` §4a, in the wording the PM corrected on 2026-08-25: a measured number enters the gate
+//! matrix when its label is stamped by the serving entry over an attested device **and** when no
+//! file of the binary outside the adapter names a `tenta_backend_*` element. The second half was
+//! false — thirty-eight lines across four files — and this module is what makes it true.
+//!
+//! **What this is.** A list. Every type, constant and function this binary needs from a device
+//! backend, in one file, so that the surface a second backend must provide can be read rather than
+//! discovered. `PLAYBOOK-HARDWARE.md` names nine capabilities; this is the same list expressed as
+//! Rust, and the two are meant to be compared.
+//!
+//! **And since ADR-0034 Stage 3 S8 the list is short, because the interesting half became the
+//! plugin ABI.** The model is admitted, placed, sealed, prefilled and decoded through
+//! `tenta-serving`'s adapter over that ABI; no prefill, decode, batched step, seat, prefix, pool,
+//! placement or weight call is left in this binary. What stays here is registration — the one
+//! place that must name a backend, because naming one is what registration *is* — which card to
+//! open, the attestation `ADR-0005` requires the backend to stamp, the cache-encoding catalogue,
+//! the wrong-answer probe report, the shape constants the workspace plan is written in, and — until
+//! group 18 can size a model by its profile — the device and host bytes of a pinned drafter
+//! ([`drafter_device_bytes`], [`drafter_host_bytes`], from the registration's capability module).
+//!
+//! **What this is not, said plainly so nobody reads more into it.** These are still the AMD
+//! backend's concrete types, re-exported. The binary is not backend-agnostic because this file
+//! exists — it is backend-*single-sited*, which is a smaller and different claim. What makes a
+//! second backend a plugin rather than a second binary is the ABI, not this file.
+//! `INVENTORY.md` §2.2 has the measurement this replaces; `PLAN.md` has the order.
+//!
+//! **Why a re-export and not a trait, for what is left.** A trait written before the second
+//! backend exists is a guess at what the second backend needs, and the surface below is now small
+//! enough that the guess would cost more than it buys: four of the eight functions read a card
+//! reading or an identity, and two shape constants would be an ABI field each.
+//!
+//! **The rule that keeps it one file** is `the_binary_names_its_backend_in_one_place` at the bottom
+//! of this file. It is a source census, and that is the right instrument here for once: the
+//! invariant *is* a property of the source text, not a behaviour a census is standing in for.
+
+/// **Large host blocks are mapped pages, given back at their free, on macOS**
+/// ([`tenta_backend_apple_gpu::host_alloc`]): the system allocator there kept a freed drafter's
+/// source and image (3.2 GB on the M4) as the server's dirty pages until memory pressure, and the
+/// key and value pool was cut as if they were held for good.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+#[global_allocator]
+static HOST_ALLOCATOR: HostAllocator = HostAllocator;
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+use tenta_backend_apple_gpu::HostAllocator;
+
+// ---------------------------------------------------------------------------
+// Placement, pools and the cache — what `TF-P02-068` decides at start-up.
+// ---------------------------------------------------------------------------
+
+/// **The shape the served-window rule is written in, from this backend's two constants.**
+///
+/// `KV_BLOCK_POSITIONS` is how many positions one block of the key and value pool holds — the
+/// conversion the rule makes from the `blocks` the backend reports, and a figure
+/// `PlacementReportRepr` does not carry — and `CHUNK_TOKENS` is one prefill chunk: the padding
+/// admission charges an engine that declares no minimum, and the shortest window a server answers
+/// in. Neither crosses the ABI yet (TF-P02-068 slice S5), so this is where the binary hands the
+/// backend's figures to the rule.
+///
+/// **The asks are not here any more.** `KvPoolSize` and `WeightsOnCard` — what
+/// `--vram-budget`/`--kv-positions` and `--weights-on-card` become — were re-exported from the
+/// backend on this line until TF-P02-068 phase C, slice S4. They are the host half of placement's
+/// (`tenta-placement-host`) and this binary takes them, with the window rule and the per-model
+/// division, from `tenta_serving::placement`; they cross the ABI inside `WorkspacePolicyRepr`
+/// as two words the backend resolves. `the_binary_names_its_backend_in_one_place` refuses them
+/// here, so a backend's own copy of the vocabulary cannot come back by this road.
+///
+/// **The window shape of the selected backend** (ADR-0039 amendment of 2026-10-06): the block and
+/// the prompt pass its own group-18 placement report answers (`block_positions`, and ABI 19's
+/// `prefill_chunk_positions`).
+///
+/// # Errors
+///
+/// A block or a pass of no positions: a backend that cuts no pool runs no model a window is sized
+/// for.
+pub(crate) fn window_shape(
+    block_positions: u64,
+    prefill_chunk_positions: u64,
+) -> std::io::Result<tenta_serving::placement::WindowShape> {
+    use std::num::NonZeroUsize;
+    let whole = |positions: u64, what: &str| {
+        usize::try_from(positions)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "the backend reports a {what} of {positions} positions: it runs no model this \
+                     binary can size a window for"
+                ))
+            })
+    };
+    Ok(tenta_serving::placement::WindowShape::new(
+        whole(block_positions, "pool block")?,
+        whole(prefill_chunk_positions, "prompt pass")?,
+    ))
+}
+
+/// **The window shape a report answered, as a type a caller carries it in** (ADR-0061
+/// prerequisite P1: a replica group plans every replica's card before it seals any, so it keeps
+/// each card's shape until that replica's seal). A name for the type and never a road to a value:
+/// the only shapes are [`window_shape`]'s, and no caller writes `ReportedWindow::` (held by
+/// `the_binary_names_its_backend_in_one_place`).
+pub(crate) type ReportedWindow = tenta_serving::placement::WindowShape;
+
+impl crate::plugin_session::PlacementReports {
+    /// The window shape: the backend's own block, and the pass this host cuts ([`window_shape`]).
+    pub(crate) fn window(&self) -> std::io::Result<tenta_serving::placement::WindowShape> {
+        window_shape(self.capabilities.block_positions, self.serving_pass())
+    }
+
+    /// **The blocks a whole pool of `seats` seats over `positions` positions is**: each seat's positions and one
+    /// prefill chunk of padding, in whole blocks a seat ([`tenta_serving::placement::pool_bytes_of_reports`]'s own
+    /// count).
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::window`] refuses.
+    pub(crate) fn whole_pool_blocks(&self, seats: usize, positions: usize) -> std::io::Result<u64> {
+        let window = self.window()?;
+        let per_seat = positions
+            .saturating_add(window.prefill_chunk())
+            .div_ceil(window.block_positions().max(1));
+        Ok(u64::try_from(per_seat.saturating_mul(seats.max(1))).unwrap_or(u64::MAX))
+    }
+
+    /// The prompt pass the workspace policy asks for: the one the serving composition cuts, which
+    /// the backend's report (ABI 19's `prefill_chunk_positions`, its longest pass) admitted
+    /// before any load (`plugin_session::admit_backend_pass`). AMD's pass equals it; Metal's is
+    /// longer and runs it (TF-P02-077 slice S1).
+    pub(crate) fn prefill_chunk(&self) -> u64 {
+        self.serving_pass()
+    }
+
+    /// See [`Self::prefill_chunk`].
+    pub(crate) fn serving_pass(&self) -> u64 {
+        crate::serve::chunk_tokens_per_prefill_chunk()
+    }
+}
+
+/// **The window shape this binary's tests size windows in**: the AMD backend's block and chunk, the
+/// figures its placement report answers. Production reads the block from the selected backend's own
+/// report ([`window_shape`]).
+#[cfg(test)]
+pub(crate) const WINDOW_SHAPE: tenta_serving::placement::WindowShape = {
+    use std::num::NonZeroUsize;
+    use tenta_backend_amd::kernels::chunk::KV_BLOCK_POSITIONS;
+    let (Some(block_positions), Some(prefill_chunk)) = (
+        NonZeroUsize::new(KV_BLOCK_POSITIONS),
+        NonZeroUsize::new(CHUNK_TOKENS),
+    ) else {
+        panic!("this backend's block and prefill chunk are whole numbers of positions");
+    };
+    tenta_serving::placement::WindowShape::new(block_positions, prefill_chunk)
+};
+
+/// **The prompt pass this process's models are planned with** (ABI 22): the start-up plan's
+/// `prompt-pass` — 2,048 rows for the FP8 prompt products, 256 for the exact path, or a
+/// composition's wider exact pass — which the serving composition cuts and every load's plan asks
+/// the backend for.
+pub(crate) fn prefill_chunk_tokens() -> usize {
+    crate::precision::serving_pass()
+}
+
+/// **The shape the start-up `--positions` check reads, before any backend is open**: only its
+/// prefill chunk is read (`admit_declared_window`), so the block given is the chunk itself and is
+/// read by nothing. No backend is open yet, so the chunk is the AMD engine's — the one backend
+/// `run` and `serve` load today; the window rule after the backend's reports holds the window to the
+/// backend's own pass.
+pub(crate) fn chunk_shape() -> tenta_serving::placement::WindowShape {
+    use std::num::NonZeroUsize;
+    let chunk = NonZeroUsize::new(prefill_chunk_tokens()).unwrap_or(NonZeroUsize::MIN);
+    tenta_serving::placement::WindowShape::new(chunk, chunk)
+}
+
+// ---------------------------------------------------------------------------
+// The direct path's own vocabulary — **deleted by ADR-0034 Stage 3 S8.**
+// ---------------------------------------------------------------------------
+//
+// The two engines, their plans, their pools, their layouts and their weight formats were named
+// here because `session.rs` and `qwen.rs` drove them from this binary. Both files and every one of
+// those names are gone: the model is loaded, placed and stepped by the backend behind the plugin
+// ABI, and what crosses is the ABI's own reprs. What is left below the line above is the workspace
+// plan, the device this process serves on, and registration.
+//
+// Three re-exports survive only for this binary's own tests, which build a pool and a plan nobody
+// cut and format the lines off them; they are `cfg(test)` at the bottom of this file.
+
+// ---------------------------------------------------------------------------
+// The device itself, and the numbers a host has to know about it.
+// ---------------------------------------------------------------------------
+
+pub(crate) use tenta_backend_amd::discovery::Device;
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::kernels::working::CHUNK_TOKENS;
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::memory::PAGE_BYTES;
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::submit::NativeContext;
+
+// ---------------------------------------------------------------------------
+// What the card's retention owner holds — ADR-0032, printed with the placement plan.
+// ---------------------------------------------------------------------------
+//
+// The line is formatted from `PlacementLedgerRepr` since ADR-0034 Stage 3 S4, and the backend's
+// own `placement_ledger_of` is the one conversion into it. Production reads the ledger off the
+// ABI; these names are what this binary's own tests build a report out of.
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::memory::{
+    FreezeCause, QueuePhase, QueueQuarantine, RetentionReport,
+};
+
+/// **A pool and a plan no engine cut, and the conversions that turn them into the two lines.**
+///
+/// `placement_ledger_of` and `placement_report_of` are the backend's own conversions — the same
+/// ones it answers `get_placement_ledger` and `get_placement_report` with — so `placement_line`
+/// and `pool_line` are checked against the exact structures the ABI carries rather than against a
+/// second conversion written here. `HEAD_TOKENS` is the dense engine's declared prefill minimum,
+/// which `admission_padding`'s test names as the case where an engine declares one.
+///
+/// **The pool and the plan are `tenta-placement`'s since TF-P02-068 slice S2**, and this binary
+/// reaches that crate through a development edge only; the backend re-exports neither type
+/// publicly any more. They stay listed here beside the conversions they feed, so this block is
+/// still the whole of what the tests take from the placement side.
+///
+/// Production reaches none of these: since ADR-0034 Stage 3 S8 the ledger and the report cross the
+/// ABI already built.
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::kernels::chunk::HEAD_TOKENS;
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::plugin::resident::{placement_ledger_of, placement_report_of};
+#[cfg(test)]
+pub(crate) use tenta_placement::{KvPool, Placement};
+
+/// **The part of the surface only this binary's tests reach**, marked so rather than left to warn.
+///
+/// A card reading is a fixture in three tests of `main.rs`; the catalogue is walked by one; the
+/// crate name is what a forged attestation is checked against. They are backend surface all the
+/// same — a second backend has to answer them — so they live here and not at the call site.
+#[cfg(test)]
+pub(crate) use tenta_backend_amd::submit::DeviceMemory;
+
+/// **The provenance string a configuration line prints for the prefill chunk width.**
+///
+/// It was a literal at the call site naming the backend, which made `serve.rs` one of the four
+/// files this module exists to empty. The number and the name of the number travel together now.
+pub(crate) const CHUNK_TOKENS_SYMBOL: &str = "tenta_backend_amd::kernels::working::CHUNK_TOKENS";
+
+/// The name a device attestation is stamped with.
+#[cfg(test)]
+pub(crate) const BACKEND_CRATE: &str = "tenta_backend_amd";
+
+/// Opens the device this process serves on, or refuses — **for this binary's tests only**, which
+/// read the card's retention report after a run. Production reaches the native context through
+/// [`host_stamp`] alone since TF-P02-068 slice S5: a context handed out whole is a context whose
+/// memory readings (`device_memory`, `opened_with`) are one method call away from the placement ABI
+/// that reports them (ADR-0039), and a census of method names cannot list every synonym.
+#[cfg(test)]
+pub(crate) fn open_primary_context() -> std::io::Result<NativeContext> {
+    NativeContext::open_primary()
+}
+
+/// **The three software versions this machine reported**, as a measurement is stamped with them:
+/// the kernel release, the KFD ioctl minor and the GPU firmware — provenance only (ADR-0030). The
+/// one production road from this binary to the native context, and it hands back three values and
+/// not the context.
+///
+/// **Per backend** (TF-P02-077 slice S1): the Metal device's machine reports its Darwin kernel
+/// release and has no KFD and no firmware figure to give, so those two are absent rather than zero.
+pub(crate) fn host_stamp(
+    backend: Backend,
+) -> std::io::Result<(Option<String>, Option<u32>, Option<u32>)> {
+    match backend {
+        Backend::Amd => {
+            let context = tenta_backend_amd::submit::NativeContext::open_primary()?;
+            let stamp = context.host_stamp();
+            Ok((
+                stamp.kernel_release().map(str::to_owned),
+                Some(stamp.kfd_ioctl_minor()),
+                stamp.gpu_firmware(),
+            ))
+        }
+        Backend::Cpu => Ok((
+            Some(tenta_backend_cpu::attest::kernel_release()?),
+            None,
+            None,
+        )),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => Ok((
+            tenta_backend_apple_gpu::attest::kernel_release(),
+            None,
+            None,
+        )),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => Ok((
+            tenta_backend_nvidia::attest::kernel_release().ok(),
+            None,
+            None,
+        )),
+    }
+}
+
+// **How much of this card is free before any load is not read here any more.** `card_free_bytes`
+// called `NativeContext::open_primary()` and read `device_memory()` off it directly — the one
+// placement figure this binary took from its backend around the ABI — until TF-P02-068 phase C,
+// slice S5 put it on the plugin ABI (ABI 14 group 18, ADR-0039). `plugin_session::PluginHost::
+// placement_reports` reads it now, with the granule, the headroom, what a pool block costs and the
+// working set each engine opens, and `the_binary_names_its_backend_in_one_place` refuses the
+// context's reading here.
+
+/// **Hands the CPU kernels the operator's settings** (`--cpu-simd-level <level>`,
+/// `--cpu-participants <n>`, `--cpu-load <system|ignore>`), each refused by name where the kernels
+/// do not read its value, before any pool starts or a SIMD level is read.
+pub(crate) fn apply_cpu_settings(settings: &[(String, String)]) -> Result<(), String> {
+    for (flag, value) in settings {
+        match flag.as_str() {
+            "--cpu-simd-level" => tenta_serving::cpu_settings::cap_level(value),
+            "--cpu-participants" => tenta_serving::cpu_settings::cap_participants(value),
+            "--cpu-load" => tenta_serving::cpu_settings::load_signal(value),
+            other => Err(format!("{other} is not a CPU setting")),
+        }
+        .map_err(|why| format!("{flag} {value}: {why}"))?;
+    }
+    Ok(())
+}
+
+/// **The ranks an emulated member runs on its one card** (`--diagnostics tp-emulate=k`, ADR-0049
+/// slice S24-13b), as the AMD backend reads the same setting; `None` when nothing is emulated.
+pub(crate) fn tp_emulated_ranks() -> Option<usize> {
+    tenta_backend_amd::diagnostics::tp_emulated_ranks()
+}
+
+/// **The AMD card this process runs on**: the one [`select_card`] named, the first until then.
+pub(crate) fn selected_device() -> Device {
+    Device::selected()
+}
+
+/// **The selected card's name** as a start line prints it: `first` or `second`.
+pub(crate) fn selected_card_name() -> &'static str {
+    match selected_device() {
+        Device::First => "first",
+        Device::Second => "second",
+    }
+}
+
+/// **Whether the NVIDIA driver is installed and lists a card**: its library loads and counts at
+/// least one device. No card is opened.
+#[cfg(all(
+    not(test),
+    feature = "nvidia",
+    any(target_os = "linux", target_os = "windows")
+))]
+fn nvidia_card_present() -> bool {
+    tenta_backend_nvidia::driver::Driver::load()
+        .and_then(|driver| driver.device_count())
+        .is_ok_and(|cards| cards > 0)
+}
+
+/// [`nvidia_card_present`] on a build or platform without the NVIDIA backend: never.
+#[cfg(all(
+    not(test),
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))
+))]
+fn nvidia_card_present() -> bool {
+    false
+}
+
+/// **Whether this machine has a card the AMD backend runs on**: its KFD topology lists an RDNA4
+/// card. Read where the binary runs; a system without KFD lists none.
+#[cfg(not(test))]
+fn rdna4_card_present() -> bool {
+    !Device::present().is_empty()
+}
+
+/// **The card `--devices <index>` names**: a position among the RDNA4 cards this machine has, in
+/// the order of their PCI addresses. A machine with none is told so, whatever index was asked (the
+/// default is card 0, which the operator never wrote).
+fn present_card(index: usize) -> Result<Device, String> {
+    let present = Device::present();
+    present.get(index).copied().ok_or_else(|| {
+        if present.is_empty() {
+            "the amd backend found no RDNA4 card on this machine (its KFD topology lists no AMD \
+             card of target gfx1200 or gfx1201)"
+                .to_owned()
+        } else {
+            format!(
+                "--devices names card {index} and this machine has {} RDNA4 card(s)",
+                present.len()
+            )
+        }
+    })
+}
+
+/// **Names the card a model is loaded on** (`--devices <card>`, or the first card of a span),
+/// before any device opens: the AMD backend opens it as its primary card. Another backend runs on
+/// its one device, so a single card other than the first is refused by name; a span is judged by
+/// [`device_ordinals`].
+pub(crate) fn select_card(backend: Backend, card: usize, spanned: bool) -> Result<(), String> {
+    if backend != Backend::Amd {
+        if card == 0 || spanned {
+            return Ok(());
+        }
+        return Err(format!(
+            "--devices {card} names an AMD card; this backend runs on one device"
+        ));
+    }
+    let device = present_card(card)?;
+    device.select();
+    Ok(())
+}
+
+/// The `gpu_id` the KFD topology reports for a card's PCI address now, or a refusal a caller can
+/// print. Discovered, not remembered (ADR-0030 point 6).
+pub(crate) fn discovered_gpu_id(device: Device) -> Result<u32, String> {
+    tenta_backend_amd::discovery::locate(device)
+        .map(|node| node.gpu_id)
+        .map_err(|error| error.to_string())
+}
+
+/// **This backend registered in a registry the caller owns, and hosted in this process behind the
+/// typed fronts of its registration** (ADR-0034 Stage 3, S3): the one door the binary's ABI load
+/// (`plugin_session.rs`) comes in by. The registry is the caller's because it owns the generation
+/// sequence; the registration must outlive every front the host hands out.
+pub(crate) fn hosted_plugin(
+    registry: &mut tenta_serving::plugin::AdapterRegistry,
+    retention: tenta_serving::plugin::EventRetentionPolicy,
+    original: &mut tenta_serving::plugin::HostedBackendConstruction,
+) {
+    tenta_backend_amd::plugin::hosting::hosted(registry, retention, original)
+}
+
+// ---------------------------------------------------------------------------
+// Which backend a device probe registers — TF-P02-068 phase C, slice S6.
+// ---------------------------------------------------------------------------
+
+/// **The backends this binary can register, by the word `tenta placement --backend` takes.**
+///
+/// With no `--backend`, [`detect`] chooses (`apple-gpu` on an Apple build, else `amd` where a KFD
+/// node exists, `cpu` for ONNX graphs); a flag overrides it. The bounded native CPU consumer supports placement
+/// and encoder serving; commands requiring decoder generation refuse that CPU profile.
+///
+/// **`apple-gpu` exists in one build only**: a macOS `aarch64` build with the `apple-gpu` feature
+/// (TF-P02-077; on by default, and inert elsewhere). Elsewhere the word is refused by name rather than registered as a backend with no
+/// Metal device behind it, whose registration the registry would refuse in any case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Amd,
+    Cpu,
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    AppleGpu,
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    Nvidia,
+}
+
+/// **Which of `backend`'s words answer an ordinary `BUSY` that moves nothing a retry would see** for a model on `cards`
+/// cards whose tensor group has `ranks` ranks (one for none), whose seats rewind or not, served as a member across
+/// processes or not (ADR-0023; the audits of 2026-11-18 and the Mac's of 2026-11-21): the step words (a decode step, a
+/// verify, a step after a verified row) and a prefill chunk.
+/// - NVIDIA answers every such word's `BUSY` from admission, on one card and on the in-process group (2a92ecbde).
+/// - AMD on one card and on an in-process group of its mixed engine (7dd5cc06a), not yet on a span by layers or a dense
+///   engine's group, which do not rehearse.
+/// - The Apple GPU (ea8c461f5, the Mac's list): its verify words (`verify_rows`, `verify_greedy`, `verify_sampled`,
+///   `verify_speculative`) on both engines, resident and streamed, refuse every ordinary `BUSY` before the pass opens its
+///   first command buffer; its step words (`step_rows`, `step_greedy`, `step_sampled`, and the asynchronous enqueue that
+///   runs them) the same **for a step at the position its seat holds**: the dense engine sets a seat's held positions to a
+///   step's first before the pass, so a step below them (a rewind) moves the seat even when refused. Every road of this
+///   host steps a seat where it stands, held in a debug build (`ExecutorBackend::with_executor_step`). **Its prefill is
+///   not**: only a call's first pass refused before it encodes moves nothing, which the status does not tell apart.
+/// - A member across processes and the CPU were not audited. Where `false` a word's `BUSY` stays uncertain and its request
+///   ends.
+pub(crate) fn busy_has_no_effect(
+    backend: Backend,
+    (cards, ranks): (usize, u32),
+    seats_rewind: bool,
+    member: bool,
+) -> tenta_serving::BusyWithoutEffect {
+    let both = |no_effect: bool| tenta_serving::BusyWithoutEffect {
+        steps: no_effect,
+        prefill: no_effect,
+    };
+    if member {
+        return tenta_serving::BusyWithoutEffect::NONE;
+    }
+    if backend.is_nvidia() {
+        return both(true);
+    }
+    if backend.is_apple_gpu() {
+        return tenta_serving::BusyWithoutEffect {
+            steps: cards <= 1,
+            prefill: false,
+        };
+    }
+    match backend {
+        Backend::Amd => both(cards <= 1 || (ranks as usize == cards && !seats_rewind)),
+        _ => tenta_serving::BusyWithoutEffect::NONE,
+    }
+}
+
+/// **The read rates a backend states for the device it opened** (the owner's ruling of 2026-11-21, "measure and
+/// choose"): `drive_read` the bytes a second the spill drive answers a streamed layer at, with the leaf check, the
+/// system's file cache off (a warm cache only makes a streaming order faster than estimated); `device_read` the bytes a
+/// second the device reads its own memory at in a decode pass. A row of a Rust table keyed by what the backend's
+/// open-time identity or probe answers, never by a family name; [`stream_rates`] answers `None` where no row is stated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StreamRates {
+    pub(crate) drive_read: f64,
+    pub(crate) device_read: f64,
+}
+
+/// **The rates `backend` states for the device it opened** ([`StreamRates`]), `None` where it states none: the Apple
+/// GPU backend answers the row its open-time probes name (its own table, measured on the device), `None` for a
+/// device of a class nobody measured; every other backend states none yet, and a plan with none takes the order that
+/// streams less (`reason=no-estimate`).
+pub(crate) fn stream_rates(backend: Backend) -> Option<StreamRates> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if backend.is_apple_gpu() {
+        return tenta_backend_apple_gpu::capability::stream_read_rates().map(
+            |(drive_read, device_read)| StreamRates {
+                drive_read,
+                device_read,
+            },
+        );
+    }
+    let _ = backend;
+    None
+}
+
+/// **A drafter's round on a backend, as measured**: its tokens a round at T=0 (what a verify round answers, the accepted
+/// proposals and the target's own token) and **its round's cost** (the measured time of a verify round over what the
+/// plan's estimate prices it at: one target pass and the drafter's own pass at the device's read rate; a verify pass of
+/// up to sixteen rows costs more than a one-row pass, and the drafter's real pass is not its bytes over that rate).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrafterRound {
+    pub(crate) tokens: f64,
+    pub(crate) cost: f64,
+}
+
+/// **The measured rounds** (`(backend word, drafter id, round)`): a row is added with the measurement that states it; a
+/// pair with none takes [`DEFAULT_ROUND`], printed as its source.
+const DRAFTER_ROUNDS: &[(&str, &str, DrafterRound)] = &[
+    // Bielik 7B Q4_K_M whole on the M5 Max, one client over HTTP, T=0, rested: 761 tokens in 222 verify rounds over
+    // two Polish prompts (3.22 and 3.62 a round, 164.3 and 183.6 tok/s), `evidence/TF-P02-104/apple-stream-rates-20261121.md`;
+    // the cost: a round took 3.22 / 164.3 = 19.6 ms and 3.62 / 183.6 = 19.7 ms, against 15.8 ms priced (one pass of
+    // 4,500,914,176 B and the drafter's 1,248,007,168 B at 3.645e11 B/s): 1.25 both
+    (
+        "apple-gpu",
+        "speakleash-bielik-minitron-7b-v3.0-dflash",
+        DrafterRound {
+            tokens: 3.4,
+            cost: 1.25,
+        },
+    ),
+];
+
+/// **A drafter's round where no row states it**: two tokens a round, below every drafter measured on this project's
+/// targets, at the one round cost measured so far (so the estimate never errs toward keeping a drafter nobody measured).
+pub(crate) const DEFAULT_ROUND: DrafterRound = DrafterRound {
+    tokens: 2.0,
+    cost: 1.25,
+};
+
+/// **Drafter `id`'s round on `backend`** ([`DRAFTER_ROUNDS`]), `None` where no row states it.
+pub(crate) fn drafter_round(backend: Backend, id: &str) -> Option<DrafterRound> {
+    let word = if backend.is_apple_gpu() {
+        "apple-gpu"
+    } else if backend.is_nvidia() {
+        "nvidia"
+    } else if backend == Backend::Amd {
+        "amd"
+    } else {
+        "cpu"
+    };
+    DRAFTER_ROUNDS
+        .iter()
+        .find(|(on, drafter, _)| *on == word && *drafter == id)
+        .map(|(_, _, round)| *round)
+}
+
+/// **Where the integer decode is a CPU decoder's default, a table keyed by target architecture and system**: for a
+/// decoder whose decode is a mode of its own (the `qwen35-hybrid` decoder), the integer product is the default decode
+/// only where a served cell measured it faster than the exact `f32` one. (The dense decoder has one product for a
+/// whole program, the integer one unless its plan names `f32`; no row moves it.) The system is in the key because it
+/// parts the core families the project serves on: one kernel set runs on every `aarch64` core, and a row is turned on
+/// by its own family's figures alone.
+///
+/// - `x86_64`: off. On the Ryzen 9 7950X (Zen 4, AVX-512 with VNNI) the integer decode is the slower one in every
+///   served cell, also with a few-row product's tiles cut by its plane (d35929fcb): Qwen3.5 0.8B 88.7 -> 78.9 tokens a
+///   second at 2.1K tokens and 71.6 -> 65.7 at 8.3K, the 4B 19.25 -> 17.05
+///   (`evidence/TF-P02-104/cpu-integer-decode-default-x86-20261126.md`).
+/// - `aarch64` on Linux: on. On the GB10 (Cortex-X925 and A725, all 20 cores of the step's lease) with those tiles
+///   the integer decode is the faster one in every served cell: Qwen3.5 0.8B 54.5 -> 62.5 tokens a second at 2K and
+///   43.3 -> 48.0 at 8K, the 4B 14.6 -> 18.3 (`evidence/TF-P02-104/cpu-one-row-direct-tiles-gb10-20261126.md`). A
+///   Linux `aarch64` host of another core family takes this row unmeasured.
+/// - `aarch64` on macOS: off until an Apple M-series CPU's served cell is in.
+///
+/// `--decode-activation-precision q8` asks the integer decode on any of them, and `--decode-precision exact` is the
+/// way back where a row is on.
+const INTEGER_DECODE_BY_TARGET: &[(&str, &str, bool)] = &[
+    ("x86_64", "linux", false),
+    ("x86_64", "windows", false),
+    ("aarch64", "linux", true),
+    ("aarch64", "macos", false),
+];
+
+/// The row of [`INTEGER_DECODE_BY_TARGET`] for architecture `arch` on system `os` (the names of
+/// `std::env::consts`); off for a target it does not list.
+pub(crate) fn integer_decode_on(arch: &str, os: &str) -> bool {
+    target_row(INTEGER_DECODE_BY_TARGET, arch, os)
+}
+
+/// Whether `table` lists `arch` on `os` as on: a row is its architecture's on its own system alone.
+fn target_row(table: &[(&str, &str, bool)], arch: &str, os: &str) -> bool {
+    table
+        .iter()
+        .any(|(listed, system, on)| *listed == arch && *system == os && *on)
+}
+
+impl Backend {
+    /// Whether this is the NVIDIA backend (false in a build that has none).
+    pub(crate) const fn is_nvidia(self) -> bool {
+        match self {
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this is the Apple GPU backend (false in a build that has none).
+    pub(crate) const fn is_apple_gpu(self) -> bool {
+        match self {
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this backend offers ABI 22's precision plan (group 24): AMD, and the Apple GPU for
+    /// the cache pair and the prompt pass (ADR-0050), and the CPU for the dense encoders' activation format
+    /// (`--precision exact` is the exact `f32` product, the default the backend's own integer one).
+    pub(crate) const fn takes_precision(self) -> bool {
+        match self {
+            Self::Amd => true,
+            Self::Cpu => true,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => true,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => true,
+        }
+    }
+
+    /// Whether `--precision exact` asks this backend for `f32` activations in its products (the CPU encoders: the
+    /// default is `Q8` activation blocks against the weights' own codes, ADR-0050 amendment of 2026-11-03).
+    pub(crate) const fn exact_means_f32_activations(self) -> bool {
+        matches!(self, Self::Cpu)
+    }
+
+    /// Whether the host's plan asks this backend's decoders for the integer decode (`Q8` activation blocks against the
+    /// weights' own codes for a decode token and the vocabulary head) where nothing is written about the decode: the
+    /// CPU, on a target whose row of [`INTEGER_DECODE_BY_TARGET`] says so (owner decision of 2026-11-25, ADR-0050
+    /// amendment of 2026-11-26). The plan carries the default (`precision::integer_decode_entry`): a decoder whose
+    /// decode is a mode of its own has no default of its own for it.
+    pub(crate) fn decodes_in_integers_by_default(self) -> bool {
+        matches!(self, Self::Cpu) && integer_decode_on(std::env::consts::ARCH, std::env::consts::OS)
+    }
+
+    /// Whether `--precision exact` asks this backend's encoders for the `f32` attention kernels (the NVIDIA encoders'
+    /// attention runs in half precision on the matrix unit by default, ADR-0050 amendment of 2026-11-04).
+    pub(crate) const fn exact_means_f32_encoder_attention(self) -> bool {
+        match self {
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => true,
+            _ => false,
+        }
+    }
+
+    /// Whether `--precision fp8` means the FP8 (E4M3) key/value cache alone on this backend: the NVIDIA backend
+    /// computes the cache pair (dense models) and no FP8 prompt or decode products, so its prompt and decode parts stay
+    /// exact and its model-declared defaults do not apply.
+    pub(crate) const fn fp8_is_the_cache_alone(self) -> bool {
+        match self {
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this backend sizes its verification lanes from the plan's `verify-lanes` role (ADR-0050 amendment of
+    /// 2026-10-28): the NVIDIA backend charges a verification copy of the recurrent state for each lane. A backend
+    /// that does not know the role would answer it `UNKNOWN_ROLE` (its prices unchanged), but the plan the others
+    /// are sent stays what it was.
+    pub(crate) const fn plans_verify_lanes(self) -> bool {
+        match self {
+            Self::Amd | Self::Cpu => false,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => false,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => true,
+        }
+    }
+
+    /// The backend a word names, or the refusal that lists the words there are.
+    pub(crate) fn named(word: &str) -> Result<Self, String> {
+        match word {
+            "amd" => Ok(Self::Amd),
+            "cpu" => Ok(Self::Cpu),
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            "apple-gpu" => Ok(Self::AppleGpu),
+            #[cfg(not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")))]
+            "apple-gpu" => Err(
+                "--backend apple-gpu needs a macOS aarch64 build with the `apple-gpu` feature; \
+                 this build registers no Metal device"
+                    .to_owned(),
+            ),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            "nvidia" => Ok(Self::Nvidia),
+            #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+            "nvidia" => Err(
+                "--backend nvidia needs a Linux or Windows build with the `nvidia` feature"
+                    .to_owned(),
+            ),
+            other => Err(format!(
+                "--backend names `amd`, `cpu`, `apple-gpu` or `nvidia`; `{other}` is not a backend \
+                 this binary registers"
+            )),
+        }
+    }
+
+    /// The word this backend is named by, for the line that reports on it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Amd => "amd",
+            Self::Cpu => "cpu",
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => "apple-gpu",
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => "nvidia",
+        }
+    }
+
+    /// **The id this backend's ONNX operation realizations are registered under** (S4-3; S4d E6),
+    /// which `GraphSession::open` checks every head operation against. Each is the IR registry's
+    /// own constant: the CPU's since S3, the two GPU ids since TF-P02-080 S6-A (packet §7).
+    pub(crate) const fn realization_id(self) -> &'static str {
+        match self {
+            Self::Amd => tenta_serving::graph::AMD_REALIZATION_ID,
+            Self::Cpu => tenta_serving::graph::CPU_REALIZATION_ID,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => tenta_serving::graph::APPLE_GPU_REALIZATION_ID,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => tenta_serving::graph::NVIDIA_REALIZATION_ID,
+        }
+    }
+}
+
+/// **The temporary bridges `backend` crosses until its kernels land** (owner rule of 2026-11-13:
+/// a release keeps its own quantization resident, and a backend without its product takes the
+/// nearest it has, by name, only until the product lands). The NVFP4 profile's FP8 channel matrices
+/// (`fp8-e4m3-channel`) run AMD's FP8 W8A8 products (TF-P02-139, `kernels::fp8_channel`), and take
+/// the `Q8_0` bridge on the Apple GPU and on the NVIDIA architectures without the E4M3 matrix unit (sm_89 and sm_121a run
+/// `fp8_gemm_tiled_stages` on them as released, TF-P02-104); its BF16 matrices
+/// (the embedding, the recurrence gates) run AMD's BF16 products and gather (the MXFP4 profile's),
+/// while NVIDIA's resident reader and the Apple GPU's planes read them as `Q8_0`. A backend drops a
+/// bridge in the slice that lands the kernel. The CPU serves no NVFP4 profile.
+pub(crate) fn weight_bridges(backend: Backend) -> tenta_serving::producer::WeightBridges {
+    use tenta_serving::producer::WeightBridges;
+    match backend {
+        Backend::Amd => WeightBridges::NONE,
+        Backend::Cpu => WeightBridges::NONE,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => WeightBridges {
+            fp8_channel_to_q8_0: true,
+            bf16_to_q8_0: true,
+        },
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => WeightBridges {
+            // the architectures with the E4M3 matrix unit (`Target::supports_fp8_mma`) run `fp8_gemm_tiled_stages`; the others keep the bridge
+            fp8_channel_to_q8_0: !nvidia_compute_capability()
+                .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+                .is_some_and(tenta_backend_nvidia::kernel::Target::supports_fp8_mma),
+            bf16_to_q8_0: nvidia_compute_capability().is_none_or(|(major, _)| major != 12),
+        },
+    }
+}
+
+/// **Whether `backend`'s engine for a model whose seats rewind takes the key/value stores below its device** (the host
+/// store, role 19, and the disk store, role 21; ADR-0069 amendment of 2026-11-25, decision 6 and its order of work):
+/// the host offers a store to a shape with no recurrence only where this answers yes, so no host memory is planned
+/// for a store no pool cuts. An engine is listed in the commit that makes it ask `SeatPool::write_ready_before_step`
+/// and checks it on its device:
+/// - AMD: the mixed engine's routed schedule (class 4, OLMoE) on one whole card, the first engine that asks the word
+///   (`evidence/TF-P02-104/amd-rewinding-store-first-card-check-20261125.md`); and the dense engine (Bielik, Gemma,
+///   Nemo: every shape the host does not run on the mixed schedule), whose pool cuts the host store
+///   (`evidence/TF-P02-104/amd-dense-store-first-card-check-20261125.md`) and the disk tier below it
+///   (`evidence/TF-P02-104/amd-dense-disk-tier-20261125.md`); as a tensor group in one process each rank cuts its
+///   share of the host store and fills a write's block inside the word
+///   (`evidence/TF-P02-104/amd-dense-group-store-20261126.md`). Not yet: the mixed engine's other shapes with no
+///   recurrence (encoders, which hold no position between encodes, and the `amd-qwen3-dense` decoders, which no
+///   local model has run with a store).
+/// - The Apple GPU: the dense engine (schedule class 0, the shapes the host does not run on the mixed schedule), one
+///   depth on its one memory (`evidence/TF-P02-104/apple-dense-disk-tier-device-check-20261125.md`). Not the mixed
+///   schedule's shapes with no recurrence: they reach the encoder engine or the hybrid engine, which asks no such word.
+/// - The CPU: the dense decoder (the shapes the host does not run on the mixed schedule), one depth on its one
+///   memory: before a step the blocks from the seat's base are made the card's
+///   (`tenta_backend_cpu`'s `seat_lifecycle::make_writes_ready`). Not the mixed schedule's shapes with no recurrence:
+///   they reach the encoders, which hold no pool.
+/// - NVIDIA: the dense engine (the shapes the host does not run on the mixed schedule) under one byte budget on one
+///   whole card: the host store alone on a discrete card ([`rewinding_seats_take_the_disk_store`] says no there: its
+///   pool opens no disk tier below a host store and cuts no stage sets), and the disk tier as its one-depth store on a
+///   card whose memory is the host's. Its pass asks the word on the job road (`b2d410f3d`) and its pool cuts the store
+///   (`a43ac011d`, card check on sm_86: `a_dense_seat_reused_inside_a_spilled_block_answers_the_resident_rows`, 149
+///   rows equal to a resident run's over three reuses below what the seat holds). Outside the one budget (replicas
+///   or several models without it) its pool leaves the grant untaken and the host gives it back; a span by layers
+///   and a tensor group are offered none there. Not the mixed schedule's shapes with no recurrence (the encoders).
+pub(crate) const fn rewinding_seats_take_stores(
+    backend: Backend,
+    mixed: bool,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    match backend {
+        Backend::Amd if mixed => shape.moe.moe_present != 0,
+        Backend::Amd => true,
+        Backend::Cpu => !mixed,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => !mixed,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => !mixed,
+    }
+}
+
+/// **Whether `backend`'s engine for a model whose seats rewind takes the key/value disk store** (role 21) on a card
+/// that is `one_memory` or not: every engine [`rewinding_seats_take_stores`] lists, NVIDIA's dense engine only on a
+/// card whose memory is the host's. There its store IS the tier, one depth (`NvidiaResidentEngine::Dense` answers
+/// `StepEngine::one_depth` exactly where the card is one-memory and the engine streams no host store, and
+/// `open_store_as_the_tier` opens it: `d438c8fb4`, card check on the GB10
+/// `a_dense_seat_reused_inside_a_tier_block_answers_the_resident_rows`); the host plans no role 19 on such a card,
+/// so the two never meet. On a discrete card its pool opens no disk tier below its host store
+/// (`NvidiaResidentEngine::open_disk_tier` answers none for it) and the host plans no role 21, so a written `--nvme`
+/// beside such a model is what it was before the engine took the host store.
+pub(crate) const fn rewinding_seats_take_the_disk_store(
+    backend: Backend,
+    mixed: bool,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    one_memory: bool,
+) -> bool {
+    let only_as_its_one_depth_store = match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => true,
+        _ => false,
+    };
+    rewinding_seats_take_stores(backend, mixed, shape)
+        && (one_memory || !only_as_its_one_depth_store)
+}
+
+/// **Whether `backend` runs the routed-experts engine** (schedule class 4, ADR-0066 amendment of
+/// 2026-11-05, Q3): the host refuses a routed identity by name on every backend that does not, so
+/// no routed shape reaches it. AMD alone declares it; a backend that gains the engine changes its
+/// arm here in the slice that declares the class.
+pub(crate) const fn routed_engine(backend: Backend) -> tenta_serving::moe_artifact::RoutedEngine {
+    use tenta_serving::moe_artifact::RoutedEngine;
+    match backend {
+        Backend::Amd => RoutedEngine::Declared,
+        Backend::Cpu => RoutedEngine::Absent { backend: "cpu" },
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => RoutedEngine::Absent {
+            backend: "apple-gpu",
+        },
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => RoutedEngine::Absent { backend: "nvidia" },
+    }
+}
+
+/// **The graph class cap of a GPU backend** (TF-P02-080 S6 packet §8 rule 1, decision S6-3): 1 GiB
+/// of graph memory per device, a cap and not a reservation — nothing is set aside until a graph is
+/// loaded. The backend's own device ledger enforces the same figure for its allocations (its
+/// group 21 slice); the host's account never promises more. NVIDIA's is 2 GiB (ADR-0045 amendment of 2026-11-01, the Supertonic-3 buckets), read from its
+/// plugin so the two cannot disagree.
+const GPU_GRAPH_CLASS_CAP: u64 = 1 << 30;
+
+/// **The graph class quota a backend's own memory policy sets for tensor graphs** (ADR-0047 §4;
+/// S4d E1; S6 packet §8): the CPU's graph memory, or the GPU class cap. The graph account's limits
+/// are never above it. Whether the backend serves graphs at all is [`serves_tensor_graphs`].
+pub(crate) const fn graph_class_quota(backend: Backend) -> u64 {
+    match backend {
+        Backend::Cpu => tenta_backend_cpu::graph::CPU_GRAPH_MEMORY_BYTES,
+        Backend::Amd => GPU_GRAPH_CLASS_CAP,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => GPU_GRAPH_CLASS_CAP,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::plugin::graph_class_cap(),
+    }
+}
+
+/// **Switches the instruments `--diagnostics` named on, by a plain call into each backend** (owner
+/// order of 2026-11-07: no environment variable, no ABI word). Called once, right after the command
+/// line is parsed and before any device opens; every instrument it does not switch on stays off.
+///
+/// # Errors
+///
+/// A name whose backend this binary was not built with, or a backend that refuses its switches, by
+/// name.
+pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Result<(), String> {
+    use crate::diagnostics::Instrumented;
+    crate::diagnostics::keep(list);
+    for known in list.rows() {
+        match known.backend {
+            // the AMD instruments, switched on by name below
+            Instrumented::Amd => {}
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Instrumented::Nvidia => match known.name {
+                "nvidia-kernel-profile" => tenta_backend_nvidia::diagnostics::kernel_profile(),
+                "nvidia-launch-trace" => tenta_backend_nvidia::diagnostics::launch_trace(),
+                "nvidia-memory-audit" => tenta_backend_nvidia::diagnostics::memory_audit(),
+                "nvidia-encoder-timing" => tenta_backend_nvidia::diagnostics::encoder_timing(),
+                "nvidia-snapshot-pool-trace" => {
+                    tenta_backend_nvidia::diagnostics::snapshot_pool_trace();
+                }
+                "nvidia-encode-trace" => tenta_backend_nvidia::diagnostics::encode_trace(),
+                "nvidia-whisper-timing" => tenta_backend_nvidia::diagnostics::whisper_timing(),
+                "nvidia-copy-clock" => tenta_backend_nvidia::diagnostics::copy_clock(),
+                "nvidia-tp-overlap-probe" => tenta_backend_nvidia::diagnostics::tp_overlap_probe(),
+                "nvidia-skip-kernels" => {
+                    let list = list.text(known.name).unwrap_or_default();
+                    tenta_backend_nvidia::diagnostics::skip_kernels(list)
+                        .map_err(|why| format!("--diagnostics nvidia-skip-kernels: {why}"))?;
+                }
+                "nvidia-tp-fault" => {
+                    let fault = list.text(known.name).unwrap_or_default();
+                    tenta_backend_nvidia::diagnostics::tp_fault(fault)
+                        .map_err(|why| format!("--diagnostics nvidia-tp-fault: {why}"))?;
+                }
+                other => return Err(format!("--diagnostics {other}: no NVIDIA instrument")),
+            },
+            #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+            Instrumented::Nvidia => {
+                return Err(format!(
+                    "--diagnostics {}: an NVIDIA instrument, and this binary has no NVIDIA backend",
+                    known.name
+                ));
+            }
+            // the CPU's switch here; the Apple GPU's is read with its others below
+            Instrumented::CpuAndAppleGpu => match known.name {
+                "stage-times" => tenta_backend_cpu::diagnostics::stage_times(),
+                other => return Err(format!("--diagnostics {other}: no CPU instrument")),
+            },
+            // this binary's own, read where its commands run
+            Instrumented::Host => {}
+            Instrumented::Serving => match (known.name, list.get(known.name).flatten()) {
+                ("verify-width", Some(rows)) => {
+                    // a row count: an integer from 2 to 16, refused otherwise
+                    if rows.fract() != 0.0 || !(2.0..=16.0).contains(&rows) {
+                        return Err(format!(
+                            "--diagnostics verify-width={rows}: a whole number of rows from 2 to 16"
+                        ));
+                    }
+                    tenta_serving::execute::fix_verify_width(rows as usize)?;
+                }
+                ("hot-trace", None) => tenta_serving::hot_trace::ask(),
+                ("round-trace", None) => tenta_serving::hot_trace::ask_rounds(),
+                ("speculation-gate-trace", None) => {
+                    tenta_serving::execute::trace_speculation_gate();
+                }
+                ("whisper-timing", None) => tenta_serving::speech_model::whisper_timing(),
+                (other, _) => return Err(format!("--diagnostics {other}: no serving instrument")),
+            },
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Instrumented::AppleGpu => {}
+            #[cfg(not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")))]
+            Instrumented::AppleGpu => {
+                return Err(format!(
+                    "--diagnostics {}: an Apple GPU instrument, and this binary has no Apple GPU backend",
+                    known.name
+                ));
+            }
+        }
+    }
+    if list.is_on("spec-accept") {
+        tenta_backend_amd::diagnostics::speculative_acceptance();
+    }
+    if list.is_on("round-clock") {
+        tenta_backend_amd::diagnostics::round_clock();
+    }
+    if list.is_on("dispatch-timing") {
+        tenta_backend_amd::diagnostics::dispatch_timing();
+    }
+    if list.is_on("gpu-stamps") {
+        tenta_backend_amd::diagnostics::gpu_stamps();
+    }
+    if list.is_on("timing-grid") {
+        tenta_backend_amd::diagnostics::timing_grid();
+    }
+    for (name, ask) in [
+        ("tp-trace", tenta_backend_amd::diagnostics::tp_trace as fn()),
+        ("tp-segments", tenta_backend_amd::diagnostics::tp_segments),
+        ("tp-census", tenta_backend_amd::diagnostics::tp_census),
+        ("plan-dump", tenta_backend_amd::diagnostics::plan_dump),
+        (
+            "pass-histogram",
+            tenta_backend_amd::diagnostics::pass_histogram,
+        ),
+        ("logit-margin", tenta_backend_amd::diagnostics::logit_margin),
+        (
+            "staging-timing",
+            tenta_backend_amd::diagnostics::staging_timing,
+        ),
+        ("memory-trace", tenta_backend_amd::diagnostics::memory_trace),
+        ("seat-trace", tenta_backend_amd::diagnostics::seat_trace),
+    ] {
+        if list.is_on(name) {
+            ask();
+        }
+    }
+    if let Some(Some(ranks)) = list.get("tp-emulate") {
+        if ranks.fract() != 0.0 || ranks < 0.0 {
+            return Err(format!(
+                "--diagnostics tp-emulate={ranks}: a whole number of rank engines"
+            ));
+        }
+        tenta_backend_amd::diagnostics::tp_emulate(ranks as usize)
+            .map_err(|why| format!("--diagnostics tp-emulate: {why}"))?;
+    }
+    if let Some(links) = list.text("tp-host-links") {
+        tenta_backend_amd::diagnostics::tp_host_links(links)
+            .map_err(|why| format!("--diagnostics tp-host-links: {why}"))?;
+    }
+    if let Some(fault) = list.text("tp-fault") {
+        tenta_backend_amd::diagnostics::tp_fault(fault)
+            .map_err(|why| format!("--diagnostics tp-fault: {why}"))?;
+    }
+    if let Some(Some(first)) = list.get("gpu-timeline") {
+        // a harvest's number, read beside the stamps
+        if first.fract() != 0.0 || first < 0.0 || !list.is_on("gpu-stamps") {
+            return Err(format!(
+                "--diagnostics gpu-timeline={first}: a whole harvest number, beside gpu-stamps"
+            ));
+        }
+        tenta_backend_amd::diagnostics::gpu_timeline(first as u64);
+    }
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    {
+        use tenta_backend_apple_gpu::diagnostics::{AppleDiagnostics, set};
+        set(AppleDiagnostics {
+            profile: list.get("apple-profile"),
+            graph_profile: list.is_on("apple-graph-profile"),
+            stage_times: list.is_on("stage-times"),
+            step_clock: list.is_on("step-clock"),
+            dump_features: list.text("dump-features").map(std::path::PathBuf::from),
+        })?;
+    }
+    Ok(())
+}
+
+/// **Whether a backend declares the ABI 18 tensor graph group** (ADR-0045; S6 packet §10): read
+/// from the capabilities the backend's registration declares, without registering it or opening a
+/// device. A backend that declares the group absent is refused at startup by name, before
+/// anything is opened; each GPU backend flips it in its own slice once its YuNet closure passes on
+/// its hardware (decision S6-13).
+pub(crate) fn serves_tensor_graphs(backend: Backend) -> bool {
+    match backend {
+        Backend::Amd => tenta_backend_amd::plugin::capability::amd_capabilities().tensor_graph,
+        Backend::Cpu => tenta_backend_cpu::capability::cpu_capabilities().tensor_graph,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => tenta_backend_apple_gpu::capability::serves_tensor_graphs(),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::plugin::capability::serves_tensor_graphs(),
+    }
+}
+
+/// **The largest single allocation a backend's registration admits** (`limits.max_allocation_bytes`),
+/// or `None` where it is not known before a device is opened (an Apple GPU's is its Metal device's
+/// `maxBufferLength`). The serve composition's logits buffer holds as many vocabulary rows as it fits
+/// (`plugin_session::logits_rows_in_flight`): the CPU backend's 4 MiB holds four rows of a
+/// 262,144-entry vocabulary and no more, and the slot count is not bounded by it (ADR-0067).
+pub(crate) fn largest_allocation(backend: Backend) -> Option<u64> {
+    let bytes = match backend {
+        Backend::Amd => {
+            tenta_backend_amd::plugin::capability::amd_capabilities()
+                .limits
+                .max_allocation_bytes
+        }
+        Backend::Cpu => {
+            tenta_backend_cpu::capability::cpu_capabilities()
+                .limits
+                .max_allocation_bytes
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => 0,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => 0,
+    };
+    (bytes > 0).then_some(bytes)
+}
+
+/// **What a pinned drafter is, for the backend's sizing**: a DFlash drafter by its shape, a MTP head
+/// by its shape, its image and the positions each seat's head cache holds.
+// The MTP fields are read by the Apple GPU row alone.
+#[cfg_attr(
+    not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub(crate) enum DrafterSizing<'a> {
+    DFlash(&'a tenta_serving::dflash::DFlashShape),
+    DSpine(&'a tenta_serving::dspine::DSpineShape),
+    Mtp {
+        shape: &'a tenta_serving::mtp::MtpShape,
+        /// The image's bytes ([`tenta_serving::mtp::MtpPlan::image_bytes`]).
+        image_bytes: u64,
+        /// The positions of one seat's context, which the head's own key/value cache holds.
+        window: u64,
+    },
+}
+
+/// **The target a drafter is planned beside**: the served window (each seat's row of positions) and the target's shape,
+/// which a backend cuts the drafter's buffers by (the NVIDIA drafter's rotary tables over the window, its work over the
+/// target engine's pass rows).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) struct DrafterTarget<'a> {
+    pub(crate) window: u64,
+    pub(crate) shape: &'a tenta_serving::plugin::ModelShapeRepr,
+    /// **Whether the drafter's card shares the host's memory** ([`card_shares_host_memory`] of the drafter's card): the
+    /// NVIDIA drafter's allocations are priced at that card's granule. A card nothing could be read of answers `false`
+    /// and keeps the discrete card's price, over what an integrated card takes, never under.
+    pub(crate) unified: bool,
+}
+
+/// **The rows one batched prefill call may carry on `backend`** (ABI 30 group 31, ADR-0058), or zero for one chunk's
+/// width (the narrower chunks of other seats ride beside it). The NVIDIA plugin packs chunks of several seats into one
+/// pass of up to 1,024 rows on an sm_86 card (`plugin::prefill_call_rows`: on an RTX 3090 prefill +5 % to +21 %, decode
+/// +2.5 % to +6.6 %, time to first token lower, `evidence/TF-P02-104/scale-32-clients-sm86-20261106.md`) and keeps one
+/// chunk a call elsewhere: on the GB10, 32 simultaneous ~700-token prompts raised the median first-token time from
+/// 11.3 s to 14.1 s with calls of 512 rows and 16.0 s with 1,024 (`evidence/TF-P02-105/spark-baselines.md`). The other
+/// backends are bound by their matrix units at a chunk's width (ADR-0058 section 1: two full chunks gain about 2 %) and
+/// keep one chunk a call. Only a model whose seats cannot rewind (the hybrid engines, the ones measured) packs; a dense
+/// model's engine keeps one chunk a call.
+pub(crate) fn packed_prefill_rows(
+    backend: Backend,
+    seats_rewind: bool,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+) -> usize {
+    let _ = (seats_rewind, shape, cards);
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if !seats_rewind => {
+            usize::try_from(tenta_backend_nvidia::plugin::prefill_call_rows(
+                shape,
+                nvidia_card_total(),
+                nvidia_compute_capability(),
+                u64::from(cards),
+            ))
+            .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// **The start line's words for the packed-call rule of this model** (`pass_rule=`): which table entry, the working set
+/// the shape adds and the card's budget; empty where the backend has no such rule.
+pub(crate) fn packed_prefill_rule(
+    backend: Backend,
+    seats_rewind: bool,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+) -> String {
+    let _ = (seats_rewind, shape, cards);
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if seats_rewind => "pass_rule=one-chunk-a-call-dense".to_owned(),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::plugin::prefill_call_rule(
+            shape,
+            nvidia_card_total(),
+            nvidia_compute_capability(),
+            u64::from(cards),
+        ),
+        _ => String::new(),
+    }
+}
+
+/// **What a backend states about mixed rounds for one model** (TF-P02-128, ADR-0062 slice S2,
+/// option C1): whether a one-token deciding chunk of its `prefill_rows` answers, bit for bit, the
+/// row its ordinary decode step answers, through the same head, so the serving round may let every
+/// decode row ride the round's prefill call ([`tenta_serving::concurrent::MixedRounds`]).
+///
+/// No ABI word carries it: it is this binary's per-backend statement, next to the shape constants
+/// above, and a backend starts **off**. A backend moves to [`Self::Declared`] only after its
+/// row differential of ADR-0062 ("The bit-for-bit proof each backend must pass") holds on its
+/// hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MixedRoundsDeclaration {
+    /// Proven: rounds mix.
+    // Constructed on the NVIDIA build only.
+    #[allow(dead_code)]
+    Declared(tenta_serving::concurrent::MixedRounds),
+    /// The engine is expected to answer the bits but has not been shown to: off.
+    Unproven { pending: &'static str },
+    /// Never, whatever is asked: the reason the one-token chunk is not the step.
+    Refused(&'static str),
+}
+
+/// **The machine's available physical memory where the host cannot read `/proc/meminfo`** (Windows, from `GlobalMemoryStatusEx`
+/// through the NVIDIA backend's driver layer), `None` everywhere else. Consumed by [`system_memory_or_os`].
+#[cfg(all(feature = "nvidia", windows))]
+fn os_available_memory() -> Option<u64> {
+    tenta_backend_nvidia::driver::windows_host_memory().map(|(available, _)| available)
+}
+
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+fn os_available_memory() -> Option<u64> {
+    tenta_backend_apple_gpu::capability::host_available_memory()
+}
+
+#[cfg(not(any(
+    all(feature = "nvidia", windows),
+    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+)))]
+fn os_available_memory() -> Option<u64> {
+    None
+}
+
+/// **What a unified device had available for its ceiling** (owner rule of 2026-11-12, the Mac
+/// session's proposal): on the Apple GPU the smaller of the device's own free figure
+/// (`recommendedMaxWorkingSetSize` less `currentAllocatedSize`) and the host's reclaimable available
+/// memory (free, file-backed pageable and unwired purgeable pages less the free target, the ADR-0039
+/// amendment of 2026-10-09); on every other backend the device's own free figure (a GB10's CUDA free
+/// already reflects host use).
+///
+/// **The host's figure is the one `serve` read at its start** (the RAM ceiling's reading, taken
+/// before anything else of the server) wherever there is one, and the reading now only without it:
+/// the device's first reading comes at the first placement report, after the server has already
+/// read a drafter's source into its own memory (Bielik 7B's DFlash drafter, 1.97 GB on the 16 GB M4),
+/// and a share of what was left after that cut the ceiling by 90 % of the drafter's bytes, which
+/// the split then charged again as the drafter's part.
+pub(crate) fn unified_available(backend: Backend, device_free: u64) -> u64 {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu) {
+        // serve's RAM ceiling reading where there is one, else a one-shot command's own reading at its start
+        let at_start = crate::memory_ceiling::ram()
+            .map(|ram| ram.figures().0)
+            .filter(|&available| available > 0)
+            .or_else(crate::memory_ceiling::host_available_at_start);
+        return unified_share_base(device_free, at_start, os_available_memory);
+    }
+    let _ = backend;
+    device_free
+}
+
+/// [`unified_available`] over its readings: the device's free figure, held to the host's reading
+/// at the server's start, else to the host's reading `now`, else the device's figure alone.
+#[cfg(any(
+    test,
+    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+))]
+fn unified_share_base(
+    device_free: u64,
+    at_start: Option<u64>,
+    now: impl FnOnce() -> Option<u64>,
+) -> u64 {
+    at_start
+        .or_else(now)
+        .map_or(device_free, |host| device_free.min(host))
+}
+
+/// **Whether `backend`'s card is a discrete device whatever its size beside the host's memory**: an NVIDIA card whose
+/// architecture does not share the host's memory (the RTX 4090's 24 GB beside a 32 GB host is not a unified device, which
+/// the size heuristic of `memory_ceiling::is_unified` took it for). Every other backend leaves the heuristic to decide.
+pub(crate) fn discrete_by_architecture(backend: Backend) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() {
+        return nvidia_compute_capability()
+            .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+            .is_some_and(|target| !target.shares_host_memory());
+    }
+    let _ = backend;
+    false
+}
+
+/// **Whether `backend` is NVIDIA and its card's architecture could not be read or is not one this build knows** (the
+/// capability query failed, or `Target::of_capability` names no target: sm_80, sm_120): [`may_share_host_memory`]
+/// then answers `true` and the device's first reading decides by its tiers and size, which a one-shot command says
+/// on a line.
+pub(crate) fn architecture_unread(backend: Backend) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() {
+        return nvidia_compute_capability()
+            .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+            .is_none();
+    }
+    let _ = backend;
+    false
+}
+
+/// **Whether `backend`'s device can be one whose memory is the host's own**, known before any device is opened: never
+/// an AMD card (the backend drives discrete Radeon cards alone) and never an NVIDIA card whose architecture has memory
+/// of its own; the CPU, the Apple GPU and an NVIDIA device that shares the host's memory (the GB10) can. What a
+/// one-shot command asks before it holds its conditional ceiling: where the answer is `false` it holds none and
+/// reads nothing for it, so its road is what it was before the ceiling existed (the review of 4e69c087d: on a
+/// discrete card with no flag the ceiling's own reading was one more backend create, open, report and close, and
+/// every later reading asked the NVIDIA driver for the card's architecture again).
+///
+/// **What the NVIDIA answer costs and which card it asks** (the coordinator's two conditions of 2026-11-20, read off
+/// the driver layer): `nvidia_compute_capability` loads the driver library, calls `cuInit(0)`, `cuDeviceGet` and two
+/// `cuDeviceGetAttribute`s; it creates NO context and holds nothing open (a context is `Driver::open`'s, a GPU
+/// process's footprint), and the same call is already made on every NVIDIA load's road for the weight bridges. It
+/// asks CUDA ordinal 0, which IS the card an NVIDIA model loads on: the backend begins every load on the primary
+/// card, the first of `CUDA_VISIBLE_DEVICES`, and `--devices` is refused unless it begins there
+/// ([`device_ordinals`]), so no other card's architecture can be the loading card's.
+pub(crate) fn may_share_host_memory(backend: Backend) -> bool {
+    !matches!(backend, Backend::Amd) && !discrete_by_architecture(backend)
+}
+
+/// **The system memory reading where `/proc/meminfo` may be absent**: `MemAvailable` where it is read, else the operating
+/// system's own call (Windows, the NVIDIA backend's driver layer), else the unread reading. Read by the consumers whose answer
+/// moves no pool: a graph server's account (TF-P02-080 NV-2, an unread reading refuses it by name), the drafter's pageable room
+/// (the NVIDIA report carries no host tier) and the cut of the optional host stores' defaults under `--ram` (the 4090: an unread
+/// host left the defaults whole and the RAM line refused a `--ram 12GiB` start over a store nobody wrote) and the prefix
+/// cache's memory tier's default (`cache_tier_ram_bytes_now`: an eighth of the host on every system). The pool plan and
+/// every other division read [`tenta_serving::placement::SystemMemory::read`], unread on Windows (the 4090's pool plan regressed
+/// from 980 to 68 MB when its host tier was fed from the OS).
+pub(crate) fn system_memory_or_os() -> tenta_serving::placement::SystemMemory {
+    let read = tenta_serving::placement::SystemMemory::read();
+    match (read.available(), os_available_memory()) {
+        (None, Some(available)) => {
+            tenta_serving::placement::SystemMemory::from_os_available(available)
+        }
+        _ => read,
+    }
+}
+
+/// **The host's available memory, as a load's peak is held to it and read around it** ([`crate::memory_ceiling::LoadPeak`],
+/// `PluginHost::admit_load_peak`): [`system_memory_or_os`]'s figure, since this reading moves no pool either (it refuses a
+/// start whose staging host memory cannot hold, and prints what a load left); `None` where the host cannot be read.
+pub(crate) fn host_available_for_a_load() -> Option<u64> {
+    system_memory_or_os().available()
+}
+
+/// **The system memory reading a CPU decoder's resident budget is held to**: `MemAvailable` where `/proc/meminfo` is read, else the CPU backend's own reading of the operating
+/// system's counters (Windows), else the unread reading, which refuses the load by name.
+pub(crate) fn cpu_system_memory() -> tenta_serving::placement::SystemMemory {
+    let read = tenta_serving::placement::SystemMemory::read();
+    match (
+        read.available(),
+        tenta_backend_cpu::attest::available_memory(),
+    ) {
+        (None, Some(available)) => {
+            tenta_serving::placement::SystemMemory::from_os_available(available)
+        }
+        _ => read,
+    }
+}
+
+/// **The rows one prompt pass of the NVIDIA hybrid engine holds for a model of `shape`**: the plugin's own rule
+/// (`plugin::packed_pass_rows`: 1,024 rows for a shape the sm_86 table admits, else 256, 512 on a card of 64 GiB or more), the
+/// one rule the plugin's sizing words read too, so the host's pass and the backend's agree. A mixed call larger than it is split by the
+/// plugin into one pass a chunk length (measured on the GB10: 220 ms against 132 ms), so the host
+/// never sends one (TF-P02-128b). With 256 rows a full 256-token chunk leaves no room for decode
+/// rows; 512 rows take a chunk and up to 256 riders in one pass.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_mixed_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, cards: u32) -> usize {
+    usize::try_from(tenta_backend_nvidia::plugin::packed_pass_rows(
+        shape,
+        nvidia_card_total(),
+        nvidia_compute_capability(),
+        u64::from(cards),
+    ))
+    .unwrap_or(256)
+}
+
+/// **The rows of the prompt pass of the engine serving a model of `shape` on `backend`**, for the mixed-round declaration:
+/// the NVIDIA plugin's rule, and a chunk's width on every other backend (which states its own pass).
+pub(crate) fn engine_pass_rows(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+) -> usize {
+    let _ = (shape, cards);
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => nvidia_mixed_pass_rows(shape, cards),
+        _ => 256,
+    }
+}
+
+/// The memory of the card the NVIDIA backend serves on, read without opening it (the serving process holds the card's lock).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_card_total() -> Option<u64> {
+    tenta_backend_nvidia::driver::Driver::load()
+        .and_then(|driver| driver.total_memory(0))
+        .ok()
+}
+
+/// **What a served model is made of, for the mixed-round proof scope** ([`nvidia_mixed_proven`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MixedScope {
+    /// The compute capability of the card the model is served on, `None` where it cannot be read.
+    pub(crate) compute_capability: Option<(u32, u32)>,
+    /// The key/value cache encoding of the effective plan (`"f16"`, `"fp8"`).
+    pub(crate) kv_cache: &'static str,
+    /// The cards of the model's tensor group (1 for one card), `0` where the composition cannot be read.
+    pub(crate) cards: u32,
+    /// The rows of the model's prompt pass (`nvidia_mixed_pass_rows`).
+    pub(crate) pass_rows: usize,
+    /// A drafter is attached.
+    pub(crate) drafter: bool,
+    /// A vision tower is attached (`--mmproj`).
+    pub(crate) tower: bool,
+}
+
+/// One proven entry of the NVIDIA hybrid mixed-round proof ([`NVIDIA_MIXED_PROVEN`]).
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+struct MixedProof {
+    compute_capability: (u32, u32),
+    kv_cache: &'static str,
+    /// Whether the entry's proof ran with a vision tower attached.
+    tower: bool,
+    /// The cards of the tensor group the proof ran on (1: one card).
+    cards: u32,
+    evidence: &'static str,
+}
+
+/// **The proven entries of the NVIDIA hybrid mixed-round proof.** An entry is a card architecture with a cache encoding (and a
+/// vision tower or not), one card, no drafter, the exact compute plan, proven bit for bit by solo-against-batch equality over
+/// HTTP (`scripts/solo_vs_batch_cell.sh`, `scripts/image_solo_vs_batch_cell.py`): staggered clients, three bursts, speculation
+/// off and default (the sm_89 entries at 512-row passes, then set by the developer switch `TENTA_NVIDIA_PACKED_ROWS`, now deleted:
+/// a wider pass for an architecture is a row of the plugin's table). Widening the scope is adding an entry with the path of its
+/// evidence.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+const NVIDIA_MIXED_PROVEN: &[MixedProof] = &[
+    // Qwen3.5 0.8B and 4B, Qwen3.8 27B Q4_K_M and MXFP4 on an RTX 3090, 32 clients. The 3090's default pass is 1,024 rows
+    // (`plugin::prefill_call_rows`): answers equal across 8 and 32 simultaneous clients (`evidence/TF-P02-104/scale-32-clients-sm86-20261106.md`) and
+    // the engine test `hybrid_chunks_packed_into_one_pass_answer_their_solo_bits_at_every_pass_width`.
+    MixedProof {
+        compute_capability: (8, 6),
+        kv_cache: "f16",
+        tower: false,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
+    },
+    // The same on an RTX 3090 with the key/value cache in E4M3 (`--kv-cache fp8`): Qwen3.5 0.8B and 4B, Qwen3.8 27B Q4_K_M.
+    MixedProof {
+        compute_capability: (8, 6),
+        kv_cache: "fp8",
+        tower: false,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
+    },
+    // Qwen3.8 27B MXFP4 on a tensor group of two RTX 3090s (`--devices a,b --span tensor`); the K-quant 27B is refused by name on a group.
+    MixedProof {
+        compute_capability: (8, 6),
+        kv_cache: "f16",
+        tower: false,
+        cards: 2,
+        evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
+    },
+    // Qwen3.5 0.8B and 4B on an RTX 4090 (Ada, sm_89), 512-row passes, 32 staggered clients, 3 bursts, speculation default and off:
+    // the f16 cache and the key/value cache in E4M3. The 27B ran there with its DFlash drafter attached, which this table does not cover.
+    MixedProof {
+        compute_capability: (8, 9),
+        kv_cache: "f16",
+        tower: false,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/mixed-rounds-ada-sm89-20261103.md",
+    },
+    MixedProof {
+        compute_capability: (8, 9),
+        kv_cache: "fp8",
+        tower: false,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/mixed-rounds-ada-sm89-20261103.md",
+    },
+    // Qwen3.8 27B Q4_K_M with its vision tower on an RTX 3090: 8 image chats and 8 long text chats, mixed rounds engaged.
+    MixedProof {
+        compute_capability: (8, 6),
+        kv_cache: "f16",
+        tower: true,
+        cards: 1,
+        evidence: "evidence/TF-P02-104/hybrid-decode-sm86-20261103.md",
+    },
+];
+
+/// **The one rule of where the NVIDIA hybrid mixed-round proof holds**: `Ok` inside the proven scope
+/// ([`NVIDIA_MIXED_PROVEN`]), else the name of what is outside it.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) fn nvidia_mixed_proven(scope: MixedScope) -> Result<(), &'static str> {
+    if scope.drafter {
+        return Err("a drafter has no solo-equality proof yet (TF-P02-104)");
+    }
+    let Some(capability) = scope.compute_capability else {
+        return Err("the card's compute capability could not be read");
+    };
+    if NVIDIA_MIXED_PROVEN.iter().any(|proof| {
+        proof.compute_capability == capability
+            && proof.kv_cache == scope.kv_cache
+            && proof.tower == scope.tower
+            && proof.cards == scope.cards
+            && !proof.evidence.is_empty()
+    }) {
+        Ok(())
+    } else {
+        Err(
+            "this card architecture, cache encoding, tower and number of cards have no solo-equality proof yet (TF-P02-104)",
+        )
+    }
+}
+
+/// Whether `backend`'s mixed-round declaration decides on the cache encoding itself ([`nvidia_mixed_proven`]) instead of
+/// requiring an f16 cache.
+const fn backend_names_cache_encodings(backend: Backend) -> bool {
+    backend.is_nvidia()
+}
+
+/// The compute capability of the card the NVIDIA backend serves on, read without opening it.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_compute_capability() -> Option<(u32, u32)> {
+    tenta_backend_nvidia::driver::Driver::load()
+        .and_then(|driver| driver.compute_capability(0))
+        .ok()
+}
+
+#[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+fn nvidia_compute_capability() -> Option<(u32, u32)> {
+    None
+}
+
+/// **Whether what this server holds in host memory beyond its named parts is read from the PROCESS's own resident
+/// figure on `backend`'s unified device, and not from the fall of the machine's available memory** (design B of
+/// 2026-11-20). The machine's fall carries everything else that moved on the machine in those seconds: on the GB10
+/// 0.1 to 0.9 GB of physical pages that were simply not free yet for seconds after the drafter's conversion gave
+/// 2 GB back, wandering start to start, so the pool cut from it was not byte-stable (Spark's samples of
+/// `/proc/<pid>/status` and `/proc/meminfo`). What is inside the process's figure is a per-platform fact, stated
+/// here only with a measurement:
+///
+/// - **NVIDIA on a unified card (the GB10)**: nothing of the device is in `VmRSS` (the driver's count rose by
+///   39.8 GB across a load while `VmRSS` fell: the weights, the pool and the context are the driver's kernel-side
+///   pages) and the weight file is read, not mapped (`RssFile` 31 to 53 MiB). So the remainder is
+///   `VmRSS - image in flight`: 291 MiB at the plan with DFlash 2, within about 10 MiB across three starts.
+/// - **The Apple GPU**: the whole device IS inside `phys_footprint` (Metal's buffers, to the megabyte: Bielik 7B's
+///   8,136 MB beside the device's 8,532,918,272 B) and no weight file is ever mapped (the weights are read into
+///   Metal buffers; "mapped file" 0 B through a whole load), so the remainder is `phys_footprint - device held -
+///   the host tables a drafter's device price charges - image in flight`
+///   ([`device_is_inside_the_process_figure`], [`host_bytes_priced_on_device`]): 157 to 165 MB at Bielik's plan
+///   across six starts where the machine's fall read 119 to 318 MB
+///   (`evidence/TF-P02-104/apple-ram-other-20261120.md`). A plan-time figure does not contain the driver's unmapped
+///   graphics memory (152 to 200 MB), which appears only once passes run.
+/// - Every other backend: the machine's fall, as before.
+pub(crate) const fn other_is_the_processes(backend: Backend) -> bool {
+    backend.is_nvidia() || backend.is_apple_gpu()
+}
+
+/// **Whether `backend`'s unified device is inside its process's resident figure** ([`process_resident_bytes`]), so
+/// that what the device holds comes off the figure before the remainder is read: true on the Apple GPU (Metal's
+/// shared-storage buffers are the process's own pages), false on the GB10 (the driver's kernel-side pages) and
+/// wherever the figure is not read.
+pub(crate) const fn device_is_inside_the_process_figure(backend: Backend) -> bool {
+    backend.is_apple_gpu()
+}
+
+/// **The host memory the backends hold now for parts a device's price already charges** (the Apple GPU's DSpine
+/// walk tables, 762,839,040 B on the Qwen 3.8 27B: host heap the engine reads in place, charged with the drafter's
+/// device part): inside the process's figure and outside the device's counter, so it comes off with the device
+/// where the device is inside the figure. Zero on every other backend and before a drafter attaches.
+pub(crate) fn host_bytes_priced_on_device() -> u64 {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    {
+        tenta_backend_apple_gpu::capability::host_bytes_priced_on_device()
+    }
+    #[cfg(not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")))]
+    {
+        0
+    }
+}
+
+/// **This process's resident memory**, where the platform gives it with no setting: `VmRSS` of
+/// `/proc/self/status` on Linux, the physical footprint of `task_info` on an Apple silicon Mac (the Apple GPU
+/// backend's reader); unread elsewhere (the caller then keeps the machine's fall, the larger and conservative
+/// figure, so an unread figure never raises a pool).
+pub(crate) fn process_resident_bytes() -> Option<u64> {
+    apple_process_footprint().or_else(|| {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(vm_rss_of)
+            .filter(|bytes| *bytes > 0)
+    })
+}
+
+/// **What this process has allocated on the device that is inside its figure, by the device's own counter**
+/// ([`device_is_inside_the_process_figure`]): the Apple GPU's `MTLDevice.currentAllocatedSize`, read beside the
+/// footprint it comes off. `None` in a build without that backend: the caller then takes what the host tracks the
+/// device as holding since its first reading.
+pub(crate) fn device_allocated_now() -> Option<u64> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    {
+        tenta_backend_apple_gpu::capability::device_allocated_bytes()
+    }
+    #[cfg(not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")))]
+    {
+        None
+    }
+}
+
+/// The physical footprint of this process as the Apple GPU backend reads it; `None` in a build without it.
+fn apple_process_footprint() -> Option<u64> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    {
+        tenta_backend_apple_gpu::capability::process_footprint_bytes()
+    }
+    #[cfg(not(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")))]
+    {
+        None
+    }
+}
+
+/// The `VmRSS` line of a `/proc/<pid>/status` text, in bytes.
+fn vm_rss_of(status: &str) -> Option<u64> {
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+/// **Whether `backend` runs a drafter beside a target whose weights stream from disk**, for a target of `shape`: the Apple
+/// GPU on both its engines (the dense engine's DFlash drafter since 4b29927ba; the hybrid engine's DFlash drafter and MTP
+/// head since d52495709, `qwen35_4b_drafters_beside_the_streamed_model_draft_as_beside_the_whole`, and its DSpine drafter,
+/// `dspine_serve::qwen38_27b_dspine_beside_the_streamed_model_drafts_as_beside_the_whole`: the 27B with 6.7 GB streamed,
+/// eight drafts and six rows equal to the whole model's); no other backend streams beside a drafter. Where it does, the
+/// weights that may stream are not the drafter room's to keep on the device ([`crate::plugin_session::drafter_room`]'s
+/// arena is then what must stay). The shape is the question's, read by no row today.
+pub(crate) const fn drafts_beside_streamed_weights(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    let _ = shape;
+    backend.is_apple_gpu()
+}
+
+/// **The weights a drafter room must leave on a device for a target of `arena` bytes** (the Mac's runs at 4b29927ba:
+/// the host left the drafter out before the load at 3 GiB, 4,000 and 5,000 MiB, `the-target-fills-the-card`, while the
+/// backend runs it beside the streamed dense engine): on a device with one memory whose backend states a streaming
+/// `window` and runs a drafter beside a streamed target ([`drafts_beside_streamed_weights`]), only the streaming window and
+/// the bytes that never stream must stay (`window_bytes + resident_bytes`, the least the weights hold there); every other
+/// road the whole arena. The measure-and-choose then decides between the drafter beside streamed weights and every weight
+/// on the device without it.
+pub(crate) fn weights_a_drafter_room_keeps(
+    (backend, shape): (Backend, &tenta_serving::plugin::ModelShapeRepr),
+    one_memory: bool,
+    window: Option<&tenta_serving::plugin::StreamingWindowRepr>,
+    arena: u64,
+) -> u64 {
+    match window {
+        Some(window) if one_memory && drafts_beside_streamed_weights(backend, shape) => {
+            arena.min(window.window_bytes.saturating_add(window.resident_bytes))
+        }
+        _ => arena,
+    }
+}
+
+/// **How `backend` lays a seat's state record out in its one byte budget**, so the host rounds it as the backend maps it
+/// (the review of 00ff86663, its Medium: AMD's record was rounded per buffer to its 2 MiB granule, 96 buffers on the 27B,
+/// 301,989,888 B where AMD maps 157,286,400 B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateRecordLayout {
+    /// Every buffer (each recurrent layer's state and window) its own allocation in whole granules: the Apple GPU's
+    /// hybrid engine, and NVIDIA's and the CPU's at their pages.
+    PerBuffer,
+    /// One record over every recurrent layer's state, then every layer's window, then a tail of `tail` bytes, rounded
+    /// once: AMD's (`kernels::schedule::record_layout::RecordLayout::new`, its `STATE_TAIL_BYTES` the chunked delta
+    /// rule's second load in flight).
+    OneRecord { tail: u64 },
+}
+
+/// **The state record layout of `backend`** ([`StateRecordLayout`]).
+pub(crate) const fn state_record_layout(backend: Backend) -> StateRecordLayout {
+    if matches!(backend, Backend::Amd) {
+        StateRecordLayout::OneRecord { tail: 4_096 }
+    } else {
+        StateRecordLayout::PerBuffer
+    }
+}
+
+/// **The rows a seat's verify pass carries at most, as the Apple GPU's hybrid engine prices its replay rows**
+/// (`placement::VERIFY_MAX_ROWS`, ABI 20's `SPECULATIVE_VERIFY_MAX_TOKENS`).
+pub(crate) const APPLE_VERIFY_MAX_ROWS: u64 = 32;
+
+/// **The records one seat takes from the one byte budget `P` as `backend` states them**, in place of the host's estimate (the
+/// coordinator's ruling of 2026-11-21: the host charges a backend's figures wherever it states them, as group 25's placement
+/// and the working sets are): the seat's state record and, where the model `verifies`, its verify records, in whole
+/// `granule`s as the backend maps them. A row a backend, each held by a test against the backend's own function:
+/// - AMD: its state record and verify shadow through its pricing (`tenta_backend_amd::plugin::capability::AmdPricing`, the
+///   step 7 trait's `seat_records`: the engine's `RecordLayout` at the card's granule; one card's whole heads, a tensor
+///   group's rank holding less);
+/// - the Apple GPU: the hybrid engine's state set, checkpoint and replay rows
+///   (`tenta_backend_apple_gpu::capability::one_budget_seat_record_buffers`), each buffer in whole granules;
+/// - NVIDIA: its state page through its pricing (`tenta_backend_nvidia::plugin::seat_record_bytes`, the step 7 trait's
+///   `seat_records`: every delta layer's window of all `taps` and its state at `f32`, the engine's own page; its verify
+///   lane only once the lanes are records of `P`, `engine::VERIFY_LANES_ARE_RECORDS`). Against the estimate below it had
+///   stood on it is one window tap more a delta layer (the estimate keeps `conv_kernel - 1`, the engine all `taps`):
+///   +1,966,080 B on the 27B (158,859,264 against 156,893,184), +442,368 B on the 0.8B shape;
+/// - the CPU states none: `None`, and the host's conservative estimate stands.
+pub(crate) fn stated_seat_records(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    verifies: bool,
+    granule: u64,
+) -> Option<u64> {
+    let _ = granule;
+    match backend {
+        Backend::Amd => {
+            tenta_backend_amd::plugin::capability::AmdPricing.seat_record_bytes(shape, verifies)
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => ApplePricing { page: granule }.seat_record_bytes(shape, verifies),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::plugin::seat_record_bytes(shape, verifies),
+        _ => None,
+    }
+}
+
+/// **Whether `backend` draws a model's recurrent snapshot pages from the one byte budget `P`** (the coordinator's ruling of
+/// 2026-11-22 on the page kept where weights stream on one memory): where it does, a kept page is a record of `P` and stands
+/// in the pool's floor; where it does not, the page is held beside `P` and charged there.
+/// - The Apple GPU's hybrid engine: its snapshot store's pages are records of `P` (`prefix_snapshots budget=.. page_bytes=..`).
+/// - The CPU keeps host copies under the budget the host sets; NVIDIA's pages are its own kinds (the GB10's, the open
+///   question 8 of its group 44 note); AMD's store is host memory: each beside `P`.
+pub(crate) const fn snapshot_pages_in_p(backend: Backend) -> bool {
+    backend.is_apple_gpu()
+}
+
+/// **The requests a CPU encoder runs at once under one byte budget**, each with its own cache in `P` (the CPU's
+/// `capability::ENCODER_REQUESTS_AT_ONCE`, held to it by a test).
+pub(crate) const CPU_ENCODER_REQUESTS_AT_ONCE: u64 = 2;
+
+/// **The window a CPU encoder serves at most** (the CPU's `capability::ENCODER_WINDOW`, held to it by a test): a served
+/// window past it is sized at it.
+pub(crate) const CPU_ENCODER_WINDOW: usize = 8_192;
+
+/// **What a seat's verify takes from the one byte budget `P` on `backend`, beside its state record** (the Mac's runs of
+/// 2026-11-21: Qwen3.5 4B served streamed at 2 GiB with speculation on had every verify refused for its checkpoint, `a
+/// record of 27525120 bytes does not fit the 16384 bytes the pool's budget has free`): `(checkpoint, replay rows)`.
+/// - The Apple GPU's hybrid engine takes two records at a seat's first verify: its replay rows (per recurrent layer the
+///   convolution input and the two gates, [`APPLE_VERIFY_MAX_ROWS`] rows each at most, each buffer in whole granules) and
+///   its checkpoint, a copy of the seat's state record kept until its retire.
+/// - AMD's verify shadow is a copy of the seat's state page, a record of `P` (`state_pool_for`), so a checkpoint and no
+///   replay rows.
+/// - NVIDIA's verify lanes are allocated at the seal beside the pool, not records of `P`, until its switch makes each a
+///   record (`engine::VERIFY_LANES_ARE_RECORDS`, off): a lane then, a copy of the state, and no replay rows; the CPU
+///   declares no verify.
+pub(crate) const fn verify_records_of_the_budget(backend: Backend) -> (bool, bool) {
+    if backend.is_apple_gpu() {
+        return (true, true);
+    }
+    if matches!(backend, Backend::Amd) {
+        return (true, false);
+    }
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia) {
+        return (
+            tenta_backend_nvidia::engine::VERIFY_LANES_ARE_RECORDS,
+            false,
+        );
+    }
+    (false, false)
+}
+
+/// **What `backend`'s resident arena holds on the device beside the weights span the host splits** (the memory contract's
+/// C6): the Apple GPU cuts one arena of the manifest's whole extent, its weights span and its constants span (the norms,
+/// scales and metadata an engine reads at its cut), in whole `granule`s as Metal allocates it, so it holds
+/// [`span_past_the_arena`] past the manifest's weight arena (10,825,728 B on the 27B Q4_K_M, 2,093,056 B on the 0.8B); zero
+/// on every other backend, whose arena is the weights span.
+///
+/// The span is the model's arena's alone, so it takes the model and no figure a backend answers: the weights the split reads
+/// (`weights_the_split_reads`) may hold more than the arena (the Apple GPU's `int8` plane copies under `--prompt-precision
+/// w8a8`, about 35 GB on the 27B), and a span computed against them was zero (the review of 2722a5b91, its Medium).
+pub(crate) fn arena_beside_the_weights(
+    backend: Backend,
+    artifact: &impl crate::plugin_session::PlanModel,
+    granule: u64,
+) -> u64 {
+    let span = span_past_the_arena(
+        artifact.resident_weight_bytes(),
+        artifact.weight_arena_bytes(),
+        granule,
+    );
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu) {
+        return span;
+    }
+    let _ = (backend, span);
+    0
+}
+
+/// **What an arena of `resident_bytes`, cut in whole `granule`s, holds past a weight arena of `weight_arena_bytes`**: the
+/// constants span and the rounding ([`arena_beside_the_weights`]).
+pub(crate) const fn span_past_the_arena(
+    resident_bytes: u64,
+    weight_arena_bytes: u64,
+    granule: u64,
+) -> u64 {
+    let granule = if granule == 0 { 1 } else { granule };
+    resident_bytes
+        .div_ceil(granule)
+        .saturating_mul(granule)
+        .saturating_sub(weight_arena_bytes)
+}
+
+/// **The executor's buffers `backend` holds on its unified device**, its step payload of `payload_bytes` and its one answer
+/// row of `output_bytes`, each in whole `granule`s (the memory contract's C1.4, argument buffers): the Apple GPU allocates
+/// both as Metal buffers, so they are a part of its card's line and off its `P` (1,064,960 B for a 248,320-entry
+/// vocabulary); `None` on every other backend, which keeps [`executor_output_on_card`]'s road.
+pub(crate) const fn executor_buffers_on_card(
+    backend: Backend,
+    payload_bytes: u64,
+    output_bytes: u64,
+    granule: u64,
+) -> Option<u64> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu) {
+        let granule = if granule == 0 { 1 } else { granule };
+        return Some(
+            payload_bytes
+                .div_ceil(granule)
+                .saturating_mul(granule)
+                .saturating_add(output_bytes.div_ceil(granule).saturating_mul(granule)),
+        );
+    }
+    let _ = (backend, payload_bytes, output_bytes, granule);
+    None
+}
+
+/// **What `backend`'s working-set answer already prices of the runtime overhead its process holds on
+/// a card outside every allocation** (the CUDA context, the loaded modules, the captured graphs): the
+/// NVIDIA backend's per-architecture table (`runtime_overhead_bytes`, 1 GiB on sm_121a, 225 MiB on
+/// sm_86 since 51789be3f, whose live Linux reading already leaves the context out, zero where not measured), zero on every
+/// other backend. The first reading's device probe
+/// charges only what it saw past this ([`crate::memory_ceiling::unpriced_overhead`]), so the
+/// context is counted once.
+pub(crate) fn priced_runtime_overhead(backend: Backend) -> u64 {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() {
+        return tenta_backend_nvidia::plugin::runtime_overhead_bytes(nvidia_compute_capability());
+    }
+    let _ = backend;
+    0
+}
+
+/// **[`MixedRoundsDeclaration`] of `backend` for a model whose seats rewind or not** (a dense
+/// model's seats rewind; a hybrid one's recurrent state does not), `scope` holding what the
+/// model is served on.
+pub(crate) fn mixed_rounds_declared(
+    backend: Backend,
+    seats_rewind: bool,
+    scope: MixedScope,
+) -> MixedRoundsDeclaration {
+    let _ = (seats_rewind, scope);
+    match backend {
+        Backend::Amd => MixedRoundsDeclaration::Refused(
+            "a one-token chunk runs the prompt road's attention, recurrence and head, not the \
+             step's, and prefill_packed refuses one-token chunks (ADR-0062)",
+        ),
+        // The CPU qwen35-hybrid packs a call's chunks into passes of 256 rows whose rows are each
+        // seat's solo bits, a one-token deciding chunk the step's (TF-P02-104 slice 3,
+        // `seats_stepped_side_by_side_answer_their_solo_bits`); no serving digest run has proven
+        // the mixed round yet, so it stays off.
+        Backend::Cpu => MixedRoundsDeclaration::Unproven {
+            pending: "a serving run of the CPU qwen35-hybrid whose digests equal the separate words",
+        },
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => MixedRoundsDeclaration::Refused(
+            "a decode row in a wide prompt pass cost 10-15 ms on the M5 Max, so the 32-client burst \
+             got slower (TTFT mean 3.2 -> 4.5 s, decode 24.5 -> 18.4 tok/s a client; PERF-EXCHANGE, \
+             ADR-0062 S5)",
+        ),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if seats_rewind => MixedRoundsDeclaration::Refused(
+            "the dense engine's prompt attention under half_prompt is not the step's, and it \
+             refuses chunks of several seats in one pass (ADR-0062 S4)",
+        ),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        // Proven bit for bit against the solo answers once the attention order is one (TF-P02-104,
+        // evidence/TF-P02-104/hybrid-decode-sm86-20261103.md): Qwen3.5 0.8B and 4B, Qwen3.8 27B Q4_K_M and MXFP4, 32 staggered
+        // clients, speculation off and default, three bursts each, with 512-row passes (a decode row that rides a
+        // `prefill_rows` pass takes the decode attention order). Earlier TF-P02-126 proof on the GB10: Qwen3.8 MXFP4.
+        // Where the pass holds 256 rows a chunk plus its riders does not fit and the round runs as before.
+        Backend::Nvidia => {
+            let mixed = tenta_serving::concurrent::MixedRounds {
+                pass_rows: scope.pass_rows,
+            };
+            match nvidia_mixed_proven(scope) {
+                Ok(()) => MixedRoundsDeclaration::Declared(mixed),
+                Err(pending) => MixedRoundsDeclaration::Unproven { pending },
+            }
+        }
+    }
+}
+
+/// Whether `backend`'s tensor group runs the mixed pass on every rank, its decode rows beside a prompt chunk in one
+/// pass (the NVIDIA group).
+pub(crate) fn mixed_pass_spans_cards(backend: Backend) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    {
+        backend.is_nvidia()
+    }
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    {
+        let _ = backend;
+        false
+    }
+}
+
+/// Whether `backend`'s mixed pass extends an attached drafter's context (the NVIDIA hybrid engine does).
+pub(crate) fn mixed_pass_feeds_drafter(backend: Backend) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    {
+        backend.is_nvidia()
+    }
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    {
+        let _ = backend;
+        false
+    }
+}
+
+/// **Whether this server's rounds mix, and the start-up line's words for why** (TF-P02-128).
+///
+/// The backend's declaration ([`mixed_rounds_declared`]), held to the model's effective plan: a
+/// plan that is not exact in every part (an FP8 or W4A8 prompt pass, a lossy decode head, a
+/// compressed exchange, an FP8 cache) never mixes, because a backend's proof holds for the exact
+/// plan and a prompt chunk's row reads the exact head (ADR-0058 §2); an engine whose mixed pass is
+/// not proven bit for bit never mixes either. A model that spans cards mixes only where its group
+/// runs the mixed pass on every rank.
+fn mixed_rounds(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    engine_pass_rows: usize,
+    compute_capability: Option<(u32, u32)>,
+) -> (Option<tenta_serving::concurrent::MixedRounds>, String) {
+    let PassFacts {
+        seats_rewind,
+        plan,
+        drafter_attached,
+        cards,
+        tower,
+        ..
+    } = *facts;
+    // **One card**: the proofs are one card's, except where a tensor group's engine runs the mixed pass on every
+    // rank (the NVIDIA group); any other group's engine has no mixed pass and the backend would split the call
+    // (TF-P02-128b review).
+    if cards != 1 && !mixed_pass_spans_cards(backend) {
+        return (
+            None,
+            "mixed_rounds=off reason=\"the model spans cards; a group's engine runs no mixed pass \
+             and the backend would split the call (ADR-0062 S2)\""
+                .to_owned(),
+        );
+    }
+    // **No drafter attached unless the engine's mixed pass feeds it** (the NVIDIA engine's `step_runs` follows its
+    // runs into the drafter's context; others refuse), and no verify run rides in this slice.
+    if drafter_attached && !mixed_pass_feeds_drafter(backend) {
+        return (
+            None,
+            "mixed_rounds=off reason=\"a drafter is attached; a mixed pass captures no drafter \
+             context and no verify run rides (ADR-0062 S2)\""
+                .to_owned(),
+        );
+    }
+    // the compute parts are exact, and the cache is f16 unless the backend's proof names cache encodings itself
+    let exact_plan =
+        plan.exact_compute && (backend_names_cache_encodings(backend) || plan.kv_cache == "f16");
+    let (mixed, line) = decide_mixed_rounds(
+        mixed_rounds_declared(
+            backend,
+            seats_rewind,
+            MixedScope {
+                compute_capability,
+                kv_cache: plan.kv_cache,
+                cards,
+                drafter: drafter_attached,
+                tower,
+                pass_rows: engine_pass_rows,
+            },
+        ),
+        exact_plan,
+    );
+    // **A pass that cannot hold a whole chunk beside decode rows never rides** (4090, 27B, 32
+    // clients: pass_rows 256 = the 256-row chunk, every one of 23 rounds declined as narrow):
+    // the start-up line says so instead of `on`.
+    let chunk = crate::precision::serving_pass();
+    match mixed {
+        Some(mixed) if let Some(line) = pass_under_chunk(mixed.pass_rows, chunk) => (None, line),
+        other => (other, line),
+    }
+}
+
+/// The start-up line that turns mixed rounds off where the declared pass `pass_rows` cannot hold a
+/// whole prompt `chunk` beside [`MIXED_RIDERS_MIN`] decode rows, else `None`.
+fn pass_under_chunk(pass_rows: usize, chunk: usize) -> Option<String> {
+    (pass_rows < chunk.saturating_add(MIXED_RIDERS_MIN)).then(|| {
+        format!(
+            "mixed_rounds=off reason=\"pass_rows {pass_rows} is under the prompt chunk {chunk} \
+             plus {MIXED_RIDERS_MIN} decode rows; a chunk never fits beside the riders\""
+        )
+    })
+}
+
+/// The decode rows a mixed pass must hold beside a whole prompt chunk to be of any use.
+const MIXED_RIDERS_MIN: usize = 32;
+
+/// [`mixed_rounds`]'s rule over its inputs, for the tests.
+pub(crate) fn decide_mixed_rounds(
+    declared: MixedRoundsDeclaration,
+    exact_plan: bool,
+) -> (Option<tenta_serving::concurrent::MixedRounds>, String) {
+    let off = |reason: &str| (None, format!("mixed_rounds=off reason=\"{reason}\""));
+    match declared {
+        MixedRoundsDeclaration::Refused(reason) => off(reason),
+        _ if !exact_plan => off(
+            "the effective plan is not exact in every part (prompt pass, decode head, exchange, \
+             cache); the mixed-round proof holds for the exact plan (ADR-0058 section 2)",
+        ),
+        MixedRoundsDeclaration::Declared(mixed) => (
+            Some(mixed),
+            format!(
+                "mixed_rounds=on pass_rows={} source=\"declared\"",
+                mixed.pass_rows
+            ),
+        ),
+        MixedRoundsDeclaration::Unproven { pending, .. } => {
+            off(&format!("not proven bit for bit yet: {pending}"))
+        }
+    }
+}
+
+// the seat records' buffers are read by the test that holds the pricing to them
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+#[cfg_attr(not(test), allow(unused_imports))]
+use tenta_backend_apple_gpu::capability::{
+    ApplePricing, one_budget_seat_record_buffers as apple_seat_record_buffers,
+};
+/// **The Apple GPU's DSpine drafter sizing** (TF-P02-104 Apple port): its device charge, its ring pool and its
+/// verify widths, named through this one import.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+use tenta_backend_apple_gpu::dspine as apple_dspine;
+
+/// **The verify rows a DSpine drafter's run carries, by live requests, on `backend`'s card** over a
+/// group of `ranks` cards (TF-P02-104 S4: the backend's measured table,
+/// `tenta_backend_amd::kernels::dspine::dspine_verify_rows`; on the Apple GPU its table from
+/// its own sweep, `apple_dspine::dspine_verify_rows`); `None` where no backend has one.
+pub(crate) fn dspine_verify_rows(
+    backend: Backend,
+    ranks: usize,
+) -> Option<[usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE]> {
+    match backend {
+        Backend::Amd => Some(tenta_backend_amd::kernels::dspine::dspine_verify_rows(
+            ranks,
+        )),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => Some(apple_dspine::dspine_verify_rows()),
+        _ => None,
+    }
+}
+
+/// **What each kind of pass costs on `backend`'s card over a tensor group of `ranks` cards** (ADR-0069 step 6, slice
+/// S6-1d, the design note's D2; [`tenta_serving::execute::PassCostRow`]), read by the planner's hold
+/// ([`tenta_serving::concurrent::BackendRules::pass_cost`]), each part stated where the backend fitted it and absent
+/// otherwise: AMD's `tenta_backend_amd::kernels::dspine::pass_cost` (the gfx1201 pair's DSpine verify part; AMD's agent
+/// fits the prompt and step parts), the Apple GPU's `apple_dspine::pass_cost` (its DSpine verify part), NVIDIA's
+/// `tenta_backend_nvidia::plugin::pass_cost_of` by the card's architecture (the GB10's sm_121a in the end-run window,
+/// sm_86 and sm_89 by the 3090 and 4090). **No backend states a prompt part today**, so the hold prices by what ran,
+/// exactly as before; the CPU states no row.
+pub(crate) fn pass_cost(
+    backend: Backend,
+    ranks: usize,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<tenta_serving::execute::PassCostRow> {
+    let _ = compute_capability;
+    match backend {
+        Backend::Amd => tenta_backend_amd::kernels::dspine::pass_cost(ranks),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => apple_dspine::pass_cost(),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => compute_capability
+            .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+            .and_then(|target| tenta_backend_nvidia::plugin::pass_cost_of(target, ranks)),
+        _ => None,
+    }
+}
+
+/// **The verify rows a DFlash 2 drafter's run carries, by live requests, on `backend`'s card** over a
+/// group of `ranks` cards (`tenta_backend_amd::kernels::dflash::dflash_verify_rows`); `None` where no
+/// backend has a table (the serving policy shapes the run there).
+pub(crate) fn dflash_verify_rows(
+    backend: Backend,
+    ranks: usize,
+) -> Option<[usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE]> {
+    match backend {
+        Backend::Amd => Some(tenta_backend_amd::kernels::dflash::dflash_verify_rows(
+            ranks,
+        )),
+        _ => None,
+    }
+}
+
+/// **Which verify width table an attached drafter reads** ([`pass_rules`]), over the `devices` of its session (the
+/// loading card and its peers): a DSpine drafter's, which drafts its block whole (TF-P02-104 S4), a DFlash 2 drafter's
+/// (its candidate selector, the 2026-11-11 depth sweep), or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrafterTable {
+    None,
+    DSpine { devices: usize },
+    DFlash { devices: usize },
+}
+
+/// **What [`pass_rules`] reads of one served model**: what it is composed as and what is attached to it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassFacts<'a> {
+    /// The model's seats rewind (a dense model; a hybrid one's recurrent state does not).
+    pub(crate) seats_rewind: bool,
+    pub(crate) shape: &'a tenta_serving::plugin::ModelShapeRepr,
+    /// The cards of the model's tensor group (1 for one card), `0` where the composition cannot be read.
+    pub(crate) cards: u32,
+    /// What the sealed model's effective plan says for the mixed declaration.
+    pub(crate) plan: crate::precision::ServedMixedPlan,
+    /// The executor drafts (a drafter is attached).
+    pub(crate) drafter_attached: bool,
+    /// Which verify width table the attached drafter reads.
+    pub(crate) drafter_table: DrafterTable,
+    /// A vision tower is attached (`--mmproj`).
+    pub(crate) tower: bool,
+}
+
+/// **`backend`'s pass rules for one served model, and the start-up line's words for its mixed rounds** (ADR-0069
+/// step 6, slice S6-1a: the one place the row is built, behaviour-neutral). The row
+/// ([`tenta_serving::concurrent::BackendRules`]) carries:
+/// - the engine's prompt pass rows ([`engine_pass_rows`]);
+/// - the rows one batched prefill call may carry ([`packed_prefill_rows`]);
+/// - the mixed rounds this backend declares for this model and plan ([`mixed_rounds`], whose reasons and line stay
+///   here, with the packed-call rule's `pass_rule=` words appended where the backend has one, [`packed_prefill_rule`]);
+/// - whether the backend's mixed pass feeds an attached drafter ([`mixed_pass_feeds_drafter`]);
+/// - the attached drafter's verify width table ([`dspine_verify_rows`], [`dflash_verify_rows`]);
+/// - what each kind of pass costs on the card, where the backend states a part ([`pass_cost`], S6-1d): its prompt and
+///   step parts and its call over the model's tensor group, and its verify part (the DSpine round's cost) over the
+///   attached DSpine drafter's devices and only beside one ([`card_pass_cost`]).
+pub(crate) fn pass_rules(
+    backend: Backend,
+    facts: PassFacts<'_>,
+) -> (tenta_serving::concurrent::BackendRules, String) {
+    let PassFacts {
+        seats_rewind,
+        shape,
+        cards,
+        ..
+    } = facts;
+    compose_pass_rules(
+        backend,
+        facts,
+        DeviceFigures {
+            pass_rows: engine_pass_rows(backend, shape, cards),
+            prefill_call_rows: packed_prefill_rows(backend, seats_rewind, shape, cards),
+            pass_rule: packed_prefill_rule(backend, seats_rewind, shape, cards),
+            compute_capability: nvidia_compute_capability(),
+        },
+    )
+}
+
+/// **What [`pass_rules`] reads off the device for one model** (the NVIDIA plugin's rules over the card's memory and
+/// architecture; fixed figures everywhere else), apart from the row it composes, so a host test composes the row of
+/// any backend without asking a driver.
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceFigures {
+    /// [`engine_pass_rows`].
+    pub(crate) pass_rows: usize,
+    /// [`packed_prefill_rows`].
+    pub(crate) prefill_call_rows: usize,
+    /// [`packed_prefill_rule`]'s start-line words, empty for none.
+    pub(crate) pass_rule: String,
+    /// The compute capability of the card the NVIDIA backend serves on, `None` where it cannot be read.
+    pub(crate) compute_capability: Option<(u32, u32)>,
+}
+
+/// [`pass_rules`] over the figures it read.
+pub(crate) fn compose_pass_rules(
+    backend: Backend,
+    facts: PassFacts<'_>,
+    figures: DeviceFigures,
+) -> (tenta_serving::concurrent::BackendRules, String) {
+    let DeviceFigures {
+        pass_rows,
+        prefill_call_rows,
+        pass_rule,
+        compute_capability,
+    } = figures;
+    let (mixed, mut line) = mixed_rounds(backend, &facts, pass_rows, compute_capability);
+    if !pass_rule.is_empty() {
+        line = format!("{line} {pass_rule}");
+    }
+    let drafter_verify_rows = match facts.drafter_table {
+        DrafterTable::DSpine { devices } => dspine_verify_rows(backend, devices),
+        DrafterTable::DFlash { devices } => dflash_verify_rows(backend, devices),
+        DrafterTable::None => None,
+    };
+    let rules = tenta_serving::concurrent::BackendRules {
+        pass_rows,
+        prefill_call_rows,
+        mixed,
+        mixed_feeds_drafter: mixed_pass_feeds_drafter(backend),
+        drafter_verify_rows,
+        pass_cost: card_pass_cost(backend, &facts, compute_capability),
+    };
+    (rules, line)
+}
+
+/// **The pass cost row [`compose_pass_rules`] hands the planner** (the coordinator's ruling after S6-1d: one source, no
+/// twins): the backend's [`pass_cost`] over the model's tensor group for its prompt and step parts and its call, and its
+/// verify part read over the attached drafter's devices, **only beside a DSpine drafter**: the verify part a backend
+/// states is the DSpine verify round's cost (its fixed part holds the drafter's work), so a DFlash 2 drafter, which had
+/// no round cost, reads none and keeps its table's width at every length, and a model with no drafter reads none, as
+/// before. `None` where no part is left.
+fn card_pass_cost(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<tenta_serving::execute::PassCostRow> {
+    let ranks = usize::try_from(facts.cards).unwrap_or(1).max(1);
+    let verify = match facts.drafter_table {
+        DrafterTable::DSpine { devices } => {
+            pass_cost(backend, devices, compute_capability).and_then(|row| row.verify)
+        }
+        DrafterTable::DFlash { .. } | DrafterTable::None => None,
+    };
+    let row = tenta_serving::execute::PassCostRow {
+        verify,
+        ..pass_cost(backend, ranks, compute_capability)
+            .unwrap_or(tenta_serving::execute::PassCostRow::NOTHING)
+    };
+    row.states_anything().then_some(row)
+}
+
+/// **Whether `backend` runs a drafter of `kind`**, answered before anything is fetched or read:
+/// AMD runs DFlash and DSpine drafters, the Apple GPU backend runs MTP heads, DFlash drafters (DFlash 2's
+/// candidate selector included) and, since TF-P02-104 slice A4, DSpine drafters, the CPU backend none.
+pub(crate) const fn runs_drafter_kind(
+    backend: Backend,
+    kind: tenta_serving::dflash::DrafterKind,
+) -> bool {
+    use tenta_serving::dflash::DrafterKind;
+    match (backend, kind) {
+        (Backend::Amd, DrafterKind::DFlash) => true,
+        (Backend::Amd, DrafterKind::DSpine) => true,
+        (Backend::Amd, DrafterKind::Mtp) | (Backend::Cpu, _) => false,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterKind::Mtp | DrafterKind::DFlash | DrafterKind::DSpine) => true,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterKind::DFlash) => true,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterKind::Mtp | DrafterKind::DSpine) => false,
+    }
+}
+
+/// **Whether `backend`'s drafter of `kind` drafts for the frozen file `target`**: it runs the kind
+/// ([`runs_drafter_kind`]), and AMD's DSpine drafter reads the target's head rows through a rerank
+/// program of the head's encoding, so only a target whose resident profile keeps its head in one of
+/// those encodings takes it (`tenta_backend_amd::plugin::capability::dspine_drafts_over`: the MXFP4
+/// W4A4 export's resident BF16 head and the frozen Q4_K_M's `Q6_K` head; before `Q6Rerank` the
+/// Q4_K_M's attach was refused, window a49-dsone). Every other backend and kind drafts for every file
+/// its catalogue entry names.
+pub(crate) fn drafts_for_target(
+    backend: Backend,
+    kind: tenta_serving::dflash::DrafterKind,
+    target: tenta_serving::FrozenModelProfile,
+) -> bool {
+    use tenta_serving::dflash::DrafterKind;
+    runs_drafter_kind(backend, kind)
+        && match (backend, kind) {
+            (Backend::Amd, DrafterKind::DSpine) => {
+                tenta_backend_amd::plugin::capability::dspine_drafts_over(
+                    tenta_serving::resident_profile_kind(target),
+                )
+            }
+            _ => true,
+        }
+}
+
+/// **Why `backend` drafts with no DSpine drafter for a file that is one of `targets`**, where it runs DSpine
+/// and the catalogue's DSpine entry names the file but the drafter cannot read its head
+/// ([`drafts_for_target`]); `None` otherwise. The start line prints it, so the choice of DFlash 2 is named.
+pub(crate) fn dspine_passed_over(
+    backend: Backend,
+    targets: &[tenta_serving::FrozenModelProfile],
+) -> Option<&'static str> {
+    use tenta_serving::dflash::{CATALOGUE, DrafterKind, SERVING_DSPINE, drafter_by_id};
+    let named = drafter_by_id(CATALOGUE, SERVING_DSPINE).is_some_and(|entry| {
+        targets
+            .iter()
+            .any(|target| entry.target.frozen.contains(target))
+    });
+    (named
+        && runs_drafter_kind(backend, DrafterKind::DSpine)
+        && !targets
+            .iter()
+            .all(|target| drafts_for_target(backend, DrafterKind::DSpine, *target)))
+    .then_some(
+        "the-dspine-drafter-reads-a-bf16-or-q6_k-head-and-this-file-keeps-its-head-otherwise",
+    )
+}
+
+/// **The exact prompt pass a composition of `backend` cuts wider than 256 rows**, or `None`. Two
+/// compositions of NVIDIA cut the backend's longest pass (1,024 rows, the same bits as 256):
+///
+/// - a **tensor group with its prefix cache off, or whose ranks keep the snapshots inside a pass and no drafter attaches**
+///   ([`group_interior_snapshots`]: a hit stays on the cache's 256 grid): the pass reads every rank's weights once (four
+///   3090s, 32 clients of 512-token prompts: 522.2 -> 564.1 output tok/s, first token p50 4.43 ->
+///   3.84 s). With the cache on and no snapshots inside the pass the chunk grid is the cache's: at 1,024 a prompt shorter
+///   than 1,024 tokens never hits (32 clients sharing a 600-token prefix: 32 of 33 hits and 835.4 tok/s at 256,
+///   none and 488.3 at 1,024), so a group without them keeps 256.
+/// - **one big card serving hybrid models alone** (`single_wide_hybrid`), cache on or off: the
+///   hybrid engine snapshots its recurrent state at every 256-row boundary inside a 1,024-row single-seat pass (ABI 34 in-pass flag), so the cache
+///   keeps its 256 grid and its hits (GB10, Qwen 27B MXFP4: prefill 8k 2,071 -> 2,813 tok/s, 32k
+///   1,792 -> 2,313; 32 clients sharing 75 % of a 4,096-token prompt 198.9 -> 206.7 output tok/s,
+///   23 of 32 hits and 47,104 reused tokens both ways).
+///
+/// AMD, Metal, the CPU, a small card and a dense model keep 256.
+pub(crate) const fn wide_exact_pass(
+    backend: Backend,
+    tensor_group: bool,
+    prefix_cache: bool,
+    single_wide_hybrid: bool,
+    group_interior: bool,
+) -> Option<usize> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia)
+        && ((tensor_group && (!prefix_cache || group_interior))
+            || (!tensor_group && single_wide_hybrid))
+    {
+        return Some(tenta_backend_nvidia::plugin::NVIDIA_LONGEST_PROMPT_PASS as usize);
+    }
+    let _ = (
+        backend,
+        tensor_group,
+        prefix_cache,
+        single_wide_hybrid,
+        group_interior,
+    );
+    None
+}
+
+/// **Whether a tensor group's ranks keep the snapshots inside a wide prompt pass** (`Engine`'s interior staging, one share a rank), so a
+/// 1,024-row chunk keeps the prefix cache's 256 grid: the NVIDIA backend, and no drafter that would attach
+/// (a group with a drafter answers a miss for a boundary inside a pass).
+pub(crate) fn group_interior_snapshots(backend: Backend, drafter: bool) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia) {
+        return !drafter;
+    }
+    let _ = (backend, drafter);
+    false
+}
+
+/// **The exact prompt pass a process that serves only dense `qwen3` encoders cuts on AMD**: 1,024 rows
+/// (TF-P02-104). An embedding or rerank request is one input read whole; at 256 rows a 565-token jina
+/// request ran as three passes that each read every weight, and at 1,024 it is one (21.1 -> 15.4 ms on the
+/// R9700, 8 input sizes from 13 to 1,605 tokens bit-identical to the 256-row pass). No prefix cache is
+/// involved (an encoder publishes none), so the pass does not move a cache grid.
+pub(crate) fn wide_encoder_pass(
+    backend: Backend,
+    profiles: &[tenta_serving::FrozenModelProfile],
+) -> Option<usize> {
+    (matches!(backend, Backend::Amd)
+        && !profiles.is_empty()
+        && profiles.iter().all(|profile| profile.is_qwen3_encoder()))
+    .then_some(1_024)
+}
+
+/// **The exact prompt pass an Apple GPU process cuts for the identities whose pass width is shown not to change a
+/// bit** (printed `pass_rule=apple-tested-pass`): 512 rows (the backend's longest pass) where every served model is one of the identities the
+/// permanent equality test covers (`APPLE_512_PASS_TESTED`, listed below on an Apple build). A prompt of 503
+/// tokens is one pass instead of two and each pass reads every weight once: Bielik 7B on the M5 Max, 503
+/// tokens 189 -> 176 ms to the first token, 1,883 tokens 762 -> 696 ms, 32 clients 2,338 -> 2,475 prompt tok/s
+/// (`evidence/TF-P02-104/apple-prompt-pass-512-20261106.md`). The prefix cache does not move the rule: the
+/// backend declares its own reuse grid (128 rows, whole blocks dividing the pass), so a prefix shorter than 512
+/// tokens still hits, and a hit answers the bytes of a cold run (`c1776af8b`). The 11B Bielik joined on its own
+/// tests (`real_model_tests::bielik_11b_*`: the pass cuts, the chunk widths, two seats against alone) and its
+/// served prefill, rested, 8K 5.54 -> 5.18 s and 32K 33.9 -> 31.5 s to the first token
+/// (`evidence/TF-P02-104/apple-prompt-pass-512-20261124.md`). A family without its permanent equality test
+/// (`real_model_tests::bielik_7b_a_prompt_gives_the_same_rows_cut_in_passes_of_256_or_512` and its 11B twin) keeps
+/// 256: the FP8 prompt mode and every other quantization mix until their own test passes. A hybrid identity needs
+/// more: its pass cuts (`*_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows`, rows and the recurrent state
+/// the continuations read) and its standing cut held at 512 (`hybrid::STANDING_CUT_TESTED`'s row), so a repeat still
+/// attaches at its last 16 point. The Qwen3.5 4B joined on both, 8K 2.24 -> 2.09 s and 32K 10.99 -> 9.91 s to the
+/// first token (`evidence/TF-P02-104/apple-hybrid-prompt-pass-512-20261124.md`), and the Qwen3.8 27B MXFP4 on both,
+/// 8K -3.0 % and 32K -2.4 %. The stock Qwen3.8 27B joined once its prompt attention was cut at the device's bound
+/// (`kv_stream::prompt_attention_pieces`; a streamed run's prompt attention is not cut): its tests passed, rested 2K
+/// -0.7 %, 8K -1.7 %, 32K -0.9 % against 256
+/// (`evidence/TF-P02-104/apple-prompt-attention-pieces-20261125.md`). The Qwen 3.6 NVFP4, which lost its cells uncut
+/// (+12.2 % at 32K), joined on its own tests and the cut: 2K -2.0 %, 8K -2.6 %, 32K -4.0 % against 256.
+pub(crate) fn apple_tested_pass(
+    backend: Backend,
+    profiles: &[tenta_serving::FrozenModelProfile],
+) -> Option<usize> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu)
+        && !profiles.is_empty()
+        && profiles
+            .iter()
+            .all(|profile| APPLE_512_PASS_TESTED.contains(profile))
+    {
+        return Some(APPLE_WIDE_PASS);
+    }
+    let _ = (backend, profiles);
+    None
+}
+
+/// The Apple GPU backend's longest prompt pass.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_WIDE_PASS: usize = 512;
+
+/// The frozen identities whose 512-row pass is asserted bit-equal to the 256-row pass by a permanent test.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_512_PASS_TESTED: &[tenta_serving::FrozenModelProfile] = &[
+    tenta_serving::FrozenModelProfile::Bielik7BQ4Km,
+    tenta_serving::FrozenModelProfile::BielikQ4Km,
+    tenta_serving::FrozenModelProfile::Qwen35_4BQ4Km,
+    tenta_serving::FrozenModelProfile::Qwen3827BMxfp4,
+    tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km,
+    tenta_serving::FrozenModelProfile::Qwen36Nvfp4,
+];
+
+/// **Whether the wide exact pass is safe for one NVIDIA card of this process** (the second
+/// composition of [`wide_exact_pass`]): the card has at least the hybrid engine's wide-card memory
+/// (64 GiB, `HYBRID_WIDE_MIN_CARD`; a 24 GB card lost a slot at 512 rows), every served model is a
+/// hybrid Qwen profile (a dense engine's cache grid is its pass, so short prompts would lose their
+/// hits). A DFlash drafter does not matter: the engine's in-pass staging also copies the drafter's
+/// context rows of each boundary, so a restored seat drafts as a cold one, and a drafter that later
+/// yields its room leaves the 1,024-row pass already fixed with the staging unchanged.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn single_wide_hybrid(
+    backend: Backend,
+    profiles: &[tenta_serving::FrozenModelProfile],
+) -> bool {
+    use tenta_serving::FrozenModelProfile as P;
+    if !matches!(backend, Backend::Nvidia) || profiles.is_empty() {
+        return false;
+    }
+    let hybrid = profiles.iter().all(|profile| {
+        matches!(
+            profile,
+            P::Qwen3827BMxfp4
+                | P::Qwen3827BNvfp4
+                | P::Qwen3827BQ4Km
+                | P::Qwen3827BStockQ4Km
+                | P::Qwen36Nvfp4
+        )
+    });
+    // read without opening: the serving process holds the card's lock
+    hybrid
+        && tenta_backend_nvidia::driver::Driver::load()
+            .and_then(|driver| driver.total_memory(0))
+            .is_ok_and(|total| total >= tenta_backend_nvidia::plugin::HYBRID_WIDE_MIN_CARD)
+}
+
+/// [`single_wide_hybrid`] on a build or platform without the NVIDIA backend: never.
+#[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn single_wide_hybrid(
+    _backend: Backend,
+    _profiles: &[tenta_serving::FrozenModelProfile],
+) -> bool {
+    false
+}
+
+/// **The bytes of host memory a MTP head holds** (one 1 MiB staging allowance): the draft pass reads
+/// the target's last hidden row and writes a few token ids through host-visible buffers; there are
+/// no host tables as DFlash 2's selector has. Charged to the host tier like
+/// [`drafter_host_bytes`]'s other rows.
+#[cfg(any(
+    test,
+    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+))]
+const MTP_HOST_BYTES: u64 = 0;
+
+/// **The device bytes a MTP head takes** beside a target with `seats` seats: its image rounded up to
+/// the image's 64-byte alignment, and per seat one layer's key and value cache over `window`
+/// positions in `f32` (`window × kv_heads × head_dim × 4 × 2`). Saturating: a size no card holds
+/// is a size placement refuses.
+#[cfg(any(
+    test,
+    all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+))]
+fn mtp_device_bytes(
+    shape: &tenta_serving::mtp::MtpShape,
+    image_bytes: u64,
+    window: u64,
+    seats: usize,
+) -> u64 {
+    let align = tenta_serving::mtp::MTP_ALIGN as u64;
+    let per_seat = window
+        .saturating_mul(u64::from(shape.kv_heads))
+        .saturating_mul(u64::from(shape.head_dim))
+        .saturating_mul(4 * 2);
+    image_bytes
+        .div_ceil(align)
+        .saturating_mul(align)
+        .saturating_add(per_seat.saturating_mul(seats as u64))
+}
+
+/// **The device bytes a DFlash drafter takes on the Apple GPU beside a target with `seats` seats**,
+/// as the card holds them once it is attached (measured against the placement ledger to the page,
+/// 2026-10-27): the drafter model's own image as loaded (the card part and the host tables, which the
+/// engine reads in place), the pool's `apple_dspine::dflash_pool_rings(seats)` rings (at most eight),
+/// each a layer's half keys and values over 4,096 positions, the one slide stage (2,560 positions of one layer's row), the planned
+/// follows' stash (256 rows of every target layer), and an allowance
+/// for the draft pass's working buffers and the head's proposal logits (a pass of eight blocks of
+/// sixteen rows). Without `rings_charged` (the one byte budget, where each ring is a record of `P` the engine
+/// maps when a seat follows) no ring is counted: the fixed part alone. Saturating.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+fn dflash_apple_device_bytes(
+    shape: &tenta_serving::dflash::DFlashShape,
+    seats: usize,
+    rings_charged: bool,
+    target_recurrent: bool,
+) -> std::io::Result<u64> {
+    let card_part = tenta_serving::dflash::device_image_bytes(shape).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    let tables = tenta_backend_amd::plugin::capability::dflash_drafter_host_bytes(shape)?;
+    // The drafter's pool of rings (`apple_dspine::dflash_pool_rings`): no cost a seat past eight; none
+    // under the one byte budget, where every ring is a record of `P` the engine maps when a seat follows.
+    let rings = if rings_charged {
+        apple_dspine::dflash_pool_rings(seats) as u64
+    } else {
+        0
+    };
+    // The loaded image only: the engine reads the card part of it in place (the drafter model's
+    // arena is shared with the engine, not copied). Past it the backend's own list: the slide stage, the
+    // planned follows' stash (the hybrid engine's: a dense target's follows run at once) and its passes' buffers at
+    // their widest (`dflash_fixed_past_image_bytes`, held to what the engine makes by the backend's card tests).
+    Ok(card_part
+        .saturating_add(tables)
+        .saturating_add(apple_dspine::dflash_ring_bytes(shape).saturating_mul(rings))
+        .saturating_add(apple_dspine::dflash_fixed_past_image_bytes(
+            shape,
+            seats,
+            prefill_chunk_tokens(),
+            target_recurrent,
+        )))
+}
+
+/// Whether the NVIDIA card the process serves from shares the host's memory (a GB10): keeping the target's embedding in
+/// host memory frees nothing of the card there ([`host_resident_offer`]), and the drafter's sealed image is the card's
+/// memory until its attach ([`drafter_load_peak_bytes`]). A card that cannot be queried is taken as unified: no such
+/// offer is made, and the image is planned as the card's (held to the room past the card's ceiling, else charged to
+/// it), not as host memory under `--ram`.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_unified() -> bool {
+    static UNIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNIFIED.get_or_init(|| {
+        tenta_backend_nvidia::driver::Driver::load()
+            .and_then(|driver| driver.integrated(0))
+            .unwrap_or(true)
+    })
+}
+
+/// **The rows the NVIDIA engine serving `target` steps at most, and so the rows a drafter's buffers are cut for**: the
+/// plugin's own rule (`plugin::engine_pass_rows`: the prefill chunk, the target's packed prompt pass on this card and the
+/// logit rows), `ranks` the target's group (1 on one card). The seats never widen it.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_drafter_rows(target: DrafterTarget<'_>, ranks: u64) -> usize {
+    nvidia_engine_pass_rows(target.shape, ranks)
+}
+
+/// **The rows the NVIDIA engine serving a model of `shape` steps at most** (`plugin::engine_pass_rows` on this card, at the
+/// start-up prompt pass), `ranks` its group.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_engine_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, ranks: u64) -> usize {
+    usize::try_from(tenta_backend_nvidia::plugin::engine_pass_rows(
+        shape,
+        prefill_chunk_tokens() as u64,
+        nvidia_card_total(),
+        nvidia_compute_capability(),
+        ranks,
+    ))
+    .unwrap_or(256)
+}
+
+/// **The device bytes the NVIDIA DFlash drafter takes beside a target with `seats` seats**, for passes of `rows` rows:
+/// with `rings_charged` (a pool of seats) the drafter and its pool of `dflash_pool_rings(seats)` rings, allocated at
+/// attach; without it (the one byte budget, where each ring is a record of `P` the engine maps while a seat holds it)
+/// its fixed part alone.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn nvidia_dflash_device_bytes(
+    shape: &tenta_serving::dflash::DFlashShape,
+    (seats, window): (usize, u64),
+    rows: usize,
+    rings_charged: bool,
+    unified: bool,
+) -> u64 {
+    if rings_charged {
+        tenta_backend_nvidia::engine::dflash_device_bytes(
+            shape,
+            tenta_backend_nvidia::engine::dflash_pool_rings(seats),
+            rows,
+            window,
+            unified,
+        )
+    } else {
+        tenta_backend_nvidia::engine::dflash_fixed_device_bytes(shape, rows, window, unified)
+    }
+}
+
+/// **The drafter context positions a recurrent snapshot carries** (the ADR-0053 amendment of 2026-10-25: the newest 2,048
+/// drafter positions, a fixed section at the page's end on the card that holds a DFlash drafter, so a hit drafts warm).
+pub(crate) const DRAFTER_SNAPSHOT_POSITIONS: u64 = 2_048;
+
+/// **The bytes a recurrent snapshot page carries for a planned drafter's context**, sized as `backend` stores it: its
+/// positions of the key and value rows, half precision, every layer. AMD stores every DFlash cache row at its compiled
+/// width (`tenta_backend_amd::kernels::dflash::CACHE_ROW`, over `RING_SNAPSHOT_POSITIONS`), whatever the drafter's own
+/// key width, so its row is that width (the review of ec72e8111, its Low: a narrower drafter would be under-estimated);
+/// every other backend stores the drafter's own key width ([`DRAFTER_SNAPSHOT_POSITIONS`] of it). 40 MiB for DFlash 2 on
+/// Qwen 3.8 (five layers of a 1,024-wide key and value) everywhere; zero for a drafter whose context no snapshot carries
+/// (DSpine: AMD's page carries none, on one card and on every rank of a split pair; MTP).
+pub(crate) fn drafter_snapshot_section_bytes(backend: Backend, sizing: &DrafterSizing<'_>) -> u64 {
+    let DrafterSizing::DFlash(shape) = sizing else {
+        return 0;
+    };
+    let (positions, row) = if backend == Backend::Amd {
+        (
+            u64::try_from(tenta_backend_amd::kernels::dflash::RING_SNAPSHOT_POSITIONS)
+                .unwrap_or(u64::MAX),
+            u64::try_from(tenta_backend_amd::kernels::dflash::CACHE_ROW).unwrap_or(u64::MAX),
+        )
+    } else {
+        (
+            DRAFTER_SNAPSHOT_POSITIONS,
+            u64::try_from(shape.kv_width()).unwrap_or(u64::MAX),
+        )
+    };
+    positions
+        .saturating_mul(u64::try_from(shape.layers).unwrap_or(u64::MAX))
+        .saturating_mul(2)
+        .saturating_mul(row)
+        .saturating_mul(2)
+}
+
+/// **The device bytes a pinned drafter takes beside a target with `seats` seats on `backend`**
+/// (TF-P02-021): its image and every buffer the backend allocates for it, counted by the
+/// backend's own sizing so placement holds them before anything is loaded. `None` for a backend
+/// that runs no drafter of this kind ([`runs_drafter_kind`]).
+pub(crate) fn drafter_device_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+    seats: usize,
+    target: DrafterTarget<'_>,
+) -> Option<std::io::Result<u64>> {
+    // the NVIDIA DFlash drafter is cut for its target (its rotary tables over the window, its work over the target's pass
+    // rows) and the Apple GPU's DFlash drafter reads whether its target is recurrent (the stash); every other drafter's
+    // charge reads neither
+    let _ = target;
+    // **Under the one byte budget a drafter's rings are records of `P`** (the memory plan's S4b): only its fixed part, every
+    // buffer but the rings, is charged here, and the backend maps a ring from the budget when a seat's drafting takes one
+    if crate::precision::names_pool_accounting() {
+        match (backend, drafter) {
+            (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+                return Some(
+                    tenta_backend_amd::plugin::capability::dflash_drafter_one_budget_bytes(
+                        shape,
+                        seats,
+                        prefill_chunk_tokens(),
+                    )
+                    .map(|(fixed, _record)| fixed),
+                );
+            }
+            (Backend::Amd, DrafterSizing::DSpine(shape)) => {
+                return Some(
+                    tenta_backend_amd::plugin::capability::dspine_drafter_one_budget_bytes(
+                        shape,
+                        seats,
+                        prefill_chunk_tokens(),
+                    )
+                    .map(|(fixed, _record)| fixed),
+                );
+            }
+            // The Apple GPU's hybrid engine maps every ring of either drafter, the one cut at attach
+            // included, as a record of `P` (`ring_charge`); 8 rings charged here had left the 27B's DSpine
+            // drafter planned at 5.17 GB against the 3.16 GB it holds.
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
+                return Some(dflash_apple_device_bytes(
+                    shape,
+                    seats,
+                    false,
+                    target.shape.recurrence_present != 0,
+                ));
+            }
+            // the MTP head's per-seat key and value caches are records of `P` cut for the rows a seat reaches
+            // (`crate::hybrid` `mtp_cache_room`): its image alone
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (
+                Backend::AppleGpu,
+                DrafterSizing::Mtp {
+                    shape,
+                    image_bytes,
+                    window,
+                },
+            ) => {
+                return Some(Ok(mtp_device_bytes(shape, *image_bytes, *window, 0)));
+            }
+            // the attach cuts the draft pass's buffers for the pool's rings at the id bound (eight beside the default), so a
+            // probe of one sequence (the host-embedding question) prices them as the plan does; an id bound below eight
+            // is priced at eight, an over-count of at most seven rings' buffers
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => {
+                return Some(apple_dspine::dspine_fixed_bytes(
+                    shape,
+                    seats.max(apple_dspine::DSPINE_POOL_RINGS),
+                    prefill_chunk_tokens(),
+                ));
+            }
+            // The NVIDIA engine maps a seat's ring as one record of the card's `P` while the seat holds it
+            // (`tenta_backend_nvidia::engine::dflash_ring_record_bytes`) and its attach allocates none: the fixed part
+            // alone, so `P` is larger by the pool's rings.
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+                return Some(Ok(nvidia_dflash_device_bytes(
+                    shape,
+                    (seats, target.window),
+                    nvidia_drafter_rows(target, 1),
+                    false,
+                    target.unified,
+                )));
+            }
+            _ => {}
+        }
+    }
+    match (backend, drafter) {
+        (Backend::Amd, DrafterSizing::DFlash(shape)) => Some(
+            tenta_backend_amd::plugin::capability::dflash_drafter_device_bytes(
+                shape,
+                seats,
+                prefill_chunk_tokens(),
+            ),
+        ),
+        (Backend::Amd, DrafterSizing::DSpine(shape)) => Some(
+            tenta_backend_amd::plugin::capability::dspine_drafter_device_bytes(
+                shape,
+                seats,
+                prefill_chunk_tokens(),
+            ),
+        ),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => Some(dflash_apple_device_bytes(
+            shape,
+            seats,
+            true,
+            target.shape.recurrence_present != 0,
+        )),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => Some(
+            apple_dspine::dspine_device_bytes(shape, seats, prefill_chunk_tokens()),
+        ),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        // The NVIDIA drafter's rings are one pool allocated at attach, a ring an active draft, of
+        // `dflash_pool_rings(seats)` rings: a dry pool drafts nothing for that seat (owner decision of
+        // 2026-11-02), so the drafter has no cost a slot past the pool.
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => Some(Ok(nvidia_dflash_device_bytes(
+            shape,
+            (seats, target.window),
+            nvidia_drafter_rows(target, 1),
+            true,
+            target.unified,
+        ))),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (
+            Backend::AppleGpu,
+            DrafterSizing::Mtp {
+                shape,
+                image_bytes,
+                window,
+            },
+        ) => Some(Ok(mtp_device_bytes(shape, *image_bytes, *window, seats))),
+        _ => None,
+    }
+}
+
+/// **The device bytes a pinned drafter takes on each rank of an in-process tensor group of `ranks` cards**, in rank
+/// order, where the backend does not give every rank the whole drafter (NVIDIA: every rank its share of the drafter split
+/// over the group, `tenta_backend_nvidia::engine::dflash_group_device_bytes`). `None` for every other backend
+/// and drafter, and for a head the group cannot cut: the drafter is then charged whole to the card its rule names
+/// ([`drafter_device_bytes`]).
+/// **What each card of a tensor group of `ranks` holds of a drafter split over the group's cards**
+/// (TF-P02-104 S4, `--drafter-split group`), in rank order: the AMD DSpine drafter's rank shares, the last
+/// rank also the whole drafter it is lent. `None` for a backend or drafter that is never split.
+/// **The drafters a serving command prefers on `backend`, best first** (TF-P02-104 S4, the owner's strategy
+/// of choosing the best matching drafter): DSpine ([`tenta_serving::dflash::SERVING_DSPINE`]) where the backend
+/// runs it ([`runs_drafter_kind`]: AMD, and the Apple GPU since its port's slice A4), then the serving default, DFlash 2
+/// ([`tenta_serving::dflash::SERVING_DEFAULT`]), which every file DSpine does not name keeps. The Apple GPU also
+/// takes DSpine's stock twin for the stock Q4_K_M file ([`tenta_serving::dflash::SERVING_DSPINE_STOCK`], measured in A5) and the SpeakLeash DFlash drafters of the two Bielik files
+/// ([`tenta_serving::dflash::SERVING_BIELIK_DFLASH`], slice B1). `targets` are the frozen identities the served file can
+/// be (none: a file no identity names): where the backend's DSpine drafter cannot draft for one of them
+/// ([`drafts_for_target`], AMD and the frozen Q4_K_M's `Q6_K` head) the list is DFlash 2 alone, so the plan, the slot count
+/// and the start line count the drafter that attaches.
+pub(crate) fn serving_drafters(
+    backend: Backend,
+    targets: &[tenta_serving::FrozenModelProfile],
+) -> &'static [&'static str] {
+    use tenta_serving::dflash::{DrafterKind, SERVING_DEFAULT, SERVING_DSPINE};
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    use tenta_serving::dflash::{SERVING_BIELIK_DFLASH, SERVING_DSPINE_STOCK};
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if backend == Backend::AppleGpu && runs_drafter_kind(backend, DrafterKind::DSpine) {
+        // measured on the stock Q4_K_M file too (slice A5), so its twin comes first
+        return &[
+            SERVING_DSPINE_STOCK,
+            SERVING_DSPINE,
+            SERVING_BIELIK_DFLASH[0],
+            SERVING_BIELIK_DFLASH[1],
+            SERVING_DEFAULT,
+        ];
+    }
+    // a file whose head the backend's DSpine drafter cannot read keeps DFlash 2 ([`drafts_for_target`])
+    if runs_drafter_kind(backend, DrafterKind::DSpine)
+        && targets
+            .iter()
+            .all(|target| drafts_for_target(backend, DrafterKind::DSpine, *target))
+    {
+        &[SERVING_DSPINE, SERVING_DEFAULT]
+    } else {
+        &[SERVING_DEFAULT]
+    }
+}
+
+/// **What each card of a group holds of a drafter split over it while it serves, and the drafter
+/// card's load-time peak past its share** (`(charges, peak)`): AMD's DSpine split
+/// (`capability::dspine_split_device_bytes`); `None` for every other backend and kind.
+pub(crate) fn drafter_split_device_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+    seats: usize,
+    ranks: usize,
+) -> Option<std::io::Result<(Vec<u64>, u64)>> {
+    match (backend, drafter) {
+        (Backend::Amd, DrafterSizing::DSpine(shape)) => {
+            Some(if crate::precision::names_pool_accounting() {
+                tenta_backend_amd::plugin::capability::dspine_split_one_budget_bytes(
+                    shape,
+                    seats,
+                    prefill_chunk_tokens(),
+                    ranks,
+                )
+            } else {
+                tenta_backend_amd::plugin::capability::dspine_split_device_bytes(
+                    shape,
+                    seats,
+                    prefill_chunk_tokens(),
+                    ranks,
+                )
+            })
+        }
+        _ => {
+            let _ = (drafter, seats, ranks);
+            None
+        }
+    }
+}
+
+pub(crate) fn drafter_group_device_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+    seats: usize,
+    ranks: usize,
+    target: DrafterTarget<'_>,
+) -> Option<Vec<u64>> {
+    let _ = target;
+    match (backend, drafter) {
+        // the drafter on the last card, the halves of its feed-forwards on rank zero (the pair's
+        // first card held 710,246,400 bytes of them that no part counted, 2026-11-13)
+        (Backend::Amd, DrafterSizing::DFlash(shape)) if ranks > 1 => {
+            // under the one byte budget a ring is a record of a card's `P`: the fixed part alone is charged
+            if crate::precision::names_pool_accounting() {
+                tenta_backend_amd::plugin::capability::dflash_group_one_budget_bytes(
+                    shape,
+                    seats,
+                    prefill_chunk_tokens(),
+                    ranks,
+                )
+                .ok()
+            } else {
+                tenta_backend_amd::plugin::capability::dflash_group_device_bytes(
+                    shape,
+                    seats,
+                    prefill_chunk_tokens(),
+                    ranks,
+                )
+                .ok()
+            }
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+            tenta_backend_nvidia::engine::dflash_group_device_bytes(
+                shape,
+                tenta_backend_nvidia::engine::dflash_pool_rings(seats),
+                nvidia_drafter_rows(target, ranks as u64),
+                ranks,
+                target.window,
+            )
+        }
+        _ => {
+            let _ = (drafter, seats, ranks);
+            None
+        }
+    }
+}
+
+/// **How much prefill padding the slot derivation counts a slot for on `backend`**
+/// (`slots::reference_blocks`' `padding_cap`). Admission promises a request the whole prefill padding
+/// where its backend's snapshot store does not snapshot inside a pass (`execute.rs::promised_padding`),
+/// and the AMD pair is the backend where that was measured to matter: counting 256 of a 2,048-token
+/// padding derived 79 slots for 49-block requests while admission promised each 128-160 blocks, and the
+/// drafter's rings left a pool of 3,973 blocks (TF-P02-104, 2026-11-06). **Every other backend keeps the
+/// derivation it had** ([`slots::REFERENCE_CHUNK`]): the CPU, the Apple GPU and NVIDIA are not changed
+/// by it and have not been measured with it.
+pub(crate) fn reference_padding_cap(backend: Backend) -> usize {
+    match backend {
+        Backend::Amd => usize::MAX,
+        _ => tenta_serving::slots::REFERENCE_CHUNK,
+    }
+}
+
+/// **The bytes of the device's one byte budget one drafting seat's records take on `backend`** (the ring rule of
+/// 2026-11-19: what a request that may draft asks room for beside its promise), each backend's own figure: NVIDIA's
+/// DFlash ring record in whole map granules (`dflash_ring_record_bytes`, 83,886,080 B for the 27B's DFlash 2), AMD's
+/// DFlash ring record for appends of the serving pass and its DSpine ring record (`ring_record_bytes`), the Apple GPU's
+/// DFlash ring (`dflash_ring_bytes`; its DSpine drafter beside a streamed hybrid is refused by name, and its MTP head's
+/// caches are not yet stated). `None` for a backend or a kind whose rings are no records of the budget.
+///
+/// **Not counted yet, said:** NVIDIA's verify lane of a drafting seat (100,663,296 B mapped on the 27B, the 3090's
+/// figure): the backend states no per-seat figure for it that the host can ask before a load, so the ask is the ring
+/// alone there until its session adds the row.
+///
+/// **A figure a card** (AMD's helper of 1f078b9a2, `drafter_ring_record_bytes_by_rank`): one figure is the record on
+/// the drafter's own card (one card, or a group's last: a DFlash drafter, a DSpine drafter the group did not split);
+/// `split_ranks` is the group's size where the group REALLY split a DSpine drafter (its plan carries a share a rank,
+/// never the flag alone), and the answer is then one figure a rank, in rank order. A split the shares cannot cut is
+/// the helper's refusal and answers no figure, never a wrong one.
+pub(crate) fn drafter_seat_record_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+    split_ranks: Option<usize>,
+) -> Option<Vec<u64>> {
+    use tenta_backend_amd::plugin::capability::{
+        DrafterRingKind, drafter_ring_record_bytes_by_rank,
+    };
+    match (backend, drafter) {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => Some(vec![
+            tenta_backend_nvidia::engine::dflash_ring_record_bytes(shape, NVIDIA_MAP_GRANULE_BYTES),
+        ]),
+        (Backend::Amd, DrafterSizing::DFlash(shape)) => drafter_ring_record_bytes_by_rank(
+            DrafterRingKind::DFlash {
+                shape,
+                append_rows: prefill_chunk_tokens(),
+            },
+            1,
+        )
+        .ok(),
+        (Backend::Amd, DrafterSizing::DSpine(shape)) => drafter_ring_record_bytes_by_rank(
+            DrafterRingKind::DSpine {
+                shape,
+                split: split_ranks.is_some(),
+            },
+            split_ranks.unwrap_or(1),
+        )
+        .ok(),
+        // the Apple GPU's DFlash ring a seat, a record of `P` under one budget (the Mac's figures of 2026-11-21: every
+        // layer's key and value ring buffers grow by one ring's positions a seat, `layers x 2 x 4,096 x kv_width x 2`)
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::DFlash(shape)) => {
+            Some(vec![apple_dspine::dflash_ring_bytes(shape)])
+        }
+        // **and its DSpine ring a seat, a record of `P` too** (the Mac's 27B at --vram 12GiB, 2026-11-21: the floor carried
+        // the seat's records and no ring, the ring took 251,658,240 B of `P` and every verify was refused for its
+        // checkpoint's room): every drafter layer's keys and values over its ring's positions at f16
+        // (`apple_dspine::dspine_ring_bytes`: 5 x 2 x 12,288 x 1,024 x 2 on the 27B)
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::DSpine(shape)) => {
+            Some(vec![apple_dspine::dspine_ring_bytes(shape)])
+        }
+        _ => None,
+    }
+}
+
+/// **The pool blocks whose room one drafter ring's records take, counted card by card**: `records` is
+/// [`drafter_seat_record_bytes`]'s answer and `block_bytes` what one block of the model's pool costs on each card
+/// that holds it, in the same order (a group's ranks, a span's stages, or the one card). A block given back frees on
+/// a card only that card's share, so each card needs its record over its own block bytes, rounded up, and the ask is
+/// the most any card needs. One figure is the record on the LAST card (the drafter's). `None` where the two do not
+/// line up or a card that holds a record holds no part of a block: the ask is then not made, never guessed.
+pub(crate) fn ring_blocks_by_card(records: &[u64], block_bytes: &[u64]) -> Option<usize> {
+    let on_card = |record: u64, block: u64| -> Option<u64> {
+        match (record, block) {
+            (0, _) => Some(0),
+            (_, 0) => None,
+            (record, block) => Some(record.div_ceil(block)),
+        }
+    };
+    let most = match records {
+        [] => None,
+        [record] => on_card(*record, *block_bytes.last()?),
+        records if records.len() == block_bytes.len() => records
+            .iter()
+            .zip(block_bytes)
+            .map(|(record, block)| on_card(*record, *block))
+            .try_fold(0_u64, |most, blocks| Some(most.max(blocks?))),
+        _ => None,
+    }?;
+    usize::try_from(most).ok().filter(|blocks| *blocks > 0)
+}
+
+/// The granule the NVIDIA engine maps its one-budget records in (its `ALLOCATION_GRANULE`, 2 MiB).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+const NVIDIA_MAP_GRANULE_BYTES: u64 = 2 << 20;
+
+/// **The drafter rings `backend` is charged for beside `seats` seats for a drafter of `kind`**, as the start line
+/// states them: the NVIDIA pool and the AMD pool (`dflash_pool_rings`, each backend's own count), a DSpine drafter's
+/// pool of eight on AMD and on the Apple GPU (`dspine_pool_rings`, each backend's own); every other backend and kind
+/// still sizes a drafter a seat.
+pub(crate) fn drafter_rings(
+    backend: Backend,
+    kind: Option<tenta_serving::dflash::DrafterKind>,
+    seats: usize,
+) -> usize {
+    use tenta_serving::dflash::DrafterKind;
+    match (backend, kind) {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, _) => tenta_backend_nvidia::engine::dflash_pool_rings(seats),
+        (Backend::Amd, Some(DrafterKind::DSpine)) => {
+            tenta_backend_amd::kernels::dspine::dspine_pool_rings(seats)
+        }
+        (Backend::Amd, _) => tenta_backend_amd::plugin::capability::dflash_pool_rings(seats),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, Some(DrafterKind::DSpine)) => apple_dspine::dspine_pool_rings(seats),
+        _ => seats,
+    }
+}
+
+/// **The device bytes a pinned drafter's attach adds on its card on `backend`** (TF-P02-026, owner decision of
+/// 2026-11-13), after the target's pool is cut: on AMD, a DFlash or DSpine drafter's
+/// - **append rows** where its target lends it none (`own_rows`: a tensor group, a pipeline stage, a member;
+///   a drafter split over a group carries them in its rank shares instead): the tile, part, key and value
+///   rows and the stash of a prompt pass ([`prefill_chunk_tokens`]), which one whole card lends from its
+///   target's feed-forward rows;
+/// - **MXFP4 copy of the card's share of the head** (`vocabulary` rows of `hidden` over `ranks` cards) under the
+///   lossy decode head alone ([`crate::precision::plan_lossy_head`]), whose verify passes read it; every other
+///   draft reads the target's own head.
+///
+/// Nothing for any other drafter or backend (the Apple GPU DSpine attach builds its walk tables into the host
+/// memory its device charge already counts, its chunk scratch inside that charge's allowance).
+pub(crate) fn drafter_attach_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+    (vocabulary, hidden, ranks): (u64, u64, u64),
+    own_rows: bool,
+) -> u64 {
+    let copy = || {
+        if crate::precision::plan_lossy_head() {
+            tenta_backend_amd::plugin::capability::lossy_head_copy_device_bytes(
+                vocabulary, hidden, ranks,
+            )
+        } else {
+            0
+        }
+    };
+    match (backend, drafter) {
+        (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+            let rows = if own_rows {
+                tenta_backend_amd::plugin::capability::dflash_unlent_device_bytes(
+                    shape,
+                    prefill_chunk_tokens(),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            copy().saturating_add(rows)
+        }
+        (Backend::Amd, DrafterSizing::DSpine(shape)) => {
+            let rows = if own_rows {
+                tenta_backend_amd::plugin::capability::dspine_unlent_device_bytes(
+                    shape,
+                    prefill_chunk_tokens(),
+                )
+            } else {
+                0
+            };
+            copy().saturating_add(rows)
+        }
+        _ => 0,
+    }
+}
+
+/// **The host bytes a pinned drafter holds on `backend`** (TF-P02-095): its host tables — a DFlash 2
+/// drafter's two selector codebooks — which placement charges to the host tier as
+/// [`drafter_device_bytes`] is charged to the card; a MTP head holds [`MTP_HOST_BYTES`]. `None` for
+/// a backend that runs no drafter of this kind.
+pub(crate) fn drafter_host_bytes(
+    backend: Backend,
+    drafter: &DrafterSizing<'_>,
+) -> Option<std::io::Result<u64>> {
+    match (backend, drafter) {
+        (Backend::Amd, DrafterSizing::DFlash(shape)) => {
+            Some(tenta_backend_amd::plugin::capability::dflash_drafter_host_bytes(shape))
+        }
+        (Backend::Amd, DrafterSizing::DSpine(shape)) => {
+            Some(tenta_backend_amd::plugin::capability::dspine_drafter_host_bytes(shape))
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::Mtp { .. }) => Some(Ok(MTP_HOST_BYTES)),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        // The codebooks (and DSpine's walk tables) sit in unified memory beside the card's part and are
+        // charged with it ([`dflash_apple_device_bytes`], `apple_dspine::dspine_device_bytes`);
+        // the host tier has no room on this backend.
+        (Backend::AppleGpu, DrafterSizing::DFlash(_) | DrafterSizing::DSpine(_)) => Some(Ok(0)),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        // The engine's copies of the selector's codebooks, on any card: the sealed image the load reads out is given
+        // back once the attach wrote it to the card, so no host copy of it is held while the drafter serves.
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+            Some(Ok(tenta_backend_nvidia::engine::dflash_host_bytes(shape)))
+        }
+        _ => None,
+    }
+}
+
+/// **The weight bytes the weight split reads for `artifact`** (`tenta_serving::placement::weights_split_of_reports`'s
+/// `arena`, of which it keeps `working.host_resident_weight_bytes` off the card): the weights a backend answers it
+/// uploads (ABI 57, `WorkingSetRepr::device_weight_bytes` above zero, priced beside the model's manifest), the
+/// host-resident part added back for the split to take off; the manifest's weight arena for a backend or a model that
+/// answers none.
+pub(crate) fn weights_the_split_reads(
+    artifact: &impl crate::plugin_session::PlanModel,
+    working: &tenta_serving::plugin::WorkingSetRepr,
+) -> u64 {
+    weights_the_backend_answered(working).unwrap_or_else(|| artifact.weight_arena_bytes())
+}
+
+/// **The weights a backend answered it uploads, as the split reads them** (ABI 57): `device_weight_bytes` with the
+/// host-resident part added back for the split to take off; `None` for zero, the manifest's arena, so the host keeps its
+/// own figure.
+pub(crate) const fn weights_the_backend_answered(
+    working: &tenta_serving::plugin::WorkingSetRepr,
+) -> Option<u64> {
+    if working.device_weight_bytes == 0 {
+        return None;
+    }
+    Some(
+        working
+            .device_weight_bytes
+            .saturating_add(working.host_resident_weight_bytes),
+    )
+}
+
+/// **The weights a model holds on its card, as a server of several models places them** (the 3090's two-model check of
+/// 2026-11-18: the several-model road priced NVIDIA's weights from the manifest arena, a 27B 475 MB over and a 0.8B
+/// 268 MB under what it holds, its tied head in no arena): the weights any backend answers it uploads (ABI 57
+/// `device_weight_bytes` above zero; NVIDIA since its pricing word, AMD for every model since 2117c5968), the one figure
+/// the one-model road splits by ([`weights_the_split_reads`]), less the embedding rows the working set keeps in host
+/// memory (the 27B beside the 0.8B priced its 715 MB embedding on the card while its load kept it in host memory, the
+/// card's gap -799 MB and `P` 132 MB, too small to seat either model); the manifest's resident arena where a backend
+/// answers zero.
+pub(crate) fn weights_held_on_card(
+    artifact: &crate::plugin_session::PreparedModel,
+    working: &tenta_serving::plugin::WorkingSetRepr,
+) -> u64 {
+    weights_on_card_beside(artifact.resident_weight_bytes(), working)
+}
+
+/// [`weights_held_on_card`] over the manifest's resident arena `resident`: the backend's answer
+/// ([`weights_the_backend_answered`]) less the host-resident part, else `resident`. The speech road's fit reads it too.
+pub(crate) const fn weights_on_card_beside(
+    resident: u64,
+    working: &tenta_serving::plugin::WorkingSetRepr,
+) -> u64 {
+    match weights_the_backend_answered(working) {
+        Some(weights) => weights.saturating_sub(working.host_resident_weight_bytes),
+        None => resident,
+    }
+}
+
+/// **Whether the executor's logits allocation (the composition's ABI output buffer) is the card's memory** (AMD's H5 of
+/// 2026-11-16): AMD allocates it in host memory, charged under `--ram`; every other backend's is taken off `P`.
+pub(crate) const fn executor_output_on_card(backend: Backend) -> bool {
+    !matches!(backend, Backend::Amd)
+}
+
+/// **Whether a group 30 export stages its whole image in host memory beside the tier's copy** (TF-P02-125's staging
+/// charge): AMD reads windows straight from the card through its SDMA staging banks since e8e275151 and stages none (its
+/// banks are host memory it answers in `host_held_bytes`); every other backend stages the image it exports.
+pub(crate) const fn stages_transfer_images(backend: Backend) -> bool {
+    !matches!(backend, Backend::Amd)
+}
+
+/// **Whether host card `card` of `backend` shares the host's memory, by one rule** (the load stage's row,
+/// [`target_load_stage_bytes`], and the NVIDIA drafter's granule, [`DrafterTarget::unified`]): on NVIDIA the driver's
+/// `integrated` attribute of the card's ordinal ([`nvidia_driver_ordinal`]), else the architecture's
+/// `Target::shares_host_memory`, else discrete, so a card nothing could be read of is priced as a discrete card (over
+/// what an integrated card takes, never under) and never refused a start. Read before any reading of the card's memory,
+/// so the start's order does not change. A query that fails, or that disagrees with the architecture, is said on stderr
+/// once a card. `false` on every other backend.
+pub(crate) fn card_shares_host_memory(backend: Backend, card: u64) -> bool {
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            let asked = || -> Result<(std::sync::Arc<tenta_backend_nvidia::driver::Driver>, u32), String> {
+                let ordinal = nvidia_driver_ordinal(card)
+                    .ok_or_else(|| format!("card {card} has no driver ordinal"))?;
+                let driver = tenta_backend_nvidia::driver::Driver::load()
+                    .map_err(|error| error.to_string())?;
+                Ok((driver, ordinal))
+            };
+            let capability = asked().and_then(|(driver, ordinal)| {
+                driver
+                    .compute_capability(ordinal)
+                    .map_err(|error| error.to_string())
+            });
+            let by_architecture = capability.as_ref().ok().map(|capability| {
+                tenta_backend_nvidia::kernel::Target::of_capability(*capability)
+                    .is_some_and(tenta_backend_nvidia::kernel::Target::shares_host_memory)
+            });
+            let integrated = asked().and_then(|(driver, ordinal)| {
+                driver
+                    .integrated(ordinal)
+                    .map_err(|error| error.to_string())
+            });
+            let unified = memory_shared_by(integrated.as_ref().ok().copied(), by_architecture);
+            if capability.is_err() || integrated.is_err() || by_architecture != Some(unified) {
+                static SAID: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+                    std::sync::Mutex::new(std::collections::BTreeSet::new());
+                if SAID.lock().is_ok_and(|mut said| said.insert(card)) {
+                    let ordinal = nvidia_driver_ordinal(card)
+                        .map_or_else(|| "none".to_owned(), |ordinal| ordinal.to_string());
+                    let architecture = match &capability {
+                        Ok((major, minor)) => format!("sm_{major}{minor} {by_architecture:?}"),
+                        Err(error) => format!("unread, {error}"),
+                    };
+                    let attribute = match &integrated {
+                        Ok(answer) => answer.to_string(),
+                        Err(error) => format!("error, {error}"),
+                    };
+                    eprintln!(
+                        "tenta card_memory: card={card} ordinal={ordinal} taken as {} (driver integrated: {attribute}; \
+                         architecture: {architecture})",
+                        if unified { "unified" } else { "discrete" },
+                    );
+                }
+            }
+            unified
+        }
+        _ => {
+            let _ = card;
+            false
+        }
+    }
+}
+
+/// [`card_shares_host_memory`]'s rule over what was read: the driver's `integrated` attribute where it was read, else the
+/// architecture's answer, else discrete.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+const fn memory_shared_by(integrated: Option<bool>, by_architecture: Option<bool>) -> bool {
+    match (integrated, by_architecture) {
+        (Some(integrated), _) => integrated,
+        (None, Some(by_architecture)) => by_architecture,
+        (None, None) => false,
+    }
+}
+
+/// **What a target model's load holds past its steady charge from its first chunk to the end of its seal**, `(card,
+/// host)` bytes for a model whose manifest's resident arena is `resident` bytes: a backend that stages group 13's chunks
+/// in an arena of that whole length and builds its weights from it at the seal holds both together until the seal ends
+/// (NVIDIA, by Spark's reading of 2026-11-19 on the GB10: about 38 GB against 19.4 GB of weights for the 27B Q4_K_M); on
+/// a card that shares the host's memory the arena is the card's memory, on a discrete card host memory. **A row a
+/// backend, each stated by its own session from its code**: `(0, 0)` for AMD, the Apple GPU and the CPU until theirs
+/// answer. The host holds the instant to the device's room before the load
+/// ([`crate::memory_ceiling::LoadPeak`]). **Whether the card's memory is the host's** is, for this row, the driver's
+/// `integrated` attribute where it is read (the backend keys its arena's side on it; the ceiling's own unified flag
+/// stays on the architecture, [`discrete_by_architecture`]), asked of the card the load begins on at the driver's
+/// ordinal for it ([`nvidia_driver_ordinal`]); the architecture's `Target::shares_host_memory` where the attribute
+/// cannot be read; and **discrete where neither can** (a stage in host memory is printed and never refused, so a card
+/// nothing could be read of is never refused a start: the review of 95572f781, the first reading's size heuristic
+/// calls a 24 GB card on a host of 48 GB or less unified). The first version asked the attribute with the host's own
+/// card number, which on NVIDIA is the ordinal plus one: on the GB10 (card 1, ordinal 0) the query failed as an
+/// invalid device, the failure was read as "discrete", and its five starts of 2026-11-19 ran the discrete row. **A
+/// query that fails, or that disagrees with the architecture, is said on stderr once a card, with the card and the
+/// ordinal asked, never mapped silently to an answer.**
+pub(crate) fn target_load_stage_bytes(backend: Backend, resident: u64, card: u64) -> (u64, u64) {
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            let unified = card_shares_host_memory(backend, card);
+            if unified {
+                (resident, 0)
+            } else {
+                (0, resident)
+            }
+        }
+        _ => {
+            let _ = (resident, card);
+            (0, 0)
+        }
+    }
+}
+
+/// **The NVIDIA driver's ordinal of the host's card number `card`**: the backend lists its cards by a physical id that
+/// is the CUDA ordinal plus one (`plugin::executor::physical_of`, private to the backend), and the host's card numbers
+/// are those ids; `None` for a card numbered zero, which that backend never lists. A driver call asked the host's
+/// number asks the next card, or an invalid device on the last.
+#[cfg_attr(
+    not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) fn nvidia_driver_ordinal(card: u64) -> Option<u32> {
+    card.checked_sub(1)
+        .and_then(|ordinal| u32::try_from(ordinal).ok())
+}
+
+/// **What a vision tower's load holds past its steady charge until its seal ends**, `(card, host)` bytes for a tower
+/// whose weights span is `span` bytes: AMD's tower stages the whole BF16 span in a host vector from its first chunk and
+/// converts every plane into a second source of about the span at the seal while the staged copy still lives (AMD's
+/// reading of 2026-11-19, `VisionCut::new` and `source_of`), so its host peak is twice the span, in no placement
+/// report; `(0, 0)` for every other backend until its session says otherwise. To go with AMD's own slice that
+/// converts plane by plane as chunks land.
+pub(crate) const fn tower_load_stage_bytes(backend: Backend, span: u64) -> (u64, u64) {
+    match backend {
+        Backend::Amd => (0, span.saturating_mul(2)),
+        _ => (0, 0),
+    }
+}
+
+/// **What a pinned drafter's load holds past its steady charge until it attaches**, `(card, host)` bytes: the NVIDIA
+/// DFlash drafter's sealed image (`tenta_backend_nvidia::engine::dflash_sealed_image_bytes`), read out of its arena at
+/// the seal and given back once the attach wrote it to the card, so for the target's whole load and at the attach it
+/// stands beside everything the drafter holds; on a card that shares the host's memory it is the card's memory, on a
+/// discrete card host memory. Zero for every other backend and drafter (AMD's split DSpine states its own peak,
+/// [`drafter_split_device_bytes`]).
+pub(crate) fn drafter_load_peak_bytes(backend: Backend, drafter: &DrafterSizing<'_>) -> (u64, u64) {
+    match (backend, drafter) {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
+            let image = tenta_backend_nvidia::engine::dflash_sealed_image_bytes(shape);
+            if nvidia_unified() {
+                (image, 0)
+            } else {
+                (0, image)
+            }
+        }
+        _ => {
+            let _ = drafter;
+            (0, 0)
+        }
+    }
+}
+
+/// **What a vision tower will hold, planned before it is loaded** (TF-P02-136, ADR-0065 §7): what
+/// every placement reading of the server counts as held beside the text model, so the slot count
+/// and the pool leave the tower its room. Bytes on the device whatever the seats, a seat's bytes on
+/// the device, bytes in the (pinned) host tier whatever the seats, and a seat's bytes there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TowerSizing {
+    pub(crate) device_fixed: u64,
+    pub(crate) device_per_seat: u64,
+    pub(crate) host_fixed: u64,
+    pub(crate) host_per_seat: u64,
+    /// Rows of the one pool the tower's seats draw their image rows from (the encoder cache of
+    /// vLLM: one budget, none a seat); zero where the backend still keeps a region a seat.
+    pub(crate) pool_rows: u64,
+}
+
+impl TowerSizing {
+    /// `(device, host)` bytes the tower holds with `seats` seats.
+    pub(crate) const fn at(self, seats: u64) -> (u64, u64) {
+        (
+            self.device_fixed
+                .saturating_add(self.device_per_seat.saturating_mul(seats)),
+            self.host_fixed
+                .saturating_add(self.host_per_seat.saturating_mul(seats)),
+        )
+    }
+}
+
+/// **How the host asks `backend` for a vision tower's working set before the load** (TF-P02-136): the NVIDIA backend
+/// tells a tower's shape from a decoder's and answers its tiled window buffers through group 18's `working_set_bytes`
+/// (`placement::vision_working_bytes`); the CPU and AMD price a tower from its manifest through group 24's
+/// `plan_working_set_bytes` beside the manifest and its resident metadata (ABI 57 and 58: the CPU the one pool of image
+/// rows and the one working window its begin reserves, AMD its runner and window on the card and its patches and rows in
+/// host memory, `host_held_bytes`, its row pool apart; each the weights its sealed load holds); the Apple GPU answers the
+/// decoder engine's working set for the same shape, not the tower's, so it is not asked and [`tower_sizing`]'s own
+/// estimate stands for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TowerQuestion {
+    /// Group 18 over the tower's shape: the answer is its window buffers.
+    #[cfg_attr(
+        not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    Shape,
+    /// Group 24 beside the tower's manifest and resident metadata: the answer is its whole workspace, the pool among it,
+    /// and the weights it holds.
+    Manifest,
+    /// Not asked: the host's estimate stands.
+    Estimate,
+}
+
+/// [`TowerQuestion`] of `backend`.
+pub(crate) const fn tower_question(backend: Backend) -> TowerQuestion {
+    match backend {
+        Backend::Amd | Backend::Cpu => TowerQuestion::Manifest,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => TowerQuestion::Estimate,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => TowerQuestion::Shape,
+    }
+}
+
+/// **The working set a backend answered for a vision tower's largest window** ([`tower_sizing`]'s `window`): the bytes on
+/// the device (`WorkingSetRepr::bytes`) and the bytes it holds in host memory for it (`host_held_bytes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TowerWindow {
+    pub(crate) device: u64,
+    pub(crate) host: u64,
+}
+
+impl TowerWindow {
+    /// The answer of the pricing word (group 18 or 24) as a window.
+    pub(crate) const fn of(working: &tenta_serving::plugin::WorkingSetRepr) -> Self {
+        Self {
+            device: working.bytes,
+            host: working.host_held_bytes,
+        }
+    }
+}
+
+/// **A vision tower's planned bytes on `backend`** (TF-P02-136), from the vision block and, where
+/// the backend answers it ([`tower_question`]), the backend's own working set for the tower
+/// (`window`, read before the load by `PluginHost::plan_tower`):
+///
+/// - the weights: what the backend answered it holds (the CPU's sealed model charge), else the
+///   manifest's arena (`weights`, the file's BF16 and F32 payloads; the backends' half-precision
+///   copies are no larger);
+/// - the working set of the largest window (`max_rows x merge²` patches): the backend's answer
+///   `window` where there is one, its card bytes and its host bytes (NVIDIA's window buffers; the
+///   CPU's whole workspace, its one pool of two maximal `f32` images among it; AMD's runner and
+///   window on the card, its patches and rows in host memory beside its row pool); otherwise a
+///   conservative estimate of five hidden-wide rows and one feed-forward-wide row of `f32` a patch —
+///   the residual, the normed input, the three of Q/K/V, the MLP's inner row (attention is flash, so
+///   no patch x patch matrix), and nothing in host memory past the pool;
+/// - a seat's region: `max_rows` rows of `projection` values in the text model's activation type
+///   (half on AMD and NVIDIA, `f32` on the CPU).
+///
+/// Where each lives is the backends' own rule: AMD keeps one row pool of two regions in host memory
+/// (`MemoryKind::HostData`) whatever the seats, each seat's region a range of it, and the engine on
+/// the card; the CPU one pool and one window, a seat paying nothing; every other backend one pool
+/// on the device beside one working set.
+pub(crate) fn tower_sizing(
+    backend: Backend,
+    weights: u64,
+    (max_rows, projection, hidden, feed_forward, merge): (u64, u64, u64, u64, u64),
+    window: Option<TowerWindow>,
+) -> TowerSizing {
+    let patches = max_rows.saturating_mul(merge.saturating_mul(merge));
+    let working = window.map_or_else(
+        || {
+            patches
+                .saturating_mul(hidden.saturating_mul(5).saturating_add(feed_forward))
+                .saturating_mul(4)
+        },
+        |window| window.device,
+    );
+    let row_bytes = if matches!(backend, Backend::Cpu) {
+        4
+    } else {
+        2
+    };
+    let region = max_rows
+        .saturating_mul(projection)
+        .saturating_mul(row_bytes);
+    match backend {
+        Backend::Amd => TowerSizing {
+            device_fixed: weights.saturating_add(working),
+            device_per_seat: 0,
+            host_fixed: region
+                .saturating_mul(2)
+                .saturating_add(window.map_or(0, |window| window.host)),
+            host_per_seat: 0,
+            pool_rows: 0,
+        },
+        // The CPU draws its rows from one pool of two maximal images and keeps one window, a seat
+        // paying nothing; its answer is the two together, as its begin reserves them (the estimate
+        // beside the pool where it gave none).
+        Backend::Cpu => TowerSizing {
+            device_fixed: weights.saturating_add(window.map_or_else(
+                || region.saturating_mul(2).saturating_add(working),
+                |window| window.device,
+            )),
+            device_per_seat: 0,
+            host_fixed: 0,
+            host_per_seat: 0,
+            pool_rows: max_rows.saturating_mul(2),
+        },
+        // One pool of two maximal images, shared by every seat, and nothing a seat: a seat's rows
+        // go back when the text prompt has read them, so two images in flight is room enough.
+        #[allow(unreachable_patterns)]
+        _ => {
+            let pool_rows = max_rows.saturating_mul(2);
+            TowerSizing {
+                device_fixed: weights.saturating_add(working).saturating_add(
+                    pool_rows
+                        .saturating_mul(projection)
+                        .saturating_mul(row_bytes),
+                ),
+                device_per_seat: 0,
+                host_fixed: 0,
+                host_per_seat: 0,
+                pool_rows,
+            }
+        }
+    }
+}
+
+/// **Whether the host bytes a pinned drafter holds on `backend` are ordinary process memory**
+/// ([`drafter_host_bytes`]): the NVIDIA backend keeps a discrete card's drafter image in its heap
+/// (an `Arc<Vec<u8>>`, never pinned) and reports no host tier, so the image is held against the
+/// system's reading, not the reported tier.
+pub(crate) const fn drafter_host_is_pageable(backend: Backend) -> bool {
+    match backend {
+        Backend::Amd | Backend::Cpu => false,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => false,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => true,
+    }
+}
+
+/// **One of this binary's backends, registered and hosted in this process** — [`hosted_plugin`]'s
+/// door for the device probe, which may name either.
+pub(crate) fn hosted_backend(
+    backend: Backend,
+    registry: &mut tenta_serving::plugin::AdapterRegistry,
+    retention: tenta_serving::plugin::EventRetentionPolicy,
+    original: &mut tenta_serving::plugin::HostedBackendConstruction,
+) {
+    match backend {
+        Backend::Amd => hosted_plugin(registry, retention, original),
+        Backend::Cpu => tenta_backend_cpu::hosted(registry, retention, original),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => tenta_backend_apple_gpu::hosted(registry, retention, original),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            tenta_backend_nvidia::plugin::hosting::hosted(registry, retention, original)
+        }
+    }
+}
+
+/// **The physical device a backend is asked to open**: the card the environment selected, by the
+/// `gpu_id` its KFD topology reports now, the one device the CPU backend has — the machine — or
+/// the system default Metal device, by the `registryID` it reports now.
+pub(crate) fn device_ordinal(backend: Backend) -> Result<u64, String> {
+    match backend {
+        Backend::Amd => discovered_gpu_id(selected_device()).map(u64::from),
+        Backend::Cpu => Ok(tenta_backend_cpu::executor::CPU_PHYSICAL_DEVICE),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => tenta_backend_apple_gpu::default_physical_device(),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => Ok(tenta_backend_nvidia::attest::PRIMARY_PHYSICAL_DEVICE),
+    }
+}
+
+/// **Whether a backend other than AMD runs a model as a tensor group of its cards** (`--devices .. --span tensor`):
+/// the NVIDIA backend, whose span is a group of 2 or 4 cards and never a span of layers (it refuses `span_model`).
+pub(crate) fn runs_tensor_groups(backend: Backend) -> bool {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend == Backend::Nvidia {
+        return true;
+    }
+    let _ = backend;
+    false
+}
+
+/// **The physical devices `--devices` names**, by index into this machine's cards in PCI order
+/// (ABI 21 group 23): the `gpu_id` each card's KFD topology reports now. Only the AMD backend
+/// spans a model across devices.
+pub(crate) fn device_ordinals(backend: Backend, indexes: &[usize]) -> std::io::Result<Vec<u64>> {
+    // **An NVIDIA group's cards are CUDA ordinals** as the visible devices number them, physical id `ordinal + 1`;
+    // the load begins on the primary card, ordinal zero, so a span begins there.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend == Backend::Nvidia {
+        if indexes.first() != Some(&0) {
+            return Err(std::io::Error::other(
+                "--devices begins with the card a model is loaded on, CUDA ordinal 0 (the first of \
+                 CUDA_VISIBLE_DEVICES); write it first",
+            ));
+        }
+        return Ok(indexes.iter().map(|index| *index as u64 + 1).collect());
+    }
+    if backend != Backend::Amd {
+        return Err(std::io::Error::other(
+            "--devices names AMD cards; this backend runs on one device",
+        ));
+    }
+    // **A span begins on the card it lists first**: `select_card` made it the card the backend
+    // begins every load on (ADR-0034 D-4), and a span's first stage is its loading card.
+    indexes
+        .iter()
+        .map(|index| {
+            let device = present_card(*index).map_err(std::io::Error::other)?;
+            discovered_gpu_id(device)
+                .map(u64::from)
+                .map_err(std::io::Error::other)
+        })
+        .collect()
+}
+
+/// **The GPU target each card `--devices` names reports**, read off its KFD topology node
+/// (`gfx_target_version`, major·10000 + minor·100 + stepping, spelt `gfx<major><minor><stepping
+/// in hex>`: 120001 is `gfx1201`), for the span's plan (ADR-0049 slice S24-11), which refuses mixed
+/// targets. Only the AMD backend spans a model across devices.
+pub(crate) fn device_targets(backend: Backend, indexes: &[usize]) -> std::io::Result<Vec<String>> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend == Backend::Nvidia {
+        return indexes
+            .iter()
+            .map(|index| {
+                let ordinal = u32::try_from(*index)
+                    .map_err(|_| std::io::Error::other("--devices names a card past u32"))?;
+                tenta_backend_nvidia::attest::card_target(ordinal)
+            })
+            .collect();
+    }
+    if backend != Backend::Amd {
+        return Err(std::io::Error::other(
+            "--devices names AMD cards; this backend runs on one device",
+        ));
+    }
+    indexes
+        .iter()
+        .map(|index| {
+            let device = present_card(*index).map_err(std::io::Error::other)?;
+            tenta_backend_amd::discovery::probe(device)
+                .map(|profile| gfx_target_name(profile.gfx_target_version))
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        })
+        .collect()
+}
+
+/// `gfx_target_version` as the target's name: `gfx<major><minor><stepping in hex>`.
+fn gfx_target_name(version: u32) -> String {
+    format!(
+        "gfx{}{}{:x}",
+        version / 10_000,
+        version / 100 % 100,
+        version % 100
+    )
+}
+
+/// The attested primary device, for a measurement that must name the silicon it ran on.
+///
+/// **The chosen backend's own attestation** (TF-P02-077 slice S1): the KFD card for AMD, the system
+/// default Metal device for Apple, or the actual opened host CPU adapter and kernel for CPU.
+pub(crate) fn attested_primary_device(
+    backend: Backend,
+) -> std::io::Result<tenta_serving::DeviceAttestation> {
+    match backend {
+        Backend::Amd => tenta_backend_amd::attest::attested_primary_device(),
+        Backend::Cpu => tenta_backend_cpu::attest::attested_primary_device(),
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => tenta_backend_apple_gpu::attest::attested_primary_device(),
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::attest::attested_primary_device(),
+    }
+}
+
+/// **The attestation of a replica loaded on card `ordinal`** (ADR-0061 prerequisite P1): the AMD
+/// card that `gpu_id` names is resolved once, here, and every call of the answer reads that card's
+/// own context and holds its `gpu_id` to `ordinal`. Only the AMD backend serves replicas, so every
+/// other backend refuses.
+pub(crate) fn attested_device_on(
+    backend: Backend,
+    ordinal: u64,
+) -> std::io::Result<Box<dyn Fn() -> std::io::Result<tenta_serving::DeviceAttestation>>> {
+    match backend {
+        Backend::Amd => {
+            let card = tenta_backend_amd::attest::card_of(ordinal)?;
+            Ok(Box::new(move || {
+                tenta_backend_amd::attest::attested_card(card, ordinal)
+            }))
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            tenta_backend_nvidia::attest::attested_card(ordinal)?;
+            Ok(Box::new(move || {
+                tenta_backend_nvidia::attest::attested_card(ordinal)
+            }))
+        }
+        _ => Err(std::io::Error::other(
+            "a replica's card is attested by the AMD backend alone",
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probes that change what the engine computes, and the gate over them.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The precision this process computes in (TF-P02-095 S21).
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The key and value cache encodings this board can compute.
+// ---------------------------------------------------------------------------
+
+/// The key and value encodings the plan declares, or the refusal.
+///
+/// The Metal cache holds fp16 keys beside fp16 values or fp8-e4m3 beside fp8-e4m3 (TF-P02-077
+/// slice S1), and no other pair — any other pair declared for a Metal run is refused by name,
+/// never quietly ignored.
+pub(crate) fn declared_cache_pair(
+    backend: Backend,
+) -> std::io::Result<(&'static str, &'static str)> {
+    // **The plan names the pair** (ABI 22): its FP8 cache is the catalogue's `fp8-e4m3/fp8-e4m3`.
+    let declared = match crate::precision::startup().map(|startup| startup.resolved.kv_cache.0) {
+        Some(crate::precision::KvCache::Fp8) => ("fp8-e4m3", "fp8-e4m3"),
+        _ => ("fp16", "fp16"),
+    };
+    match backend {
+        Backend::Amd => Ok(declared),
+        Backend::Cpu => match declared {
+            ("fp16", "fp16") => Ok(declared),
+            (keys, values) => Err(std::io::Error::other(format!(
+                "the cpu backend's cache holds FP16/FP16; the environment declares {keys}/{values}"
+            ))),
+        },
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => match declared {
+            ("fp16", "fp16")
+            | ("fp8-e4m3", "fp8-e4m3")
+            | ("int4", "fp16")
+            | ("int4", "fp8-e4m3") => Ok(declared),
+            (keys, values) => Err(std::io::Error::other(format!(
+                "the apple-gpu backend's cache holds fp16/fp16, fp8-e4m3/fp8-e4m3, int4/fp16 or \
+                 int4/fp8-e4m3 and no other pair; the environment declares {keys}/{values}"
+            ))),
+        },
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => match declared {
+            ("fp16", "fp16") | ("fp8-e4m3", "fp8-e4m3") => Ok(declared),
+            (keys, values) => Err(std::io::Error::other(format!(
+                "the nvidia backend's cache holds fp16/fp16 or fp8-e4m3/fp8-e4m3 (a dense model) and no other pair; the environment declares {keys}/{values}"
+            ))),
+        },
+    }
+}
+
+/// **The declared pair, as the two explicit tags a pool block's cost is asked for in** (ABI 14,
+/// ADR-0039): the catalogue's names are the numeric registry's, and the tags are the ABI's.
+///
+/// A name this map does not know is refused rather than asked as some other encoding: the backend
+/// would size a pool block the run is not going to cut.
+pub(crate) fn declared_cache_encodings(backend: Backend) -> std::io::Result<(u32, u32)> {
+    let (keys, values) = declared_cache_pair(backend)?;
+    Ok((encoding_tag(keys)?, encoding_tag(values)?))
+}
+
+/// One catalogue name as the ABI's tag, or the refusal.
+fn encoding_tag(name: &str) -> std::io::Result<u32> {
+    use tenta_serving::plugin::KvBlockBytesRepr as Kv;
+    match name {
+        "fp16" => Ok(Kv::ENCODING_FP16),
+        "int4" => Ok(Kv::ENCODING_INT4),
+        "fp8-e4m3" => Ok(Kv::ENCODING_FP8_E4M3),
+        other => Err(std::io::Error::other(format!(
+            "the cache encoding `{other}` has no tag in the placement ABI"
+        ))),
+    }
+}
+
+/// Every encoding pair the catalogue names, and whether this board runs it.
+#[cfg(test)]
+pub(crate) fn cache_catalogue() -> &'static [tenta_backend_amd::kernels::catalogue::CatalogueEntry]
+{
+    &tenta_backend_amd::kernels::catalogue::CATALOGUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Backend, MixedRoundsDeclaration, MixedScope, decide_mixed_rounds, mixed_rounds_declared,
+        nvidia_mixed_proven, weights_the_backend_answered,
+    };
+    use tenta_serving::concurrent::MixedRounds;
+
+    /// **A backend's answer of the weights it uploads replaces the host's figure** (ABI 57): zero is the manifest's arena
+    /// (no answer, the host's own figure stands), a figure above zero is taken with the host-resident part added back.
+    ///
+    /// **Mutation.** Take a zero answer, or drop the host-resident part: this fails.
+    #[test]
+    fn a_backends_device_weights_replace_the_hosts_figure() {
+        let working = tenta_serving::plugin::WorkingSetRepr {
+            struct_size: std::mem::size_of::<tenta_serving::plugin::WorkingSetRepr>(),
+            allocations: 1,
+            bytes: 4096,
+            budgeted: 4096,
+            host_resident_weight_bytes: 24,
+            ..tenta_serving::plugin::WorkingSetRepr::UNWRITTEN
+        };
+        assert_eq!(weights_the_backend_answered(&working), None);
+        let answered = tenta_serving::plugin::WorkingSetRepr {
+            device_weight_bytes: 1000,
+            ..working
+        };
+        assert_eq!(weights_the_backend_answered(&answered), Some(1024));
+    }
+
+    /// **A server of several models places any backend's answered weights** (AMD answers `device_weight_bytes` for every
+    /// model since 2117c5968, NVIDIA since its pricing word): no backend is singled out, an answer above zero is the weights
+    /// on the card (the host-resident part off), and zero keeps the manifest's resident arena.
+    ///
+    /// **Mutation.** Read the answer for one backend alone again, or keep the host-resident part on the card: a row moves.
+    #[test]
+    fn several_models_place_any_backends_answered_weights() {
+        let working = tenta_serving::plugin::WorkingSetRepr {
+            struct_size: std::mem::size_of::<tenta_serving::plugin::WorkingSetRepr>(),
+            allocations: 1,
+            bytes: 4096,
+            budgeted: 4096,
+            host_resident_weight_bytes: 24,
+            ..tenta_serving::plugin::WorkingSetRepr::UNWRITTEN
+        };
+        assert_eq!(super::weights_on_card_beside(5000, &working), 5000);
+        let answered = tenta_serving::plugin::WorkingSetRepr {
+            device_weight_bytes: 1000,
+            ..working
+        };
+        assert_eq!(super::weights_on_card_beside(5000, &answered), 1000);
+    }
+
+    /// **A unified device's ceiling is a share of the host memory the server started with**: a
+    /// host reading that fell after the start (the server's own drafter source, read before the
+    /// device's first reading) does not lower it; without a start reading the reading now holds, and
+    /// the device's own free figure bounds both.
+    #[test]
+    fn a_unified_devices_base_is_the_host_memory_at_the_servers_start() {
+        const GB: u64 = 1_000_000_000;
+        // the M4 of 2026-11-13: 11.29 GB at the start, 9.16 GB once the drafter's 1.97 GB were read
+        assert_eq!(
+            super::unified_share_base(12_713_115_648, Some(11_285_069_824), || Some(9_158_098_944)),
+            11_285_069_824
+        );
+        assert_eq!(
+            super::unified_share_base(12 * GB, None, || Some(9 * GB)),
+            9 * GB
+        );
+        assert_eq!(
+            super::unified_share_base(8 * GB, Some(11 * GB), || None),
+            8 * GB
+        );
+        assert_eq!(super::unified_share_base(8 * GB, None, || None), 8 * GB);
+    }
+
+    /// **The host admits OLMoE on AMD alone and refuses it by name on every other backend**
+    /// (ADR-0066 amendment of 2026-11-05, Q3), before anything is produced; every other identity
+    /// is admitted on every backend as before.
+    #[test]
+    fn the_routed_profile_is_admitted_on_amd_and_refused_by_name_elsewhere() {
+        use tenta_serving::FrozenModelProfile;
+        use tenta_serving::moe_artifact::{RoutedEngine, routed_admission};
+        let olmoe = FrozenModelProfile::Olmoe1b7bQ4Km;
+        assert_eq!(super::routed_engine(Backend::Amd), RoutedEngine::Declared);
+        assert_eq!(
+            routed_admission(olmoe, super::routed_engine(Backend::Amd)),
+            Ok(true)
+        );
+        #[cfg_attr(
+            not(any(
+                all(feature = "nvidia", any(target_os = "linux", target_os = "windows")),
+                all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64")
+            )),
+            expect(unused_mut)
+        )]
+        let mut others = vec![(Backend::Cpu, "cpu")];
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        others.push((Backend::Nvidia, "nvidia"));
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        others.push((Backend::AppleGpu, "apple-gpu"));
+        for (backend, name) in others {
+            let engine = super::routed_engine(backend);
+            assert_eq!(engine, RoutedEngine::Absent { backend: name });
+            let refusal = routed_admission(olmoe, engine).expect_err("refused at the host");
+            let text = refusal.to_string();
+            assert!(text.contains(&format!("the {name} backend")), "{text}");
+            assert!(text.contains("routed-experts"), "{text}");
+            for profile in FrozenModelProfile::ALL {
+                if profile != olmoe {
+                    assert_eq!(routed_admission(profile, engine), Ok(false), "{profile:?}");
+                }
+            }
+        }
+    }
+
+    /// **A row of a table keyed by target is its architecture's on its own system alone** (`target_row`, the lookup of
+    /// `INTEGER_DECODE_BY_TARGET`): the GB10's figures turn on Linux `aarch64` and say nothing of an Apple CPU, which
+    /// runs the same kernel set on other cores.
+    ///
+    /// **Mutations caught (2026-11-26):** the system not compared; the architecture not compared; a row's `on` not read.
+    #[test]
+    fn a_target_row_is_its_architectures_on_its_own_system() {
+        use super::target_row;
+        let table = [
+            ("aarch64", "linux", true),
+            ("aarch64", "macos", false),
+            ("x86_64", "linux", false),
+        ];
+        assert!(target_row(&table, "aarch64", "linux"));
+        assert!(!target_row(&table, "aarch64", "macos"));
+        assert!(!target_row(&table, "aarch64", "windows"), "no row");
+        assert!(!target_row(&table, "x86_64", "linux"));
+        assert!(!target_row(&table, "riscv64", "linux"), "no row");
+        let apple = [("aarch64", "macos", true)];
+        assert!(!target_row(&apple, "aarch64", "linux"));
+        assert!(!target_row(&apple, "x86_64", "macos"));
+        assert!(target_row(&apple, "aarch64", "macos"));
+    }
+
+    /// **A shape whose seats rewind takes the stores below its device on AMD's routed engine and on the dense engines
+    /// of AMD, the Apple GPU, the CPU and NVIDIA** (ADR-0069 amendment of 2026-11-25): AMD's mixed engine's routed
+    /// schedule, not a shape with no routed block there; AMD's dense engine; the Apple GPU's, the CPU's and NVIDIA's
+    /// dense engines, not their mixed schedule's engines. NVIDIA's dense engine takes the host store alone: the disk
+    /// store is every listed engine's but its.
+    ///
+    /// **Mutations (run).** `Backend::Amd if mixed => true`: the unrouted shape on the mixed engine is offered a store
+    /// and this fails. `Backend::Amd => false`: the dense engine is offered no store. `Backend::Cpu => true`: the
+    /// CPU's encoders are offered one; `=> false`: its dense decoder is offered none.
+    /// On the Apple GPU, `Backend::AppleGpu => false`: its dense engine is offered nothing; `=> true`: its mixed
+    /// schedule's engines are offered a store. On NVIDIA (built with its feature), `Backend::Nvidia => false`: its
+    /// dense engine is offered nothing; `=> true`: its encoders are offered a store; the disk arm `Backend::Nvidia =>
+    /// true` (or the arm deleted): its dense engine is planned a disk tier it opens none of.
+    #[test]
+    fn seats_that_rewind_take_stores_on_amds_routed_engine_and_the_dense_engines() {
+        let mut routed = super::drafter_sizing_tests::qwen38_27b();
+        routed.recurrence_present = 0;
+        routed.moe.moe_present = 1;
+        let mut unrouted = routed;
+        unrouted.moe.moe_present = 0;
+        assert!(super::rewinding_seats_take_stores(
+            Backend::Amd,
+            true,
+            &routed
+        ));
+        assert!(
+            !super::rewinding_seats_take_stores(Backend::Amd, true, &unrouted),
+            "an encoder or an unrouted decoder on the mixed engine"
+        );
+        for shape in [&routed, &unrouted] {
+            assert!(
+                super::rewinding_seats_take_stores(Backend::Amd, false, shape),
+                "the dense engine cuts the host store and the disk tier below it"
+            );
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        for shape in [&routed, &unrouted] {
+            assert!(
+                super::rewinding_seats_take_stores(Backend::AppleGpu, false, shape),
+                "the Apple GPU's dense engine takes the stores"
+            );
+            assert!(
+                !super::rewinding_seats_take_stores(Backend::AppleGpu, true, shape),
+                "the Apple GPU's encoder and hybrid engines take none for a shape whose seats rewind"
+            );
+        }
+        for shape in [&routed, &unrouted] {
+            assert!(
+                super::rewinding_seats_take_stores(Backend::Cpu, false, shape),
+                "the CPU's dense decoder takes the disk store"
+            );
+            assert!(
+                !super::rewinding_seats_take_stores(Backend::Cpu, true, shape),
+                "the CPU's encoders hold no pool"
+            );
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        for shape in [&routed, &unrouted] {
+            assert!(
+                super::rewinding_seats_take_stores(Backend::Nvidia, false, shape),
+                "NVIDIA's dense engine takes the host store"
+            );
+            assert!(
+                !super::rewinding_seats_take_stores(Backend::Nvidia, true, shape),
+                "NVIDIA's encoders hold no pool that streams"
+            );
+            for mixed in [false, true] {
+                assert!(
+                    !super::rewinding_seats_take_the_disk_store(
+                        Backend::Nvidia,
+                        mixed,
+                        shape,
+                        false
+                    ),
+                    "NVIDIA's dense engine opens no disk tier below a host store (mixed={mixed})"
+                );
+            }
+            assert!(
+                super::rewinding_seats_take_the_disk_store(Backend::Nvidia, false, shape, true),
+                "NVIDIA's dense engine opens the tier as its one-depth store where the card's memory is the host's"
+            );
+            assert!(
+                !super::rewinding_seats_take_the_disk_store(Backend::Nvidia, true, shape, true),
+                "NVIDIA's encoders hold no pool, on one memory either"
+            );
+        }
+        // NVIDIA's arms are held here too, for a build without its feature (the gate's): the table's words themselves
+        // (this test's own literals are escaped, so they are no match)
+        let table: String = include_str!("backend.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            table.contains(
+                "Backend::AppleGpu => !mixed, #[cfg(all(feature = \"nvidia\", any(target_os = \"linux\", target_os \
+                 = \"windows\")))] Backend::Nvidia => !mixed, } }"
+            ),
+            "NVIDIA's dense engine is not listed for the host store"
+        );
+        assert!(
+            table.contains(
+                "let only_as_its_one_depth_store = match backend { #[cfg(all(feature = \"nvidia\", any(target_os = \
+                 \"linux\", target_os = \"windows\")))] Backend::Nvidia => true, _ => false, }; \
+                 rewinding_seats_take_stores(backend, mixed, shape) && (one_memory || !only_as_its_one_depth_store) }"
+            ),
+            "NVIDIA's dense engine is planned a disk store on a discrete card, where it opens none"
+        );
+        // the disk store is every other listed engine's
+        for (backend, mixed, shape) in [
+            (Backend::Amd, true, &routed),
+            (Backend::Amd, true, &unrouted),
+            (Backend::Amd, false, &unrouted),
+            (Backend::Cpu, false, &unrouted),
+            (Backend::Cpu, true, &unrouted),
+        ] {
+            for one_memory in [false, true] {
+                assert_eq!(
+                    super::rewinding_seats_take_the_disk_store(backend, mixed, shape, one_memory),
+                    super::rewinding_seats_take_stores(backend, mixed, shape),
+                    "{backend:?} mixed={mixed} one_memory={one_memory}"
+                );
+            }
+        }
+    }
+
+    const OUTSIDE: MixedScope = MixedScope {
+        compute_capability: None,
+        kv_cache: "f16",
+        cards: 0,
+        drafter: false,
+        tower: false,
+        pass_rows: 256,
+    };
+
+    const PROVEN: MixedScope = MixedScope {
+        compute_capability: Some((8, 6)),
+        kv_cache: "f16",
+        cards: 1,
+        drafter: false,
+        tower: false,
+        pass_rows: 1024,
+    };
+
+    /// **The NVIDIA hybrid mixed-round proof covers the entries of `NVIDIA_MIXED_PROVEN` and every other scope is unproven by
+    /// name**: a 3090 with an f16 or fp8 cache, one card, no drafter, with or without its tower, and a 4090 (Ada) with either cache, one card, no tower; a tensor group, a drafter, a tower
+    /// on another architecture, a Hopper or GB10 capability and an unreadable capability each answer a
+    /// reason, never `Ok`.
+    #[test]
+    fn the_nvidia_hybrid_proof_scope_is_one_card_on_sm_86() {
+        assert_eq!(nvidia_mixed_proven(PROVEN), Ok(()));
+        for proven in [
+            MixedScope {
+                kv_cache: "fp8",
+                ..PROVEN
+            },
+            MixedScope { cards: 2, ..PROVEN },
+            // an RTX 4090, f16 and E4M3 caches, one card, no tower
+            MixedScope {
+                compute_capability: Some((8, 9)),
+                ..PROVEN
+            },
+            MixedScope {
+                compute_capability: Some((8, 9)),
+                kv_cache: "fp8",
+                ..PROVEN
+            },
+        ] {
+            assert_eq!(nvidia_mixed_proven(proven), Ok(()));
+        }
+        assert_eq!(
+            nvidia_mixed_proven(MixedScope {
+                tower: true,
+                ..PROVEN
+            }),
+            Ok(())
+        );
+        for (name, scope) in [
+            ("tensor group", MixedScope { cards: 4, ..PROVEN }),
+            (
+                "tower on Ada",
+                MixedScope {
+                    tower: true,
+                    compute_capability: Some((8, 9)),
+                    ..PROVEN
+                },
+            ),
+            (
+                "drafter",
+                MixedScope {
+                    drafter: true,
+                    ..PROVEN
+                },
+            ),
+            (
+                "Hopper",
+                MixedScope {
+                    compute_capability: Some((9, 0)),
+                    ..PROVEN
+                },
+            ),
+            (
+                "GB10",
+                MixedScope {
+                    compute_capability: Some((12, 1)),
+                    ..PROVEN
+                },
+            ),
+            (
+                "A100",
+                MixedScope {
+                    compute_capability: Some((8, 0)),
+                    ..PROVEN
+                },
+            ),
+            (
+                "unreadable",
+                MixedScope {
+                    compute_capability: None,
+                    ..PROVEN
+                },
+            ),
+            (
+                "fp8 cache on Hopper",
+                MixedScope {
+                    kv_cache: "fp8",
+                    compute_capability: Some((9, 0)),
+                    ..PROVEN
+                },
+            ),
+            ("a group of four", MixedScope { cards: 4, ..PROVEN }),
+            (
+                "an unreadable composition",
+                MixedScope { cards: 0, ..PROVEN },
+            ),
+        ] {
+            let outside = nvidia_mixed_proven(scope);
+            assert!(outside.is_err(), "{name} is outside the proven scope");
+            let (mixed, line) = decide_mixed_rounds(
+                MixedRoundsDeclaration::Unproven {
+                    pending: outside.err().unwrap_or(""),
+                },
+                true,
+            );
+            assert_eq!(mixed, None, "{name}: {line}");
+            assert!(
+                line.starts_with("mixed_rounds=off reason=\"not proven bit for bit yet"),
+                "{line}"
+            );
+        }
+    }
+
+    /// **Mixed rounds are off unless a backend is proven** (TF-P02-128): AMD refuses, the CPU is
+    /// unproven and stays off; a lossy decode head refuses even a declared backend.
+    ///
+    /// **Mutation.** Let an unproven declaration mix: the CPU mixes and this fails.
+    #[test]
+    fn mixed_rounds_are_off_unless_declared_and_never_through_a_refusal() {
+        for rewinds in [false, true] {
+            assert!(matches!(
+                mixed_rounds_declared(Backend::Cpu, rewinds, OUTSIDE),
+                MixedRoundsDeclaration::Unproven { .. }
+            ));
+        }
+        for backend in [Backend::Amd] {
+            for rewinds in [false, true] {
+                let declared = mixed_rounds_declared(backend, rewinds, OUTSIDE);
+                assert!(matches!(declared, MixedRoundsDeclaration::Refused(_)));
+                let (mixed, line) = decide_mixed_rounds(declared, true);
+                assert_eq!(mixed, None, "{line}");
+                assert!(line.starts_with("mixed_rounds=off reason="), "{line}");
+            }
+        }
+        let proven = MixedRoundsDeclaration::Declared(MixedRounds { pass_rows: 512 });
+        let unproven = MixedRoundsDeclaration::Unproven { pending: "a proof" };
+        assert_eq!(
+            decide_mixed_rounds(proven, true).0,
+            Some(MixedRounds { pass_rows: 512 })
+        );
+        assert_eq!(decide_mixed_rounds(proven, false).0, None);
+        assert_eq!(decide_mixed_rounds(unproven, true).0, None);
+        assert_eq!(decide_mixed_rounds(unproven, false).0, None);
+    }
+
+    /// **This binary names its backend crate in one file, and this is that file.**
+    ///
+    /// `ADR-0005` §4a as the PM corrected it on 2026-08-25: a measured number enters the gate matrix
+    /// when its label is stamped by the serving entry over an attested device **and** when no file
+    /// of the binary outside the adapter names a `tenta_backend_*` element. The second half was
+    /// false — thirty-eight lines of code across four files — and this rule is what keeps it true
+    /// now that it is not.
+    ///
+    /// **A source census, and here that is the right instrument rather than the usual mistake.**
+    /// This tree has been bitten repeatedly by censuses standing in for behaviour: a needle says a
+    /// line is written, never that it does anything, and `INVENTORY.md` §5.1 counts forty recorded
+    /// occasions where that let a defect back in. The invariant here is not a behaviour. It *is* a
+    /// property of the source text — which files may name a crate — so text is what it reads, and
+    /// there is nothing it could be standing in for.
+    ///
+    /// **Comments are stripped**, because prose about the backend is not a dependency on it. Four
+    /// doc comments in `main.rs`, `serve.rs` and `qwen.rs` name the crate while telling the history
+    /// of a road that no longer runs through them, and deleting that history to satisfy a grep
+    /// would be the wrong trade.
+    ///
+    /// **And since TF-P02-068 phase C, slice S4, the binary takes no placement from its backend.**
+    /// The pool and weight asks were re-exported from `tenta_backend_amd::kernels::chunk` in this
+    /// file, and the served-window rule and the per-model division of one card were written in
+    /// `main.rs`. All of it is the host half of placement's now (`tenta-placement-host`), reached
+    /// through `tenta_serving::placement`. So this census also holds three things a later edit could
+    /// quietly undo, each of them a property of the text again:
+    ///
+    /// 1. This file names no placement vocabulary — not the two asks, not the device share, not the
+    ///    headroom — so none of it comes from the backend by the one road the backend has.
+    /// 2. No file of the binary declares the host rules again (`mod window`, a `ServedWindow`, a
+    ///    `ModelDemand`, `divided_budgets`, a window rule or a padding of its own). A copy here
+    ///    would be a second rule nobody keeps in step with the first, and a `ServedWindow` of the
+    ///    binary's own would have a constructor this binary can reach.
+    /// 3. `tenta_placement`, the device-side half, is named in this file alone and only on a
+    ///    `#[cfg(test)]` line: the binary's edge to it is a development one, for its tests' reports,
+    ///    and a shipped build has no road to a reading, a placer, a decision, a baseline, a plan or a
+    ///    device share (`the_reports_are_minted_by_this_backend_alone` in `backends/amd` refuses a
+    ///    normal edge).
+    ///
+    /// 4. And since slice S5 no file reads the card's memory off the native context: the reading
+    ///    before any load is group 18's (ADR-0039), and the headroom and granule the backend reports
+    ///    there are not taken from it as constants either.
+    ///
+    /// **Mutation.** Reach the backend crate from any other file of this binary, or delete the
+    /// stripper so a comment satisfies the count; re-export an ask from the backend again; declare
+    /// the window rule, the window, the demand or the division in any file of the binary; name
+    /// `tenta_placement` outside a test line of this file; or read `device_memory` anywhere: this
+    /// fails.
+    #[test]
+    fn the_binary_names_its_backend_in_one_place() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // **Every `.rs` under `src`, however deep, named by its path from `src`.** This read the
+        // top level only, and slice S4's review put a window shape of its own in `src/shape/mod.rs`
+        // with every suite green. `serve::tests::this_binary_has_one_road_to_an_attestation` holds
+        // the other half: every source rustc compiles into this binary is under `src`, reached
+        // through no `#[path]` and no `include!`, and read by the same kind of walk.
+        let mut sources = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).expect("a source directory of the binary") {
+                let path = entry.expect("a readable directory entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                    sources.push(path);
+                }
+            }
+        }
+        let mut checked = 0;
+        let sources_read = sources.clone();
+        for path in sources {
+            let name = path
+                .strip_prefix(&root)
+                .expect("under the source directory")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&path).expect("a readable source file");
+            let code = without_comments(&text);
+            checked += 1;
+            let mentions = code.matches("tenta_backend_").count();
+            // Literals too, for these three: this test's own sentences name what they refuse.
+            let bare = crate::serve::tests::stripped_of_comments_and_literals(&text);
+            let words: Vec<&str> = bare
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .collect();
+            let word_count = |name: &str| words.iter().filter(|word| **word == name).count();
+            let flat = bare.split_whitespace().collect::<Vec<_>>().join(" ");
+            for declaration in [
+                "mod window",
+                "struct ServedWindow",
+                "struct ModelDemand",
+                "fn divided_budgets",
+                "fn served_window",
+                "fn served_window_of",
+                "fn served_window_of_report",
+                "fn admission_padding",
+            ] {
+                assert!(
+                    !flat.contains(declaration),
+                    "`{name}` declares `{declaration}`: the host rules of placement are \
+                     `tenta-placement-host`'s and this binary reaches them through \
+                     `tenta_serving::placement` (TF-P02-068 slice S4); a copy here is a second rule"
+                );
+            }
+            // **4. No file reads the card's memory around the ABI** (TF-P02-068 slice S5). The
+            // pre-load reading was `open_primary_context()?.device_memory()?.available()` in this
+            // file; it is group 18's `get_placement_capabilities` now, reached through
+            // `plugin_session`. The two readings a context offers are refused by name in every
+            // file, and — because slice S5's review read `opened_with()`, a synonym, the moment
+            // `device_memory` was banned — the context itself is test-only in this file and named
+            // by no other: production reaches it through `host_stamp`, which answers three values.
+            for reading in ["device_memory", "opened_with", "memory_totals"] {
+                assert_eq!(
+                    word_count(reading),
+                    0,
+                    "`{name}` reads the card's memory off the native context (`{reading}`), around \
+                     the placement ABI that reports it (ADR-0039)"
+                );
+            }
+            if name != "backend.rs" {
+                assert_eq!(
+                    word_count("NativeContext"),
+                    0,
+                    "`{name}` names the native context; the binary reaches it through the adapter's \
+                     `host_stamp` alone"
+                );
+            }
+            let device_side = word_count("tenta_placement");
+            if name == "backend.rs" {
+                for vocabulary in [
+                    "KvPoolSize",
+                    "WeightsOnCard",
+                    "CardBlocks",
+                    "FIT_HEADROOM_BYTES",
+                    "DRIVER_HEADROOM_BYTES",
+                    "DEVICE_ALLOCATION_GRANULE_BYTES",
+                ] {
+                    assert_eq!(
+                        word_count(vocabulary),
+                        0,
+                        "the adapter names `{vocabulary}` again, which is placement vocabulary taken \
+                         from the backend; the binary takes it from `tenta_serving::placement`"
+                    );
+                }
+                assert_eq!(
+                    device_side, 1,
+                    "the adapter names the device-side half of placement {device_side} time(s); \
+                     once is the test-only re-export of the two reports"
+                );
+                // **And the shapes, counted.** The ban below exempted this file whole, and the
+                // review once added a second constant here — a plausible "mixed" shape — and
+                // pointed a call site at it, every suite green. Since the ADR-0039 amendment of
+                // 2026-10-06 production has two roads, each named twice (its type and its
+                // constructor): `window_shape`, the selected backend's block from its own report
+                // (and once more as the return type of `PlacementReports::window`, its one
+                // caller), and `chunk_shape`, the start-up check that reads the chunk alone; the
+                // test-only `WINDOW_SHAPE` is the third.
+                assert_eq!(
+                    word_count("WindowShape"),
+                    8,
+                    "the adapter names `WindowShape` more than its three shapes need, which is \
+                     another shape the window rule can be handed"
+                );
+                assert!(
+                    flat.contains(
+                        "#[cfg(test)] pub(crate) const WINDOW_SHAPE: \
+                         tenta_serving::placement::WindowShape = {"
+                    ) && flat.contains(
+                        "pub(crate) fn window_shape( block_positions: u64, prefill_chunk_positions: \
+                         u64, )"
+                    ),
+                    "the adapter's shapes are no longer the backend's report and the tests' constant"
+                );
+                // The context: re-exported for the tests only, opened in production by
+                // `host_stamp` alone, and never handed out.
+                assert!(
+                    flat.contains(
+                        "#[cfg(test)] pub(crate) use tenta_backend_amd::submit::NativeContext;"
+                    ) && flat.contains(
+                        "#[cfg(test)] pub(crate) fn open_primary_context() -> std::io::Result<NativeContext> {"
+                    ),
+                    "the adapter hands the native context to production code again"
+                );
+                assert_eq!(
+                    flat.matches("open_primary()").count(),
+                    2,
+                    "the context is opened by the test-only road and by `host_stamp`, and nowhere else"
+                );
+                // Every mention of the type, counted: the test-only re-export, the test-only
+                // function's return type and its open, and `host_stamp`'s one open. Round 2 of the
+                // review opened the card with `NativeContext::open(device)` — no `open_primary` —
+                // and read its sysfs counters with every suite green.
+                assert_eq!(
+                    word_count("NativeContext"),
+                    4,
+                    "the adapter names the native context outside the four places it may"
+                );
+                assert!(
+                    flat.contains(
+                        "let context = tenta_backend_amd::submit::NativeContext::open_primary()?; \
+                         let stamp = context.host_stamp(); Ok(( stamp.kernel_release().map(str::to_owned), \
+                         Some(stamp.kfd_ioctl_minor()), stamp.gpu_firmware(), ))"
+                    ),
+                    "`host_stamp` reads something of the context besides the stamp"
+                );
+                assert!(
+                    flat.contains(
+                        "#[cfg(test)] pub(crate) use tenta_placement::{KvPool, Placement};"
+                    ),
+                    "the one mention of `tenta_placement` is no longer the test-only re-export of \
+                     the two reports, so a shipped build of this binary names the device-side half"
+                );
+            } else {
+                // **And the window shape is the adapter's alone.** The rule takes the backend's
+                // block and chunk as a value since slice S4; a call site that built its own — the
+                // review wrote `WindowShape::new(64, 256)` in the one-model road with every suite
+                // green — would size the window against a card that is not this one. `WINDOW_SHAPE`
+                // is the only shape the binary may pass, and naming the type is the only way to
+                // write another.
+                assert_eq!(
+                    word_count("WindowShape"),
+                    0,
+                    "`{name}` names `WindowShape`, so it can hand the window rule a shape other than \
+                     this backend's `WINDOW_SHAPE`"
+                );
+                assert!(
+                    !flat.contains("ReportedWindow::"),
+                    "`{name}` reaches a window shape through `ReportedWindow::`, which is a name \
+                     for a reported shape and never a road to another"
+                );
+                assert_eq!(
+                    device_side, 0,
+                    "`{name}` names `tenta_placement` {device_side} time(s); the binary's edge to \
+                     the device-side half of placement is for its tests' reports, through this file"
+                );
+            }
+            // **The second backend is named for two things and nothing else** (TF-P02-068 slice
+            // S6; the review's R1-6): its registration and the one physical device it has. Its
+            // executor's process-wide state, its placement arithmetic and its conformance matrix
+            // are all public items a line here could reach around the plugin ABI.
+            let cpu = bare.matches("tenta_backend_cpu").count();
+            if name == "backend.rs" {
+                let flat_code = &flat;
+                assert_eq!(
+                    cpu, 11,
+                    "the adapter names `tenta_backend_cpu` {cpu} time(s); eleven times cover the test that holds the encoder rows to the CPU's own constants (twice), registration, device, measured provenance, the graph class quota (S4d E1), the graph group it declares (TF-P02-080 S6-A), its registration's largest allocation (TF-P02-026), the operating system's available-memory reading where `/proc/meminfo` does not exist (Windows; the CPU decoder's resident budget, TF-P02-104) and the hybrid engine's `--diagnostics stage-times` switch"
+                );
+                assert!(
+                    flat_code.contains("=> tenta_backend_cpu::diagnostics::stage_times(),"),
+                    "the CPU's diagnostic is its switch, called by name"
+                );
+                assert!(
+                    flat_code.contains(
+                        "Backend::Cpu => { tenta_backend_cpu::capability::cpu_capabilities() .limits .max_allocation_bytes }"
+                    ),
+                    "the slot bound reads the CPU registration's largest allocation"
+                );
+                assert!(
+                    flat_code.contains(
+                        "Backend::Cpu => tenta_backend_cpu::hosted(registry, retention, original),"
+                    ) && flat_code.contains(
+                        "Backend::Cpu => Ok(tenta_backend_cpu::executor::CPU_PHYSICAL_DEVICE),"
+                    ) && flat_code.contains("Some(tenta_backend_cpu::attest::kernel_release()?),")
+                        && flat_code.contains("tenta_backend_cpu::attest::available_memory()")
+                        && flat_code.contains(
+                            "Backend::Cpu => tenta_backend_cpu::attest::attested_primary_device(),"
+                        )
+                        && flat_code.contains(
+                            "Backend::Cpu => tenta_backend_cpu::graph::CPU_GRAPH_MEMORY_BYTES,"
+                        )
+                        && flat_code.contains(
+                            "Backend::Cpu => tenta_backend_cpu::capability::cpu_capabilities().tensor_graph,"
+                        ),
+                    "the adapter names the CPU backend for something other than its registration, \
+                     its device, its provenance, its graph class quota and its graph group"
+                );
+            }
+            // **The third backend likewise** (TF-P02-077): the Apple GPU backend is named for its
+            // registration and the device it opens, behind the one `cfg` that builds it, and for
+            // nothing else — not its executor, its placement arithmetic or its Metal device.
+            // Since slice S1 of TF-P02-077 it also loads models, so two more: the device it
+            // attests (`attest::attested_primary_device`, the twin of AMD's) and the kernel
+            // release a measurement on it is stamped with.
+            let apple = bare.matches("tenta_backend_apple_gpu").count();
+            if name == "backend.rs" {
+                assert_eq!(
+                    apple, 14,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); fourteen is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                     registration, its device, its attestation, its kernel release, the graph \
+                     group it declares (TF-P02-080 S6-A), the host memory a graph account \
+                     reads where there is no `/proc/meminfo`, the instruments \
+                     `--diagnostics` switches on, the one import of its DSpine drafter's \
+                     sizing (TF-P02-104), the process allocator of a macOS server, the process's \
+                     physical footprint, what the device has allocated and the host memory its \
+                     device price charges (the RAM \
+                     line's remainder), and the read rates it states for the device it opened (the \
+                     plan's estimate of a streamed order); a voice \
+                     is a model, not a name"
+                );
+                assert!(
+                    flat.contains("use tenta_backend_apple_gpu::HostAllocator;"),
+                    "the adapter names the macOS process allocator through its one import"
+                );
+                assert!(
+                    flat.contains("use tenta_backend_apple_gpu::dspine as apple_dspine;"),
+                    "the adapter names the Apple GPU's DSpine sizing through its one import"
+                );
+                assert!(
+                    flat.contains(
+                        "use tenta_backend_apple_gpu::diagnostics::{AppleDiagnostics, set};"
+                    ),
+                    "the adapter names the Apple GPU backend's instruments in `enable_diagnostics`"
+                );
+                assert!(
+                    flat.contains(
+                        "Backend::AppleGpu => tenta_backend_apple_gpu::hosted(registry, \
+                         retention, original),"
+                    ) && flat.contains(
+                        "Backend::AppleGpu => tenta_backend_apple_gpu::default_physical_device(),"
+                    ) && flat.contains(
+                        "Backend::AppleGpu => tenta_backend_apple_gpu::attest::attested_primary_device(),"
+                    ) && flat.contains(
+                        "Backend::AppleGpu => Ok(( \
+                         tenta_backend_apple_gpu::attest::kernel_release(), None, None, )),"
+                    ) && flat.contains(
+                        "Backend::AppleGpu => tenta_backend_apple_gpu::capability::serves_tensor_graphs(),"
+                    ),
+                    "the adapter names the Apple GPU backend for something other than its \
+                     registration, its device, its attestation, its kernel release and its graph \
+                     group"
+                );
+            }
+            if name == "backend.rs" {
+                assert!(
+                    mentions > 0,
+                    "the adapter stopped naming a backend at all, so either it is not the adapter \
+                     any more or this rule is guarding an empty file"
+                );
+                continue;
+            }
+            assert_eq!(
+                mentions, 0,
+                "`{name}` names a backend crate {mentions} time(s) in code. This binary reaches a \
+                 device through `crate::backend` and nothing else, so that a second backend is one \
+                 file to write instead of a search (ADR-0005 §4a, TF-P02-029)"
+            );
+        }
+        assert!(
+            checked >= 5,
+            "the sweep read {checked} files, which is fewer than this binary has: it is not \
+             looking where it thinks it is"
+        );
+
+        // **And the shipped build compiles nothing this walk did not read** (TF-P02-068 slice S5).
+        // `serve::tests::this_binary_has_one_road_to_an_attestation` holds the test binary's
+        // dep-info to `src`, and slice S5's review walked around it with a module the test build
+        // does not compile: `#[cfg(not(test))]` on a module a `macro_rules!` `meta` fragment gives a
+        // `path` — the file sits outside `src`, only the shipped binary compiles it, and every test
+        // stayed green. So the dep-info of the shipped build is read too, from rustc itself.
+        let walked = std::collections::BTreeSet::from_iter(
+            sources_read
+                .iter()
+                .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone())),
+        );
+        let src = root.canonicalize().unwrap_or_else(|_| root.clone());
+        // **Both profiles**: round 2 of the review moved the module behind
+        // `#[cfg(not(debug_assertions))]`, which only the release build compiles.
+        let mut shipped = shipped_sources(&["-p", "tenta", "--bin", "tenta", "--features", "amd"]);
+        shipped.extend(shipped_sources(&[
+            "-p",
+            "tenta",
+            "--bin",
+            "tenta",
+            "--features",
+            "amd",
+            "--release",
+        ]));
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let manifest = manifest.canonicalize().unwrap_or(manifest);
+        let stray: Vec<_> = shipped
+            .iter()
+            .filter(|path| {
+                **path != manifest && (!path.starts_with(&src) || !walked.contains(*path))
+            })
+            .collect();
+        assert!(
+            stray.is_empty(),
+            "the shipped binary compiles sources this census does not read: {stray:#?}"
+        );
+    }
+
+    /// **Every source rustc compiles into a shipped build of one target**, from the dep-info it
+    /// writes when asked: `cargo rustc <args> -- --emit=dep-info=<file>`, run from the workspace
+    /// with the environment's target directory, so the build is the one a release would make and
+    /// not the test build's. Shared with `tenta-serving`'s census, which asks the same of its lib.
+    pub(crate) fn shipped_sources(
+        target: &[&str],
+    ) -> std::collections::BTreeSet<std::path::PathBuf> {
+        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let runtime = runtime.canonicalize().unwrap_or(runtime);
+        let scratch = std::env::temp_dir().join(format!(
+            "tentaforge-shipped-sources-{}-{}",
+            std::process::id(),
+            target.join("-").replace(['/', ' '], "_")
+        ));
+        std::fs::create_dir_all(&scratch).expect("a private scratch directory");
+        let dep_info = scratch.join("shipped.d");
+        let output = std::process::Command::new(
+            std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()),
+        )
+        .current_dir(&runtime)
+        .arg("rustc")
+        .args(target)
+        .arg("--")
+        .arg(format!("--emit=dep-info={}", dep_info.display()))
+        .output()
+        .expect("cargo rustc starts");
+        let recorded = std::fs::read_to_string(&dep_info);
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(
+            output.status.success(),
+            "cargo rustc for the shipped build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let recorded = recorded.expect("rustc wrote the shipped build's dep-info");
+        let sources: std::collections::BTreeSet<_> = recorded
+            .lines()
+            .next()
+            .and_then(|line| line.split_once(": "))
+            .map(|(_, rest)| rest)
+            .expect("dep-info names the sources after the target")
+            .split_whitespace()
+            .map(|name| runtime.join(name))
+            .map(|path| path.canonicalize().unwrap_or(path))
+            // The staged companion UI executable `build.rs` embeds: build output, not source.
+            .filter(|path| {
+                path.file_name()
+                    .is_none_or(|name| name != "embedded-ui.bin")
+            })
+            .collect();
+        assert!(
+            sources.len() >= 5,
+            "rustc recorded {} sources for the shipped build, so the comparison is vacuous",
+            sources.len()
+        );
+        sources
+    }
+
+    /// **The shape the window rule is handed is this backend's, and the chunk is the one the
+    /// composition configures.** Admission charges an engine that declares no minimum the
+    /// configured prefill chunk (`CHUNK_TOKENS_PER_PREFILL_CHUNK`), so the shape's chunk has to be
+    /// that number, and its block the positions one block of the pool holds.
+    ///
+    /// **Mutation.** Build the shape from any other two numbers: this fails.
+    #[test]
+    fn the_window_shape_is_this_backends_block_and_the_configured_chunk() {
+        assert_eq!(
+            super::WINDOW_SHAPE.block_positions(),
+            tenta_backend_amd::kernels::chunk::KV_BLOCK_POSITIONS
+        );
+        assert_eq!(
+            super::WINDOW_SHAPE.prefill_chunk() as u64,
+            crate::serve::chunk_tokens_per_prefill_chunk()
+        );
+    }
+
+    /// **Every pair this board runs has a tag for each half, and each name its own** (ADR-0039):
+    /// the catalogue's names are the numeric registry's, the tags are the ABI's, and a name mapped
+    /// to another half's tag would size a pool block this run is not going to cut.
+    ///
+    /// **Mutation.** Map `int4` or `fp8-e4m3` to another tag, or answer a tag for a name the
+    /// catalogue lists and this board does not run: this fails.
+    #[test]
+    fn the_declared_encodings_cross_as_the_abi_tags_of_their_names() {
+        use tenta_serving::plugin::KvBlockBytesRepr as Kv;
+        let mut runs = 0;
+        for entry in super::cache_catalogue() {
+            if entry.runs.is_none() {
+                continue;
+            }
+            runs += 1;
+            let keys = super::encoding_tag(entry.keys).expect("a key tag");
+            let values = super::encoding_tag(entry.values).expect("a value tag");
+            let expected = |name: &str| match name {
+                "fp16" => Kv::ENCODING_FP16,
+                "int4" => Kv::ENCODING_INT4,
+                _ => Kv::ENCODING_FP8_E4M3,
+            };
+            assert_eq!(
+                (keys, values),
+                (expected(entry.keys), expected(entry.values))
+            );
+            assert!(Kv::defines(keys) && Kv::defines(values));
+        }
+        assert!(
+            runs >= 2,
+            "the board runs at least half precision and the narrow pair"
+        );
+        assert_eq!(
+            super::encoding_tag("fp16").expect("fp16"),
+            Kv::ENCODING_FP16
+        );
+        assert_eq!(
+            super::encoding_tag("int4").expect("int4"),
+            Kv::ENCODING_INT4
+        );
+        assert_eq!(
+            super::encoding_tag("fp8-e4m3").expect("fp8"),
+            Kv::ENCODING_FP8_E4M3
+        );
+        for untagged in ["int8", "nvfp4", "mxfp4", ""] {
+            assert!(super::encoding_tag(untagged).is_err(), "{untagged}");
+        }
+    }
+
+    /// Blanks line and block comments, leaving byte offsets alone so a count is a count of code.
+    fn without_comments(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut characters = text.chars().peekable();
+        let mut in_line = false;
+        let mut block_depth = 0usize;
+        while let Some(character) = characters.next() {
+            if in_line {
+                if character == '\n' {
+                    in_line = false;
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+                continue;
+            }
+            if block_depth > 0 {
+                if character == '*' && characters.peek() == Some(&'/') {
+                    characters.next();
+                    block_depth -= 1;
+                    out.push_str("  ");
+                } else if character == '/' && characters.peek() == Some(&'*') {
+                    characters.next();
+                    block_depth += 1;
+                    out.push_str("  ");
+                } else {
+                    out.push(if character == '\n' { '\n' } else { ' ' });
+                }
+                continue;
+            }
+            if character == '/' {
+                match characters.peek() {
+                    Some('/') => {
+                        characters.next();
+                        in_line = true;
+                        out.push_str("  ");
+                        continue;
+                    }
+                    Some('*') => {
+                        characters.next();
+                        block_depth = 1;
+                        out.push_str("  ");
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            out.push(character);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod drafter_sizing_tests {
+    use super::*;
+    use tenta_serving::dflash::DrafterKind;
+
+    /// The Qwen 3.8 27B's shape, the target the drafters here are planned beside.
+    pub(crate) fn qwen38_27b() -> tenta_serving::plugin::ModelShapeRepr {
+        tenta_serving::plugin::ModelShapeRepr {
+            struct_size: std::mem::size_of::<tenta_serving::plugin::ModelShapeRepr>(),
+            layers: 64,
+            hidden: 5120,
+            feed_forward: 17408,
+            query_heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_elements: 1024,
+            rotary_dim: 64,
+            rope_base_bits: 10_000_000.0_f32.to_bits(),
+            epsilon_bits: 1.0e-6_f32.to_bits(),
+            context: 262_144,
+            vocabulary: 248_320,
+            recurrence_present: 1,
+            recurrence_reserved: 0,
+            recurrence_state: 128,
+            recurrence_key_heads: 16,
+            recurrence_value_heads: 48,
+            recurrence_conv_kernel: 4,
+            recurrence_full_attention_interval: 4,
+            moe: tenta_serving::plugin::MoeShapeRepr::NONE,
+            stream: tenta_serving::plugin::StreamShapeRepr::NONE,
+        }
+    }
+
+    /// **A backend's stated seat records are its own function's** (the coordinator's ruling of 2026-11-21): AMD's row is
+    /// `one_budget_seat_record_bytes` (the 27B's record 157,286,400 B, its shadow as much again), NVIDIA and the CPU state
+    /// none, so the host's estimate stands for them.
+    ///
+    /// **Mutation (run).** Drop AMD's row: it answers `None` and this fails.
+    #[test]
+    fn a_backends_stated_seat_records_are_its_own() {
+        let shape = qwen38_27b();
+        assert_eq!(
+            stated_seat_records(Backend::Amd, &shape, true, 2 << 20),
+            Some(2 * 157_286_400)
+        );
+        assert_eq!(
+            stated_seat_records(Backend::Amd, &shape, false, 2 << 20),
+            tenta_backend_amd::plugin::capability::one_budget_seat_record_bytes(&shape, false)
+        );
+        assert_eq!(stated_seat_records(Backend::Cpu, &shape, true, 4096), None);
+    }
+
+    /// **Only the Apple GPU draws its snapshot pages from `P`** (the coordinator's ruling of 2026-11-22): the CPU's host
+    /// copies, AMD's host store and NVIDIA's own kinds stand beside it.
+    ///
+    /// **Mutation (by reading).** Answer true for every backend: the CPU and AMD rows fail.
+    #[test]
+    fn only_the_apple_gpu_draws_its_snapshot_pages_from_p() {
+        assert!(!snapshot_pages_in_p(Backend::Cpu));
+        assert!(!snapshot_pages_in_p(Backend::Amd));
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        assert!(!snapshot_pages_in_p(Backend::Nvidia));
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        assert!(snapshot_pages_in_p(Backend::AppleGpu));
+    }
+
+    /// **The CPU encoder rows are the CPU's own constants**: the requests it runs at once and the window it serves at most.
+    ///
+    /// **Mutation (by reading).** Move either row or either constant: an equality fails.
+    #[test]
+    fn the_cpu_encoder_rows_are_the_cpus_own() {
+        assert_eq!(
+            CPU_ENCODER_REQUESTS_AT_ONCE,
+            u64::from(tenta_backend_cpu::capability::ENCODER_REQUESTS_AT_ONCE)
+        );
+        assert_eq!(
+            CPU_ENCODER_WINDOW as u64,
+            tenta_backend_cpu::capability::ENCODER_WINDOW
+        );
+    }
+
+    /// **The Apple GPU's stated seat records are the hybrid engine's buffers in whole granules**: the 27B's state set, its
+    /// checkpoint and its replay rows (226,295,808 B before rounding), in place of the host's 379 MB estimate.
+    ///
+    /// **Mutation (by reading on Windows, run on the Mac).** Drop the row, or sum without rounding: a figure moves.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_gpus_stated_seat_records_are_its_engines() {
+        let shape = qwen38_27b();
+        let stated = stated_seat_records(Backend::AppleGpu, &shape, true, 16_384).expect("a row");
+        let buffers = apple_seat_record_buffers(&shape, true).expect("buffers");
+        assert_eq!(
+            stated,
+            buffers
+                .iter()
+                .map(|bytes| bytes.div_ceil(16_384) * 16_384)
+                .sum::<u64>()
+        );
+        assert!((226_295_808..379_060_224).contains(&stated), "{stated}");
+    }
+
+    /// **The rows the host cuts an NVIDIA drafter for are the engine's** (`plugin::engine_pass_rows`, the seal's rule):
+    /// the 27B's prompt pass at a 256-token chunk on a 24 GB sm_86 card, a chunk wider than the pass at the chunk, and
+    /// never the seats.
+    ///
+    /// **Mutation.** Widen the rows by the seats, or read the card's pass ceiling in place of the target's pass: this
+    /// fails.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_drafters_rows_are_the_target_engines() {
+        let target = qwen38_27b();
+        let rows = |chunk| {
+            tenta_backend_nvidia::plugin::engine_pass_rows(
+                &target,
+                chunk,
+                Some(24 << 30),
+                Some((8, 6)),
+                1,
+            )
+        };
+        assert_eq!(rows(256), 256);
+        assert_eq!(rows(1024), 1024);
+        assert_eq!(
+            nvidia_drafter_rows(
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &target,
+                    unified: false,
+                },
+                1,
+            ),
+            nvidia_engine_pass_rows(&target, 1)
+        );
+    }
+
+    /// **Which backend runs which drafter kind** is decided before anything is fetched: AMD runs
+    /// DFlash drafters only, the CPU backend none, and the Apple GPU backend (where built) both.
+    #[test]
+    fn a_backend_is_asked_for_a_kind_before_a_drafter_is_fetched() {
+        assert!(runs_drafter_kind(Backend::Amd, DrafterKind::DFlash));
+        assert!(!runs_drafter_kind(Backend::Amd, DrafterKind::Mtp));
+        assert!(!runs_drafter_kind(Backend::Cpu, DrafterKind::DFlash));
+        assert!(!runs_drafter_kind(Backend::Cpu, DrafterKind::Mtp));
+        assert!(runs_drafter_kind(Backend::Amd, DrafterKind::DSpine));
+        assert!(!runs_drafter_kind(Backend::Cpu, DrafterKind::DSpine));
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            assert!(runs_drafter_kind(Backend::AppleGpu, DrafterKind::Mtp));
+            assert!(runs_drafter_kind(Backend::AppleGpu, DrafterKind::DFlash));
+            // the Apple DSpine head and walk serve since TF-P02-104 slice A4
+            assert!(runs_drafter_kind(Backend::AppleGpu, DrafterKind::DSpine));
+        }
+    }
+
+    /// **Only an NVIDIA tensor group with its prefix cache off, or one big card serving hybrid
+    /// models without a drafter, cuts a wider exact pass**: 1,024 rows there; AMD, the CPU, a
+    /// small card, a group whose cache is on and any other single card keep 256.
+    #[test]
+    fn only_a_process_of_dense_qwen3_encoders_on_amd_cuts_the_wide_encoder_pass() {
+        use tenta_serving::FrozenModelProfile as P;
+        let encoders = [
+            P::JinaV5SmallQ5Km,
+            P::Qwen3Reranker06BQ8,
+            P::Qwen3Reranker4BQ8,
+        ];
+        assert_eq!(wide_encoder_pass(Backend::Amd, &encoders), Some(1_024));
+        assert_eq!(wide_encoder_pass(Backend::Amd, &encoders[..1]), Some(1_024));
+        // a generator beside them, nothing served, another backend: 256
+        assert_eq!(
+            wide_encoder_pass(Backend::Amd, &[P::JinaV5SmallQ5Km, P::Qwen3827BQ4Km]),
+            None
+        );
+        assert_eq!(wide_encoder_pass(Backend::Amd, &[]), None);
+        assert_eq!(wide_encoder_pass(Backend::Cpu, &encoders), None);
+        // the bidirectional encoders cut their own pass
+        assert_eq!(
+            wide_encoder_pass(Backend::Amd, &[P::NemotronEmbed1bQ8]),
+            None
+        );
+    }
+
+    #[test]
+    fn only_an_nvidia_group_without_its_cache_or_a_wide_hybrid_card_cuts_the_wide_exact_pass() {
+        for backend in [Backend::Amd, Backend::Cpu] {
+            for (group, cache, wide) in [
+                (true, false, false),
+                (true, true, false),
+                (false, false, false),
+                (false, true, true),
+            ] {
+                assert_eq!(wide_exact_pass(backend, group, cache, wide, true), None);
+            }
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, true, false, false, false),
+                Some(1_024)
+            );
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, true, true, false, false),
+                None
+            );
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, true, true, true, false),
+                None
+            );
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, true, true, false, true),
+                Some(1_024)
+            );
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, false, false, false, false),
+                None
+            );
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, false, true, true, false),
+                Some(1_024)
+            );
+            assert_eq!(
+                wide_exact_pass(Backend::Nvidia, false, false, true, false),
+                Some(1_024)
+            );
+            // no profile or a dense one: never wide (a drafter does not matter)
+            assert!(!single_wide_hybrid(Backend::Nvidia, &[]));
+            assert!(!single_wide_hybrid(
+                Backend::Nvidia,
+                &[tenta_serving::FrozenModelProfile::BielikQ4Km]
+            ));
+        }
+    }
+
+    #[test]
+    fn only_an_apple_process_of_tested_identities_cuts_the_512_pass() {
+        use tenta_serving::FrozenModelProfile as P;
+        for backend in [Backend::Amd, Backend::Cpu] {
+            assert_eq!(apple_tested_pass(backend, &[P::Bielik7BQ4Km]), None);
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let apple = Backend::AppleGpu;
+            assert_eq!(apple_tested_pass(apple, &[P::Bielik7BQ4Km]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[P::BielikQ4Km]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[P::Qwen35_4BQ4Km]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[P::Qwen35_08BQ4Km]), None);
+            assert_eq!(apple_tested_pass(apple, &[P::Qwen3827BMxfp4]), Some(512));
+            assert_eq!(apple_tested_pass(apple, &[P::Qwen36Nvfp4]), Some(512));
+            assert_eq!(
+                apple_tested_pass(apple, &[P::Bielik7BQ4Km, P::BielikQ4Km]),
+                Some(512)
+            );
+            // no profile, an identity without its test, or one served beside a tested one: 256
+            assert_eq!(apple_tested_pass(apple, &[]), None);
+            assert_eq!(
+                apple_tested_pass(apple, &[P::Qwen3827BStockQ4Km]),
+                Some(512)
+            );
+            assert_eq!(
+                apple_tested_pass(apple, &[P::Qwen3827BStockQ4Km, P::Qwen35_08BQ4Km]),
+                None
+            );
+        }
+    }
+
+    /// **A drafter ring's ask is counted card by card** (AMD's per-rank figures, 1f078b9a2): a block given back frees
+    /// on a card only that card's share of its bytes, so the ask is the most any card needs. The pair's DFlash 2 ring
+    /// (96,468,992 B, all on the last card) over a block that costs 1 MiB a card needs 92 blocks, where the ring over
+    /// the block's 2 MiB summed asked 46; a split DSpine ring (127,926,272 B a card) needs 122; unequal cards take
+    /// the larger count; a card that holds no record needs nothing even with no block figure; and figures that do
+    /// not line up, or a record on a card with no block figure, ask nothing rather than guess.
+    ///
+    /// **Mutation.** Divide the records' sum by the blocks' sum: the first row answers 46. Take the first card for
+    /// one figure: the unequal one-figure row fails.
+    #[test]
+    fn a_ring_is_asked_card_by_card() {
+        const MIB: u64 = 1 << 20;
+        // one figure: the drafter's own card, the last
+        assert_eq!(ring_blocks_by_card(&[96_468_992], &[MIB, MIB]), Some(92));
+        assert_eq!(ring_blocks_by_card(&[96_468_992], &[2 * MIB]), Some(46));
+        assert_eq!(
+            ring_blocks_by_card(&[96_468_992], &[4 * MIB, MIB]),
+            Some(92)
+        );
+        // a figure a rank
+        assert_eq!(
+            ring_blocks_by_card(&[127_926_272, 127_926_272], &[MIB, MIB]),
+            Some(122)
+        );
+        assert_eq!(
+            ring_blocks_by_card(&[127_926_272, 127_926_272], &[2 * MIB, MIB]),
+            Some(122)
+        );
+        assert_eq!(ring_blocks_by_card(&[0, 96_468_992], &[0, MIB]), Some(92));
+        // rounded up a card
+        assert_eq!(ring_blocks_by_card(&[MIB + 1], &[MIB]), Some(2));
+        // nothing to ask, and nothing guessed
+        assert_eq!(ring_blocks_by_card(&[0], &[MIB]), None);
+        assert_eq!(ring_blocks_by_card(&[], &[MIB]), None);
+        assert_eq!(ring_blocks_by_card(&[96_468_992], &[]), None);
+        assert_eq!(ring_blocks_by_card(&[96_468_992], &[MIB, 0]), None);
+        assert_eq!(ring_blocks_by_card(&[1, 1, 1], &[MIB, MIB]), None);
+        assert_eq!(ring_blocks_by_card(&[MIB, MIB], &[MIB, 0]), None);
+    }
+
+    /// **The host's card number is the NVIDIA driver's ordinal plus one** (the GB10's load-peak row of 2026-11-19 asked
+    /// the driver the host's number, an invalid device there): card 1 is ordinal 0, and no card is numbered zero.
+    #[test]
+    fn a_hosts_card_number_is_the_drivers_ordinal_plus_one() {
+        assert_eq!(nvidia_driver_ordinal(1), Some(0));
+        assert_eq!(nvidia_driver_ordinal(2), Some(1));
+        assert_eq!(nvidia_driver_ordinal(0), None);
+    }
+
+    /// **A backend that offers ABI 22's precision plan is asked for one** (ADR-0050): AMD and the
+    /// Apple GPU (the cache pair and the prompt pass), never the CPU backend.
+    /// **Only the readings that move no pool read the OS where `/proc` is absent** (Windows 4090: the pool plan regressed from
+    /// 980 to 68 MB when the host tier was fed from the OS). A source census: `system_memory_or_os` is called once in the
+    /// drafter plan and, in `main.rs`, only by the graph road, the cut of the optional stores' defaults and the prefix cache's
+    /// memory tier's default (a host store's size, cut under `--ram` with the others), never by a pool division; a load's
+    /// peak reads it through `host_available_for_a_load`, which cuts nothing.
+    ///
+    /// **Mutation.** Read it in another `main.rs` function: this fails.
+    #[test]
+    fn only_the_readings_that_move_no_pool_read_the_os_memory_where_proc_is_absent() {
+        let session = include_str!("plugin_session.rs");
+        let main = include_str!("main.rs");
+        assert_eq!(session.matches("system_memory_or_os()").count(), 1);
+        let body = |name: &str| {
+            main.split_once(&format!("\nfn {name}("))
+                .expect("the function")
+                .1
+                .split_once("\n}\n")
+                .expect("its end")
+                .0
+        };
+        assert_eq!(main.matches("system_memory_or_os()").count(), 3);
+        assert_eq!(
+            body("cache_tier_ram_bytes_now")
+                .matches("system_memory_or_os()")
+                .count(),
+            1
+        );
+        assert_eq!(
+            body("execute_graphs")
+                .matches("system_memory_or_os()")
+                .count(),
+            1
+        );
+        assert_eq!(
+            body("cut_the_host_stores_past")
+                .matches("system_memory_or_os()")
+                .count(),
+            1
+        );
+        // the read the planner uses is untouched
+        assert!(main.contains("SystemMemory::read()"));
+        // a reading taken from the OS's own call is a reading
+        assert_eq!(
+            tenta_serving::placement::SystemMemory::from_os_available(10 << 30).available(),
+            Some(10 << 30)
+        );
+    }
+
+    /// **The process's resident figure is read off the status text, and anything else is unread** (design B): the
+    /// GB10's own line at its first report, a text without the line, a line in another unit, and a number that
+    /// does not fit.
+    ///
+    /// **Mutation.** Read the figure as bytes: the GB10's 2,409 MiB reads as 2.4 MB.
+    #[test]
+    fn the_processes_resident_figure_is_read_off_its_status_text() {
+        let status =
+            "Name:\ttenta\nVmPeak:\t 9000000 kB\nVmRSS:\t 2466816 kB\nRssAnon:\t 2396160 kB\n";
+        assert_eq!(super::vm_rss_of(status), Some(2_466_816 * 1024));
+        assert_eq!(super::vm_rss_of("Name:\ttenta\nVmPeak:\t 1 kB\n"), None);
+        assert_eq!(super::vm_rss_of("VmRSS:\t 12 mB\n"), None);
+        assert_eq!(super::vm_rss_of("VmRSS:\t 99999999999999999999 kB\n"), None);
+        assert_eq!(super::vm_rss_of("VmRSS:\t 18446744073709551615 kB\n"), None);
+    }
+
+    #[test]
+    fn a_backend_with_a_plan_group_takes_the_precision_options() {
+        assert!(Backend::Amd.takes_precision());
+        assert!(Backend::Cpu.takes_precision());
+        assert!(Backend::Cpu.exact_means_f32_activations());
+        assert!(!Backend::Amd.exact_means_f32_activations());
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        assert!(Backend::AppleGpu.takes_precision());
+    }
+
+    /// **The MTP head's bytes are its image rounded to 64 plus a key/value cache a seat**: the
+    /// stock head over 4,096 positions and two seats.
+    #[test]
+    fn the_mtp_head_is_its_image_plus_one_layer_of_cache_a_seat() {
+        let plan =
+            tenta_serving::mtp::planned(tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km)
+                .expect("the stock plan");
+        let cache_per_seat = 4096_u64 * 4 * 256 * 4 * 2;
+        assert_eq!(cache_per_seat, 33_554_432);
+        assert_eq!(
+            mtp_device_bytes(&plan.shape, plan.image_bytes, 4096, 2),
+            plan.image_bytes + 2 * cache_per_seat
+        );
+        // An unaligned image is rounded up; a size past memory saturates.
+        assert_eq!(mtp_device_bytes(&plan.shape, 65, 0, 1), 128);
+        assert_eq!(
+            mtp_device_bytes(&plan.shape, u64::MAX, u64::MAX, 8),
+            u64::MAX
+        );
+    }
+
+    /// **A KFD target version is spelt as its target**, the stepping in hex.
+    #[test]
+    fn a_target_version_is_spelt_as_its_target() {
+        assert_eq!(super::gfx_target_name(120_001), "gfx1201");
+        assert_eq!(super::gfx_target_name(110_000), "gfx1100");
+        assert_eq!(super::gfx_target_name(90_010), "gfx90a");
+    }
+
+    /// **The span's targets come from the AMD backend alone.**
+    #[test]
+    fn only_amd_reports_span_targets() {
+        assert!(super::device_targets(super::Backend::Cpu, &[0, 1]).is_err());
+    }
+
+    /// The 27B's pinned DFlash drafter.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    fn pinned_27b_drafter() -> tenta_serving::dflash::DFlashShape {
+        tenta_serving::dflash::DFlashShape {
+            model_dim: 5120,
+            hidden_dim: 17408,
+            block_size: 8,
+            mask_token: 248_070,
+            target_layers: vec![5, 19, 33, 47, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+        }
+    }
+
+    /// **The NVIDIA drafter's granule is the card's, by the load stage's one rule** (TF-P02-104, 2026-11-24): the driver's
+    /// `integrated` attribute where read, else the architecture, else discrete. An sm_86 card (the 3090) is discrete on
+    /// every arm but a driver answering `integrated`, so the 27B's pinned drafter at 512 rows over a 262,144-position
+    /// window is priced 2,308,964,352 B there, today's figure to the byte; the GB10 (sm_121a, integrated) 2,296,381,440 B.
+    /// No 3090 start ran from the GB10's host: this is the 3090's proof.
+    ///
+    /// **Mutation.** Read the architecture before the attribute, or take an unread card as integrated: the arms fail.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_nvidia_drafter_is_priced_at_its_cards_granule_by_the_load_stages_rule() {
+        use tenta_backend_nvidia::kernel::Target;
+        let by_architecture =
+            |capability| Target::of_capability(capability).map(Target::shares_host_memory);
+        let (sm86, sm121a) = (by_architecture((8, 6)), by_architecture((12, 1)));
+        assert_eq!((sm86, sm121a), (Some(false), Some(true)));
+        assert!(!memory_shared_by(None, sm86));
+        assert!(!memory_shared_by(Some(false), sm86));
+        assert!(!memory_shared_by(None, None));
+        assert!(!memory_shared_by(Some(false), sm121a));
+        assert!(memory_shared_by(None, sm121a));
+        assert!(memory_shared_by(Some(true), sm121a));
+        let shape = pinned_27b_drafter();
+        let price =
+            |unified| nvidia_dflash_device_bytes(&shape, (92, 262_144), 512, false, unified);
+        assert_eq!(price(memory_shared_by(None, sm86)), 2_308_964_352);
+        assert_eq!(price(memory_shared_by(Some(false), sm86)), 2_308_964_352);
+        assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_296_381_440);
+    }
+
+    /// **The host charges the NVIDIA drafter exactly as the backend plans it** (TF-P02-104, 2026-11-02): the pinned
+    /// DFlash 2 drafter's ring is 83,886,080 bytes, its fixed part (the plan at one ring, less the ring) 2,154,837,504
+    /// on every card (the eight-ring plan 2,825,926,144 less eight rings; the sealed image is given back at the attach,
+    /// so a unified card is charged no second copy of it), the pool never more than eight rings, and the host embedding
+    /// of Qwen 3.8 27B 2,542,796,800 bytes. The host calls the backend's own sizing, so these pins fail if either side
+    /// moves alone.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_nvidia_drafter_plan_is_the_backends_fixed_part_plus_its_pool_of_rings() {
+        let shape = pinned_27b_drafter();
+        use tenta_backend_nvidia::engine::{
+            dflash_device_bytes, dflash_pool_rings, dflash_ring_bytes,
+        };
+        let ring = dflash_ring_bytes(&shape);
+        assert_eq!(ring, 83_886_080);
+        // no decode graph (TF-P02-104, 2026-11-16): on a card alone the drafter's pass records its widths at their
+        // first use in the target's one graph set, which the target's working set prices; the 32 widths once recorded
+        // at attach (32 x 12,030,233 bytes) are charged nowhere
+        assert_eq!(tenta_backend_nvidia::engine::pass_graph_bytes(1), 0);
+        // every buffer the attach allocates as the card holds it, over a 262,144-position window at 256 rows: the card
+        // test's reading of the attached drafter on one 3090 (`plugin::memory_parts_tests`), to the byte
+        let fixed = dflash_device_bytes(&shape, 1, 256, 262_144, false) - ring;
+        assert_eq!(fixed, 2_267_021_312);
+        assert_eq!(
+            dflash_device_bytes(&shape, dflash_pool_rings(92), 256, 262_144, false),
+            fixed + dflash_pool_rings(92) as u64 * ring
+        );
+        assert_eq!(
+            dflash_device_bytes(&shape, 8, 256, 262_144, false),
+            fixed + 8 * ring
+        );
+        assert_eq!(248_320_u64 * 5120 * 2, 2_542_796_800);
+        assert_eq!(
+            super::drafter_rings(super::Backend::Nvidia, None, 92),
+            dflash_pool_rings(92)
+        );
+        // **under the one byte budget the host charges the fixed part alone** (TF-P02-104, 2026-11-16): every ring is a
+        // record of the card's `P` the engine maps while a seat holds it, 80 MiB in whole two-MiB granules, so the charge
+        // is the plan less its pool of rings and the same at every seat count; beside a pool of seats it is the plan
+        let pinned = nvidia_dflash_device_bytes(&shape, (92, 262_144), 256, false, false);
+        for seats in [1_usize, 8, 92, 1_024] {
+            let charged = nvidia_dflash_device_bytes(&shape, (seats, 262_144), 256, true, false);
+            assert_eq!(
+                charged,
+                dflash_device_bytes(&shape, dflash_pool_rings(seats), 256, 262_144, false)
+            );
+            assert_eq!(
+                nvidia_dflash_device_bytes(&shape, (seats, 262_144), 256, false, false),
+                pinned
+            );
+            assert_eq!(charged - pinned, dflash_pool_rings(seats) as u64 * ring);
+        }
+        assert_eq!(pinned, fixed);
+        // **the load's peak past the steady charge is the sealed image, the card's on a unified card and the host's on
+        // a discrete one** (2026-11-16): held from the drafter's seal to its attach, then given back
+        let (card_peak, host_peak) =
+            super::drafter_load_peak_bytes(super::Backend::Nvidia, &DrafterSizing::DFlash(&shape));
+        assert_eq!(card_peak + host_peak, 2_220_364_800);
+        assert_eq!(
+            (card_peak, host_peak),
+            if nvidia_unified() {
+                (2_220_364_800, 0)
+            } else {
+                (0, 2_220_364_800)
+            }
+        );
+        assert_eq!(
+            super::drafter_load_peak_bytes(super::Backend::Amd, &DrafterSizing::DFlash(&shape)),
+            (0, 0)
+        );
+        assert_eq!(
+            tenta_backend_nvidia::engine::dflash_ring_record_bytes(&shape, 2 << 20),
+            ring
+        );
+    }
+
+    /// **The host charges a tensor group's drafter by the backend's own per-rank sizing**: every rank its share of the
+    /// drafter split over the group (its heads, its feed-forward steps, its rings of its key heads; its candidate logits
+    /// cover its block of the head, not the vocabulary); a card alone, a drafter the group cannot cut and every other
+    /// backend have no shares.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    /// **The served window moves the NVIDIA DFlash drafter's charge alone** (its rotary tables are cut for the window): AMD's
+    /// and every other backend's drafter figures are the same at every window, byte for byte, and a backend that runs no
+    /// such drafter answers none at any.
+    ///
+    /// **Mutation.** Read the window in AMD's sizing, or price NVIDIA's tables at a fixed length: this fails.
+    #[test]
+    fn the_window_moves_only_the_nvidia_drafters_charge() {
+        let shape = tenta_serving::dflash::DFlashShape {
+            model_dim: 5120,
+            hidden_dim: 17408,
+            block_size: 8,
+            mask_token: 248_070,
+            target_layers: vec![5, 19, 33, 47, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+        };
+        let sizing = DrafterSizing::DFlash(&shape);
+        let target = qwen38_27b();
+        let at = |backend, window| {
+            drafter_device_bytes(
+                backend,
+                &sizing,
+                92,
+                DrafterTarget {
+                    window,
+                    shape: &target,
+                    unified: false,
+                },
+            )
+            .map(|bytes| bytes.expect("sized"))
+        };
+        assert_eq!(at(Backend::Amd, 4_096), at(Backend::Amd, 262_144));
+        assert!(at(Backend::Amd, 4_096).is_some());
+        assert_eq!(
+            drafter_group_device_bytes(
+                Backend::Amd,
+                &sizing,
+                92,
+                4,
+                DrafterTarget {
+                    window: 4_096,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            ),
+            drafter_group_device_bytes(
+                Backend::Amd,
+                &sizing,
+                92,
+                4,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+        );
+        assert!(at(Backend::Cpu, 4_096).is_none() && at(Backend::Cpu, 262_144).is_none());
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let (short, long) = (
+                at(Backend::Nvidia, 4_096).expect("NVIDIA's"),
+                at(Backend::Nvidia, 262_144).expect("NVIDIA's"),
+            );
+            // two tables of 128-wide heads, a row of blocks one past the window: 64 positions' half-width floats a table
+            assert!(long > short + 2 * (262_144 - 4_096) * 64 * 4 - (4 << 20));
+        }
+    }
+
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_nvidia_group_charges_every_rank_its_share_of_the_drafter() {
+        let shape = tenta_serving::dflash::DFlashShape {
+            model_dim: 5120,
+            hidden_dim: 17408,
+            block_size: 8,
+            mask_token: 248_070,
+            target_layers: vec![5, 19, 33, 47, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+        };
+        let sizing = DrafterSizing::DFlash(&shape);
+        let shares = drafter_group_device_bytes(
+            Backend::Nvidia,
+            &sizing,
+            92,
+            4,
+            DrafterTarget {
+                window: 262_144,
+                shape: &qwen38_27b(),
+                unified: false,
+            },
+        )
+        .expect("shares");
+        let whole = drafter_device_bytes(
+            Backend::Nvidia,
+            &sizing,
+            92,
+            DrafterTarget {
+                window: 262_144,
+                shape: &qwen38_27b(),
+                unified: false,
+            },
+        )
+        .expect("a plan")
+        .expect("sized");
+        let graphs = |ranks| tenta_backend_nvidia::engine::pass_graph_bytes(ranks);
+        // the 27B's shares are equal (8 query heads, 2 key heads, 17 feed-forward steps and 62,080 head rows a rank)
+        assert!(shares.iter().all(|share| *share == shares[0]), "{shares:?}");
+        assert!(shares[0] < whole, "a share is not the drafter");
+        // at 256 pass rows and 8 rings: the share's attach buffers as a card holds them (its image of 650,040,320, the
+        // context projection, the coefficient projections, the selector's projection and the vectors whole, its work,
+        // capture, staging and rotary tables), rings 167,772,160, and the rank's own set of the drafter's pass's decode
+        // graphs (its two widths, recorded at their first use)
+        let at_256 =
+            tenta_backend_nvidia::engine::dflash_group_device_bytes(&shape, 8, 256, 4, 262_144)
+                .expect("shares at 256 rows");
+        assert_eq!(at_256, vec![1_056_964_608 + graphs(4); 4]);
+        // the host's shares follow the machine's pass rows (256 on a card of 64 GiB or less, 1,024 beside a larger memory)
+        let rings = tenta_backend_nvidia::engine::dflash_pool_rings(92);
+        let target = qwen38_27b();
+        let at_target = DrafterTarget {
+            window: 262_144,
+            shape: &target,
+            unified: false,
+        };
+        let at_machine = tenta_backend_nvidia::engine::dflash_group_device_bytes(
+            &shape,
+            rings,
+            nvidia_drafter_rows(at_target, 4),
+            4,
+            262_144,
+        )
+        .expect("shares at the machine's rows");
+        assert_eq!(shares, at_machine);
+        let wide =
+            tenta_backend_nvidia::engine::dflash_group_device_bytes(&shape, 8, 1024, 4, 262_144)
+                .expect("shares at 1,024 rows");
+        assert!(
+            wide.iter().zip(&at_256).all(|(wide, narrow)| wide > narrow),
+            "every rank grows with the pass: {wide:?} {at_256:?}"
+        );
+        assert!(
+            drafter_group_device_bytes(
+                Backend::Nvidia,
+                &sizing,
+                92,
+                1,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            drafter_group_device_bytes(
+                Backend::Amd,
+                &sizing,
+                92,
+                1,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+            .is_none()
+        );
+        // AMD: the drafter whole on the last card, its feed-forwards' halves (if it halves them) on rank 0
+        let amd = drafter_group_device_bytes(
+            Backend::Amd,
+            &sizing,
+            92,
+            4,
+            DrafterTarget {
+                window: 262_144,
+                shape: &qwen38_27b(),
+                unified: false,
+            },
+        )
+        .expect("AMD shares");
+        assert_eq!(amd.len(), 4);
+        assert_eq!(amd[1..3], [0, 0]);
+        assert_eq!(
+            amd[3],
+            drafter_device_bytes(
+                Backend::Amd,
+                &sizing,
+                92,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+            .expect("AMD runs DFlash")
+            .expect("sized")
+        );
+        assert!(
+            drafter_group_device_bytes(
+                Backend::Cpu,
+                &sizing,
+                92,
+                4,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+            .is_none()
+        );
+    }
+
+    /// **The Apple drafter plan equals what the card holds** (measured with the placement ledger on
+    /// the M5 Max, 2026-10-27, Qwen3.8 27B with the pinned DFlash 2 drafter): the loaded image
+    /// 2,220,364,800 bytes, the card part inside it 1,966,085,120, the pool's rings (one a seat up to
+    /// eight, no more past it) and the slide stage; the plan adds the stash and its passes' buffers at their widest.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_drafter_plan_counts_the_loaded_image_the_rings_and_the_stage() {
+        let shape = tenta_serving::dflash::DFlashShape {
+            model_dim: 5120,
+            hidden_dim: 17408,
+            block_size: 8,
+            mask_token: 248_070,
+            target_layers: vec![5, 19, 33, 47, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+        };
+        const IMAGE: u64 = 2_220_364_800;
+        const CARD_PART: u64 = 1_966_085_120;
+        const STAGE: u64 = 2560 * 1024 * 2;
+        const STASH: u64 = 5 * 256 * 5120 * 4;
+        let card = tenta_serving::dflash::device_image_bytes(&shape).expect("the card part");
+        let tables = tenta_backend_amd::plugin::capability::dflash_drafter_host_bytes(&shape)
+            .expect("the host tables");
+        assert_eq!((card, card + tables), (CARD_PART, IMAGE));
+        for seats in [1_u64, 3, 8, 24, 34, 128] {
+            let ring = 5 * 2 * seats.min(8) * 4096 * 1024 * 2;
+            let held = IMAGE + ring + STAGE + STASH;
+            // the passes' buffers at their widest (the backend's lists, held to the engine by its card tests), both sets
+            // kept from pass to pass: the follow of a whole prompt pass with the rows it captured (58,343,424 B at this
+            // test's 256-row pass) and the draft pass of the pool's rings (10,502,144 B at one ring, 83,329,024 B at
+            // eight); the 384 MiB allowance they replaced was 402,653,184 B
+            let working =
+                apple_dspine::dflash_working_bytes(&shape, seats as usize, prefill_chunk_tokens());
+            assert_eq!(
+                working,
+                match seats {
+                    1 => 68_845_568,
+                    3 => 89_669_632,
+                    _ => 141_672_448,
+                },
+                "{seats} seats"
+            );
+            let plan =
+                dflash_apple_device_bytes(&shape, seats as usize, true, true).expect("a plan");
+            assert_eq!(plan, held + working, "{seats} seats");
+            // under the one byte budget the rings are records of `P`: the fixed part alone
+            let fixed =
+                dflash_apple_device_bytes(&shape, seats as usize, false, true).expect("a plan");
+            assert_eq!(fixed, held - ring + working, "{seats} seats");
+            // a dense target's follows run at once: no stash
+            let dense =
+                dflash_apple_device_bytes(&shape, seats as usize, false, false).expect("a plan");
+            assert_eq!(dense, fixed - STASH, "{seats} seats");
+        }
+    }
+
+    /// **Every Apple GPU DSpine arm answers the Apple backend's own sizing** (TF-P02-104 Apple port slice A0): the
+    /// device charge is `apple_dspine::dspine_device_bytes` (its pool of eight rings, so the
+    /// charge at 8 and at 128 seats is one figure), the host tier is charged nothing (unified memory), the attach
+    /// builds nothing on the card, the start line names the pool's rings and the verify widths are the flat table.
+    /// **Mutation caught:** an arm falling to `_ => None` (`drafter=none reason=backend-runs-no-drafter`), a ring a
+    /// seat, a host charge on top of the device one. A seat below eight takes one ring more and its share of the draft
+    /// pass's buffers (`apple_dspine::dspine_working_bytes`).
+    /// **The Apple GPU's DSpine ring a seat is a record the floor holds** (the Mac's 27B at --vram 12GiB, 2026-11-21: `P` held
+    /// the seat's records and no ring, so every verify was refused): the 27B's drafter rings 251,658,240 B a seat, the figure
+    /// the plan's smallest pool keeps beside the seat's records.
+    ///
+    /// **Mutation (by reading on Windows, run on the Mac).** Drop the row: `drafter_ring=0` and this fails.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_dspine_ring_is_a_seat_record() {
+        let shape = tenta_serving::dspine::DSpineShape {
+            model_dim: 5120,
+            hidden_dim: 17_408,
+            block_size: 16,
+            mask_token: 248_070,
+            target_layers: vec![1, 16, 31, 46, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            window: 8192,
+            code: 1024,
+            rank: 512,
+            bridge_epsilon: 1e-6,
+            top_k: 16,
+            vocabulary: 248_320,
+            mlp: tenta_serving::dspine::DSpineEncoding::Mxfp4,
+        };
+        assert_eq!(
+            drafter_seat_record_bytes(Backend::AppleGpu, &DrafterSizing::DSpine(&shape), None),
+            Some(vec![251_658_240])
+        );
+    }
+
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_dspine_arms_answer_the_apple_sizing() {
+        let shape = tenta_serving::dspine::DSpineShape {
+            model_dim: 5120,
+            hidden_dim: 17_408,
+            block_size: 16,
+            mask_token: 248_070,
+            target_layers: vec![1, 16, 31, 46, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            window: 8192,
+            code: 1024,
+            rank: 512,
+            bridge_epsilon: 1e-6,
+            top_k: 16,
+            vocabulary: 248_320,
+            mlp: tenta_serving::dspine::DSpineEncoding::Mxfp4,
+        };
+        let sizing = DrafterSizing::DSpine(&shape);
+        let bytes = |seats: usize| {
+            drafter_device_bytes(
+                Backend::AppleGpu,
+                &sizing,
+                seats,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                },
+            )
+            .expect("an Apple DSpine charge")
+            .expect("a plan")
+        };
+        assert_eq!(
+            bytes(8),
+            apple_dspine::dspine_device_bytes(&shape, 8, prefill_chunk_tokens())
+                .expect("the backend's")
+        );
+        assert_eq!(bytes(8), bytes(128));
+        // a seat below eight takes one ring more and that ring's share of the draft pass's buffers
+        assert_eq!(
+            bytes(8) - bytes(7),
+            (240 << 20) + apple_dspine::dspine_working_bytes(&shape, 8, prefill_chunk_tokens())
+                - apple_dspine::dspine_working_bytes(&shape, 7, prefill_chunk_tokens()),
+            "one ring"
+        );
+        assert_eq!(
+            drafter_host_bytes(Backend::AppleGpu, &sizing)
+                .expect("an answer")
+                .expect("a figure"),
+            0
+        );
+        assert_eq!(
+            drafter_attach_bytes(Backend::AppleGpu, &sizing, (248_320, 5120, 1), true),
+            0
+        );
+        let kind = Some(DrafterKind::DSpine);
+        assert_eq!(drafter_rings(Backend::AppleGpu, kind, 128), 8);
+        assert_eq!(drafter_rings(Backend::AppleGpu, kind, 3), 3);
+        assert_eq!(
+            drafter_rings(Backend::AppleGpu, Some(DrafterKind::DFlash), 128),
+            128
+        );
+        assert_eq!(
+            dspine_verify_rows(Backend::AppleGpu, 1),
+            Some([12, 8, 8, 8, 8, 8, 8, 8])
+        );
+    }
+
+    /// **The AMD drafter is charged its ring pool, not a ring a slot, and the 27B pair then derives the ceiling**
+    /// (owner decision of 2026-11-07): the charge is the same beside 16 and beside 128 slots (it is the backend's own
+    /// sizing, which the plugin allocates from), the start line names `min(slots, 16)` rings, and a pool that the
+    /// measured 60-slot run left at 9,960 blocks (one ring a slot) holds 128 slots and at least the 12,928 blocks of a
+    /// 204,800-token request when the rings are the pool's. The model is calibrated on that measured point
+    /// (`evidence/TF-P02-104/amd-drafter-footprint-numbers-20261107.md`: 9,960 blocks at 60 slots, 266,276 B a block,
+    /// about 24.1 blocks of other cost a slot) and prices the drafter by the real sizing. **Mutation caught:** a charge
+    /// that follows the slots (the old 60 slots come back), a pool of more than 16 rings.
+    #[test]
+    fn amd_charges_the_ring_pool_and_the_27b_pair_derives_the_ceiling() {
+        use tenta_serving::slots::{SlotStop, fit_slots};
+        let shape = tenta_serving::dflash::DFlashShape {
+            model_dim: 5120,
+            hidden_dim: 17408,
+            block_size: 8,
+            mask_token: 248_070,
+            target_layers: vec![5, 19, 33, 47, 61],
+            layers: 5,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+        };
+        let sizing = DrafterSizing::DFlash(&shape);
+        let bytes = |slots: usize| {
+            drafter_device_bytes(
+                Backend::Amd,
+                &sizing,
+                slots,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                },
+            )
+            .expect("a plan")
+            .expect("the AMD drafter plan")
+        };
+        assert_eq!(bytes(16), bytes(60));
+        assert_eq!(bytes(60), bytes(128));
+        assert_eq!(
+            drafter_rings(Backend::Amd, Some(DrafterKind::DFlash), 128),
+            16
+        );
+        assert_eq!(
+            drafter_rings(Backend::Amd, Some(DrafterKind::DFlash), 60),
+            16
+        );
+        assert_eq!(drafter_rings(Backend::Amd, None, 5), 5);
+        assert_eq!(
+            drafter_rings(Backend::Amd, Some(DrafterKind::DSpine), 60),
+            8
+        );
+        const RING: u64 = 94_371_840;
+        const BLOCK: u64 = 266_276;
+        let other_a_slot = BLOCK * 241 / 10;
+        // the pool in bytes a slot count leaves, calibrated on the measured one-ring-a-slot point
+        let calibration = 9_960 * BLOCK + 60 * other_a_slot + bytes(60) + 44 * RING;
+        let pool_at = |slots: usize, rings: u64| {
+            let held = calibration.saturating_sub(slots as u64 * other_a_slot + bytes(slots))
+                - rings * RING;
+            held / BLOCK
+        };
+        let derive = |per_slot_rings: bool| {
+            fit_slots(128, SlotStop::Ceiling, 161, 12_832, 1_024, |slots| {
+                let extra = if per_slot_rings {
+                    slots.saturating_sub(16) as u64
+                } else {
+                    0
+                };
+                Ok(Some(pool_at(slots, extra)))
+            })
+            .expect("a fit")
+        };
+        let per_slot = derive(true);
+        assert_eq!((per_slot.slots, per_slot.pool_blocks), (60, 9_960));
+        let pooled = derive(false);
+        assert_eq!(pooled.slots, 128);
+        assert!(pooled.pool_blocks >= 12_928, "{}", pooled.pool_blocks);
+        assert!(pooled.pool_blocks > 23_000, "{}", pooled.pool_blocks);
+    }
+
+    /// **The AMD pair hands serving its own DSpine verify round cost, and the shared rule then picks the
+    /// widths its sweep measured** (windows a49-avw and a49-avw3, owner decision of 2026-11-12,
+    /// "adaptive"): the row is the backend's (the verify part of `pass_cost(2)`), one card states none; at the
+    /// acceptance each sweep prompt showed (one client, its widest run's accepted over accepted plus
+    /// verify rounds) the rule keeps the table's 16 rows at 2K, 8K and 32K (the sweep's fastest at 8K
+    /// and 32K) and narrows at 64K and 128K to 11 and 9 rows (the sweep's fastest there was 8, the table's
+    /// 16 the slowest but one); beside two to eight requests the table's 8 is the cap, which the sweep
+    /// measured fastest at 2, 4 and 8 clients of 8K and 4 of 32K; the width never grows with the context.
+    #[test]
+    fn the_amd_pair_prices_dspine_verify_and_the_rule_picks_its_sweeps_widths() {
+        use tenta_serving::execute::adaptive_verify_rows;
+        let verify_of = |backend, ranks| pass_cost(backend, ranks, None).and_then(|row| row.verify);
+        let cost = verify_of(Backend::Amd, 2).expect("the pair's row");
+        assert_eq!(
+            Some(cost),
+            tenta_backend_amd::kernels::dspine::pass_cost(2).and_then(|row| row.verify)
+        );
+        assert!(verify_of(Backend::Amd, 1).is_none());
+        assert!(verify_of(Backend::Cpu, 1).is_none());
+        let table = dspine_verify_rows(Backend::Amd, 2).expect("the pair's table");
+        // (acceptance, position, width): 2K, 8K, 32K, 64K, 128K at one client
+        for (acceptance, position, rows) in [
+            (0.808, 2_176, 16),
+            (0.835, 8_320, 16),
+            (0.800, 32_896, 16),
+            (0.722, 65_664, 11),
+            (0.722, 131_200, 9),
+        ] {
+            assert_eq!(
+                adaptive_verify_rows(table[0], acceptance, position, cost),
+                rows,
+                "{position}"
+            );
+        }
+        // two to eight requests: the table's 8 at every measured cell
+        for (acceptance, position) in [
+            (0.807, 9_000),
+            (0.768, 9_000),
+            (0.734, 33_800),
+            (0.778, 9_000),
+        ] {
+            assert_eq!(
+                adaptive_verify_rows(table[7], acceptance, position, cost),
+                8
+            );
+        }
+        // a request whose drafts are mostly rejected narrows, never under two rows
+        assert_eq!(adaptive_verify_rows(table[0], 0.5, 131_072, cost), 5);
+        assert_eq!(adaptive_verify_rows(table[0], 0.0, 0, cost), 2);
+        let mut previous = usize::MAX;
+        for position in [0_u64, 8_192, 32_768, 65_536, 131_072, 262_144] {
+            let rows = adaptive_verify_rows(table[0], 0.75, position, cost);
+            assert!(rows <= previous, "{position}: {rows} after {previous}");
+            previous = rows;
+        }
+    }
+
+    /// AMD's rows are unchanged for DFlash and absent for a MTP head.
+    #[test]
+    fn amd_sizes_no_mtp_head_and_the_cpu_sizes_nothing() {
+        let plan =
+            tenta_serving::mtp::planned(tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km)
+                .expect("the stock plan");
+        let sizing = DrafterSizing::Mtp {
+            shape: &plan.shape,
+            image_bytes: plan.image_bytes,
+            window: 4096,
+        };
+        assert!(
+            drafter_device_bytes(
+                Backend::Amd,
+                &sizing,
+                1,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+            .is_none()
+        );
+        assert!(drafter_host_bytes(Backend::Amd, &sizing).is_none());
+        assert!(
+            drafter_device_bytes(
+                Backend::Cpu,
+                &sizing,
+                1,
+                DrafterTarget {
+                    window: 262_144,
+                    shape: &qwen38_27b(),
+                    unified: false,
+                }
+            )
+            .is_none()
+        );
+        assert!(drafter_host_bytes(Backend::Cpu, &sizing).is_none());
+        assert_eq!(MTP_HOST_BYTES, 0);
+    }
+}
+
+/// What detection reads about this build and machine, as data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DetectionFacts {
+    /// Every `--model` is an `.onnx` file.
+    pub all_graph_models: bool,
+    /// Built with `apple-gpu` for macOS aarch64.
+    pub apple_gpu_build: bool,
+    /// Built with the `amd` feature for Linux.
+    pub amd_build: bool,
+    /// The machine's KFD topology lists an RDNA4 card. A KFD node alone is not one: an integrated
+    /// AMD GPU or a card of another generation has it too.
+    pub rdna4_card_present: bool,
+    /// Built with the `nvidia` feature for Linux or Windows.
+    pub nvidia_build: bool,
+    /// The NVIDIA driver loads and lists a card. Asked only where no earlier backend was found (the
+    /// driver's library is loaded to ask).
+    pub nvidia_card_present: bool,
+}
+
+impl DetectionFacts {
+    /// This build and machine, with the cheap host probes.
+    pub(crate) fn of_this_host(all_graph_models: bool) -> Self {
+        // The parser tests write command lines for the card this binary was written for; their
+        // outcome must not depend on the machine running them. Detection itself is tested as data.
+        #[cfg(test)]
+        return Self {
+            all_graph_models,
+            apple_gpu_build: false,
+            amd_build: true,
+            rdna4_card_present: true,
+            nvidia_build: false,
+            nvidia_card_present: false,
+        };
+        #[cfg(not(test))]
+        {
+            let apple_gpu_build = cfg!(all(
+                feature = "apple-gpu",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ));
+            // The `amd` feature is on by default everywhere but the backend only exists on Linux.
+            let amd_build = cfg!(all(feature = "amd", target_os = "linux"));
+            let rdna4_card_present = amd_build && rdna4_card_present();
+            let nvidia_build = cfg!(all(
+                feature = "nvidia",
+                any(target_os = "linux", target_os = "windows")
+            ));
+            let found_earlier = all_graph_models || apple_gpu_build || rdna4_card_present;
+            Self {
+                all_graph_models,
+                apple_gpu_build,
+                amd_build,
+                rdna4_card_present,
+                nvidia_build,
+                nvidia_card_present: nvidia_build && !found_earlier && nvidia_card_present(),
+            }
+        }
+    }
+}
+
+/// **The backend word a command line without `--backend` gets**: `cpu` for ONNX graphs (the only
+/// backend that runs them), else `apple-gpu` on an Apple build, else `amd` on an AMD build of a
+/// machine with an RDNA4 card, else `nvidia` on an NVIDIA build of a machine whose driver lists a
+/// card, else a refusal naming what this build and machine offer. Never a backend that cannot run
+/// the models.
+pub(crate) fn detect(facts: DetectionFacts) -> Result<&'static str, String> {
+    if facts.all_graph_models {
+        return Ok("cpu");
+    }
+    if facts.apple_gpu_build {
+        return Ok("apple-gpu");
+    }
+    if facts.amd_build && facts.rdna4_card_present {
+        return Ok("amd");
+    }
+    if facts.nvidia_build && facts.nvidia_card_present {
+        return Ok("nvidia");
+    }
+    let built = |built: bool| if built { "yes" } else { "no" };
+    Err(format!(
+        "no GPU backend available: this build has apple-gpu={} amd={}{} nvidia={}{}; pass \
+         --backend cpu to run on the CPU",
+        built(facts.apple_gpu_build),
+        built(facts.amd_build),
+        if facts.amd_build && !facts.rdna4_card_present {
+            " (this machine has no RDNA4 card)"
+        } else {
+            ""
+        },
+        built(facts.nvidia_build),
+        if facts.nvidia_build && !facts.nvidia_card_present {
+            " (the NVIDIA driver lists no card)"
+        } else {
+            ""
+        },
+    ))
+}
+
+/// **The bytes `backend` would keep in host memory if asked, so that the default drafter fits** (the host
+/// embedding of a hybrid NVIDIA model on a discrete card; zero for every other backend, a dense shape, a
+/// unified-memory machine). The slot derivation takes it where
+/// the drafter does not fit beside the target without it, or where it serves more slots beside the drafter.
+pub(crate) fn host_resident_offer(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> u64 {
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    let _ = shape;
+    match backend {
+        Backend::Amd | Backend::Cpu => 0,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => 0,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if nvidia_unified() => 0,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::engine::host_embedding_offer(
+            shape.vocabulary,
+            shape.hidden,
+            shape.recurrence_present == 1,
+        ),
+    }
+}
+
+/// **Asks `backend` to keep what [`host_resident_offer`] names in host memory (or stops asking)**, for the
+/// drafter's room; the placement reports read after it and the loads that follow carry the request.
+pub(crate) fn request_host_resident(backend: Backend, keep: bool) {
+    match backend {
+        Backend::Amd | Backend::Cpu => {}
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => {}
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => tenta_backend_nvidia::engine::keep_host_embedding_for_drafter(keep),
+    }
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    let _ = keep;
+}
+
+#[cfg(test)]
+mod detection_tests {
+    use super::{DetectionFacts, detect};
+
+    const NONE: DetectionFacts = DetectionFacts {
+        all_graph_models: false,
+        apple_gpu_build: false,
+        amd_build: false,
+        rdna4_card_present: false,
+        nvidia_build: false,
+        nvidia_card_present: false,
+    };
+
+    #[test]
+    fn detection_table() {
+        let onnx = DetectionFacts {
+            all_graph_models: true,
+            apple_gpu_build: true,
+            amd_build: true,
+            rdna4_card_present: true,
+            nvidia_build: true,
+            nvidia_card_present: true,
+        };
+        assert_eq!(detect(onnx), Ok("cpu"));
+        let apple = DetectionFacts {
+            apple_gpu_build: true,
+            amd_build: true,
+            rdna4_card_present: true,
+            ..NONE
+        };
+        assert_eq!(detect(apple), Ok("apple-gpu"));
+        let amd = DetectionFacts {
+            amd_build: true,
+            rdna4_card_present: true,
+            ..NONE
+        };
+        assert_eq!(detect(amd), Ok("amd"));
+        // an AMD build beside an NVIDIA card (the release's Linux binary on an NVIDIA machine, also
+        // one whose processor has an AMD GPU): the card the machine has is the backend
+        let nvidia = DetectionFacts {
+            amd_build: true,
+            nvidia_build: true,
+            nvidia_card_present: true,
+            ..NONE
+        };
+        assert_eq!(detect(nvidia), Ok("nvidia"));
+        let both = DetectionFacts {
+            rdna4_card_present: true,
+            ..nvidia
+        };
+        assert_eq!(detect(both), Ok("amd"));
+        let no_driver = DetectionFacts {
+            nvidia_build: true,
+            ..NONE
+        };
+        let refused = detect(no_driver).expect_err("an NVIDIA build with no card");
+        assert!(
+            refused.contains("nvidia=yes (the NVIDIA driver lists no card)"),
+            "{refused}"
+        );
+        let no_node = DetectionFacts {
+            amd_build: true,
+            ..NONE
+        };
+        let refused = detect(no_node).expect_err("an AMD build with no RDNA4 card");
+        assert!(
+            refused.contains("amd=yes (this machine has no RDNA4 card)"),
+            "{refused}"
+        );
+        let bare = detect(NONE).expect_err("nothing offered");
+        assert_eq!(
+            bare,
+            "no GPU backend available: this build has apple-gpu=no amd=no nvidia=no; pass \
+             --backend cpu to run on the CPU"
+        );
+        let node_without_build = DetectionFacts {
+            rdna4_card_present: true,
+            ..NONE
+        };
+        assert!(detect(node_without_build).is_err());
+    }
+
+    /// A pass equal to the chunk (the 4090's 256 and 256) cannot hold a chunk beside decode rows
+    /// and the start-up line says off; 512 over 256 is on. Fails if the rule is dropped.
+    #[test]
+    fn a_pass_under_the_chunk_plus_riders_turns_mixed_rounds_off() {
+        let line = super::pass_under_chunk(256, 256).expect("256 over 256 never fits a rider");
+        assert!(line.starts_with("mixed_rounds=off reason="), "{line}");
+        assert!(super::pass_under_chunk(287, 256).is_some());
+        assert!(super::pass_under_chunk(288, 256).is_none());
+        assert!(super::pass_under_chunk(512, 256).is_none());
+    }
+}
+
+#[cfg(test)]
+mod reference_padding_cap_tests {
+    use super::{Backend, reference_padding_cap};
+    use tenta_serving::slots::{REFERENCE_CHUNK, reference_blocks};
+
+    /// **Only the AMD pair counts the whole padding; the CPU (and the Apple GPU and NVIDIA wherever
+    /// they are built) derive exactly as before**, on the representative inputs of each: the CPU's
+    /// 16,384 window with its 256 chunk, the AMD pair's 2,048 chunk at positions 2,048 and 8,192.
+    #[test]
+    fn only_the_amd_pair_counts_the_whole_padding() {
+        assert_eq!(reference_padding_cap(Backend::Amd), usize::MAX);
+        assert_eq!(reference_padding_cap(Backend::Cpu), REFERENCE_CHUNK);
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(reference_padding_cap(Backend::AppleGpu), REFERENCE_CHUNK);
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        assert_eq!(reference_padding_cap(Backend::Nvidia), REFERENCE_CHUNK);
+        let reference = |backend, window, chunk| {
+            reference_blocks(
+                window,
+                256,
+                chunk,
+                chunk,
+                16,
+                reference_padding_cap(backend),
+            )
+        };
+        // AMD: 161 blocks at 8,192 positions, the 128-block window at 2,048 (was 49)
+        assert_eq!(reference(Backend::Amd, 8_192, 2_048), 161);
+        assert_eq!(reference(Backend::Amd, 2_048, 2_048), 128);
+        // CPU: the 256 chunk and padding, 16,384 positions: 769 positions, 49 blocks, as before
+        assert_eq!(reference(Backend::Cpu, 16_384, 256), 49);
+        // a wide pass on a backend that keeps the cap is still sized by its grid
+        assert_eq!(reference(Backend::Cpu, 8_192, 2_048), 49);
+    }
+}
+
+#[cfg(test)]
+mod pass_rules_tests {
+    use super::drafter_sizing_tests::qwen38_27b;
+    use super::*;
+    use tenta_serving::concurrent::BackendRules;
+
+    /// The exact plan with an f16 cache, the one every mixed-round proof ran under.
+    const EXACT: crate::precision::ServedMixedPlan = crate::precision::ServedMixedPlan {
+        exact_compute: true,
+        kv_cache: "f16",
+    };
+
+    /// A hybrid model on one card with nothing attached, its drafter table `drafter_table`.
+    fn hybrid(
+        shape: &tenta_serving::plugin::ModelShapeRepr,
+        drafter_table: DrafterTable,
+    ) -> PassFacts<'_> {
+        PassFacts {
+            seats_rewind: false,
+            shape,
+            cards: 1,
+            plan: EXACT,
+            drafter_attached: !matches!(drafter_table, DrafterTable::None),
+            drafter_table,
+            tower: false,
+        }
+    }
+
+    /// What a backend other than NVIDIA reads off the device: a chunk's pass, one chunk a call, no rule, no capability.
+    fn fixed() -> DeviceFigures {
+        DeviceFigures {
+            pass_rows: 256,
+            prefill_call_rows: 0,
+            pass_rule: String::new(),
+            compute_capability: None,
+        }
+    }
+
+    /// **AMD's row is today's** (ADR-0069 step 6 S6-1a, behaviour-neutral): a chunk's pass, one chunk a call, mixed
+    /// rounds refused with the start line's words byte for byte, no mixed pass feeding the drafter, and the DSpine and
+    /// DFlash 2 tables and the DSpine round cost the backend's own (the pair's cost row, none on one card).
+    ///
+    /// **Mutation (run).** Read the DFlash table for a DSpine drafter in `compose_pass_rules`: the DSpine rows differ
+    /// from the backend's and this fails.
+    #[test]
+    fn amd_states_todays_rules() {
+        let shape = qwen38_27b();
+        let (rules, line) =
+            compose_pass_rules(Backend::Amd, hybrid(&shape, DrafterTable::None), fixed());
+        assert_eq!(rules, BackendRules::UNBATCHED);
+        assert_eq!(
+            line,
+            "mixed_rounds=off reason=\"a one-token chunk runs the prompt road's attention, \
+             recurrence and head, not the step's, and prefill_packed refuses one-token chunks \
+             (ADR-0062)\""
+        );
+        for devices in [1, 2] {
+            let (dspine, _) = compose_pass_rules(
+                Backend::Amd,
+                hybrid(&shape, DrafterTable::DSpine { devices }),
+                fixed(),
+            );
+            assert_eq!(
+                dspine.drafter_verify_rows,
+                Some(tenta_backend_amd::kernels::dspine::dspine_verify_rows(
+                    devices
+                ))
+            );
+            assert_eq!(
+                dspine.pass_cost.and_then(|row| row.verify),
+                tenta_backend_amd::kernels::dspine::pass_cost(devices).and_then(|row| row.verify)
+            );
+            assert_eq!(dspine.mixed, None);
+            let (dflash, _) = compose_pass_rules(
+                Backend::Amd,
+                hybrid(&shape, DrafterTable::DFlash { devices }),
+                fixed(),
+            );
+            assert_eq!(
+                dflash.drafter_verify_rows,
+                Some(tenta_backend_amd::kernels::dflash::dflash_verify_rows(
+                    devices
+                ))
+            );
+            assert_eq!(
+                dflash.pass_cost, None,
+                "a DFlash 2 drafter reads no round cost"
+            );
+        }
+        let (pair, _) = compose_pass_rules(
+            Backend::Amd,
+            hybrid(&shape, DrafterTable::DSpine { devices: 2 }),
+            fixed(),
+        );
+        assert!(
+            pair.pass_cost.and_then(|row| row.verify).is_some(),
+            "the pair states its row"
+        );
+    }
+
+    /// **No backend states a prompt part, and the pair's row is its DSpine verify part alone** (ADR-0069 step 6, S6-1d
+    /// and the coordinator's ruling after it): with no drafter, AMD on one card and on a group of two, three, four and
+    /// eight cards and the CPU hand on no row, and NVIDIA on its three architectures (where built) answers `None`, so
+    /// the hold prices by what ran; beside a DSpine drafter on the pair the row is its verify part, the figures it was
+    /// as `VerifyWidthCost` and then `drafter_verify_cost` (base 0.0011, row 0, growth 0.0002 a thousand positions),
+    /// nothing else stated, and one card states none.
+    #[test]
+    fn no_backend_states_a_pass_cost_row_and_the_pairs_verify_view_is_its_fit() {
+        let shape = qwen38_27b();
+        for cards in [0, 1, 2, 3, 4, 8] {
+            for backend in [Backend::Amd, Backend::Cpu] {
+                let facts = PassFacts {
+                    cards,
+                    ..hybrid(&shape, DrafterTable::None)
+                };
+                let (rules, _) = compose_pass_rules(backend, facts, fixed());
+                assert_eq!(rules.pass_cost, None, "{backend:?} x {cards}");
+            }
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        for capability in [(8, 6), (8, 9), (12, 1)] {
+            assert_eq!(
+                pass_cost(Backend::Nvidia, 1, Some(capability)),
+                None,
+                "{capability:?}"
+            );
+        }
+        let (pair, _) = compose_pass_rules(
+            Backend::Amd,
+            hybrid(&shape, DrafterTable::DSpine { devices: 2 }),
+            fixed(),
+        );
+        assert_eq!(
+            pair.pass_cost,
+            Some(tenta_serving::execute::PassCostRow {
+                verify: Some(tenta_serving::execute::PassCost {
+                    base_per_k: 0.0011,
+                    row: 0.0,
+                    row_per_k: 0.0002,
+                }),
+                ..tenta_serving::execute::PassCostRow::NOTHING
+            }),
+            "the pair states its verify part alone"
+        );
+        let (one, _) = compose_pass_rules(
+            Backend::Amd,
+            hybrid(&shape, DrafterTable::DSpine { devices: 1 }),
+            fixed(),
+        );
+        assert_eq!(one.pass_cost, None);
+    }
+
+    /// **Each DSpine seat's adaptive width on AMD is as before the verify part moved into the row** (the coordinator's
+    /// ruling after S6-1d: `BackendRules::drafter_verify_cost` deleted, its figure the verify part of `pass_cost`): over
+    /// 20,000 random requests (live 0 to 10, contexts to 160K, acceptance 0 to 1) on the pair (a tensor group of two and
+    /// a span of two over one card's composition), on one card and with a DFlash 2 drafter on the pair, the width the
+    /// composed row gives (its table's entry, cut by `adaptive_verify_rows` at its verify part) is the old composition's:
+    /// the same table and, beside a DSpine drafter on the pair only, the old `VerifyWidthCost` literal 0.0011 / 0 /
+    /// 0.0002. Every width occurs narrowed below the table's somewhere.
+    ///
+    /// **Mutation (run).** Read the verify part over the model's tensor group instead of the drafter's devices in
+    /// `card_pass_cost`: the span of two over one card's composition loses its cost and this fails.
+    #[test]
+    fn each_dspine_seats_adaptive_width_on_amd_is_as_before() {
+        use tenta_serving::execute::{PassCost, adaptive_verify_rows};
+        let shape = qwen38_27b();
+        let old_pair = PassCost {
+            base_per_k: 0.0011,
+            row: 0.0,
+            row_per_k: 0.0002,
+        };
+        // (cards, drafter table, the old composition's table and cost)
+        let cases = [
+            (
+                2,
+                DrafterTable::DSpine { devices: 2 },
+                tenta_backend_amd::kernels::dspine::dspine_verify_rows(2),
+                Some(old_pair),
+            ),
+            (
+                1,
+                DrafterTable::DSpine { devices: 2 },
+                tenta_backend_amd::kernels::dspine::dspine_verify_rows(2),
+                Some(old_pair),
+            ),
+            (
+                1,
+                DrafterTable::DSpine { devices: 1 },
+                tenta_backend_amd::kernels::dspine::dspine_verify_rows(1),
+                None,
+            ),
+            (
+                2,
+                DrafterTable::DFlash { devices: 2 },
+                tenta_backend_amd::kernels::dflash::dflash_verify_rows(2),
+                None,
+            ),
+        ];
+        let width = |table: &[usize], cost: Option<PassCost>, live: usize, context, acceptance| {
+            let most = table
+                .get(live.max(1) - 1)
+                .copied()
+                .filter(|rows| *rows >= 2)?;
+            Some(cost.map_or(most, |cost| {
+                adaptive_verify_rows(most, acceptance, context, cost)
+            }))
+        };
+        let mut state = 0x00ad_a971_7e00_0003_u64;
+        let mut draw = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound.max(1)
+        };
+        let mut narrowed = 0;
+        for (cards, drafter_table, old_table, old_cost) in cases {
+            let facts = PassFacts {
+                cards,
+                ..hybrid(&shape, drafter_table)
+            };
+            let (rules, _) = compose_pass_rules(Backend::Amd, facts, fixed());
+            let table = rules.drafter_verify_rows.expect("AMD's table");
+            assert_eq!(table, old_table, "{cards} cards, {drafter_table:?}");
+            let cost = rules.pass_cost.and_then(|row| row.verify);
+            assert_eq!(cost, old_cost, "{cards} cards, {drafter_table:?}");
+            for _ in 0..20_000 {
+                let live = draw(11) as usize;
+                let context = draw(160_001);
+                let acceptance = draw(1_001) as f64 / 1_000.0;
+                let new = width(&table, cost, live, context, acceptance);
+                let old = width(&old_table, old_cost, live, context, acceptance);
+                assert_eq!(
+                    new, old,
+                    "{cards} cards, {drafter_table:?}, live {live}, {context}, {acceptance}"
+                );
+                if new.is_some_and(|rows| rows < table[live.max(1) - 1]) {
+                    narrowed += 1;
+                }
+            }
+        }
+        assert!(narrowed > 1_000, "{narrowed} widths narrowed");
+    }
+
+    /// **The CPU's row is today's**: the qwen35-hybrid's mixed round unproven, said by name; no drafter table, whatever
+    /// drafter is named (the CPU runs none).
+    #[test]
+    fn the_cpu_is_unproven_and_states_no_tables() {
+        let shape = qwen38_27b();
+        let (rules, line) =
+            compose_pass_rules(Backend::Cpu, hybrid(&shape, DrafterTable::None), fixed());
+        assert_eq!(rules, BackendRules::UNBATCHED);
+        assert_eq!(
+            line,
+            "mixed_rounds=off reason=\"not proven bit for bit yet: a serving run of the CPU \
+             qwen35-hybrid whose digests equal the separate words\""
+        );
+        // a drafter attached: no table, and the drafter's own reason before the declaration's
+        let (rules, line) = compose_pass_rules(
+            Backend::Cpu,
+            hybrid(&shape, DrafterTable::DSpine { devices: 1 }),
+            fixed(),
+        );
+        assert_eq!(rules, BackendRules::UNBATCHED);
+        assert_eq!(
+            line,
+            "mixed_rounds=off reason=\"a drafter is attached; a mixed pass captures no drafter \
+             context and no verify run rides (ADR-0062 S2)\""
+        );
+    }
+
+    /// **The start line's words are `mixed_rounds`' and the packed-call rule's, joined as before**, and a plan that is
+    /// not exact in every part never mixes, said by name.
+    #[test]
+    fn the_start_line_joins_the_packed_call_rule() {
+        let shape = qwen38_27b();
+        let figures = DeviceFigures {
+            pass_rule: "pass_rule=a-rule".to_owned(),
+            ..fixed()
+        };
+        let (_, line) =
+            compose_pass_rules(Backend::Amd, hybrid(&shape, DrafterTable::None), figures);
+        assert!(line.starts_with("mixed_rounds=off reason=\"a one-token chunk"));
+        assert!(line.ends_with("(ADR-0062)\" pass_rule=a-rule"), "{line}");
+        let (rules, line) = compose_pass_rules(
+            Backend::Cpu,
+            PassFacts {
+                plan: crate::precision::ServedMixedPlan {
+                    exact_compute: false,
+                    kv_cache: "f16",
+                },
+                ..hybrid(&shape, DrafterTable::None)
+            },
+            fixed(),
+        );
+        assert_eq!(rules.mixed, None);
+        assert!(line.contains("the effective plan is not exact"), "{line}");
+    }
+
+    /// **NVIDIA's row is today's**: its hybrid engine's mixed rounds declared in its proof's scope (an sm_86 card, one
+    /// card, the exact plan, no drafter or tower) over the plugin's pass rows, its mixed pass feeding a drafter, its
+    /// packed-call rows and rule as the plugin read them; the dense engine refused; a GB10 hybrid unproven; a pass that
+    /// cannot hold a chunk beside the riders off by name; no drafter table.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn nvidia_declares_its_hybrid_in_its_scope() {
+        let shape = qwen38_27b();
+        let sm86 = || DeviceFigures {
+            pass_rows: 1024,
+            prefill_call_rows: 1024,
+            pass_rule: "pass_rule=a-rule".to_owned(),
+            compute_capability: Some((8, 6)),
+        };
+        let (rules, line) = compose_pass_rules(
+            Backend::Nvidia,
+            hybrid(&shape, DrafterTable::DFlash { devices: 1 }),
+            sm86(),
+        );
+        // a drafter attached is outside the proof's scope: unproven, the drafter table none
+        assert_eq!(rules.mixed, None);
+        assert_eq!(rules.drafter_verify_rows, None);
+        assert!(line.starts_with("mixed_rounds=off"), "{line}");
+        let (rules, line) =
+            compose_pass_rules(Backend::Nvidia, hybrid(&shape, DrafterTable::None), sm86());
+        assert_eq!(
+            rules,
+            BackendRules {
+                pass_rows: 1024,
+                prefill_call_rows: 1024,
+                mixed: Some(tenta_serving::concurrent::MixedRounds { pass_rows: 1024 }),
+                mixed_feeds_drafter: true,
+                drafter_verify_rows: None,
+                pass_cost: None,
+            }
+        );
+        assert_eq!(
+            line,
+            "mixed_rounds=on pass_rows=1024 source=\"declared\" pass_rule=a-rule"
+        );
+        let (dense, line) = compose_pass_rules(
+            Backend::Nvidia,
+            PassFacts {
+                seats_rewind: true,
+                ..hybrid(&shape, DrafterTable::None)
+            },
+            sm86(),
+        );
+        assert_eq!(dense.mixed, None);
+        assert!(
+            line.starts_with("mixed_rounds=off reason=\"the dense engine's prompt attention"),
+            "{line}"
+        );
+        let (gb10, line) = compose_pass_rules(
+            Backend::Nvidia,
+            hybrid(&shape, DrafterTable::None),
+            DeviceFigures {
+                compute_capability: Some((12, 1)),
+                ..sm86()
+            },
+        );
+        assert_eq!(gb10.mixed, None);
+        assert!(line.contains("not proven bit for bit yet"), "{line}");
+        let (narrow, line) = compose_pass_rules(
+            Backend::Nvidia,
+            hybrid(&shape, DrafterTable::None),
+            DeviceFigures {
+                pass_rows: 256,
+                ..sm86()
+            },
+        );
+        assert_eq!(narrow.mixed, None);
+        assert_eq!(
+            line,
+            "mixed_rounds=off reason=\"pass_rows 256 is under the prompt chunk 256 plus 32 decode \
+             rows; a chunk never fits beside the riders\" pass_rule=a-rule"
+        );
+    }
+
+    /// **The Apple GPU's row is today's**: mixed rounds refused by name, its DSpine table its own sweep's and its round
+    /// cost the verify part of `apple_dspine::pass_cost`, no DFlash table and no round cost beside a DFlash drafter.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_gpu_refuses_mixed_rounds() {
+        let shape = qwen38_27b();
+        let (rules, line) = compose_pass_rules(
+            Backend::AppleGpu,
+            hybrid(&shape, DrafterTable::DSpine { devices: 1 }),
+            fixed(),
+        );
+        assert_eq!(rules.mixed, None);
+        // a drafter is attached, and that reason comes first; without one the line is the Apple GPU's own
+        assert!(
+            line.starts_with("mixed_rounds=off reason=\"a drafter is attached"),
+            "{line}"
+        );
+        let (undrafted, line) = compose_pass_rules(
+            Backend::AppleGpu,
+            hybrid(&shape, DrafterTable::None),
+            fixed(),
+        );
+        assert_eq!(undrafted.mixed, None);
+        assert!(
+            line.starts_with("mixed_rounds=off reason=\"a decode row in a wide prompt pass"),
+            "{line}"
+        );
+        assert_eq!(
+            rules.drafter_verify_rows,
+            Some(apple_dspine::dspine_verify_rows())
+        );
+        assert_eq!(
+            rules.pass_cost.and_then(|row| row.verify),
+            Some(tenta_serving::execute::PassCost {
+                base_per_k: 0.0013,
+                row: 0.0066,
+                row_per_k: 0.00139,
+            })
+        );
+        let (dflash, _) = compose_pass_rules(
+            Backend::AppleGpu,
+            hybrid(&shape, DrafterTable::DFlash { devices: 1 }),
+            fixed(),
+        );
+        assert_eq!(dflash.drafter_verify_rows, None);
+        assert_eq!(
+            dflash.pass_cost, None,
+            "a DFlash drafter reads no round cost"
+        );
+    }
+}

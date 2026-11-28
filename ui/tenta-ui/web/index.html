@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TentaForge</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/forge.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="app forge" id="app">
+  <aside class="sidebar">
+    <div class="logo"><span class="mark"><svg class="icon"><use href="#i-forge"/></svg></span><span class="name">TentaForge</span></div>
+    <div class="nav-section"><div class="heading"><svg class="icon"><use href="#i-zap"/></svg>Engine</div>
+      <a class="nav-item" href="#/chat" data-route="chat"><svg class="icon"><use href="#i-message"/></svg>Chats</a>
+      <a class="nav-item" href="#/dashboard" data-route="dashboard"><svg class="icon"><use href="#i-activity"/></svg>Dashboard</a>
+      <a class="nav-item" href="#/models" data-route="models"><svg class="icon"><use href="#i-layers"/></svg>Models</a>
+      <a class="nav-item" href="#/requests" data-route="requests"><svg class="icon"><use href="#i-clock"/></svg>Requests</a>
+      <a class="nav-item" href="#/settings" data-route="settings"><svg class="icon"><use href="#i-settings"/></svg>Settings</a>
+    </div>
+    <div class="footer"><div class="engine-card" id="engine-card"></div></div>
+  </aside>
+  <main class="main" id="view"></main>
+  <div class="cmd" id="palette" hidden></div>
+  <div id="toasts"></div>
+</div>
+<script src="/sprite.js"></script>
+<script type="module" src="/js/main.js"></script>
+</body>
+</html>

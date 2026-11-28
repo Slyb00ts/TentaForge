@@ -1,0 +1,2927 @@
+// =============================================================================
+// File: placement.rs
+// Description: ADR-0039 group 18 for the NVIDIA engine: what the card and the engine cost, answered before
+//              anything is loaded. Descriptive only: no word reserves memory or grants a placement.
+// Example: placement::kv_block_bytes(&shape, ENCODING_FP16, ENCODING_FP16)?
+// =============================================================================
+
+//! The engine (`crate::engine`) pages its key and value pool in blocks of 16 positions, 2 bytes a value (f16), for
+//! the full-attention layers only; a seat's recurrent state and convolution window live beside it; the step
+//! buffers are sized for the most rows one call carries. Every figure below is computed from the same
+//! [`EngineShape`] the engine allocates from, so the report cannot disagree with the allocation.
+
+use crate::engine::{
+    CUDA_POOL_BLOCK_POSITIONS, EngineLimits, EngineShape, PASS_LOGIT_ROWS, honoured_verify_lanes,
+    host_embedding_requested,
+};
+use crate::plugin::card::CardFacts;
+use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use tenta_cache::one_budget::PoolMode;
+use tenta_device::plugin::repr::{
+    CacheEncodingRowRepr, KvBlockBytesRepr, ModelShapeRepr, PlacementCapabilitiesRepr,
+    WorkingSetRepr,
+};
+
+/// Positions one prompt pass covers (the prefill chunk a workspace policy may name): the host's chunk, a whole
+/// number of blocks.
+pub(crate) const NVIDIA_PROMPT_PASS: u64 = 256;
+const _: () = assert!(NVIDIA_PROMPT_PASS.is_multiple_of(CUDA_POOL_BLOCK_POSITIONS as u64));
+/// **The longest prompt pass the engine runs**, which the placement report names (ABI 19's longest pass): a host that
+/// cuts its prompts in chunks of a multiple of [`NVIDIA_PROMPT_PASS`] up to it runs each in one pass, with the same bits
+/// as in passes of 256 rows (a row's products, recurrence and attention are those of its seat's tokens whatever the
+/// pass holds). A tensor group's wider pass reads every rank's weights once a pass: 2,048 prompt tokens on four 3090s
+/// 2,640 tok/s in passes of 256, 2,919 in 512, 3,042 in 1,024 (`prefill_profile`).
+pub const NVIDIA_LONGEST_PROMPT_PASS: u64 = 1024;
+const _: () = assert!(NVIDIA_LONGEST_PROMPT_PASS.is_multiple_of(NVIDIA_PROMPT_PASS));
+
+/// Whether a prompt pass of `rows` is one the engine runs: a whole number of [`NVIDIA_PROMPT_PASS`] up to
+/// [`NVIDIA_LONGEST_PROMPT_PASS`].
+pub(crate) const fn runs_prompt_pass(rows: u64) -> bool {
+    rows > 0 && rows.is_multiple_of(NVIDIA_PROMPT_PASS) && rows <= NVIDIA_LONGEST_PROMPT_PASS
+}
+/// The rows of a packed prompt pass (ABI 30 group 31): chunks of several seats share one read of every layer's
+/// weights, which a lone 256-row chunk is bound by.
+pub(crate) const PACKED_PROMPT_ROWS: u64 = 1024;
+/// The narrowest packed pass: a lone prefill chunk's rows.
+const PACKED_PROMPT_ROWS_FLOOR: u64 = 256;
+/// A dense engine's packed pass is narrowed while the working set it adds over the floor's is more than this
+/// fraction of the card's memory.
+const PACKED_ROWS_CARD_FRACTION: u64 = 8;
+
+/// The pass of a hybrid engine on a card with room (the GB10): a chunk of 256 rows and the decode rows that ride it.
+/// It is a floor under the host's chunk (the plan's `prompt-pass`): [`engine_limits_rows`] takes the widest of the
+/// seats, the chunk and the packed rows, so a host that cuts 1,024-row chunks gets a 1,024-row pass on such a card
+/// (and the engine's in-pass snapshot staging), and one that cuts 256 gets 512 as before.
+const HYBRID_WIDE_ROWS: u64 = 512;
+
+/// **One architecture's wide prompt pass**: chunks of several seats packed into one `prefill_rows` call and one pass of
+/// `rows`, taken by a hybrid engine whose shape adds at most `1 / card_fraction` of the card's memory to its working set
+/// at that width (a pure function of the shape and the card's memory, never of seats, batch or caller). The one line to
+/// change is the table's entry. In a tensor group the figure is one rank's added bytes (its share of the buffers, its attention
+/// workspace and its exchange) held to `1 / group_card_fraction`. **The 1/32 is the author's own choice, not an owner decision**
+/// (a rank holds a share of the weights, so the same bytes cost it fewer slots; 1/64 would refuse 400 MB by 1 %): the 27B adds 986 MB to one card at 1,024 rows, 627 MB to a rank
+/// of two and 400 MB to a rank of four.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WidePass {
+    compute_capability: (u32, u32),
+    rows: u64,
+    card_fraction: u64,
+    /// The fraction a rank of a tensor group may add: a rank holds a share of the weights, so the same bytes cost it fewer slots.
+    group_card_fraction: u64,
+}
+
+impl WidePass {
+    fn fraction(&self, ranks: u64) -> u64 {
+        if ranks > 1 {
+            self.group_card_fraction
+        } else {
+            self.card_fraction
+        }
+    }
+}
+
+/// The architectures whose hybrid engines take a wide pass. sm_86 (the RTX 3090): measured with Qwen3.5 0.8B, 8 and 32
+/// simultaneous requests, prefill +23.7 % and +4.7 %, decode +7.1 % and +2.8 %, p99 first-token time lower
+/// (`evidence/TF-P02-104/scale-32-clients-sm86-20261106.md`). The one sixty-fourth of the card (about 395 MB on a 24 GiB card)
+/// admits the 0.8B (213 MB more working set) and holds the 4B (486 MB: 8 clients prefill +8.6 %, first-token p50 +27 %; 32 clients
+/// prefill -2.9 %, p50 +17 %, two rounds) and the 27B (986 MB) at the floor. The GB10 (sm_121a) has no entry: its measured packed calls raised the
+/// median time to first token from 11.3 to 14.1 s (`evidence/TF-P02-105/spark-baselines.md`).
+const WIDE_PASSES: &[WidePass] = &[WidePass {
+    compute_capability: (8, 6),
+    rows: 1024,
+    card_fraction: 64,
+    group_card_fraction: 32,
+}];
+
+fn wide_pass_of(compute_capability: Option<(u32, u32)>) -> Option<&'static WidePass> {
+    WIDE_PASSES
+        .iter()
+        .find(|entry| Some(entry.compute_capability) == compute_capability)
+}
+
+/// The widest pass any model takes on a card of `compute_capability` (zero: none), the bound a drafter's buffers are sized for
+/// before the model is known.
+#[must_use]
+pub fn wide_pass_ceiling(compute_capability: Option<(u32, u32)>) -> u64 {
+    wide_pass_of(compute_capability).map_or(0, |entry| entry.rows)
+}
+
+/// The bytes one rank of a tensor group of `ranks` allocates outside its weights and pool for `limits`: its widest rank's
+/// step buffers and the key-split prompt attention's workspace, and the exchange (the figures `get_tensor_placement`
+/// answers). `None` when the group cannot be cut.
+pub(crate) fn tensor_rank_working_bytes(
+    whole: &EngineShape,
+    ranks: usize,
+    limits: &EngineLimits,
+) -> Option<u64> {
+    let loaded = EngineLimits {
+        max_blocks: limits.max_blocks + 1,
+        ..*limits
+    };
+    let shapes = crate::tp::rank_shapes(whole, ranks).ok()?;
+    let widest = shapes
+        .iter()
+        .map(|rank| rank.working_bytes(limits) + rank.split_workspace_bytes(&loaded) as u64)
+        .max()?;
+    Some(widest.saturating_add(crate::tp::exchange_bytes(whole, limits, ranks)))
+}
+
+/// The working set a hybrid engine adds at `entry.rows` over the floor's rows, from the shape alone (one seat, 2,048
+/// positions): the figure [`wide_pass_rows`] holds to the card's `1 / card_fraction`. In a tensor group of `ranks` (more
+/// than one) it is the added bytes of one rank (its share of the buffers, its attention workspace and its exchange), which
+/// is the card each rank must fit.
+fn wide_pass_added_bytes(engine: &EngineShape, entry: &WidePass, ranks: u64) -> Option<u64> {
+    let at = |rows: u64| {
+        let limits = engine_limits_rows(1, 2048, NVIDIA_PROMPT_PASS, rows, None).ok()?;
+        if ranks > 1 {
+            tensor_rank_working_bytes(engine, usize::try_from(ranks).ok()?, &limits)
+        } else {
+            Some(engine.working_bytes_in(&limits, 4))
+        }
+    };
+    Some(at(entry.rows)?.saturating_sub(at(PACKED_PROMPT_ROWS_FLOOR)?))
+}
+
+/// The wide pass a hybrid engine takes on a card of `card_total` bytes and `compute_capability`, zero for none (a dense
+/// engine, an architecture with no entry, an unknown card, or a shape adding more than the card's fraction).
+fn wide_pass_rows(
+    engine: &EngineShape,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    let (Some(entry), Some(total)) = (wide_pass_of(compute_capability), card_total) else {
+        return 0;
+    };
+    if engine.is_dense() {
+        return 0;
+    }
+    match wide_pass_added_bytes(engine, entry, ranks) {
+        Some(added) if added <= total / entry.fraction(ranks) => entry.rows,
+        _ => 0,
+    }
+}
+
+/// **The rows one batched prefill call carries for a model of `shape`** on a card of `card_total` bytes and
+/// `compute_capability`: the wide pass of a hybrid shape that fits it, zero (one chunk a call) otherwise.
+#[must_use]
+pub fn prefill_call_rows(
+    shape: &ModelShapeRepr,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    engine_shape(shape).map_or(0, |engine| {
+        wide_pass_rows(&engine, card_total, compute_capability, ranks)
+    })
+}
+
+/// **The rule that chose the call width, for the start line** (`pass_rule=`): which table entry, the working set the
+/// shape adds at its rows and the card's budget, or why there is none.
+#[must_use]
+pub fn prefill_call_rule(
+    shape: &ModelShapeRepr,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> String {
+    let Some(entry) = wide_pass_of(compute_capability) else {
+        return "pass_rule=one-chunk-a-call-architecture".to_owned();
+    };
+    let (Ok(engine), Some(total)) = (engine_shape(shape), card_total) else {
+        return "pass_rule=one-chunk-a-call-unread-shape".to_owned();
+    };
+    if engine.is_dense() {
+        return "pass_rule=one-chunk-a-call-dense".to_owned();
+    }
+    let added = wide_pass_added_bytes(&engine, entry, ranks).unwrap_or(u64::MAX);
+    let budget = total / entry.fraction(ranks);
+    format!(
+        "pass_rule={} prefill_call_rows={} added_mb={} budget_mb={} card_fraction={}",
+        if added <= budget {
+            "wide-pass-shape-cost"
+        } else {
+            "one-chunk-a-call-shape-cost"
+        },
+        wide_pass_rows(&engine, card_total, compute_capability, ranks),
+        added / 1_000_000,
+        budget / 1_000_000,
+        entry.fraction(ranks)
+    )
+}
+
+/// A hybrid engine takes [`HYBRID_WIDE_ROWS`] on a card of at least this size (the GB10's 128 GiB; the few hundred MiB
+/// it adds would cost a 24 GiB card slots, 7 against 10). Shape-free, so the host reads the same answer.
+pub const HYBRID_WIDE_MIN_CARD: u64 = 64 << 30;
+/// Memory kept for the driver and the operating system on a card that shares memory with the host.
+const DRIVER_HEADROOM: u64 = 2 << 30;
+/// The memory kept back where the free figure is live (Windows: NVML, which already leaves out what the desktop and
+/// other processes hold). **A WDDM process may use about 94 % of the card** (the rest is the video memory manager's
+/// and the desktop's): past that the manager pages the process's allocations and the server falls to a quarter of
+/// its speed. Measured on an RTX 4090 with the 27B MXFP4 model, 16 clients, speculation off, answers identical:
+/// 512 MiB kept back (card full to 24.8 GB of 25.8) 59 tokens/s and a TTFT p50 of 22 s; 1.25 GiB (24.5 GB) 89
+/// tokens/s; 2 GiB (23.4 GB used) **324 tokens/s** and 2.7 s; with 512 MiB and the pool cut by hand to 1.5 GiB
+/// (24.2 GB used) 200 tokens/s. The earlier 512 MiB (11 slots, the card never above 23 GB) was right for the count it
+/// measured and wrong once the count grew with the lanes cut (`evidence/TF-P02-104/README.md`).
+const DRIVER_HEADROOM_LIVE: u64 = 2048 << 20;
+/// The page a device allocation is charged in, and the alignment of every seam.
+const GRANULE: u64 = 4096;
+
+/// **What the card has free now**: on Windows NVML's figure (under WDDM the driver's own does not see what the desktop
+/// and other applications hold), elsewhere the driver's `cuMemGetInfo` read with the facts (every process's
+/// allocations counted); `None` for facts read without an opened card, so the report keeps the card's total.
+#[cfg(windows)]
+fn live_free(facts: &CardFacts) -> Option<u64> {
+    crate::driver::nvml_free_memory(facts.pci_domain, facts.pci_bus, facts.pci_device)
+}
+
+#[cfg(not(windows))]
+fn live_free(facts: &CardFacts) -> Option<u64> {
+    facts.free_now
+}
+
+/// The placement report of an opened card.
+pub(crate) fn report(facts: &CardFacts) -> NvidiaResult<PlacementCapabilitiesRepr> {
+    if facts.total_memory == 0 {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "the card reports no memory",
+        ));
+    }
+    // a card that shares the host's memory: what it had before the backend took anything less what the backend holds
+    // (an opened card's facts); for a card's description alone, the host's available memory now
+    let shared = facts.report_free.or_else(|| {
+        facts
+            .integrated
+            .then(crate::driver::host_available_memory)
+            .flatten()
+    });
+    let live = if shared.is_none() {
+        live_free(facts)
+    } else {
+        None
+    };
+    let free = shared
+        .or(live)
+        .map_or(facts.total_memory, |a| a.min(facts.total_memory));
+    let headroom = if live.is_some() {
+        DRIVER_HEADROOM_LIVE
+    } else {
+        DRIVER_HEADROOM
+    };
+    Ok(PlacementCapabilitiesRepr {
+        struct_size: std::mem::size_of::<PlacementCapabilitiesRepr>(),
+        tier_count: PlacementCapabilitiesRepr::ONE_TIER,
+        reserved: 0,
+        device_free: free,
+        device_total: facts.total_memory,
+        host_free: 0,
+        host_total: 0,
+        allocation_granule: GRANULE,
+        alignment: GRANULE,
+        driver_headroom: headroom.min(facts.total_memory),
+        block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
+        prefill_chunk_positions: NVIDIA_LONGEST_PROMPT_PASS,
+    })
+}
+
+/// The cache pairs the engine holds: f16 keys beside f16 values (bit 0).
+pub(crate) const fn cache_encodings() -> CacheEncodingRowRepr {
+    CacheEncodingRowRepr {
+        struct_size: std::mem::size_of::<CacheEncodingRowRepr>(),
+        // f16 beside f16 (bit 0) and, for a dense model, E4M3 beside E4M3 (bit 8)
+        pairs: 1 | (1 << 8),
+        reserved: 0,
+    }
+}
+
+/// Whether a shape is a speech model's: no recurrence and no rotary embedding (Whisper's learned and stored positions),
+/// which the engine sizes as a dense model plus [`speech_extra_bytes`].
+pub(crate) const fn is_speech(shape: &ModelShapeRepr) -> bool {
+    shape.recurrence_present == 0 && shape.rotary_dim == 0
+}
+
+/// The patches of one image row (a 2 x 2 merge group): a tower's `context` is its most patches, its rows a quarter of them.
+pub(crate) const VISION_PATCHES_PER_ROW: u64 = 4;
+
+/// The blocks of a tower's region pool when the host named no pool size (`POOL_WHOLE`): two images of the most rows,
+/// 2 x 4,096 rows = 512 blocks of 16 rows, 83.9 MB, whatever the number of seats. The host's `POOL_POSITIONS`, `POOL_FIT_BUDGET`
+/// and `POOL_FIT_DEVICE` name another size.
+pub(crate) const VISION_DEFAULT_POOL_BLOCKS: u64 = 512;
+
+/// Whether a shape is the vision tower's: a speech shape (no rotary, no recurrence) whose feed-forward is not four times
+/// its width, which Whisper's always is (`SpeechMetadata::model_shape`); the tower's is 4,304 beside 1,152.
+pub(crate) const fn is_vision(shape: &ModelShapeRepr) -> bool {
+    is_speech(shape) && shape.feed_forward != 4 * shape.hidden
+}
+
+/// The device memory a vision tower holds beyond its weights: the window buffers for the most patches a window holds
+/// (`shape.context`). A tower has no decode step, no cache and no pool; the seats' regions are the host's ledger
+/// (`get_cross_region`).
+pub(crate) fn vision_working_bytes(shape: &ModelShapeRepr) -> u64 {
+    let narrow = |value: u64| usize::try_from(value).unwrap_or(usize::MAX / 2);
+    crate::vision::scratch_bytes_for(
+        narrow(shape.hidden),
+        narrow(shape.query_heads),
+        narrow(shape.feed_forward),
+        768,
+        narrow(shape.context),
+    )
+}
+
+/// The memory a speech model's engine holds beyond the dense engine's working set: the encoder's buffers for one 30 s
+/// window (the widest mel taken as 128 bins), the decoder's rows and the logits of every row, and the token embedding's
+/// second copy (row-major beside the tile-major head). Zero for any other model. The seats' cross regions and self
+/// caches are the host's ledger (`SpeechMetadata::seat_bytes`), not this figure.
+pub(crate) fn speech_extra_bytes(shape: &ModelShapeRepr, limits: &EngineLimits) -> u64 {
+    if !is_speech(shape) || is_vision(shape) {
+        return 0;
+    }
+    let (d, rows, vocabulary) = (shape.hidden, limits.max_rows as u64, shape.vocabulary);
+    let (p, frames, bins) = (1500_u64, 3000_u64, 128_u64);
+    let columns = (frames * bins * 3).max(p * 3 * d);
+    let encoder_f32 = columns + frames * d + frames * bins + 12 * p * d;
+    let encoder_f16 = 3 * p * d;
+    let input_half = columns.max(p * 4 * d).max(rows * 4 * d);
+    let decoder_f32 = rows * 13 * d + rows * vocabulary.div_ceil(16) * 16 + 5 * rows;
+    4 * (encoder_f32 + decoder_f32) + 2 * (encoder_f16 + input_half + vocabulary * d)
+}
+
+/// The engine shape a placement shape names, or the reason the engine does not run it.
+pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> {
+    let narrow = |value: u64| {
+        u32::try_from(value).map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))
+    };
+    let dense = shape.recurrence_present == 0;
+    if dense {
+        // the dense engine rotates whole heads; a speech model (no rotary embedding at all) is sized as a dense one
+        if !is_speech(shape) && shape.rotary_dim != shape.head_dim {
+            return Err(NvidiaRefusal::PlacementUnanswered(
+                "a rotary over part of the head is not a shape the dense engine runs",
+            ));
+        }
+    } else if shape.recurrence_full_attention_interval == 0 {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "the engine runs the hybrid recurrence-and-attention shape or the dense one only",
+        ));
+    }
+    Ok(EngineShape {
+        layers: usize::try_from(shape.layers)
+            .map_err(|_| NvidiaRefusal::PlacementUnanswered("layers"))?,
+        hidden: narrow(shape.hidden)?,
+        q_heads: narrow(shape.query_heads)?,
+        kv_heads: narrow(shape.kv_heads)?,
+        head_dim: narrow(shape.head_dim)?,
+        rotary_dim: if is_speech(shape) {
+            usize::try_from(shape.head_dim)
+                .map_err(|_| NvidiaRefusal::PlacementUnanswered("head"))?
+        } else {
+            usize::try_from(shape.rotary_dim)
+                .map_err(|_| NvidiaRefusal::PlacementUnanswered("rotary"))?
+        },
+        rope_base: f32::from_bits(shape.rope_base_bits),
+        eps: f32::from_bits(shape.epsilon_bits),
+        width: if dense {
+            0
+        } else {
+            narrow(shape.recurrence_state)?
+        },
+        key_heads: if dense {
+            0
+        } else {
+            narrow(shape.recurrence_key_heads)?
+        },
+        value_heads: if dense {
+            0
+        } else {
+            narrow(shape.recurrence_value_heads)?
+        },
+        taps: if dense {
+            0
+        } else {
+            narrow(shape.recurrence_conv_kernel)?
+        },
+        interval: if dense {
+            1
+        } else {
+            usize::try_from(shape.recurrence_full_attention_interval)
+                .map_err(|_| NvidiaRefusal::PlacementUnanswered("interval"))?
+        },
+        vocabulary: narrow(shape.vocabulary)?,
+        feed_forward: narrow(shape.feed_forward)?,
+    })
+}
+
+/// What one pool block costs for `shape`: every attention layer holds a key and a value of `kv_elements` values a
+/// position, two bytes a value.
+pub(crate) fn kv_block_bytes(
+    shape: &ModelShapeRepr,
+    key_encoding: u32,
+    value_encoding: u32,
+) -> NvidiaResult<KvBlockBytesRepr> {
+    let e4m3 = key_encoding == KvBlockBytesRepr::ENCODING_FP8_E4M3
+        && value_encoding == KvBlockBytesRepr::ENCODING_FP8_E4M3;
+    if !e4m3
+        && (key_encoding != KvBlockBytesRepr::ENCODING_FP16
+            || value_encoding != KvBlockBytesRepr::ENCODING_FP16)
+    {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "the engine's cache holds f16 keys beside f16 values, or E4M3 beside E4M3 for a dense model, and no other pair",
+        ));
+    }
+    if is_vision(shape) {
+        // A tower's pool holds the rows of its images, not a key/value cache: a block is `CUDA_POOL_BLOCK_POSITIONS` rows
+        // of `projection` (the shape's vocabulary) half-precision values, answered as a key half and a value half of one
+        // layer.
+        if e4m3 {
+            return Err(NvidiaRefusal::PlacementUnanswered(
+                "a vision tower's region pool holds half-precision rows only",
+            ));
+        }
+        let half = u64::from(CUDA_POOL_BLOCK_POSITIONS) * shape.vocabulary;
+        return Ok(KvBlockBytesRepr {
+            struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+            key_encoding,
+            value_encoding,
+            block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
+            cache_layers: 1,
+            key_bytes_per_block: half,
+            value_bytes_per_block: half,
+            key_slack_bytes: 0,
+            value_slack_bytes: 0,
+        });
+    }
+    let engine = engine_shape(shape)?;
+    if e4m3 && !crate::engine::kv_e4m3_width_served(engine.head_dim) {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "the E4M3 cache is built for heads that are a multiple of 64 up to 256, and every width the flash attention serves where it is the attention",
+        ));
+    }
+    let cache_layers = engine.attention_layers() as u64;
+    if cache_layers == 0 {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "a shape with no attention layer",
+        ));
+    }
+    let per_block = if e4m3 {
+        Some(crate::emitter::kernels::kv_e4m3::block_bytes(
+            engine.kv_heads,
+            CUDA_POOL_BLOCK_POSITIONS,
+            engine.head_dim,
+        ))
+    } else {
+        shape
+            .kv_elements
+            .checked_mul(u64::from(CUDA_POOL_BLOCK_POSITIONS))
+            .and_then(|v| v.checked_mul(2))
+    }
+    .filter(|v| *v > 0)
+    .ok_or(NvidiaRefusal::PlacementUnanswered(
+        "a block past 64 bits or of no bytes",
+    ))?;
+    Ok(KvBlockBytesRepr {
+        struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+        key_encoding,
+        value_encoding,
+        block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
+        cache_layers,
+        key_bytes_per_block: per_block,
+        value_bytes_per_block: per_block,
+        key_slack_bytes: 0,
+        value_slack_bytes: 0,
+    })
+}
+
+/// **The records of `P` one seat of `shape` takes** (ADR-0069 step 7's `Pricing::seat_records`, [`NvidiaPricing`]'s
+/// answer): its recurrent state page, every delta layer's window (`taps x channels`, `f32`, all `taps` of the
+/// convolution kept) and state (`state_value_bytes` a value), the engine's own figure
+/// ([`crate::engine::EngineShape::seat_state_bytes_in`], what `snapshot_page_bytes` and the one-budget page maps count a
+/// seat by: the maps' granule rounding is the arenas' fixed slack, `one_budget_fixed_slack`, charged beside the seats);
+/// and its verify lane (a copy of the same, one lane-major run in whole [`crate::engine::ALLOCATION_GRANULE`]s) only
+/// once the lanes are records of `P` ([`crate::engine::VERIFY_LANES_ARE_RECORDS`]; zero today: the lanes are the
+/// seal's one allocation, priced by the working set). A drafter's ring is no record of the target's shape: the host
+/// charges it from the drafter's plan (`planned_drafter_seat_ring`). `None` for a model with no recurrence and a shape
+/// the engine does not run.
+#[must_use]
+pub fn one_budget_seat_records(
+    shape: &ModelShapeRepr,
+    state_value_bytes: u32,
+) -> Option<tenta_pool_runtime::SeatRecords> {
+    seat_records_of(
+        shape,
+        state_value_bytes,
+        crate::engine::VERIFY_LANES_ARE_RECORDS,
+    )
+}
+
+/// [`one_budget_seat_records`] with the switch named (`lanes_are_records`), for the tests to read both roads.
+fn seat_records_of(
+    shape: &ModelShapeRepr,
+    state_value_bytes: u32,
+    lanes_are_records: bool,
+) -> Option<tenta_pool_runtime::SeatRecords> {
+    if shape.recurrence_present == 0 {
+        return None;
+    }
+    let engine = engine_shape(shape).ok()?;
+    let state = engine.seat_state_bytes_in(state_value_bytes);
+    if state == 0 {
+        return None;
+    }
+    let verify = if lanes_are_records {
+        crate::engine::verify_lane_record_bytes(&engine, state_value_bytes)
+    } else {
+        0
+    };
+    Some(tenta_pool_runtime::SeatRecords { state, verify })
+}
+
+/// **The verify lanes a one-budget workspace's seal allocates and its working set prices**: the plan's `verify-lanes` count
+/// (`None`: [`crate::engine::VERIFY_LANES`]), at most that, never cut by the id bound, so the priced figure has no slope in the
+/// seats and holds every lane the seal can allocate (the seal takes the least of it and the ids).
+#[must_use]
+pub(crate) fn one_budget_verify_lanes(planned: Option<u64>) -> usize {
+    let most = crate::engine::VERIFY_LANES;
+    planned.map_or(most, |lanes| {
+        usize::try_from(lanes).unwrap_or(usize::MAX).min(most)
+    })
+}
+
+/// The engine's limits for a workspace of `seats` seats over `positions`, a prefill chunk of `chunk_tokens`, a packed
+/// prompt pass of `packed_rows` rows (`packed_prompt_rows`) and the verify lanes the host asked for (`verify_lanes`,
+/// the `verify-lanes` role's seats; `None` keeps every seat's lane, at most 32: [`honoured_verify_lanes`]).
+pub(crate) fn engine_limits_rows(
+    seats: u64,
+    positions: u64,
+    chunk_tokens: u64,
+    packed_rows: u64,
+    verify_lanes: Option<u64>,
+) -> NvidiaResult<EngineLimits> {
+    let narrow = |value: u64| {
+        usize::try_from(value)
+            .map_err(|_| NvidiaRefusal::PlacementUnanswered("a size past the host width"))
+    };
+    if seats == 0 || chunk_tokens == 0 {
+        return Err(NvidiaRefusal::PlacementUnanswered("no seat or no chunk"));
+    }
+    let blocks = positions
+        .div_ceil(u64::from(CUDA_POOL_BLOCK_POSITIONS))
+        .max(1);
+    let seats_n = narrow(seats)?;
+    // a count past the host width asks more than any engine holds: every seat's lane
+    let asked = verify_lanes.map(|lanes| usize::try_from(lanes).unwrap_or(usize::MAX));
+    Ok(EngineLimits {
+        seats: seats_n,
+        pool_blocks: narrow(blocks.saturating_mul(seats))?,
+        max_blocks: narrow(blocks)?,
+        max_rows: narrow(chunk_tokens.max(packed_rows).max(PASS_LOGIT_ROWS as u64))?,
+        verify_lanes: honoured_verify_lanes(seats_n, asked),
+        state_pages: 0,
+        attention_accumulate: None,
+    })
+}
+
+/// **The least card memory budget for a model's recurrent state pages**: 8 GiB, which is 54 seats of Qwen 3.8 27B
+/// (about 150 MiB each), more than any card of this fleet derives slots for; a larger card allows a quarter of its
+/// memory. It is a stand-in for the memory figure the host will hand over.
+pub(crate) const STATE_POOL_BYTES_FLOOR: u64 = 8 << 30;
+
+/// `limits` with the recurrent state pages one memory budget holds (at most one a seat, at least one): the seats a
+/// workspace names are an id range and decide nothing about the memory of the pool.
+pub(crate) fn with_state_pool(
+    mut limits: EngineLimits,
+    engine: &EngineShape,
+    card_total: Option<u64>,
+) -> EngineLimits {
+    let page = engine.seat_state_bytes();
+    if page == 0 {
+        return limits;
+    }
+    let budget = STATE_POOL_BYTES_FLOOR.max(card_total.unwrap_or(0) / 4);
+    let pages = usize::try_from(budget / page).unwrap_or(usize::MAX).max(1);
+    limits.state_pages = pages.min(limits.seats);
+    limits
+}
+
+/// **The rows of the packed prompt pass of an engine on a card**, decided in this one place and used by the working-set
+/// words, the load (`plan_workspace`) and the tensor placement alike, so that they agree.
+///
+/// - A **hybrid** engine (recurrent layers) takes its architecture's wide pass ([`WIDE_PASSES`]: 1,024 rows on sm_86) when the
+///   working set it adds is at most the table's fraction of the card (the 0.8B and 4B, not the 27B).
+/// - Any other **hybrid** engine takes the floor, 256 rows, unless the card has room for a 512-row pass (the
+///   working set it adds at most a sixty-fourth of the card: the GB10), so that a chunk and its riders share a pass: its working set is dominated by every seat's
+///   recurrent state (about 318 MB a seat for the 27B), a wider pass buys no prefill speed (256 against 512 rows:
+///   the same time to first token, 2.80 against 2.79 s on a 3090) and costs slots (10 against 7 on one 24 GiB card).
+/// - A **dense** engine takes the wide pass unless the working set it adds over the floor's is more than an eighth of
+///   the card's memory; the added part depends on the shape and the rows alone, never on seats, positions or the
+///   recurrent state's width, so the answer is the same at every slot count the host tries and the working set stays
+///   monotonic in seats. An unknown card (`None`) is not narrowed.
+///
+/// A constant rule of the card and the shape: the developer switch `TENTA_NVIDIA_PACKED_ROWS` that overrode both is deleted
+/// by the no-environment rule (a wider pass for an architecture is a row of its table, [`wide_pass_rows`]).
+/// The rows of a hybrid engine's packed pass on a card of `card_total` bytes (`None`: unknown, the floor): the wide pass of
+/// its architecture's table entry where the shape fits it ([`wide_pass_rows`]), else the floor or the 512 of a big card.
+fn hybrid_packed_rows(
+    engine: &EngineShape,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    let wide = wide_pass_rows(engine, card_total, compute_capability, ranks);
+    if wide > 0 {
+        return wide;
+    }
+    match card_total {
+        Some(total) if total >= HYBRID_WIDE_MIN_CARD => HYBRID_WIDE_ROWS,
+        _ => PACKED_PROMPT_ROWS_FLOOR,
+    }
+}
+
+/// The widest packed pass any model takes on a card: the bound a drafter's buffers
+/// are sized for before the model is known.
+#[must_use]
+pub fn packed_pass_ceiling(card_total: Option<u64>, compute_capability: Option<(u32, u32)>) -> u64 {
+    let card = match card_total {
+        Some(total) if total >= HYBRID_WIDE_MIN_CARD => HYBRID_WIDE_ROWS,
+        _ => PACKED_PROMPT_ROWS_FLOOR,
+    };
+    card.max(wide_pass_ceiling(compute_capability))
+}
+
+/// **The card allocations a whole-input encoder's step buffers make** (the memory contract's C6): the encoder shape the
+/// seal builds from the resident `metadata` (`span::encoder_shape_of`, its longest input a seat's row over `window`
+/// positions) and the activations the `plan` and the `manifest` choose (`precision::encoder_activation` over
+/// `activations_of`), each buffer as the build lays it out (`engine::held`). `None` for a profile the encoder does not
+/// run. The pricing word answers it beside the resident metadata it is asked with (ABI 58).
+#[must_use]
+pub fn encoder_step_allocations(
+    profile: &str,
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    manifest: &tenta_execution_artifact::ExecutionManifest,
+    window: u64,
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    integrated: bool,
+) -> Option<Vec<u64>> {
+    if !super::encoder_profile(profile) {
+        return None;
+    }
+    let shape = engine_shape(&super::model_load::shape_repr(&metadata.shape)).ok()?;
+    let max_blocks =
+        usize::try_from(window.div_ceil(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS)) + 1)
+            .ok()?;
+    let encoder = super::span::encoder_shape_of(profile, &shape, metadata, max_blocks).ok()?;
+    let resident = tenta_execution_artifact::resident_profiles()
+        .ok()?
+        .iter()
+        .find(|candidate| candidate.name == profile)?;
+    let choice = super::model_load::activations_of(manifest, resident);
+    let super::precision::ActivationChoice::Encoder { integer } = choice else {
+        return None;
+    };
+    let (_, answers) = super::precision::resolve(plan, false, choice).ok()?;
+    let activation = super::precision::encoder_activation(plan, &answers, integer);
+    Some(crate::engine::held_allocations(
+        encoder.step_buffer_sizes(activation),
+        integrated,
+    ))
+}
+
+/// **The rows a model of `shape`'s engine steps at most**, a prompt pass of `chunk_tokens` on a card of `card_total` bytes
+/// and `compute_capability` (`ranks` the ranks of its group, 1 on one card): [`engine_limits_rows`]'s rule over the packed
+/// pass ([`packed_prompt_rows`]), the one the seal cuts the engine by, and so the rows an attached drafter's buffers are
+/// cut for. A shape the hybrid engine does not read is priced at the packed pass's floor.
+#[must_use]
+pub fn engine_pass_rows(
+    shape: &ModelShapeRepr,
+    chunk_tokens: u64,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    let packed = engine_shape(shape).map_or(PACKED_PROMPT_ROWS_FLOOR, |engine| {
+        packed_prompt_rows(&engine, card_total, compute_capability, ranks)
+    });
+    engine_limits_rows(1, 1, chunk_tokens.max(1), packed, None)
+        .map_or(packed, |limits| limits.max_rows as u64)
+}
+
+/// The rows of the packed pass of a model of `shape` on a card, the environment variable included; the serving host reads
+/// this same answer (`tenta`'s mixed rounds).
+#[must_use]
+pub fn packed_pass_rows(
+    shape: &ModelShapeRepr,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    engine_shape(shape).map_or(PACKED_PROMPT_ROWS_FLOOR, |engine| {
+        packed_prompt_rows(&engine, card_total, compute_capability, ranks)
+    })
+}
+
+pub(crate) fn packed_prompt_rows(
+    engine: &EngineShape,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    ranks: u64,
+) -> u64 {
+    if !engine.is_dense() {
+        return hybrid_packed_rows(engine, card_total, compute_capability, ranks);
+    }
+    let working = |rows: u64| {
+        engine_limits_rows(1, 2048, NVIDIA_PROMPT_PASS, rows, None)
+            .map(|limits| engine.working_bytes_in(&limits, 4))
+    };
+    let Some(total) = card_total else {
+        return PACKED_PROMPT_ROWS;
+    };
+    let (Ok(floor), budget) = (
+        working(PACKED_PROMPT_ROWS_FLOOR),
+        total / PACKED_ROWS_CARD_FRACTION,
+    ) else {
+        return PACKED_PROMPT_ROWS_FLOOR;
+    };
+    let mut rows = PACKED_PROMPT_ROWS;
+    while rows > PACKED_PROMPT_ROWS_FLOOR {
+        if working(rows).is_ok_and(|bytes| bytes.saturating_sub(floor) <= budget) {
+            return rows;
+        }
+        rows /= 2;
+    }
+    PACKED_PROMPT_ROWS_FLOOR
+}
+
+/// The working set of the engine for a shape: the step buffers, every seat's recurrent state and window, the rotary
+/// table and the block tables, outside the KV pool, in the card's pages.
+pub(crate) fn working_set(
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk_tokens: u64,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    integrated: bool,
+) -> NvidiaResult<WorkingSetRepr> {
+    working_set_in(
+        shape,
+        seats,
+        positions,
+        chunk_tokens,
+        4,
+        None,
+        card_total,
+        compute_capability,
+        integrated,
+    )
+}
+
+/// **The limits the working-set words price**: the engine of `engine` cut for `(seats, positions, chunk_tokens)` with
+/// the packed pass of its card ([`packed_prompt_rows`]), `verify_lanes` verify lanes asked for and the state pages one
+/// memory budget holds ([`with_state_pool`]); the one function the words and the card test build their limits with.
+pub(crate) fn working_limits(
+    engine: &EngineShape,
+    (seats, positions, chunk_tokens): (u64, u64, u64),
+    verify_lanes: Option<u64>,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+) -> NvidiaResult<EngineLimits> {
+    let rows = packed_prompt_rows(engine, card_total, compute_capability, 1);
+    let mut limits = with_state_pool(
+        engine_limits_rows(seats, positions, chunk_tokens, rows, verify_lanes)?,
+        engine,
+        card_total,
+    );
+    // a seat's row of blocks holds one past its window, as the seal cuts it (`plan_workspace`): the tables and rows an id
+    // or a pass sizes by it are priced at that row
+    limits.max_blocks += 1;
+    Ok(limits)
+}
+
+/// [`working_set`] with the recurrent state stored in `state_value_bytes` bytes a value (a plan's `recurrent-state`)
+/// and `verify_lanes` verify lanes asked for (a plan's `verify-lanes` seats; `None` every seat's, at most 32).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn working_set_in(
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk_tokens: u64,
+    state_value_bytes: u32,
+    verify_lanes: Option<u64>,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    integrated: bool,
+) -> NvidiaResult<WorkingSetRepr> {
+    // No streamed cut: the word names neither the pool's blocks nor a resident prefix (the pool is cut after the working
+    // set is priced), and no plan role or pool kind asks a model to stream, so the workspace holds no host bytes.
+    working_set_in_mode(
+        PoolMode::Seats,
+        shape,
+        (seats, positions, chunk_tokens),
+        state_value_bytes,
+        verify_lanes,
+        card_total,
+        compute_capability,
+        None,
+        integrated,
+    )
+}
+
+/// **A streamed cut of a model's pool**: its blocks and the resident ones (the blocks past them live in the registered
+/// host store of the streamed key/value history), the slots of a ring and the rows a seat past the ring steps at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamedCut {
+    pub pool_blocks: u64,
+    pub resident_blocks: u64,
+    pub ring_slots: u32,
+    pub part_rows: u32,
+    /// Whether the pool holds E4M3 rows.
+    pub kv_e4m3: bool,
+    /// The slots of each staging set a disk tier's stage window reads into, cut out of the same grant as the store
+    /// ([`store_cut_beside_stage_sets`]); zero without a tier.
+    pub stage_slots: u32,
+    /// The blocks a side of each spill set holds where the store is the disk tier (one depth: the window's largest
+    /// split, [`crate::engine::tier_store::spill_sets_bytes`]); zero elsewhere.
+    pub spill_set_blocks: u32,
+}
+
+/// The most slots a streamed cut's ring holds: a step stages its streamed span through the ring in rounds of these slots.
+pub(crate) const STREAM_RING_SLOTS: u32 = 4_096;
+
+/// **The streamed cut of a host KV store of `granted` bytes** (plan role `kv-host-store`, ABI 50): the `resident_blocks`
+/// of the pool stay on the card, and the blocks past them are the most whose store fits the granted bytes, every attention
+/// layer's keys and values of `block_bytes_per_layer` (summed over a tensor group's ranks) and the store's one spare block.
+/// The ring holds [`STREAM_RING_SLOTS`] slots, or the streamed blocks where they are fewer, and a seat past it steps at most
+/// `part_rows` rows (the engine's widest step). `None` where the bytes hold no block past the spare.
+pub(crate) fn kv_host_store_cut(
+    granted: u64,
+    (attention_layers, block_bytes_per_layer): (usize, u64),
+    resident_blocks: u64,
+    part_rows: u32,
+    kv_e4m3: bool,
+) -> Option<StreamedCut> {
+    let block = (attention_layers as u64).checked_mul(block_bytes_per_layer)?;
+    let streamed = granted.checked_div(block)?.checked_sub(1)?;
+    if streamed == 0 {
+        return None;
+    }
+    Some(StreamedCut {
+        pool_blocks: resident_blocks.checked_add(streamed)?,
+        resident_blocks,
+        ring_slots: u32::try_from(streamed)
+            .map_or(STREAM_RING_SLOTS, |blocks| blocks.min(STREAM_RING_SLOTS)),
+        part_rows,
+        kv_e4m3,
+        stage_slots: 0,
+        spill_set_blocks: 0,
+    })
+}
+
+/// **The host store's bytes and the staging sets' slots a grant of role 19's `granted` bytes holds beside a disk tier of
+/// `tier_bytes`** (decision 8 of ADR-0069's amendment of 2026-11-23): the role's bytes are every byte of host memory the
+/// pool holds below the card, so the sets of the tier's stage window come out of them. A set holds one ring load's tier
+/// blocks, one attention layer's keys and values a slot (`block_bytes_per_layer`), [`STAGE_SETS`] of them: as many slots
+/// as a load stages at most (the ring's most, the tier's slots, the served window's `window_blocks`), cut so that the
+/// store keeps at least as many streamed blocks as a set's slots and its spare (one block of every attention layer
+/// each): the ring, which the store's blocks size, then holds a set's slots. `(granted, 0)` where the bytes hold no set
+/// slot beside that.
+///
+/// [`STAGE_SETS`]: tenta_pool_runtime::stage_reads::STAGE_SETS
+pub(crate) fn store_cut_beside_stage_sets(
+    granted: u64,
+    (attention_layers, block_bytes_per_layer): (usize, u64),
+    tier_bytes: u64,
+    window_blocks: u64,
+) -> (u64, u32) {
+    let slot_bytes = (attention_layers as u64).saturating_mul(block_bytes_per_layer);
+    let set_slot_bytes =
+        (tenta_pool_runtime::stage_reads::STAGE_SETS as u64).saturating_mul(block_bytes_per_layer);
+    if slot_bytes == 0 || set_slot_bytes == 0 {
+        return (granted, 0);
+    }
+    let wanted = u64::from(STREAM_RING_SLOTS)
+        .min(tier_bytes / slot_bytes)
+        .min(window_blocks);
+    // `k` set slots leave the store `(granted - k * set) / slot - 1` streamed blocks, at least `k` up to this many
+    let most = granted.saturating_sub(slot_bytes) / (slot_bytes + set_slot_bytes);
+    let slots = wanted.min(most);
+    (
+        granted - slots * set_slot_bytes,
+        u32::try_from(slots).unwrap_or(u32::MAX),
+    )
+}
+
+/// **The streamed cut the working-set word prices for a granted host KV store** (`plan_working_set_bytes` under a plan
+/// naming `kv-host-store`): [`kv_host_store_cut`] of the model's pool blocks over every attention layer, with no resident
+/// block (the pool is the host's to cut, and the store holds the blocks past it whatever it is) and a seat past the ring
+/// stepping the widest step the word's limits price. Where a disk tier of `tier_bytes` lies below the store, the staging
+/// sets of its stage window are cut out of the grant first, as the seal cuts them
+/// ([`crate::plugin::span::stream_past_the_pool`]): the cut's ring holds no more than a set's slots. `None` for a shape no
+/// engine runs or bytes that hold no block.
+pub(crate) fn planned_streamed_cut(
+    shape: &ModelShapeRepr,
+    granted: u64,
+    (seats, positions, chunk_tokens): (u64, u64, u64),
+    verify_lanes: Option<u64>,
+    (card_total, compute_capability): (u64, (u32, u32)),
+    kv_e4m3: bool,
+    tier_bytes: Option<u64>,
+) -> Option<StreamedCut> {
+    let engine = engine_shape(shape).ok()?;
+    let limits = working_limits(
+        &engine,
+        (seats, positions, chunk_tokens),
+        verify_lanes,
+        Some(card_total),
+        Some(compute_capability),
+    )
+    .ok()?;
+    let block_bytes = crate::engine::pool_block_bytes_of(&engine, kv_e4m3);
+    let (store_bytes, stage_slots) = tier_bytes.map_or((granted, 0), |tier_bytes| {
+        store_cut_beside_stage_sets(
+            granted,
+            (engine.attention_layers(), block_bytes),
+            tier_bytes,
+            limits.max_blocks as u64,
+        )
+    });
+    let cut = kv_host_store_cut(
+        store_bytes,
+        (engine.attention_layers(), block_bytes),
+        0,
+        u32::try_from(limits.max_rows).ok()?,
+        kv_e4m3,
+    )?;
+    Some(StreamedCut {
+        ring_slots: if stage_slots > 0 {
+            cut.ring_slots.min(stage_slots)
+        } else {
+            cut.ring_slots
+        },
+        stage_slots,
+        ..cut
+    })
+}
+
+/// **The streamed cut the working-set word prices for a store that is the disk tier** (one depth, the GB10: role 21's
+/// `tier_bytes` and no host store, `engine::tier_store`): no block past the card lives in host memory (the store's one
+/// spare slot aside, [`crate::engine::streamed_store_bytes`] of no block), and the bounce sets the tier's blocks pass
+/// through are the cut's `stage_slots` ([`crate::engine::tier_store::bounce_set_slots`] of the tier's whole slots, the
+/// served window's blocks, the ring's most and the window's largest split; [`stage_sets_bytes`] of them is
+/// [`crate::engine::tier_store::bounce_sets_bytes`], the figure the engine pins them by); the ring is a set's slots and a
+/// seat past it steps the widest step, and the spill road's own sets hold the split a side (`spill_set_blocks`). Under the one byte budget the rings are records of `P`, priced by no working set.
+/// `None` for a shape no engine runs, bytes that hold no slot, or a split the ring cannot hold (the attach refuses it).
+pub(crate) fn planned_one_depth_cut(
+    shape: &ModelShapeRepr,
+    tier_bytes: u64,
+    (seats, positions, chunk_tokens): (u64, u64, u64),
+    verify_lanes: Option<u64>,
+    (card_total, compute_capability): (u64, (u32, u32)),
+    kv_e4m3: bool,
+) -> Option<StreamedCut> {
+    let engine = engine_shape(shape).ok()?;
+    let limits = working_limits(
+        &engine,
+        (seats, positions, chunk_tokens),
+        verify_lanes,
+        Some(card_total),
+        Some(compute_capability),
+    )
+    .ok()?;
+    let block_bytes = crate::engine::pool_block_bytes_of(&engine, kv_e4m3);
+    let slots = crate::engine::tier_store::tier_store_slots(
+        tier_bytes,
+        (engine.attention_layers() as u64).checked_mul(block_bytes)?,
+        0,
+    );
+    let split = crate::engine::tier_store::largest_split_blocks(
+        crate::engine::target_of_capability(compute_capability).ok()?,
+        engine.kv_heads,
+        limits.max_blocks * crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+    );
+    let set_slots = crate::engine::tier_store::bounce_set_slots(
+        slots,
+        limits.max_blocks,
+        STREAM_RING_SLOTS,
+        split,
+    )
+    .filter(|_| slots > 0)?;
+    Some(StreamedCut {
+        pool_blocks: 0,
+        resident_blocks: 0,
+        ring_slots: set_slots,
+        part_rows: u32::try_from(limits.max_rows).ok()?,
+        kv_e4m3,
+        stage_slots: set_slots,
+        spill_set_blocks: u32::try_from(split).ok()?,
+    })
+}
+
+/// The host bytes of a stage window's staging sets of `slots` slots each: [`STAGE_SETS`] sets, one attention layer's
+/// keys and values of `block_bytes_per_layer` a slot, the bytes the engine pins for them
+/// at the disk tier's opening ([`crate::engine::Engine::open_disk_tier`]).
+///
+/// [`STAGE_SETS`]: tenta_pool_runtime::stage_reads::STAGE_SETS
+pub(crate) const fn stage_sets_bytes(slots: u32, block_bytes_per_layer: u64) -> u64 {
+    (tenta_pool_runtime::stage_reads::STAGE_SETS as u64)
+        .saturating_mul(slots as u64)
+        .saturating_mul(block_bytes_per_layer)
+}
+
+/// **The host bytes a workspace of `engine` holds beyond its weights** (`WorkingSetRepr::host_held_bytes`, ABI 50): the
+/// streamed key/value store of a streamed cut ([`crate::engine::streamed_store_bytes`], the figure the engine registers)
+/// and the staging sets of a disk tier's stage window cut beside it ([`stage_sets_bytes`]), and where the store is the
+/// tier its spill sets beside the bounce sets ([`crate::engine::tier_store::spill_sets_bytes`] of a pool side's block),
+/// nothing without one.
+pub(crate) fn host_held_bytes(engine: &EngineShape, cut: Option<StreamedCut>) -> u64 {
+    cut.map_or(0, |cut| {
+        let block_bytes = crate::engine::pool_block_bytes_of(engine, cut.kv_e4m3);
+        crate::engine::streamed_store_bytes(
+            engine.attention_layers(),
+            block_bytes,
+            cut.pool_blocks.saturating_sub(cut.resident_blocks),
+        ) + stage_sets_bytes(cut.stage_slots, block_bytes)
+            + crate::engine::tier_store::spill_sets_bytes(
+                cut.spill_set_blocks as usize,
+                block_bytes / 2,
+            )
+    })
+}
+
+/// [`working_set_in`] under a pool mode: [`PoolMode::Seats`] is every pool kind on the wire today, the figure of the
+/// asked seats' state pages and verify lanes; [`PoolMode::OneBudget`] (reached from tests until the wire pool kind of the
+/// memory plan's S2 maps onto it) has no slope in the seats but the block table an id holds. A streamed cut prices the
+/// host store it holds ([`host_held_bytes`]) and the card bytes beside the pool its rings, tables and records take
+/// ([`crate::engine::streamed_device_bytes`]). [`NvidiaPricing`]'s answer, with nothing beside the shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn working_set_in_mode(
+    mode: PoolMode,
+    shape: &ModelShapeRepr,
+    (seats, positions, chunk_tokens): (u64, u64, u64),
+    state_value_bytes: u32,
+    verify_lanes: Option<u64>,
+    card_total: Option<u64>,
+    compute_capability: Option<(u32, u32)>,
+    streamed: Option<StreamedCut>,
+    integrated: bool,
+) -> NvidiaResult<WorkingSetRepr> {
+    use tenta_pool_runtime::Pricing as _;
+    NvidiaPricing.working_set(
+        shape,
+        &NvidiaCardQuery {
+            mode,
+            seats,
+            positions,
+            chunk_tokens,
+            state_value_bytes,
+            verify_lanes,
+            card_total,
+            compute_capability,
+            streamed,
+            integrated,
+            beside: None,
+        },
+    )
+}
+
+/// **What the pricing word reads beside the shape** (ABI 57 and 58): the model's manifest, the resident metadata it
+/// names (decoded for pricing, granting nothing) and the precision plan, which price the weights as the engine uploads
+/// them and a whole-input encoder's step buffers.
+pub(crate) struct PricedBeside {
+    pub(crate) manifest: tenta_execution_artifact::ExecutionManifest,
+    pub(crate) metadata: Option<tenta_execution_artifact::ResidentMetadata>,
+    pub(crate) plan: Vec<tenta_device::plugin::repr::PrecisionRoleRepr>,
+}
+
+/// **What else one card's working set depends on** ([`working_set_in_mode`]'s arguments past the shape, and what the
+/// pricing word reads beside it).
+pub(crate) struct NvidiaCardQuery {
+    pub(crate) mode: PoolMode,
+    pub(crate) seats: u64,
+    pub(crate) positions: u64,
+    pub(crate) chunk_tokens: u64,
+    /// The bytes a value of the recurrent state is stored in (a plan's `recurrent-state`).
+    pub(crate) state_value_bytes: u32,
+    /// The verify lanes a plan's `verify-lanes` names (`None`: a lane a seat, at most 32).
+    pub(crate) verify_lanes: Option<u64>,
+    pub(crate) card_total: Option<u64>,
+    pub(crate) compute_capability: Option<(u32, u32)>,
+    pub(crate) streamed: Option<StreamedCut>,
+    /// Whether the card shares the host's memory.
+    pub(crate) integrated: bool,
+    pub(crate) beside: Option<PricedBeside>,
+}
+
+/// **How the card counts and charges one allocation**: in the pages of [`GRANULE`] its placement report states (the
+/// figures the lists name are already what each allocation takes on the card, [`crate::engine::held_allocations`]).
+pub(crate) const fn nvidia_charge() -> tenta_pool_runtime::AllocationCharge {
+    tenta_pool_runtime::AllocationCharge {
+        page: GRANULE,
+        granule: GRANULE,
+    }
+}
+
+impl From<tenta_pool_runtime::PricedPastSixtyFourBits> for NvidiaRefusal {
+    fn from(_: tenta_pool_runtime::PricedPastSixtyFourBits) -> Self {
+        Self::PlacementUnanswered("a working set past 64 bits")
+    }
+}
+
+/// **The bytes a value of the recurrent state is priced at in a seat's records** ([`NvidiaPricing`]'s
+/// `seat_records`, which sees the shape alone): `f32`, the widest the engine stores (a tensor group's state, and
+/// `--state-precision f32`), so the figure holds every format; a one-card seat at the default f16
+/// ([`crate::plugin::precision`]'s `default_state`) maps its state half as wide.
+pub const SEAT_RECORD_STATE_VALUE_BYTES: u32 = 4;
+
+/// **NVIDIA's pricing through the shared model** (ADR-0069 step 7): its card's page, its engines' allocation lists by
+/// part ([`card_working_parts`]) and the records of `P` a seat takes ([`one_budget_seat_records`] at
+/// [`SEAT_RECORD_STATE_VALUE_BYTES`]: the state page, and the verify lane only once the lanes are records of `P`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NvidiaPricing;
+
+/// **A seat's records of `P` as the host charges them** (`backend::stated_seat_records`), read through
+/// [`NvidiaPricing`]'s `Pricing::seat_records` as AMD's and the Apple GPU's are: the state page, and with `verifies` its
+/// verify lane (zero while the lanes are the seal's allocation); `None` for a model without a recurrence.
+#[must_use]
+pub fn seat_record_bytes(shape: &ModelShapeRepr, verifies: bool) -> Option<u64> {
+    tenta_pool_runtime::Pricing::seat_records(&NvidiaPricing, shape)
+        .map(|records| records.of(verifies))
+}
+
+impl tenta_pool_runtime::Pricing for NvidiaPricing {
+    type Shape = ModelShapeRepr;
+    type Query = NvidiaCardQuery;
+    type Error = NvidiaRefusal;
+
+    fn charge(&self) -> tenta_pool_runtime::AllocationCharge {
+        nvidia_charge()
+    }
+
+    fn parts(
+        &self,
+        shape: &ModelShapeRepr,
+        query: &NvidiaCardQuery,
+    ) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+        card_working_parts(shape, query)
+    }
+
+    fn seat_records(&self, shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::SeatRecords> {
+        one_budget_seat_records(shape, SEAT_RECORD_STATE_VALUE_BYTES)
+    }
+}
+
+/// **One card's working set, by the part ABI 51 names each allocation under** ([`NvidiaPricing`]'s `parts`): the
+/// engine's pass scratch and graphs ([`EngineShape::working_parts`]), a speech model's encoder and decoder buffers, a
+/// streamed cut's rings, tables and records, a tower's window buffers, and the card's runtime overhead (the context,
+/// the modules and the driver's rounding, one measured figure an architecture) as code; the host bytes beside them (a
+/// streamed cut's store, the ids' block tables and the decoder engines' page-locked buffers) and the embedding kept in
+/// host memory. Beside a manifest the weights as the engine uploads them ([`crate::engine::weights_on_card_bytes`], the
+/// embedding's rows past the card where the working set keeps it in host memory) and, beside the resident metadata, a
+/// whole-input encoder's step buffers ([`encoder_step_allocations`]) in place of the decoder's.
+fn card_working_parts(
+    shape: &ModelShapeRepr,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    let NvidiaCardQuery {
+        mode,
+        seats,
+        positions,
+        chunk_tokens,
+        state_value_bytes,
+        verify_lanes,
+        card_total,
+        compute_capability,
+        streamed,
+        integrated,
+        ref beside,
+    } = *query;
+    let engine = engine_shape(shape)?;
+    let mut limits = working_limits(
+        &engine,
+        (seats, positions, chunk_tokens),
+        verify_lanes,
+        card_total,
+        compute_capability,
+    )?;
+    // under one budget the lanes are the plan's count, not the seats' (the seal allocates them beside the pool)
+    if mode == PoolMode::OneBudget {
+        limits.verify_lanes = one_budget_verify_lanes(verify_lanes);
+    }
+    // a streamed cut's rings, tables and the records of a seat past the ring (the figure the engine allocates them by)
+    // under one byte budget they are records of `P` (the engine's `one_budget_state_mapped`), priced by no working set
+    let streamed_card = match (
+        streamed.filter(|_| mode == PoolMode::Seats),
+        compute_capability,
+    ) {
+        (None, _) => 0,
+        (Some(cut), Some(capability)) => crate::engine::streamed_device_bytes(
+            &engine,
+            &limits,
+            (
+                crate::engine::target_of_capability(capability).map_err(|_| {
+                    NvidiaRefusal::PlacementUnanswered("a streamed cut on a card without kernels")
+                })?,
+                cut.kv_e4m3,
+            ),
+            (cut.ring_slots, cut.part_rows),
+        ),
+        (Some(_), None) => {
+            return Err(NvidiaRefusal::PlacementUnanswered(
+                "a streamed cut without the card's compute capability",
+            ));
+        }
+    };
+    let target = compute_capability
+        .and_then(|capability| crate::engine::target_of_capability(capability).ok());
+    let mut parts = if is_vision(shape) {
+        tenta_pool_runtime::WorkingParts {
+            pass_scratch: vec![vision_working_bytes(shape)],
+            ..tenta_pool_runtime::WorkingParts::default()
+        }
+    } else {
+        // the graphs' row is the weights' the manifest's profile names (none beside the word: the K-quant row, the larger)
+        let weights = crate::engine::GraphWeights::of_profile(
+            beside
+                .as_ref()
+                .map(|beside| beside.manifest.profile.name.as_str()),
+        );
+        let mut parts = engine.working_parts(
+            &limits,
+            state_value_bytes,
+            (mode, target, weights),
+            integrated,
+        );
+        parts.pass_scratch.extend(
+            [speech_extra_bytes(shape, &limits), streamed_card]
+                .into_iter()
+                .filter(|bytes| *bytes > 0),
+        );
+        parts.code.extend(
+            Some(super::runtime_overhead::runtime_overhead_bytes(
+                compute_capability,
+            ))
+            .filter(|bytes| *bytes > 0),
+        );
+        parts
+    };
+    parts.host_resident_weights = host_resident_embedding_bytes(shape, host_embedding_requested());
+    // the ids' block tables and the decoder engines' page-locked buffers are host memory beside a streamed cut's store;
+    // a speech model's and a tower's engines page-lock none
+    parts.host_held = host_held_bytes(&engine, streamed)
+        + if is_vision(shape) {
+            0
+        } else {
+            engine.id_table_bytes(&limits)
+        }
+        + if is_speech(shape) {
+            0
+        } else {
+            engine.host_pinned_bytes(&limits)
+        };
+    if let Some(beside) = beside {
+        let manifest = &beside.manifest;
+        let host_rows = (parts.host_resident_weights > 0).then(|| {
+            usize::try_from(engine_pass_rows(
+                shape,
+                chunk_tokens,
+                card_total,
+                compute_capability,
+                1,
+            ))
+            .unwrap_or(256)
+        });
+        parts.device_weights = crate::engine::weights_on_card_bytes(
+            &manifest.profile.name,
+            &manifest.tensors,
+            host_rows,
+            integrated,
+        )
+        .unwrap_or(0);
+        // a whole-input encoder's working set is its step buffers as its build lays them out, over the geometry its
+        // resident metadata names (its shape alone reads as a dense decoder's), beside the runtime overhead; its engine
+        // records no graph and page-locks no host buffer (no logits block, no pick or row staging)
+        if let Some(metadata) = &beside.metadata
+            && let Some(steps) = encoder_step_allocations(
+                &manifest.profile.name,
+                metadata,
+                manifest,
+                positions,
+                &beside.plan,
+                integrated,
+            )
+        {
+            parts.pass_scratch = steps;
+            parts.graphs = Vec::new();
+            parts.host_held = 0;
+        }
+    }
+    Ok(parts)
+}
+
+/// **The weights the card does not hold** (ABI 33): the BF16 embedding table, `vocabulary x hidden x 2` bytes, when
+/// the host is asked to keep it (the drafter's room, or `--embedding-in-host on`) and the shape is a hybrid model, the only engine
+/// that does; zero otherwise. The shape does not say the table is BF16, so the statement is an upper bound the host
+/// holds to the manifest's own embedding (`tenta_serving::placement::host_resident_of_report`).
+fn host_resident_embedding_bytes(shape: &ModelShapeRepr, requested: bool) -> u64 {
+    if requested && shape.recurrence_present == 1 {
+        shape
+            .vocabulary
+            .saturating_mul(shape.hidden)
+            .saturating_mul(2)
+    } else {
+        0
+    }
+}
+
+/// The shape record of an engine shape (a tensor rank's or a slice's), as the working-set words read one.
+#[cfg(test)]
+pub(crate) fn shape_repr_of(engine: &EngineShape) -> ModelShapeRepr {
+    let dense = engine.interval == 1 && engine.width == 0;
+    ModelShapeRepr {
+        struct_size: std::mem::size_of::<ModelShapeRepr>(),
+        layers: engine.layers as u64,
+        hidden: u64::from(engine.hidden),
+        feed_forward: u64::from(engine.feed_forward),
+        query_heads: u64::from(engine.q_heads),
+        kv_heads: u64::from(engine.kv_heads),
+        head_dim: u64::from(engine.head_dim),
+        kv_elements: u64::from(engine.kv_heads * engine.head_dim),
+        rotary_dim: engine.rotary_dim as u64,
+        rope_base_bits: engine.rope_base.to_bits(),
+        epsilon_bits: engine.eps.to_bits(),
+        context: 262_144,
+        vocabulary: u64::from(engine.vocabulary),
+        recurrence_present: u32::from(!dense),
+        recurrence_reserved: 0,
+        recurrence_state: u64::from(engine.width),
+        recurrence_key_heads: u64::from(engine.key_heads),
+        recurrence_value_heads: u64::from(engine.value_heads),
+        recurrence_conv_kernel: u64::from(engine.taps),
+        recurrence_full_attention_interval: if dense { 0 } else { engine.interval as u64 },
+        moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
+        stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **The staging sets come out of role 19's bytes, and the store keeps the rest**: the sets take as many slots as a
+    /// load stages at most (the least of the ring's most, the tier's slots and the window's blocks), the store and the
+    /// sets together are the grant, the store keeps a streamed block and its spare, and a grant that holds no set slot
+    /// beside them leaves the store whole.
+    ///
+    /// **Mutation.** Leave the store the whole grant beside the sets, or size a set by the window alone: this fails.
+    #[test]
+    fn the_staging_sets_are_cut_out_of_the_host_stores_grant() {
+        // 8 attention layers of 64 KiB a block (keys and values): a tier slot is 512 KiB, a set slot two layers' 128 KiB
+        let (layers, block) = (8_usize, 64_u64 << 10);
+        let slot = layers as u64 * block;
+        let granted = 200 * slot;
+        // the window's 80 blocks are fewer than the tier's 128 slots
+        let (store, slots) = store_cut_beside_stage_sets(granted, (layers, block), 128 * slot, 80);
+        assert_eq!(slots, 80);
+        assert_eq!(store + u64::from(slots) * 2 * block, granted);
+        // a tier of 40 slots stages at most 40 blocks a load
+        assert_eq!(
+            store_cut_beside_stage_sets(granted, (layers, block), 40 * slot, 80).1,
+            40
+        );
+        // a window past the ring's most stages a ring's worth
+        assert_eq!(
+            store_cut_beside_stage_sets(u64::MAX / 2, (layers, block), u64::MAX / 2, 1 << 20).1,
+            STREAM_RING_SLOTS
+        );
+        // a grant the store bounds: the store keeps a streamed block for every set slot, and its spare
+        for blocks in [3, 9, 100] {
+            let (store, slots) =
+                store_cut_beside_stage_sets(blocks * slot, (layers, block), 1 << 40, 1 << 20);
+            let streamed = |store: u64| store / slot - 1;
+            assert!(
+                slots > 0 && streamed(store) >= u64::from(slots),
+                "{blocks}: {} for {slots}",
+                streamed(store)
+            );
+            // one set slot more leaves the store fewer streamed blocks than the sets' slots
+            assert!(
+                streamed(store - 2 * block) < u64::from(slots) + 1,
+                "{blocks}: {slots} is the most"
+            );
+        }
+        assert_eq!(
+            store_cut_beside_stage_sets(9 * slot, (layers, block), 1 << 40, 1 << 20),
+            (9 * slot - 6 * 2 * block, 6)
+        );
+        // a grant of two blocks holds no set slot beside the store's
+        assert_eq!(
+            store_cut_beside_stage_sets(2 * slot, (layers, block), 128 * slot, 80),
+            (2 * slot, 0)
+        );
+    }
+
+    /// **The word prices the engine's own bytes, each allocation in whole pages** (the shared model, ADR-0069 step 7):
+    /// the answer is at or past the engine's figure `raw` (the placement ledger's), by less than a page an allocation.
+    fn priced_from(word: &WorkingSetRepr, raw: u64) {
+        assert!(word.bytes >= raw, "{} under {raw}", word.bytes);
+        assert!(
+            word.bytes - raw < word.allocations * GRANULE,
+            "{} past {raw} over {} allocations",
+            word.bytes,
+            word.allocations
+        );
+        assert_eq!(word.bytes % GRANULE, 0);
+    }
+
+    fn qwen38() -> ModelShapeRepr {
+        ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 64,
+            hidden: 5120,
+            feed_forward: 17_408,
+            query_heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_elements: 1024,
+            rotary_dim: 64,
+            rope_base_bits: 10_000_000f32.to_bits(),
+            epsilon_bits: 1e-6f32.to_bits(),
+            context: 262_144,
+            vocabulary: 248_320,
+            recurrence_present: 1,
+            recurrence_reserved: 0,
+            recurrence_state: 128,
+            recurrence_key_heads: 16,
+            recurrence_value_heads: 48,
+            recurrence_conv_kernel: 4,
+            recurrence_full_attention_interval: 4,
+            moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
+            stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        }
+    }
+
+    /// **The host-resident statement is the BF16 embedding of a hybrid model, and only when asked.**
+    #[test]
+    fn the_host_resident_weights_are_the_embedding_of_a_hybrid_model_asked_to_keep_it() {
+        let hybrid = qwen38();
+        assert_eq!(hybrid.recurrence_present, 1);
+        assert_eq!(
+            host_resident_embedding_bytes(&hybrid, true),
+            hybrid.vocabulary * hybrid.hidden * 2
+        );
+        assert_eq!(host_resident_embedding_bytes(&hybrid, false), 0);
+        let mut dense = qwen38();
+        dense.recurrence_present = 0;
+        assert_eq!(host_resident_embedding_bytes(&dense, true), 0);
+    }
+
+    #[test]
+    fn a_block_costs_16_positions_of_f16_keys_and_values_in_16_layers() {
+        let row = kv_block_bytes(&qwen38(), 1, 1).unwrap();
+        assert_eq!(row.cache_layers, 16);
+        assert_eq!(row.key_bytes_per_block, 1024 * 16 * 2);
+        assert_eq!(row.value_bytes_per_block, row.key_bytes_per_block);
+        // the hybrid engine's attention layers hold E4M3 rows too: 4 heads x 16 positions x (256 + 4) bytes a key pool
+        let e4m3 = kv_block_bytes(&qwen38(), 3, 3).unwrap();
+        assert_eq!(e4m3.cache_layers, 16);
+        assert_eq!(e4m3.key_bytes_per_block, 4 * 16 * 260);
+        assert_eq!(e4m3.value_bytes_per_block, e4m3.key_bytes_per_block);
+    }
+
+    fn bielik() -> ModelShapeRepr {
+        ModelShapeRepr {
+            layers: 40,
+            hidden: 4096,
+            feed_forward: 11_264,
+            query_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            kv_elements: 1024,
+            rotary_dim: 128,
+            vocabulary: 32_128,
+            recurrence_present: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
+            stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+            ..qwen38()
+        }
+    }
+
+    #[test]
+    fn an_e4m3_block_is_a_dense_models_pair_of_rows_with_their_scales() {
+        let row = kv_block_bytes(&bielik(), 3, 3).unwrap();
+        assert_eq!(row.cache_layers, 40);
+        // 8 key heads x 16 positions x (128 codes + the f32 scale)
+        assert_eq!(row.key_bytes_per_block, 8 * 16 * 132);
+        assert_eq!(row.value_bytes_per_block, row.key_bytes_per_block);
+        let half = kv_block_bytes(&bielik(), 1, 1).unwrap();
+        assert!(row.key_bytes_per_block * 100 < half.key_bytes_per_block * 52);
+        // only the pair
+        assert!(kv_block_bytes(&bielik(), 3, 1).is_err());
+        assert!(kv_block_bytes(&bielik(), 1, 3).is_err());
+        let pairs = cache_encodings().pairs;
+        assert_ne!(pairs & 1, 0);
+        assert_ne!(pairs & (1 << 8), 0);
+        assert_eq!(pairs & !(1 | 1 << 8), 0);
+    }
+
+    /// **The engine's pass follows the host's chunk** on a card with room: the packed rows are a floor under the
+    /// chunk, so 256-row chunks give a 512-row pass and 512- or 1,024-row chunks give their own width.
+    #[test]
+    fn the_hybrid_pass_on_a_wide_card_is_the_hosts_chunk_when_that_is_wider() {
+        let hybrid = engine_shape(&qwen38()).unwrap();
+        let rows = packed_prompt_rows(&hybrid, Some(128 << 30), None, 1);
+        for (chunk, expected) in [(256, 512), (512, 512), (768, 768), (1024, 1024)] {
+            let limits = engine_limits_rows(8, 4096, chunk, rows, None).unwrap();
+            assert_eq!(limits.max_rows, expected, "chunk {chunk}");
+        }
+        let rows = packed_prompt_rows(&hybrid, Some(24 << 30), None, 1);
+        assert_eq!(
+            engine_limits_rows(8, 4096, 256, rows, None)
+                .unwrap()
+                .max_rows,
+            256
+        );
+    }
+
+    fn qwen35(
+        layers: u64,
+        hidden: u64,
+        feed_forward: u64,
+        query_heads: u64,
+        kv_heads: u64,
+        value_heads: u64,
+    ) -> ModelShapeRepr {
+        ModelShapeRepr {
+            layers,
+            hidden,
+            feed_forward,
+            query_heads,
+            kv_heads,
+            kv_elements: kv_heads * 256,
+            recurrence_value_heads: value_heads,
+            ..qwen38()
+        }
+    }
+
+    /// Qwen3.5 0.8B and 4B as their Q4_K_M files declare them.
+    fn qwen35_08b() -> ModelShapeRepr {
+        qwen35(24, 1024, 3584, 8, 2, 16)
+    }
+
+    fn qwen35_4b() -> ModelShapeRepr {
+        qwen35(32, 2560, 9216, 16, 4, 32)
+    }
+
+    /// **The wide pass is a pure function of the shape and the card**: on an sm_86 card of 24 GiB the 0.8B (213 MB more
+    /// working set) takes 1,024 rows (call and pass), the 4B (486 MB) and the 27B (986 MB), over the sixty-fourth of the card,
+    /// keep the floor; the GB10 (sm_121a) and an unknown architecture take no wide pass; a dense shape takes none; seats and
+    /// positions never enter. The start line's rule names the figures.
+    #[test]
+    fn the_wide_pass_is_chosen_by_the_shape_and_the_card_and_the_gb10_keeps_one_chunk_a_call() {
+        let card = Some(24u64 << 30);
+        let sm86 = Some((8, 6));
+        for (name, shape, rows) in [
+            ("0.8B", qwen35_08b(), 1024),
+            ("4B", qwen35_4b(), 0),
+            ("27B", qwen38(), 0),
+        ] {
+            assert_eq!(prefill_call_rows(&shape, card, sm86, 1), rows, "{name}");
+            let pass = hybrid_packed_rows(&engine_shape(&shape).unwrap(), card, sm86, 1);
+            assert_eq!(pass, if rows > 0 { rows } else { 256 }, "{name} pass");
+            assert!(
+                prefill_call_rule(&shape, card, sm86, 1).starts_with("pass_rule="),
+                "{name}"
+            );
+        }
+        for other in [Some((12, 1)), Some((8, 9)), Some((9, 0)), None] {
+            assert_eq!(
+                prefill_call_rows(&qwen35_08b(), card, other, 1),
+                0,
+                "{other:?}"
+            );
+        }
+        assert_eq!(prefill_call_rows(&qwen35_08b(), None, sm86, 1), 0);
+        assert_eq!(
+            packed_pass_rows(&qwen38(), Some(128 << 30), Some((12, 1)), 1),
+            512
+        );
+        let mut dense = qwen35_08b();
+        dense.recurrence_present = 0;
+        assert_eq!(prefill_call_rows(&dense, card, sm86, 1), 0);
+        assert_eq!(wide_pass_ceiling(sm86), 1024);
+        assert_eq!(wide_pass_ceiling(Some((12, 1))), 0);
+        // a pass this wide is charged: the 0.8B's working set grows with it
+        let wide = working_set(&qwen35_08b(), 8, 4096, 256, card, sm86, false)
+            .unwrap()
+            .bytes;
+        let floor = working_set(&qwen35_08b(), 8, 4096, 256, card, None, false)
+            .unwrap()
+            .bytes;
+        assert!(wide > floor);
+        // the 27B at the floor: the same bytes with or without the architecture, less the architecture's runtime overhead
+        // and its measured graphs in place of the estimate, within the working set's rounding
+        let engine = engine_shape(&qwen38()).expect("the engine's shape");
+        let measured = working_set(&qwen38(), 8, 4096, 256, card, sm86, false)
+            .unwrap()
+            .bytes
+            - super::super::runtime_overhead::runtime_overhead_bytes(sm86)
+            + engine.graph_bytes()
+            - engine.graph_bytes_on(
+                Some(crate::kernel::Target::Sm86),
+                crate::engine::GraphWeights::KQuant,
+            );
+        let estimated = working_set(&qwen38(), 8, 4096, 256, card, None, false)
+            .unwrap()
+            .bytes;
+        assert!(
+            measured.abs_diff(estimated) < GRANULE,
+            "{measured} against {estimated}"
+        );
+    }
+
+    /// **A tensor group is admitted by the bytes one rank adds**: the 27B adds 986 MB to one card at 1,024 rows, over the
+    /// sixty-fourth of the card, and a rank of a group of four adds a fraction of that, so the group takes the wide pass
+    /// where the one card does not. The rule reads the shape, the rank count and the card, never seats or batch.
+    #[test]
+    fn a_tensor_group_takes_the_wide_pass_by_the_bytes_one_rank_adds() {
+        let card = Some(24u64 << 30);
+        let sm86 = Some((8, 6));
+        let engine = engine_shape(&qwen38()).unwrap();
+        let entry = wide_pass_of(sm86).unwrap();
+        let one = wide_pass_added_bytes(&engine, entry, 1).unwrap();
+        let two = wide_pass_added_bytes(&engine, entry, 2).unwrap();
+        let four = wide_pass_added_bytes(&engine, entry, 4).unwrap();
+        assert!(four < two && two < one);
+        assert_eq!(prefill_call_rows(&qwen38(), card, sm86, 1), 0);
+        for ranks in [2, 4] {
+            assert_eq!(prefill_call_rows(&qwen38(), card, sm86, ranks), 1024);
+            assert_eq!(packed_pass_rows(&qwen38(), card, sm86, ranks), 1024);
+        }
+        // a card that is not the 3090's does not take it, and a pass that does not fit a rank's fraction stays at the floor
+        assert_eq!(prefill_call_rows(&qwen38(), Some(8 << 30), sm86, 4), 0);
+        assert_eq!(prefill_call_rows(&qwen38(), card, Some((12, 1)), 4), 0);
+    }
+
+    /// A hybrid engine takes the floor except on a card with room for 512 rows (the 128 GiB GB10), a dense engine the wide pass unless it
+    /// would add more than an eighth of the card; the working set the words answer follows it and stays monotonic in
+    /// seats (what `fit_slots` bisects over), on every card size.
+    #[test]
+    fn the_packed_pass_is_one_function_of_the_shape_and_the_card() {
+        let hybrid = engine_shape(&qwen38()).unwrap();
+        for total in [None, Some(8 << 30), Some(24 << 30), Some(128 << 30)] {
+            let expected = if total == Some(128 << 30) { 512 } else { 256 };
+            assert_eq!(
+                packed_prompt_rows(&hybrid, total, None, 1),
+                expected,
+                "{total:?}"
+            );
+            let mut last = 0;
+            for seats in 1..=128u64 {
+                let bytes = working_set(&qwen38(), seats, 2048, 256, total, None, false)
+                    .unwrap()
+                    .bytes;
+                assert!(bytes >= last, "seats {seats}: {bytes} after {last}");
+                last = bytes;
+            }
+        }
+        // the answer with a plan's state width follows the same rows
+        let wide = |state| {
+            working_set_in(
+                &qwen38(),
+                8,
+                2048,
+                256,
+                state,
+                None,
+                Some(24 << 30),
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let rows = engine_limits_rows(8, 2048, 256, 256, None).unwrap();
+        priced_from(
+            &wide(2),
+            engine_shape(&qwen38()).unwrap().working_bytes_in(&rows, 2),
+        );
+        assert!(wide(2).bytes < wide(4).bytes);
+    }
+
+    /// **The working set stops growing with the id range once the state pool is full** (ADR-0067 group 38): Qwen 3.8 27B on a
+    /// 24 GiB card holds the pages one 8 GiB budget holds, so 512 and 1,024 ids differ by the per-id tables alone, and
+    /// below the pool the working set still grows with the seats.
+    ///
+    /// **Mutation.** Skip `with_state_pool` in `working_set_in`: the difference is gigabytes.
+    #[test]
+    fn the_working_set_does_not_grow_with_the_id_range_past_the_state_pool() {
+        let engine = engine_shape(&qwen38()).unwrap();
+        let pages = (STATE_POOL_BYTES_FLOOR / engine.seat_state_bytes()) as u64;
+        assert!(pages > 16 && pages < 512, "{pages} pages");
+        let at = |seats| {
+            working_set_in(
+                &qwen38(),
+                seats,
+                2048,
+                256,
+                4,
+                None,
+                Some(24 << 30),
+                None,
+                false,
+            )
+            .unwrap()
+            .bytes
+        };
+        let growth = at(1024) - at(512);
+        assert!(
+            growth < 16 * 1024 * 1024,
+            "{growth} bytes for 512 more ids past a pool of {pages} pages"
+        );
+        assert!(
+            at(8) < at(pages),
+            "below the pool the seats still add their state"
+        );
+        let page = engine.seat_state_bytes();
+        assert!(
+            at(pages) - at(8) >= (pages - 8) * page,
+            "each page up to the pool is charged"
+        );
+    }
+
+    /// **The seat records state a seat's state page, and its verify lane only once the lanes are records of `P`**
+    /// (`Pricing::seat_records`, ruling 3, `engine::VERIFY_LANES_ARE_RECORDS` off): on the 27B the state page is the
+    /// engine's 158,859,264 B (48 delta layers of a 3,145,728 B `f32` state and a 163,840 B window of all 4 taps), the
+    /// figure the one-budget page maps count a seat by (`seat_state_bytes_in`, `snapshot_page_bytes`'s sum); with the
+    /// switch on the lane is a copy of it in whole granules (159,383,552 B); off, no verify record.
+    #[test]
+    fn the_seat_records_state_the_page_and_the_lane_once_the_lanes_are_records() {
+        let engine = engine_shape(&qwen38()).unwrap();
+        let on = seat_records_of(&qwen38(), 4, true).expect("a hybrid model's records");
+        assert_eq!(on.state, 158_859_264);
+        assert_eq!(on.state, engine.seat_state_bytes_in(4));
+        assert_eq!(on.state, 48 * (3_145_728 + 163_840));
+        assert_eq!(
+            on.verify,
+            crate::engine::verify_lane_record_bytes(&engine, 4)
+        );
+        assert_eq!(
+            on.verify, 159_383_552,
+            "the lane: a copy of the state in whole granules"
+        );
+        assert_eq!(on.of(true), on.state + on.verify);
+        let off = seat_records_of(&qwen38(), 4, false).expect("a hybrid model's records");
+        assert_eq!(off.state, on.state);
+        assert_eq!(off.verify, 0, "the lanes are the seal's allocation");
+        assert_eq!(off.of(true), off.state);
+        assert_eq!(
+            one_budget_seat_records(&qwen38(), 4),
+            Some(if crate::engine::VERIFY_LANES_ARE_RECORDS {
+                on
+            } else {
+                off
+            })
+        );
+        // the pricing's answer is the `f32` figure, the widest the engine stores; the default f16 page is the half state
+        assert_eq!(
+            tenta_pool_runtime::Pricing::seat_records(&NvidiaPricing, &qwen38()),
+            one_budget_seat_records(&qwen38(), SEAT_RECORD_STATE_VALUE_BYTES)
+        );
+        assert_eq!(seat_record_bytes(&qwen38(), false), Some(158_859_264));
+        assert_eq!(
+            seat_record_bytes(&qwen38(), true),
+            Some(if crate::engine::VERIFY_LANES_ARE_RECORDS {
+                158_859_264 + 159_383_552
+            } else {
+                158_859_264
+            })
+        );
+        assert_eq!(
+            one_budget_seat_records(&qwen38(), 2).map(|records| records.state),
+            Some(48 * (1_572_864 + 163_840)),
+            "f16: the state halves, the window stays f32"
+        );
+        // a model with no recurrence states none
+        let mut dense = qwen38();
+        dense.recurrence_present = 0;
+        assert_eq!(seat_record_bytes(&dense, true), None);
+    }
+
+    /// **A tensor group's rank states its own page** (the key and value heads its share holds of every delta layer, the
+    /// engine's figure of the rank's shape: under the whole page, the ranks together at least it, since a share may hold
+    /// heads another rank holds too); **a drafter adds nothing to the target's seat records**: its ring is
+    /// a record of the drafter's plan (`dflash_ring_record_bytes`), which the host charges beside them
+    /// (`planned_drafter_seat_ring`), so the target's records read the same with or without one.
+    #[test]
+    fn a_ranks_seat_records_are_its_share_and_a_drafter_adds_none() {
+        let whole = engine_shape(&qwen38()).unwrap();
+        let state = seat_record_bytes(&qwen38(), false).unwrap();
+        for ranks in [2_usize, 4] {
+            let shapes = crate::tp::rank_shapes(&whole, ranks).expect("the 27B divides");
+            let mut sum = 0;
+            for rank in &shapes {
+                let records =
+                    seat_record_bytes(&shape_repr_of(rank), false).expect("a rank's page");
+                assert_eq!(records, rank.seat_state_bytes_in(4), "{ranks} ranks");
+                assert!(
+                    records < state,
+                    "{ranks} ranks: a share under the whole page"
+                );
+                sum += records;
+            }
+            assert!(
+                sum >= state,
+                "{ranks} ranks: the shares hold the whole page"
+            );
+        }
+        // the target's shape is all the records read: a drafter's attach moves none of them
+        assert_eq!(
+            tenta_pool_runtime::Pricing::seat_records(&NvidiaPricing, &qwen38()),
+            one_budget_seat_records(&qwen38(), 4)
+        );
+    }
+
+    /// **The working-set words charge the verify lanes asked for**: none asked is every seat's lane (the answer before
+    /// the `verify-lanes` role), zero lanes drops the lanes and the saved sets, eight lanes charges eight, and a count
+    /// past the seats is the seats'.
+    #[test]
+    fn the_working_set_charges_the_verify_lanes_asked_for() {
+        let engine = engine_shape(&qwen38()).unwrap();
+        let card = Some(24 << 30);
+        let bytes = |lanes| {
+            working_set_in(&qwen38(), 10, 2048, 256, 4, lanes, card, None, false)
+                .unwrap()
+                .bytes
+        };
+        let charged = |lanes| crate::engine::verify_bytes(&engine, lanes, 256, 4);
+        assert_eq!(bytes(None), bytes(Some(10)));
+        assert_eq!(bytes(Some(99)), bytes(Some(10)));
+        for lanes in [0_usize, 8] {
+            let saved = bytes(None) - bytes(Some(lanes as u64));
+            let exact = charged(10) - charged(lanes);
+            assert!(
+                saved.abs_diff(exact) < GRANULE,
+                "{lanes}: {saved} against {exact}"
+            );
+        }
+        assert_eq!(
+            engine_limits_rows(10, 2048, 256, 256, Some(0))
+                .unwrap()
+                .verify_lanes,
+            0
+        );
+        assert_eq!(
+            engine_limits_rows(40, 2048, 256, 256, None)
+                .unwrap()
+                .verify_lanes,
+            32
+        );
+    }
+
+    /// **The word, the ledger and the engine price one working set**: the working-set word and the placement ledger of
+    /// the same limits answer the same bytes at every width the state is stored in and every lane count, so the figure the
+    /// host fits slots with is the one the placement line reports afterwards.
+    /// **Mutation caught:** a ledger that prices the state in `f32` whatever the engine stores.
+    #[test]
+    fn the_working_set_word_and_the_ledger_price_the_same_bytes() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).unwrap();
+        let card = Some(24 << 30);
+        for value_bytes in [2_u32, 4] {
+            for lanes in [None, Some(0), Some(8)] {
+                let word =
+                    working_set_in(&shape, 10, 2048, 256, value_bytes, lanes, card, None, false)
+                        .unwrap();
+                let limits = working_limits(&engine, (10, 2048, 256), lanes, card, None).unwrap();
+                let ledger = crate::plugin::seats::placement_ledger_in(
+                    &engine,
+                    &limits,
+                    0,
+                    0,
+                    0,
+                    false,
+                    value_bytes,
+                )
+                .unwrap();
+                priced_from(&word, ledger.working);
+            }
+        }
+    }
+
+    /// **A seat costs its state page, its verify lane and its table row; the rest is fixed**: below the pool and the lane
+    /// bound, one more seat adds `seat_state_bytes_in` of the stored width, a lane of that width where lanes are asked and
+    /// four bytes a block of the window, whatever the width; a seat that asks no lane adds no lane.
+    /// **Mutation caught:** a seat priced at the `f32` page when the state is stored in two bytes, or a lane left out.
+    #[test]
+    fn a_seat_adds_its_page_its_lane_and_its_table_row() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).unwrap();
+        let card = Some(24 << 30);
+        let blocks = 2048 / u64::from(CUDA_POOL_BLOCK_POSITIONS);
+        for value_bytes in [2_u32, 4] {
+            for lanes in [None, Some(0)] {
+                let at = |seats| {
+                    working_set_in(
+                        &shape,
+                        seats,
+                        2048,
+                        256,
+                        value_bytes,
+                        lanes,
+                        card,
+                        None,
+                        false,
+                    )
+                    .unwrap()
+                    .bytes
+                };
+                let lane = if lanes.is_none() {
+                    crate::engine::verify_bytes(&engine, 11, 256, value_bytes)
+                        - crate::engine::verify_bytes(&engine, 10, 256, value_bytes)
+                } else {
+                    0
+                };
+                let expected = engine.seat_state_bytes_in(value_bytes) + lane + 4 * blocks;
+                let observed = at(11) - at(10);
+                assert!(
+                    observed.abs_diff(expected) < GRANULE,
+                    "{value_bytes} bytes a value, lanes {lanes:?}: {observed} against {expected}"
+                );
+            }
+        }
+    }
+
+    /// Where NVML answers the free figure, the report keeps back the live headroom and not the stock one (a machine
+    /// without a card or without NVML skips).
+    #[cfg(windows)]
+    #[test]
+    fn a_live_free_figure_keeps_the_live_headroom_back() {
+        let Ok(driver) = crate::driver::Driver::load() else {
+            return;
+        };
+        if driver.device_count().unwrap_or(0) == 0 {
+            return;
+        }
+        let Ok(card) = driver.open(0) else {
+            return; // another test holds the card (one GPU process at a time)
+        };
+        let facts = CardFacts::of_card(&card);
+        let live = live_free(&facts).is_some();
+        let report = report(&facts).unwrap();
+        let expected = if live {
+            DRIVER_HEADROOM_LIVE
+        } else {
+            DRIVER_HEADROOM
+        };
+        assert_eq!(report.driver_headroom, expected.min(facts.total_memory));
+    }
+
+    #[test]
+    fn the_working_set_grows_with_seats_and_rows() {
+        let one = working_set(&qwen38(), 1, 4096, 256, None, None, false).unwrap();
+        let eight = working_set(&qwen38(), 8, 4096, 256, None, None, false).unwrap();
+        assert!(eight.bytes > one.bytes);
+        // 48 recurrent layers x (48 x 128 x 128 + 4 x 10240) x 4 bytes a seat.
+        let per_seat = 48 * (48 * 128 * 128 + 4 * 10_240) * 4;
+        assert!(eight.bytes - one.bytes >= 7 * per_seat);
+        assert_eq!(one.bytes % 4096, 0);
+    }
+
+    /// Whisper base as the placement words receive it: twelve layers (six and six), no rotary, no recurrence.
+    fn whisper_base() -> ModelShapeRepr {
+        ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 12,
+            hidden: 512,
+            feed_forward: 2048,
+            query_heads: 8,
+            kv_heads: 8,
+            head_dim: 64,
+            kv_elements: 512,
+            rotary_dim: 0,
+            rope_base_bits: 0,
+            epsilon_bits: 1e-5f32.to_bits(),
+            context: 448,
+            vocabulary: 51_865,
+            recurrence_present: 0,
+            recurrence_reserved: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
+            stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        }
+    }
+
+    /// **A hybrid model's working set carries the image buffers a tower attachment allocates** (`Engine::prepare_images`): the
+    /// rows of one pass in half precision, three ids, the shifted position and the map a row. The charge lands in
+    /// `EngineShape::working_bytes`, so the working-set word, the workspace plan's room and the seat ledger all carry it; a
+    /// dense model and the tower itself carry none.
+    ///
+    /// **Mutation.** Drop `image_buffer_bytes` from `working_bytes`: the working set loses `(2 * hidden + 20) * max_rows`.
+    #[test]
+    fn the_working_set_of_a_hybrid_model_carries_the_image_buffers() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).expect("a hybrid shape");
+        let limits = engine_limits_rows(2, 4096, 256, PACKED_PROMPT_ROWS, None).unwrap();
+        let images = engine.image_buffer_bytes(&limits);
+        assert_eq!(images, (2 * 5120 + 20) * limits.max_rows as u64);
+        assert!(
+            images > 0 && images < (16 << 20),
+            "about 10 MB at 1,024 rows: {images}"
+        );
+        // more rows, more buffers: the difference of two row counts is exactly the buffers' difference
+        let wider = engine_limits_rows(2, 4096, 256, 2 * PACKED_PROMPT_ROWS, None).unwrap();
+        assert_eq!(
+            engine.image_buffer_bytes(&wider) - images,
+            (2 * 5120 + 20) * (wider.max_rows - limits.max_rows) as u64
+        );
+        // the word's answer is the engine's working bytes for the limits it cuts (which include them), to the granule
+        let rows = packed_prompt_rows(&engine, None, None, 1);
+        let cut = engine_limits_rows(2, 4096, 256, rows, None).unwrap();
+        let set = working_set(&shape, 2, 4096, 256, None, None, false).unwrap();
+        let bytes = engine.working_bytes_in(&cut, 4);
+        priced_from(&set, bytes);
+        assert!(bytes >= engine.image_buffer_bytes(&cut));
+        // a dense shape and the tower carry none
+        let mut dense = shape;
+        dense.rotary_dim = dense.head_dim;
+        dense.recurrence_present = 0;
+        dense.recurrence_state = 0;
+        dense.recurrence_key_heads = 0;
+        dense.recurrence_value_heads = 0;
+        dense.recurrence_conv_kernel = 0;
+        dense.recurrence_full_attention_interval = 0;
+        let dense_engine = engine_shape(&dense).expect("a dense shape");
+        assert_eq!(dense_engine.image_buffer_bytes(&limits), 0);
+        assert_eq!(
+            engine_shape(&vision_tower())
+                .unwrap()
+                .image_buffer_bytes(&limits),
+            0
+        );
+    }
+
+    /// The Qwen3-VL vision tower as the placement words receive it (`VisionMetadata::model_shape`): 27 blocks of 16 heads of
+    /// 72, no rotary, no recurrence, windows of up to 16,384 patches and rows of 5,120.
+    fn vision_tower() -> ModelShapeRepr {
+        ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 27,
+            hidden: 1152,
+            feed_forward: 4304,
+            query_heads: 16,
+            kv_heads: 16,
+            head_dim: 72,
+            kv_elements: 1152,
+            rotary_dim: 0,
+            rope_base_bits: 0,
+            epsilon_bits: 1e-6f32.to_bits(),
+            context: 16_384,
+            vocabulary: 5120,
+            recurrence_present: 0,
+            recurrence_reserved: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            moe: ::tenta_device::plugin::repr::MoeShapeRepr::NONE,
+            stream: ::tenta_device::plugin::repr::StreamShapeRepr::NONE,
+        }
+    }
+
+    /// **A tower's pool block is a block of image rows**: 16 rows of the projection's width in half precision (163,840 B for the
+    /// Qwen 3.8 tower), answered as a key half and a value half of one layer, not the decoder formula; the E4M3 pair is refused.
+    ///
+    /// **Mutation.** Drop the `is_vision` branch of `kv_block_bytes`: the tower is priced as a 27-block decoder.
+    #[test]
+    fn a_towers_pool_block_is_a_block_of_image_rows() {
+        let tower = vision_tower();
+        let block = kv_block_bytes(&tower, 1, 1).expect("an answer");
+        assert_eq!(block.cache_layers, 1);
+        assert_eq!(block.block_positions, 16);
+        assert_eq!(
+            block.key_bytes_per_block + block.value_bytes_per_block,
+            16 * 5120 * 2
+        );
+        assert!(kv_block_bytes(&tower, 3, 3).is_err());
+        // a decoder is still priced as one
+        let decoder = kv_block_bytes(&qwen38(), 1, 1).expect("an answer");
+        assert!(
+            decoder.cache_layers > 1 && decoder.key_bytes_per_block != block.key_bytes_per_block
+        );
+    }
+
+    /// **The tower is told from Whisper by its feed-forward width, and sized by its window buffers alone**: no decode
+    /// step, no cache, no logits rows.
+    ///
+    /// **Mutation.** Drop the `is_vision` branch of `working_set_in`: the tower is charged the dense engine's decode
+    /// buffers and loses its window buffers; widen `is_vision` to every speech shape: Whisper is charged as a tower.
+    #[test]
+    fn the_vision_tower_is_sized_by_its_window_buffers() {
+        let tower = vision_tower();
+        assert!(is_speech(&tower) && is_vision(&tower));
+        assert!(!is_vision(&whisper_base()));
+        assert!(!is_vision(&qwen38()));
+        assert_eq!(
+            speech_extra_bytes(
+                &tower,
+                &engine_limits_rows(1, 16_384, 64, PACKED_PROMPT_ROWS, None).unwrap()
+            ),
+            0
+        );
+        let set = working_set(&tower, 1, 16_384, 64, None, None, false).unwrap();
+        assert_eq!(
+            set.bytes,
+            vision_working_bytes(&tower).next_multiple_of(GRANULE)
+        );
+        // 16,384 patches: the residual stream alone is 75 MB, the products are cut into tiles of 4,096 patches
+        assert!(
+            set.bytes > 350_000_000 && set.bytes < 450_000_000,
+            "{}",
+            set.bytes
+        );
+        // a smaller window costs less
+        let mut small = tower;
+        small.context = 1024;
+        assert!(vision_working_bytes(&small) < vision_working_bytes(&tower) / 8);
+    }
+
+    /// **A speech shape is sized as a dense model plus its encoder and rows**, and only a speech shape is.
+    ///
+    /// **Mutation.** Drop `is_speech` from the dense engine's rotary check: the placement words refuse Whisper; drop the
+    /// surcharge: the working set loses the encoder's window buffers and the logits of every row.
+    #[test]
+    fn a_speech_shape_is_sized_as_a_dense_model_plus_its_encoder() {
+        let shape = whisper_base();
+        assert!(is_speech(&shape));
+        assert!(engine_shape(&shape).expect("a placement shape").is_dense());
+        let limits = engine_limits_rows(2, 448, 64, PACKED_PROMPT_ROWS, None).unwrap();
+        let extra = speech_extra_bytes(&shape, &limits);
+        // 1,024 rows of 51,872 f32 logits alone are 212 MB
+        assert!(
+            extra > 1024 * 51_872 * 4,
+            "the logits of every row: {extra}"
+        );
+        let with = working_set(&shape, 2, 448, 64, None, None, false).unwrap();
+        let mut dense = shape;
+        dense.rotary_dim = dense.head_dim;
+        let without = working_set(&dense, 2, 448, 64, None, None, false).unwrap();
+        assert!(with.bytes >= without.bytes + extra - 4096);
+        // one pool block costs the layers' keys and values: 12 layers of 512 values, 16 positions, two bytes
+        assert_eq!(
+            kv_block_bytes(&shape, 1, 1).unwrap().key_bytes_per_block,
+            512 * 16 * 2
+        );
+        assert_eq!(speech_extra_bytes(&qwen38(), &limits), 0);
+        assert!(!is_speech(&qwen38()));
+    }
+
+    #[test]
+    fn a_dense_shape_is_not_answered() {
+        let mut shape = qwen38();
+        shape.recurrence_present = 0;
+        assert!(working_set(&shape, 1, 1024, 256, None, None, false).is_err());
+    }
+
+    /// **The step buffers are priced by the card's own allocation granule**: a card that shares the host's memory
+    /// rounds a buffer of 2 MiB or more to 64 KiB where a discrete card rounds to 2 MiB, so the same shape and limits
+    /// price the pass scratch and the working set less there, by under 2 MiB a buffer, and nothing else of the answer
+    /// moves.
+    ///
+    /// **Mutation caught:** the flag dropped in `working_set`, `working_set_in`, `working_set_in_mode` or before
+    /// `held_bytes`, or a discrete card's figure moved. The three production call sites that read the card's flag
+    /// (the pricing word, the workspace plan, the working-set word) are held by the card test, not here.
+    #[test]
+    fn an_integrated_cards_step_buffers_are_priced_by_its_own_granule() {
+        let shape = qwen38();
+        let at = |integrated| {
+            working_set_in_mode(
+                PoolMode::OneBudget,
+                &shape,
+                (128, shape.context, 256),
+                4,
+                Some(0),
+                Some(24 << 30),
+                Some((8, 9)),
+                None,
+                integrated,
+            )
+            .expect("a working set")
+        };
+        let (discrete, integrated) = (at(false), at(true));
+        let saved = discrete.pass_scratch_bytes - integrated.pass_scratch_bytes;
+        assert!(saved > 0, "the two granules price alike");
+        // under 2 MiB a step buffer, and the hybrid engine makes under a hundred of them
+        assert!(saved < 100 * (2 << 20), "{saved}");
+        assert_eq!(saved % (64 << 10), 0);
+        assert_eq!(discrete.bytes - integrated.bytes, saved);
+        assert_eq!(discrete.graph_bytes, integrated.graph_bytes);
+        assert_eq!(discrete.host_held_bytes, integrated.host_held_bytes);
+        // the group 18 road (`working_set`, then `working_set_in`) carries the flag too
+        let word = |integrated| {
+            working_set(
+                &shape,
+                8,
+                4096,
+                256,
+                Some(24 << 30),
+                Some((8, 9)),
+                integrated,
+            )
+            .expect("a working set")
+        };
+        let (discrete, integrated) = (word(false), word(true));
+        assert!(integrated.pass_scratch_bytes < discrete.pass_scratch_bytes);
+        assert_eq!(
+            discrete.bytes - integrated.bytes,
+            discrete.pass_scratch_bytes - integrated.pass_scratch_bytes
+        );
+        // the discrete card's figure is the one it was: the step buffers, the verify lanes and the image rows
+        // (1,922,569,216 B, the image rows' one allocation now in whole pages, 3,072 B more), beside the eight seats'
+        // state and window pages (48 recurrent layers of 3,145,728 + 163,840 B a page), which the shared model
+        // attributes to the pass scratch
+        assert_eq!(
+            discrete.pass_scratch_bytes,
+            1_922_569_216 + 3_072 + 8 * 48 * (3_145_728 + 163_840)
+        );
+    }
+
+    /// **Under one budget the verify lanes are priced, at the plan's count and never the seats'** (the 4090's default
+    /// 27B start was refused after its load, 1.9 GB past its ceiling: the seal allocates the lanes beside the pool and the
+    /// one-budget figure had left them out as records). The plan's 8 lanes cost the same at one id and at 1,024, more than
+    /// a GB on the 27B (1,107,296,256 B measured on the 3090), and no `verify-lanes` entry prices every lane the seal can
+    /// allocate. **Mutation.** Leave the lanes out of the one-budget figure, or cut them by the seats: this fails.
+    #[test]
+    fn under_one_budget_the_verify_lanes_are_priced_at_the_plans_count() {
+        let shape = qwen38();
+        let at = |lanes, seats| {
+            working_set_in_mode(
+                PoolMode::OneBudget,
+                &shape,
+                (seats, shape.context, 256),
+                4,
+                lanes,
+                Some(24 << 30),
+                Some((8, 9)),
+                None,
+                false,
+            )
+            .expect("a working set")
+            .bytes
+        };
+        let eight = at(Some(8), 1) - at(Some(0), 1);
+        assert!(
+            eight > 1 << 30,
+            "8 lanes of the 27B priced at {eight} bytes"
+        );
+        assert_eq!(
+            at(Some(8), 1_024) - at(Some(0), 1_024),
+            eight,
+            "the lanes cost no more at 1,024 ids"
+        );
+        // a lane past the eighth costs one lane's window and state (the saved rows are the pass's, priced once)
+        let lane = at(Some(9), 1) - at(Some(8), 1);
+        assert!(
+            (at(None, 1) - at(Some(8), 1)).abs_diff(24 * lane)
+                < 24 * crate::engine::ALLOCATION_GRANULE,
+            "no entry prices the 32 lanes the seal can allocate"
+        );
+        assert_eq!(
+            one_budget_verify_lanes(Some(500)),
+            crate::engine::VERIFY_LANES
+        );
+    }
+
+    /// **A floor ring's records are cut to what `P` affords by its row groups, on sm_89 as on sm_86** (the 4090, sm_89, 27B
+    /// Q4_K_M with DFlash 2 at defaults, `P` 1,526,165,401 B: `affordable=1037041664`, and every ring refused: its window's
+    /// longest row is 512 splits of 512 positions, against sm_86's 48 of 8,192, so a ring's records of 256 part rows took
+    /// 3.3 GB): the floor ring (one split of the longest row) of the cut's 256 part rows passes that `affordable` on sm_89
+    /// and fits on sm_86; halved to 64 part rows it fits on sm_89 too, the rings themselves under 70 MB on both.
+    /// **Mutation.** Size the records by the window's splits at every part row count: this fails.
+    #[test]
+    fn a_floor_ring_fits_the_4090s_p_once_its_row_groups_are_halved() {
+        const AFFORDABLE: u64 = 1_037_041_664;
+        let shape = qwen38();
+        let engine = engine_shape(&shape).expect("an engine");
+        let limits = working_limits(
+            &engine,
+            (1_024, shape.context, 256),
+            Some(8),
+            Some(24 << 30),
+            Some((8, 9)),
+        )
+        .expect("limits");
+        let window = u32::try_from(limits.max_blocks).expect("blocks") * CUDA_POOL_BLOCK_POSITIONS;
+        let floor = |target| {
+            crate::emitter::kernels::paged_flash_decode::paged_flash_decode_effective_split(
+                target,
+                engine.kv_heads,
+                window,
+            ) / CUDA_POOL_BLOCK_POSITIONS
+        };
+        let ring = |target, part_rows| {
+            crate::engine::streamed_device_bytes(
+                &engine,
+                &limits,
+                (target, false),
+                (floor(target), part_rows),
+            )
+        };
+        let (sm86, sm89) = (crate::kernel::Target::Sm86, crate::kernel::Target::Sm89);
+        assert!(
+            ring(sm89, 256) > AFFORDABLE,
+            "{} at 256 part rows",
+            ring(sm89, 256)
+        );
+        assert!(ring(sm86, 256) < AFFORDABLE, "{} on sm_86", ring(sm86, 256));
+        assert!(
+            ring(sm89, 64) < AFFORDABLE,
+            "{} at 64 part rows",
+            ring(sm89, 64)
+        );
+        assert!(ring(sm89, 1) < 70 << 20 && ring(sm86, 1) < 110 << 20);
+    }
+
+    /// **The one-budget working set's parts (C6, ABI 51) attribute every byte**: on the 27B at 1 and 1,024 ids, with 0 and 8
+    /// lanes, the pass scratch (the verify lanes' one allocation among it), the graphs and the code (the id tables and the
+    /// card's runtime overhead) are the figure within the page rounding, and the lanes grow the pass scratch by their
+    /// price; the code grows by the id tables alone. **Mutation.** Leave a buffer of the pass or the lanes out of the
+    /// scratch: this fails.
+    #[test]
+    fn the_working_set_parts_attribute_every_byte_under_one_budget() {
+        let shape = qwen38();
+        let at = |lanes, seats| {
+            working_set_in_mode(
+                PoolMode::OneBudget,
+                &shape,
+                (seats, shape.context, 256),
+                4,
+                lanes,
+                Some(24 << 30),
+                Some((8, 6)),
+                None,
+                false,
+            )
+            .expect("a working set")
+        };
+        let lanes = at(Some(8), 1).bytes - at(Some(0), 1).bytes;
+        for seats in [1, 1_024] {
+            for (count, priced) in [(0, 0), (8, lanes)] {
+                let answer = at(Some(count), seats);
+                let parts = answer.pass_scratch_bytes + answer.graph_bytes + answer.code_bytes;
+                assert!(parts <= answer.bytes, "{seats} ids, {count} lanes");
+                assert!(
+                    answer.bytes - parts < GRANULE,
+                    "{seats} ids, {count} lanes: {} unattributed",
+                    answer.bytes - parts
+                );
+                assert_eq!(
+                    answer.pass_scratch_bytes - at(Some(0), seats).pass_scratch_bytes,
+                    priced,
+                    "{seats} ids, {count} lanes: the lanes are the pass scratch's"
+                );
+                assert!(answer.pass_scratch_bytes > 0 && answer.graph_bytes > 0);
+            }
+        }
+        // the ids' tables are host memory: neither the card's bytes nor a card part grows with them
+        assert_eq!(at(Some(0), 1_024).code_bytes, at(Some(0), 1).code_bytes);
+        assert!(at(Some(0), 1_024).bytes - at(Some(0), 1).bytes < GRANULE);
+        assert!(at(Some(0), 1_024).host_held_bytes > at(Some(0), 1).host_held_bytes);
+    }
+
+    /// **The rows the host cuts a drafter for are the rows the seal cuts the engine with** (`engine_pass_rows` against
+    /// `engine_limits_rows` over the packed pass, `plan_workspace`'s rule), at every seat count and at a chunk wider than
+    /// the packed pass.
+    #[test]
+    fn the_engines_pass_rows_are_the_seals() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).expect("the engine's shape");
+        for chunk in [256, 1_024] {
+            let packed = packed_prompt_rows(&engine, Some(24 << 30), Some((8, 6)), 1);
+            for seats in [1, 128, 1_024] {
+                let seal = engine_limits_rows(seats, shape.context, chunk, packed, None)
+                    .expect("limits")
+                    .max_rows as u64;
+                assert_eq!(
+                    engine_pass_rows(&shape, chunk, Some(24 << 30), Some((8, 6)), 1),
+                    seal,
+                    "{chunk}-token chunk, {seats} seats"
+                );
+            }
+        }
+    }
+
+    /// **The working set under the one budget has no slope in the seats but the block table an id holds** (the memory plan of
+    /// 2026-11-14, the host's contract 3: `bytes + host_held_bytes` at 1,024 ids less the same at one is exactly the named
+    /// id-bound table, `(1,024 - 1) x blocks x 4` bytes of `u32` block ids, within one page of the card's rounding, wherever
+    /// the backend holds it: the NVIDIA engine's tables are host memory), and the seats' mode, every pool kind on the wire
+    /// today, is the figure it always was (the state pages and the verify lanes of the asked seats priced).
+    ///
+    /// **Mutation.** Price a state page in the one-budget figure, cut its verify lanes by the seats, or leave the table out
+    /// of its named term, or move the seats' figure: this fails.
+    #[test]
+    fn the_one_budget_working_set_has_no_slope_in_the_seats_but_the_id_tables() {
+        let shape = qwen38();
+        // a seat's row holds one block past its window
+        let blocks = shape.context.div_ceil(16) + 1;
+        let at = |mode, seats| {
+            working_set_in_mode(
+                mode,
+                &shape,
+                (seats, shape.context, 256),
+                4,
+                None,
+                Some(24 << 30),
+                Some((8, 9)),
+                None,
+                false,
+            )
+            .expect("a working set")
+        };
+        let held = |mode, seats| {
+            let answer = at(mode, seats);
+            answer.bytes + answer.host_held_bytes
+        };
+        let named = (1_024 - 1) * blocks * 4;
+        let slope = held(PoolMode::OneBudget, 1_024) - held(PoolMode::OneBudget, 1);
+        // the card's part has none: the tables are the host's
+        assert!(
+            at(PoolMode::OneBudget, 1_024).bytes - at(PoolMode::OneBudget, 1).bytes < GRANULE,
+            "the card's bytes grow with the ids"
+        );
+        assert!(
+            slope.abs_diff(named) < GRANULE,
+            "slope {slope} against the named id tables {named}"
+        );
+        // the seats' mode prices the asked seats' records on top of it, and is the figure `working_set_in` answers
+        assert!(held(PoolMode::Seats, 1_024) - held(PoolMode::Seats, 1) > named + (1 << 30));
+        assert_eq!(
+            at(PoolMode::Seats, 8).bytes,
+            working_set_in(
+                &shape,
+                8,
+                shape.context,
+                256,
+                4,
+                None,
+                Some(24 << 30),
+                Some((8, 9)),
+                false,
+            )
+            .expect("a working set")
+            .bytes
+        );
+    }
+
+    /// **A granted host KV store cuts the most blocks its bytes hold**: the store of `n` streamed blocks (every attention
+    /// layer's two sides and the spare block) granted to the byte streams `n` blocks past the resident ones and a byte less
+    /// streams `n - 1`; the reported store never passes the grant; the ring holds the streamed blocks up to
+    /// [`STREAM_RING_SLOTS`]; bytes that hold no block past the spare cut nothing. **Mutation.** Drop the spare block, count
+    /// the resident blocks in the store or let the ring pass its bound: this fails.
+    #[test]
+    fn a_granted_host_store_cuts_the_most_blocks_it_holds() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).expect("an engine shape");
+        let layers = engine.attention_layers();
+        let block = engine.kv_block_bytes_per_layer();
+        let store = |blocks| crate::engine::streamed_store_bytes(layers, block, blocks);
+        for (streamed, resident) in [(1_u64, 0_u64), (100, 4_096), (10_000, 2_410)] {
+            let exact = kv_host_store_cut(store(streamed), (layers, block), resident, 256, false)
+                .expect("a cut");
+            assert_eq!(exact.pool_blocks - exact.resident_blocks, streamed);
+            assert_eq!(exact.resident_blocks, resident);
+            assert_eq!(
+                u64::from(exact.ring_slots),
+                streamed.min(u64::from(STREAM_RING_SLOTS))
+            );
+            assert_eq!(host_held_bytes(&engine, Some(exact)), store(streamed));
+            let short =
+                kv_host_store_cut(store(streamed) - 1, (layers, block), resident, 256, false);
+            assert_eq!(
+                short.map_or(0, |cut| cut.pool_blocks - cut.resident_blocks),
+                streamed - 1
+            );
+            if let Some(cut) = short {
+                assert!(host_held_bytes(&engine, Some(cut)) < store(streamed) - 1);
+            }
+        }
+        assert_eq!(
+            kv_host_store_cut(store(0), (layers, block), 0, 256, false),
+            None
+        );
+        assert_eq!(kv_host_store_cut(0, (layers, block), 0, 256, false), None);
+    }
+
+    /// **A disk tier's staging sets are priced in the working set's host bytes, beside the store they are cut from**
+    /// (decision 8 of ADR-0069's amendment of 2026-11-23): under a plan naming a disk tier the word's cut is the seal's
+    /// ([`store_cut_beside_stage_sets`] of the grant, the store over what the sets leave, the ring no wider than a set),
+    /// and `host_held_bytes` past the ids' tables and page-locked buffers is that store and [`STAGE_SETS`] sets of its
+    /// slots, to the byte, within the grant; with no tier the cut has no set and the whole grant is the store's.
+    /// **Mutation.** Leave the sets out of the host figure, or cut the store from the whole grant beside a tier: this fails.
+    ///
+    /// [`STAGE_SETS`]: tenta_pool_runtime::stage_reads::STAGE_SETS
+    #[test]
+    fn a_disk_tiers_staging_sets_are_priced_in_the_host_bytes_beside_the_store() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).expect("an engine shape");
+        let layers = engine.attention_layers();
+        let block = engine.kv_block_bytes_per_layer();
+        let slot = layers as u64 * block;
+        let asked = (1_u64, 8_192_u64, 256_u64);
+        let limits =
+            working_limits(&engine, asked, None, Some(24 << 30), Some((8, 6))).expect("limits");
+        let word = |granted: u64, tier: Option<u64>| {
+            let cut = planned_streamed_cut(
+                &shape,
+                granted,
+                asked,
+                None,
+                (24 << 30, (8, 6)),
+                false,
+                tier,
+            );
+            let held = |cut| {
+                working_set_in_mode(
+                    PoolMode::OneBudget,
+                    &shape,
+                    asked,
+                    4,
+                    None,
+                    Some(24 << 30),
+                    Some((8, 6)),
+                    cut,
+                    false,
+                )
+                .expect("a working set")
+                .host_held_bytes
+            };
+            (cut, held(cut) - held(None))
+        };
+        for granted in [600 * slot + 12_345, 2_000 * slot, 90 * slot] {
+            let (store_bytes, slots) = store_cut_beside_stage_sets(
+                granted,
+                (layers, block),
+                1 << 40,
+                limits.max_blocks as u64,
+            );
+            assert!(slots > 0, "{granted}: the grant holds sets beside a store");
+            let (cut, host) = word(granted, Some(1 << 40));
+            let cut = cut.expect("a cut");
+            assert_eq!(cut.stage_slots, slots, "{granted}: the seal's sets");
+            assert!(cut.ring_slots <= slots, "{granted}: a ring load fits a set");
+            let store = kv_host_store_cut(store_bytes, (layers, block), 0, cut.part_rows, false)
+                .expect("a store");
+            assert_eq!(
+                cut.pool_blocks, store.pool_blocks,
+                "{granted}: the store over what the sets leave"
+            );
+            let sets =
+                tenta_pool_runtime::stage_reads::STAGE_SETS as u64 * u64::from(slots) * block;
+            assert_eq!(
+                host,
+                crate::engine::streamed_store_bytes(layers, block, cut.pool_blocks) + sets,
+                "{granted}: the store and the sets"
+            );
+            assert!(host <= granted, "{granted}: within the grant");
+            let (plain, plain_host) = word(granted, None);
+            let plain = plain.expect("a cut");
+            assert_eq!(plain.stage_slots, 0);
+            assert_eq!(
+                plain_host,
+                crate::engine::streamed_store_bytes(layers, block, plain.pool_blocks)
+            );
+            assert!(
+                plain.pool_blocks > cut.pool_blocks,
+                "{granted}: the sets came out of the store"
+            );
+        }
+    }
+
+    /// **A store that is the disk tier is priced in the working set's host bytes as the engine pins it** (one depth, the
+    /// GB10): past the ids' tables and page-locked buffers, `host_held_bytes` is the store's one spare slot and the bounce
+    /// sets, [`crate::engine::tier_store::bounce_sets_bytes`] of the cut's set slots over one pool side's block, to the
+    /// byte; the sets hold a ring load (the tier's slots, the window's blocks, the ring's most) and one split at least (a
+    /// tier of 64 slots under a split of more), and bytes of no slot price nothing. The hybrid 27B and the dense Bielik 7B
+    /// alike: both engines open the tier by one body (`engine::tier_store::open_store_as_the_tier_of`).
+    /// **Mutation.** Leave the sets or the spare slot out of the host figure, size a set past the window, or below a
+    /// split, or refuse the dense shape its cut: this fails.
+    #[test]
+    fn a_store_that_is_the_tier_is_priced_as_the_engine_pins_it() {
+        for shape in [qwen38(), bielik()] {
+            a_store_that_is_the_tier_is_priced_for(&shape);
+        }
+    }
+
+    /// **A working set prices the disk tier's bytes where the seal opens one**
+    /// (`crate::plugin::model_tables::priced_tier_bytes`): under the one budget, as the one-depth store for the hybrid and
+    /// the dense engine alike, and below a host store for the hybrid alone; nothing outside the one budget or without a
+    /// tier.
+    ///
+    /// **Mutation.** Refuse the dense engine its one-depth bytes (the filter before this commit), or price a dense model's
+    /// tier below a host store: a row fails.
+    #[test]
+    fn the_tier_is_priced_where_the_seal_opens_it() {
+        use crate::plugin::model_tables::priced_tier_bytes;
+        let tier = Some(1_u64 << 30);
+        for (one_budget, dense, below, priced) in [
+            (true, false, false, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, true, true, false),
+            (false, false, false, false),
+            (false, true, false, false),
+        ] {
+            assert_eq!(
+                priced_tier_bytes(tier, one_budget, dense, below).is_some(),
+                priced,
+                "one budget {one_budget}, dense {dense}, below a host store {below}"
+            );
+        }
+        assert_eq!(priced_tier_bytes(None, true, true, false), None);
+    }
+
+    fn a_store_that_is_the_tier_is_priced_for(shape: &ModelShapeRepr) {
+        let shape = *shape;
+        let engine = engine_shape(&shape).expect("an engine shape");
+        let layers = engine.attention_layers();
+        let block = engine.kv_block_bytes_per_layer();
+        let slot = layers as u64 * block;
+        let asked = (1_u64, 8_192_u64, 256_u64);
+        let card = (128_u64 << 30, (12, 1));
+        let limits =
+            working_limits(&engine, asked, None, Some(card.0), Some(card.1)).expect("limits");
+        let held = |cut| {
+            working_set_in_mode(
+                PoolMode::OneBudget,
+                &shape,
+                asked,
+                4,
+                None,
+                Some(card.0),
+                Some(card.1),
+                cut,
+                true,
+            )
+            .expect("a working set")
+            .host_held_bytes
+        };
+        for tier in [64 * slot + 17, 1 << 40] {
+            let cut = planned_one_depth_cut(&shape, tier, asked, None, card, false).expect("a cut");
+            let split = crate::engine::tier_store::largest_split_blocks(
+                crate::kernel::Target::Sm121a,
+                engine.kv_heads,
+                limits.max_blocks * 16,
+            );
+            let sets = u32::try_from(tier / slot)
+                .unwrap_or(u32::MAX)
+                .min(u32::try_from(limits.max_blocks).expect("blocks"))
+                .min(STREAM_RING_SLOTS)
+                .max(u32::try_from(split).expect("a split"));
+            assert_eq!((cut.stage_slots, cut.ring_slots), (sets, sets), "{tier}");
+            assert_eq!(
+                (cut.pool_blocks, cut.resident_blocks),
+                (0, 0),
+                "no host store"
+            );
+            assert_eq!(
+                held(Some(cut)) - held(None),
+                crate::engine::streamed_store_bytes(layers, block, 0)
+                    + crate::engine::tier_store::bounce_sets_bytes(sets, block / 2)
+                    + crate::engine::tier_store::spill_sets_bytes(split, block / 2),
+                "{tier}: the spare slot, the bounce sets and the spill sets the engine pins"
+            );
+            // the spill sets: two sets, keys and values, one layer's split a side
+            assert_eq!(cut.spill_set_blocks as usize, split, "{tier}");
+            assert_eq!(
+                crate::engine::tier_store::spill_sets_bytes(split, block / 2),
+                2 * split as u64 * block,
+                "{tier}"
+            );
+        }
+        assert_eq!(
+            planned_one_depth_cut(&shape, slot - 1, asked, None, card, false),
+            None
+        );
+    }
+
+    /// **The host bytes a working set reports are the streamed store the engine registers, to the byte**: a streamed cut
+    /// of the 27B's pool reports `host_store_bytes` of its blocks past the resident prefix (two sides, every attention
+    /// layer, one spare block) in `host_held_bytes`, the working-set word (no cut) reports zero, and the rest of the
+    /// working set does not move. **Mutation.** Count the resident blocks, drop the spare block, a side or a layer, or
+    /// report the cut on the word: this fails.
+    #[test]
+    fn a_streamed_cut_reports_its_host_store_and_the_word_reports_none() {
+        let shape = qwen38();
+        let engine = engine_shape(&shape).expect("an engine shape");
+        let at = |streamed| {
+            working_set_in_mode(
+                PoolMode::Seats,
+                &shape,
+                (8, 32_768, 256),
+                4,
+                None,
+                Some(24 << 30),
+                Some((8, 6)),
+                streamed,
+                false,
+            )
+            .expect("a working set")
+        };
+        let cut = StreamedCut {
+            pool_blocks: 20_000,
+            resident_blocks: 4_096,
+            ring_slots: 512,
+            part_rows: 256,
+            kv_e4m3: false,
+            stage_slots: 0,
+            spill_set_blocks: 0,
+        };
+        let streamed = at(Some(cut));
+        // the ids' block tables are host memory beside the store, the same in either cut
+        let tables = at(None).host_held_bytes;
+        // 16 attention layers, keys and values of 4 key heads of 256 in f16: 32 KiB a block a side
+        assert_eq!(engine.attention_layers(), 16);
+        let side = 4 * 16 * 256 * 2;
+        assert_eq!(
+            streamed.host_held_bytes - tables,
+            2 * 16 * (20_000 - 4_096 + 1) * side
+        );
+        assert_eq!(
+            streamed.host_held_bytes - tables,
+            crate::engine::streamed_store_bytes(
+                16,
+                engine.kv_block_bytes_per_layer(),
+                20_000 - 4_096
+            )
+        );
+        // an E4M3 pool's block a side is its rows of 256 codes and an f32 scale a position and key head
+        let e4m3 = at(Some(StreamedCut {
+            kv_e4m3: true,
+            ..cut
+        }));
+        assert_eq!(
+            e4m3.host_held_bytes - tables,
+            2 * 16 * (20_000 - 4_096 + 1) * (4 * 16 * (256 + 4))
+        );
+        let plain = at(None);
+        assert_eq!(plain.host_held_bytes, tables);
+        // the card's working set grows by the rings, the tables and the records of 256 rows of a seat past the ring
+        let limits = working_limits(
+            &engine,
+            (8, 32_768, 256),
+            None,
+            Some(24 << 30),
+            Some((8, 6)),
+        )
+        .expect("limits");
+        let card = crate::engine::streamed_device_bytes(
+            &engine,
+            &limits,
+            (crate::kernel::Target::Sm86, false),
+            (512, 256),
+        );
+        let records = 256
+            * 24
+            * crate::engine::flash_decode_figures(crate::kernel::Target::Sm86, 256, 24, 4, &limits)
+                .expect("a plan")
+                .1 as u64
+            * 260
+            * 4;
+        let rings = 2 * 2 * 513 * side;
+        let tables = 2 * 4 * (limits.max_blocks * limits.max_rows) as u64;
+        assert_eq!(card, rings + tables + records);
+        assert!(
+            streamed.bytes + GRANULE > plain.bytes + card
+                && streamed.bytes < plain.bytes + card + 2 * GRANULE,
+            "{} against {} + {card}",
+            streamed.bytes,
+            plain.bytes
+        );
+        assert_eq!(
+            working_set_in(
+                &shape,
+                8,
+                32_768,
+                256,
+                4,
+                None,
+                Some(24 << 30),
+                Some((8, 6)),
+                false,
+            )
+            .expect("a working set")
+            .host_held_bytes,
+            plain.host_held_bytes,
+            "the word names no streamed cut: its ids' tables alone"
+        );
+    }
+
+    /// **NVIDIA's lists priced by the shared model** (ADR-0069 step 7): the answer of four representative working sets
+    /// to the byte, every part adding up to the budget, against what NVIDIA's own arithmetic answered before it (one
+    /// figure rounded once to the page, a fixed allocation count of 30 and two a recurrent layer, the seats' state
+    /// pages and every engine but the hybrid one unattributed). **The 27B under one budget on the 3090** (1 x 2,048, a
+    /// pass of 256): 30 allocations (126 before), 5,826,428,928 B (5,826,424,832: the image rows' and the graphs'
+    /// allocations each in whole pages, 3,072 and 1,432 B, one page past the one rounding of their sum), pass scratch
+    /// 5,732,048,896 and graphs 94,380,032 (by the same pages). **The 27B in a pool of seats on the 4090** (8 x 4,096,
+    /// 8 lanes): 128 allocations (126), 3,750,076,416 B (3,750,072,320), the eight seats' state and window pages now
+    /// the pass scratch's (3,193,446,400, 1,922,569,216 before) and the runtime overhead the code's. **Whisper base on
+    /// the 3090** (8 x 4,096, 8 lanes): the dense engine's buffers and the encoder's, two allocations, 643,907,584 B
+    /// (643,903,488), every byte the pass scratch's (none attributed before). **The vision tower on the 4090**: its
+    /// window buffers, one allocation, 407,314,432 B as before, and no code (it had answered the 4090's 419,430,400 B
+    /// of runtime overhead as code beside a budget that never held it, parts past the budget). Host figures unchanged.
+    /// **Mutation.** Price an allocation past the page, drop the image rows, the seats' pages, a part or the runtime
+    /// overhead from its list, or charge the tower the overhead: a figure here moves.
+    #[test]
+    fn nvidias_lists_are_priced_by_the_shared_model() {
+        let at = |mode, shape: &ModelShapeRepr, ask, lanes, capability| {
+            working_set_in_mode(
+                mode,
+                shape,
+                ask,
+                4,
+                lanes,
+                Some(24 << 30),
+                Some(capability),
+                None,
+                false,
+            )
+            .expect("a working set")
+        };
+        // (allocations, bytes, pass scratch, graphs, code, host held)
+        let cases = [
+            (
+                at(
+                    PoolMode::OneBudget,
+                    &qwen38(),
+                    (1, 2_048, 256),
+                    None,
+                    (8, 6),
+                ),
+                (30, 5_826_428_928, 5_732_048_896, 94_380_032, 0, 261_639_172),
+            ),
+            (
+                at(PoolMode::Seats, &qwen38(), (8, 4_096, 256), Some(8), (8, 9)),
+                (
+                    128,
+                    3_750_076_416,
+                    3_193_446_400,
+                    137_199_616,
+                    419_430_400,
+                    261_909_024,
+                ),
+            ),
+            (
+                at(
+                    PoolMode::Seats,
+                    &whisper_base(),
+                    (8, 4_096, 256),
+                    Some(8),
+                    (8, 6),
+                ),
+                // the dense decoder's step buffers as its build allocates them, each its own allocation, beside the
+                // speech engine's windows (`speech_extra_bytes`): 643,907,584 in two before the build's list
+                (14, 648_880_128, 648_880_128, 0, 0, 0),
+            ),
+            (
+                at(
+                    PoolMode::Seats,
+                    &vision_tower(),
+                    (1, 16_384, 64),
+                    None,
+                    (8, 9),
+                ),
+                (1, 407_314_432, 407_314_432, 0, 0, 0),
+            ),
+        ];
+        for (working, (allocations, bytes, pass_scratch, graphs, code, host_held)) in cases {
+            assert_eq!(
+                (
+                    working.allocations,
+                    working.bytes,
+                    working.pass_scratch_bytes,
+                    working.graph_bytes,
+                    working.code_bytes,
+                    working.host_held_bytes,
+                ),
+                (allocations, bytes, pass_scratch, graphs, code, host_held)
+            );
+            assert_eq!(working.budgeted, working.bytes);
+            assert_eq!(working.attributed_bytes(), working.budgeted);
+            assert_eq!(
+                (
+                    working.exchange_bytes,
+                    working.weights_prepared_bytes,
+                    working.host_resident_weight_bytes,
+                    working.device_weight_bytes,
+                ),
+                (0, 0, 0, 0)
+            );
+        }
+    }
+}

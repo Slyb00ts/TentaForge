@@ -1,0 +1,12 @@
+# Two tensors share one scale sidecar; explicit mapping. Registry sidecar-order and resolve golden.
+format gguf
+artifact primary 1024
+tensor blk.0.ffn_down.weight gguf:Q8_0 32,4 inner 0:0:136 sidecar=Scale:blk.0.ffn_down.scale:0:32
+tensor blk.0.ffn_down.scale gguf:F32 4 inner 0:136:16
+tensor blk.0.ffn_gate.weight gguf:F16 8 inner 0:152:16 sidecar=Scale:blk.0.ffn_down.scale:0:8
+mapping explicit
+map blk.0.ffn_down.weight blk.0.ffn_down.weight
+map blk.0.ffn_down.scale blk.0.ffn_down.scale
+map blk.0.ffn_gate.weight blk.0.ffn_gate.weight
+expect-registry Ok(3)
+expect-mapping Ok(3)

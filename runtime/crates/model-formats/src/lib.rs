@@ -1,0 +1,96 @@
+// =============================================================================
+// File: lib.rs
+// Description: Bounded non-executable model-format readers for the frozen P01 inputs.
+// Example: GgufDocument::read(&mut original, None)
+// =============================================================================
+#![forbid(unsafe_code)]
+
+mod admitted;
+mod dflash;
+mod dflash2;
+mod dflash_plain;
+mod dspine;
+mod gguf;
+mod hf;
+mod json;
+mod mlx;
+mod profile;
+mod safetensors;
+mod shape;
+mod whisper_ggml;
+
+#[cfg(feature = "fixture")]
+pub use admitted::test_support;
+pub use admitted::{
+    FrozenGguf, FrozenPayloadSource, MAX_PAYLOAD_READ_BYTES, PayloadError, TensorPayload,
+};
+pub use dflash::{
+    DFLASH_GROUP, DFLASH_HADAMARD_BLOCK, DFlashConfig, DFlashError, DFlashSource, HybridMatrix,
+    bf16_to_f32, read_dflash_config,
+};
+pub use dflash_plain::{PlainDFlashLayerWeights, PlainDFlashWeights, read_plain_dflash_config};
+pub use dflash2::{
+    Bf16Matrix, DFLASH2_SCALE_BLOCK, DFlash2Config, Fp8BlockMatrix, e4m3_to_f32,
+    read_dflash2_config,
+};
+pub use dspine::{DSpineConfig, DSpineLayerWeights, DSpineWeights, read_dspine_config};
+pub use gguf::frozen::{
+    FrozenDirectoryReceiver, FrozenDirectoryView, FrozenGgufConstruction, FrozenInterrupted,
+    FrozenOutcome, FrozenRefusalView, OriginalFrozenDirectoryTarget,
+};
+pub use gguf::{
+    DirectoryInterrupted, DirectoryReceiverRefused, GgufDirectoryReceiver, GgufDirectoryView,
+    GgufReadConstruction, GgufReadInput, GgufReadInterrupted, GgufReadOutcome, GgufReadReady,
+    GgufRefusalView, OriginalDirectoryBody, OriginalDirectoryRefusalView, OriginalDirectoryTarget,
+    RetainedPanicView,
+};
+pub use gguf::{
+    GGUF_AGGREGATE_METADATA_LIMIT, GgufByteOrder, GgufDocument, GgufError, GgufLimits,
+    MetadataArray, MetadataEntry, MetadataValue, QuantizationType, StreamWatermark,
+    TensorDescriptor, ValueType,
+};
+pub use gguf::{GgufWriteError, PlannedTensor, WrittenValue, write_gguf};
+pub use hf::{
+    HfConfig, HfDirectoryError, HfLlama3Scaling, HfQwen3AsrConfig, HfTokenizer, HfTokenizerConfig,
+    TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_UNUSED, TOKEN_TYPE_USER_DEFINED,
+    read_hf_bpe_files, read_hf_config, read_hf_json, read_hf_qwen3_asr_config, read_hf_tokenizer,
+    read_hf_tokenizer_config,
+};
+pub use json::{JsonError, JsonNumber, JsonValue};
+pub use profile::{
+    ProfileError, frozen_rms_norm_epsilon, frozen_rope_frequency_base, validate_frozen_profile,
+};
+// `FrozenModelProfile` is defined in `tenta-core-types` and re-exported here, so every reader of
+// this crate keeps the one path it has always used and there is still exactly one definition of the
+// rotary frequency base in the workspace.
+pub use mlx::{
+    MlxError, MlxMode, MlxQuantization, MlxQuantizedTensor, MlxSetting, mlx_quantized_tensors,
+    read_mlx_quantization,
+};
+pub use safetensors::{
+    SafetensorsBudget, SafetensorsCollectionLimits, SafetensorsFileSet, SafetensorsMember,
+    SafetensorsSet, SafetensorsUsage, read_indexed_files, read_indexed_set,
+};
+pub use safetensors::{
+    SafetensorsDocument, SafetensorsDtype, SafetensorsError, SafetensorsLimits, SafetensorsTensor,
+};
+pub use shape::{ShapeError, read_shape, read_stream_shape};
+pub use tenta_core_types::FrozenModelProfile;
+pub use whisper_ggml::{
+    WHISPER_GGML_MAGIC, WhisperGgmlConstruction, WhisperGgmlError, WhisperGgmlInput,
+    WhisperGgmlInterrupted, WhisperGgmlLimits, WhisperGgmlOutcome, WhisperGgmlReady,
+    WhisperGgmlRefusalView, WhisperGgmlSource, WhisperHyperparameters, WhisperMel,
+    WhisperPartialTensor, WhisperSpan, WhisperStorageType, WhisperTensor, WhisperVocabulary,
+};
+
+pub mod npy;
+
+mod cp437;
+
+pub mod npz;
+
+mod artifact_name;
+
+pub mod onnx;
+
+mod protobuf;

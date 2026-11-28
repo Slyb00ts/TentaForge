@@ -1,0 +1,2632 @@
+// =============================================================================
+// File: paged_flash_split.rs
+// Description: The half-probability tensor-core prompt attention of `paged_flash_prompt_f16` with the key range cut
+//              into fixed absolute splits, one block each, and a combine kernel: a tensor-parallel rank holds few
+//              query heads (6 of 24), so the 64-row tiles of one pass fill a fraction of the card; the splits fill it.
+// Example: paged_flash_prompt_split_f16(Target::Sm86, 256, AttentionAccumulate::F16)?
+// =============================================================================
+
+//! **Arithmetic.** Block `(head, tile, z)` runs `paged_flash_prompt_f16`'s tiles over the positions `z * split ..
+//! min(len, (z + 1) * split)` of its rows (key tiles stay the absolute tiles of 32 or 64, `split` is a multiple of both) and
+//! stores each row's `[max, sum, unnormalised output]` for the split (the maximum in the base-2 domain, the sum over
+//! the quad of lanes). `paged_flash_combine_f32` then folds a row's `ceil(len / split)` records in ascending order:
+//! `M = max m_z`, `w_z = ex2(m_z - M)`, `out = (sum w_z o_z) * rcp(sum w_z l_z)`. A row with one split gives the
+//! bits of the unsplit kernel; with more, its bits are a function of its own length, `split`, its query, keys and
+//! values, nothing else (the splits are absolute, not the pass's), so a row's bits do not depend on the chunk it sits in.
+//!
+//! **Workspace.** `[row][head][split]` records of `head_dim + 4` floats (`m`, `l`, two spare, the output), `splits`
+//! records a (row, head).
+
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::kernel::{ArgKind, LaunchConfig, Target};
+
+use super::paged_flash::{
+    AttentionAccumulate, E4m3Stage, E4m3TileStage, PAGED_FLASH_ROWS, emit_half_rescale,
+    emit_half_to_f32, emit_half_zero, emit_mma_half, emit_piece_split, key_tile,
+    paged_flash_supports,
+};
+use super::paged_flash_decode::flash_split_rule;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use super::paged_flash_decode::paged_flash_decode_effective_split;
+use super::paged_flash_decode::{
+    PAGED_FLASH_DECODE_FINE_SPLIT, PAGED_FLASH_DECODE_LONG_ROW, PAGED_FLASH_DECODE_SHORT_SPLITS,
+};
+
+/// Positions a split covers: a multiple of every key tile (a tile never straddles two splits). The size is part of the
+/// numerics of a row.
+pub const PAGED_FLASH_SPLIT_POSITIONS: u32 = 4096;
+const _: () = assert!(PAGED_FLASH_SPLIT_POSITIONS.is_multiple_of(64));
+
+/// Positions in a pool block.
+const FLASH_BLOCK_POSITIONS: u32 = 16;
+
+/// Floats of one workspace record of heads of `head_dim`.
+#[must_use]
+pub const fn split_record_floats(head_dim: u32) -> u32 {
+    head_dim + 4
+}
+
+/// Floats of the workspace for `rows` rows of `q_heads` heads over `splits` splits.
+#[must_use]
+pub const fn split_workspace_floats(
+    rows: usize,
+    q_heads: u32,
+    head_dim: u32,
+    splits: u32,
+) -> usize {
+    rows * q_heads as usize * splits as usize * split_record_floats(head_dim) as usize
+}
+
+/// Splits that cover `positions` positions of `split` each.
+#[must_use]
+pub const fn split_count(positions: u32, split: u32) -> u32 {
+    positions.div_ceil(split)
+}
+
+/// The launch of `paged_flash_split_f16` for `m` rows of `per_seat` a seat, `q_heads` heads and `splits` splits:
+/// grid `(q_heads, seats * ceil(per_seat / 64), splits)`, block `(128, 1, 1)`.
+#[must_use]
+pub fn paged_flash_split_launch_config(
+    m: u32,
+    per_seat: u32,
+    q_heads: u32,
+    splits: u32,
+) -> Option<LaunchConfig> {
+    if m == 0 || per_seat == 0 || q_heads == 0 || splits == 0 || !m.is_multiple_of(per_seat) {
+        return None;
+    }
+    let tiles = u64::from(m / per_seat) * u64::from(per_seat.div_ceil(PAGED_FLASH_ROWS));
+    (tiles <= 65_535).then_some(LaunchConfig {
+        grid: [q_heads, u32::try_from(tiles).ok()?, splits],
+        block: [128, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// The launch of `paged_flash_combine_f32` for `m` rows of `q_heads` heads of `head_dim`: grid `(q_heads, m, 1)`, block
+/// `(head_dim, 1, 1)`.
+#[must_use]
+pub fn paged_flash_combine_launch_config(
+    m: u32,
+    q_heads: u32,
+    head_dim: u32,
+) -> Option<LaunchConfig> {
+    (m != 0 && q_heads != 0 && head_dim != 0 && m <= 65_535).then_some(LaunchConfig {
+        grid: [q_heads, m, 1],
+        block: [head_dim, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// One launch of a prompt pass's attention over rows that each meet the keys of their own seat up to their own length.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptAttentionRun {
+    /// `paged_flash_split_f16` over tiles `first_tile..first_tile + tiles` of the pass (rows `first_row..first_row +
+    /// rows`) cut into `splits` splits of the decode attention's base split, then `paged_flash_combine_f32` over the
+    /// same rows.
+    Tiles {
+        first_tile: u32,
+        tiles: u32,
+        first_row: u32,
+        rows: u32,
+        splits: u32,
+        /// The positions a split covers in every row of the run: the decode attention's effective split.
+        split: u32,
+    },
+    /// The one-row decode attention over rows `first_row..first_row + rows`: tiles whose longest row is cut by the
+    /// decode attention into splits larger than the base split.
+    Rows { first_row: u32, rows: u32 },
+}
+
+/// Bytes the records of a prompt tile of one head may take at the most (`64 * splits * (head_dim + 4)` floats of them): a
+/// tile run is launched in groups of heads that fit the workspace, so the cap applies to the records of one launch, never
+/// to the window. The engine's working set charges this much at the most.
+pub const PROMPT_TILE_RECORD_BYTES: u64 = 256 << 20;
+
+/// The most splits a prompt tile of one head of `head_dim` holds in a window of `window_splits` splits.
+#[must_use]
+pub const fn prompt_tile_splits(head_dim: u32, window_splits: u32) -> u32 {
+    let per_split = PAGED_FLASH_ROWS as u64 * split_record_floats(head_dim) as u64 * 4;
+    let held = PROMPT_TILE_RECORD_BYTES / per_split;
+    let held = if held == 0 { 1 } else { held };
+    if (window_splits as u64) < held {
+        window_splits
+    } else {
+        held as u32
+    }
+}
+
+/// Floats of workspace a prompt pass keeps for the records of one tile of one head over `splits` splits (the most a row of
+/// the window is cut into): a tile run is launched in groups of heads that fit the workspace, so no length of row needs
+/// more, and a row past any number of splits still takes the tile kernel.
+#[must_use]
+pub const fn prompt_workspace_floats(head_dim: u32, splits: u32) -> usize {
+    split_workspace_floats(PAGED_FLASH_ROWS as usize, 1, head_dim, splits)
+}
+
+/// Bytes of records a 64-row tile over all `q_heads` heads would take at `window_splits` splits, within
+/// [`PROMPT_TILE_RECORD_BYTES`] (the whole-tile figure the prompt pass was once sized by). A prompt run here is launched
+/// in groups of heads, so it keeps one head's records; this figure is what the decode launch's budget is sized from
+/// (`engine::flash_decode_plan`), so a launch carries the rows it always did.
+#[must_use]
+pub const fn prompt_tile_all_heads_bytes(q_heads: u32, head_dim: u32, window_splits: u32) -> u64 {
+    let per_split = PAGED_FLASH_ROWS as u64 * split_record_floats(head_dim) as u64 * 4;
+    let held = PROMPT_TILE_RECORD_BYTES / (per_split * q_heads as u64);
+    let held = if held == 0 { 1 } else { held };
+    let splits = if (window_splits as u64) < held {
+        window_splits as u64
+    } else {
+        held
+    };
+    per_split * q_heads as u64 * splits
+}
+
+/// Bytes of split records a prompt run keeps in flight before its combine reads them: the card's L2 holds them between the
+/// two kernels, so a run of many records is launched in groups of heads (the order of every row's sum is unchanged).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+const PROMPT_RECORD_BYTES: u64 = 12 << 20;
+
+/// Floats of records one launch of a tile run holds: the in-flight budget, within the pass's workspace.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn prompt_launch_floats(workspace_floats: usize) -> usize {
+    workspace_floats.min((PROMPT_RECORD_BYTES / 4) as usize)
+}
+
+/// Heads a launch of a tile run of `rows` rows in `splits` splits takes, so that its records (`rows * heads * splits`
+/// of `head_dim + 4` floats) stay within the workspace and the in-flight budget; at least one head, at most `q_heads`.
+#[must_use]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) fn prompt_head_group(
+    rows: u32,
+    splits: u32,
+    q_heads: u32,
+    head_dim: u32,
+    workspace_floats: usize,
+) -> u32 {
+    let per_head = split_workspace_floats(rows as usize, 1, head_dim, splits).max(1);
+    u32::try_from(prompt_launch_floats(workspace_floats) / per_head)
+        .unwrap_or(q_heads)
+        .clamp(1, q_heads)
+}
+
+/// The launches of a prompt pass of seats whose chunks start at positions `firsts` (`per_seat` rows each), so that every
+/// row gets the bits of the one-row decode attention of its own length over `kv_heads` key heads: a tile whose longest row keeps the
+/// effective split ([`paged_flash_decode_effective_split`]) runs the tile kernel, in groups of tiles whose records of one head fit
+/// `workspace_floats` (and the in-flight budget); a tile across a doubling of the split runs the decode attention row by row.
+#[must_use]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) fn prompt_runs(
+    target: Target,
+    per_seat: u32,
+    firsts: &[u32],
+    kv_heads: u32,
+    head_dim: u32,
+    workspace_floats: usize,
+) -> Vec<PromptAttentionRun> {
+    let tps = per_seat.div_ceil(PAGED_FLASH_ROWS);
+    let mut runs: Vec<PromptAttentionRun> = Vec::new();
+    // (the run's split, or 0 for a run of decode rows, first tile, tiles, first row, rows, longest key range)
+    let mut open: Option<(u32, u32, u32, u32, u32, u32)> = None;
+    let close = |runs: &mut Vec<PromptAttentionRun>, run: (u32, u32, u32, u32, u32, u32)| {
+        let (split, first_tile, tiles, first_row, rows, longest) = run;
+        runs.push(if split != 0 {
+            PromptAttentionRun::Tiles {
+                first_tile,
+                tiles,
+                first_row,
+                rows,
+                splits: longest.div_ceil(split),
+                split,
+            }
+        } else {
+            PromptAttentionRun::Rows { first_row, rows }
+        });
+    };
+    let fits = |tiles: u32, split: u32, longest: u32| {
+        split_workspace_floats(
+            (tiles * PAGED_FLASH_ROWS) as usize,
+            1,
+            head_dim,
+            longest.div_ceil(split),
+        ) <= prompt_launch_floats(workspace_floats)
+    };
+    for (seat, &first) in firsts.iter().enumerate() {
+        for t in 0..tps {
+            let seat = seat as u32;
+            let row = seat * per_seat + t * PAGED_FLASH_ROWS;
+            let valid = (per_seat - t * PAGED_FLASH_ROWS).min(PAGED_FLASH_ROWS);
+            let longest = first + t * PAGED_FLASH_ROWS + valid;
+            // a tile is a tile run where every row of it has the decode attention's one effective split and the
+            // tile's splits fit; a tile across a doubling of the split runs the decode attention row by row
+            let shortest = first + t * PAGED_FLASH_ROWS + 1;
+            let split = paged_flash_decode_effective_split(target, kv_heads, longest);
+            let split = if split == paged_flash_decode_effective_split(target, kv_heads, shortest) {
+                split
+            } else {
+                0
+            };
+            let tile = seat * tps + t;
+            open = match open {
+                Some((kind, ft, tiles, fr, rows, long))
+                    if kind == split
+                        && (split == 0 || fits(tiles + 1, split, long.max(longest))) =>
+                {
+                    Some((kind, ft, tiles + 1, fr, rows + valid, long.max(longest)))
+                }
+                other => {
+                    if let Some(run) = other {
+                        close(&mut runs, run);
+                    }
+                    Some((split, tile, 1, row, valid, longest))
+                }
+            };
+        }
+    }
+    if let Some(run) = open {
+        close(&mut runs, run);
+    }
+    runs
+}
+
+/// Emits the positions a row's split covers: `split` doubled until the row's `len` positions fit in the row's cap of
+/// splits (`ceil(len / eff) <= cap`). The cap is `splits`, except for a row of at most
+/// [`PAGED_FLASH_DECODE_LONG_ROW`] positions that starts at the finest split ([`PAGED_FLASH_DECODE_FINE_SPLIT`], the
+/// base of a rank of one or two key heads): its cap is at most [`PAGED_FLASH_DECODE_SHORT_SPLITS`]. A row of at most
+/// `cap * split` positions keeps `split`, so the rule changes nothing for a launch whose `splits` cover its window; a
+/// longer row's split is a function of its own length and the base split. `splits` is at least one; `label` names the
+/// loop (unique in the kernel).
+pub(super) fn emit_effective_split(
+    k: &mut KernelBuilder,
+    len: Reg,
+    split: Reg,
+    splits: Reg,
+    label: &str,
+) -> Result<Reg, EmitError> {
+    let (eff, n, cap) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+    );
+    let (fits, fine, short) = (
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    k.line(format!("mov.u32 {cap}, {splits};"));
+    k.line(format!(
+        "setp.eq.u32 {fine}, {split}, {PAGED_FLASH_DECODE_FINE_SPLIT};"
+    ));
+    k.line(format!(
+        "setp.le.u32 {short}, {len}, {PAGED_FLASH_DECODE_LONG_ROW};"
+    ));
+    k.line(format!("and.pred {fine}, {fine}, {short};"));
+    k.line(format!(
+        "@{fine} min.u32 {cap}, {cap}, {PAGED_FLASH_DECODE_SHORT_SPLITS};"
+    ));
+    k.line(format!("mov.u32 {eff}, {split};"));
+    k.label(&format!("{label}_LOOP"))?;
+    k.line(format!("add.u32 {n}, {len}, {eff};"));
+    k.line(format!("sub.u32 {n}, {n}, 1;"));
+    k.line(format!("div.u32 {n}, {n}, {eff};"));
+    k.line(format!("setp.le.u32 {fits}, {n}, {cap};"));
+    k.line(format!("@{fits} bra {label}_DONE;"));
+    k.line(format!("shl.b32 {eff}, {eff}, 1;"));
+    k.line(format!("bra {label}_LOOP;"));
+    k.label(&format!("{label}_DONE"))?;
+    Ok(eff)
+}
+
+/// Builds `paged_flash_split_f16_d{head_dim}`. Parameters `q, k_pool, v_pool, table, lens, partial`, `q_heads`,
+/// `kv_heads`, `max_blocks`, `per_seat`, `splits` (records a (row, head) of `partial`), `split` (positions a split), `row_base` (added, wrapping, to a
+/// row's index to give its record row: the launch's records start at its first row when this is the negated index of it),
+/// `scale` (`f32`), `tile_first` (the pass's tile the grid's first row of blocks takes), `head_first`, `heads`,
+/// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_prompt_split_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split(target, head_dim, false, accumulate)
+}
+
+/// Builds `paged_flash_split_e4m3_d{head_dim}`: [`paged_flash_prompt_split_f16`] over an E4M3 pool (a pool row is `head_dim` code
+/// bytes then an `f32` scale, as `paged_flash_prompt_e4m3` reads it).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_prompt_split_e4m3(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split(target, head_dim, true, accumulate)
+}
+
+#[allow(clippy::too_many_lines)]
+fn paged_flash_split(
+    target: Target,
+    head_dim: u32,
+    e4m3: bool,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    if !paged_flash_supports(head_dim) {
+        return Err(EmitError::BadOperand(
+            "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
+        ));
+    }
+    let d = head_dim;
+    let key_tile = key_tile(d);
+    let ksteps = d / 16;
+    let ntiles_d = d / 8;
+    // unpadded rows with their 16-byte pieces swizzled by the row (piece ^ row % 8) where a row is a multiple of 128 bytes
+    // (the E4M3 stage keeps its padded rows)
+    let swizzled = (d * 2).is_multiple_of(128) && !e4m3;
+    let pitch = if swizzled { d * 2 } else { d * 2 + 16 };
+    let tile_bytes = key_tile * pitch;
+    let parts = if e4m3 { d / 8 } else { d * 2 / 16 }; // pieces a key: 16 bytes of f16, or 8 E4M3 codes
+    let per_thread = key_tile * parts / 128;
+    let mut k = KernelBuilder::new(
+        target,
+        &format!(
+            "paged_flash_split_{}_d{d}{}",
+            if e4m3 { "e4m3" } else { "f16" },
+            accumulate.suffix()
+        ),
+    )?;
+    k.exact_block([128, 1, 1])?;
+    let blocks = flash_split_rule(target).tile_blocks_per_sm;
+    k.min_ctas(if matches!(d, 64 | 112 | 128) {
+        blocks[0]
+    } else {
+        blocks[1]
+    });
+    k.shared(2 * tile_bytes, 0);
+    for name in ["q", "k_pool", "v_pool", "table", "lens", "partial"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in [
+        "q_heads",
+        "kv_heads",
+        "max_blocks",
+        "per_seat",
+        "splits",
+        "split",
+        "row_base",
+    ] {
+        k.param(name, ArgKind::U32)?;
+    }
+    k.param("scale", ArgKind::F32)?;
+    k.param("tile_first", ArgKind::U32)?;
+    k.param("head_first", ArgKind::U32)?;
+    k.param("heads", ArgKind::U32)?;
+    k.param("first_split", ArgKind::U32)?;
+    let (q, kp, vp, table, lens, partial) = (
+        k.ld_param("q")?,
+        k.ld_param("k_pool")?,
+        k.ld_param("v_pool")?,
+        k.ld_param("table")?,
+        k.ld_param("lens")?,
+        k.ld_param("partial")?,
+    );
+    let (q_heads, kv_heads, max_blocks, per_seat, splits, split, row_base) = (
+        k.ld_param("q_heads")?,
+        k.ld_param("kv_heads")?,
+        k.ld_param("max_blocks")?,
+        k.ld_param("per_seat")?,
+        k.ld_param("splits")?,
+        k.ld_param("split")?,
+        k.ld_param("row_base")?,
+    );
+    let scale = k.ld_param("scale")?;
+    let tile_first = k.ld_param("tile_first")?;
+    let (head_first, heads) = (k.ld_param("head_first")?, k.ld_param("heads")?);
+    let first_split = k.ld_param("first_split")?;
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+
+    let (tid, lane, wid, g, t) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (head, tile, tps, seat, first, valid, seat_row, base_row) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (group, kvh, tmp, tmp2) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {g}, {lane}, 2;"));
+    k.line(format!("and.b32 {t}, {lane}, 3;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("add.u32 {head}, {head}, {head_first};"));
+    k.line(format!("mov.u32 {tile}, %ctaid.y;"));
+    k.line(format!("add.u32 {tile}, {tile}, {tile_first};"));
+    k.line(format!(
+        "add.u32 {tps}, {per_seat}, {};",
+        PAGED_FLASH_ROWS - 1
+    ));
+    k.line(format!("shr.u32 {tps}, {tps}, 6;"));
+    k.line(format!("div.u32 {seat}, {tile}, {tps};"));
+    k.line(format!("mul.lo.u32 {tmp}, {seat}, {tps};"));
+    k.line(format!("sub.u32 {first}, {tile}, {tmp};"));
+    k.line(format!("shl.b32 {first}, {first}, 6;"));
+    k.line(format!("sub.u32 {valid}, {per_seat}, {first};"));
+    k.line(format!("min.u32 {valid}, {valid}, {PAGED_FLASH_ROWS};"));
+    k.line(format!("mul.lo.u32 {seat_row}, {seat}, {per_seat};"));
+    k.line(format!("add.u32 {base_row}, {seat_row}, {first};"));
+    k.line(format!("div.u32 {group}, {q_heads}, {kv_heads};"));
+    k.line(format!("div.u32 {kvh}, {head}, {group};"));
+
+    // this lane's two rows (clamped into the tile), their lengths and validity
+    let (lr0, lr1, gr0, gr1, len0, len1, kmax) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (ok0, ok1) = (p(&mut k), p(&mut k));
+    let (la, lb) = (rd(&mut k), rd(&mut k));
+    k.line(format!("mad.lo.u32 {lr0}, {wid}, 16, {g};"));
+    k.line(format!("add.u32 {lr1}, {lr0}, 8;"));
+    k.line(format!("setp.lt.u32 {ok0}, {lr0}, {valid};"));
+    k.line(format!("setp.lt.u32 {ok1}, {lr1}, {valid};"));
+    k.line(format!("sub.u32 {tmp}, {valid}, 1;"));
+    k.line(format!("min.u32 {gr0}, {lr0}, {tmp};"));
+    k.line(format!("min.u32 {gr1}, {lr1}, {tmp};"));
+    k.line(format!("add.u32 {gr0}, {gr0}, {base_row};"));
+    k.line(format!("add.u32 {gr1}, {gr1}, {base_row};"));
+    k.line(format!("mad.wide.u32 {la}, {gr0}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {len0}, [{la}];"));
+    k.line(format!("mad.wide.u32 {lb}, {gr1}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {len1}, [{lb}];"));
+    // the block's longest row is its last valid one
+    k.line(format!("add.u32 {tmp}, {base_row}, {valid};"));
+    k.line(format!("sub.u32 {tmp}, {tmp}, 1;"));
+    k.line(format!("mad.wide.u32 {la}, {tmp}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {kmax}, [{la}];"));
+    // the split's positions: a block whose split starts past its longest row has nothing to add
+    let (z, start, end) = (r(&mut k), r(&mut k), r(&mut k));
+    let idle = p(&mut k);
+    // a launch may cover a span of the rows' splits: its first block is split `first_split`, so every record lands in its
+    // own slot and the combine folds them all in ascending order
+    k.line(format!("mov.u32 {z}, %ctaid.z;"));
+    k.line(format!("add.u32 {z}, {z}, {first_split};"));
+    k.line(format!("mul.lo.u32 {start}, {z}, {split};"));
+    k.line(format!("setp.ge.u32 {idle}, {start}, {kmax};"));
+    k.line(format!("@{idle} ret;"));
+    k.line(format!("add.u32 {end}, {start}, {split};"));
+    k.line(format!("min.u32 {end}, {end}, {kmax};"));
+
+    // Q fragments: the f32 rows rounded to half
+    let afr: Vec<[Reg; 4]> = (0..ksteps)
+        .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+        .collect();
+    {
+        let (a0, a1) = (rd(&mut k), rd(&mut k));
+        let (lo, hi) = (fr(&mut k), fr(&mut k));
+        for (gr, a) in [(gr0, a0), (gr1, a1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
+        }
+        for (ks, f) in afr.iter().enumerate() {
+            let off = ks as u32 * 64;
+            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 32), (a1, 32)]
+                .into_iter()
+                .enumerate()
+            {
+                k.line(format!(
+                    "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
+                    off + extra
+                ));
+                k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+            }
+        }
+    }
+    // the table row of the seat
+    let tbase = rd(&mut k);
+    k.line(format!("mul.lo.u32 {tmp}, {seat_row}, {max_blocks};"));
+    k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
+
+    // state
+    let half = accumulate == AttentionAccumulate::F16;
+    let o: Vec<[Reg; 4]> = (0..ntiles_d)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    let o16: Vec<[Reg; 2]> = if half {
+        (0..ntiles_d).map(|_| [r(&mut k), r(&mut k)]).collect()
+    } else {
+        Vec::new()
+    };
+    for h in &o16 {
+        emit_half_zero(&mut k, *h);
+    }
+    if !half {
+        for c in &o {
+            for reg in c {
+                k.line(format!("mov.b32 {reg}, 0f00000000;"));
+            }
+        }
+    }
+    let (m0, m1, l0, l1) = (fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k));
+    k.line(format!("mov.b32 {m0}, 0fFF800000;"));
+    k.line(format!("mov.b32 {m1}, 0fFF800000;"));
+    k.line(format!("mov.b32 {l0}, 0f00000000;"));
+    k.line(format!("mov.b32 {l1}, 0f00000000;"));
+    let (sbase, vbase) = (r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
+    let scale2 = fr(&mut k);
+    k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
+    let s: Vec<[Reg; 4]> = (0..key_tile / 8)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    let pfr: Vec<[Reg; 4]> = (0..key_tile / 16)
+        .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+        .collect();
+    let more = p(&mut k);
+    let bfr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    let (bits, other_bits, other) = (r(&mut k), r(&mut k), fr(&mut k));
+    let ts = r(&mut k);
+    k.line(format!("mov.u32 {ts}, {start};"));
+
+    // the staging registers
+    let (piece, key, part, pos, blk, dst, size) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (inside, wide) = (p(&mut k), rd(&mut k));
+    let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
+    let e = E4m3Stage::new(&mut k);
+    // The block table entries of a tile (its 16-position blocks; a block past the row's last is the last): loaded once a
+    // tile, a tile ahead, and shared by the tile's key and value copies. Widths whose pieces a key divide 128 take this
+    // road (a thread's pieces then fall in blocks known at build time); the others look the block up a piece.
+    let hoisted = !e4m3 && parts.is_power_of_two();
+    let nblk = (key_tile / FLASH_BLOCK_POSITIONS) as usize;
+    let cur: Vec<Reg> = (0..nblk).map(|_| r(&mut k)).collect();
+    let nxt: Vec<Reg> = (0..nblk).map(|_| r(&mut k)).collect();
+    let last_blk = r(&mut k);
+    k.line(format!("sub.u32 {last_blk}, {kmax}, 1;"));
+    k.line(format!("shr.u32 {last_blk}, {last_blk}, 4;"));
+    let load_blocks = |k: &mut KernelBuilder, tile: Reg, into: &[Reg]| {
+        for (bi, reg) in into.iter().enumerate() {
+            k.line(format!("shr.u32 {tmp}, {tile}, 4;"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {bi};"));
+            k.line(format!("min.u32 {tmp}, {tmp}, {last_blk};"));
+            k.line(format!("mad.wide.u32 {ta}, {tmp}, 4, {tbase};"));
+            k.line(format!("ld.global.nc.u32 {reg}, [{ta}];"));
+        }
+    };
+    // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
+    // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
+    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg]| {
+        let keys_a_step = 128 / parts;
+        for j in 0..per_thread {
+            k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
+            emit_piece_split(k, key, part, piece, parts);
+            k.line(format!("add.u32 {pos}, {tile}, {key};"));
+            k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+            if hoisted {
+                k.line(format!(
+                    "and.b32 {tmp2}, {pos}, {};",
+                    FLASH_BLOCK_POSITIONS - 1
+                ));
+                k.line(format!(
+                    "mad.lo.u32 {tmp}, {}, {kv_heads}, {kvh};",
+                    blocks[((keys_a_step * j) / FLASH_BLOCK_POSITIONS) as usize]
+                ));
+            } else {
+                k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
+                k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+                k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+                k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
+                k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
+                k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+                k.line(format!(
+                    "and.b32 {tmp2}, {pos}, {};",
+                    FLASH_BLOCK_POSITIONS - 1
+                ));
+            }
+            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
+            k.line(format!(
+                "add.u64 {src_k}, {wide}, {};",
+                if values { vp } else { kp }
+            ));
+            k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
+            if swizzled {
+                k.line(format!("and.b32 {tmp2}, {key}, 7;"));
+                k.line(format!("xor.b32 {tmp2}, {tmp2}, {part};"));
+                k.line(format!("mad.lo.u32 {dst}, {tmp2}, 16, {dst};"));
+            } else {
+                k.line(format!("mad.lo.u32 {dst}, {part}, 16, {dst};"));
+            }
+            if values {
+                k.line(format!("add.u32 {dst}, {dst}, {tile_bytes};"));
+            }
+            k.line(format!(
+                "cp.async.cg.shared.global [{dst}], [{src_k}], 16, {size};"
+            ));
+        }
+        k.line("cp.async.commit_group;");
+    };
+    // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
+    // while its scores are formed, the next tile's keys while its probabilities meet the values.
+    if !e4m3 {
+        if hoisted {
+            load_blocks(&mut k, ts, &cur);
+        }
+        copy_f16(&mut k, ts, false, &cur);
+    }
+    let next_ts = r(&mut k);
+
+    k.label("TILES")?;
+    k.line(format!("setp.ge.u32 {more}, {ts}, {end};"));
+    k.line(format!("@{more} bra FINISH;"));
+    // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
+    if e4m3 {
+        E4m3TileStage {
+            target,
+            d,
+            tile_bytes,
+            parts,
+            per_thread,
+            pitch,
+            tid,
+            piece,
+            key,
+            part,
+            pos,
+            inside,
+            size,
+            tmp,
+            tmp2,
+            ta,
+            tbase,
+            blk,
+            kv_heads,
+            kvh,
+            wide,
+            src_k,
+            src_v,
+            dst,
+            sbase,
+            kp,
+            vp,
+            ts,
+            kmax,
+            e,
+        }
+        .emit(&mut k);
+        k.line("bar.sync 0;");
+    } else {
+        if hoisted {
+            k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+            load_blocks(&mut k, next_ts, &nxt);
+        }
+        copy_f16(&mut k, ts, true, &cur);
+        // the tile's keys are in (its values may still be on their way)
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+    }
+    // ---- S = Q K^T ----
+    let s16: Vec<[Reg; 2]> = if half {
+        s.iter().map(|_| [r(&mut k), r(&mut k)]).collect()
+    } else {
+        Vec::new()
+    };
+    for h in &s16 {
+        emit_half_zero(&mut k, *h);
+    }
+    if !half {
+        for c in &s {
+            for reg in c {
+                k.line(format!("mov.b32 {reg}, 0f00000000;"));
+            }
+        }
+    }
+    {
+        // The key fragments by matrix loads: one load a pair of eight-key tiles and a 16-wide step (the same bytes the
+        // word loads read, in the same fragments).
+        let (kbase, kxor, rr, hi) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("and.b32 {rr}, {lane}, 7;"));
+        k.line(format!("shr.u32 {hi}, {lane}, 4;"));
+        k.line(format!("and.b32 {hi}, {hi}, 1;"));
+        k.line(format!("mad.lo.u32 {kbase}, {hi}, 8, {rr};"));
+        k.line(format!("mad.lo.u32 {kbase}, {kbase}, {pitch}, {sbase};"));
+        k.line(format!("shr.u32 {hi}, {lane}, 3;"));
+        k.line(format!("and.b32 {hi}, {hi}, 1;"));
+        if swizzled {
+            k.line(format!("xor.b32 {kxor}, {hi}, {rr};"));
+        } else {
+            k.line(format!("mad.lo.u32 {kbase}, {hi}, 16, {kbase};"));
+        }
+        let kaddr = r(&mut k);
+        for ks in 0..ksteps {
+            if swizzled {
+                k.line(format!("xor.b32 {kaddr}, {kxor}, {};", 2 * ks));
+                k.line(format!("mad.lo.u32 {kaddr}, {kaddr}, 16, {kbase};"));
+            } else {
+                k.line(format!("add.u32 {kaddr}, {kbase}, {};", ks * 32));
+            }
+            for ntp in 0..s.len() / 2 {
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{kaddr}+{}];",
+                    bfr[0],
+                    bfr[1],
+                    bfr[2],
+                    bfr[3],
+                    ntp as u32 * 16 * pitch
+                ));
+                if half {
+                    emit_mma_half(&mut k, s16[2 * ntp], afr[ks as usize], [bfr[0], bfr[1]]);
+                    emit_mma_half(&mut k, s16[2 * ntp + 1], afr[ks as usize], [bfr[2], bfr[3]]);
+                } else {
+                    k.mma_f16_m16n8k16_to(
+                        s[2 * ntp],
+                        afr[ks as usize],
+                        [bfr[0], bfr[1]],
+                        s[2 * ntp],
+                    )?;
+                    k.mma_f16_m16n8k16_to(
+                        s[2 * ntp + 1],
+                        afr[ks as usize],
+                        [bfr[2], bfr[3]],
+                        s[2 * ntp + 1],
+                    )?;
+                }
+            }
+        }
+    }
+    for (c, h) in s.iter().zip(&s16) {
+        emit_half_to_f32(&mut k, *h, *c);
+    }
+    for c in &s {
+        for reg in c {
+            k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
+        }
+    }
+    if !e4m3 {
+        // every warp has read the keys: the next tile's go in their place
+        k.line("bar.sync 0;");
+        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        copy_f16(&mut k, next_ts, false, if hoisted { &nxt } else { &cur });
+    }
+    // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
+    {
+        let (key, bad, rem0, rem1) = (r(&mut k), p(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
+        for (rem, len) in [(rem0, len0), (rem1, len1)] {
+            k.line(format!("sub.s32 {rem}, {len}, {key};"));
+            k.line(format!("max.s32 {rem}, {rem}, 0;"));
+        }
+        for (nt, c) in s.iter().enumerate() {
+            for (i, reg) in c.iter().enumerate() {
+                k.line(format!(
+                    "setp.ge.u32 {bad}, {}, {};",
+                    nt as u32 * 8 + (i as u32 & 1),
+                    if i < 2 { rem0 } else { rem1 }
+                ));
+                k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
+            }
+        }
+    }
+    // ---- online softmax ----
+    let (tmax0, tmax1, mnew0, mnew1, alpha0, alpha1, msafe0, msafe1) = (
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+    );
+    k.line(format!("mov.b32 {tmax0}, 0fFF800000;"));
+    k.line(format!("mov.b32 {tmax1}, 0fFF800000;"));
+    for c in &s {
+        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[0]));
+        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[1]));
+        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[2]));
+        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[3]));
+    }
+    for tm in [tmax0, tmax1] {
+        for offset in [1u32, 2] {
+            k.line(format!("mov.b32 {bits}, {tm};"));
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("mov.b32 {other}, {other_bits};"));
+            k.line(format!("max.f32 {tm}, {tm}, {other};"));
+        }
+    }
+    let neg_inf = p(&mut k);
+    for (tmax, m, mnew, msafe, alpha) in [
+        (tmax0, m0, mnew0, msafe0, alpha0),
+        (tmax1, m1, mnew1, msafe1, alpha1),
+    ] {
+        k.line(format!("max.f32 {mnew}, {m}, {tmax};"));
+        k.line(format!("setp.eq.f32 {neg_inf}, {mnew}, 0fFF800000;"));
+        k.line(format!("selp.f32 {msafe}, 0f00000000, {mnew}, {neg_inf};"));
+        k.line(format!("sub.rn.f32 {alpha}, {m}, {msafe};"));
+        k.line(format!("ex2.approx.ftz.f32 {alpha}, {alpha};"));
+        k.line(format!("mov.b32 {m}, {mnew};"));
+    }
+    for c in &s {
+        for (i, reg) in c.iter().enumerate() {
+            let msafe = if i < 2 { msafe0 } else { msafe1 };
+            k.line(format!("sub.rn.f32 {reg}, {reg}, {msafe};"));
+            k.line(format!("ex2.approx.ftz.f32 {reg}, {reg};"));
+        }
+    }
+    k.line(format!("mul.rn.f32 {l0}, {l0}, {alpha0};"));
+    k.line(format!("mul.rn.f32 {l1}, {l1}, {alpha1};"));
+    for c in &s {
+        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[0]));
+        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[1]));
+        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[2]));
+        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[3]));
+    }
+    if half {
+        emit_half_rescale(&mut k, &o16, alpha0, alpha1);
+    } else {
+        for c in &o {
+            k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[0], c[0]));
+            k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[1], c[1]));
+            k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[2], c[2]));
+            k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[3], c[3]));
+        }
+    }
+    // ---- P as half A fragments ----
+    for (kk, frag) in pfr.iter().enumerate() {
+        let (lo, hi) = (&s[2 * kk], &s[2 * kk + 1]);
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[0], lo[1], lo[0]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[1], lo[3], lo[2]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[2], hi[1], hi[0]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[3], hi[3], hi[2]
+        ));
+    }
+    if !e4m3 {
+        // the tile's values are in (the next keys may still be on their way)
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+    }
+    // ---- O += P V ----
+    {
+        let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("shr.u32 {m}, {lane}, 3;"));
+        k.line(format!("and.b32 {rr}, {lane}, 7;"));
+        k.line(format!("and.b32 {tmp}, {m}, 1;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 8, {rr};"));
+        k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {vbase};"));
+        k.line(format!("shr.u32 {m}, {m}, 1;"));
+        let vcol: Vec<Reg> = (0..d / 16).map(|_| r(&mut k)).collect();
+        for (ndp, col) in vcol.iter().enumerate() {
+            k.line(format!("add.u32 {tmp}, {m}, {};", 2 * ndp));
+            if swizzled {
+                k.line(format!("xor.b32 {tmp}, {tmp}, {rr};"));
+            }
+            k.line(format!("mad.lo.u32 {col}, {tmp}, 16, {base};"));
+        }
+        for (kk, frag) in pfr.iter().enumerate() {
+            for ndp in 0..d / 16 {
+                let off = kk as u32 * 16 * pitch;
+                k.line(format!("add.u32 {vaddr}, {}, {off};", vcol[ndp as usize]));
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{},{},{},{}}}, [{vaddr}];",
+                    bfr[0], bfr[1], bfr[2], bfr[3]
+                ));
+                if half {
+                    emit_mma_half(&mut k, o16[2 * ndp as usize], *frag, [bfr[0], bfr[1]]);
+                    emit_mma_half(&mut k, o16[2 * ndp as usize + 1], *frag, [bfr[2], bfr[3]]);
+                } else {
+                    k.mma_f16_m16n8k16_to(
+                        o[2 * ndp as usize],
+                        *frag,
+                        [bfr[0], bfr[1]],
+                        o[2 * ndp as usize],
+                    )?;
+                    k.mma_f16_m16n8k16_to(
+                        o[2 * ndp as usize + 1],
+                        *frag,
+                        [bfr[2], bfr[3]],
+                        o[2 * ndp as usize + 1],
+                    )?;
+                }
+            }
+        }
+    }
+    k.line("bar.sync 0;");
+    if hoisted {
+        for (c, n) in cur.iter().zip(&nxt) {
+            k.line(format!("mov.b32 {c}, {n};"));
+        }
+    }
+    k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    k.line("bra TILES;");
+
+    // ---- the sums over the quad, the output divided, stored for the rows the tile holds ----
+    k.label("FINISH")?;
+    if !e4m3 {
+        // the copy of the keys past the last tile, never read
+        k.line("cp.async.wait_all;");
+    }
+    for l in [l0, l1] {
+        for offset in [1u32, 2] {
+            k.line(format!("mov.b32 {bits}, {l};"));
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("mov.b32 {other}, {other_bits};"));
+            k.line(format!("add.rn.f32 {l}, {l}, {other};"));
+        }
+    }
+    for (c, h) in o.iter().zip(&o16) {
+        emit_half_to_f32(&mut k, *h, *c);
+    }
+    // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
+    {
+        let (a0, a1, o0, o1) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
+        let first_lane = p(&mut k);
+        k.line(format!("setp.eq.u32 {first_lane}, {t}, 0;"));
+        k.line(format!("mad.lo.u32 {tmp2}, {t}, 8, 16;"));
+        for (gr, a, oa) in [(gr0, a0, o0), (gr1, a1, o1)] {
+            k.line(format!("add.u32 {tmp}, {gr}, {row_base};"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {heads}, {head};"));
+            k.line(format!("sub.u32 {tmp}, {tmp}, {head_first};"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {splits}, {z};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {partial};"));
+            k.line(format!("mad.wide.u32 {oa}, {tmp2}, 1, {a};"));
+        }
+        let both = p(&mut k);
+        for (ok, a, m, l) in [(ok0, a0, m0, l0), (ok1, a1, m1, l1)] {
+            k.line(format!("and.pred {both}, {ok}, {first_lane};"));
+            k.line(format!("@{both} st.global.v2.f32 [{a}], {{{m},{l}}};"));
+        }
+        for (nd, c) in o.iter().enumerate() {
+            let off = nd * 32;
+            k.line(format!(
+                "@{ok0} st.global.v2.f32 [{o0}+{off}], {{{},{}}};",
+                c[0], c[1]
+            ));
+            k.line(format!(
+                "@{ok1} st.global.v2.f32 [{o1}+{off}], {{{},{}}};",
+                c[2], c[3]
+            ));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// Builds `paged_flash_combine_f32_d{head_dim}`: the records of `paged_flash_split_f16` folded in ascending split order
+/// into the pass's output (`f32`, `[row][q_heads * head_dim]`). Parameters `partial`, `lens`, `out`, `q_heads`, `splits`,
+/// `split`, `row_base`; launch [`paged_flash_combine_launch_config`].
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_combine_f32(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
+    combine_kernel(target, head_dim, CombineOutput::Plain)
+}
+
+/// Builds `paged_flash_combine_quantize_f32_d{head_dim}`: [`paged_flash_combine_f32`] whose output row is not stored but
+/// quantised for the K-quant products as `kquant_quantize_f32` quantises it (the combined values are exactly the `f32`s the
+/// plain kernel stores), so the chain combine -> quantise is one launch with the same bytes in `xq`, `xd` and `xa`.
+/// Parameters `partial`, `lens`, `xq`, `xd`, `xa`, `q_heads`, `splits`, `split`, `row_base`; launch
+/// [`paged_flash_combine_launch_config`]; the products' `K` is `q_heads * head_dim` and a token of the launch is its
+/// block row `row` (the arrays are offset by the caller for a launch over later rows).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the flash attention does not serve or one that is not a multiple of 32 (a
+/// quantiser block lies in one head), or a builder error.
+pub fn paged_flash_combine_quantize_f32(
+    target: Target,
+    head_dim: u32,
+) -> Result<PtxKernel, EmitError> {
+    combine_kernel(target, head_dim, CombineOutput::Quantised)
+}
+
+/// Builds `paged_flash_combine_gated_f32_d{head_dim}`: [`paged_flash_combine_f32`] followed by `sigmoid_mul_f32` of its
+/// output with the attention gate, the combined row never stored. Parameters `partial`, `lens`, `out` (the gated row),
+/// `gate`, `q_heads`, `splits`, `split`, `row_base`; the gate is `[row][q_heads * head_dim]` as the output.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_combine_gated_f32(
+    target: Target,
+    head_dim: u32,
+) -> Result<PtxKernel, EmitError> {
+    combine_kernel(target, head_dim, CombineOutput::Gated)
+}
+
+/// What a combine kernel does with the row it combined.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CombineOutput {
+    Plain,
+    Gated,
+    Quantised,
+}
+
+fn combine_kernel(
+    target: Target,
+    head_dim: u32,
+    output: CombineOutput,
+) -> Result<PtxKernel, EmitError> {
+    let gated = output == CombineOutput::Gated;
+    let quantised = output == CombineOutput::Quantised;
+    if quantised && !head_dim.is_multiple_of(32) {
+        return Err(EmitError::BadOperand(
+            "a quantised combine needs a head width that is a multiple of 32 (a quantiser block lies in one head)",
+        ));
+    }
+    if !paged_flash_supports(head_dim) {
+        return Err(EmitError::BadOperand(
+            "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
+        ));
+    }
+    let d = head_dim;
+    let name = match output {
+        CombineOutput::Gated => format!("paged_flash_combine_gated_f32_d{d}"),
+        CombineOutput::Quantised => format!("paged_flash_combine_quantize_f32_d{d}"),
+        CombineOutput::Plain => format!("paged_flash_combine_f32_d{d}"),
+    };
+    let mut k = KernelBuilder::new(target, &name)?;
+    k.exact_block([d, 1, 1])?;
+    if quantised {
+        k.shared(d * 4, 0);
+    }
+    let pointers: &[&str] = if quantised {
+        &["partial", "lens", "xq", "xd", "xa"]
+    } else {
+        &["partial", "lens", "out"]
+    };
+    for name in pointers {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    if gated {
+        k.param("gate", ArgKind::Ptr)?;
+    }
+    for name in [
+        "q_heads",
+        "splits",
+        "split",
+        "row_base",
+        "head_first",
+        "heads",
+    ] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (partial, lens) = (k.ld_param("partial")?, k.ld_param("lens")?);
+    let out = if quantised {
+        None
+    } else {
+        Some(k.ld_param("out")?)
+    };
+    let quant_out = if quantised {
+        Some([k.ld_param("xq")?, k.ld_param("xd")?, k.ld_param("xa")?])
+    } else {
+        None
+    };
+    let gate = if gated {
+        Some(k.ld_param("gate")?)
+    } else {
+        None
+    };
+    let (q_heads, splits, split, row_base, head_first, heads) = (
+        k.ld_param("q_heads")?,
+        k.ld_param("splits")?,
+        k.ld_param("split")?,
+        k.ld_param("row_base")?,
+        k.ld_param("head_first")?,
+        k.ld_param("heads")?,
+    );
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let (j, head, row, len, n, z, base, tmp) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (a, rec) = (rd(&mut k), rd(&mut k));
+    let done = p(&mut k);
+    let (mz, lz, oz, big, w, den, num, inv) = (
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+    );
+    k.line(format!("mov.u32 {j}, %tid.x;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!("mad.wide.u32 {a}, {row}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {len}, [{a}];"));
+    let split = emit_effective_split(&mut k, len, split, splits, "EFFECTIVE")?;
+    k.line(format!("add.u32 {n}, {len}, {split};"));
+    k.line(format!("sub.u32 {n}, {n}, 1;"));
+    k.line(format!("div.u32 {n}, {n}, {split};"));
+    k.line(format!("min.u32 {n}, {n}, {splits};"));
+    k.line(format!("add.u32 {base}, {row}, {row_base};"));
+    k.line(format!("mad.lo.u32 {base}, {base}, {heads}, {head};"));
+    k.line(format!("mul.lo.u32 {base}, {base}, {splits};"));
+    k.line(format!("add.u32 {head}, {head}, {head_first};"));
+    // the largest maximum
+    k.line(format!("mov.b32 {big}, 0fFF800000;"));
+    k.line(format!("mov.u32 {z}, 0;"));
+    // the maximum is exact in any order: four splits' loads at a time, then the rest one by one
+    let (mq, nq) = ((0..4).map(|_| fr(&mut k)).collect::<Vec<_>>(), r(&mut k));
+    k.line(format!("and.b32 {nq}, {n}, 0xFFFFFFFC;"));
+    k.label("MAXIMUM4")?;
+    k.line(format!("setp.ge.u32 {done}, {z}, {nq};"));
+    k.line(format!("@{done} bra MAXIMUM;"));
+    for (i, m4) in mq.iter().enumerate() {
+        k.line(format!("add.u32 {tmp}, {base}, {z};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {i};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+        k.line(format!("mad.wide.u32 {rec}, {tmp}, 4, {partial};"));
+        k.line(format!("ld.global.f32 {m4}, [{rec}];"));
+    }
+    for m4 in &mq {
+        k.line(format!("max.f32 {big}, {big}, {m4};"));
+    }
+    k.line(format!("add.u32 {z}, {z}, 4;"));
+    k.line("bra MAXIMUM4;");
+    k.label("MAXIMUM")?;
+    k.line(format!("setp.ge.u32 {done}, {z}, {n};"));
+    k.line(format!("@{done} bra WEIGHTS;"));
+    k.line(format!("add.u32 {tmp}, {base}, {z};"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+    k.line(format!("mad.wide.u32 {rec}, {tmp}, 4, {partial};"));
+    k.line(format!("ld.global.f32 {mz}, [{rec}];"));
+    k.line(format!("max.f32 {big}, {big}, {mz};"));
+    k.line(format!("add.u32 {z}, {z}, 1;"));
+    k.line("bra MAXIMUM;");
+    // the weighted sums, in split order
+    k.label("WEIGHTS")?;
+    k.line(format!("mov.b32 {den}, 0f80000000;"));
+    k.line(format!("mov.b32 {num}, 0f80000000;"));
+    k.line(format!("mov.u32 {z}, 0;"));
+    // four splits at a time: their loads are issued together, their updates keep the split order
+    let quad: Vec<(Reg, Reg, Reg)> = (0..4)
+        .map(|_| (fr(&mut k), fr(&mut k), fr(&mut k)))
+        .collect();
+    let (n4, recs) = (r(&mut k), (0..4).map(|_| rd(&mut k)).collect::<Vec<_>>());
+    k.line(format!("and.b32 {n4}, {n}, 0xFFFFFFFC;"));
+    k.label("SUM4")?;
+    k.line(format!("setp.ge.u32 {done}, {z}, {n4};"));
+    k.line(format!("@{done} bra SUM;"));
+    for (i, ((m4, l4, o4), rc)) in quad.iter().zip(&recs).enumerate() {
+        k.line(format!("add.u32 {tmp}, {base}, {z};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {i};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+        k.line(format!("mad.wide.u32 {rc}, {tmp}, 4, {partial};"));
+        k.line(format!("ld.global.v2.f32 {{{m4},{l4}}}, [{rc}];"));
+        k.line(format!("mad.wide.u32 {a}, {j}, 4, {rc};"));
+        k.line(format!("ld.global.f32 {o4}, [{a}+16];"));
+    }
+    for (m4, l4, o4) in &quad {
+        k.line(format!("sub.rn.f32 {w}, {m4}, {big};"));
+        k.line(format!("ex2.approx.ftz.f32 {w}, {w};"));
+        k.line(format!("mul.rn.f32 {l4}, {l4}, {w};"));
+        k.line(format!("add.rn.f32 {den}, {den}, {l4};"));
+        k.line(format!("mul.rn.f32 {o4}, {o4}, {w};"));
+        k.line(format!("add.rn.f32 {num}, {num}, {o4};"));
+    }
+    k.line(format!("add.u32 {z}, {z}, 4;"));
+    k.line("bra SUM4;");
+    k.label("SUM")?;
+    k.line(format!("setp.ge.u32 {done}, {z}, {n};"));
+    k.line(format!("@{done} bra STORE;"));
+    k.line(format!("add.u32 {tmp}, {base}, {z};"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+    k.line(format!("mad.wide.u32 {rec}, {tmp}, 4, {partial};"));
+    k.line(format!("ld.global.v2.f32 {{{mz},{lz}}}, [{rec}];"));
+    k.line(format!("mad.wide.u32 {a}, {j}, 4, {rec};"));
+    k.line(format!("ld.global.f32 {oz}, [{a}+16];"));
+    k.line(format!("sub.rn.f32 {w}, {mz}, {big};"));
+    k.line(format!("ex2.approx.ftz.f32 {w}, {w};"));
+    k.line(format!("mul.rn.f32 {lz}, {lz}, {w};"));
+    k.line(format!("add.rn.f32 {den}, {den}, {lz};"));
+    k.line(format!("mul.rn.f32 {oz}, {oz}, {w};"));
+    k.line(format!("add.rn.f32 {num}, {num}, {oz};"));
+    k.line(format!("add.u32 {z}, {z}, 1;"));
+    k.line("bra SUM;");
+    k.label("STORE")?;
+    k.line(format!("rcp.rn.f32 {inv}, {den};"));
+    k.line(format!("mul.rn.f32 {num}, {num}, {inv};"));
+    k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {head};"));
+    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {d}, {j};"));
+    if let Some(gate) = gate {
+        let g = fr(&mut k);
+        k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {gate};"));
+        k.line(format!("ld.global.f32 {g}, [{a}];"));
+        k.line(format!("neg.f32 {g}, {g};"));
+        let e = super::elementwise::emit_exp(&mut k, g);
+        k.line(format!("add.rn.f32 {e}, {e}, 0f3F800000;"));
+        k.line(format!("div.rn.f32 {e}, 0f3F800000, {e};"));
+        k.line(format!("mul.rn.f32 {num}, {num}, {e};"));
+    }
+    if let Some(quant_out) = quant_out {
+        super::kquant_gemm::emit_quantize_attention_row(
+            &mut k,
+            num,
+            [head, row, q_heads],
+            d,
+            quant_out,
+        );
+    } else if let Some(out) = out {
+        k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {out};"));
+        k.line(format!("st.global.f32 [{a}], {num};"));
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_pass_is_cut_into_tile_groups_and_decode_rows_by_the_decode_split() {
+        let (_q_heads, head_dim) = (8, 128);
+        let room = prompt_workspace_floats(head_dim, 512);
+        // one seat of 300 rows from position 0: five tiles in one group while their records fit
+        assert_eq!(
+            prompt_runs(Target::Sm86, 300, &[0], 8, head_dim, room),
+            vec![PromptAttentionRun::Tiles {
+                first_tile: 0,
+                tiles: 5,
+                first_row: 0,
+                rows: 300,
+                splits: 2,
+                split: 256
+            }]
+        );
+        // two seats, the second far into the window: its tiles take the tile kernel at the split the 24-split cap of eight key
+        // heads gives a row of 70,000 positions
+        assert_eq!(
+            prompt_runs(Target::Sm86, 64, &[600, 70_000], 8, head_dim, room),
+            vec![
+                PromptAttentionRun::Tiles {
+                    first_tile: 0,
+                    tiles: 1,
+                    first_row: 0,
+                    rows: 64,
+                    splits: 3,
+                    split: 256
+                },
+                PromptAttentionRun::Tiles {
+                    first_tile: 1,
+                    tiles: 1,
+                    first_row: 64,
+                    rows: 64,
+                    splits: 18,
+                    split: 4096
+                },
+            ]
+        );
+        // a tile across a doubling of the split (98,304 positions on eight key heads) runs the decode attention row by row
+        assert_eq!(
+            prompt_runs(Target::Sm86, 64, &[98_290], 8, head_dim, room),
+            vec![PromptAttentionRun::Rows {
+                first_row: 0,
+                rows: 64
+            }]
+        );
+        // two key heads: a row past 4,096 positions has a doubled split, a tile keeps it unless it crosses a doubling
+        assert_eq!(
+            prompt_runs(Target::Sm86, 64, &[8_000], 2, head_dim, room),
+            vec![PromptAttentionRun::Tiles {
+                first_tile: 0,
+                tiles: 1,
+                first_row: 0,
+                rows: 64,
+                splits: 63,
+                split: 128
+            }]
+        );
+        assert_eq!(
+            prompt_runs(Target::Sm86, 64, &[8_170], 2, head_dim, room),
+            vec![PromptAttentionRun::Rows {
+                first_row: 0,
+                rows: 64
+            }]
+        );
+        // one tile of one head at the most splits fits the workspace and is one launch of one head
+        assert_eq!(prompt_head_group(64, 512, 32, head_dim, room), 1);
+        assert_eq!(prompt_head_group(64, 4, 32, head_dim, room), 32);
+        // a workspace of one tile at a time
+        let one = split_workspace_floats(64, 1, head_dim, 1);
+        assert_eq!(
+            prompt_runs(Target::Sm86, 128, &[0], 8, head_dim, one).len(),
+            2
+        );
+        // every row is in exactly one launch, in order
+        let mut next = 0;
+        for run in prompt_runs(Target::Sm86, 150, &[0, 5, 70_000, 9], 2, head_dim, room) {
+            let (first, rows) = match run {
+                PromptAttentionRun::Tiles {
+                    first_row, rows, ..
+                }
+                | PromptAttentionRun::Rows { first_row, rows } => (first_row, rows),
+            };
+            assert_eq!(first, next);
+            next += rows;
+        }
+        assert_eq!(next, 4 * 150);
+    }
+
+    #[test]
+    fn the_split_kernels_build_for_the_head_widths() {
+        for d in [64, 128, 256] {
+            let kernel = paged_flash_prompt_split_f16(Target::Sm86, d, AttentionAccumulate::F32)
+                .expect("builds");
+            assert_eq!(kernel.descriptor.bounds.exact_block, Some([128, 1, 1]));
+            assert!(
+                kernel
+                    .image
+                    .text()
+                    .contains(&format!("paged_flash_split_f16_d{d}"))
+            );
+            let combine = paged_flash_combine_f32(Target::Sm86, d).expect("builds");
+            let gated = paged_flash_combine_gated_f32(Target::Sm86, d).expect("builds");
+            assert_eq!(
+                gated.descriptor.args.len(),
+                combine.descriptor.args.len() + 1
+            );
+            assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
+        }
+        assert!(paged_flash_prompt_split_f16(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
+        assert!(paged_flash_prompt_split_e4m3(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
+        for d in [64, 128, 256] {
+            let portable = paged_flash_prompt_split_e4m3(Target::Sm86, d, AttentionAccumulate::F32)
+                .expect("builds");
+            assert!(
+                portable
+                    .image
+                    .text()
+                    .contains(&format!("paged_flash_split_e4m3_d{d}"))
+            );
+            assert!(!portable.image.text().contains("e4m3x2"));
+            let native = paged_flash_prompt_split_e4m3(Target::Sm121a, d, AttentionAccumulate::F32)
+                .expect("builds");
+            assert!(native.image.text().contains("cvt.rn.f16x2.e4m3x2"));
+        }
+        assert!(paged_flash_combine_f32(Target::Sm86, 72).is_err());
+    }
+
+    #[test]
+    fn the_launch_covers_every_tile_and_split() {
+        assert_eq!(
+            paged_flash_split_launch_config(256, 256, 6, 16)
+                .expect("a launch")
+                .grid,
+            [6, 4, 16]
+        );
+        assert!(paged_flash_split_launch_config(10, 4, 6, 2).is_none());
+        assert_eq!(split_count(131_072, PAGED_FLASH_SPLIT_POSITIONS), 32);
+        assert_eq!(split_count(1, PAGED_FLASH_SPLIT_POSITIONS), 1);
+        assert_eq!(
+            paged_flash_combine_launch_config(256, 6, 256)
+                .expect("a launch")
+                .grid,
+            [6, 256, 1]
+        );
+    }
+}
+
+/// The one attention order on a card: for every head width, a prompt pass cut by the engine's own planner
+/// ([`prompt_runs`] with the plan of [`crate::engine::flash_decode_plan`]) gives, bit for bit, the rows the decode
+/// attention gives one row at a time and in a batch, over a random pool with peaked scores and rows past several splits.
+/// Run: `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia --lib
+/// flash_order -- --ignored --nocapture --test-threads=1`.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod flash_order {
+    use super::*;
+    use crate::driver::{Arg, Driver};
+    use crate::emitter::kernels::paged_flash_decode::{
+        paged_flash_decode_launch_config, paged_flash_decode_split_e4m3,
+        paged_flash_decode_split_f16,
+    };
+    use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, flash_decode_plan, load_kernel};
+
+    struct Rng(u64);
+    impl Rng {
+        fn unit(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn half(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let man = bits & 0x7f_ffff;
+        if exp >= 31 {
+            return sign | 0x7c00;
+        }
+        if exp <= 0 {
+            return sign;
+        }
+        let mut h = (exp as u32) << 10 | (man >> 13);
+        let rem = man & 0x1fff;
+        if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
+            h += 1;
+        }
+        sign | h as u16
+    }
+
+    /// Output digests of the order fixture on sm_86 when the plan asks for single-precision accumulators (head width, key heads, E4M3 pool).
+    const EXPLICIT_F32_DIGESTS_SM86: [(u32, u32, bool, u64); 20] = [
+        (64, 8, false, 0x3625752539706f71),
+        (80, 8, false, 0xa82d7e2d07cf786e),
+        (96, 8, false, 0x8bb862886f80931e),
+        (112, 8, false, 0x6562a82c2fa58356),
+        (128, 8, false, 0x49b7be8d94749611),
+        (144, 8, false, 0xd177a48b593b124a),
+        (160, 8, false, 0x6822e220b97809fd),
+        (192, 8, false, 0x36a7f6402091f66d),
+        (224, 8, false, 0xbdccfa204dae0778),
+        (256, 8, false, 0xf312bf199ebc7798),
+        (64, 8, true, 0x3dcd383277733e97),
+        (80, 8, true, 0x7142ef1179e54ccb),
+        (96, 8, true, 0x187ad957ed1d8c9c),
+        (112, 8, true, 0x959bb00273f2e6df),
+        (128, 8, true, 0x24541b4e0f6a0b82),
+        (144, 8, true, 0xb1b29b4d5f742bff),
+        (160, 8, true, 0xf8aa934e26e111f3),
+        (192, 8, true, 0x90d9caa7f7071015),
+        (224, 8, true, 0x5818c414106bb3cb),
+        (256, 8, true, 0xc16572b3aa7d3a01),
+    ];
+
+    /// Output digests of the order fixture (`check`) per architecture (the default accumulation of its rule), head width and key heads.
+    const EXPECTED_DIGESTS: [(crate::kernel::Target, u32, u32, bool, u64); 100] = [
+        (
+            crate::kernel::Target::Sm86,
+            64,
+            2,
+            false,
+            0x40d5ca824a6ee976,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            80,
+            2,
+            false,
+            0x4db52a134c9dd591,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            96,
+            2,
+            false,
+            0xa06a697b64c840e7,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            2,
+            false,
+            0x8022e08d36ffaee3,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            2,
+            false,
+            0x55e75b24f7a165bf,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            2,
+            false,
+            0xe5f8dc1f718c3cff,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            2,
+            false,
+            0x92329e6c58405c26,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            2,
+            false,
+            0x4caf4c10003958b2,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            2,
+            false,
+            0xa0003ba09d4ab08d,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            2,
+            false,
+            0x2ac91425db774cca,
+        ),
+        (crate::kernel::Target::Sm86, 64, 2, true, 0x4037ac7f375d536a),
+        (crate::kernel::Target::Sm86, 80, 2, true, 0xf2654fa49195e609),
+        (crate::kernel::Target::Sm86, 96, 2, true, 0x5c4ac8476b885c1f),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            2,
+            true,
+            0x54c2ee23c244d961,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            2,
+            true,
+            0xd6018d19f8a30b84,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            2,
+            true,
+            0x9492ca1e3c526939,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            2,
+            true,
+            0x1fece2697d7c7e33,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            2,
+            true,
+            0x4bbce6634d9fe1a1,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            2,
+            true,
+            0xa08aaa64e09fa25a,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            2,
+            true,
+            0xc5f94c32204b8d05,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            64,
+            4,
+            false,
+            0x559af76a02f1e91f,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            80,
+            4,
+            false,
+            0x256fb1bbc669a5cc,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            96,
+            4,
+            false,
+            0xe3d800e82989d041,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            4,
+            false,
+            0x6daad97075a0469f,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            4,
+            false,
+            0x435ad671c4b4bf5f,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            4,
+            false,
+            0xdbc7861cb2ece445,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            4,
+            false,
+            0x1f75d575f8c3e386,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            4,
+            false,
+            0xce72569908bb4878,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            4,
+            false,
+            0x55b61baadf9c366d,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            4,
+            false,
+            0x9d2ef7dd2181797c,
+        ),
+        (crate::kernel::Target::Sm86, 64, 4, true, 0xf4df2f3e73ec8fbd),
+        (crate::kernel::Target::Sm86, 80, 4, true, 0x5416ddf8a57717e4),
+        (crate::kernel::Target::Sm86, 96, 4, true, 0xf1fec64c6ecc680c),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            4,
+            true,
+            0x88586074f184f486,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            4,
+            true,
+            0x028376b4bbab4f2a,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            4,
+            true,
+            0xdf19add303e4e94c,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            4,
+            true,
+            0xb974268524e29c81,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            4,
+            true,
+            0x646c56dbcf3dd52b,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            4,
+            true,
+            0x5ec67ff1e9067074,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            4,
+            true,
+            0x2db7a088b40d5ff9,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            64,
+            8,
+            false,
+            0xa215ee9c8e04bfbd,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            80,
+            8,
+            false,
+            0xe298b1d01cd5bdb3,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            96,
+            8,
+            false,
+            0xa30518d5d905e50f,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            8,
+            false,
+            0x04714e446ffe8a48,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            8,
+            false,
+            0xcbcadd2250eab9f9,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            8,
+            false,
+            0xa86f959136f8ee64,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            8,
+            false,
+            0xa43c7c3219f57012,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            8,
+            false,
+            0x789b3aecd257ee8a,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            8,
+            false,
+            0xb0fecb9f683b5305,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            8,
+            false,
+            0x1f825bf4b1b3adc9,
+        ),
+        (crate::kernel::Target::Sm86, 64, 8, true, 0xaba6840c96547007),
+        (crate::kernel::Target::Sm86, 80, 8, true, 0x0849b9798613e936),
+        (crate::kernel::Target::Sm86, 96, 8, true, 0xc35e84c2db443806),
+        (
+            crate::kernel::Target::Sm86,
+            112,
+            8,
+            true,
+            0xc18f620e954a6108,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            128,
+            8,
+            true,
+            0x7c5dd3a2c959dd17,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            144,
+            8,
+            true,
+            0xb3b1b52f19d96969,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            160,
+            8,
+            true,
+            0x1b0f190256ef665b,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            192,
+            8,
+            true,
+            0xbf95711bdade2eb6,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            224,
+            8,
+            true,
+            0x005c041ef0ac4afa,
+        ),
+        (
+            crate::kernel::Target::Sm86,
+            256,
+            8,
+            true,
+            0xbfb299a8e86c3b45,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            64,
+            2,
+            false,
+            0xbd4d0c5cfb2d32b7,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            80,
+            2,
+            false,
+            0x1d60b4550a413f53,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            96,
+            2,
+            false,
+            0x268d962d0c9feb3c,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            112,
+            2,
+            false,
+            0x91c64586e88ac7ee,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            128,
+            2,
+            false,
+            0xe45e52b11b9d3050,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            144,
+            2,
+            false,
+            0xf01de583fa201fbe,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            160,
+            2,
+            false,
+            0x50c6936e90d9dbb0,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            192,
+            2,
+            false,
+            0xc303a9ed96dda36b,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            224,
+            2,
+            false,
+            0x47de5b3fa984144f,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            256,
+            2,
+            false,
+            0x1ee33233e7c5be34,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            64,
+            4,
+            false,
+            0xd8543b4c7ea313c4,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            80,
+            4,
+            false,
+            0x1c2a336fb4670209,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            96,
+            4,
+            false,
+            0x030ce4463f2c691d,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            112,
+            4,
+            false,
+            0x1f8048c1b9609392,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            128,
+            4,
+            false,
+            0x8043e249f5c26e1f,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            144,
+            4,
+            false,
+            0x69239dc8b30586ba,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            160,
+            4,
+            false,
+            0x7022035fe3ad575f,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            192,
+            4,
+            false,
+            0x41f6b6148328def5,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            224,
+            4,
+            false,
+            0x88f43f289b55d75a,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            256,
+            4,
+            false,
+            0xe22732d8be760c57,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            64,
+            2,
+            true,
+            0x48e743c845dda8dc,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            80,
+            2,
+            true,
+            0xadfc44adac17b9c4,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            96,
+            2,
+            true,
+            0xd3ce2a4917acf059,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            112,
+            2,
+            true,
+            0xbef87dc46b2ac0c5,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            128,
+            2,
+            true,
+            0x24d19165bff207d5,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            144,
+            2,
+            true,
+            0xd391d009939441f9,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            160,
+            2,
+            true,
+            0x0e42945dbec1173a,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            192,
+            2,
+            true,
+            0xf7283378a5fb9820,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            224,
+            2,
+            true,
+            0x08c8e2156fa6fd16,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            256,
+            2,
+            true,
+            0x42b77b8e03bcc885,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            64,
+            4,
+            true,
+            0x07b77012d2a519a2,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            80,
+            4,
+            true,
+            0xc04833aeeaf4130e,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            96,
+            4,
+            true,
+            0xe28ee3bc70b88a8d,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            112,
+            4,
+            true,
+            0x7d9ddf55911112be,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            128,
+            4,
+            true,
+            0x22929ba29b426ff5,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            144,
+            4,
+            true,
+            0x426b4bc85857e7fc,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            160,
+            4,
+            true,
+            0xfb304767ab1d4bd1,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            192,
+            4,
+            true,
+            0x27c8b1c9bfc3f153,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            224,
+            4,
+            true,
+            0x634caf0e9bea7856,
+        ),
+        (
+            crate::kernel::Target::Sm121a,
+            256,
+            4,
+            true,
+            0xc98ab5d7cddbc651,
+        ),
+    ];
+
+    fn check(head_dim: u32, kv_heads: u32, e4m3: bool, accumulate: Option<AttentionAccumulate>) {
+        check_with(head_dim, kv_heads, e4m3, accumulate, false);
+    }
+
+    /// The order fixture; with `overflow` the pools hold keys and queries whose scores exceed the half range
+    /// (`Q K^T` = 64 * 8 * 200 and more), every key equal and every value 3, so the saturating reference is exact: every
+    /// score saturates to the same value, every probability is one and every output element is `3 * len * (1 / len)` in f32.
+    fn check_with(
+        head_dim: u32,
+        kv_heads: u32,
+        e4m3: bool,
+        accumulate: Option<AttentionAccumulate>,
+        overflow: bool,
+    ) {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        let q_heads = 16u32;
+        let bp = CUDA_POOL_BLOCK_POSITIONS;
+        let base = crate::emitter::kernels::paged_flash_decode::paged_flash_decode_split_positions(
+            t, kv_heads,
+        );
+        let per_seat = 128u32;
+        // one seat short of the first doubling of the split, one whose tile crosses a doubling of the architecture's cap
+        // of splits (cap * base), one past it
+        let cap =
+            crate::emitter::kernels::paged_flash_decode::paged_flash_decode_max_splits(t, kv_heads)
+                .min(48);
+        let firsts = [3 * base + 5, cap * base - 60, (cap + 1) * base + 5];
+        let seats = firsts.len() as u32;
+        let m = seats * per_seat;
+        let longest = firsts[2] + per_seat;
+        let max_blocks = longest.div_ceil(bp) as usize;
+        let limits = EngineLimits {
+            seats: seats as usize,
+            pool_blocks: seats as usize * max_blocks,
+            max_blocks,
+            max_rows: m as usize,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: accumulate,
+        };
+        let plan = flash_decode_plan(t, head_dim, q_heads, kv_heads, &limits).expect("a plan");
+        let mut keep = Vec::new();
+        let mut load = |k: Result<PtxKernel, EmitError>| {
+            load_kernel(&card, k.expect("builds"), &mut keep).expect("loads")
+        };
+        let (decode, tiles) = if e4m3 {
+            (
+                load(paged_flash_decode_split_e4m3(t, head_dim, plan.accumulate)),
+                load(paged_flash_prompt_split_e4m3(t, head_dim, plan.accumulate)),
+            )
+        } else {
+            (
+                load(paged_flash_decode_split_f16(t, head_dim, plan.accumulate)),
+                load(paged_flash_prompt_split_f16(t, head_dim, plan.accumulate)),
+            )
+        };
+        let combine = load(paged_flash_combine_f32(t, head_dim));
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ u64::from(head_dim) << 8 ^ u64::from(kv_heads));
+        let pool_elems = seats as usize * max_blocks * (kv_heads * bp * head_dim) as usize;
+        let half_bytes = |rng: &mut Rng, scale: f32| -> Vec<u8> {
+            (0..pool_elems)
+                .flat_map(|_| half(rng.unit() * scale).to_le_bytes())
+                .collect()
+        };
+        // an E4M3 pool row: `head_dim` codes (never the NaN code) then an `f32` scale
+        let code_bytes = |rng: &mut Rng, scale: f32| -> Vec<u8> {
+            let positions = pool_elems / head_dim as usize;
+            let mut bytes = Vec::with_capacity(positions * (head_dim as usize + 4));
+            for _ in 0..positions {
+                for _ in 0..head_dim {
+                    let code = ((rng.unit() * 127.0) as i32 & 0xff) as u8;
+                    bytes.push(if code & 0x7f == 0x7f { 0x3f } else { code });
+                }
+                bytes.extend_from_slice(&(scale * (1.0 + rng.unit().abs())).to_le_bytes());
+            }
+            bytes
+        };
+        let (k_pool, v_pool) = if overflow {
+            let constant = |value: f32| -> Vec<u8> {
+                (0..pool_elems)
+                    .flat_map(|_| half(value).to_le_bytes())
+                    .collect()
+            };
+            (up(&constant(200.0)), up(&constant(3.0)))
+        } else if e4m3 {
+            (
+                up(&code_bytes(&mut rng, 0.004)),
+                up(&code_bytes(&mut rng, 0.002)),
+            )
+        } else {
+            (
+                up(&half_bytes(&mut rng, 2.0)),
+                up(&half_bytes(&mut rng, 1.0)),
+            )
+        };
+        let width = (q_heads * head_dim) as usize;
+        let q = up(&(0..m as usize * width)
+            .flat_map(|_| {
+                let value = rng.unit() * 3.0;
+                (if overflow { 8.0 } else { value }).to_le_bytes()
+            })
+            .collect::<Vec<u8>>());
+        let table = up(&(0..m)
+            .flat_map(|r| {
+                let seat = r / per_seat;
+                (0..max_blocks as u32)
+                    .flat_map(move |b| (seat * max_blocks as u32 + b).to_le_bytes())
+            })
+            .collect::<Vec<u8>>());
+        let lens = up(&(0..m)
+            .flat_map(|r| (firsts[(r / per_seat) as usize] + r % per_seat + 1).to_le_bytes())
+            .collect::<Vec<u8>>());
+        let work_floats =
+            split_workspace_floats(plan.rows as usize, q_heads, head_dim, plan.splits).max(
+                prompt_workspace_floats(head_dim, prompt_tile_splits(head_dim, plan.splits)),
+            );
+        let work = card.alloc(work_floats * 4).expect("workspace");
+        let out_batch = card.alloc(m as usize * width * 4).expect("out");
+        let out_solo = card.alloc(m as usize * width * 4).expect("out");
+        let out_tile = card.alloc(m as usize * width * 4).expect("out");
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let decode_rows = |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
+            let mut first = from;
+            while first < to {
+                let count = (to - first).min(chunk);
+                let (r, n) = (first as usize, count as usize);
+                let v_q = q.view(r * width * 4, n * width * 4).unwrap();
+                let v_table = table.view(r * max_blocks * 4, n * max_blocks * 4).unwrap();
+                let v_len = lens.view(r * 4, n * 4).unwrap();
+                let v_out = out.view(r * width * 4, n * width * 4).unwrap();
+                let fc = paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
+                decode
+                    .launch(
+                        fc.grid,
+                        fc.block,
+                        0,
+                        &[
+                            Arg::View(&v_q),
+                            Arg::Ptr(&k_pool),
+                            Arg::Ptr(&v_pool),
+                            Arg::View(&v_table),
+                            Arg::View(&v_len),
+                            Arg::Ptr(&work),
+                            Arg::U32(q_heads),
+                            Arg::U32(kv_heads),
+                            Arg::U32(max_blocks as u32),
+                            Arg::U32(1),
+                            Arg::U32(plan.splits),
+                            Arg::U32(plan.split),
+                            Arg::U32(0),
+                            Arg::U32(scale.to_bits()),
+                            Arg::U64(0),
+                            Arg::U64(0),
+                            Arg::U32(u32::MAX),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                let cc = paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
+                combine
+                    .launch(
+                        cc.grid,
+                        cc.block,
+                        0,
+                        &[
+                            Arg::Ptr(&work),
+                            Arg::View(&v_len),
+                            Arg::View(&v_out),
+                            Arg::U32(q_heads),
+                            Arg::U32(plan.splits),
+                            Arg::U32(plan.split),
+                            Arg::U32(0),
+                            Arg::U32(0),
+                            Arg::U32(q_heads),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                card.synchronize().unwrap();
+                first += count;
+            }
+        };
+        // the decode attention in batches, then every row alone
+        decode_rows(&out_batch, 0, m, plan.rows);
+        decode_rows(&out_solo, 0, m, 1);
+        // the engine's prompt pass: tiles where the planner cuts them, rows where it does not
+        let mut tiled = 0;
+        for run in prompt_runs(t, per_seat, &firsts, kv_heads, head_dim, work_floats) {
+            match run {
+                PromptAttentionRun::Rows { first_row, rows } => {
+                    decode_rows(&out_tile, first_row, first_row + rows, plan.rows);
+                }
+                PromptAttentionRun::Tiles {
+                    first_tile,
+                    tiles: count,
+                    first_row,
+                    rows,
+                    splits,
+                    split,
+                } => {
+                    tiled += rows;
+                    let mut fc =
+                        paged_flash_split_launch_config(m, per_seat, q_heads, splits).unwrap();
+                    fc.grid[1] = count;
+                    let group = prompt_head_group(rows, splits, q_heads, head_dim, work_floats);
+                    for head_first in (0..q_heads).step_by(group as usize) {
+                        let heads = group.min(q_heads - head_first);
+                        fc.grid[0] = heads;
+                        tiles
+                            .launch(
+                                fc.grid,
+                                fc.block,
+                                fc.dynamic_shared_bytes,
+                                &[
+                                    Arg::Ptr(&q),
+                                    Arg::Ptr(&k_pool),
+                                    Arg::Ptr(&v_pool),
+                                    Arg::Ptr(&table),
+                                    Arg::Ptr(&lens),
+                                    Arg::Ptr(&work),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(kv_heads),
+                                    Arg::U32(max_blocks as u32),
+                                    Arg::U32(per_seat),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0u32.wrapping_sub(first_row)),
+                                    Arg::U32(scale.to_bits()),
+                                    Arg::U32(first_tile),
+                                    Arg::U32(head_first),
+                                    Arg::U32(heads),
+                                    Arg::U32(0),
+                                ],
+                                None,
+                            )
+                            .unwrap();
+                        let v_len = lens
+                            .view(first_row as usize * 4, rows as usize * 4)
+                            .unwrap();
+                        let v_out = out_tile
+                            .view(first_row as usize * width * 4, rows as usize * width * 4)
+                            .unwrap();
+                        let cc = paged_flash_combine_launch_config(rows, heads, head_dim).unwrap();
+                        combine
+                            .launch(
+                                cc.grid,
+                                cc.block,
+                                0,
+                                &[
+                                    Arg::Ptr(&work),
+                                    Arg::View(&v_len),
+                                    Arg::View(&v_out),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0),
+                                    Arg::U32(head_first),
+                                    Arg::U32(heads),
+                                ],
+                                None,
+                            )
+                            .unwrap();
+                    }
+                    card.synchronize().unwrap();
+                }
+            }
+        }
+        assert!(
+            tiled > 0,
+            "d{head_dim} kv{kv_heads}: no row ran through the tile kernel"
+        );
+        let read = |b: &crate::driver::DeviceBuffer| {
+            let mut bytes = vec![0u8; m as usize * width * 4];
+            b.read(&mut bytes).unwrap();
+            bytes
+        };
+        let (batch, solo, tile) = (read(&out_batch), read(&out_solo), read(&out_tile));
+        assert!(
+            batch.iter().any(|&byte| byte != 0),
+            "d{head_dim} kv{kv_heads}: the decode attention answered nothing"
+        );
+        if overflow {
+            // The saturating reference, in the combine's own f32 operations: every score of a row is the same saturated
+            // value, so every probability is one, the row's numerator is 3 * len (exact in f32 and in the half
+            // accumulators of any split) and its denominator len; the combine multiplies by the correctly rounded
+            // reciprocal (`rcp.rn`), which is the reference below (IEEE f32 round to nearest even, as the card).
+            for (name, bytes) in [("batch", &batch), ("solo", &solo), ("tile", &tile)] {
+                #[allow(clippy::chunks_exact_to_as_chunks)]
+                // as_chunks is newer than the workspace's rustc
+                for (i, word) in bytes.chunks_exact(4).enumerate() {
+                    let row = (i / width) as u32;
+                    let len = (firsts[(row / per_seat) as usize] + row % per_seat + 1) as f32;
+                    let reference = (3.0 * len) * (1.0 / len);
+                    let value = f32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                    assert!(
+                        value.is_finite(),
+                        "d{head_dim} kv{kv_heads} {name}: element {i} is {value}"
+                    );
+                    assert_eq!(
+                        value.to_bits(),
+                        reference.to_bits(),
+                        "d{head_dim} kv{kv_heads} {name}: element {i} (row {row}, {len} keys) is {value}, the saturating reference is {reference}"
+                    );
+                }
+            }
+            return;
+        }
+        // The batch's bits against the table of the architecture (FNV-1a of the output bytes): a change of the split,
+        // the key tile or an accumulation order moves them. Fixed fixtures, synthetic pools (a guard of the order, not of
+        // the model); an architecture without a table here is held to the equalities below only.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in &batch {
+            h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        eprintln!(
+            "ORDERDIGEST d{head_dim} kv{kv_heads} e4m3={e4m3} acc={:?} {h:016x}",
+            plan.accumulate
+        );
+        if let Some(&(_, _, _, _, expected)) = EXPECTED_DIGESTS
+            .iter()
+            .find(|&&(target, d, kv, e, _)| {
+                target == t && d == head_dim && kv == kv_heads && e == e4m3
+            })
+            .filter(|_| accumulate.is_none())
+        {
+            assert_eq!(
+                h, expected,
+                "d{head_dim} kv{kv_heads}: the output bits moved from the table"
+            );
+        }
+        if t == crate::kernel::Target::Sm86
+            && accumulate == Some(AttentionAccumulate::F32)
+            && let Some(&(_, _, _, expected)) = EXPLICIT_F32_DIGESTS_SM86
+                .iter()
+                .find(|&&(d, kv, e, _)| d == head_dim && kv == kv_heads && e == e4m3)
+        {
+            assert_eq!(
+                h, expected,
+                "d{head_dim} kv{kv_heads}: the f32 output bits moved"
+            );
+        }
+        let first_difference = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
+        assert_eq!(
+            first_difference(&batch, &solo),
+            None,
+            "d{head_dim} kv{kv_heads}: a decode row differs from itself alone"
+        );
+        let at = first_difference(&batch, &tile);
+        assert_eq!(
+            at.map(|i| i / (width * 4)),
+            None,
+            "d{head_dim} kv{kv_heads}: a prompt-tile row differs from the decode attention of its length"
+        );
+    }
+
+    /// Every width is checked; the widths that fail are named together.
+    fn every_width(kv_heads: u32, e4m3: bool, accumulate: Option<AttentionAccumulate>) {
+        let failed: Vec<u32> = [64, 80, 96, 112, 128, 144, 160, 192, 224, 256]
+            .into_iter()
+            .filter(|&head_dim| {
+                std::panic::catch_unwind(|| check(head_dim, kv_heads, e4m3, accumulate)).is_err()
+            })
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "kv{kv_heads}: widths that fail: {failed:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_flash_attention_has_one_order_at_every_head_width_over_two_key_heads() {
+        every_width(2, false, None);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_e4m3_flash_attention_has_one_order_at_every_head_width_over_two_key_heads() {
+        every_width(2, true, None);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_flash_attention_has_one_order_at_every_head_width_over_four_key_heads() {
+        every_width(4, false, None);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_e4m3_flash_attention_has_one_order_at_every_head_width_over_four_key_heads() {
+        every_width(4, true, None);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_flash_attention_has_one_order_at_every_head_width_over_eight_key_heads() {
+        every_width(8, false, None);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_e4m3_flash_attention_has_one_order_at_every_head_width_over_eight_key_heads() {
+        every_width(8, true, None);
+    }
+
+    /// The exact accumulation a plan can ask for keeps the one order too.
+    /// **Scores past the half range saturate, they never become NaN**: queries of 8 against keys of 200 overflow the half
+    /// accumulators of `Q K^T` within three of the sixteen-wide steps at every head width; the decode and tile kernels both
+    /// answer the saturating reference (`3 * len * (1 / len)` in f32, no NaN) for a batch, every row alone and the planner's tiles, and the
+    /// single-precision kernels agree on it.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn scores_past_the_half_range_saturate_and_never_become_nan() {
+        for accumulate in [
+            Some(AttentionAccumulate::F16),
+            Some(AttentionAccumulate::F32),
+        ] {
+            let failed: Vec<u32> = [64, 80, 96, 112, 128, 144, 160, 192, 224, 256]
+                .into_iter()
+                .filter(|&head_dim| {
+                    std::panic::catch_unwind(|| check_with(head_dim, 8, false, accumulate, true))
+                        .is_err()
+                })
+                .collect();
+            assert!(
+                failed.is_empty(),
+                "{accumulate:?}: widths that fail: {failed:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_single_precision_accumulation_has_one_order_over_eight_key_heads() {
+        every_width(8, false, Some(AttentionAccumulate::F32));
+        every_width(8, true, Some(AttentionAccumulate::F32));
+    }
+
+    /// The half-precision accumulation asked for explicitly has the architecture's one order too.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_half_precision_accumulation_has_one_order_over_four_key_heads() {
+        every_width(4, false, Some(AttentionAccumulate::F16));
+        every_width(4, true, Some(AttentionAccumulate::F16));
+    }
+}

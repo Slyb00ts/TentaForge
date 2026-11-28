@@ -1,0 +1,276 @@
+// =============================================================================
+// File: dflash.rs
+// Description: The DFlash block-diffusion drafter on the dense Metal engine (TF-P02-104, the Bielik drafters): what the drafter asks of the dense engine (its kernels, seats, embedding gather, head and the three product shapes), the residual rows its passes capture, and the hooks that keep the drafter's context following the seats.
+// Example: engine.attach_dflash_image(&device, DflashImage::Bytes(&image), &shape)?;
+// =============================================================================
+
+//! The drafter's own computation is `hybrid::dflash`, the same for every engine that hosts one
+//! ([`DflashDrive`]); this file is the dense engine's side of it. A dense target's passes capture
+//! the residual stream after the layers the drafter names (a copy at the end of those layers, in
+//! the pass's own command buffers), the drafter's context follows each pass from those rows, and
+//! a verify pass that keeps fewer rows than it ran gives the context back the same rows.
+//!
+//! Nothing here is exact: the target's verify decides every token, so a stale or missing context can
+//! only cost speed.
+
+use super::*;
+use crate::hybrid::{DflashDrive, DflashState, DrafterHost, DrafterWidths};
+
+/// **The most live seats a dense target keeps its DFlash drafter's context for** (TF-P02-104, B1):
+/// on the M5 Max, Bielik 7B Q4_K_M with its DFlash drafter against speculation off, per client, was
+/// +100 / +32 / +6 / -10 % at 3 / 5 / 6 / 8 clients (`evidence/TF-P02-104/b1-apple-bielik-dflash.md`), the
+/// capture copies and the append after every pass costing more than a block of drafts gains once the
+/// batch is wide. Past this count the passes capture nothing and the context stops following (a
+/// seat that missed passes does not draft again); the answer is the target's whichever way.
+pub(crate) const DFLASH_LIVE_SEATS_MOST: usize = 6;
+
+impl DenseEngine {
+    /// Whether the drafter's context follows the passes now: live seats do not outnumber
+    /// [`DFLASH_LIVE_SEATS_MOST`].
+    pub(super) fn dflash_follows(&self) -> bool {
+        self.dflash.is_none()
+            || (0..self.pool.seats())
+                .filter(|&seat| self.pool.is_live(seat))
+                .count()
+                <= DFLASH_LIVE_SEATS_MOST
+    }
+
+    /// **Notes what the target chose after each row of a pass** (greedy: the row's largest logit),
+    /// per seat, replacing the seat's last record, so a round of seats drafts in one pass before they
+    /// ask. Only worth the scan beside other seats.
+    pub(super) fn note_selected(&mut self, runs: &[(usize, usize, usize)], answers: &PassAnswers) {
+        if self.pool.seats() < 2 || self.dflash.is_none() {
+            return;
+        }
+        let mut row = 0;
+        for &(seat, first, count) in runs {
+            let mut record = Vec::with_capacity(count);
+            for offset in 0..count {
+                let Some(token) = answers.token(row + offset) else {
+                    break;
+                };
+                record.push((first + offset, token));
+            }
+            if let Some(state) = self.dflash.as_mut()
+                && let Some(slot) = state.selected_mut(seat)
+            {
+                slot.clone_from(&record);
+            }
+            row += count;
+        }
+    }
+
+    /// **Lets the attached drafter's context follow a pass that just ran**, from the rows it
+    /// captured; `runs` are `(seat, first position, rows, first row of the pass)`.
+    pub(super) fn follow_drafter(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[(usize, usize, usize, usize)],
+    ) {
+        if let Some(captured) = self.capture.take() {
+            self.follow_dflash_runs(device, runs, captured);
+        }
+    }
+
+    /// Takes the drafter away.
+    pub(crate) fn detach_dflash(&mut self) {
+        self.dflash = None;
+        self.capture = None;
+        self.release_drafter_rings();
+    }
+}
+
+impl DrafterHost for DenseEngine {
+    fn dflash_slot(&self) -> &Option<Box<DflashState>> {
+        &self.dflash
+    }
+
+    fn dflash_slot_mut(&mut self) -> &mut Option<Box<DflashState>> {
+        &mut self.dflash
+    }
+
+    fn drafter_kernels(&self) -> &KernelSet {
+        &self.kernels
+    }
+
+    fn drafter_widths(&self) -> DrafterWidths {
+        DrafterWidths {
+            hidden: self.plan.shape.hidden,
+            vocabulary: self.plan.vocabulary,
+        }
+    }
+
+    fn drafter_target_layers(&self) -> usize {
+        self.plan.layers.len()
+    }
+
+    fn drafter_seats(&self) -> usize {
+        self.pool.seats()
+    }
+
+    fn drafter_held(&self, seat: usize) -> usize {
+        self.pool.held(seat)
+    }
+
+    fn drafter_verify_pending(&self, seat: usize) -> bool {
+        self.verify_pending(seat)
+    }
+
+    fn drafter_ring_charge(&self, buffers: usize, bytes: usize) -> u64 {
+        self.ring_charge(buffers, bytes)
+    }
+
+    fn drafter_room_for_rings(&mut self, device: &MetalDevice, charge: u64) -> AppleResult<()> {
+        if self.seats().budget().is_none() {
+            return Ok(());
+        }
+        self.room_for_record(device, charge)
+    }
+
+    fn drafter_hold_rings(&mut self, charge: u64) -> AppleResult<()> {
+        self.hold_drafter_rings(charge)
+    }
+
+    fn drafter_pool_mut(&mut self) -> &mut crate::seats::SeatPool {
+        self.seats_mut()
+    }
+
+    fn drafter_rotary_position(&self, _seat: usize, index: usize) -> usize {
+        index
+    }
+
+    fn drafter_set_rows_mode(&mut self, on: bool) {
+        self.rows_mode = on;
+    }
+
+    fn drafter_blocked(&self) -> Option<&'static str> {
+        // nothing blocks it: a streamed run's pass leaves the captured rows in its set as a resident
+        // one's does (the layers a drafter reads may lie in different command buffers of one pass),
+        // and the drafter's own weights are its image, never the target's streamed layers
+        None
+    }
+
+    fn drafter_product_view<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        weights: MetalView<'s>,
+        format: BlockFormat,
+        (rows, columns, shift): (u32, u32, u32),
+        tokens: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+        convert: bool,
+    ) -> AppleResult<()> {
+        let kernels = &self.kernels;
+        // A product that starts a group of products sharing an input drops the previous group's
+        // conversion, whether or not it makes one itself.
+        if convert {
+            self.half_ready.set(self.half_given.take());
+        }
+        if kernels.nax_decode_serves(format, columns)
+            && (self.rows_mode || tokens < crate::kernels::MPP_MIN_TOKENS)
+        {
+            let shape = GemvShape::new(format, rows, columns)?.with_group_shift(shift)?;
+            let mut ordered = convert;
+            if !self.half_ready.get() {
+                batch.encode(move |set| {
+                    let ([source], [copy]) = set.slots([input], [half])?;
+                    kernels.convert_f16(tokens * columns, source, copy)
+                })?;
+                self.half_ready.set(true);
+                ordered = true;
+            }
+            if ordered {
+                batch.encode(move |set| {
+                    let ([copy], [output]) = set.slots([half], [output])?;
+                    kernels.gemv_nax_decode(shape, tokens, weights, copy, output)
+                })?;
+            } else {
+                batch.encode_unordered(move |set| {
+                    let ([copy], [output]) = set.slots([half], [output])?;
+                    kernels.gemv_nax_decode(shape, tokens, weights, copy, output)
+                })?;
+            }
+            return Ok(());
+        }
+        if kernels.mpp_gemm_serves(format, tokens, columns) {
+            let mut ordered = convert;
+            if !self.half_ready.get() {
+                batch.encode(move |set| {
+                    let ([source], [copy]) = set.slots([input], [half])?;
+                    kernels.convert_f16(tokens * columns, source, copy)
+                })?;
+                self.half_ready.set(true);
+                ordered = true;
+            }
+            let shape = GemmShape::new(format, tokens, rows, columns)?.with_group_shift(shift)?;
+            if ordered {
+                batch.encode(move |set| {
+                    let ([copy], [output]) = set.slots([half], [output])?;
+                    kernels.gemm_mpp_f16(shape, weights, copy, output)
+                })?;
+            } else {
+                batch.encode_unordered(move |set| {
+                    let ([copy], [output]) = set.slots([half], [output])?;
+                    kernels.gemm_mpp_f16(shape, weights, copy, output)
+                })?;
+            }
+            return Ok(());
+        }
+        Err(KernelSet::product_refusal(format, columns).into())
+    }
+
+    fn drafter_head<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        arena: &ArenaView<'s>,
+        rows: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+    ) -> AppleResult<()> {
+        self.encode_product(
+            batch,
+            arena,
+            LayerSource::Arena,
+            self.plan.head,
+            rows,
+            input,
+            output,
+            (half, true),
+        )
+    }
+
+    fn drafter_embedding<'a>(
+        &self,
+        arena: &ArenaView<'a>,
+        rows: usize,
+    ) -> AppleResult<(GatherShape, MetalView<'a>)> {
+        let hidden = self.plan.shape.hidden;
+        let format = if self.plan.embedding_row_bytes
+            == hidden / 256 * BlockFormat::Q4K.block_bytes()
+        {
+            BlockFormat::Q4K
+        } else if self.plan.embedding_row_bytes == hidden / 256 * BlockFormat::Q6K.block_bytes() {
+            BlockFormat::Q6K
+        } else {
+            return Err(AppleRefusal::NotComputed(format!(
+                "an embedding row of {} bytes is neither Q4_K nor Q6_K at width {hidden}",
+                self.plan.embedding_row_bytes
+            )));
+        };
+        let gather = GatherShape::new(
+            format,
+            narrow(self.plan.vocabulary, "vocabulary")?,
+            narrow(hidden, "width")?,
+            narrow(rows, "rows")?,
+        )?;
+        let offset = self.weights_base
+            + usize::try_from(self.plan.embedding_offset).map_err(|_| AppleRefusal::OutOfRange)?;
+        let table = arena.view(offset, gather.table_bytes())?;
+        Ok((gather, table))
+    }
+}
+
+impl DflashDrive for DenseEngine {}

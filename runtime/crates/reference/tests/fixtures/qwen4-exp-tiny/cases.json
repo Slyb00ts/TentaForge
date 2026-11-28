@@ -1,0 +1,50 @@
+{
+  "generator": "evidence/TF-P02-138/scripts/qwen4_exp_tiny_fixture.py",
+  "seed": 20261111,
+  "torch": "2.15.0+cpu",
+  "transformers": "5.22.2",
+  "prompt": [
+    229,
+    30,
+    63,
+    5,
+    133,
+    64,
+    43,
+    41,
+    190,
+    7,
+    186,
+    245,
+    105,
+    133,
+    64,
+    213,
+    17,
+    140,
+    181,
+    30,
+    83,
+    124,
+    156,
+    205
+  ],
+  "decode": [
+    103,
+    126,
+    7,
+    61,
+    222,
+    180
+  ],
+  "mtp_drafts": [
+    232,
+    87
+  ],
+  "cached_vs_whole_max_abs": 8.046627044677734e-07,
+  "cached_vs_whole_stream_max_abs": 3.337860107421875e-06,
+  "router_selections": 266,
+  "router_min_relative_margin": 0.005810711532831192,
+  "indexer_selections": 53,
+  "indexer_min_relative_margin": 0.016206013038754463
+}

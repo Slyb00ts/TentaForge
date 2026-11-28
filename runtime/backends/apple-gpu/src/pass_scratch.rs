@@ -1,0 +1,150 @@
+//! **A pass's working buffers, kept from pass to pass** (the memory contract's C1.3: one scratch, not a set allocated every
+//! pass). One buffer a role, cut with the engine at what its working set prices ([`PassScratch::cut`]), so the device holds
+//! the priced scratch before the first pass and a pass allocates only where it asks a role wider (a drafter's lent growth).
+//! The dense and the hybrid engines keep one each.
+
+use crate::device::{MetalBuffer, MetalDevice};
+use crate::refusal::{AppleRefusal, AppleResult};
+
+pub(crate) struct PassScratch {
+    kept: Vec<Option<MetalBuffer>>,
+    /// Tests: fill every kept buffer with `0xFF` (a NaN in every float) before a pass takes it, so a kernel that read what
+    /// an earlier pass left would answer another row.
+    #[cfg(test)]
+    poison: bool,
+}
+
+impl PassScratch {
+    /// A scratch of `roles` roles, none cut yet.
+    pub(crate) fn new(roles: usize) -> Self {
+        Self {
+            kept: (0..roles).map(|_| None).collect(),
+            #[cfg(test)]
+            poison: false,
+        }
+    }
+
+    /// **Cuts each `(role, bytes)` now**, at the widest the engine's working set prices it (the memory contract's C1.3: the
+    /// scratch is cut once, for the widest pass, so what the device holds before the first pass is what the plan priced and
+    /// no pass allocates it). A role already kept as wide is left.
+    pub(crate) fn cut(
+        &mut self,
+        device: &MetalDevice,
+        roles: impl IntoIterator<Item = (usize, u64)>,
+    ) -> AppleResult<()> {
+        for (role, bytes) in roles {
+            let bytes = usize::try_from(bytes).map_err(|_| AppleRefusal::OutOfRange)?;
+            let buffer = self.take(device, role, bytes)?;
+            self.keep(role, buffer);
+        }
+        Ok(())
+    }
+
+    /// **A working buffer of `bytes` for `role`**: the kept one where it is wide enough, else a new one (which the pass
+    /// keeps after it, [`Self::keep`]).
+    pub(crate) fn take(
+        &mut self,
+        device: &MetalDevice,
+        role: usize,
+        bytes: usize,
+    ) -> AppleResult<MetalBuffer> {
+        let bytes = bytes.max(4);
+        if let Some(kept) = self.kept.get_mut(role).and_then(Option::take) {
+            if kept.byte_len() >= bytes {
+                #[cfg(test)]
+                let kept = self.poisoned(kept);
+                return Ok(kept);
+            }
+            // a narrower one goes before the wider is cut, so the two are never held together
+            drop(kept);
+        }
+        Ok(device.allocate(bytes)?)
+    }
+
+    /// **A working buffer of `bytes` for a role kept only up to `bound` bytes**: the kept one where the pass asks no more
+    /// than the bound, else a buffer for this pass alone, the kept one staying where it is ([`Self::keep_within`] drops
+    /// the pass's own after it). A role whose need grows with something other than the pass (the split attention's
+    /// partials with the rows' context, a capture with the drafter's layers) is kept at a bound the working set prices,
+    /// so the steps that are short enough to feel an allocation make none.
+    pub(crate) fn take_within(
+        &mut self,
+        device: &MetalDevice,
+        role: usize,
+        bytes: usize,
+        bound: u64,
+    ) -> AppleResult<MetalBuffer> {
+        if bytes.max(4) as u64 <= bound {
+            self.take(device, role, bytes)
+        } else {
+            Ok(device.allocate(bytes.max(4))?)
+        }
+    }
+
+    /// Keeps `buffer` as `role`'s where it is within `bound` bytes ([`Self::take_within`]); a wider one was the pass's
+    /// alone and is dropped.
+    pub(crate) fn keep_within(&mut self, role: usize, buffer: MetalBuffer, bound: u64) {
+        if buffer.byte_len() as u64 <= bound {
+            self.keep(role, buffer);
+        }
+    }
+
+    /// **[`Self::take`] holding `bytes` at its start**, for the roles a pass writes from the host (its tokens, its rotary
+    /// table, its image rows).
+    pub(crate) fn upload(
+        &mut self,
+        device: &MetalDevice,
+        role: usize,
+        bytes: &[u8],
+    ) -> AppleResult<MetalBuffer> {
+        let mut buffer = self.take(device, role, bytes.len())?;
+        buffer
+            .as_bytes_mut()
+            .get_mut(..bytes.len())
+            .ok_or(AppleRefusal::OutOfRange)?
+            .copy_from_slice(bytes);
+        Ok(buffer)
+    }
+
+    /// Keeps `buffer` as `role`'s working buffer, the wider of it and the one kept.
+    pub(crate) fn keep(&mut self, role: usize, buffer: MetalBuffer) {
+        if let Some(slot) = self.kept.get_mut(role) {
+            match slot {
+                Some(kept) if kept.byte_len() >= buffer.byte_len() => {}
+                _ => *slot = Some(buffer),
+            }
+        }
+    }
+
+    /// Tests: the bytes the kept buffers hold, as the device allocated them (whole pages).
+    #[cfg(test)]
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept
+            .iter()
+            .flatten()
+            .map(MetalBuffer::allocated_bytes)
+            .sum()
+    }
+
+    /// Tests: the bytes `role`'s kept buffer holds, as the device allocated it.
+    #[cfg(test)]
+    pub(crate) fn kept_role_bytes(&self, role: usize) -> usize {
+        self.kept
+            .get(role)
+            .and_then(Option::as_ref)
+            .map_or(0, MetalBuffer::allocated_bytes)
+    }
+
+    /// Tests: poison every kept buffer before a pass takes it.
+    #[cfg(test)]
+    pub(crate) fn set_poison(&mut self, poison: bool) {
+        self.poison = poison;
+    }
+
+    #[cfg(test)]
+    fn poisoned(&self, mut kept: MetalBuffer) -> MetalBuffer {
+        if self.poison {
+            kept.as_bytes_mut().fill(0xFF);
+        }
+        kept
+    }
+}

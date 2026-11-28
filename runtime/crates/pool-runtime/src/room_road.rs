@@ -1,0 +1,869 @@
+// =============================================================================
+// File: room_road.rs
+// Description: A pool's synchronous room road (ADR-0069 slice 2b-3b, commit 3b-3a): the pins, a step's card room (the budget first, then the one spill order: spill jobs for the idle seats on a card whose spills are jobs, the synchronous spill for the rest), the synchronous spill of seats' oldest blocks, the host's spill_seat word with the give-back after it and the room it answers, and the device's give rule (in place, or by a re-cut with a transient peak) the road honours.
+// Example: SeatPool::card_room_for(&mut host, seat, position, reach, &[])?; let answered = SeatPool::spill_seat_on_word(&mut host, seat, blocks)?;
+// =============================================================================
+
+//! **Byte for byte AMD's** (`backends/amd/src/kernels/schedule/kv_budget.rs` until commit 3b-3a,
+//! `evidence/TF-P02-104/adr0069-2b3b-design-20261121.md` §1): every gate in its order, every
+//! amount (the asker at least [`crate::SpillConstants::spill_blocks`], the others exactly the
+//! shortfall), every refusal sentence (`pool_room_short: ...`) and every log line (`card_room_slow`,
+//! `spill_seat`, their prefix [`crate::PoolConstants::log_prefix`]). What changed is where the calls
+//! go: the compute queue's drain is [`crate::ComputeOrder::quiesce`], the copies the crate's one
+//! expansion of the moves ([`crate::expand_moves`]) made by [`crate::ComputeOrder::copy_now`], the
+//! rows [`crate::ComputeOrder::send_row`], and what only the engine knows is the host's
+//! ([`RoomHost`]). **One change is decided** (slice 2b-5): the classes a road spills in are the one
+//! spill order ([`crate::spill_order()`]).
+//!
+//! **The give rule** (the design's section 8 point 2, binding here). A device states how it gives
+//! memory back ([`crate::GiveRule`], read off its caps). Where it is a re-cut (the Apple GPU): a
+//! spill made for room (`spill_seat` for another account) moves at least one extent's blocks, what
+//! one re-cut can give back ([`SeatPool::room_spill_blocks`]); no give is asked whose transient peak
+//! the room cannot hold ([`SeatPool::give_peak_fits`], the ledger's `request_transient`); and room
+//! counts as given only when the cut lands (the answer reads the extents the cut gave, and
+//! `leaving` holds a committed job's blocks until a cut gives them, [`SeatPool::leaving_blocks`]).
+//! AMD and NVIDIA give in place: nothing of this moves a figure there.
+
+use crate::caps::GiveRule;
+use crate::device::{ComputeOrder, CopyQueue, PoolArena, Resolve};
+use crate::expand::expand_moves;
+use crate::paired::Paired;
+use crate::place::{ArenaId, DeviceAddr};
+use crate::refusal::PoolRefusal;
+use crate::relocate::spill_compaction_bound;
+use crate::seat_pool::{SeatPool, back_kv_past_records};
+use crate::spill_jobs::SpillCause;
+use crate::spill_order::{SeatHold, SpillOrder, spill_order};
+use crate::spill_roads::{SpillDevice, SpillHost, SpillQueue};
+use crate::views::{BlockMoveOrder, RowTable};
+use std::time::{Duration, Instant};
+use tenta_cache::device_ledger::Account;
+use tenta_cache::one_budget::Shortfall;
+
+/// **The engine as the host of a pool's room roads**: beside a spill road's host, the engine's
+/// hooks the room roads ask (a draft run ahead read, the hold of the promised records stated
+/// again), whether the model is whole on this card, and the device's error for a store that cannot
+/// take an import's lead.
+pub trait RoomHost: SpillHost {
+    /// **Reads a draft run ahead into its proposals** (AMD `settle_ahead`), so the blocks it holds
+    /// may move.
+    fn settle_ahead(&mut self);
+
+    /// **Whether this card holds the model whole**: no stage of a span, no rank of a tensor group,
+    /// not sharded.
+    fn whole_on_one_card(&self) -> bool;
+
+    /// **Holds ahead the records the promised seats will still map**, stated whole again (AMD
+    /// `hold_promised_records`).
+    ///
+    /// # Errors
+    /// The ledger's shortfall for a larger hold than the card's budget leaves.
+    fn hold_promised_records(&self) -> Result<(), Shortfall>;
+
+    /// **The registered bytes of the host store over every arena** (AMD `host_tier_bytes`).
+    fn store_registered_bytes(&self) -> u64;
+
+    /// **The device's error for a store or a card that cannot take an import's lead** (AMD: an
+    /// `OutOfMemory` error of the sentence, as before the move).
+    fn store_refused(detail: String) -> Self::Error
+    where
+        Self: Sized;
+}
+
+/// The device's arenas in declaration order.
+fn arena_ids<A: PoolArena>(arena: &A) -> Vec<ArenaId> {
+    (0..arena.geometry().len())
+        .filter_map(|index| u32::try_from(index).ok().map(ArenaId))
+        .collect()
+}
+
+/// A block table refusal as the host's error.
+pub(crate) fn table_error<H: SpillHost>(refusal: tenta_cache::CapacityRefusal) -> H::Error {
+    H::pool_refusal(PoolRefusal::Table(refusal))
+}
+
+/// **The device's log prefix and give rule**, read off its views.
+pub(crate) fn device_facts<H: SpillHost>(host: &mut H) -> (&'static str, GiveRule) {
+    let (_, device) = host.spill_parts();
+    (
+        device.constants().log_prefix,
+        device.arena().caps().give_rule(),
+    )
+}
+
+/// **The bytes a spill on the host's word left for another account of the card**: the larger of
+/// the extents it gave back (`extents_bytes`, credited to the card at once or once the card retires
+/// them, a map another account finds short crediting them first) and the account's fall in mapped
+/// bytes (`mapped_fall`, its spare records and rings), less what its hold ahead rose by
+/// (`hold_rise`: the promised seats' records the given bytes backed, held again for them and no
+/// other account's to take).
+#[must_use]
+pub const fn spill_room_bytes(extents_bytes: u64, mapped_fall: u64, hold_rise: u64) -> u64 {
+    let given = if extents_bytes > mapped_fall {
+        extents_bytes
+    } else {
+        mapped_fall
+    };
+    given.saturating_sub(hold_rise)
+}
+
+/// **What `spill_seat` answers beside another workspace of the card**: the blocks moved, at most
+/// the blocks the room it left for another account is worth ([`spill_room_bytes`] over the block
+/// charge); zero where it left none.
+#[must_use]
+pub fn spill_answer(moved: usize, room_bytes: u64, block_charge: u64) -> usize {
+    moved.min(usize::try_from(room_bytes / block_charge.max(1)).unwrap_or(usize::MAX))
+}
+
+impl SeatPool {
+    /// **Pins `seat`, or lifts its pin** (ABI 53 `pin_seat`): its blocks spill to the host store
+    /// only after every unpinned seat's (the spill order's fourth class), unless it asks itself.
+    /// Advisory: no block moves and no bit changes.
+    pub fn pin_seat(&mut self, seat: usize, pinned: bool) {
+        self.kv_use.pin(seat, pinned);
+    }
+
+    /// **Whether `seat` is promised from the card alone on a table whose store is the tier**
+    /// (decision 9 of ADR-0069's amendment of 2026-11-23, `BlockTable::hold_the_store_for_one_region`):
+    /// every seat of such a table but the tiered one. The table takes each block such a seat
+    /// holds in the store off its room (it fills back, `BlockTable::room_for`), so a block of its
+    /// own that it spills frees a card block its mapping is then refused: the GB10's stall of
+    /// 2026-11-27, a prompt chunk refused for two minutes with 60 card blocks free, after the
+    /// seat had spilled a spill's blocks of its own at every boundary a sealed tier's idle job
+    /// had not landed in the step's wait.
+    #[must_use]
+    pub fn card_alone_under_the_tier(&self, seat: usize) -> bool {
+        self.table.tier_floor_blocks() > 0 && self.table.tiered_region() != Some(seat)
+    }
+
+    /// **Whether `seat`'s step, short of `wanted` free card blocks, waits for the spills in flight
+    /// and moves nothing more**: a seat promised from the card alone under the tier
+    /// ([`Self::card_alone_under_the_tier`]) whose want the card's free blocks and the blocks
+    /// landing hold together (free card blocks on their way, whichever seat's they are: the idle
+    /// seats' job as a rule, or what an earlier word had to take of a live seat's). False where
+    /// the card's free blocks hold it already. **Beside a host move's copies and beside a chained
+    /// pass too**, where every other asker spills its own at once: here a block of its own in the
+    /// tier costs the seat its room, so it waits for the job behind the move.
+    #[must_use]
+    pub fn waits_its_landing(&self, seat: usize, wanted: usize) -> bool {
+        let free = self.table.free_blocks();
+        wanted > free
+            && self.card_alone_under_the_tier(seat)
+            && wanted <= free.saturating_add(self.landing_blocks())
+    }
+
+    /// **Every seat as the spill order reads it**, `keep` its keep tail: its blocks held less the
+    /// tail (the tiered region's less its floor where that is more, `BlockTable::tier_floor_blocks`),
+    /// its promise, its pin, whether it is the tiered region, whether `moving` holds it, when it
+    /// was last mapped.
+    ///
+    /// # Errors
+    /// The table's refusal of a seat's blocks.
+    pub fn seat_holds(
+        &self,
+        keep: usize,
+        moving: impl Fn(usize) -> bool,
+    ) -> Result<Vec<SeatHold>, tenta_cache::CapacityRefusal> {
+        let mut holds = Vec::with_capacity(self.kv_use.last_mapped.len());
+        for seat in 0..self.kv_use.last_mapped.len() {
+            // a seat a transfer in flight writes moves no block until it ends (A1 review M3)
+            let moving = moving(seat);
+            let held = if moving { 0 } else { self.table.held(seat)? };
+            let tiered = self.table.tiered_region() == Some(seat);
+            let kept = if tiered {
+                keep.max(self.table.tier_floor_blocks())
+            } else {
+                keep
+            };
+            holds.push(SeatHold {
+                seat,
+                before: held.saturating_sub(kept),
+                promised: self.granted.get(seat).is_some_and(|granted| *granted > 0),
+                pinned: self.kv_use.is_pinned(seat),
+                tiered,
+                moving,
+                last_mapped: self.kv_use.last_mapped.get(seat).copied().unwrap_or(0),
+            });
+        }
+        Ok(holds)
+    }
+
+    /// **Every seat of `host`'s pool as the spill order reads it** ([`Self::seat_holds`]), the
+    /// seats a move holds read off the host (the asker's own hold is its own: never read).
+    ///
+    /// # Errors
+    /// The table's refusal of a seat's blocks.
+    pub fn holds_of<H: RoomHost>(
+        host: &mut H,
+        keep: usize,
+        asker: Option<usize>,
+    ) -> Result<Vec<SeatHold>, H::Error> {
+        let seats = host.pool_mut().kv_use.last_mapped.len();
+        let moving: Vec<bool> = (0..seats)
+            .map(|other| Some(other) != asker && host.holds_seat(other))
+            .collect();
+        host.pool_mut()
+            .seat_holds(keep, |other| moving.get(other).copied().unwrap_or(false))
+            .map_err(table_error::<H>)
+    }
+
+    /// **The blocks a spill made for room moves at least** (the give rule): what was asked where the
+    /// device gives in place, at least one extent's blocks (what one re-cut can give back) where it
+    /// gives by a re-cut.
+    #[must_use]
+    pub fn room_spill_blocks(&self, asked: usize, rule: GiveRule) -> usize {
+        match (rule, self.extents) {
+            (GiveRule::ReCut, Some(extents)) => asked.max(extents.extent_blocks),
+            _ => asked,
+        }
+    }
+
+    /// **Whether a give's transient peak fits the room now** (the give rule): always where the
+    /// device gives in place; where it gives by a re-cut, the new buffers of the extents the blocks
+    /// in use need, beside the old ones, asked of the ledger (`request_transient` of nothing
+    /// charged, cancelled at once).
+    #[must_use]
+    pub fn give_peak_fits(&self, account: Option<&Account>, rule: GiveRule) -> bool {
+        let (GiveRule::ReCut, Some(extents), Some(account)) = (rule, self.extents, account) else {
+            return true;
+        };
+        let keep = extents.extents_for(self.table.blocks_in_use()) as u64;
+        let peak = keep.saturating_mul(self.extent_charge(Some(account)));
+        match account.request_transient(0, 0, peak) {
+            Ok((nothing, _)) => {
+                account.cancelled(nothing);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// **Whether spilling `spill` more blocks of one seat could empty a top extent at best**: the
+    /// blocks in use less them, with a whole compaction, would need fewer extents than are backed.
+    /// A bound from above: shared blocks, promises and the scratch extent can keep an extent the
+    /// count frees.
+    #[must_use]
+    pub fn spill_could_empty_an_extent(&self, spill: usize) -> bool {
+        let Some(extents) = self.extents else {
+            return false;
+        };
+        let in_use = self.table.blocks_in_use().saturating_sub(spill);
+        extents.extents_for(in_use) < extents.backed
+    }
+
+    /// **Makes room on the card for the mapping of `seat` through `reach`, writing from
+    /// `position`** (the one-budget pool's host store, the memory plan's section 3.6b and the
+    /// streaming contract of 2026-11-15, under the owner's plain LRU rule): nothing for a pool
+    /// without a store or a mapping the card's free blocks hold; otherwise first the budget backs
+    /// more extents ([`crate::back_kv_past_records`]), and only where `P` cannot, blocks move to the
+    /// store in the one spill order ([`crate::spill_order()`]): the idle seats' (spill jobs on a card
+    /// whose spills are jobs), then that seat's own oldest unshared card blocks below the block its
+    /// step writes (at least a spill's blocks), then the other live seats', then the pinned ones',
+    /// each strictly below its own keep tail, exactly the shortfall; `writes` names the other members of the step's batch
+    /// and the position each one's own step writes from, and no member gives a block at or past it (a chunk wider than a
+    /// keep tail, or a run started again beside blocks it holds, never loses a block it is about to write). What the seats
+    /// cannot spill is
+    /// backed past the promised seats' records, and a mapping still short answers
+    /// `pool_room_short` with `landing` named and `bytes_short` only what no spill covers. A pass
+    /// over 20 ms names its time (`card_room_slow`).
+    ///
+    /// **A seat promised from the card alone under the tier** ([`Self::card_alone_under_the_tier`])
+    /// **waits for the blocks landing and gives of its own exactly what they leave short**: where
+    /// the card's free blocks and the spills in flight hold its step it is answered the room
+    /// short with `landing` named and asks again (no block of its own moves, no record's bytes
+    /// are taken), and where they do not, its own class gives the shortfall and never a spill's
+    /// blocks, since the table takes each off its room.
+    ///
+    /// # Errors
+    /// The room short, a backing, drain, copy or row the device refuses, or a table refusal.
+    pub fn card_room_for<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        position: usize,
+        reach: usize,
+        writes: &[(usize, usize)],
+    ) -> Result<(), H::Error> {
+        if !host.pool_mut().table.has_store() {
+            return Ok(());
+        }
+        let (started, spilling) = (Instant::now(), host.pool_mut().kv_use.spilling);
+        let answer = Self::card_room_for_timed(host, seat, position, reach, writes);
+        let took = started.elapsed();
+        if took > Duration::from_millis(20) {
+            let (prefix, _) = device_facts(host);
+            let pool = host.pool_mut();
+            eprintln!(
+                "{prefix} card_room_slow seat={seat} reach={reach} ms={:.1} spilling_ms={:.1} \
+                 landing={}",
+                took.as_secs_f64() * 1e3,
+                (pool.kv_use.spilling.saturating_sub(spilling)).as_secs_f64() * 1e3,
+                pool.landing_blocks(),
+            );
+        }
+        answer
+    }
+
+    /// [`Self::card_room_for`]'s work.
+    fn card_room_for_timed<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        position: usize,
+        reach: usize,
+        writes: &[(usize, usize)],
+    ) -> Result<(), H::Error> {
+        host.pool_mut().kv_use.stamp(seat);
+        Self::advance_spill_jobs(host)?;
+        // **no pass maps a row that names a deep slot** (ADR-0069 amendment of 2026-11-23, decision
+        // 3): the device raises a seat's blocks before its step ([`Self::rise_before_step`]); one
+        // that did not is named here and maps nothing. The staged seat alone keeps its deep
+        // blocks (decision 8)
+        let staged = host.pool_mut().table.staged_region() == Some(seat);
+        if host.pool_mut().table.deep_slots() > 0 && !staged {
+            let deep = host
+                .pool_mut()
+                .table
+                .deep_held(seat)
+                .map_err(table_error::<H>)?;
+            if deep > 0 {
+                return Err(H::pool_refusal(PoolRefusal::Fault {
+                    detail: format!(
+                        "seat {seat}'s step asked its card room with {deep} of its blocks below the \
+                         host store: the device raises them before the step"
+                    ),
+                }));
+            }
+        }
+        let (block_positions, keep, spill_blocks, jobs) = {
+            let (pool, device) = host.spill_parts();
+            let constants = device.constants();
+            // (a seat the tier's table promises from the card alone gives of its own exactly the
+            // shortfall: the table takes each block it holds in the store off its room)
+            let card_alone = pool.card_alone_under_the_tier(seat);
+            (
+                constants.extents.block_positions.max(1),
+                constants.keep_tail_blocks(),
+                if card_alone {
+                    0
+                } else {
+                    constants.spill.map_or(0, |spill| spill.spill_blocks)
+                },
+                pool.spills_as_jobs(&device),
+            )
+        };
+        let pool = host.pool_mut();
+        let held = pool.table.held(seat).map_err(table_error::<H>)?;
+        let wanted = reach.div_ceil(block_positions).saturating_sub(held);
+        if wanted <= pool.table.free_blocks() {
+            return Ok(());
+        }
+        // (only where the budget has an extent's bytes free past every record the promised seats
+        // still want, so a state, a shadow or a ring is not left without its bytes while blocks can
+        // go to the store; a map that cannot finish is undone)
+        let free = pool.table.free_blocks();
+        let _ = back_kv_past_records(host, wanted - free, true)?;
+        if wanted <= host.pool_mut().table.free_blocks() {
+            return Ok(());
+        }
+        // **the one spill order** (ADR-0069 section 3, slice 2b-5): idle unpinned, the asker's own
+        // below the block its step writes, live unpinned, pinned, each keeping its own tail
+        let mut holds = Self::holds_of(host, keep, Some(seat))?;
+        // **no member of the step's batch gives a block its own step writes** (ADR-0069 section 3's keep tail, from the
+        // asker's next block to every member's write range): a member's blocks spill only below the block it writes from
+        for hold in &mut holds {
+            if let Some(&(_, from)) = writes
+                .iter()
+                .find(|&&(member, _)| member == hold.seat && member != seat)
+            {
+                hold.before = hold.before.min(from / block_positions);
+            }
+        }
+        let order = spill_order(Some((seat, position / block_positions)), &holds);
+        if jobs {
+            Self::room_by_spill_jobs(host, seat, wanted, &order, spill_blocks)?;
+        } else {
+            for step in order.classes() {
+                if !Self::spill_step(host, seat, wanted, step, spill_blocks)? {
+                    return Ok(());
+                }
+            }
+        }
+        // **the blocks a step writes come before a seat's optional drafter ring**: what the seats
+        // cannot spill is backed past the promised seats' recurrent states, verify shadows and the
+        // rings riding their promises (the ring rule of 2026-11-19); a seat whose ring rides no
+        // promise and then finds none drafts nothing, `draft_skipped=no-room`. **Not where the
+        // blocks landing hold the step of a seat that waits for them**
+        // ([`Self::waits_its_landing`]): no record gives its bytes for a room already on its way
+        let free = host.pool_mut().table.free_blocks();
+        if wanted > free && !host.pool_mut().waits_its_landing(seat, wanted) {
+            let _ = back_kv_past_records(host, wanted - free, false)?;
+        }
+        // **a spill that found no store slot sinks the slots of seats outside the step** (the
+        // amendment's decision 4: never the asker's nor a member's of its batch, whose pass reads
+        // them): what the spills in flight, the store's free slots and the sinks in flight do not
+        // cover, at least a spill's blocks; the step asks again once they landed
+        let sinking = {
+            let pool = host.pool_mut();
+            let free = pool.table.free_blocks();
+            if wanted > free && pool.table.deep_slots() > 0 {
+                let slots = (wanted - free)
+                    .saturating_sub(pool.landing_blocks())
+                    .saturating_sub(pool.store_room() + pool.sinking_slots());
+                if slots > 0 {
+                    let step: Vec<usize> = std::iter::once(seat)
+                        .chain(writes.iter().map(|&(member, _)| member))
+                        .collect();
+                    let asked = slots.max(spill_blocks);
+                    let sunk = Self::sink_for_room(host, &step, asked)?;
+                    // **the staged seat's own slots sink for its own room** (decision 8), oldest
+                    // first, below its keep tail and the block its step writes, within its window
+                    if staged && sunk < asked {
+                        let before = (position / block_positions).saturating_sub(keep);
+                        let (pool, mut device) = host.spill_parts();
+                        pool.start_sink_job(&mut device, &[(seat, before)], asked - sunk)?;
+                    }
+                }
+            }
+            host.pool_mut().sinking_slots()
+        };
+        // **a mapping the pool still cannot hold waits, retryable** (the RAM cell's prefill chunk of
+        // 2026-11-18: "126 free blocks and this claim needs 128" crossed as a refusal of the
+        // request): the step is refused `BUSY` with the shortfall named, nothing mapped, and asks
+        // again once a spill or a release makes the room
+        let (pool, device) = host.spill_parts();
+        let free = pool.table.free_blocks();
+        if wanted > free {
+            // the blocks spills in flight will free are no shortfall for the host's room road to
+            // cut: it asks again once they landed
+            let landing = pool.landing_blocks();
+            // (a store slot a sink in flight frees is a block a spill then takes: no shortfall
+            // either, and named only where the table has deep slots)
+            let short = pool
+                .bytes_for_blocks(
+                    (wanted - free).saturating_sub(landing + sinking),
+                    device.arena().account(),
+                )
+                .unwrap_or(0);
+            let sinks = if pool.table.deep_slots() > 0 {
+                format!(" sinking={sinking}")
+            } else {
+                String::new()
+            };
+            return Err(H::pool_refusal(PoolRefusal::room_short(
+                format_args!(
+                    "pool_room_short: seat {seat}'s step needs {wanted} blocks and the card and \
+                     its store give {free} now{sinks} landing={landing}"
+                ),
+                short,
+                None,
+            )));
+        }
+        Ok(())
+    }
+
+    /// **One class of the order spilled synchronously for a step's room**: nothing where the card's
+    /// free blocks hold `wanted` (`Ok(false)`, the road's end) or the class is empty; the asking
+    /// seat moves at least a spill's blocks, another seat's blocks only as far as this mapping
+    /// needs. `Ok(true)` to go on to the next class.
+    fn spill_step<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        wanted: usize,
+        step: &[(usize, usize)],
+        spill_blocks: usize,
+    ) -> Result<bool, H::Error> {
+        let free = host.pool_mut().table.free_blocks();
+        if wanted <= free {
+            return Ok(false);
+        }
+        let Some(&(first, _)) = step.first() else {
+            return Ok(true);
+        };
+        let count = if first == seat {
+            (wanted - free).max(spill_blocks)
+        } else {
+            wanted - free
+        };
+        Self::spill_seats(host, step, count)?;
+        Ok(true)
+    }
+
+    /// **Makes a step's room by spill jobs** ([`Self::start_spill_job`]): the spills in flight
+    /// counted first, then for what they leave short the idle seats' oldest blocks (the order's
+    /// first class) started on the transfer queue, and the step waits for them inside its word at
+    /// most the pool's step spill wait where no host move's copies are ahead of them in the queue's
+    /// ring. **What they leave short is spilled synchronously** in the order's other classes: the
+    /// tiered request's blocks above its floor, the asking seat's own blocks below the one its step writes in (at least a spill's blocks), the
+    /// live seats', the pinned ones', so a live seat's step never waits for words while idle seats
+    /// cannot give. **But a seat promised from the card alone under the tier**
+    /// ([`Self::waits_its_landing`]): where the blocks landing hold its step, nothing more moves
+    /// and the step is answered the room short with `landing` named.
+    fn room_by_spill_jobs<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        wanted: usize,
+        order: &SpillOrder,
+        spill_blocks: usize,
+    ) -> Result<(), H::Error> {
+        let [idle, gives, own, live, pinned] = order.classes();
+        let (free, wait) = {
+            let (pool, device) = host.spill_parts();
+            (
+                pool.table.free_blocks() + pool.landing_blocks(),
+                device
+                    .constants()
+                    .spill
+                    .map_or(Duration::ZERO, |spill| spill.step_spill_wait),
+            )
+        };
+        if wanted > free && !idle.is_empty() {
+            let (pool, mut device) = host.spill_parts();
+            pool.start_spill_job(&mut device, idle, wanted - free, SpillCause::Step)?;
+        }
+        // (no wait beside a chained pass: a landed job commits only at rest)
+        let waits = {
+            let (pool, device) = host.spill_parts();
+            pool.landing_blocks() > 0
+                && pool.table.free_blocks() < wanted
+                && !device.queue().host_jobs_pending()
+                && device.compute().in_flight().chained == 0
+        };
+        if waits {
+            let _ = Self::land_spill_jobs(host, Instant::now() + wait)?;
+        }
+        // **a seat promised from the card alone under the tier waits for the blocks landing**: no
+        // block of its own or of another live seat goes to the tier for a room on its way
+        if host.pool_mut().waits_its_landing(seat, wanted) {
+            return Ok(());
+        }
+        for step in [gives, own, live, pinned] {
+            if !Self::spill_step(host, seat, wanted, step, spill_blocks)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// **Spills up to `count` blocks of `seats` to the store, in the order given, each below its own
+    /// block** (`(seat, before)`, `BlockTable::spill_in_order`) at a safe point: at most the store's
+    /// free slots, every plan in flight finished (a row rewritten under a pass still to run would
+    /// send it to bytes not yet copied), the blocks' bytes copied in every arena and waited, then
+    /// every moved row sent. A full store spills what it holds and the mapping answers the dry pool.
+    /// The time spent is counted in the pool's `spilling`. **Where the store is reached only through
+    /// the copy queue** the spill is one job waited inside the word (`Self::spill_seats_by_a_job`).
+    ///
+    /// # Errors
+    /// A drain, an order, a copy or a row the device refuses, or a table refusal; torn where the
+    /// table had moved.
+    pub fn spill_seats<H: SpillHost>(
+        host: &mut H,
+        seats: &[(usize, usize)],
+        count: usize,
+    ) -> Result<(), H::Error> {
+        let started = Instant::now();
+        let store_held = host.pool_mut().table.store_held();
+        let by_a_job = {
+            let (pool, device) = host.spill_parts();
+            pool.spills_as_jobs(&device) && device.queue().store_only_behind_the_queue()
+        };
+        let spilled = if by_a_job {
+            Self::spill_seats_by_a_job(host, seats, count)
+        } else {
+            Self::spill_seats_timed(host, seats, count)
+        };
+        host.pool_mut().kv_use.spilling += started.elapsed();
+        // **a refusal after the table moved is torn, on every road that spills** (a step's room and
+        // the host's word; the 3090's review of f40ce8d6b, its High, for every backend): the blocks
+        // are renamed to their store slots before the copies and the rows, so a copy or a row
+        // refused after that leaves a table naming slots the device may not hold; anything but the
+        // ordinary `BUSY` is then the device's fencing error ([`crate::DeviceErrors::torn`]; AMD
+        // answers its own unchanged)
+        spilled.map_err(|error| {
+            if host.pool_mut().table.store_held() != store_held && !H::is_ordinary_busy(&error) {
+                eprintln!("{} kv_store spill=torn", device_facts(host).0);
+                H::torn(error)
+            } else {
+                error
+            }
+        })
+    }
+
+    /// **[`Self::spill_seats`] on a device whose store is reached only through its copy queue**
+    /// ([`CopyQueue::store_only_behind_the_queue`]: a disk tier behind a host copy thread): the
+    /// same blocks, in the same order and under the same bounds, planned as one spill job
+    /// ([`Self::start_spill_job`]) and waited inside the word until it lands
+    /// ([`Self::land_spill_jobs`], at most the queue's [`CopyQueue::stall_is_loss`]), its commit the
+    /// job's own. No [`ComputeOrder::copy_now`] is asked. **The blocks already landing count
+    /// toward `count`** (a job that landed beside a chained pass and waits for rest, an idle
+    /// seat's job the step did not wait out): nothing is planned twice for the same room. **No
+    /// wait beside a chained pass** (a landed job commits only at rest) **or behind a host
+    /// transfer's copies** (the queue runs them first), as [`Self::room_by_spill_jobs`] waits: the
+    /// blocks stay landing and the step asks again at its round boundary.
+    fn spill_seats_by_a_job<H: SpillHost>(
+        host: &mut H,
+        seats: &[(usize, usize)],
+        count: usize,
+    ) -> Result<(), H::Error> {
+        let deadline = {
+            let (pool, mut device) = host.spill_parts();
+            let count = count.saturating_sub(pool.landing_blocks());
+            if count > 0 {
+                pool.start_spill_job(&mut device, seats, count, SpillCause::Step)?;
+            }
+            let waits = pool.landing_blocks() > 0
+                && !device.queue().host_jobs_pending()
+                && device.compute().in_flight().chained == 0;
+            waits.then(|| Instant::now() + device.queue().stall_is_loss())
+        };
+        if let Some(deadline) = deadline {
+            let _ = Self::land_spill_jobs(host, deadline)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::spill_seats`]'s copies and rows.
+    fn spill_seats_timed<H: SpillHost>(
+        host: &mut H,
+        seats: &[(usize, usize)],
+        count: usize,
+    ) -> Result<(), H::Error> {
+        let stored_first = {
+            let (pool, mut device) = host.spill_parts();
+            let count = count.min(pool.store_room());
+            if count == 0 {
+                return Ok(());
+            }
+            // the store's first block since it was last empty: the pool starts streaming (named
+            // below)
+            let first = pool.table.store_held() == 0;
+            device.compute_mut().quiesce()?;
+            // a card whose transfer queue was lost uncertainly moves no block (A1 review M1)
+            device.queue_mut().order_before_block_moves(&[])?;
+            let spilled = pool
+                .table
+                .spill_in_order(seats, count)
+                .map_err(table_error::<H>)?;
+            if spilled.is_empty() {
+                return Ok(());
+            }
+            let moves: Vec<(u32, u32)> = spilled
+                .iter()
+                .flat_map(|(_, moved)| moved.iter().map(|moved| (moved.card, moved.store)))
+                .collect();
+            let arenas = arena_ids(device.arena());
+            // **the copies of a transfer that touch the moved card blocks land before they move**
+            // (ABI 54 group 44: an export reading a frozen block a spill renames); every other move
+            // keeps running beside the spill. Seats a move holds are no spill's choice.
+            let touched: Vec<(DeviceAddr, DeviceAddr)> = {
+                let compute = device.compute();
+                moves
+                    .iter()
+                    .flat_map(|&(card, _)| {
+                        arenas.iter().flat_map(move |&arena| {
+                            compute
+                                .pieces(arena, card, 1)
+                                .into_iter()
+                                .map(|(start, bytes)| (start, DeviceAddr(start.0 + bytes)))
+                        })
+                    })
+                    .collect()
+            };
+            device.queue_mut().order_before_block_moves(&touched)?;
+            let expansion =
+                expand_moves(&moves, &arenas, device.compute(), u64::MAX).map_err(|run| {
+                    H::pool_refusal(PoolRefusal::Fault {
+                        detail: run.to_string(),
+                    })
+                })?;
+            // the copies run and are waited before a row names the store and any step writes a
+            // freed card block
+            device.compute_mut().copy_now(&expansion.copies)?;
+            for (row, _) in &spilled {
+                if let Some(bytes) = row.to_send() {
+                    device
+                        .compute_mut()
+                        .send_row(RowTable::Pool, row.at(), bytes)?;
+                }
+            }
+            pool.kv_use.spilled += moves.len() as u64;
+            first
+                .then(|| spilled.first().map(|(row, _)| row.region()))
+                .flatten()
+        };
+        if let Some(region) = stored_first {
+            host.first_blocks_stored(region);
+        }
+        Ok(())
+    }
+
+    /// **Spills up to `blocks` of `seat`'s oldest unshared card blocks to the host store on the
+    /// host's word** (ABI 56 `spill_seat`, for another account's shortfall on the card's one
+    /// budget): each strictly below the seat's keep tail, every row the same logical sequence read
+    /// in place. Answers the blocks moved: nothing for a pool without a store, a pinned seat (ABI
+    /// 53), a seat a transfer holds (ABI 54/55), a seat holding no more than its tail or a chained
+    /// pass in flight; fewer where the store is full.
+    ///
+    /// **Beside another workspace of the card** the word's purpose is room on the card's ledger, so
+    /// the pool then trims its shared tail ([`Self::give_back_after_a_spill`]) and the answer counts
+    /// only the room that left the account ([`spill_room_bytes`], [`spill_answer`]). A seat holding a
+    /// promise is not spilled at all where even the whole spill and a whole compaction could empty no
+    /// extent ([`Self::spill_could_empty_an_extent`]).
+    ///
+    /// **The give rule**: on a device that gives by a re-cut the spill moves at least one extent's
+    /// blocks ([`Self::room_spill_blocks`]), and the give is asked only where its peak fits the
+    /// room ([`Self::give_peak_fits`]); where it does not, nothing is given and the answer is zero.
+    ///
+    /// # Errors
+    /// A device that refuses a wait, a copy, a row or an unmap, or a table refusal.
+    pub fn spill_seat_on_word<H: RoomHost>(
+        host: &mut H,
+        seat: usize,
+        blocks: usize,
+    ) -> Result<usize, H::Error> {
+        {
+            let pool = host.pool_mut();
+            if pool.extents.is_none()
+                || !pool.table.has_store()
+                || blocks == 0
+                || pool.kv_use.is_pinned(seat)
+            {
+                return Ok(0);
+            }
+        }
+        if host.holds_seat(seat) {
+            return Ok(0);
+        }
+        let (prefix, rule) = device_facts(host);
+        // **beside a chained pass nothing moves** (as for every relocation): the chained step reads
+        // rows and blocks the spill would rewrite, and its pick is the host's to collect. The host
+        // asks again at its next round boundary; under `--speculation off` a seat chains every
+        // step, so the word is answered at the boundary where the chain is collected (named here
+        // when it is not)
+        let (chained, keep) = {
+            let (_, device) = host.spill_parts();
+            (
+                device.compute().in_flight().chained,
+                device.constants().keep_tail_blocks(),
+            )
+        };
+        if chained > 0 {
+            eprintln!("{prefix} spill_seat seat={seat} moved=0 reason=chained-pass-in-flight");
+            return Ok(0);
+        }
+        let whole = host.whole_on_one_card();
+        let (shares, live, spillable) = {
+            let (pool, device) = host.spill_parts();
+            let held = pool.table.held(seat).map_err(table_error::<H>)?;
+            if held <= keep {
+                return Ok(0);
+            }
+            let shares = pool.shares_one_card(device.arena().account(), whole);
+            let live = pool.granted.get(seat).is_some_and(|granted| *granted > 0);
+            // the blocks a spill below the keep tail could move: the seat's own card blocks, never
+            // its store blocks or a block another row maps
+            let spillable = if shares && live {
+                pool.table
+                    .spillable(&[(seat, held - keep)])
+                    .map_err(table_error::<H>)?
+            } else {
+                0
+            };
+            (shares, live, (held - keep, spillable))
+        };
+        if shares
+            && live
+            && !host
+                .pool_mut()
+                .spill_could_empty_an_extent(spillable.1.min(blocks))
+        {
+            eprintln!("{prefix} spill_seat seat={seat} moved=0 reason=live-seat-frees-no-extent");
+            return Ok(0);
+        }
+        host.settle_ahead();
+        // **what another account can take is what this one neither maps nor holds ahead**: a record
+        // given back that the promised seats' hold takes again at once is no room for anyone else
+        let readings = |host: &mut H| {
+            let (_, device) = host.spill_parts();
+            device
+                .arena()
+                .account()
+                .map_or((0, 0), |account| (account.own_mapped(), account.promised()))
+        };
+        let (mapped_before, promised_before) = readings(host);
+        let before = host.pool_mut().kv_use.spilled;
+        let count = host.pool_mut().room_spill_blocks(blocks, rule);
+        // (a refusal after the table moved is torn by [`Self::spill_seats`] itself)
+        Self::spill_seats(host, &[(seat, spillable.0)], count)?;
+        let moved = usize::try_from(host.pool_mut().kv_use.spilled - before).unwrap_or(usize::MAX);
+        if moved == 0 || !shares {
+            return Ok(moved);
+        }
+        let fits = {
+            let (pool, device) = host.spill_parts();
+            pool.give_peak_fits(device.arena().account(), rule)
+        };
+        if !fits {
+            // a re-cut whose new buffers the room cannot hold beside the old ones gives nothing
+            eprintln!(
+                "{prefix} spill_seat seat={seat} moved={moved} answered=0 \
+                 reason=recut-peak-does-not-fit"
+            );
+            return Ok(0);
+        }
+        // (the spill has landed whole here: a give-back's refusal is answered as it is, and a cut
+        // that fails after its own block moves is torn by the relocation itself)
+        let (relocated, given) = Self::give_back_after_a_spill(host, moved)?;
+        let (mapped_after, promised_after) = readings(host);
+        let (given_bytes, charge) = {
+            let (pool, device) = host.spill_parts();
+            let account = device.arena().account();
+            let extent_blocks = pool.extents.map_or(1, |extents| extents.extent_blocks);
+            let charge = pool.block_charge(account);
+            (
+                spill_room_bytes(
+                    (given as u64).saturating_mul((extent_blocks as u64).saturating_mul(charge)),
+                    mapped_before.saturating_sub(mapped_after),
+                    promised_after.saturating_sub(promised_before),
+                ),
+                charge,
+            )
+        };
+        let answered = spill_answer(moved, given_bytes, charge);
+        eprintln!(
+            "{prefix} spill_seat seat={seat} moved={moved} relocated={relocated} \
+             extents_given={given} given_bytes={given_bytes} answered={answered}"
+        );
+        Ok(answered)
+    }
+
+    /// **The pool's shared tail given back after a spill on the host's word** (ABI 56, for another
+    /// account): the spare records and rings, then the top extents no block is held in or promised
+    /// from, after one bounded compaction (at most [`spill_compaction_bound`] block moves), the
+    /// hold stated again. `(blocks relocated, extents given back)`.
+    ///
+    /// # Errors
+    /// A device that refuses a wait, a copy or an unmap.
+    pub fn give_back_after_a_spill<H: RoomHost>(
+        host: &mut H,
+        moved: usize,
+    ) -> Result<(usize, usize), H::Error> {
+        host.give_back_spare_records()?;
+        let chain = host.chain_blocks();
+        let whole = host.whole_on_one_card();
+        let answer = {
+            let (pool, mut device) = host.spill_parts();
+            let extent_blocks = pool.extents.map_or(1, |extents| extents.extent_blocks);
+            let reach = (pool.spill_jobs.card_reach(), whole);
+            let (arena, compute, queue) = device.split_mut();
+            pool.give_back_unneeded_extents(
+                &mut Paired::new(arena, compute),
+                queue,
+                Some(spill_compaction_bound(moved, extent_blocks)),
+                &chain,
+                reach,
+            )?
+        };
+        // a smaller hold, or the same, always fits
+        let _ = host.hold_promised_records();
+        Ok(answer)
+    }
+}

@@ -1,0 +1,2735 @@
+// =============================================================================
+// File: dflash.rs
+// Description: The DFlash block-diffusion drafter on the hybrid Metal engine (TF-P02-096 S4b): the drafter's resident Q8 image, each seat's ring of half keys and values of the target's captured features, the append that follows every target pass, and the draft pass that proposes a block of tokens in one forward.
+// Example: engine.attach_dflash_image(&device, &image_bytes, &shape)?;
+// =============================================================================
+
+//! **What the drafter computes** is specified in `tenta_backend_amd::kernels::dflash` (the
+//! publisher's DFlash speculator, read from its own definition) and ported here without changing
+//! a step:
+//!
+//! 1. *Context.* For every position the target folds, the residual stream after each of the
+//!    target layers the drafter names is captured inside the pass; the five are projected (each by
+//!    its own columns of the context projection, summed), RMS-normalised, projected once more into
+//!    each drafter layer's key and value; the key takes the layer's key norm and the rotary at the
+//!    position. They are appended, as halves, to the seat's ring.
+//! 2. *Draft.* A block of `block_size` rows at positions `P .. P + block_size`: the last committed
+//!    token (not yet fed) then mask tokens, embedded by the target's own table. Each layer is a
+//!    pre-norm transformer layer whose mixer and MLP are each wrapped in a two-tap convolution with
+//!    per-token coefficients; its attention is non-causal over the ring within `radius`. The output
+//!    norm and the **target's** head give one row of logits per proposal row, read greedily.
+//!
+//! **A seat's ring is a window.** Logical position `p` lives at physical `p - base`; when a write
+//! would pass the end the newest [`DFLASH_KEPT`] positions before it move to the front and `base` moves.
+//! Every mask the attention applies is a distance, which the shift preserves.
+//!
+//! Nothing here is exact: the target's verify decides every token, so a wrong or stale draft can
+//! only cost speed. The products run on the matrix units at half precision.
+
+use super::*;
+use crate::shape::{PickRecord, PickShape};
+use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
+
+pub(crate) use crate::dspine::{DFLASH_KEPT, DFLASH_POOL_RINGS, DFLASH_RING, dflash_pool_rings};
+
+/// The drafter's resident image on the device and its shape.
+pub(crate) struct DflashWeights {
+    store: WeightStore,
+    shape: DFlashShape,
+    layout: DFlashLayout,
+    /// A DFlash 2 drafter's candidate-selector codebooks, `BF16 [vocabulary, rank]` each, the
+    /// image's host part: the path walk reads them here and the card never does.
+    codebooks: Option<Codebooks>,
+}
+
+/// **Where a DFlash 2 drafter's codebooks are read from**: in place in the sealed drafter's arena (the store's, the image's
+/// own byte ranges, on unified memory the host's too), or a copy where the image was not read in place (the memory
+/// contract's C5: no second copy of what the image already holds, 254,279,680 B for Inco's DFlash 2 of the 27B, rank 256).
+enum Codebooks {
+    /// The predecessor's and the successor's byte ranges in the image, past the store's base.
+    InPlace(std::ops::Range<usize>, std::ops::Range<usize>),
+    /// Copies of both.
+    Copied(Vec<u8>, Vec<u8>),
+}
+
+/// Where the card part of the image lives (a DFlash or a DSpine drafter's): a buffer of its own, or the sealed drafter model's arena
+/// itself, read in place from `base` and held (with the drafter's record) by a reference count, so the
+/// card holds the weights once whichever of the two lets go first.
+pub(super) enum WeightStore {
+    Owned(MetalBuffer),
+    Shared {
+        arena: std::sync::Arc<
+            tenta_pool_runtime::weights::StreamArena<crate::platform::PlatformBuffer>,
+        >,
+        base: usize,
+    },
+}
+
+impl WeightStore {
+    /// The buffer and the offset the image's card part starts at in it.
+    pub(super) fn buffer(&self) -> (&MetalBuffer, usize) {
+        match self {
+            Self::Owned(buffer) => (buffer, 0),
+            Self::Shared { arena, base } => (arena.resident().metal(), *base),
+        }
+    }
+}
+
+/// What a drafter's image (a DFlash or a DSpine one) is read from.
+pub(crate) enum DflashImage<'a> {
+    /// Bytes the card part is copied out of.
+    Bytes(&'a [u8]),
+    /// The sealed drafter model's arena and the `(offset, length)` of the image in it.
+    Shared(
+        &'a std::sync::Arc<
+            tenta_pool_runtime::weights::StreamArena<crate::platform::PlatformBuffer>,
+        >,
+        (usize, usize),
+    ),
+}
+
+/// The candidates a selector rescores for each proposal row.
+const SELECTOR_TOP_K: usize = 16;
+
+impl DflashWeights {
+    /// **Builds the drafter's weights from its image's bytes**: the part the card computes with is
+    /// copied into one buffer.
+    pub(crate) fn from_image(
+        device: &MetalDevice,
+        widths: &DrafterWidths,
+        source: DflashImage<'_>,
+        declared: &DFlashShape,
+    ) -> AppleResult<Self> {
+        let image: &[u8] = match &source {
+            DflashImage::Bytes(bytes) => bytes,
+            DflashImage::Shared(arena, (offset, length)) => arena
+                .bytes(*offset as u64, *length as u64)
+                .ok_or(AppleRefusal::OutOfRange)?,
+        };
+        let layout = DFlashLayout::of(declared).map_err(|error| malformed(error.to_string()))?;
+        if let Some(selector) = declared.selector
+            && selector.top_k != SELECTOR_TOP_K
+        {
+            return Err(AppleRefusal::NotComputed(
+                "the Metal DFlash selector rescores sixteen candidates".to_owned(),
+            ));
+        }
+        if declared.model_dim != widths.hidden
+            || declared.vocabulary as usize != widths.vocabulary
+            || declared.kv_width() > 4096
+            || declared.head_dim > 256
+            || declared.block_size < 2
+            || !declared.block_size.is_power_of_two()
+        {
+            return Err(malformed(
+                "the DFlash image was cut for another model shape".to_owned(),
+            ));
+        }
+        let bytes = layout.device_bytes();
+        if image.len() < layout.total_bytes() {
+            return Err(malformed(format!(
+                "the DFlash image holds {} bytes and its layout needs {bytes}",
+                image.len()
+            )));
+        }
+        // The sealed arena is read in place when it is one buffer and the image starts on a word;
+        // anything else is copied, as an image of bytes always is.
+        let store = match source {
+            DflashImage::Shared(arena, (offset, _))
+                if arena.stream().is_none() && offset.is_multiple_of(4) =>
+            {
+                WeightStore::Shared {
+                    arena: std::sync::Arc::clone(arena),
+                    base: offset,
+                }
+            }
+            _ => {
+                let mut buffer =
+                    device.allocate_as(crate::device::HeldAs::Weights, bytes.max(4))?;
+                buffer.as_bytes_mut()[..bytes].copy_from_slice(&image[..bytes]);
+                WeightStore::Owned(buffer)
+            }
+        };
+        let codebooks = if declared.selector.is_some() {
+            let range = |kind| -> AppleResult<std::ops::Range<usize>> {
+                let placed = layout
+                    .placed_table(kind)
+                    .map_err(|error| malformed(error.to_string()))?;
+                let range = placed.offset..placed.offset + placed.bytes();
+                image.get(range.clone()).ok_or(AppleRefusal::OutOfRange)?;
+                Ok(range)
+            };
+            let predecessor = range(tenta_execution_artifact::DFlashTable::PredecessorCodebook)?;
+            let successor = range(tenta_execution_artifact::DFlashTable::SuccessorCodebook)?;
+            Some(match &store {
+                WeightStore::Shared { .. } => Codebooks::InPlace(predecessor, successor),
+                WeightStore::Owned(_) => {
+                    Codebooks::Copied(image[predecessor].to_vec(), image[successor].to_vec())
+                }
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            store,
+            shape: declared.clone(),
+            layout,
+            codebooks,
+        })
+    }
+
+    /// The selector's two codebooks, read in place where the image is, else the copies.
+    fn codebooks(&self) -> Option<(&[u8], &[u8])> {
+        match self.codebooks.as_ref()? {
+            Codebooks::Copied(predecessor, successor) => Some((predecessor, successor)),
+            Codebooks::InPlace(predecessor, successor) => {
+                let WeightStore::Shared { arena, base } = &self.store else {
+                    return None;
+                };
+                let read = |range: &std::ops::Range<usize>| {
+                    arena.bytes((base + range.start) as u64, range.len() as u64)
+                };
+                Some((read(predecessor)?, read(successor)?))
+            }
+        }
+    }
+
+    fn matrix(&self, kind: DFlashMatrix, index: usize) -> AppleResult<Product<'_>> {
+        let placed = self
+            .layout
+            .placed_matrix(kind, index)
+            .map_err(|error| malformed(error.to_string()))?;
+        let (buffer, base) = self.store.buffer();
+        Ok(Product {
+            view: MetalView::new(buffer, base + placed.offset, placed.bytes())?,
+            rows: narrow(placed.rows, "drafter rows")?,
+            columns: narrow(placed.columns, "drafter columns")?,
+        })
+    }
+
+    fn vector(&self, kind: DFlashVector, index: usize) -> AppleResult<MetalView<'_>> {
+        let placed = self
+            .layout
+            .placed_vector(kind, index)
+            .map_err(|error| malformed(error.to_string()))?;
+        let (buffer, base) = self.store.buffer();
+        Ok(MetalView::new(
+            buffer,
+            base + placed.offset,
+            placed.elements * 4,
+        )?)
+    }
+}
+
+/// A matrix of the image as a view with its geometry.
+struct Product<'w> {
+    view: MetalView<'w>,
+    rows: u32,
+    columns: u32,
+}
+
+/// The drafter and its seats, attached to an engine.
+pub(crate) struct DflashState {
+    weights: DflashWeights,
+    /// Per drafter layer: the pool's rings, `rings` of them, `DFLASH_RING` rows of the key-value width
+    /// each; a seat's ring is the one it holds ([`Self::ring_of`]).
+    keys: Vec<MetalBuffer>,
+    values: Vec<MetalBuffer>,
+    /// Positions a seat's ring holds, and the newest a slide keeps.
+    ring: usize,
+    kept: usize,
+    /// **The rings as Ring records of the shared table** (ADR-0069 step 4, `tenta_pool_runtime::PoolRecords`): which seat
+    /// holds which ring (taken at its first followed pass, given back with its context; a seat that holds none is not
+    /// followed and drafts nothing), the free rings in take order, the pass clock and the one reclaim policy. A slot
+    /// below `rings_cut` holds memory ([`note_rings_cut`]).
+    rings_table: tenta_pool_runtime::PoolRecords,
+    /// **The rings cut, and the most the pool may cut** (`dflash_pool_rings`): every ring at attach,
+    /// or under `OneBudget(P)` one, the others cut and charged as records when a seat needs one (the
+    /// memory plan's S4b).
+    rings_cut: usize,
+    ring_cap: usize,
+    /// Where a slide's kept rows wait between their two copies.
+    stage: Option<MetalBuffer>,
+    /// How many positions of each seat hold drafter keys, or `None` when the seat's context is
+    /// unknown (a pass wrote its target keys and not these).
+    held: Vec<Option<usize>>,
+    /// The logical position each seat's physical zero holds.
+    base: Vec<usize>,
+    /// **What the target's last pass chose after each row of each seat**, `(position, token)`: a
+    /// greedy request's next anchor is the token its last committed row chose, which is how a
+    /// round of seats drafts in one pass before they ask.
+    selected: Vec<Vec<(usize, u32)>>,
+    /// A draft made ahead for a seat: where it stands, its anchor and the proposals.
+    prefetched: Vec<Option<(usize, u32, Vec<u32>)>>,
+    /// Whether a seat has asked for a draft lately, and the drafts made since it last asked.
+    drafting: Vec<bool>,
+    quiet: Vec<usize>,
+    /// **The follows planned and not yet run** ([`DflashPending`]): `held` already counts them.
+    pending: DflashPending,
+    /// The rows short passes captured for the planned follows ([`DFLASH_STASH_ROWS`] a target
+    /// layer), cut at the first such pass; `None` before it and while a pass holds it.
+    stash: Option<MetalBuffer>,
+    /// Tests: every follow runs at once, as before the stash.
+    stash_off: bool,
+    /// **The follow's and the draft pass's own buffers, kept from pass to pass** (in the order of
+    /// `crate::dspine::dflash_follow_buffer_bytes` and `dflash_draft_buffer_bytes`): a pass takes each role's buffer
+    /// where it is large enough and cuts a larger one where it is not, so a round allocates nothing once its widest
+    /// pass has run. Every role is written before it is read, so a kept buffer's earlier contents move no bit.
+    pass_buffers: [Vec<Option<MetalBuffer>>; 2],
+    /// What the last context follow read and held (the captured rows first, then its own buffers) and what the
+    /// last draft pass held, a buffer each (tests).
+    #[cfg(test)]
+    pub(crate) made: [Vec<u64>; 2],
+}
+
+impl DflashState {
+    /// Positions of `seat`'s context the drafter holds (planned follows counted), `None` unknown.
+    #[cfg(test)]
+    fn held_at(&self, seat: usize) -> Option<usize> {
+        self.held.get(seat).copied().flatten()
+    }
+
+    /// The ring `seat` holds, if any.
+    fn ring_index(&self, seat: usize) -> Option<usize> {
+        self.rings_table
+            .slot(tenta_pool_runtime::RecordKind::Ring, seat)
+            .and_then(|slot| usize::try_from(slot).ok())
+    }
+
+    /// **`seat`'s ring**, the free cut ring a take reaches first when it holds none; where no cut ring is free, an idle
+    /// seat's by the shared reclaim policy (`PoolRecords::reclaim_ring_beside_unbacked`, ruling 1: not in this pass
+    /// (`busy`), not pinned, a seat with no promise first, then one no pass followed in the last
+    /// [`tenta_pool_runtime::RING_RECLAIM_PASSES`]), whose drafter context is forgotten. `None`, with nothing moved, when no ring can be had.
+    fn take_ring(&mut self, seat: usize, busy: &[usize]) -> Option<usize> {
+        let ring = tenta_pool_runtime::RecordKind::Ring;
+        if self.rings_table.slot(ring, seat).is_none()
+            && self
+                .rings_table
+                .spares(tenta_pool_runtime::RecordTable::Rings)
+                == 0
+        {
+            let victim = self.rings_table.reclaim_ring_beside_unbacked(seat, busy)?;
+            self.held[victim] = None;
+            self.prefetched[victim] = None;
+            self.drafting[victim] = false;
+            return self.ring_index(seat);
+        }
+        match self.rings_table.take(ring, seat) {
+            tenta_pool_runtime::TakeOutcome::Taken { slot, .. } => usize::try_from(slot).ok(),
+            _ => None,
+        }
+    }
+
+    /// Gives `seat`'s ring back to the end of the free rings, if it holds one.
+    fn give_ring(&mut self, seat: usize) {
+        let _ = self
+            .rings_table
+            .give(tenta_pool_runtime::RecordKind::Ring, seat);
+    }
+
+    /// **Whether `seat` would cut a ring as a record** (ADR-0069 A2-5, the records the promised seats still want): the
+    /// seat holding no ring, none free, and the pool not cut to its cap yet.
+    pub(crate) fn ring_wanted(&self, seat: usize) -> bool {
+        self.ring_index(seat).is_none()
+            && self
+                .rings_table
+                .spares(tenta_pool_runtime::RecordTable::Rings)
+                == 0
+            && self.rings_cut < self.ring_cap
+    }
+
+    /// The rings the pool has cut.
+    pub(crate) fn rings_cut(&self) -> usize {
+        self.rings_cut
+    }
+
+    /// The bytes the device allocated for the pool's rings (tests).
+    #[cfg(test)]
+    pub(crate) fn ring_allocated_bytes(&self) -> u64 {
+        self.keys
+            .iter()
+            .chain(&self.values)
+            .map(MetalBuffer::allocated_bytes)
+            .sum::<usize>() as u64
+    }
+
+    /// What the last context follow read and held (the captured rows first) and what the last draft pass held, a
+    /// buffer each as the device allocated it (a kept buffer may be wider than the pass's list), then the stash and
+    /// the slide stage (tests).
+    #[cfg(test)]
+    pub(crate) fn made_figures(&self) -> (Vec<u64>, Vec<u64>, u64, u64) {
+        let allocated = |buffer: &Option<MetalBuffer>| {
+            buffer.as_ref().map_or(0, MetalBuffer::allocated_bytes) as u64
+        };
+        (
+            self.made[0].clone(),
+            self.made[1].clone(),
+            allocated(&self.stash),
+            allocated(&self.stage),
+        )
+    }
+
+    /// The rings of the pool (tests).
+    #[cfg(test)]
+    pub(crate) fn rings(&self) -> usize {
+        self.rings_cut
+    }
+
+    /// The ring `seat` holds (tests).
+    #[cfg(test)]
+    pub(crate) fn ring_of(&self, seat: usize) -> Option<usize> {
+        self.ring_index(seat)
+    }
+}
+
+/// **A drafter's rings as a table of the shared record pools**: `cap` Ring slots over `seats` ids, the first `cut` of them
+/// holding memory, charged `charge` together (the device cuts every ring of a layer in one buffer, so a ring is never
+/// unmapped alone: the engine's give-back order names no ring).
+pub(crate) fn ring_table(
+    seats: usize,
+    cap: usize,
+    cut: usize,
+    charge: u64,
+) -> tenta_pool_runtime::PoolRecords {
+    let mut table = tenta_pool_runtime::PoolRecords::new(
+        seats,
+        tenta_pool_runtime::RecordCaps::counted(0, 0, 0, cap),
+        tenta_pool_runtime::RecordRule::default(),
+    );
+    note_rings_cut(&mut table, 0..cut, charge / cut.max(1) as u64);
+    table
+}
+
+/// **The rings `cut` hold memory now**, each charged `each`: noted on the shared table, so a take reaches them first.
+pub(crate) fn note_rings_cut(
+    table: &mut tenta_pool_runtime::PoolRecords,
+    cut: std::ops::Range<usize>,
+    each: u64,
+) {
+    for ring in cut {
+        let Ok(slot) = u32::try_from(ring) else {
+            continue;
+        };
+        table.set_backing(
+            tenta_pool_runtime::RecordSlot {
+                table: tenta_pool_runtime::RecordTable::Rings,
+                slot,
+            },
+            Some(tenta_pool_runtime::SlotBacking {
+                parts: vec![tenta_pool_runtime::RecordPart {
+                    place: tenta_pool_runtime::RecordPlace::Card(0),
+                    bytes: each,
+                }],
+                backed: each,
+                reserve: each,
+            }),
+        );
+    }
+}
+
+/// **A pass of at most this many rows leaves its captured rows in its drafter's stash** and the
+/// drafter's context follow planned (TF-P02-104, 2026-11-13; the DSpine drafter's
+/// `crate::hybrid::dspine` pass and the DFlash drafter's): a decode step of the seats, a short
+/// verify. A wider pass (a prompt chunk) follows at once, after the planned ones.
+pub(crate) const DRAFTER_STASH_PASS_ROWS: usize = 64;
+pub(crate) use crate::dspine::DFLASH_STASH_ROWS;
+
+/// **A DFlash context follow planned and not yet run**: per stash row its seat (`usize::MAX`
+/// none), logical position, the ring base it was placed under and its rotary position; each seat's
+/// end; the slides `(seat, shift, kept, base made)` first.
+#[derive(Default)]
+pub(crate) struct DflashPending {
+    pub(crate) rows: usize,
+    seats: Vec<usize>,
+    logical: Vec<usize>,
+    base_at: Vec<usize>,
+    positions: Vec<u32>,
+    pub(crate) end: Vec<Option<usize>>,
+    slides: Vec<(usize, usize, usize, usize)>,
+}
+
+impl DflashPending {
+    /// Nothing planned, for `seats` seats.
+    pub(crate) fn for_seats(seats: usize) -> Self {
+        Self {
+            end: vec![None; seats],
+            ..Self::default()
+        }
+    }
+
+    /// Grows the planned rows to `rows`, the new ones writing nothing.
+    fn reach(&mut self, rows: usize) {
+        if self.seats.len() < rows {
+            self.seats.resize(rows, usize::MAX);
+            self.logical.resize(rows, 0);
+            self.base_at.resize(rows, 0);
+            self.positions.resize(rows, 0);
+        }
+        self.rows = self.rows.max(rows);
+    }
+}
+
+impl DflashState {
+    /// The record of what the target chose after each row of `seat`'s last pass.
+    pub(crate) fn selected_mut(&mut self, seat: usize) -> Option<&mut Vec<(usize, u32)>> {
+        self.selected.get_mut(seat)
+    }
+}
+
+/// Draft passes a seat may go without asking before it is no longer fed ahead.
+const QUIET_ROUNDS: usize = 16;
+
+/// One run the context follows: the seat, the position its rows start at, how many rows, and the
+/// first row of the pass's captured rows.
+pub(crate) struct DflashRun {
+    pub(crate) seat: usize,
+    pub(crate) first: usize,
+    pub(crate) count: usize,
+    pub(crate) row: usize,
+}
+
+/// **Where a write lands in a seat's ring**: the physical row of its first position, the window's
+/// base, and the slide the write needs first, `(rows to shift by, rows kept)`.
+pub(crate) struct RingPlacement {
+    physical: usize,
+    base: usize,
+    slide: Option<(usize, usize)>,
+}
+
+/// One seat asked to draft: where it stands and the committed token not yet fed.
+#[derive(Clone, Copy)]
+pub(crate) struct DflashRequest {
+    pub(crate) seat: usize,
+    pub(crate) anchor: u32,
+}
+
+/// **The vocabulary and hidden widths of the target a drafter rides on.**
+#[derive(Clone, Copy)]
+pub(crate) struct DrafterWidths {
+    pub(crate) hidden: usize,
+    pub(crate) vocabulary: usize,
+}
+
+/// **What the drafter needs of the engine it rides on** (the hybrid engine, the dense engine): its
+/// one drafter slot, its kernels, its seats and positions, and the three products the drafter asks
+/// of the target: a Q8 product over the drafter's own weights, the target's embedding gather and the
+/// target's head. Everything else in this file is the drafter's own and the same for both.
+pub(crate) trait DrafterHost {
+    fn dflash_slot(&self) -> &Option<Box<DflashState>>;
+    fn dflash_slot_mut(&mut self) -> &mut Option<Box<DflashState>>;
+    fn drafter_kernels(&self) -> &KernelSet;
+    fn drafter_widths(&self) -> DrafterWidths;
+    /// How many layers the target has: a drafter names its capture layers among them.
+    fn drafter_target_layers(&self) -> usize;
+    fn drafter_seats(&self) -> usize;
+    fn drafter_held(&self, seat: usize) -> usize;
+    fn drafter_verify_pending(&self, seat: usize) -> bool;
+    /// The position the drafter's rotary uses for the target's position `index` of `seat`.
+    fn drafter_rotary_position(&self, seat: usize, index: usize) -> usize;
+    /// **The bytes the pool's budget charges `buffers` ring buffers of `bytes` each** (`OneBudget(P)`,
+    /// each in whole pages; 0 without a budget).
+    fn drafter_ring_charge(&self, buffers: usize, bytes: usize) -> u64;
+    /// **Makes room under the pool's budget for rings of `charge` bytes**, before they are allocated;
+    /// refused when they do not fit. Nothing to do without a budget.
+    fn drafter_room_for_rings(&mut self, device: &MetalDevice, charge: u64) -> AppleResult<()>;
+    /// **Charges the drafter's allocated rings** to the pool's budget.
+    fn drafter_hold_rings(&mut self, charge: u64) -> AppleResult<()>;
+    /// The engine's seat pool, whose budget a ring map the device refused shrinks (plan 3.5).
+    fn drafter_pool_mut(&mut self) -> &mut crate::seats::SeatPool;
+    fn drafter_set_rows_mode(&mut self, on: bool);
+    /// Why a drafter cannot attach now (the pass captures another list of layers), or `None`.
+    fn drafter_blocked(&self) -> Option<&'static str>;
+    /// A `Q8_0` interleaved product over the drafter's own weights.
+    #[allow(clippy::too_many_arguments)]
+    fn drafter_product_view<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        weights: MetalView<'s>,
+        format: BlockFormat,
+        shape: (u32, u32, u32),
+        tokens: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+        convert: bool,
+    ) -> AppleResult<()>;
+    /// The target's head over `rows` rows of `input` into `output`.
+    fn drafter_head<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        arena: &ArenaView<'s>,
+        rows: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+    ) -> AppleResult<()>;
+    /// The target's embedding gather for `rows` rows and the table it reads.
+    fn drafter_embedding<'a>(
+        &self,
+        arena: &ArenaView<'a>,
+        rows: usize,
+    ) -> AppleResult<(GatherShape, MetalView<'a>)>;
+}
+
+/// **The drafter's context and draft passes**, the same on every engine that hosts one.
+pub(crate) trait DflashDrive: DrafterHost {
+    /// **Attaches the drafter from its image's bytes**: every seat must hold nothing, and the
+    /// shape must be this target's.
+    fn attach_dflash_image(
+        &mut self,
+        device: &MetalDevice,
+        image: DflashImage<'_>,
+        declared: &DFlashShape,
+    ) -> AppleResult<()> {
+        self.attach_dflash_from(
+            device,
+            image,
+            declared,
+            (DFLASH_RING, DFLASH_KEPT),
+            DFLASH_POOL_RINGS,
+        )
+    }
+
+    /// [`Self::attach_dflash_image`] with the ring a seat holds cut to `ring` positions, a slide
+    /// keeping `kept` of them.
+    #[cfg(test)]
+    fn attach_dflash_ring(
+        &mut self,
+        device: &MetalDevice,
+        image: &[u8],
+        declared: &DFlashShape,
+        ring: usize,
+        kept: usize,
+    ) -> AppleResult<()> {
+        self.attach_dflash_from(
+            device,
+            DflashImage::Bytes(image),
+            declared,
+            (ring, kept),
+            DFLASH_POOL_RINGS,
+        )
+    }
+
+    /// [`Self::attach_dflash_ring`] with a pool of `rings` rings.
+    #[cfg(test)]
+    fn attach_dflash_pool(
+        &mut self,
+        device: &MetalDevice,
+        image: &[u8],
+        declared: &DFlashShape,
+        (ring, kept): (usize, usize),
+        rings: usize,
+    ) -> AppleResult<()> {
+        self.attach_dflash_from(
+            device,
+            DflashImage::Bytes(image),
+            declared,
+            (ring, kept),
+            rings,
+        )
+    }
+
+    fn attach_dflash_from(
+        &mut self,
+        device: &MetalDevice,
+        image: DflashImage<'_>,
+        declared: &DFlashShape,
+        (ring, kept): (usize, usize),
+        rings: usize,
+    ) -> AppleResult<()> {
+        // The pass captures one list of layers: the dump's, while it records.
+        if let Some(reason) = self.drafter_blocked() {
+            return Err(AppleRefusal::NotComputed(reason.to_owned()));
+        }
+        if kept + declared.block_size + 1 > ring || kept <= declared.radius.min(ring / 2) {
+            return Err(malformed(
+                "the DFlash ring cannot keep the attention's reach".to_owned(),
+            ));
+        }
+        if (0..self.drafter_seats()).any(|seat| self.drafter_held(seat) != 0) {
+            return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
+        }
+        if declared
+            .target_layers
+            .iter()
+            .any(|layer| *layer as usize >= self.drafter_target_layers())
+        {
+            return Err(malformed(
+                "the DFlash drafter names a layer this target does not have".to_owned(),
+            ));
+        }
+        let weights = DflashWeights::from_image(device, &self.drafter_widths(), image, declared)?;
+        let seats = self.drafter_seats();
+        let row = declared.kv_width() * 2;
+        // The pool's rings, never more than the seats (`dflash_pool_rings`, the host's charge).
+        let ring_cap = rings.min(dflash_pool_rings(seats));
+        // under a budget one ring is cut, the others when a seat needs one (records, S4b)
+        let rings = if self.drafter_ring_charge(1, 1) > 0 {
+            1
+        } else {
+            ring_cap
+        };
+        let charge = self.drafter_ring_charge(2 * declared.layers, rings * ring * row);
+        self.drafter_room_for_rings(device, charge)?;
+        // a map past what the device can give is refused before it is made (plan 3.5)
+        let free = || crate::seats::device_can_give(device);
+        self.drafter_pool_mut().guard(charge, free)?;
+        let held = self.drafter_pool_mut().holding();
+        let made: AppleResult<(Vec<MetalBuffer>, Vec<MetalBuffer>)> = (0..declared.layers)
+            .map(|_| {
+                Ok((
+                    device.allocate_as(held, rings * ring * row)?,
+                    device.allocate_as(held, rings * ring * row)?,
+                ))
+            })
+            .collect::<AppleResult<Vec<_>>>()
+            .map(|pairs| pairs.into_iter().unzip());
+        // a ring map the device refused shrinks the budget (plan 3.5)
+        let (keys, values) = self.drafter_pool_mut().backed(charge, free, made)?;
+        let stage = device.allocate((kept * row).max(4))?;
+        self.drafter_hold_rings(charge)?;
+        *self.dflash_slot_mut() = Some(Box::new(DflashState {
+            weights,
+            keys,
+            values,
+            ring,
+            kept,
+            rings_table: ring_table(seats, ring_cap, rings, charge),
+            rings_cut: rings,
+            ring_cap,
+            stage: Some(stage),
+            held: vec![Some(0); seats],
+            base: vec![0; seats],
+            selected: vec![Vec::new(); seats],
+            prefetched: vec![None; seats],
+            drafting: vec![false; seats],
+            quiet: vec![0; seats],
+            pending: DflashPending::for_seats(seats),
+            stash: None,
+            stash_off: false,
+            pass_buffers: Default::default(),
+            #[cfg(test)]
+            made: Default::default(),
+        }));
+        Ok(())
+    }
+
+    /// The target layers whose residual this engine's passes capture, in drafter order.
+    fn dflash_capture_layers(&self) -> Vec<usize> {
+        self.dflash_slot()
+            .as_ref()
+            .map(|state| {
+                state
+                    .weights
+                    .shape
+                    .target_layers
+                    .iter()
+                    .map(|layer| *layer as usize)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// **Cuts the rings `seats` need beside the free ones** (`OneBudget(P)`, the memory plan's S4b),
+    /// up to the pool's most: each layer's keys and values re-cut one ring larger a ring, the rings
+    /// already cut copied in place (a ring's rows stay at their offsets, so no bit moves), the growth
+    /// charged to the pool's budget as a record. A growth the budget or the device cannot hold cuts
+    /// nothing, and the seats it was for are not followed. Nothing to do where every ring is cut.
+    fn dflash_make_rings_for(&mut self, device: &MetalDevice, seats: &[usize]) {
+        let Some(state) = self.dflash_slot().as_ref() else {
+            return;
+        };
+        let mut wanted: Vec<usize> = seats
+            .iter()
+            .copied()
+            .filter(|seat| state.ring_index(*seat).is_none())
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let grow = wanted
+            .len()
+            .saturating_sub(
+                state
+                    .rings_table
+                    .spares(tenta_pool_runtime::RecordTable::Rings),
+            )
+            .min(state.ring_cap.saturating_sub(state.rings_cut));
+        if grow == 0 {
+            return;
+        }
+        let (layers, ring_bytes, before) = (
+            state.keys.len(),
+            state.ring * state.weights.shape.kv_width() * 2,
+            state.rings_cut,
+        );
+        let after = before + grow;
+        let old_charge = self.drafter_ring_charge(2 * layers, before * ring_bytes);
+        let new_charge = self.drafter_ring_charge(2 * layers, after * ring_bytes);
+        if self
+            .drafter_room_for_rings(device, new_charge.saturating_sub(old_charge))
+            .is_err()
+        {
+            return;
+        }
+        // **a growth past what the device can give is refused before it is made** (plan 3.5): the new
+        // rings are cut while the old ones live, so their whole charge is the peak
+        let grown = new_charge.saturating_sub(old_charge);
+        let free = || crate::seats::device_can_give(device);
+        if let Some(can_give) = self.drafter_pool_mut().past_device(new_charge, free) {
+            let _ = self.drafter_pool_mut().refuse_map(grown, can_give);
+            return;
+        }
+        let held = self.drafter_pool_mut().holding();
+        let Some(state) = self.dflash_slot().as_ref() else {
+            return;
+        };
+        let regrown: AppleResult<Vec<MetalBuffer>> = state
+            .keys
+            .iter()
+            .chain(&state.values)
+            .map(|old| crate::seats::regrown(device, held, old, after * ring_bytes))
+            .collect();
+        // a ring map the device refused shrinks the budget (plan 3.5)
+        let Ok(mut regrown) = self.drafter_pool_mut().backed(grown, free, regrown) else {
+            return;
+        };
+        if self.drafter_hold_rings(new_charge).is_err() {
+            return;
+        }
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            let values = regrown.split_off(layers);
+            state.keys = regrown;
+            state.values = values;
+            note_rings_cut(
+                &mut state.rings_table,
+                before..after,
+                new_charge.saturating_sub(old_charge) / grow as u64,
+            );
+            state.rings_cut = after;
+        }
+    }
+
+    /// Forgets everything the drafter knows of `seat`; it holds nothing again, and its ring goes
+    /// back to the pool.
+    fn dflash_reset(&mut self, seat: usize) {
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            state.give_ring(seat);
+            if let Some(held) = state.held.get_mut(seat) {
+                *held = Some(0);
+            }
+            if let Some(base) = state.base.get_mut(seat) {
+                *base = 0;
+            }
+            if let Some(record) = state.selected.get_mut(seat) {
+                record.clear();
+            }
+            if let Some(slot) = state.prefetched.get_mut(seat) {
+                *slot = None;
+            }
+            if let Some(drafting) = state.drafting.get_mut(seat) {
+                *drafting = false;
+            }
+        }
+    }
+
+    /// **Starts `seat`'s drafter context at `position`**, as if its window had slid past everything
+    /// before it: the next pass of the seat must begin there. For a seat attached to a snapshot,
+    /// whose positions below `position` were never run through this engine's passes.
+    /// The seat takes its ring from the pool here; one the pool cannot give is unknown.
+    fn dflash_start_at(&mut self, seat: usize, position: usize) {
+        self.dflash_reset(seat);
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            let ringed = state.take_ring(seat, &[seat]).is_some();
+            if let Some(held) = state.held.get_mut(seat) {
+                *held = ringed.then_some(position);
+            }
+            if let Some(base) = state.base.get_mut(seat) {
+                *base = position;
+            }
+        }
+    }
+
+    /// **Drafts for `seat` after `anchor`, and in the same pass for every other seat that has
+    /// been drafting and whose next anchor its last pass already chose**, so a round of
+    /// concurrent requests reads the drafter's weights once rather than once a request. A draft
+    /// made ahead is answered when its seat asks for the same position and anchor.
+    fn dflash_draft_one(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        anchor: u32,
+        want: usize,
+    ) -> AppleResult<Vec<u32>> {
+        let position = self.drafter_held(seat);
+        let seats = self.drafter_seats();
+        {
+            let state = self
+                .dflash_slot_mut()
+                .as_mut()
+                .ok_or(AppleRefusal::OutOfRange)?;
+            if let Some(drafting) = state.drafting.get_mut(seat) {
+                *drafting = true;
+            }
+            if let Some(quiet) = state.quiet.get_mut(seat) {
+                *quiet = 0;
+            }
+            if let Some(slot) = state.prefetched.get_mut(seat)
+                && let Some((at, token, tokens)) = slot.take()
+                && at == position
+                && token == anchor
+                && tokens.len() >= want
+            {
+                return Ok(tokens);
+            }
+        }
+        let mut requests = vec![DflashRequest { seat, anchor }];
+        let most = 8_usize;
+        for other in 0..seats {
+            if requests.len() >= most {
+                break;
+            }
+            if other == seat || !self.dflash_can_draft(other) {
+                continue;
+            }
+            let held = self.drafter_held(other);
+            let Some(state) = self.dflash_slot_mut().as_mut() else {
+                break;
+            };
+            if !state.drafting[other] {
+                continue;
+            }
+            state.quiet[other] += 1;
+            if state.quiet[other] > QUIET_ROUNDS {
+                state.drafting[other] = false;
+                continue;
+            }
+            let predicted = state.selected[other]
+                .iter()
+                .find(|(at, _)| *at + 1 == held)
+                .map(|(_, token)| *token);
+            let already = state.prefetched[other]
+                .as_ref()
+                .is_some_and(|(at, token, _)| Some(*token) == predicted && *at == held);
+            if let (Some(token), false) = (predicted, already)
+                && (token as usize) < self.drafter_widths().vocabulary
+            {
+                requests.push(DflashRequest {
+                    seat: other,
+                    anchor: token,
+                });
+            }
+        }
+        let proposals = self.dflash_draft(device, arena, &requests, want)?;
+        let mut answers = proposals.into_iter();
+        let mine = answers.next().unwrap_or_default();
+        for (request, tokens) in requests.iter().skip(1).zip(answers) {
+            let position = self.drafter_held(request.seat);
+            if let Some(state) = self.dflash_slot_mut().as_mut()
+                && let Some(slot) = state.prefetched.get_mut(request.seat)
+            {
+                *slot = Some((position, request.anchor, tokens));
+            }
+        }
+        Ok(mine)
+    }
+
+    /// A seat whose verify kept `kept` of the rows it ran from `first`: the context holds
+    /// `first + kept`.
+    fn dflash_commit(&mut self, seat: usize, first: usize, kept: usize) {
+        if let Some(state) = self.dflash_slot_mut().as_mut()
+            && let Some(held) = state.held.get_mut(seat)
+            && held.is_some_and(|now| now >= first)
+        {
+            *held = Some(first + kept);
+        }
+    }
+
+    /// Whether the drafter can draft for `seat` now: its context reaches the seat's last position.
+    fn dflash_can_draft(&self, seat: usize) -> bool {
+        self.dflash_slot().as_ref().is_some_and(|state| {
+            state.ring_index(seat).is_some()
+                && state.held.get(seat).copied().flatten() == Some(self.drafter_held(seat))
+                && !self.drafter_verify_pending(seat)
+        })
+    }
+
+    /// The most proposals one draft carries.
+    fn dflash_block(&self) -> usize {
+        self.dflash_slot()
+            .as_ref()
+            .map_or(0, |state| state.weights.shape.block_size - 1)
+    }
+
+    /// **A pass's own buffer of role `index` of its list** (`pass` 0 the follow, 1 the draft): the kept one where it
+    /// holds `bytes`, else one cut for this pass, which is kept after it ([`Self::keep_pass_buffers`]).
+    fn pass_buffer(
+        &mut self,
+        device: &MetalDevice,
+        pass: usize,
+        index: usize,
+        bytes: usize,
+    ) -> AppleResult<MetalBuffer> {
+        let need = bytes.max(4);
+        // a kept buffer too small for this pass goes before its larger one is cut: the role never holds two
+        let kept = self
+            .dflash_slot_mut()
+            .as_mut()
+            .and_then(|state| state.pass_buffers[pass].get_mut(index))
+            .and_then(Option::take)
+            .filter(|buffer| buffer.byte_len() >= need);
+        match kept {
+            Some(buffer) => Ok(buffer),
+            None => Ok(device.allocate(need)?),
+        }
+    }
+
+    /// [`Self::pass_buffer`] holding `bytes` at its start.
+    fn pass_upload(
+        &mut self,
+        device: &MetalDevice,
+        pass: usize,
+        index: usize,
+        bytes: &[u8],
+    ) -> AppleResult<MetalBuffer> {
+        let mut buffer = self.pass_buffer(device, pass, index, bytes.len())?;
+        buffer.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        Ok(buffer)
+    }
+
+    /// Keeps a pass's own buffers, in its list's order, for the next pass of its kind.
+    fn keep_pass_buffers(&mut self, pass: usize, buffers: impl Iterator<Item = MetalBuffer>) {
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            let kept = &mut state.pass_buffers[pass];
+            for (index, buffer) in buffers.enumerate() {
+                if kept.len() <= index {
+                    kept.resize_with(index + 1, || None);
+                }
+                // the larger of what was kept and what the pass held
+                if kept[index]
+                    .as_ref()
+                    .is_none_or(|held| held.byte_len() < buffer.byte_len())
+                {
+                    kept[index] = Some(buffer);
+                }
+            }
+        }
+    }
+
+    /// The seats' rings, taken out of the state to sit in a command buffer's set: every layer's
+    /// keys, then every layer's values, then the slide's stage.
+    fn take_rings(&mut self) -> AppleResult<Vec<MetalBuffer>> {
+        let state = self
+            .dflash_slot_mut()
+            .as_mut()
+            .ok_or(AppleRefusal::OutOfRange)?;
+        let mut rings = std::mem::take(&mut state.keys);
+        rings.append(&mut state.values);
+        rings.push(state.stage.take().ok_or(AppleRefusal::OutOfRange)?);
+        Ok(rings)
+    }
+
+    /// Gives the rings back, in the order [`Self::take_rings`] made them.
+    fn return_rings(&mut self, mut rings: Vec<MetalBuffer>) {
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            let layers = state.weights.shape.layers;
+            if rings.len() > 2 * layers {
+                if let Some(stage) = rings.drain(2 * layers..).next() {
+                    state.stage = Some(stage);
+                }
+                state.values = rings.split_off(layers);
+                state.keys = rings;
+            }
+        }
+    }
+
+    /// **Where a write of logical `first ..end` lands in `seat`'s ring**, sliding the window first
+    /// when it would pass the end: the physical row of `first`, the base and the slide.
+    fn dflash_place(&mut self, seat: usize, first: usize, end: usize) -> Option<RingPlacement> {
+        let state = self.dflash_slot_mut().as_mut()?;
+        let base = *state.base.get(seat)?;
+        if first < base {
+            return None;
+        }
+        let (ring, keep) = (state.ring, state.kept);
+        if end - base <= ring {
+            return Some(RingPlacement {
+                physical: first - base,
+                base,
+                slide: None,
+            });
+        }
+        let moved = first.saturating_sub(keep).max(base);
+        if end - moved > ring {
+            return None;
+        }
+        state.base[seat] = moved;
+        Some(RingPlacement {
+            physical: first - moved,
+            base: moved,
+            slide: Some((moved - base, first - moved)),
+        })
+    }
+
+    /// **Appends the context's keys and values for the rows a pass captured into a buffer of its
+    /// own**, after the planned follows, one command buffer for every run.
+    fn dflash_follow(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[DflashRun],
+        captured: MetalBuffer,
+    ) -> AppleResult<()> {
+        self.dflash_flush(device);
+        let seats: Vec<usize> = runs.iter().map(|run| run.seat).collect();
+        self.dflash_make_rings_for(device, &seats);
+        let total = runs
+            .iter()
+            .map(|run| run.row + run.count)
+            .max()
+            .unwrap_or(0);
+        if total == 0 {
+            return Ok(());
+        }
+        let seats = self
+            .dflash_slot()
+            .as_ref()
+            .map_or(0, |state| state.held.len());
+        let mut plan = DflashPending::for_seats(seats);
+        plan.reach(total);
+        if !self.dflash_plan(runs, 0, &mut plan)? {
+            return Ok(());
+        }
+        self.dflash_follow_encode(device, captured, total, &plan).0
+    }
+
+    /// **Lets the context follow a pass whose rows the stash holds from row `at`** (TF-P02-104,
+    /// 2026-11-13, as the DSpine drafter's): the runs are planned now, every row's position, base
+    /// and slide fixed as a follow would fix them, and run later with the passes planned beside them
+    /// ([`Self::dflash_flush`]). A run that rewrites positions a planned run writes, starts its
+    /// context again, or slides a ring a planned run writes runs after them.
+    fn dflash_follow_stashed(&mut self, device: &MetalDevice, runs: &[DflashRun], at: usize) {
+        let seats: Vec<usize> = runs.iter().map(|run| run.seat).collect();
+        self.dflash_make_rings_for(device, &seats);
+        let conflict = self.dflash_slot().as_ref().is_some_and(|state| {
+            runs.iter().any(|run| {
+                state
+                    .pending
+                    .end
+                    .get(run.seat)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|end| {
+                        run.first != end
+                            || state.base.get(run.seat).is_some_and(|base| {
+                                (run.first + run.count).saturating_sub(*base) > state.ring
+                            })
+                    })
+            })
+        });
+        if conflict {
+            self.dflash_flush(device);
+        }
+        let rows = runs
+            .iter()
+            .map(|run| run.row + run.count)
+            .max()
+            .unwrap_or(0);
+        let mut pending = match self.dflash_slot_mut().as_mut() {
+            Some(state) => std::mem::take(&mut state.pending),
+            None => return,
+        };
+        pending.reach(at + rows);
+        let planned = self.dflash_plan(runs, at, &mut pending);
+        let Some(state) = self.dflash_slot_mut().as_mut() else {
+            return;
+        };
+        state.pending = pending;
+        if planned.is_err() {
+            for run in runs {
+                if let Some(held) = state.held.get_mut(run.seat) {
+                    *held = None;
+                }
+            }
+            return;
+        }
+        if state.pending.rows + DRAFTER_STASH_PASS_ROWS > DFLASH_STASH_ROWS {
+            self.dflash_flush(device);
+        }
+    }
+
+    /// **The stash row a pass of `count` rows captures into**, or `None` when it captures into a
+    /// buffer of its own: a pass of at most [`DRAFTER_STASH_PASS_ROWS`] rows while the stash holds
+    /// them. The stash is cut at the first such pass, never while rows are planned in it.
+    fn dflash_stash_at(&mut self, device: &MetalDevice, count: usize) -> Option<usize> {
+        let state = self.dflash_slot_mut().as_mut()?;
+        if count == 0
+            || count > DRAFTER_STASH_PASS_ROWS
+            || state.pending.rows + count > DFLASH_STASH_ROWS
+            || state.stash_off
+        {
+            return None;
+        }
+        if state.stash.is_none() {
+            if state.pending.rows > 0 {
+                return None;
+            }
+            let shape = &state.weights.shape;
+            let bytes = shape.target_layers.len() * DFLASH_STASH_ROWS * shape.model_dim * 4;
+            state.stash = Some(device.allocate(bytes.max(4)).ok()?);
+        }
+        Some(state.pending.rows)
+    }
+
+    /// Lends the stash to a pass that captures into it.
+    fn dflash_take_stash(&mut self) -> Option<MetalBuffer> {
+        self.dflash_slot_mut().as_mut()?.stash.take()
+    }
+
+    /// Takes the stash back from the pass that captured into it.
+    fn dflash_return_stash(&mut self, stash: MetalBuffer) {
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            state.stash = Some(stash);
+        }
+    }
+
+    /// **Runs the planned follows** in one command buffer over the stash's rows; with the stash gone
+    /// every seat a planned run writes is unknown from here.
+    fn dflash_flush(&mut self, device: &MetalDevice) {
+        let Some(state) = self.dflash_slot_mut().as_mut() else {
+            return;
+        };
+        if state.pending.rows == 0 {
+            return;
+        }
+        let pending = std::mem::take(&mut state.pending);
+        let seats = pending.end.len();
+        state.pending.end = vec![None; seats];
+        let written: Vec<usize> = (0..seats)
+            .filter(|seat| pending.end[*seat].is_some())
+            .collect();
+        let outcome = match state.stash.take() {
+            Some(stash) => {
+                let (outcome, stash) =
+                    self.dflash_follow_encode(device, stash, DFLASH_STASH_ROWS, &pending);
+                if let (Some(stash), Some(state)) = (stash, self.dflash_slot_mut().as_mut()) {
+                    state.stash = Some(stash);
+                }
+                outcome
+            }
+            None => Err(AppleRefusal::OutOfRange),
+        };
+        if outcome.is_err()
+            && let Some(state) = self.dflash_slot_mut().as_mut()
+        {
+            for seat in written {
+                if let Some(held) = state.held.get_mut(seat) {
+                    *held = None;
+                }
+            }
+        }
+    }
+
+    /// **Notes each seat's promise on the rings' shared table** (the reclaim's first tier is a seat with no promise): from
+    /// the pool's grants under its budget; a pool with none says nothing, which leaves every ring to the idle-pass tier.
+    fn dflash_note_promises(&mut self) {
+        let seats = self.drafter_seats();
+        let pool = self.drafter_pool_mut();
+        if pool.budget().is_none() {
+            return;
+        }
+        let promised: Vec<usize> = pool.promised_seats().collect();
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            for seat in 0..seats {
+                state.rings_table.promise(seat, promised.contains(&seat));
+            }
+        }
+    }
+
+    /// **Plans `runs` into `plan` at its rows from `at`**: a run continues the context, or rewrites
+    /// positions it already holds; a run from zero starts it again; anything else leaves the seat's
+    /// context unknown. Answers whether any row was placed.
+    fn dflash_plan(
+        &mut self,
+        runs: &[DflashRun],
+        at: usize,
+        plan: &mut DflashPending,
+    ) -> AppleResult<bool> {
+        let mut placed_any = false;
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            // a target pass the drafter follows: the clock of the shared reclaim, with the seats' promises noted
+            state.rings_table.appended(runs.iter().map(|run| run.seat));
+        }
+        self.dflash_note_promises();
+        for run in runs {
+            if run.count == 0 {
+                continue;
+            }
+            let held = self
+                .dflash_slot()
+                .as_ref()
+                .and_then(|state| state.held.get(run.seat).copied())
+                .ok_or(AppleRefusal::OutOfRange)?;
+            if run.first == 0 {
+                if let Some(state) = self.dflash_slot_mut().as_mut() {
+                    state.held[run.seat] = Some(0);
+                    state.base[run.seat] = 0;
+                }
+            } else if !held.is_some_and(|now| run.first <= now) {
+                if let Some(state) = self.dflash_slot_mut().as_mut() {
+                    state.held[run.seat] = None;
+                }
+                continue;
+            }
+            // **The seat's ring**, taken from the pool (an idle seat's where it is dry); a seat the
+            // pool cannot give one is not followed.
+            let ringed = self.dflash_slot_mut().as_mut().is_some_and(|state| {
+                let busy: Vec<usize> = runs.iter().map(|run| run.seat).collect();
+                state.take_ring(run.seat, &busy).is_some()
+            });
+            if !ringed {
+                if let Some(state) = self.dflash_slot_mut().as_mut() {
+                    state.held[run.seat] = None;
+                }
+                continue;
+            }
+            let end = run.first + run.count;
+            let Some(RingPlacement { base, slide, .. }) =
+                self.dflash_place(run.seat, run.first, end)
+            else {
+                if let Some(state) = self.dflash_slot_mut().as_mut() {
+                    state.held[run.seat] = None;
+                }
+                continue;
+            };
+            let mut positions = Vec::with_capacity(run.count);
+            for offset in 0..run.count {
+                positions.push(narrow(
+                    self.drafter_rotary_position(run.seat, run.first + offset),
+                    "position",
+                )?);
+            }
+            if let Some((shift, kept)) = slide {
+                plan.slides.push((run.seat, shift, kept, base));
+            }
+            for (offset, position) in positions.into_iter().enumerate() {
+                let row = at + run.row + offset;
+                plan.seats[row] = run.seat;
+                plan.logical[row] = run.first + offset;
+                plan.base_at[row] = base;
+                plan.positions[row] = position;
+            }
+            if let Some(state) = self.dflash_slot_mut().as_mut() {
+                state.held[run.seat] = Some(end);
+            }
+            if let Some(slot) = plan.end.get_mut(run.seat) {
+                *slot = Some(end);
+            }
+            placed_any = true;
+        }
+        Ok(placed_any)
+    }
+
+    /// **The follow's device work**: the captured rows (`stride` rows a target layer, `plan.rows`
+    /// of them read) projected into every layer's context keys and values and written to their ring
+    /// rows, after the plan's slides. A row is written only while its seat still holds it where the
+    /// plan put it (the seat's ring exists, its context reaches past the row and its base is the
+    /// plan's); a slide only while its seat's base is the one it made. Answers the outcome and the
+    /// captured buffer back.
+    #[allow(clippy::too_many_lines)]
+    fn dflash_follow_encode(
+        &mut self,
+        device: &MetalDevice,
+        captured: MetalBuffer,
+        stride: usize,
+        plan: &DflashPending,
+    ) -> (AppleResult<()>, Option<MetalBuffer>) {
+        let total = plan.rows;
+        let Some(state) = self.dflash_slot().as_ref() else {
+            return (Err(AppleRefusal::OutOfRange), Some(captured));
+        };
+        let window = state.ring;
+        let mut targets = vec![u32::MAX; total];
+        let mut any = false;
+        let mut ringless = Vec::new();
+        for (row, target) in targets.iter_mut().enumerate() {
+            let seat = plan.seats[row];
+            if seat == usize::MAX {
+                continue;
+            }
+            let Some(ring) = state.ring_index(seat) else {
+                // No ring holds this seat (it was given to another): its context is unknown.
+                if !ringless.contains(&seat) {
+                    ringless.push(seat);
+                }
+                continue;
+            };
+            let logical = plan.logical[row];
+            let holds = state
+                .held
+                .get(seat)
+                .copied()
+                .flatten()
+                .is_some_and(|held| logical < held)
+                && state.base.get(seat) == Some(&plan.base_at[row]);
+            if holds
+                && let Ok(word) = narrow(ring * window + logical - plan.base_at[row], "ring row")
+            {
+                *target = word;
+                any = true;
+            }
+        }
+        // A slide is of the ring its seat holds now, by that ring's index.
+        let slides: Vec<(usize, usize, usize)> = plan
+            .slides
+            .iter()
+            .filter(|(seat, _, _, base)| state.base.get(*seat) == Some(base))
+            .filter_map(|&(seat, shift, kept, _)| Some((state.ring_index(seat)?, shift, kept)))
+            .collect();
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            for seat in ringless {
+                if let Some(held) = state.held.get_mut(seat) {
+                    *held = None;
+                }
+            }
+        }
+        if !any && slides.is_empty() {
+            return (Ok(()), Some(captured));
+        }
+        let mut held = Some(captured);
+        let outcome = self.dflash_follow_device(
+            device,
+            &mut held,
+            stride,
+            total,
+            &targets,
+            &plan.positions,
+            &slides,
+        );
+        (outcome, held)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn dflash_follow_device(
+        &mut self,
+        device: &MetalDevice,
+        captured: &mut Option<MetalBuffer>,
+        stride: usize,
+        total: usize,
+        targets: &[u32],
+        positions: &[u32],
+        slides: &[(usize, usize, usize)],
+    ) -> AppleResult<()> {
+        let (shape, layers, window) = {
+            let state = self
+                .dflash_slot()
+                .as_ref()
+                .ok_or(AppleRefusal::OutOfRange)?;
+            (
+                state.weights.shape.clone(),
+                state.weights.shape.layers,
+                state.ring,
+            )
+        };
+        let d = shape.model_dim;
+        let kv = shape.kv_width();
+        let rows = narrow(total, "rows")?;
+        let hidden_u = narrow(d, "width")?;
+        let kv_heads = narrow(shape.kv_heads, "key-value heads")?;
+        let head_dim = narrow(shape.head_dim, "head width")?;
+        let rotary = RotaryShape::new(rows, kv_heads, head_dim, head_dim, RotaryPairing::Split)?;
+        let table = floats(&rotary.table(shape.rope_base, &positions[..total])?);
+        let targets: Vec<u8> = targets.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let layers_captured = shape.target_layers.len();
+        if captured.as_ref().map_or(0, MetalBuffer::byte_len) < layers_captured * stride * d * 4 {
+            return Err(AppleRefusal::OutOfRange);
+        }
+        self.drafter_set_rows_mode(true);
+        let mut set = self.take_rings()?;
+        let ring_slots = set.len();
+        let stage_slot = ring_slots - 1;
+        let slot = |role: usize| ring_slots + role;
+        const CAPTURED: usize = 0;
+        const TABLE: usize = 1;
+        const INPUT: usize = 2;
+        const ACCUMULATED: usize = 3;
+        const SUMMED: usize = 4;
+        const PART: usize = 5;
+        const NORMED: usize = 6;
+        const KEY: usize = 7;
+        const VALUE: usize = 8;
+        const KEY_NORMED: usize = 9;
+        const HALF: usize = 10;
+        const TARGETS: usize = 11;
+        set.push(captured.take().ok_or(AppleRefusal::OutOfRange)?);
+        let built = (|| -> AppleResult<()> {
+            // the follow's own buffers are the priced list's (`crate::dspine::dflash_follow_buffer_bytes`), kept
+            // from follow to follow
+            let list = crate::dspine::dflash_follow_buffer_bytes(&shape, total);
+            let last = list.len() - 1;
+            set.push(self.pass_upload(device, 0, 0, &table)?);
+            for (index, bytes) in list.iter().enumerate().take(last).skip(1) {
+                set.push(self.pass_buffer(device, 0, index, *bytes)?);
+            }
+            set.push(self.pass_upload(device, 0, last, &targets)?);
+            Ok(())
+        })();
+        #[cfg(test)]
+        if built.is_ok()
+            && let Some(state) = self.dflash_slot_mut().as_mut()
+        {
+            state.made[0] = set[ring_slots..]
+                .iter()
+                .map(|buffer| buffer.allocated_bytes() as u64)
+                .collect();
+        }
+        let outcome = built.and_then(|()| {
+            let this: &Self = self;
+            let state = this
+                .dflash_slot()
+                .as_ref()
+                .ok_or(AppleRefusal::OutOfRange)?;
+            let weights = &state.weights;
+            let kernels = this.drafter_kernels();
+            let norm_rows = RmsNormShape::new(rows, hidden_u, shape.epsilon)?;
+            let norm_keys = RmsNormShape::new(rows * kv_heads, head_dim, shape.epsilon)?;
+            let residual = ElementwiseShape::new(narrow(d * total, "residual")?)?;
+            let copy_words = narrow(d * total, "capture")?;
+            let mut batch = device.batch(&mut set)?;
+            for &(ring_index, shift, kept) in slides {
+                let row_bytes = kv * 2;
+                let bytes = kept * row_bytes;
+                if bytes == 0 || !bytes.is_multiple_of(4) {
+                    continue;
+                }
+                let seat_at = ring_index * window * row_bytes;
+                let source_at = seat_at + shift * row_bytes;
+                let words = narrow(bytes / 4, "slide")?;
+                for ring in (0..layers).flat_map(|layer| [layer, layers + layer]) {
+                    batch.encode(move |set| {
+                        let ([source], [stage]) = set.slots([ring], [stage_slot])?;
+                        kernels.copy_f32(
+                            words,
+                            MetalView::new(source, source_at, bytes)?,
+                            MetalViewMut::new(stage, 0, bytes)?,
+                        )
+                    })?;
+                    batch.encode(move |set| {
+                        let ([stage], [target]) = set.slots([stage_slot], [ring])?;
+                        kernels.copy_f32(
+                            words,
+                            MetalView::new(stage, 0, bytes)?,
+                            MetalViewMut::new(target, seat_at, bytes)?,
+                        )
+                    })?;
+                }
+            }
+            for index in 0..layers_captured {
+                batch.encode(move |set| {
+                    let ([source], [out]) = set.slots([slot(CAPTURED)], [slot(INPUT)])?;
+                    let view = MetalView::new(source, index * stride * d * 4, total * d * 4)?;
+                    kernels.copy_f32(copy_words, view, out)
+                })?;
+                let context = weights.matrix(DFlashMatrix::Context, index)?;
+                let target = if index == 0 { ACCUMULATED } else { PART };
+                this.drafter_product_view(
+                    &mut batch,
+                    context.view,
+                    BlockFormat::Q8Step,
+                    (context.rows, context.columns, 5),
+                    rows,
+                    slot(INPUT),
+                    slot(target),
+                    slot(HALF),
+                    true,
+                )?;
+                if index > 0 {
+                    batch.encode(move |set| {
+                        let ([left, right], [out]) =
+                            set.slots([slot(ACCUMULATED), slot(PART)], [slot(SUMMED)])?;
+                        kernels.residual_add_f32(residual, left, right, out)
+                    })?;
+                    batch.encode(move |set| {
+                        let ([from], [to]) = set.slots([slot(SUMMED)], [slot(ACCUMULATED)])?;
+                        kernels.copy_f32(copy_words, from, to)
+                    })?;
+                }
+            }
+            let context_norm = weights.vector(DFlashVector::ContextNorm, 0)?;
+            batch.encode(move |set| {
+                let ([input], [out]) = set.slots([slot(ACCUMULATED)], [slot(NORMED)])?;
+                kernels.rms_norm_f32(norm_rows, input, context_norm, out)
+            })?;
+            for layer in 0..layers {
+                let key_norm = weights.vector(DFlashVector::KeyNorm, layer)?;
+                for (index, (kind, output)) in [
+                    (DFlashMatrix::ContextKey, KEY),
+                    (DFlashMatrix::ContextValue, VALUE),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let plane = weights.matrix(kind, layer)?;
+                    this.drafter_product_view(
+                        &mut batch,
+                        plane.view,
+                        BlockFormat::Q8Step,
+                        (plane.rows, plane.columns, 5),
+                        rows,
+                        slot(NORMED),
+                        slot(output),
+                        slot(HALF),
+                        index == 0,
+                    )?;
+                }
+                batch.encode(move |set| {
+                    let ([input], [out]) = set.slots([slot(KEY)], [slot(KEY_NORMED)])?;
+                    kernels.rms_norm_f32(norm_keys, input, key_norm, out)
+                })?;
+                batch.encode(move |set| {
+                    let ([table], [values]) = set.slots([slot(TABLE)], [slot(KEY_NORMED)])?;
+                    kernels.rotary_f32(rotary, values, table)
+                })?;
+                let append = (rows, narrow(kv, "key-value width")?);
+                batch.encode(move |set| {
+                    let ([keys, values, targets], [key_rings, value_rings]) = set.slots(
+                        [slot(KEY_NORMED), slot(VALUE), slot(TARGETS)],
+                        [layer, layers + layer],
+                    )?;
+                    kernels.dspine_append_f16(
+                        append,
+                        (keys, values),
+                        targets,
+                        (key_rings, value_rings),
+                    )
+                })?;
+            }
+            batch.finish()?;
+            Ok(())
+        });
+        // Back to their seats, appended to or not; the follow's own buffers kept; the captured buffer back to the
+        // caller.
+        let own = set.split_off((ring_slots + 1).min(set.len()));
+        self.keep_pass_buffers(0, own.into_iter());
+        *captured = set.pop();
+        self.return_rings(set);
+        outcome
+    }
+
+    /// **One draft pass over every request**: each seat's block of the drafter's rows, the
+    /// target's head over the first `want` proposal rows of each, greedy. The proposals are
+    /// answered per request, in request order. The seats do not change.
+    fn dflash_draft(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        requests: &[DflashRequest],
+        want: usize,
+    ) -> AppleResult<Vec<Vec<u32>>> {
+        // A draft reads the rings: the planned follows run first.
+        self.dflash_flush(device);
+        let (shape, layers, window) = {
+            let state = self
+                .dflash_slot()
+                .as_ref()
+                .ok_or(AppleRefusal::OutOfRange)?;
+            (
+                state.weights.shape.clone(),
+                state.weights.shape.layers,
+                state.ring,
+            )
+        };
+        let block = shape.block_size;
+        let want = want.clamp(1, block - 1);
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        for request in requests {
+            if !self.dflash_can_draft(request.seat)
+                || request.anchor as usize >= self.drafter_widths().vocabulary
+            {
+                return Err(AppleRefusal::NotComputed(
+                    "the DFlash drafter does not know this seat's history".to_owned(),
+                ));
+            }
+        }
+        let widths = self.drafter_widths();
+        let d = shape.model_dim;
+        let kv = shape.kv_width();
+        let qw = shape.query_width();
+        let rows_total = requests.len() * block;
+        let compact_rows = requests.len() * want;
+        // Where each request's block lands.
+        let mut physicals: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut bases: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut slides: Vec<(usize, usize, usize)> = Vec::new();
+        // Each request's ring: every seat that may draft holds one (`dflash_can_draft`).
+        let rings: Vec<usize> = requests
+            .iter()
+            .map(|request| {
+                self.dflash_slot()
+                    .as_ref()
+                    .and_then(|state| state.ring_index(request.seat))
+                    .ok_or(AppleRefusal::OutOfRange)
+            })
+            .collect::<AppleResult<_>>()?;
+        for (request, &ring) in requests.iter().zip(&rings) {
+            let position = self.drafter_held(request.seat);
+            match self.dflash_place(request.seat, position, position + block) {
+                Some(RingPlacement {
+                    physical,
+                    base,
+                    slide,
+                }) => {
+                    if let Some((shift, kept)) = slide {
+                        slides.push((ring, shift, kept));
+                    }
+                    physicals.push(physical);
+                    bases.push(base);
+                }
+                None => {
+                    if let Some(state) = self.dflash_slot_mut().as_mut() {
+                        state.held[request.seat] = None;
+                    }
+                    return Err(AppleRefusal::NotComputed(
+                        "the DFlash window cannot hold the block".to_owned(),
+                    ));
+                }
+            }
+        }
+        let rows = narrow(rows_total, "rows")?;
+        let hidden_u = narrow(d, "width")?;
+        let heads = narrow(shape.heads, "query heads")?;
+        let kv_heads = narrow(shape.kv_heads, "key-value heads")?;
+        let head_dim = narrow(shape.head_dim, "head width")?;
+        let query_rotary = RotaryShape::new(rows, heads, head_dim, head_dim, RotaryPairing::Split)?;
+        let key_rotary =
+            RotaryShape::new(rows, kv_heads, head_dim, head_dim, RotaryPairing::Split)?;
+        let mut positions: Vec<u32> = Vec::with_capacity(rows_total);
+        for request in requests {
+            let position = self.drafter_held(request.seat);
+            for offset in 0..block {
+                positions.push(narrow(
+                    self.drafter_rotary_position(request.seat, position + offset),
+                    "position",
+                )?);
+            }
+        }
+        let table = floats(&query_rotary.table(shape.rope_base, &positions)?);
+        let mut ids: Vec<u8> = Vec::with_capacity(rows_total * 4);
+        for request in requests {
+            ids.extend_from_slice(&request.anchor.to_le_bytes());
+            for _ in 1..block {
+                ids.extend_from_slice(&shape.mask_token.to_le_bytes());
+            }
+        }
+        let (gather, embedding) = self.drafter_embedding(arena, rows_total)?;
+        self.drafter_set_rows_mode(true);
+        let mut set = self.take_rings()?;
+        let ring_slots = set.len();
+        let stage_slot = ring_slots - 1;
+        let slot = |role: usize| ring_slots + role;
+        const IDS: usize = 0;
+        const TABLE: usize = 1;
+        const HIDDEN: usize = 2;
+        const SPARE: usize = 3;
+        const NORMED: usize = 4;
+        const COEF: usize = 5;
+        const CONV: usize = 6;
+        const QUERY: usize = 7;
+        const QUERY_NORMED: usize = 8;
+        const KEY: usize = 9;
+        const KEY_NORMED: usize = 10;
+        const VALUE: usize = 11;
+        const ATTENDED: usize = 12;
+        const PROJECTED: usize = 13;
+        const GATE: usize = 14;
+        const UP: usize = 15;
+        const ACTIVATED: usize = 16;
+        const HALF: usize = 17;
+        const COMPACT: usize = 18;
+        const LOGITS: usize = 19;
+        const TOKENS: usize = 20;
+        const SELECTED: usize = 21;
+        // The rows the picks read: every compact row of the head's logits, in order.
+        const PICKED_ROWS: usize = 22;
+        let built = (|| -> AppleResult<()> {
+            // the pass's own buffers are the priced list's (`crate::dspine::dflash_draft_buffer_bytes`)
+            let list = crate::dspine::dflash_draft_buffer_bytes(
+                &shape,
+                widths.vocabulary,
+                requests.len(),
+                want,
+            );
+            let last = list.len() - 1;
+            set.push(self.pass_upload(device, 1, 0, &ids)?);
+            set.push(self.pass_upload(device, 1, 1, &table)?);
+            for (index, bytes) in list.iter().enumerate().take(last).skip(2) {
+                set.push(self.pass_buffer(device, 1, index, *bytes)?);
+            }
+            let rows = (0..narrow(compact_rows, "proposal rows")?)
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            set.push(self.pass_upload(device, 1, last, &rows)?);
+            Ok(())
+        })();
+        #[cfg(test)]
+        if built.is_ok()
+            && let Some(state) = self.dflash_slot_mut().as_mut()
+        {
+            state.made[1] = set[ring_slots..]
+                .iter()
+                .map(|buffer| buffer.allocated_bytes() as u64)
+                .collect();
+        }
+        let outcome = built.and_then(|()| {
+            let this: &Self = self;
+            let state = this
+                .dflash_slot()
+                .as_ref()
+                .ok_or(AppleRefusal::OutOfRange)?;
+            let weights = &state.weights;
+            let kernels = this.drafter_kernels();
+            let epsilon = shape.epsilon;
+            let norm_rows = RmsNormShape::new(rows, hidden_u, epsilon)?;
+            let norm_query = RmsNormShape::new(rows * heads, head_dim, epsilon)?;
+            let norm_key = RmsNormShape::new(rows * kv_heads, head_dim, epsilon)?;
+            let residual = ElementwiseShape::new(narrow(d * rows_total, "residual")?)?;
+            let activation = ElementwiseShape::new(narrow(shape.hidden_dim * rows_total, "mlp")?)?;
+            let pick = PickShape::new(
+                narrow(compact_rows, "proposal rows")?,
+                narrow(widths.vocabulary, "vocabulary")?,
+                PickRecord::Token,
+            )?;
+            let convolutions = shape.has_convolutions();
+            let groups = narrow(d / shape.conv_group.max(1), "convolution groups")?;
+            let group_shift = shape.conv_group.trailing_zeros();
+            let stride = narrow(shape.conv_rows(), "convolution stride")?;
+            let conv_shape = (rows, hidden_u, stride);
+            let block_u = narrow(block, "block")?;
+            let radius = narrow(shape.radius, "radius")?;
+            let mut batch = device.batch(&mut set)?;
+            for &(ring_index, shift, kept) in &slides {
+                let row_bytes = kv * 2;
+                let bytes = kept * row_bytes;
+                if bytes == 0 || !bytes.is_multiple_of(4) {
+                    continue;
+                }
+                let seat_at = ring_index * window * row_bytes;
+                let source_at = seat_at + shift * row_bytes;
+                let words = narrow(bytes / 4, "slide")?;
+                for ring in (0..layers).flat_map(|layer| [layer, layers + layer]) {
+                    batch.encode(move |set| {
+                        let ([source], [stage]) = set.slots([ring], [stage_slot])?;
+                        kernels.copy_f32(
+                            words,
+                            MetalView::new(source, source_at, bytes)?,
+                            MetalViewMut::new(stage, 0, bytes)?,
+                        )
+                    })?;
+                    batch.encode(move |set| {
+                        let ([stage], [target]) = set.slots([stage_slot], [ring])?;
+                        kernels.copy_f32(
+                            words,
+                            MetalView::new(stage, 0, bytes)?,
+                            MetalViewMut::new(target, seat_at, bytes)?,
+                        )
+                    })?;
+                }
+            }
+            batch.encode(move |set| {
+                let ([tokens], [out]) = set.slots([slot(IDS)], [slot(HIDDEN)])?;
+                kernels.gather_rows_f32(gather, embedding, tokens, out)
+            })?;
+            let (mut hidden, mut spare) = (slot(HIDDEN), slot(SPARE));
+            for layer in 0..layers {
+                let pre_mixer = weights.vector(DFlashVector::PreMixerNorm, layer)?;
+                let pre_mlp = weights.vector(DFlashVector::PreMlpNorm, layer)?;
+                // A plain drafter (no convolutions) feeds each product the norm's rows and adds the
+                // product's rows to the residual.
+                let (mixer_in, mixer_out, mlp_in, mlp_out) = if convolutions {
+                    (CONV, CONV, CONV, CONV)
+                } else {
+                    (NORMED, PROJECTED, NORMED, PROJECTED)
+                };
+                let query_norm = weights.vector(DFlashVector::QueryNorm, layer)?;
+                let key_norm = weights.vector(DFlashVector::KeyNorm, layer)?;
+                // The mixer: norm, convolution, attention, convolution, residual.
+                batch.encode(move |set| {
+                    let ([input], [out]) = set.slots([hidden], [slot(NORMED)])?;
+                    kernels.rms_norm_f32(norm_rows, input, pre_mixer, out)
+                })?;
+                if convolutions {
+                    let conv_pre = weights.vector(DFlashVector::MixerPreConv, layer)?;
+                    let coefficients = weights.matrix(DFlashMatrix::MixerConv, layer)?;
+                    this.drafter_product_view(
+                        &mut batch,
+                        coefficients.view,
+                        BlockFormat::Q8Step,
+                        (coefficients.rows, coefficients.columns, 5),
+                        rows,
+                        slot(NORMED),
+                        slot(COEF),
+                        slot(HALF),
+                        true,
+                    )?;
+                    batch.encode(move |set| {
+                        let ([input, coefficients], [out]) =
+                            set.slots([slot(NORMED), slot(COEF)], [slot(CONV)])?;
+                        kernels.dflash_conv_f32(
+                            conv_shape,
+                            (groups, group_shift, 0, block_u),
+                            input,
+                            conv_pre,
+                            coefficients,
+                            out,
+                        )
+                    })?;
+                }
+                for (index, (kind, output)) in [
+                    (DFlashMatrix::Query, QUERY),
+                    (DFlashMatrix::Key, KEY),
+                    (DFlashMatrix::Value, VALUE),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let plane = weights.matrix(kind, layer)?;
+                    this.drafter_product_view(
+                        &mut batch,
+                        plane.view,
+                        BlockFormat::Q8Step,
+                        (plane.rows, plane.columns, 5),
+                        rows,
+                        slot(mixer_in),
+                        slot(output),
+                        slot(HALF),
+                        index == 0,
+                    )?;
+                }
+                batch.encode(move |set| {
+                    let ([input], [out]) = set.slots([slot(QUERY)], [slot(QUERY_NORMED)])?;
+                    kernels.rms_norm_f32(norm_query, input, query_norm, out)
+                })?;
+                batch.encode(move |set| {
+                    let ([input], [out]) = set.slots([slot(KEY)], [slot(KEY_NORMED)])?;
+                    kernels.rms_norm_f32(norm_key, input, key_norm, out)
+                })?;
+                for (values, rotary) in [(QUERY_NORMED, query_rotary), (KEY_NORMED, key_rotary)] {
+                    batch.encode(move |set| {
+                        let ([table], [values]) = set.slots([slot(TABLE)], [slot(values)])?;
+                        kernels.rotary_f32(rotary, values, table)
+                    })?;
+                }
+                for (index, ring_index) in rings.iter().enumerate() {
+                    let seat_at = ring_index * window * kv * 2;
+                    let counts = (
+                        block_u,
+                        narrow(kv, "key-value width")?,
+                        narrow(physicals[index], "physical row")?,
+                    );
+                    let (at, length) = (index * block * kv * 4, block * kv * 4);
+                    for (source, ring) in [(slot(KEY_NORMED), layer), (slot(VALUE), layers + layer)]
+                    {
+                        batch.encode(move |set| {
+                            let ([source], [ring]) = set.slots([source], [ring])?;
+                            kernels.dflash_append_f16(
+                                counts,
+                                MetalView::new(source, at, length)?,
+                                MetalViewMut::new(ring, seat_at, window * kv * 2)?,
+                            )
+                        })?;
+                    }
+                }
+                for (index, (request, ring_index)) in requests.iter().zip(&rings).enumerate() {
+                    let seat_at = ring_index * window * kv * 2;
+                    let first = narrow(this.drafter_held(request.seat), "position")?;
+                    let base = narrow(bases[index], "window base")?;
+                    let (at, length) = (index * block * qw * 4, block * qw * 4);
+                    batch.encode(move |set| {
+                        let ([query, keys, values], [out]) = set.slots(
+                            [slot(QUERY_NORMED), layer, layers + layer],
+                            [slot(ATTENDED)],
+                        )?;
+                        kernels.dflash_attention_f16(
+                            (heads, kv_heads, head_dim),
+                            (first, block_u, radius, base),
+                            MetalView::new(query, at, length)?,
+                            MetalView::new(keys, seat_at, window * kv * 2)?,
+                            MetalView::new(values, seat_at, window * kv * 2)?,
+                            MetalViewMut::new(out, at, length)?,
+                        )
+                    })?;
+                }
+                let output = weights.matrix(DFlashMatrix::Output, layer)?;
+                this.drafter_product_view(
+                    &mut batch,
+                    output.view,
+                    BlockFormat::Q8Step,
+                    (output.rows, output.columns, 5),
+                    rows,
+                    slot(ATTENDED),
+                    slot(PROJECTED),
+                    slot(HALF),
+                    true,
+                )?;
+                if convolutions {
+                    let conv_post = weights.vector(DFlashVector::MixerPostConv, layer)?;
+                    batch.encode(move |set| {
+                        let ([input, coefficients], [out]) =
+                            set.slots([slot(PROJECTED), slot(COEF)], [slot(CONV)])?;
+                        kernels.dflash_conv_f32(
+                            conv_shape,
+                            (groups, group_shift, 2 * groups, block_u),
+                            input,
+                            conv_post,
+                            coefficients,
+                            out,
+                        )
+                    })?;
+                }
+                batch.encode(move |set| {
+                    let ([left, right], [out]) = set.slots([hidden, slot(mixer_out)], [spare])?;
+                    kernels.residual_add_f32(residual, left, right, out)
+                })?;
+                std::mem::swap(&mut hidden, &mut spare);
+                // The MLP: norm, convolution, gated product, convolution, residual.
+                batch.encode(move |set| {
+                    let ([input], [out]) = set.slots([hidden], [slot(NORMED)])?;
+                    kernels.rms_norm_f32(norm_rows, input, pre_mlp, out)
+                })?;
+                if convolutions {
+                    let conv_pre = weights.vector(DFlashVector::MlpPreConv, layer)?;
+                    let coefficients = weights.matrix(DFlashMatrix::MlpConv, layer)?;
+                    this.drafter_product_view(
+                        &mut batch,
+                        coefficients.view,
+                        BlockFormat::Q8Step,
+                        (coefficients.rows, coefficients.columns, 5),
+                        rows,
+                        slot(NORMED),
+                        slot(COEF),
+                        slot(HALF),
+                        true,
+                    )?;
+                    batch.encode(move |set| {
+                        let ([input, coefficients], [out]) =
+                            set.slots([slot(NORMED), slot(COEF)], [slot(CONV)])?;
+                        kernels.dflash_conv_f32(
+                            conv_shape,
+                            (groups, group_shift, 0, block_u),
+                            input,
+                            conv_pre,
+                            coefficients,
+                            out,
+                        )
+                    })?;
+                }
+                for (index, (kind, output)) in [(DFlashMatrix::Gate, GATE), (DFlashMatrix::Up, UP)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let plane = weights.matrix(kind, layer)?;
+                    this.drafter_product_view(
+                        &mut batch,
+                        plane.view,
+                        BlockFormat::Q8Step,
+                        (plane.rows, plane.columns, 5),
+                        rows,
+                        slot(mlp_in),
+                        slot(output),
+                        slot(HALF),
+                        index == 0,
+                    )?;
+                }
+                batch.encode(move |set| {
+                    let ([gate, up], [out]) =
+                        set.slots([slot(GATE), slot(UP)], [slot(ACTIVATED)])?;
+                    kernels.gated_silu_f32(activation, gate, up, out)
+                })?;
+                let down = weights.matrix(DFlashMatrix::Down, layer)?;
+                this.drafter_product_view(
+                    &mut batch,
+                    down.view,
+                    BlockFormat::Q8Step,
+                    (down.rows, down.columns, 5),
+                    rows,
+                    slot(ACTIVATED),
+                    slot(PROJECTED),
+                    slot(HALF),
+                    true,
+                )?;
+                if convolutions {
+                    let conv_post = weights.vector(DFlashVector::MlpPostConv, layer)?;
+                    batch.encode(move |set| {
+                        let ([input, coefficients], [out]) =
+                            set.slots([slot(PROJECTED), slot(COEF)], [slot(CONV)])?;
+                        kernels.dflash_conv_f32(
+                            conv_shape,
+                            (groups, group_shift, 2 * groups, block_u),
+                            input,
+                            conv_post,
+                            coefficients,
+                            out,
+                        )
+                    })?;
+                }
+                batch.encode(move |set| {
+                    let ([left, right], [out]) = set.slots([hidden, slot(mlp_out)], [spare])?;
+                    kernels.residual_add_f32(residual, left, right, out)
+                })?;
+                std::mem::swap(&mut hidden, &mut spare);
+            }
+            let output_norm = weights.vector(DFlashVector::OutputNorm, 0)?;
+            batch.encode(move |set| {
+                let ([input], [out]) = set.slots([hidden], [slot(NORMED)])?;
+                kernels.rms_norm_f32(norm_rows, input, output_norm, out)
+            })?;
+            // The proposal rows of every block, together.
+            for index in 0..requests.len() {
+                let (from, to) = ((index * block + 1) * d * 4, index * want * d * 4);
+                let words = narrow(want * d, "proposal rows")?;
+                batch.encode(move |set| {
+                    let ([source], [target]) = set.slots([slot(NORMED)], [slot(COMPACT)])?;
+                    kernels.copy_f32(
+                        words,
+                        MetalView::new(source, from, want * d * 4)?,
+                        MetalViewMut::new(target, to, want * d * 4)?,
+                    )
+                })?;
+            }
+            this.drafter_head(
+                &mut batch,
+                arena,
+                narrow(compact_rows, "proposal rows")?,
+                slot(COMPACT),
+                slot(LOGITS),
+                slot(HALF),
+            )?;
+            if shape.selector.is_some() {
+                // The selector's hidden projection shares the head's half copy of the rows.
+                let projection = weights.matrix(DFlashMatrix::SelectorProjection, 0)?;
+                this.drafter_product_view(
+                    &mut batch,
+                    projection.view,
+                    BlockFormat::Q8Step,
+                    (projection.rows, projection.columns, 5),
+                    narrow(compact_rows, "proposal rows")?,
+                    slot(COMPACT),
+                    slot(SELECTED),
+                    slot(HALF),
+                    false,
+                )?;
+            }
+            // Each proposal is its row's greedy pick (`GreedyPickRepr::of_row`); a row of nothing
+            // but NaN names no token, and its draft ends there.
+            if shape.selector.is_none() {
+                batch.encode(move |set| {
+                    let ([logits, indices], [out]) =
+                        set.slots([slot(LOGITS), slot(PICKED_ROWS)], [slot(TOKENS)])?;
+                    kernels.pick_rows_f32(pick, logits, indices, out)
+                })?;
+            }
+            batch.finish()?;
+            if let Some(selector) = shape.selector {
+                // a selector drafter's proposals are its walk's: without the codebooks it has none (never the pick slot,
+                // which a selector pass does not write)
+                let (predecessor, successor) =
+                    weights.codebooks().ok_or(AppleRefusal::OutOfRange)?;
+                let logits = f32s(
+                    set[slot(LOGITS)].as_bytes(),
+                    compact_rows * widths.vocabulary,
+                );
+                let hidden = f32s(set[slot(SELECTED)].as_bytes(), compact_rows * selector.rank);
+                let (indices, values) = top_candidates(&logits, widths.vocabulary, compact_rows);
+                let anchors: Vec<u32> = requests.iter().map(|request| request.anchor).collect();
+                return Ok(walk_paths(
+                    &anchors,
+                    want,
+                    selector.rank,
+                    (&indices, &values),
+                    &hidden,
+                    (predecessor, successor),
+                ));
+            }
+            Ok(proposals_of(
+                set[slot(TOKENS)].as_bytes(),
+                want,
+                requests.len(),
+            ))
+        });
+        let own = set.split_off(ring_slots.min(set.len()));
+        self.keep_pass_buffers(1, own.into_iter());
+        self.return_rings(set);
+        if outcome.is_err() {
+            for request in requests {
+                if let Some(state) = self.dflash_slot_mut().as_mut() {
+                    state.held[request.seat] = None;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// **Lets the attached DFlash drafter's context follow a pass that just ran**, from the rows it
+    /// captured; a context that cannot (the pass was out of order, or a command failed) is
+    /// forgotten and the target is none the worse.
+    fn follow_dflash_runs(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[(usize, usize, usize, usize)],
+        captured: MetalBuffer,
+    ) {
+        if self.dflash_slot().is_none() {
+            return;
+        }
+        let follow: Vec<DflashRun> = runs
+            .iter()
+            .map(|&(seat, first, count, row)| DflashRun {
+                seat,
+                first,
+                count,
+                row,
+            })
+            .collect();
+        if self.dflash_follow(device, &follow, captured).is_err()
+            && let Some(state) = self.dflash_slot_mut().as_mut()
+        {
+            for run in runs {
+                if let Some(held) = state.held.get_mut(run.0) {
+                    *held = None;
+                }
+            }
+        }
+    }
+}
+
+impl DflashDrive for HybridEngine {}
+
+impl DrafterHost for HybridEngine {
+    fn dflash_slot(&self) -> &Option<Box<DflashState>> {
+        &self.dflash
+    }
+
+    fn dflash_slot_mut(&mut self) -> &mut Option<Box<DflashState>> {
+        &mut self.dflash
+    }
+
+    fn drafter_kernels(&self) -> &KernelSet {
+        &self.kernels
+    }
+
+    fn drafter_widths(&self) -> DrafterWidths {
+        DrafterWidths {
+            hidden: self.widths.hidden,
+            vocabulary: self.widths.vocabulary,
+        }
+    }
+
+    fn drafter_target_layers(&self) -> usize {
+        self.plan.layers.len()
+    }
+
+    fn drafter_seats(&self) -> usize {
+        self.pool.seats()
+    }
+
+    fn drafter_held(&self, seat: usize) -> usize {
+        self.pool.held(seat)
+    }
+
+    fn drafter_verify_pending(&self, seat: usize) -> bool {
+        self.pending.get(seat).is_some_and(Option::is_some)
+    }
+
+    fn drafter_ring_charge(&self, buffers: usize, bytes: usize) -> u64 {
+        self.ring_charge(buffers, bytes)
+    }
+
+    fn drafter_room_for_rings(&mut self, device: &MetalDevice, charge: u64) -> AppleResult<()> {
+        self.room_for_drafter_rings(device, charge)
+    }
+
+    fn drafter_hold_rings(&mut self, charge: u64) -> AppleResult<()> {
+        self.hold_drafter_rings(false, charge)
+    }
+
+    fn drafter_pool_mut(&mut self) -> &mut crate::seats::SeatPool {
+        &mut self.pool
+    }
+
+    fn drafter_rotary_position(&self, seat: usize, index: usize) -> usize {
+        self.rotary_position(seat, index)
+    }
+
+    fn drafter_set_rows_mode(&mut self, on: bool) {
+        self.rows_mode = on;
+    }
+
+    fn drafter_blocked(&self) -> Option<&'static str> {
+        // The pass captures one list of layers: the dump's, while it records.
+        self.dump.is_some().then_some(
+            "--diagnostics dump-features captures the DSpine target layers; a DFlash drafter \
+             is not attached beside it (write --drafter off)",
+        )
+    }
+
+    fn drafter_product_view<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        weights: MetalView<'s>,
+        format: BlockFormat,
+        shape: (u32, u32, u32),
+        tokens: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+        convert: bool,
+    ) -> AppleResult<()> {
+        self.encode_product_view(
+            batch, weights, format, shape, tokens, input, output, half, convert,
+        )
+    }
+
+    fn drafter_head<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        arena: &ArenaView<'s>,
+        rows: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+    ) -> AppleResult<()> {
+        self.encode_product(
+            batch,
+            (arena, crate::engine::LayerSource::Arena),
+            self.plan.head,
+            self.widths.vocabulary,
+            rows,
+            input,
+            output,
+            half,
+            true,
+        )
+    }
+
+    fn drafter_embedding<'a>(
+        &self,
+        arena: &ArenaView<'a>,
+        rows: usize,
+    ) -> AppleResult<(GatherShape, MetalView<'a>)> {
+        let gather = GatherShape::new(
+            format_of(self.plan.embedding_kind)?,
+            narrow(self.widths.vocabulary, "vocabulary")?,
+            narrow(self.widths.hidden, "width")?,
+            narrow(rows, "rows")?,
+        )?
+        .with_group_shift(self.embedding_group_shift)?;
+        let offset = self.weights_base
+            + usize::try_from(self.plan.embedding_offset).map_err(|_| AppleRefusal::OutOfRange)?;
+        let table = arena.view(offset, gather.table_bytes())?;
+        Ok((gather, table))
+    }
+}
+
+impl HybridEngine {
+    /// Takes the drafter away.
+    pub(crate) fn detach_dflash(&mut self) {
+        self.dflash = None;
+        self.capture = None;
+        self.release_drafter_rings(false);
+    }
+
+    /// **Notes what the target chose after each row of a pass** (greedy: the row's largest
+    /// logit), per seat, replacing the seat's last record, for every drafter that drafts ahead.
+    /// Only worth the scan beside other seats.
+    pub(super) fn note_selected(&mut self, runs: &[(usize, usize, usize)], answers: &PassAnswers) {
+        if self.pool.seats() < 2
+            || (self.dflash.is_none() && self.mtp.is_none() && self.dspine.is_none())
+        {
+            return;
+        }
+        let mut chosen: Vec<(usize, Vec<(usize, u32)>)> = Vec::with_capacity(runs.len());
+        let mut row = 0;
+        for &(seat, first, count) in runs {
+            let mut record = Vec::with_capacity(count);
+            // Each row's greedy token (`GreedyPickRepr::of_row`): its device pick where the row
+            // was flagged, else the rule over its logits; a row that held no number chose nothing.
+            for offset in 0..count {
+                let Some(token) = answers.token(row + offset) else {
+                    break;
+                };
+                record.push((first + offset, token));
+            }
+            chosen.push((seat, record));
+            row += count;
+        }
+        if let Some(state) = self.dflash.as_mut() {
+            for (seat, record) in &chosen {
+                if let Some(slot) = state.selected.get_mut(*seat) {
+                    slot.clone_from(record);
+                }
+            }
+        }
+        self.mtp_note_selected(&chosen);
+        self.dspine_note_selected(&chosen);
+    }
+
+    /// Tests: the rows the attached drafter's planned follows hold, not yet run (DSpine or DFlash).
+    #[cfg(test)]
+    pub(crate) fn drafter_planned_rows(&self) -> usize {
+        self.dspine_planned_rows() + self.dflash.as_ref().map_or(0, |state| state.pending.rows)
+    }
+
+    /// Tests: the ring of the DFlash pool `seat` holds, how many rings the pool has, and the
+    /// positions of `seat`'s context the drafter holds (`None` unknown).
+    #[cfg(test)]
+    pub(crate) fn dflash_ring_of(&self, seat: usize) -> (Option<usize>, usize, Option<usize>) {
+        self.dflash.as_ref().map_or((None, 0, None), |state| {
+            (state.ring_of(seat), state.rings(), state.held_at(seat))
+        })
+    }
+
+    /// Tests: every follow of the attached drafter (DSpine or DFlash) runs at once.
+    #[cfg(test)]
+    pub(crate) fn drafter_stash_off(&mut self, off: bool) {
+        self.dspine_stash_off(off);
+        if let Some(state) = self.dflash.as_mut() {
+            state.stash_off = off;
+        }
+    }
+
+    /// Tests: the prompt passes the drafter passed over (ABI 48).
+    #[cfg(test)]
+    pub(crate) fn drafter_passed_over(&self) -> u64 {
+        self.passed_over
+    }
+
+    /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48).
+    pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
+        self.prompt_end = prompt_end.map(|end| (seat, end));
+    }
+
+    /// **Whether the attached drafter may pass over a prompt pass** of `count` positions of `seat`
+    /// from `first`, for a prompt ending at `prompt_end` (ABI 48, as AMD's `passes_over`): the seat's
+    /// context stands at the pass's start, and nothing the pass would append is in the ring's window
+    /// once the prompt ends (`first + count + ring <= prompt_end`), so the window at the prompt's end
+    /// is the same whether it ran or not.
+    pub(super) fn drafter_passes_over(
+        &self,
+        seat: usize,
+        first: usize,
+        count: usize,
+        prompt_end: usize,
+    ) -> bool {
+        let (held, ring) = if let Some(state) = self.dspine.as_ref() {
+            (state.held_at(seat), state.ring_positions())
+        } else if let Some(state) = self.dflash.as_ref() {
+            (state.held.get(seat).copied().flatten(), state.ring)
+        } else {
+            return false;
+        };
+        held == Some(first)
+            && first
+                .checked_add(count)
+                .and_then(|end| end.checked_add(ring))
+                .is_some_and(|reach| reach <= prompt_end)
+    }
+
+    /// **A prompt pass the drafter passes over** (ABI 48): its ring bookkeeping moves as a follow
+    /// would move it (the ring taken, the window placed, `held` at the pass's end) and nothing is
+    /// captured or appended.
+    pub(super) fn drafter_pass_over(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+        first: usize,
+        count: usize,
+    ) {
+        if self.dspine.is_some() {
+            self.dspine_pass_over(device, seat, first, count);
+            return;
+        }
+        if self.dflash.is_none() {
+            return;
+        }
+        self.dflash_flush(device);
+        self.dflash_make_rings_for(device, &[seat]);
+        let seats = self.dflash.as_ref().map_or(0, |state| state.held.len());
+        let mut scratch = DflashPending::for_seats(seats);
+        scratch.reach(count);
+        let run = DflashRun {
+            seat,
+            first,
+            count,
+            row: 0,
+        };
+        // The plan takes the seat's ring; a seat it could not give one is not followed.
+        let planned = self.dflash_plan(&[run], 0, &mut scratch);
+        let ringless = self
+            .dflash
+            .as_ref()
+            .is_some_and(|state| state.ring_index(seat).is_none());
+        if (planned.is_err() || ringless)
+            && let Some(state) = self.dflash.as_mut()
+            && let Some(held) = state.held.get_mut(seat)
+        {
+            // A seat no ring holds is not followed, passed over or not.
+            *held = None;
+        }
+    }
+
+    /// **Lets the attached drafter's context follow a pass that just ran** (a DFlash or a DSpine
+    /// drafter's), from the rows it captured; a context that cannot (the pass was out of order, or
+    /// a command failed) is forgotten and the target is none the worse.
+    pub(super) fn follow_drafter(
+        &mut self,
+        device: &MetalDevice,
+        runs: &[(usize, usize, usize, usize)],
+    ) {
+        if let Some(at) = self.capture_stash.take() {
+            if self.dspine.is_some() {
+                self.follow_dspine_stashed(device, runs, at);
+            } else if self.dflash_slot().is_some() {
+                let follow: Vec<DflashRun> = runs
+                    .iter()
+                    .map(|&(seat, first, count, row)| DflashRun {
+                        seat,
+                        first,
+                        count,
+                        row,
+                    })
+                    .collect();
+                self.dflash_follow_stashed(device, &follow, at);
+            }
+            return;
+        }
+        let Some(captured) = self.capture.take() else {
+            return;
+        };
+        if self.dspine.is_some() {
+            self.follow_dspine(device, runs, captured);
+            return;
+        }
+        self.follow_dflash_runs(device, runs, captured);
+    }
+}
+
+/// **Each request's proposals from the picks' token words** (`want` a request, in request order):
+/// a request's tokens up to its first row whose logits held no number
+/// (`GreedyPickRepr::NONE_TOKEN`), which ends its draft; nothing past it is proposed.
+fn proposals_of(tokens: &[u8], want: usize, requests: usize) -> Vec<Vec<u32>> {
+    tokens
+        .as_chunks::<4>()
+        .0
+        .chunks(want.max(1))
+        .take(requests)
+        .map(|words| {
+            words
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .take_while(|token| {
+                    *token != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The first `count` floats of little-endian bytes.
+fn f32s(bytes: &[u8], count: usize) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(count)
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+/// **Each row's [`SELECTOR_TOP_K`] largest logits** and the vocabulary indices they name, largest
+/// first, the lower index first among equals; rows are scanned side by side.
+fn top_candidates(logits: &[f32], vocabulary: usize, rows: usize) -> (Vec<u32>, Vec<f32>) {
+    let mut indices = vec![0_u32; rows * SELECTOR_TOP_K];
+    let mut values = vec![0.0_f32; rows * SELECTOR_TOP_K];
+    std::thread::scope(|scope| {
+        for ((row, index_row), value_row) in logits
+            .chunks_exact(vocabulary)
+            .zip(indices.as_chunks_mut::<SELECTOR_TOP_K>().0.iter_mut())
+            .zip(values.as_chunks_mut::<SELECTOR_TOP_K>().0.iter_mut())
+        {
+            scope.spawn(move || {
+                let mut best: [(f32, u32); SELECTOR_TOP_K] =
+                    [(f32::NEG_INFINITY, 0); SELECTOR_TOP_K];
+                for (index, value) in row.iter().enumerate() {
+                    if *value > best[SELECTOR_TOP_K - 1].0 {
+                        let mut at = SELECTOR_TOP_K - 1;
+                        while at > 0 && *value > best[at - 1].0 {
+                            best[at] = best[at - 1];
+                            at -= 1;
+                        }
+                        best[at] = (*value, index as u32);
+                    }
+                }
+                for (k, (value, index)) in best.iter().enumerate() {
+                    value_row[k] = *value;
+                    index_row[k] = *index;
+                }
+            });
+        }
+    });
+    (indices, values)
+}
+
+/// **The selector's greedy walk** (the reference's `CandidateSelector.select` at temperature zero):
+/// from each anchor, at each proposal row the candidate whose logit plus
+/// `Σ_r pred[previous][r] · h[r] · succ[candidate][r]` (summed in `f32` in rank order) is largest,
+/// the first among equals, becomes the next token and the next row's predecessor. The codebooks
+/// are `BF16 [vocabulary, rank]` bytes.
+fn walk_paths(
+    anchors: &[u32],
+    want: usize,
+    rank: usize,
+    (indices, values): (&[u32], &[f32]),
+    hidden: &[f32],
+    (predecessor, successor): (&[u8], &[u8]),
+) -> Vec<Vec<u32>> {
+    let code = |table: &[u8], token: u32, r: usize| {
+        let at = 2 * (token as usize * rank + r);
+        f32::from_bits(u32::from(u16::from_le_bytes([table[at], table[at + 1]])) << 16)
+    };
+    let mut paths = Vec::with_capacity(anchors.len());
+    for (slot, anchor) in anchors.iter().enumerate() {
+        let mut previous = *anchor;
+        let mut path = Vec::with_capacity(want);
+        for proposal in 0..want {
+            let row = slot * want + proposal;
+            let h = &hidden[row * rank..(row + 1) * rank];
+            let weighted: Vec<f32> = (0..rank)
+                .map(|r| code(predecessor, previous, r) * h[r])
+                .collect();
+            let mut best: Option<(f32, u32)> = None;
+            for k in 0..SELECTOR_TOP_K {
+                let candidate = indices[row * SELECTOR_TOP_K + k];
+                let mut pairwise = 0.0_f32;
+                for (r, weight) in weighted.iter().enumerate() {
+                    pairwise += weight * code(successor, candidate, r);
+                }
+                let score = values[row * SELECTOR_TOP_K + k] + pairwise;
+                if best.is_none_or(|(top, _)| score > top) {
+                    best = Some((score, candidate));
+                }
+            }
+            if let Some((_, chosen)) = best {
+                path.push(chosen);
+                previous = chosen;
+            }
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    /// **A DFlash request's proposals end at its first row that names no token** (a row of
+    /// nothing but NaN picks `GreedyPickRepr::NONE_TOKEN`): nothing past it is proposed, no token
+    /// is made up for it, and the other requests keep their own whole drafts.
+    ///
+    /// **Mutation.** Propose token 0 (or skip over) a no-token row, or read past a request's
+    /// own `want` rows: this fails.
+    #[test]
+    fn a_dflash_draft_ends_at_its_first_row_that_names_no_token() {
+        let none = tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN;
+        let words: [u32; 12] = [5, 6, 7, 8, 9, none, 10, 11, none, 12, 13, 14];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        assert_eq!(
+            proposals_of(&bytes, 4, 3),
+            vec![vec![5, 6, 7, 8], vec![9], Vec::<u32>::new()],
+            "whole, cut after one row, cut at its first row"
+        );
+        assert_eq!(
+            proposals_of(&bytes, 3, 4),
+            vec![vec![5, 6, 7], vec![8, 9], vec![10, 11], vec![12, 13, 14]]
+        );
+        assert_eq!(
+            proposals_of(&bytes[..4 * 6], 6, 1),
+            vec![vec![5, 6, 7, 8, 9]]
+        );
+    }
+
+    /// **The candidates are each row's sixteen largest logits, largest first, the lower index first
+    /// among equals**, and the walk is the reference's greedy path: each row's choice conditions
+    /// the next row's predecessor, and the bilinear term can overrule the logits.
+    #[test]
+    fn the_selector_takes_the_top_sixteen_and_walks_the_greedy_path() {
+        let (vocabulary, rank, want) = (64_usize, 4_usize, 3_usize);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut uniform = || (next() % 2001) as f32 / 1000.0 - 1.0;
+        let logits: Vec<f32> = (0..want * vocabulary).map(|_| 4.0 * uniform()).collect();
+        let (indices, values) = top_candidates(&logits, vocabulary, want);
+        for row in 0..want {
+            let mut order: Vec<usize> = (0..vocabulary).collect();
+            order.sort_by(|a, b| {
+                logits[row * vocabulary + b]
+                    .total_cmp(&logits[row * vocabulary + a])
+                    .then(a.cmp(b))
+            });
+            for k in 0..SELECTOR_TOP_K {
+                assert_eq!(indices[row * SELECTOR_TOP_K + k] as usize, order[k]);
+                assert_eq!(
+                    values[row * SELECTOR_TOP_K + k],
+                    logits[row * vocabulary + order[k]]
+                );
+            }
+        }
+        let bf16 = |value: f32| (value.to_bits() >> 16) as u16;
+        let table = |uniform: &mut dyn FnMut() -> f32| -> Vec<u8> {
+            (0..vocabulary * rank)
+                .flat_map(|_| bf16(3.0 * uniform()).to_le_bytes())
+                .collect()
+        };
+        let predecessor = table(&mut uniform);
+        let successor = table(&mut uniform);
+        let hidden: Vec<f32> = (0..want * rank).map(|_| uniform()).collect();
+        let paths = walk_paths(
+            &[5],
+            want,
+            rank,
+            (&indices, &values),
+            &hidden,
+            (&predecessor, &successor),
+        );
+        let widen = |bits: &[u8], token: usize, r: usize| {
+            let at = 2 * (token * rank + r);
+            f64::from(f32::from_bits(
+                u32::from(u16::from_le_bytes([bits[at], bits[at + 1]])) << 16,
+            ))
+        };
+        let mut previous = 5_usize;
+        for (row, chosen) in paths[0].iter().enumerate() {
+            let score = |k: usize| {
+                let candidate = indices[row * SELECTOR_TOP_K + k] as usize;
+                f64::from(values[row * SELECTOR_TOP_K + k])
+                    + (0..rank)
+                        .map(|r| {
+                            widen(&predecessor, previous, r)
+                                * f64::from(hidden[row * rank + r])
+                                * widen(&successor, candidate, r)
+                        })
+                        .sum::<f64>()
+            };
+            let best = (0..SELECTOR_TOP_K)
+                .fold(0, |best, k| if score(k) > score(best) { k } else { best });
+            assert_eq!(*chosen, indices[row * SELECTOR_TOP_K + best]);
+            previous = *chosen as usize;
+        }
+    }
+}

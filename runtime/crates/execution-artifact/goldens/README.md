@@ -1,0 +1,30 @@
+# Execution-artifact goldens
+
+Byte-exact golden files that the codec tests in `tenta-execution-artifact` and the device fixture
+load at compile time with `include_bytes!`. Each golden was produced by an independent Python
+generator kept beside it, not by the codec under test:
+
+| Golden | Generator | Decision |
+| --- | --- | --- |
+| `golden-manifest-v1.bin` | `build_golden_manifest.py` | ADR-0017 (manifest v1, refused since v2) |
+| `golden-manifest-v2.bin` | `golden_manifest_v2.py`, `kat.py` | ADR-0035 (chunk-tree hash) |
+| `dense-7b.bin`, `dense-11b.bin`, `mixed-qwen38.bin` (+ `.json`) | `generate_goldens.py` | ADR-0016 resident metadata |
+| `amd-dense-native-v1.bin`, `amd-qwen38-mixed-v1.bin` | `profile-bodies.json` | ADR-0016 resident profiles |
+| `amd-qwen36-nvfp4-v1.bin` | `profile-bodies.json` (same packer, third row) | proposed ADR-0016 amendment, TF-P02-068 phase C item 3 |
+| `amd-qwen3-dense-v3.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` (which also re-checks the three bodies above) | ADR-0016 amendments of 2026-10-04, 2026-10-06 (version 2, the `Q8_0` row) and 2026-10-07 (version 3, the eighteen MLX affine rows), TF-P02-079 |
+| `qwen35-hybrid-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-10-06 (the small Qwen3.5 hybrids), TF-P02-077 |
+| `amd-llama-bidirectional-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-10-07 (PM decision D, the Llama bidirectional encoders), TF-P02-079 |
+| `amd-gemma-embedding2-v3.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-10-07, version 3 as implemented 2026-10-15 (the `Q8_0` row, the three K-quant rows and the four MLX affine rows at group 64), TF-P02-089; versions 1 and 2 are withdrawn |
+| `whisper-encoder-decoder-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-10-27 (Whisper speech recognition, one `fp16` row-major row), TF-P02-118 |
+| `whisper-speech-v3.bin` | `profile-bodies.json` (`whisper_speech_v3`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 3's speech block for base's geometry, weight form 0 and three vocabulary entries |
+| `piper-vits-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-11-01 (Piper voices, one `F32` row) |
+| `piper-voice-v4.bin` | `profile-bodies.json` (`piper_voice_v4`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 4's voice block for a fixture voice of three phonemes and two convolutions |
+| `qwen3vl-vision-tower-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-11-01 (the Qwen3-VL vision tower, one `BF16` row-major row), ADR-0065 |
+| `qwen-vision-v5.bin` | `profile-bodies.json` (`qwen_vision_v5`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 5's vision block for the Qwen 3.8 mmproj's geometry |
+| `routed-experts-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-11-05 (the routed-experts decoders, kind 11, schedule class 4: the mixed profile's `Q4_K` and `Q6_K` rows), ADR-0066 |
+| `olmoe-routed-v6.bin` | `profile-bodies.json` (`routed_moe_v6`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 6's routed block for OLMoE-1B-7B |
+| `qwen4-exp-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-11-12 (Qwen3.8-Flash-Next, kind 14, schedule class 5: BF16 as stored, the expert unit and ggml `MXFP4` re-laid into `mxfp4-unit-r16`), ADR-0068 |
+| `qwen4-exp-stream-v8.bin` | `profile-bodies.json` (`qwen4_exp_stream_v8`), packed by `pack_profile_bodies.py` | the same amendment: the fixed part of metadata version 8's stream block (router, stream shape, unit layout, the n-gram table's constants derived by the packer) |
+
+They live here, not under `evidence/**/raw/`, because raw captures are not versioned and a fresh
+clone must build its own tests.

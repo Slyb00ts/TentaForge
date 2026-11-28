@@ -1,0 +1,17 @@
+# Four machines of eight cards (the owner's question, ADR-0049 section 6.3), every pair of machines
+# on a network link, passes faster up to eight (an example's figures, not a measurement): four
+# replicas, each a tensor group of eight inside its machine, and no pipeline.
+machine 0 cards=8 target=gfx1201 memory=32GiB links=peer
+machine 1 cards=8 target=gfx1201 memory=32GiB links=peer
+machine 2 cards=8 target=gfx1201 memory=32GiB links=peer
+machine 3 cards=8 target=gfx1201 memory=32GiB links=peer
+network 0-1
+network 0-2
+network 0-3
+network 1-2
+network 1-3
+network 2-3
+pass degree=1 us=40
+pass degree=2 us=25
+pass degree=4 us=15
+pass degree=8 us=10

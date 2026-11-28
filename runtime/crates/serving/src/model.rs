@@ -1,0 +1,2500 @@
+// ======================================================================// File: model.rs
+// Description: Admission of a frozen model file — steps 1 to 3 of chapter 38.1 on the file side —
+//              and the tokenizer that admission pins, both owned by the serving core.
+// Example: AdmittedModel::admit(&mut original, Path::new("bielik-11b-Q4_K_M.gguf"));
+// ======================================================================
+//! **Opening a model file is admission, so it happens here and nowhere else.**
+//!
+//! Until this module existed, `runtime/tools/tenta` opened the GGUF itself: it depended on
+//! `tenta-model-formats` directly, decided the frozen profile from a file length written in two
+//! places, and read tensors through its own bounded reader. That is steps 1 to 3 of
+//! `ARCH-REQUEST-FLOW` — identify the artefact, check it against the frozen contract, pin the
+//! versions the request will be answered under — performed outside the one entry `ADR-0004` gives
+//! the measured path. The gate said so: `E139` fired on
+//! `runtime/tools/tenta/Cargo.toml` the moment `tenta-model-formats` became reachable from this
+//! crate, and the lead's ruling of 2026-08-21 chose the direction — the binary reaches the format
+//! crate **through** the core.
+//!
+//! So the core owns it. [`AdmittedModel::admit`] is the only door in this tree through which a
+//! model file is opened for serving, and what comes back is not a file handle: it is an admitted
+//! model, with its profile identified, its rotary base read from the file rather than assumed, and
+//! its tokenizer already built. A caller that wants bytes asks [`AdmittedModel::tensor`] and gets a
+//! reader whose every read is bounded by `tenta-model-formats`' own limit.
+//!
+//! ## What this module deliberately does not re-export
+//!
+//! `FrozenGguf`, `GgufDocument`, `GgufLimits` and `TensorPayload` stay behind this boundary. Handing
+//! them out would close `E139` on paper and change nothing: the binary would still be the thing that
+//! opens files, one call further down. What crosses the boundary is the *vocabulary of an admitted
+//! value* — the profile, a tensor descriptor and its quantization — because a caller that receives
+//! an admitted tensor has to be able to say what shape it is.
+
+use crate::config::{ConfigKey, ServingConfiguration};
+use crate::error::{ServingRefusal, ServingResult};
+use crate::ports::{PromptEncoder, PromptText};
+use std::path::Path;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_execution_artifact::{ProfileDescriptor, ResidentProfileKind, lookup_resident_profile};
+use tenta_model_formats::{
+    FrozenGguf, FrozenModelProfile, GgufLimits, MAX_PAYLOAD_READ_BYTES, TensorPayload,
+};
+use tenta_request_runtime::intake::PinnedVersions;
+use tenta_security::CanonicalWriter;
+use tenta_tokenizer::{
+    AddedTokens, DecodeOptions, LeadingSpace, SpecialTokenRendering, Tokenizer,
+    TokenizerConstruction, TokenizerConstructionOutcome, TokenizerConstructionPurpose,
+    TokenizerReady, VocabularyLimits,
+};
+
+use crate::error::ServingRefusalView;
+pub use tenta_model_formats::{QuantizationType, TensorDescriptor};
+pub use tenta_tokenizer::TokenizerAlgorithm;
+
+/// Every frozen profile this deployment admits, in the order [`AdmittedModel::admit`] tries them.
+///
+/// The list is the profiles' own [`FrozenModelProfile::file_len`], not a length written again here.
+/// `runtime/tools/tenta` used to carry two of these numbers in `session.rs` and a third in
+/// `main.rs::is_qwen`, and a length that disagreed with the profile enumeration would have admitted
+/// a file as the wrong model — the exact class of defect an exact frozen contract exists to stop.
+const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
+    FrozenModelProfile::BielikQ4Km,
+    FrozenModelProfile::Bielik7BQ4Km,
+    FrozenModelProfile::Qwen36Nvfp4,
+    FrozenModelProfile::Qwen3827BQ4Km,
+    // Qwen 3.8 27B converted exactly from AMD's Quark W4A4 MXFP4 export (TF-P02-095).
+    FrozenModelProfile::Qwen3827BMxfp4,
+    // Qwen 3.8 27B converted from unsloth's compressed-tensors NVFP4 export (TF-P02-139).
+    FrozenModelProfile::Qwen3827BNvfp4,
+    // The two dense `qwen3` encoder identities (TF-P02-079): admitted by the same exact identity,
+    // tokenizer and version pins as every other profile. Admission proves the file; it does not
+    // give the model a resident layout, which `resident_profile` refuses until one is decided.
+    FrozenModelProfile::JinaV5SmallQ5Km,
+    FrozenModelProfile::Qwen3Reranker06BQ5Km,
+    // The same two models converted from their pinned BF16 safetensors releases to `Q8_0`
+    // (TF-P02-079 slice 4, PM decisions 1 and 2): exact identities like the rest, each carrying the
+    // recorded lineage of its weights (`FrozenModelProfile::lineage`).
+    FrozenModelProfile::JinaV5SmallRetrievalQ8,
+    FrozenModelProfile::Qwen3Reranker06BQ8,
+    FrozenModelProfile::JinaV5SmallTextMatchingQ8,
+    FrozenModelProfile::JinaRerankerV3Q8,
+    FrozenModelProfile::JinaRerankerV3MlxQ8,
+    FrozenModelProfile::Qwen3Reranker4BQ8,
+    // NVIDIA's Llama bidirectional encoders converted to `Q8_0` (TF-P02-079, PM decision C).
+    FrozenModelProfile::NemotronEmbed1bQ8,
+    FrozenModelProfile::NemotronRerank1bQ8,
+    // Jina v5 small retrieval converted exactly from its pinned MLX repository, at 4 and 8 bits
+    // (ADR-0016 amendment of 2026-10-07, MLX serving): MLX's own affine bytes, no lossy step.
+    FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit,
+    FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit,
+    // The small Qwen3.5 hybrids (ADR-0016 amendment of 2026-10-06, TF-P02-077), resident under
+    // `qwen35-hybrid`.
+    FrozenModelProfile::Qwen35_08BQ4Km,
+    FrozenModelProfile::Qwen35_4BQ4Km,
+    // Qwen 3.8 27B in the stock `Q4_K_M` mix with its multi-token-prediction block (the Apple
+    // backend's 27B), resident under `qwen35-hybrid`.
+    FrozenModelProfile::Qwen3827BStockQ4Km,
+    FrozenModelProfile::EmbeddingGemma2Q8,
+    FrozenModelProfile::EmbeddingGemma2UdQ4KXl,
+    FrozenModelProfile::EmbeddingGemma2UdQ5KXl,
+    FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple,
+    FrozenModelProfile::EmbeddingGemma2Bf16Q8,
+    FrozenModelProfile::EmbeddingGemma2SafetensorsQ8,
+    FrozenModelProfile::EmbeddingGemma2Mlx4Bit,
+    FrozenModelProfile::EmbeddingGemma2Mlx5Bit,
+    FrozenModelProfile::EmbeddingGemma2Mlx6Bit,
+    FrozenModelProfile::EmbeddingGemma2Mlx8Bit,
+    // OLMoE-1B-7B (ADR-0066): admitted by exact identity, tokenizer and version pins; its resident
+    // profile is routed-experts (kind 11), loaded only where the backend declares that engine.
+    FrozenModelProfile::Olmoe1b7bQ4Km,
+];
+
+/// The first original admission phase that refused; it carries no financial authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelAdmissionCause {
+    Identification,
+    FrozenFile,
+    Tokenizer,
+    TokenizerVersion,
+    ModelVersion,
+    Context,
+    Reentry,
+    Panic,
+}
+
+/// Original completed predecessors and first causes of one admission and context query.
+pub struct ModelAdmissionBody {
+    identification_entered: bool,
+    identification_returned: bool,
+    metadata: Option<std::fs::Metadata>,
+    metadata_refusal: Option<std::io::Error>,
+    identified_profile: Option<FrozenModelProfile>,
+    admission_entered: bool,
+    admission_returned: bool,
+    file_entered: bool,
+    file_returned: bool,
+    file_path: Option<std::path::PathBuf>,
+    file_construction: Option<tenta_model_formats::FrozenGgufConstruction>,
+    file_outcome: Option<tenta_model_formats::FrozenOutcome>,
+    tokenizer_entered: bool,
+    tokenizer_returned: bool,
+    tokenizer_construction: Option<TokenizerConstruction<FrozenGguf>>,
+    tokenizer_reply: Option<TokenizerConstructionOutcome<FrozenGguf>>,
+    tokenizer_eos: Option<u32>,
+    tokenizer_version_entered: bool,
+    tokenizer_version_returned: bool,
+    tokenizer_version: Option<ContentHash>,
+    model_version_entered: bool,
+    model_version_returned: bool,
+    model_version: Option<ContentHash>,
+    pending_model: Option<AdmittedModel>,
+    share_entered: bool,
+    share_returned: bool,
+    model: Option<std::rc::Rc<AdmittedModel>>,
+    context_entered: bool,
+    context_returned: bool,
+    declared_context: Option<u32>,
+    first_refusal: Option<ServingRefusal>,
+    first_cause: Option<ModelAdmissionCause>,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl ModelAdmissionBody {
+    #[must_use]
+    pub const fn prepare() -> Self {
+        Self {
+            identification_entered: false,
+            identification_returned: false,
+            metadata: None,
+            metadata_refusal: None,
+            identified_profile: None,
+            admission_entered: false,
+            admission_returned: false,
+            file_entered: false,
+            file_returned: false,
+            file_path: None,
+            file_construction: None,
+            file_outcome: None,
+            tokenizer_entered: false,
+            tokenizer_returned: false,
+            tokenizer_construction: None,
+            tokenizer_reply: None,
+            tokenizer_eos: None,
+            tokenizer_version_entered: false,
+            tokenizer_version_returned: false,
+            tokenizer_version: None,
+            model_version_entered: false,
+            model_version_returned: false,
+            model_version: None,
+            pending_model: None,
+            share_entered: false,
+            share_returned: false,
+            model: None,
+            context_entered: false,
+            context_returned: false,
+            declared_context: None,
+            first_refusal: None,
+            first_cause: None,
+            panic: None,
+        }
+    }
+
+    fn refuse(&mut self, cause: ModelAdmissionCause) {
+        if self.first_cause.is_none() {
+            self.first_cause = Some(cause);
+        }
+    }
+
+    fn retain_refusal(&mut self, cause: ModelAdmissionCause, refusal: ServingRefusal) {
+        if self.first_refusal.is_none() {
+            self.first_refusal = Some(refusal);
+        }
+        self.refuse(cause);
+    }
+
+    #[must_use]
+    pub fn model(&self) -> Option<&std::rc::Rc<AdmittedModel>> {
+        self.model.as_ref()
+    }
+
+    #[must_use]
+    pub const fn identified_profile(&self) -> Option<FrozenModelProfile> {
+        self.identified_profile
+    }
+
+    #[must_use]
+    pub const fn declared_context(&self) -> Option<u32> {
+        self.declared_context
+    }
+
+    #[must_use]
+    pub fn refusal(&self) -> Option<ServingRefusalView<'_>> {
+        self.first_refusal
+            .as_ref()
+            .map(ServingRefusalView::Serving)
+            .or_else(|| {
+                self.tokenizer_construction
+                    .as_ref()
+                    .and_then(TokenizerConstruction::refusal)
+                    .or_else(|| match self.tokenizer_reply.as_ref() {
+                        Some(TokenizerConstructionOutcome::Interrupted(original)) => {
+                            original.refusal()
+                        }
+                        _ => None,
+                    })
+                    .map(ServingRefusalView::Tokenizer)
+            })
+    }
+
+    #[must_use]
+    pub const fn first_cause(&self) -> Option<ModelAdmissionCause> {
+        self.first_cause
+    }
+
+    #[must_use]
+    pub fn metadata_refusal(&self) -> Option<&std::io::Error> {
+        self.metadata_refusal.as_ref()
+    }
+
+    #[must_use]
+    pub fn frozen_refusal(&self) -> Option<tenta_model_formats::FrozenRefusalView<'_>> {
+        if let Some(outcome) = self.file_outcome.as_ref() {
+            outcome.refusal()
+        } else {
+            self.file_construction
+                .as_ref()
+                .and_then(|original| original.refusal())
+        }
+    }
+
+    #[must_use]
+    pub fn panic_payload(&self) -> Option<tenta_model_formats::RetainedPanicView<'_>> {
+        self.panic
+            .as_deref()
+            .map(tenta_model_formats::RetainedPanicView::new)
+            .or_else(|| match self.frozen_refusal() {
+                Some(tenta_model_formats::FrozenRefusalView::Panic(payload))
+                | Some(tenta_model_formats::FrozenRefusalView::Read(
+                    tenta_model_formats::GgufRefusalView::Panic(payload),
+                )) => Some(payload),
+                _ => None,
+            })
+    }
+}
+
+/// A model file admitted against the frozen contract, with the tokenizer that admission pinned.
+///
+/// Not `Clone`: an admitted model is one reading of one file, and a second copy would be a second
+/// thing that could disagree with the first about what was admitted.
+#[cfg(all(test, feature = "fixture"))]
+enum AdmittedModelSource {
+    SourceAdmitted(TokenizerReady<FrozenGguf>),
+    FieldwiseFixture(TokenizerConstruction<FrozenGguf>),
+}
+
+pub struct AdmittedModel {
+    profile: FrozenModelProfile,
+    #[cfg(not(all(test, feature = "fixture")))]
+    tokenized_source: TokenizerReady<FrozenGguf>,
+    #[cfg(all(test, feature = "fixture"))]
+    tokenized_source: AdmittedModelSource,
+    tokenizer_version: ContentHash,
+    model_version: ContentHash,
+    eos_token: u32,
+}
+
+impl std::fmt::Debug for AdmittedModel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdmittedModel")
+            .field("profile", &self.profile)
+            .field("tokenizer_version", &self.tokenizer_version)
+            .field("model_version", &self.model_version)
+            .field("eos_token", &self.eos_token)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The sampling defaults a model file declares under `general.sampling.*` (the keys llama.cpp
+/// writes). Every field is the file's own number; nothing here is a default of this build.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeclaredSampling {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+    pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
+}
+
+impl DeclaredSampling {
+    /// Whether the file declared none of them.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl AdmittedModel {
+    /// The sampling defaults the file declares.
+    #[must_use]
+    pub fn declared_sampling(&self) -> DeclaredSampling {
+        use tenta_model_formats::MetadataValue;
+        let float = |key: &str| {
+            self.source().metadata(key).and_then(|value| match value {
+                MetadataValue::Unsigned(number) => Some(*number as f64),
+                other => other.as_f64(),
+            })
+        };
+        DeclaredSampling {
+            temperature: float("general.sampling.temp"),
+            top_p: float("general.sampling.top_p"),
+            top_k: match self.source().metadata("general.sampling.top_k") {
+                Some(MetadataValue::Unsigned(count)) => Some(*count),
+                Some(MetadataValue::Signed(count)) => u64::try_from(*count).ok(),
+                _ => None,
+            },
+            min_p: float("general.sampling.min_p"),
+            repeat_penalty: float("general.sampling.repeat_penalty"),
+        }
+    }
+
+    /// The end-of-generation tokens the file declares **besides** its end-of-sequence token:
+    /// `tokenizer.ggml.eot_token_id` and `tokenizer.ggml.eom_token_id`, when present and inside the
+    /// vocabulary. The end-of-sequence token ends a run on its own.
+    #[must_use]
+    pub fn declared_stop_tokens(&self) -> Vec<u32> {
+        use tenta_model_formats::MetadataValue;
+        let mut tokens = Vec::new();
+        for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+            if let Some(MetadataValue::Unsigned(id)) = self.source().metadata(key)
+                && let Ok(id) = u32::try_from(*id)
+                && id != self.eos_token
+                && !tokens.contains(&id)
+                && self.token_spelling(id).is_ok()
+            {
+                tokens.push(id);
+            }
+        }
+        tokens
+    }
+
+    /// The end-of-sequence token's identifier, for the startup line that names what ends a run.
+    #[must_use]
+    pub const fn end_of_sequence_token(&self) -> u32 {
+        self.eos_token
+    }
+
+    pub(crate) const fn source(&self) -> &FrozenGguf {
+        #[cfg(not(all(test, feature = "fixture")))]
+        {
+            self.tokenized_source.source()
+        }
+        #[cfg(all(test, feature = "fixture"))]
+        {
+            match &self.tokenized_source {
+                AdmittedModelSource::SourceAdmitted(original) => original.source(),
+                AdmittedModelSource::FieldwiseFixture(original) => original.source(),
+            }
+        }
+    }
+
+    /// Admits the file at `path`: identifies its frozen profile, opens it against that profile's
+    /// exact contract, and builds the tokenizer the same file declares.
+    ///
+    /// The profile is identified by length and then **proved** by `FrozenGguf::open`, which checks
+    /// the file's own identity against the profile's contract. Length alone would be a guess; length
+    /// as a lookup into a closed list, followed by an exact check, is admission.
+    ///
+    /// The tokenizer is opened here rather than lazily because step 3 pins the processor version,
+    /// and a version pinned from something not yet read is a pin over nothing.
+    pub fn admit(body: &mut ModelAdmissionBody, path: &Path) -> bool {
+        Self::admit_with(body, path, None)
+    }
+
+    /// Admits once into the original body while lending its original directory callback.
+    pub(crate) fn admit_with(
+        body: &mut ModelAdmissionBody,
+        path: &Path,
+        mut directory: Option<&mut tenta_model_formats::OriginalFrozenDirectoryTarget<'_>>,
+    ) -> bool {
+        if body.first_cause.is_some() {
+            return false;
+        }
+        if body.admission_entered {
+            body.refuse(ModelAdmissionCause::Reentry);
+            return false;
+        }
+        body.admission_entered = true;
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if body.identified_profile.is_none() && !Self::identify(body, path) {
+                return false;
+            }
+            let Some(profile) = body.identified_profile else {
+                body.refuse(ModelAdmissionCause::Reentry);
+                return false;
+            };
+            body.file_entered = true;
+            body.file_path = Some(path.to_path_buf());
+            let Some(owned_path) = body.file_path.take() else {
+                body.refuse(ModelAdmissionCause::Reentry);
+                return false;
+            };
+            body.file_construction = Some(tenta_model_formats::FrozenGgufConstruction::holding(
+                owned_path,
+                profile,
+                GgufLimits::default(),
+            ));
+            let Some(source) = body.file_construction.as_mut() else {
+                body.refuse(ModelAdmissionCause::Reentry);
+                return false;
+            };
+            let reply = FrozenGguf::open(source, directory.as_deref_mut());
+            if reply.is_ok() {
+                let Some(source) = body.file_construction.take() else {
+                    body.refuse(ModelAdmissionCause::Reentry);
+                    return false;
+                };
+                body.file_outcome = Some(source.into_ready());
+            }
+            body.file_returned = true;
+            let Some(tenta_model_formats::FrozenOutcome::Ready(file)) = body.file_outcome.as_ref()
+            else {
+                body.refuse(ModelAdmissionCause::FrozenFile);
+                let reason = body.frozen_refusal().map_or_else(
+                    || "the original frozen file reply is absent".to_owned(),
+                    |cause| cause.to_string(),
+                );
+                body.first_refusal = Some(ServingRefusal::ModelAdmissionRefused {
+                    subject: "frozen model file",
+                    reason,
+                });
+                return false;
+            };
+            if file.profile() != profile {
+                body.refuse(ModelAdmissionCause::FrozenFile);
+                return false;
+            }
+            let file = match body.file_outcome.take() {
+                Some(tenta_model_formats::FrozenOutcome::Ready(file)) => file,
+                reply => {
+                    body.file_outcome = reply;
+                    body.refuse(ModelAdmissionCause::Reentry);
+                    return false;
+                }
+            };
+            body.tokenizer_construction = Some(TokenizerConstruction::prepare(
+                file,
+                profile,
+                TokenizerConstructionPurpose::Tokenizer {
+                    vocabulary_limits: VocabularyLimits::default(),
+                },
+            ));
+            body.tokenizer_entered = true;
+            let Some(original) = body.tokenizer_construction.as_mut() else {
+                body.refuse(ModelAdmissionCause::Reentry);
+                return false;
+            };
+            if !Tokenizer::from_admitted_document(original) {
+                body.tokenizer_returned = true;
+                body.refuse(ModelAdmissionCause::Tokenizer);
+                return false;
+            }
+            let Some(tokenizer) = body
+                .tokenizer_construction
+                .as_ref()
+                .and_then(|original| original.tokenizer())
+            else {
+                body.retain_refusal(
+                    ModelAdmissionCause::Tokenizer,
+                    ServingRefusal::ModelAdmissionRefused {
+                        subject: "completed tokenizer",
+                        reason: "the original completed tokenizer is absent".to_owned(),
+                    },
+                );
+                body.tokenizer_returned = true;
+                return false;
+            };
+            body.tokenizer_eos = Some(tokenizer.end_of_sequence());
+            let Some(original) = body.tokenizer_construction.take() else {
+                body.refuse(ModelAdmissionCause::Reentry);
+                return false;
+            };
+            body.tokenizer_reply = Some(original.into_ready());
+            body.tokenizer_returned = true;
+            if !matches!(
+                body.tokenizer_reply,
+                Some(TokenizerConstructionOutcome::TokenizerReady(_))
+            ) {
+                body.refuse(ModelAdmissionCause::Tokenizer);
+                return false;
+            }
+            body.tokenizer_version_entered = true;
+            match version_of(TOKENIZER_VERSION_DOMAIN, profile) {
+                Ok(version) => {
+                    body.tokenizer_version = Some(version);
+                    body.tokenizer_version_returned = true;
+                }
+                Err(refusal) => {
+                    body.retain_refusal(ModelAdmissionCause::TokenizerVersion, refusal);
+                    body.tokenizer_version_returned = true;
+                    return false;
+                }
+            }
+            body.model_version_entered = true;
+            match version_of(MODEL_VERSION_DOMAIN, profile) {
+                Ok(version) => {
+                    body.model_version = Some(version);
+                    body.model_version_returned = true;
+                }
+                Err(refusal) => {
+                    body.retain_refusal(ModelAdmissionCause::ModelVersion, refusal);
+                    body.model_version_returned = true;
+                    return false;
+                }
+            }
+            let parts = (
+                body.tokenizer_reply.take(),
+                body.tokenizer_version.take(),
+                body.model_version.take(),
+                body.tokenizer_eos.take(),
+            );
+            match parts {
+                (
+                    Some(TokenizerConstructionOutcome::TokenizerReady(tokenized_source)),
+                    Some(tokenizer_version),
+                    Some(model_version),
+                    Some(eos_token),
+                ) => {
+                    body.pending_model = Some(Self {
+                        profile,
+                        #[cfg(not(all(test, feature = "fixture")))]
+                        tokenized_source,
+                        #[cfg(all(test, feature = "fixture"))]
+                        tokenized_source: AdmittedModelSource::SourceAdmitted(tokenized_source),
+                        tokenizer_version,
+                        model_version,
+                        eos_token,
+                    });
+                }
+                (tokenizer, tokenizer_version, model_version, tokenizer_eos) => {
+                    body.tokenizer_reply = tokenizer;
+                    body.tokenizer_version = tokenizer_version;
+                    body.model_version = model_version;
+                    body.tokenizer_eos = tokenizer_eos;
+                    body.refuse(ModelAdmissionCause::Reentry);
+                    return false;
+                }
+            }
+            let Some(model) = body.pending_model.take() else {
+                body.refuse(ModelAdmissionCause::Reentry);
+                return false;
+            };
+            body.share_entered = true;
+            body.model = Some(std::rc::Rc::new(model));
+            body.share_returned = true;
+            true
+        }));
+        match reply {
+            Ok(completed) => {
+                body.admission_returned = true;
+                completed
+            }
+            Err(payload) => {
+                body.panic = Some(payload);
+                body.admission_returned = true;
+                body.refuse(ModelAdmissionCause::Panic);
+                false
+            }
+        }
+    }
+
+    /// The frozen profile this file was admitted as.
+    #[must_use]
+    pub const fn profile(&self) -> FrozenModelProfile {
+        self.profile
+    }
+
+    /// **The admitted profiles a file of `length` bytes can be**: identification's first half,
+    /// without a body, for a start-up decision that precedes admission (the default precision,
+    /// TF-P02-095 S21). It proves nothing about the file; admission still checks it against the
+    /// profile it turns out to be.
+    #[must_use]
+    pub fn profiles_of_length(length: u64) -> Vec<FrozenModelProfile> {
+        ADMITTED_PROFILES
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.file_len() == length)
+            .collect()
+    }
+
+    /// Identifies a file's frozen profile without opening it.
+    ///
+    /// The first half of step 1 — *which artefact is this* — separated out because a caller
+    /// sometimes has to route on the answer before it can pay for the rest of admission. It is not
+    /// a substitute for [`Self::admit`]: identification is by length, and only `FrozenGguf::open`
+    /// checks the file's own identity against the profile's contract. A caller that acts on this
+    /// answer without admitting the file has identified nothing.
+    pub fn identify(body: &mut ModelAdmissionBody, path: &Path) -> bool {
+        if body.first_cause.is_some() {
+            return false;
+        }
+        if body.identification_entered {
+            body.refuse(ModelAdmissionCause::Reentry);
+            return false;
+        }
+        body.identification_entered = true;
+        match std::fs::metadata(path) {
+            Ok(metadata) => body.metadata = Some(metadata),
+            Err(error) => {
+                body.metadata_refusal = Some(error);
+                body.identification_returned = true;
+                body.refuse(ModelAdmissionCause::Identification);
+                let reason = body.metadata_refusal.as_ref().map_or_else(
+                    || "the original metadata reply is absent".to_owned(),
+                    ToString::to_string,
+                );
+                body.first_refusal = Some(ServingRefusal::ModelAdmissionRefused {
+                    subject: "model file metadata",
+                    reason,
+                });
+                return false;
+            }
+        }
+        body.identification_returned = true;
+        let Some(metadata) = body.metadata.as_ref() else {
+            body.refuse(ModelAdmissionCause::Reentry);
+            return false;
+        };
+        let length = metadata.len();
+        let mut candidates = ADMITTED_PROFILES
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.file_len() == length);
+        let first = candidates.next();
+        // **Two converted files can share a length** (Jina v5 small's retrieval and text-matching
+        // adapters differ only in weight values, TF-P02-079 slice 4). Then the file's own SHA-256
+        // chooses among them, and `FrozenGguf::open` still proves the choice afterwards.
+        let chosen = match (first, candidates.next()) {
+            (Some(profile), None) => Some(profile),
+            (Some(_), Some(_)) => file_sha256(path).ok().and_then(|digest| {
+                ADMITTED_PROFILES.iter().copied().find(|candidate| {
+                    candidate.file_len() == length && candidate.sha256() == digest
+                })
+            }),
+            (None, _) => None,
+        };
+        if let Some(profile) = chosen {
+            body.identified_profile = Some(profile);
+            true
+        } else {
+            body.retain_refusal(
+                ModelAdmissionCause::Identification,
+                ServingRefusal::ModelNotAFrozenProfile { bytes: length },
+            );
+            false
+        }
+    }
+
+    /// The rotary frequency base the file declares, checked against the profile at admission.
+    #[must_use]
+    pub const fn rope_frequency_base(&self) -> f32 {
+        self.source().rope_frequency_base()
+    }
+
+    /// The RMS-normalization epsilon the file declares, checked against the profile at admission.
+    #[must_use]
+    pub const fn rms_norm_epsilon(&self) -> f32 {
+        self.source().rms_norm_epsilon()
+    }
+
+    /// The query-head count the file declares.
+    ///
+    /// A refusal rather than a default: a head count decides two dispatch grids and the attention
+    /// scratch, and an engine handed a guessed one dispatches a grid that does not cover the model.
+    pub fn attention_head_count(&self) -> ServingResult<u32> {
+        self.shape("the query-head count", self.source().attention_head_count())
+    }
+
+    /// **The longest context the file declares, which is what a caller naming none takes.**
+    ///
+    /// `ADR-0011`: the extent of a request's reach is the one limit this runtime keeps, and it is
+    /// the model's rather than a number written into a binary. A caller that says nothing gets the
+    /// whole of what the file was trained for.
+    pub fn declared_context(&self) -> ServingResult<u32> {
+        self.shape(
+            "the declared context length",
+            self.source().context_length(),
+        )
+    }
+
+    /// Reads the context of the model retained by the same original admission body.
+    pub fn declared_context_of(body: &mut ModelAdmissionBody) -> bool {
+        if body.first_cause.is_some() {
+            return false;
+        }
+        if body.context_entered {
+            body.refuse(ModelAdmissionCause::Reentry);
+            return false;
+        }
+        let Some(model) = body.model.as_ref() else {
+            body.refuse(ModelAdmissionCause::Reentry);
+            return false;
+        };
+        body.context_entered = true;
+        let reply =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.declared_context()));
+        match reply {
+            Ok(Ok(context)) => {
+                body.declared_context = Some(context);
+                body.context_returned = true;
+                true
+            }
+            Ok(Err(refusal)) => {
+                body.retain_refusal(ModelAdmissionCause::Context, refusal);
+                body.context_returned = true;
+                false
+            }
+            Err(payload) => {
+                body.panic = Some(payload);
+                body.refuse(ModelAdmissionCause::Panic);
+                body.context_returned = true;
+                false
+            }
+        }
+    }
+
+    /// The model width the file declares.
+    pub fn embedding_length(&self) -> ServingResult<u32> {
+        self.shape("the model width", self.source().embedding_length())
+    }
+
+    /// The elements one cache position occupies, as the file's own two factors give it.
+    pub fn kv_elements(&self) -> ServingResult<u32> {
+        self.shape(
+            "the key-and-value elements per position",
+            self.source().kv_elements(),
+        )
+    }
+
+    /// The complete content identity of the admitted GGUF source.
+    ///
+    /// This is the retained document's hash under the shared `gguf-artifact`/1 domain. It is a
+    /// source identity only; snapshot, binding-schema and publication identities are supplied by
+    /// their respective owners in a later integration step.
+    pub fn source_artifact_hash(&self) -> ServingResult<ContentHash> {
+        let domain = SchemaId::new("gguf-artifact", 1).map_err(|error| {
+            ServingRefusal::ModelAdmissionRefused {
+                subject: "GGUF artifact identity schema",
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(ContentHash::new(domain, self.source().sha256()))
+    }
+
+    /// ADR-0035: the `tentaforge-model-source`/1 hash of one tensor's exact source bytes.
+    ///
+    /// Taken by admission from the same byte stream as [`Self::source_artifact_hash`], so the pair
+    /// names one reading of the file; nothing reads the tensor again to answer it.
+    pub fn tensor_source_hash(&self, name: &str) -> ServingResult<ContentHash> {
+        let document = self.source().document();
+        let digest = document
+            .tensors()
+            .iter()
+            .position(|tensor| tensor.name == name)
+            .and_then(|index| document.tensor_sha256(index))
+            .ok_or_else(|| ServingRefusal::ModelTensorRefused {
+                tensor: name.to_owned(),
+                reason: "has no admitted source hash".to_owned(),
+            })?;
+        let domain = SchemaId::new("tentaforge-model-source", 1).map_err(|error| {
+            ServingRefusal::ModelAdmissionRefused {
+                subject: "tensor source identity schema",
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(ContentHash::new(domain, digest))
+    }
+
+    /// The exact byte length captured by the admitted GGUF document.
+    #[must_use]
+    pub const fn source_artifact_length(&self) -> u64 {
+        self.source().file_len()
+    }
+
+    /// Reads a bounded range from the retained admitted source into caller-owned storage.
+    pub fn read_into(&self, offset: u64, destination: &mut [u8]) -> ServingResult<()> {
+        self.source()
+            .read_into(offset, destination)
+            .map_err(|error| ServingRefusal::ModelAdmissionRefused {
+                subject: "admitted model artifact read",
+                reason: error.to_string(),
+            })
+    }
+
+    fn shape(
+        &self,
+        subject: &'static str,
+        read: Result<u32, tenta_model_formats::PayloadError>,
+    ) -> ServingResult<u32> {
+        read.map_err(|error| ServingRefusal::ModelAdmissionRefused {
+            subject,
+            reason: error.to_string(),
+        })
+    }
+
+    /// **Every width this file declares, in the one form an engine takes.**
+    ///
+    /// `TF-P02-055`: the accessors above answer one question each and were read one at a time by
+    /// two engines that each assembled their own struct out of them. This assembles it once, and a
+    /// model with no recurrence is a schedule of full attention rather than a separate kind.
+    pub fn declared_shape(&self) -> ServingResult<tenta_core_types::ModelShape> {
+        self.source()
+            .shape()
+            .map_err(|error| ServingRefusal::ModelAdmissionRefused {
+                subject: "the model shape",
+                reason: error.to_string(),
+            })
+    }
+
+    /// **Whether a seat serving this model can be cut back to a shorter prefix and resumed.**
+    ///
+    /// [`tenta_core_types::ModelShape::rewinds`] of the declared shape, and `false` for a shape
+    /// that cannot be read: the answer that reuses nothing it would have to rewind. What every
+    /// executor answers [`crate::ModelStepExecutor::seats_rewind`] from.
+    #[must_use]
+    pub fn seats_rewind(&self) -> bool {
+        self.declared_shape().is_ok_and(|shape| shape.rewinds())
+    }
+
+    /// One tensor of the admitted file, by the name the file spells it with.
+    pub fn tensor(&self, name: &str) -> ServingResult<AdmittedTensor<'_>> {
+        AdmittedTensor::of(self.source().payload_source(), name)
+    }
+
+    /// Whether the file carries a tensor of this name. Used to count layers by walking them.
+    #[must_use]
+    pub fn has_tensor(&self, name: &str) -> bool {
+        self.source().tensor(name).is_ok()
+    }
+
+    /// The tokenizer this file declares.
+    pub fn tokenizer(&self) -> ServingResult<&Tokenizer> {
+        #[cfg(not(all(test, feature = "fixture")))]
+        let tokenizer = self.tokenized_source.tokenizer();
+        #[cfg(all(test, feature = "fixture"))]
+        let tokenizer = match &self.tokenized_source {
+            AdmittedModelSource::SourceAdmitted(original) => original.tokenizer(),
+            AdmittedModelSource::FieldwiseFixture(original) => original.tokenizer(),
+        };
+        tokenizer.ok_or_else(|| ServingRefusal::ModelAdmissionRefused {
+            subject: "completed tokenizer",
+            reason: "the original ready tokenizer is absent".to_owned(),
+        })
+    }
+
+    /// How many tokens the model's vocabulary holds.
+    pub fn vocabulary_size(&self) -> ServingResult<u32> {
+        Ok(self.tokenizer()?.token_count())
+    }
+
+    /// The token that ends a sequence, as the file declares it.
+    #[must_use]
+    pub const fn end_of_sequence(&self) -> u32 {
+        self.eos_token
+    }
+
+    /// The model version step 3 pins for this admitted file.
+    #[must_use]
+    pub fn model_version(&self) -> ContentHash {
+        self.model_version.clone()
+    }
+
+    /// The tokenizer version step 3 pins for this admitted file.
+    #[must_use]
+    pub fn tokenizer_version(&self) -> ContentHash {
+        self.tokenizer_version.clone()
+    }
+
+    /// Step 5 of chapter 38.1 over this model's own tokenizer, framed as the model declares.
+    ///
+    /// **This refuses on a file that declares no framing, and that refusal is the contract.** Qwen
+    /// 3.8 27B is such a file: it carries no `tokenizer.ggml.add_eos_token`, so
+    /// `AddedTokens::AsModelDeclares` answers `UndeclaredAddedToken { which: "EOS" }` rather than
+    /// choosing for it. Measured, not assumed —
+    /// `evidence/TF-P02-024/raw/admit-frozen-model.txt` carries the run. A deployment serving that
+    /// file has to say what its framing is; [`Self::encoder_without_framing`] is the form for a
+    /// prompt whose framing the chat template already wrote.
+    pub fn encoder(&self) -> ServingResult<FrozenPromptEncoder<'_>> {
+        self.encoder_framed(AddedTokens::AsModelDeclares)
+    }
+
+    /// Step 5 with no framing tokens added at all.
+    ///
+    /// For the case where the framing is already in the text — a rendered chat template writes the
+    /// model's markers itself, and adding a second beginning-of-sequence token on top of one the
+    /// template wrote would change the prompt the model sees.
+    pub fn encoder_without_framing(&self) -> ServingResult<FrozenPromptEncoder<'_>> {
+        self.encoder_framed(AddedTokens::None)
+    }
+
+    /// Step 5 with the framing chapter 40 resolved, and no other way to get an encoder from a
+    /// configuration.
+    ///
+    /// The consumer the framing key was missing. [`PromptFraming`] is a closed set of two, the
+    /// configuration value is an ordinal of it, and an ordinal outside the set is
+    /// [`ServingRefusal::UnknownPromptFraming`] rather than the nearer of the two.
+    pub fn encoder_with(&self, framing: PromptFraming) -> ServingResult<FrozenPromptEncoder<'_>> {
+        self.encoder_framed(framing.added_tokens())
+    }
+
+    /// What step 3 pins for this admitted file, over a context window an operator declared.
+    ///
+    /// Here rather than in the composition root because the three digests are this module's: the
+    /// model version and the tokenizer version are what admission derived, and a caller that built
+    /// its own would be pinning something admission never saw.
+    pub fn pinned_versions(&self, context_window_tokens: usize) -> ServingResult<PinnedVersions> {
+        Ok(PinnedVersions::pin(
+            self.model_version(),
+            self.tokenizer_version(),
+            version_of(CONFIGURATION_VERSION_DOMAIN, self.profile)?,
+            context_window_tokens,
+        ))
+    }
+
+    /// Creates the immutable identity used by a production manifest.
+    pub fn snapshot(&self) -> ServingResult<AdmittedModelSnapshot> {
+        if crate::moe_artifact::is_routed(self.profile) {
+            // one snapshot a model: a routed file's is its resident metadata's
+            return Err(ServingRefusal::ModelAdmissionRefused {
+                subject: "model snapshot",
+                reason: "a routed-experts model's load snapshot is its resident metadata's \
+                         (moe_artifact::routed_load_snapshot)"
+                    .to_owned(),
+            });
+        }
+        let shape = self.declared_shape()?;
+        validate_snapshot_shape(&shape)?;
+        let pins = self.pinned_versions(shape.context)?;
+        if pins.context_window() != shape.context {
+            return Err(ServingRefusal::ModelAdmissionRefused {
+                subject: "model snapshot pins",
+                reason: "pinned context does not match the declared shape".to_owned(),
+            });
+        }
+        let profile = resident_profile(self.profile)?;
+        let shape_hash = hash_shape(&shape)?;
+        let source = self.source_artifact_hash()?;
+        let source_length = self.source_artifact_length();
+        let hash = hash_snapshot(&source, source_length, &profile, &shape, &shape_hash, &pins)?;
+        Ok(AdmittedModelSnapshot {
+            source,
+            source_length,
+            profile,
+            shape,
+            shape_hash,
+            model_pin: pins.model().clone(),
+            processors_pin: pins.processors().clone(),
+            configuration_pin: pins.configuration().clone(),
+            hash,
+        })
+    }
+
+    pub(crate) fn source_data_offset(&self) -> u64 {
+        self.source().document().data_offset()
+    }
+
+    pub(crate) fn tensor_descriptors(&self) -> Vec<TensorDescriptor> {
+        self.source().document().tensors().to_vec()
+    }
+
+    /// Step 5 with the framing named explicitly.
+    fn encoder_framed(&self, added: AddedTokens) -> ServingResult<FrozenPromptEncoder<'_>> {
+        Ok(FrozenPromptEncoder {
+            tokenizer: self.tokenizer()?,
+            version: &self.tokenizer_version,
+            added,
+        })
+    }
+
+    /// The bytes one token spells, verbatim.
+    ///
+    /// **Verbatim, and that word is load-bearing.** `DecodeOptions::as_reader_text(true)` drops one
+    /// leading space from the *first piece of a sequence*; calling it per token would drop a space
+    /// from every piece, because a per-token call is always at the start of its own sequence. The
+    /// first-piece decision is a property of the stream and is made once, in
+    /// [`LeadingSpacePolicy`], never here.
+    pub fn token_bytes(&self, token: u32) -> ServingResult<Vec<u8>> {
+        self.tokenizer()?
+            .decode(&[token], DecodeOptions::verbatim())
+            .map_err(ServingRefusal::Tokenizer)
+    }
+
+    /// The text one token spells, for a template that has to write the marker itself.
+    ///
+    /// A `String` rather than the bytes, because what it feeds is
+    /// `tenta_templates::BosEosPolicy`, which holds spellings and not byte strings. A token whose
+    /// vocabulary entry is not UTF-8 is refused rather than replaced: a begin-of-sequence marker
+    /// spelled with a replacement character would put a different token in the prompt than the one
+    /// the file declares, which is the whole class of defect an exact frozen contract exists to
+    /// stop.
+    pub fn token_spelling(&self, token: u32) -> ServingResult<String> {
+        let bytes = self.token_bytes(token)?;
+        String::from_utf8(bytes).map_err(|error| ServingRefusal::ModelAdmissionRefused {
+            subject: "the spelling of a special token",
+            reason: error.to_string(),
+        })
+    }
+
+    /// Whether this token spells nothing a reader sees — a marker, rendered suppressed.
+    ///
+    /// Read from the vocabulary, never from the text: a token whose *content* is the eleven
+    /// characters `<tool_call>` spells those eleven characters and is not a marker. See
+    /// [`LeadingSpacePolicy`] and this crate's `marker_looking_text_is_content` test.
+    pub fn spells_nothing_visible(&self, token: u32) -> ServingResult<bool> {
+        let suppressed = self
+            .tokenizer()?
+            .decode(
+                &[token],
+                DecodeOptions {
+                    special_tokens: SpecialTokenRendering::Suppressed,
+                    leading_space: LeadingSpace::Kept,
+                },
+            )
+            .map_err(ServingRefusal::Tokenizer)?;
+        Ok(suppressed.is_empty())
+    }
+}
+
+/// Immutable identity of an admitted model and its declared shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdmittedModelSnapshot {
+    source: ContentHash,
+    source_length: u64,
+    profile: ProfileDescriptor,
+    shape: tenta_core_types::ModelShape,
+    shape_hash: ContentHash,
+    model_pin: ContentHash,
+    processors_pin: ContentHash,
+    configuration_pin: ContentHash,
+    hash: ContentHash,
+}
+
+impl AdmittedModelSnapshot {
+    #[must_use]
+    pub const fn hash(&self) -> &ContentHash {
+        &self.hash
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> &ContentHash {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn source_length(&self) -> u64 {
+        self.source_length
+    }
+
+    #[must_use]
+    pub const fn profile(&self) -> &ProfileDescriptor {
+        &self.profile
+    }
+
+    #[must_use]
+    pub const fn shape(&self) -> &tenta_core_types::ModelShape {
+        &self.shape
+    }
+
+    #[must_use]
+    pub const fn shape_hash(&self) -> &ContentHash {
+        &self.shape_hash
+    }
+
+    #[must_use]
+    pub const fn model_pin(&self) -> &ContentHash {
+        &self.model_pin
+    }
+
+    #[must_use]
+    pub const fn processors_pin(&self) -> &ContentHash {
+        &self.processors_pin
+    }
+
+    #[must_use]
+    pub const fn configuration_pin(&self) -> &ContentHash {
+        &self.configuration_pin
+    }
+}
+
+pub(crate) fn resident_profile(profile: FrozenModelProfile) -> ServingResult<ProfileDescriptor> {
+    let kind = resident_profile_kind(profile);
+    let profiles = tenta_execution_artifact::resident_profiles()
+        .map_err(|error| model_identity_refusal(error.to_string()))?;
+    let profile = profiles
+        .iter()
+        .find(|candidate| {
+            candidate
+                .decode_body()
+                .is_ok_and(|body| body.profile_kind == kind)
+        })
+        .ok_or_else(|| model_identity_refusal("resident profile is not registered".to_owned()))?;
+    lookup_resident_profile(&profile.descriptor())
+        .map(|registered| registered.descriptor())
+        .map_err(|error| model_identity_refusal(error.to_string()))
+}
+
+/// **The resident profile kind a frozen file loads under** (ADR-0016): the one table
+/// [`resident_profile`] reads, so a start-up decision taken before admission (which drafter a
+/// backend can attach to the file, TF-P02-104) reads the same kind the load will.
+#[must_use]
+pub const fn resident_profile_kind(profile: FrozenModelProfile) -> ResidentProfileKind {
+    match profile {
+        FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
+            ResidentProfileKind::DenseNative
+        }
+        FrozenModelProfile::EmbeddingGemma2Q8
+        | FrozenModelProfile::EmbeddingGemma2UdQ4KXl
+        | FrozenModelProfile::EmbeddingGemma2UdQ5KXl
+        | FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple
+        | FrozenModelProfile::EmbeddingGemma2Bf16Q8
+        | FrozenModelProfile::EmbeddingGemma2SafetensorsQ8
+        | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
+        | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
+        | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
+        | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => ResidentProfileKind::GemmaEmbedding2,
+        FrozenModelProfile::Qwen3827BQ4Km => ResidentProfileKind::Qwen38Mixed,
+        // The Quark W4A4 export (ADR-0016 amendment of 2026-10-16, TF-P02-095).
+        FrozenModelProfile::Qwen3827BMxfp4 => ResidentProfileKind::Qwen38Mxfp4,
+        // The NVFP4 profile keeps each matrix's own encoding, NVFP4 or `Q8_0`, with a tensor scale
+        // beside each scaled NVFP4 matrix (ADR-0016 amendment of 2026-11-12, TF-P02-139).
+        FrozenModelProfile::Qwen36Nvfp4 | FrozenModelProfile::Qwen3827BNvfp4 => {
+            ResidentProfileKind::Qwen36Nvfp4Mixed
+        }
+        // The dense `qwen3` block with per-head norms, a tied head and `Q5_K` weights has its
+        // own ADR-0016 profile (amendment of 2026-10-04); it is never read as `DenseNative`.
+        // The converted `Q8_0` files are the same block in the same profile, with `Q8_0` planes.
+        FrozenModelProfile::JinaV5SmallQ5Km
+        | FrozenModelProfile::Qwen3Reranker06BQ5Km
+        | FrozenModelProfile::JinaV5SmallRetrievalQ8
+        | FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit
+        | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit
+        | FrozenModelProfile::Qwen3Reranker06BQ8
+        | FrozenModelProfile::JinaV5SmallTextMatchingQ8
+        | FrozenModelProfile::JinaRerankerV3Q8
+        | FrozenModelProfile::JinaRerankerV3MlxQ8
+        | FrozenModelProfile::Qwen3Reranker4BQ8 => ResidentProfileKind::Qwen3Dense,
+        // The Llama block run bidirectionally, with no Q/K norm, a tied `Q8_0` head and the
+        // Llama-3 rotary divisors as a constant, has its own profile (ADR-0016 amendment of
+        // 2026-10-07, PM decision D); the reranker's score row stays on the host.
+        FrozenModelProfile::NemotronEmbed1bQ8 | FrozenModelProfile::NemotronRerank1bQ8 => {
+            ResidentProfileKind::LlamaBidirectional
+        }
+        // The small Qwen3.5 hybrids: the 27B's block, `Q5_K` and a tied head (amendment of
+        // 2026-10-06).
+        FrozenModelProfile::Qwen35_08BQ4Km
+        | FrozenModelProfile::Qwen35_4BQ4Km
+        | FrozenModelProfile::Qwen3827BStockQ4Km => ResidentProfileKind::Qwen35Hybrid,
+        // OLMoE-1B-7B (ADR-0066): the routed-experts profile (kind 11). Its manifest and load
+        // snapshot are `moe_artifact`'s, and whether a backend may load it is the host's
+        // per-backend decision (`moe_artifact::routed_admission`, ADR-0066 amendment Q3).
+        FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
+    }
+}
+
+fn model_identity_refusal(reason: String) -> ServingRefusal {
+    ServingRefusal::ModelAdmissionRefused {
+        subject: "resident model profile",
+        reason,
+    }
+}
+
+fn validate_snapshot_shape(shape: &tenta_core_types::ModelShape) -> ServingResult<()> {
+    let valid = shape.layers > 0
+        && shape.hidden > 0
+        && shape.feed_forward > 0
+        && shape.query_heads > 0
+        && shape.kv_heads > 0
+        && shape.head_dim > 0
+        && shape.kv_elements == shape.kv_heads.checked_mul(shape.head_dim).unwrap_or(0)
+        && shape.rotary_dim > 0
+        && shape.rotary_dim <= shape.head_dim
+        && shape.rotary_dim.is_multiple_of(2)
+        && shape.context > 0
+        && shape.vocabulary > 0
+        && shape.rope_base.is_finite()
+        && shape.epsilon.is_finite()
+        && shape.epsilon > 0.0
+        && shape.recurrence.is_none_or(|recurrence| {
+            recurrence.state > 0
+                && recurrence.key_heads > 0
+                && recurrence.value_heads > 0
+                && recurrence.conv_kernel > 0
+                && recurrence.full_attention_interval > 0
+                && recurrence.full_attention_interval <= shape.layers
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(ServingRefusal::ModelAdmissionRefused {
+            subject: "model snapshot shape",
+            reason: "declared shape is outside the admitted geometry".to_owned(),
+        })
+    }
+}
+
+fn as_u64(value: usize, subject: &'static str) -> ServingResult<u64> {
+    u64::try_from(value).map_err(|_| ServingRefusal::ModelAdmissionRefused {
+        subject,
+        reason: "shape value does not fit the canonical width".to_owned(),
+    })
+}
+
+fn write_shape(
+    writer: &mut CanonicalWriter,
+    shape: &tenta_core_types::ModelShape,
+) -> ServingResult<()> {
+    for value in [
+        shape.layers,
+        shape.hidden,
+        shape.feed_forward,
+        shape.query_heads,
+        shape.kv_heads,
+        shape.head_dim,
+        shape.kv_elements,
+        shape.rotary_dim,
+    ] {
+        writer.u64(as_u64(value, "model snapshot shape")?);
+    }
+    writer.u32(shape.rope_base.to_bits());
+    writer.u32(shape.epsilon.to_bits());
+    writer.u64(as_u64(shape.context, "model snapshot context")?);
+    writer.u64(as_u64(shape.vocabulary, "model snapshot vocabulary")?);
+    match shape.recurrence {
+        Some(recurrence) => {
+            writer.u32(1);
+            for value in [
+                recurrence.state,
+                recurrence.key_heads,
+                recurrence.value_heads,
+                recurrence.conv_kernel,
+                recurrence.full_attention_interval,
+            ] {
+                writer.u64(as_u64(value, "model snapshot recurrence")?);
+            }
+        }
+        None => writer.u32(0),
+    }
+    Ok(())
+}
+
+fn hash_shape(shape: &tenta_core_types::ModelShape) -> ServingResult<ContentHash> {
+    let mut writer = CanonicalWriter::new();
+    write_shape(&mut writer, shape)?;
+    let schema = SchemaId::new("model-shape", 1)
+        .map_err(|error| model_identity_refusal(error.to_string()))?;
+    writer
+        .hash(schema)
+        .map_err(|error| model_identity_refusal(error.to_string()))
+}
+
+fn hash_snapshot(
+    source: &ContentHash,
+    source_length: u64,
+    profile: &ProfileDescriptor,
+    shape: &tenta_core_types::ModelShape,
+    shape_hash: &ContentHash,
+    pins: &PinnedVersions,
+) -> ServingResult<ContentHash> {
+    let mut writer = CanonicalWriter::new();
+    writer.digest(source);
+    writer.u64(source_length);
+    writer.text(&profile.name);
+    writer.u32(profile.version);
+    writer.digest(&profile.body_hash);
+    writer.digest(&profile.schema_ref);
+    writer.digest(shape_hash);
+    write_shape(&mut writer, shape)?;
+    writer.digest(pins.model());
+    writer.digest(pins.processors());
+    writer.digest(pins.configuration());
+    let schema = SchemaId::new("model-snapshot", 1)
+        .map_err(|error| model_identity_refusal(error.to_string()))?;
+    writer
+        .hash(schema)
+        .map_err(|error| model_identity_refusal(error.to_string()))
+}
+
+/// Which framing tokens step 5 adds, as chapter 40 declares it.
+///
+/// **This type exists because a frozen file refused to decide for itself and the tree had nowhere
+/// to put the answer.** `qwen38-27b-Q4_K_M.gguf` carries no `tokenizer.ggml.add_eos_token`, so
+/// `AddedTokens::AsModelDeclares` answers `UndeclaredAddedToken { which: "EOS" }` — correctly,
+/// because a tokenizer that guessed would change the tokens the model reads without anyone saying
+/// so. `AdmittedModel` then offered exactly two encoders and nothing chose between them per file,
+/// which `evidence/TF-P02-024/routed-out.md` §11 recorded as an open finding rather than closing
+/// with a default.
+///
+/// The closure is here: a value of the model hierarchy, [`ConfigKey::PromptFramingOrdinal`], with
+/// **no compiled default at any level**. A deployment that has not written it is refused with
+/// `ConfigurationValueMissing`; a deployment that writes an ordinal this build has no framing for
+/// is refused with [`ServingRefusal::UnknownPromptFraming`]. Neither answer is a guess, which is
+/// the whole requirement.
+///
+/// `AddedTokens::ResolvingUndeclared { beginning, end }` is deliberately **not** a variant here.
+/// It carries two independent booleans and would need two keys of its own to have a source and a
+/// priority for each; giving it one ordinal would hide one of the two decisions inside the other.
+/// Recorded as an open item rather than half-built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptFraming {
+    /// The model's own rule. Refuses on a file that declares none, and the refusal stands.
+    AsModelDeclares,
+    /// No framing token is added at all — for a prompt whose framing the chat template already
+    /// wrote, and for a prompt that is already token identifiers.
+    NoneAdded,
+}
+
+impl PromptFraming {
+    /// Every framing this build has, in ordinal order. The ordinal *is* the index.
+    pub const ALL: &'static [Self] = &[Self::AsModelDeclares, Self::NoneAdded];
+
+    /// The framing an ordinal names, refusing one this build has no framing for.
+    pub fn of_ordinal(ordinal: u64) -> ServingResult<Self> {
+        usize::try_from(ordinal)
+            .ok()
+            .and_then(|index| Self::ALL.get(index))
+            .copied()
+            .ok_or(ServingRefusal::UnknownPromptFraming { ordinal })
+    }
+
+    /// The framing this configuration resolved, with its source, its priority and its status.
+    ///
+    /// A configuration that declares the key at no level refuses here, and that refusal is the
+    /// point: it is the same refusal an operator gets for any value chapter 40 requires and nobody
+    /// wrote.
+    pub fn of_configuration(configuration: &ServingConfiguration) -> ServingResult<Self> {
+        let resolved = configuration.model(ConfigKey::PromptFramingOrdinal)?;
+        Self::of_ordinal(resolved.value())
+    }
+
+    /// What the tokenizer is told, and the one place the two vocabularies meet.
+    #[must_use]
+    pub const fn added_tokens(self) -> AddedTokens {
+        match self {
+            Self::AsModelDeclares => AddedTokens::AsModelDeclares,
+            Self::NoneAdded => AddedTokens::None,
+        }
+    }
+
+    /// The word this framing is reported under, for a trace and for evidence.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AsModelDeclares => "as-model-declares",
+            Self::NoneAdded => "none-added",
+        }
+    }
+}
+
+/// One tensor of an admitted model, read through the format crate's own bound.
+///
+/// The reader is here rather than in the caller because the bound is an admission bound:
+/// `MAX_PAYLOAD_READ_BYTES` is `tenta-model-formats`' statement about how much of an untrusted file
+/// it will hand over in one call, and a caller that loops around it is a second place holding that
+/// rule. `runtime/tools/tenta` had two such loops — one in `session.rs`, one in `qwen.rs` — and they
+/// were the same eight lines twice.
+#[derive(Debug)]
+pub struct AdmittedTensor<'model> {
+    name: String,
+    payload: TensorPayload<'model>,
+}
+
+impl<'model> AdmittedTensor<'model> {
+    pub(crate) fn of(
+        source: tenta_model_formats::FrozenPayloadSource<'model>,
+        name: &str,
+    ) -> ServingResult<Self> {
+        let payload = source
+            .tensor(name)
+            .map_err(|error| ServingRefusal::ModelTensorRefused {
+                tensor: name.to_owned(),
+                reason: error.to_string(),
+            })?;
+        Ok(Self {
+            name: name.to_owned(),
+            payload,
+        })
+    }
+
+    /// The descriptor the file spells for this tensor.
+    #[must_use]
+    pub const fn descriptor(&self) -> &TensorDescriptor {
+        self.payload.descriptor()
+    }
+
+    /// The quantization this tensor is stored in.
+    #[must_use]
+    pub const fn quantization(&self) -> QuantizationType {
+        self.payload.descriptor().quantization
+    }
+
+    /// One dimension of the tensor, refusing an index the descriptor does not hold and a value a
+    /// `usize` cannot name.
+    pub fn dimension(&self, index: usize) -> ServingResult<usize> {
+        let raw = self
+            .payload
+            .descriptor()
+            .dimensions
+            .get(index)
+            .copied()
+            .ok_or(ServingRefusal::ModelTensorRefused {
+                tensor: self.name.clone(),
+                reason: format!("has no dimension {index}"),
+            })?;
+        usize::try_from(raw).map_err(|_| ServingRefusal::ModelTensorRefused {
+            tensor: self.name.clone(),
+            reason: format!("declares dimension {index} as {raw}, which a usize cannot name"),
+        })
+    }
+
+    /// Reads a bounded tensor range into caller-owned storage.
+    pub fn read_into(&self, offset: u64, destination: &mut [u8]) -> ServingResult<()> {
+        self.payload
+            .read_into(offset, destination)
+            .map_err(|error| ServingRefusal::ModelTensorRefused {
+                tensor: self.name.clone(),
+                reason: error.to_string(),
+            })
+    }
+
+    /// `length` bytes from `offset`, taken in reads no larger than the format crate admits.
+    pub fn read(&self, offset: u64, length: usize) -> ServingResult<Vec<u8>> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        self.payload
+            .validate_extent(offset, length)
+            .map_err(|error| ServingRefusal::ModelTensorRefused {
+                tensor: self.name.clone(),
+                reason: error.to_string(),
+            })?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| ServingRefusal::ModelTensorRefused {
+                tensor: self.name.clone(),
+                reason: format!("could not allocate {length} bytes"),
+            })?;
+        bytes.resize(length, 0);
+        let mut read = 0usize;
+        while read < length {
+            let chunk = (length - read).min(MAX_PAYLOAD_READ_BYTES);
+            let chunk_offset = offset.checked_add(read as u64).ok_or_else(|| {
+                ServingRefusal::ModelTensorRefused {
+                    tensor: self.name.clone(),
+                    reason: "tensor read offset overflowed".to_owned(),
+                }
+            })?;
+            let chunk_end =
+                read.checked_add(chunk)
+                    .ok_or_else(|| ServingRefusal::ModelTensorRefused {
+                        tensor: self.name.clone(),
+                        reason: "tensor read length overflowed".to_owned(),
+                    })?;
+            let destination = bytes.get_mut(read..chunk_end).ok_or_else(|| {
+                ServingRefusal::ModelTensorRefused {
+                    tensor: self.name.clone(),
+                    reason: "tensor read destination was too short".to_owned(),
+                }
+            })?;
+            self.read_into(chunk_offset, destination)?;
+            read = chunk_end;
+        }
+        Ok(bytes)
+    }
+
+    /// The tensor read as little-endian `f32`, refusing a length that is not a whole number of them.
+    pub fn read_f32(&self, count: usize) -> ServingResult<Vec<f32>> {
+        let byte_count =
+            count
+                .checked_mul(4)
+                .ok_or_else(|| ServingRefusal::ModelTensorRefused {
+                    tensor: self.name.clone(),
+                    reason: "f32 tensor read length overflowed".to_owned(),
+                })?;
+        let bytes = self.read(0, byte_count)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| ServingRefusal::ModelTensorRefused {
+                tensor: self.name.clone(),
+                reason: format!("could not allocate {count} f32 values"),
+            })?;
+        for word in bytes.as_chunks::<4>().0 {
+            values.push(f32::from_le_bytes(*word));
+        }
+        Ok(values)
+    }
+}
+
+/// Step 5 of chapter 38.1, over a frozen model's own tokenizer.
+///
+/// This is what the entry's [`crate::ports::PromptEncoder`] port was waiting for. Before
+/// `TF-P02-033` the only encoder in the tree was the fixture's byte-class mapping, and the entry
+/// drove a step that had no algorithm behind it; the encoder here is the model's own, proved
+/// against an external reference in `evidence/TF-P02-033/differential-correctness.md`.
+#[derive(Debug)]
+pub struct FrozenPromptEncoder<'model> {
+    tokenizer: &'model Tokenizer,
+    version: &'model ContentHash,
+    /// Which framing tokens this encoder adds. Named, never inferred at the call site.
+    added: AddedTokens,
+}
+
+impl FrozenPromptEncoder<'_> {
+    /// Which framing tokens this encoder adds.
+    #[must_use]
+    pub const fn framing(&self) -> AddedTokens {
+        self.added
+    }
+}
+
+impl PromptEncoder for FrozenPromptEncoder<'_> {
+    /// A prepared prompt into the model's tokens.
+    ///
+    /// **Control markers are parsed in the prompt's markup and never in its content.** The chat
+    /// template, a rerank template and the deployment's own marker probes write markup, and there
+    /// `<|im_start|>` is the marker token, as the model's own tooling reads it. A client's text —
+    /// every turn's content, an embedding input, a query or a document — is content, and there the
+    /// same spelling is eleven characters of text (`Tokenizer::encode_prompt`), so pasted text
+    /// cannot open a turn or end the sequence. The `UserDefined` pieces the model's tooling splits
+    /// out of every input (`<tool_call>`, `<think>`) are split out of both, as before. What must
+    /// also never happen is deciding downstream framing by looking at *delivered text*, and this
+    /// crate does not: see [`LeadingSpacePolicy`] and the `marker_looking_text_is_content` test.
+    fn encode(&self, prompt: &PromptText) -> ServingResult<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err(ServingRefusal::RequestFieldMissing { field: "messages" });
+        }
+        self.tokenizer
+            .encode_prompt(prompt, self.added)
+            .map_err(ServingRefusal::Tokenizer)
+    }
+
+    fn tokenizer_version(&self) -> ContentHash {
+        self.version.clone()
+    }
+
+    fn token_id_of(&self, spelling: &str) -> Option<u32> {
+        self.tokenizer.vocabulary().token_for(spelling.as_bytes())
+    }
+
+    /// The tokenizer's own streaming decoder over the tokens, control tokens as the vocabulary spells them and
+    /// the leading space kept, each piece held to the rendered text (`crate::entry::tokens_within`).
+    fn tokens_ending_within(&self, tokens: &[u32], rendered: &str, bytes: usize) -> Option<usize> {
+        let mut stream = self
+            .tokenizer
+            .stream(tenta_tokenizer::DecodeOptions::verbatim());
+        crate::entry::tokens_within(
+            tokens.iter().map(|token| {
+                let marker = self.tokenizer.decodes_as_marker(*token).ok()?;
+                let piece = stream.push(*token).ok()?;
+                Some(crate::entry::DecodedToken {
+                    piece,
+                    whole: stream.pending().is_empty(),
+                    marker,
+                })
+            }),
+            rendered,
+            bytes,
+            // the encoder's own statement of the space it puts before each fragment, never read off the text
+            self.tokenizer.prefixes_text_after_markers(),
+        )
+    }
+}
+
+/// What happens to the one leading space a SentencePiece model writes into its first piece.
+///
+/// **The defect this type exists to stop being silent.** `.campaign/LEDGER.md` records it:
+/// "Reader-text rendering drops one leading space versus the verbatim stream the constraint
+/// validated (Bielik only, first piece)." The mechanism is exact.
+/// `tenta_tokenizer::DecodeOptions::as_reader_text(true)` removes one `b' '` from the first piece
+/// that spells any bytes; `DecodeOptions::verbatim()` keeps it. A constraint walks the **verbatim**
+/// stream, so a client shown reader text is shown one byte less than the constraint proved
+/// something about. On the frozen files this is Bielik only — `evidence/TF-P02-022/` records
+/// `verbatim_is_the_document false` / `reader_text_is_the_document true` for both Bielik files and
+/// `true` / `true` for Qwen.
+///
+/// The serving core does not choose silently. It delivers the verbatim stream — the one the
+/// constraint was a statement about — and reports the leading space it saw, so a renderer that
+/// wants to drop it drops it deliberately and a reader of a trace can see that it happened.
+///
+/// There is no third option and no default. A stream that has not yet produced a piece has not yet
+/// answered the question, which is [`Self::NoPieceYet`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadingSpacePolicy {
+    /// No piece has spelled a byte yet, so the question has no answer.
+    NoPieceYet,
+    /// The first piece that spelled bytes began with a space. Reader-text rendering would drop it;
+    /// the verbatim stream this core delivers keeps it.
+    FirstPieceBeganWithSpace,
+    /// The first piece that spelled bytes did not begin with a space, so the two renderings agree.
+    FirstPieceHadNoSpace,
+}
+
+impl LeadingSpacePolicy {
+    /// Folds one piece's bytes into the answer. Only the first piece that spells anything decides.
+    ///
+    /// Exhaustive over the enum with no catch-all arm, so a state added later has to be given an
+    /// answer here rather than inheriting "already decided" from a binding pattern.
+    #[must_use]
+    pub const fn observe(self, bytes: &[u8]) -> Self {
+        match self {
+            Self::NoPieceYet if bytes.is_empty() => Self::NoPieceYet,
+            // The wildcard below is over a byte value, not over an enum: every byte that is not
+            // `b' '` answers the same way, and there are two hundred and fifty-five of them.
+            Self::NoPieceYet => match bytes.first() {
+                Some(b' ') => Self::FirstPieceBeganWithSpace,
+                _ => Self::FirstPieceHadNoSpace,
+            },
+            Self::FirstPieceBeganWithSpace => Self::FirstPieceBeganWithSpace,
+            Self::FirstPieceHadNoSpace => Self::FirstPieceHadNoSpace,
+        }
+    }
+
+    /// Whether reader-text rendering of this stream would show one byte less than the verbatim
+    /// stream a constraint validated.
+    #[must_use]
+    pub const fn reader_text_would_lose_a_byte(self) -> bool {
+        matches!(self, Self::FirstPieceBeganWithSpace)
+    }
+
+    /// The word this policy is reported under, for a trace and for the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoPieceYet => "no-piece-yet",
+            Self::FirstPieceBeganWithSpace => "first-piece-began-with-space",
+            Self::FirstPieceHadNoSpace => "first-piece-had-no-space",
+        }
+    }
+}
+
+/// **Every schema domain a pin of this module is taken under, written once.**
+///
+/// The three constants below are views of this array, so the names admission passes to
+/// [`version_of`] and the names `every_pin_domain_crosses_the_abi` puts through the ABI conversion
+/// are the same values. The first version of that test carried its own literals for two of the
+/// three: lengthening the production tokenizer domain to thirty-six bytes left it green, which is
+/// the defect class a card run had already found once.
+///
+/// **Twenty-seven characters for the configuration domain, because thirty-two is the ABI limit.**
+/// `ContentHashRepr` carries a schema name in thirty-two bytes and refuses a longer one
+/// (`SchemaNameTooLong`), so a pin named past that cannot cross to a plugin at all — the model
+/// snapshot would be unrepresentable and every load would refuse. The name that pin used to carry,
+/// `tenta-serving-configuration-version`, was thirty-five, and the refusal it produced is what found
+/// it. The other two were already inside the limit.
+const PIN_DOMAINS: [&str; 3] = [
+    "tenta-serving-tokenizer-version",
+    "tenta-serving-model-version",
+    "tenta-serving-configuration",
+];
+
+/// The schema domain of the tokenizer pin. See [`PIN_DOMAINS`].
+const TOKENIZER_VERSION_DOMAIN: &str = PIN_DOMAINS[0];
+
+/// The schema domain of the model pin. See [`PIN_DOMAINS`].
+const MODEL_VERSION_DOMAIN: &str = PIN_DOMAINS[1];
+
+/// The schema domain of the configuration pin. See [`PIN_DOMAINS`].
+const CONFIGURATION_VERSION_DOMAIN: &str = PIN_DOMAINS[2];
+
+/// The SHA-256 of a whole file, read in bounded chunks.
+fn file_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0_u8; 1 << 20];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(chunk.get(..read).unwrap_or_default());
+    }
+}
+
+/// A version identifier for one frozen profile, in a named domain.
+///
+/// Derived from the profile rather than from the file's bytes, and that is a limitation worth
+/// naming: two files of the same length that both passed `FrozenGguf::open`'s identity check would
+/// pin the same version. `FrozenGguf::open` is what makes the identity exact; this is the handle the
+/// flow compares pins with.
+///
+/// It returns a result rather than swallowing `SchemaId::new`'s refusal, so a domain name that
+/// stopped being canonical is a refusal at admission and not a version pin nobody looked at.
+fn version_of(domain: &str, profile: FrozenModelProfile) -> ServingResult<ContentHash> {
+    let mut bytes = [0_u8; 32];
+    let length = profile.file_len().to_le_bytes();
+    bytes[..8].copy_from_slice(&length);
+    bytes[8] = profile_code(profile);
+    let schema = SchemaId::new(domain, 1).map_err(|error| {
+        ServingRefusal::Authorization(tenta_security::SecurityRefusal::Core(error))
+    })?;
+    Ok(ContentHash::new(schema, bytes))
+}
+
+/// A byte naming the profile inside a version pin.
+const fn profile_code(profile: FrozenModelProfile) -> u8 {
+    match profile {
+        FrozenModelProfile::BielikQ4Km => 1,
+        FrozenModelProfile::Bielik7BQ4Km => 2,
+        FrozenModelProfile::Qwen36Nvfp4 => 3,
+        FrozenModelProfile::Qwen3827BQ4Km => 4,
+        FrozenModelProfile::JinaV5SmallQ5Km => 5,
+        FrozenModelProfile::Qwen3Reranker06BQ5Km => 6,
+        FrozenModelProfile::JinaV5SmallRetrievalQ8 => 7,
+        FrozenModelProfile::Qwen3Reranker06BQ8 => 8,
+        FrozenModelProfile::JinaV5SmallTextMatchingQ8 => 9,
+        FrozenModelProfile::JinaRerankerV3Q8 => 10,
+        FrozenModelProfile::JinaRerankerV3MlxQ8 => 11,
+        FrozenModelProfile::Qwen3Reranker4BQ8 => 12,
+        FrozenModelProfile::NemotronEmbed1bQ8 => 13,
+        FrozenModelProfile::NemotronRerank1bQ8 => 14,
+        FrozenModelProfile::JinaV5SmallRetrievalMlx4Bit => 15,
+        FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit => 16,
+        FrozenModelProfile::Qwen35_08BQ4Km => 17,
+        FrozenModelProfile::Qwen35_4BQ4Km => 18,
+        FrozenModelProfile::EmbeddingGemma2Q8 => 19,
+        FrozenModelProfile::EmbeddingGemma2UdQ4KXl => 20,
+        FrozenModelProfile::EmbeddingGemma2UdQ5KXl => 21,
+        FrozenModelProfile::EmbeddingGemma2UdQ6KXlQ8Ple => 22,
+        FrozenModelProfile::EmbeddingGemma2Bf16Q8 => 23,
+        FrozenModelProfile::EmbeddingGemma2SafetensorsQ8 => 24,
+        FrozenModelProfile::EmbeddingGemma2Mlx4Bit => 25,
+        FrozenModelProfile::EmbeddingGemma2Mlx5Bit => 26,
+        FrozenModelProfile::EmbeddingGemma2Mlx6Bit => 27,
+        FrozenModelProfile::EmbeddingGemma2Mlx8Bit => 28,
+        FrozenModelProfile::Qwen3827BMxfp4 => 29,
+        FrozenModelProfile::Qwen3827BStockQ4Km => 30,
+        FrozenModelProfile::Olmoe1b7bQ4Km => 31,
+        FrozenModelProfile::Qwen3827BNvfp4 => 32,
+    }
+}
+
+#[cfg(all(test, feature = "fixture"))]
+pub(crate) mod tests {
+    use super::*;
+    use tenta_device::plugin::repr::ContentHashRepr;
+
+    use std::fs::{OpenOptions, remove_file};
+    use std::io::Write;
+    use tenta_model_formats::{GgufDocument, ValueType, test_support};
+
+    fn push_string(bytes: &mut Vec<u8>, value: &[u8]) {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value);
+    }
+
+    fn push_key(bytes: &mut Vec<u8>, key: &[u8], value_type: ValueType) {
+        push_string(bytes, key);
+        bytes.extend_from_slice(&(value_type as u32).to_le_bytes());
+    }
+
+    fn push_array_header(bytes: &mut Vec<u8>, element_type: ValueType, count: u64) {
+        bytes.extend_from_slice(&(element_type as u32).to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+    }
+
+    fn tiny_model_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&11u64.to_le_bytes());
+
+        push_key(&mut bytes, b"tokenizer.ggml.model", ValueType::String);
+        push_string(&mut bytes, b"llama");
+        push_key(&mut bytes, b"tokenizer.ggml.pre", ValueType::String);
+        push_string(&mut bytes, b"default");
+        push_key(&mut bytes, b"tokenizer.ggml.tokens", ValueType::Array);
+        push_array_header(&mut bytes, ValueType::String, 1);
+        push_string(&mut bytes, b"a");
+        push_key(&mut bytes, b"tokenizer.ggml.token_type", ValueType::Array);
+        push_array_header(&mut bytes, ValueType::Int32, 1);
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        push_key(&mut bytes, b"tokenizer.ggml.scores", ValueType::Array);
+        push_array_header(&mut bytes, ValueType::Float32, 1);
+        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        push_key(
+            &mut bytes,
+            b"tokenizer.ggml.bos_token_id",
+            ValueType::Uint32,
+        );
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        push_key(
+            &mut bytes,
+            b"tokenizer.ggml.eos_token_id",
+            ValueType::Uint32,
+        );
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        push_key(&mut bytes, b"tokenizer.ggml.add_bos_token", ValueType::Bool);
+        bytes.push(0);
+        push_key(&mut bytes, b"tokenizer.ggml.add_eos_token", ValueType::Bool);
+        bytes.push(0);
+        push_key(
+            &mut bytes,
+            b"tokenizer.ggml.add_space_prefix",
+            ValueType::Bool,
+        );
+        bytes.push(0);
+        push_key(&mut bytes, b"tokenizer.chat_template", ValueType::String);
+        push_string(&mut bytes, b"{{bos_token}}");
+
+        push_string(&mut bytes, b"weight");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let data_offset = bytes.len().next_multiple_of(32);
+        bytes.resize(data_offset, 0);
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        bytes
+    }
+
+    fn q8_model_bytes() -> Vec<u8> {
+        let mut bytes = tiny_model_bytes();
+        let mut old_tensor_info = Vec::new();
+        push_string(&mut old_tensor_info, b"weight");
+        old_tensor_info.extend_from_slice(&1u32.to_le_bytes());
+        old_tensor_info.extend_from_slice(&1u64.to_le_bytes());
+        old_tensor_info.extend_from_slice(&0u32.to_le_bytes());
+        old_tensor_info.extend_from_slice(&0u64.to_le_bytes());
+        let tensor_info_start = bytes
+            .windows(old_tensor_info.len())
+            .position(|window| window == old_tensor_info)
+            .expect("tiny tensor info");
+        bytes.truncate(tensor_info_start);
+        push_string(&mut bytes, b"weight");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&512u64.to_le_bytes());
+        bytes.extend_from_slice(&33u64.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let data_offset = bytes.len().next_multiple_of(32);
+        bytes.resize(data_offset, 0);
+        for row in 0..33 {
+            for step in 0..2 {
+                for block in 0..8 {
+                    let source_start = ((row * 2 + step) * 8 + block) * 34;
+                    let scale =
+                        0x1200_u16 + (row as u16) * 0x40 + (step as u16) * 0x10 + block as u16;
+                    bytes.extend_from_slice(&scale.to_le_bytes());
+                    for byte in 0..32 {
+                        bytes.push((row * 53 + step * 37 + block * 11 + byte) as u8);
+                    }
+                    debug_assert_eq!(bytes.len(), data_offset + source_start + 34);
+                }
+            }
+        }
+        bytes
+    }
+
+    fn temporary_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "tentaforge-serving-model-{label}-{}",
+            std::process::id()
+        ))
+    }
+
+    fn admitted_fixture(
+        label: &str,
+        bytes: Vec<u8>,
+        profile: FrozenModelProfile,
+    ) -> (std::path::PathBuf, AdmittedModel) {
+        let path = temporary_path(label);
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("temporary model file");
+        output.write_all(&bytes).expect("temporary model bytes");
+        drop(output);
+
+        let mut read = tenta_model_formats::GgufReadConstruction::<std::io::Empty>::holding(
+            tenta_model_formats::GgufReadInput::Path {
+                path: path.to_path_buf(),
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut read, None).expect("fixture model document");
+        let tenta_model_formats::GgufReadOutcome::Ready(read) = read.into_ready() else {
+            panic!("the fixture retains its whole actual path read");
+        };
+        let expected_digest = read.document().sha256();
+        let tenta_model_formats::FrozenOutcome::Ready(frozen) = test_support::frozen(read, profile)
+        else {
+            panic!("the fieldwise fixture retains its actual completed source");
+        };
+        let mut original = TokenizerConstruction::prepare(
+            frozen,
+            profile,
+            TokenizerConstructionPurpose::Tokenizer {
+                vocabulary_limits: VocabularyLimits::default(),
+            },
+        );
+        assert!(tenta_tokenizer::test_support::assemble_original_document(
+            &mut original,
+            profile.sha256(),
+        ));
+        let eos_token = original
+            .tokenizer()
+            .expect("assembled fixture tokenizer")
+            .end_of_sequence();
+        let model = AdmittedModel {
+            profile,
+            tokenized_source: AdmittedModelSource::FieldwiseFixture(original),
+            eos_token,
+            tokenizer_version: version_of(TOKENIZER_VERSION_DOMAIN, profile)
+                .expect("tokenizer version"),
+            model_version: version_of(MODEL_VERSION_DOMAIN, profile).expect("model version"),
+        };
+        assert_eq!(model.source().sha256(), expected_digest);
+        assert_eq!(
+            model.end_of_sequence(),
+            model
+                .tokenizer()
+                .expect("fixture tokenizer")
+                .end_of_sequence()
+        );
+        (path, model)
+    }
+
+    #[test]
+    fn fieldwise_tokenizer_fixture_retains_real_source_without_ready_admission() {
+        let (path, model) = admitted_fixture(
+            "fieldwise-not-admitted",
+            tiny_model_bytes(),
+            FrozenModelProfile::BielikQ4Km,
+        );
+        let digest = model.source().sha256();
+        assert_ne!(digest, model.profile().sha256());
+        let tokenizer = model.tokenizer().expect("the actual fixture tokenizer");
+        assert_eq!(
+            tokenizer.contract().source_model_sha256,
+            model.profile().sha256()
+        );
+        let tokens = tokenizer.token_count();
+        let AdmittedModelSource::FieldwiseFixture(original) = model.tokenized_source else {
+            panic!("fieldwise construction cannot be source admitted");
+        };
+        let TokenizerConstructionOutcome::Interrupted(original) = original.into_ready() else {
+            panic!("fieldwise assembly cannot yield either ready branch");
+        };
+        assert_eq!(original.source().sha256(), digest);
+        assert_eq!(
+            original
+                .tokenizer()
+                .expect("retained actual assembly")
+                .token_count(),
+            tokens
+        );
+        std::fs::remove_file(path).expect("remove the fixture path");
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn tiny_gemma_model(label: &str) -> (std::path::PathBuf, AdmittedModel) {
+        use tenta_model_formats::WrittenValue::{
+            Bool, Float32, Int32Array, String as Text, StringArray, Uint32,
+        };
+        let mut tokens: Vec<String> = ["<pad>", "<eos>", "<bos>", "<unk>"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut kinds = vec![3; 4];
+        for byte in 0..=255 {
+            tokens.push(format!("<0x{byte:02X}>"));
+            kinds.push(6);
+        }
+        tokens.extend(["a", "▁", "▁a"].into_iter().map(str::to_owned));
+        kinds.extend([1, 1, 1]);
+        let metadata = vec![
+            ("gemma-embedding2.rope.freq_base".into(), Float32(1e6)),
+            (
+                "gemma-embedding2.attention.layer_norm_rms_epsilon".into(),
+                Float32(1e-6),
+            ),
+            ("tokenizer.ggml.model".into(), Text("gemma4".into())),
+            ("tokenizer.ggml.tokens".into(), StringArray(tokens)),
+            ("tokenizer.ggml.token_type".into(), Int32Array(kinds)),
+            (
+                "tokenizer.ggml.merges".into(),
+                StringArray(vec!["▁ a".into()]),
+            ),
+            ("tokenizer.ggml.bos_token_id".into(), Uint32(2)),
+            ("tokenizer.ggml.eos_token_id".into(), Uint32(1)),
+            ("tokenizer.ggml.unknown_token_id".into(), Uint32(3)),
+            ("tokenizer.ggml.padding_token_id".into(), Uint32(0)),
+            ("tokenizer.ggml.add_bos_token".into(), Bool(true)),
+            ("tokenizer.ggml.add_eos_token".into(), Bool(true)),
+            ("tokenizer.ggml.add_space_prefix".into(), Bool(false)),
+            (
+                "tokenizer.chat_template".into(),
+                Text("{{bos_token}}".into()),
+            ),
+        ];
+        let mut bytes = Vec::new();
+        tenta_model_formats::write_gguf(&mut bytes, &metadata, &[], |_, _| Ok(())).unwrap();
+        admitted_fixture(label, bytes, FrozenModelProfile::EmbeddingGemma2Q8)
+    }
+
+    pub(crate) fn tiny_model(label: &str) -> (std::path::PathBuf, AdmittedModel) {
+        admitted_fixture(label, tiny_model_bytes(), FrozenModelProfile::BielikQ4Km)
+    }
+
+    pub(crate) fn q8_model(label: &str) -> (std::path::PathBuf, AdmittedModel) {
+        admitted_fixture(label, q8_model_bytes(), FrozenModelProfile::BielikQ4Km)
+    }
+
+    /// **A model whose shape cannot be read is a model whose seats do not rewind.**
+    ///
+    /// `seats_rewind` is what every executor answers `ModelStepExecutor::seats_rewind` from, and
+    /// `true` is the answer that reuses a truncated seat and restores parked bytes. A file that
+    /// declares no readable shape — the tiny fixture declares none of the widths — is answered
+    /// `false`, the answer that cannot produce a wrong row.
+    ///
+    /// **Mutation.** Answer `true` for a shape that cannot be read, or force `seats_rewind` to
+    /// `true`: this fails.
+    #[test]
+    fn a_model_whose_shape_cannot_be_read_does_not_rewind() {
+        let (path, model) = tiny_model("rewind");
+        assert!(
+            model.declared_shape().is_err(),
+            "the tiny fixture declares a shape, so this test says nothing"
+        );
+        assert!(
+            !model.seats_rewind(),
+            "a model whose shape cannot be read was said to rewind"
+        );
+        drop(model);
+        remove_file(path).expect("remove temporary model file");
+    }
+
+    #[test]
+    fn source_projection_keeps_gguf_identity_domain_and_length() {
+        let (path, model) = tiny_model("identity");
+        let identity = model
+            .source_artifact_hash()
+            .expect("source identity projection");
+        assert_eq!(identity.domain().name(), "gguf-artifact");
+        assert_eq!(identity.domain().version(), 1);
+        let bytes = tiny_model_bytes();
+        let mut source = tenta_model_formats::GgufReadConstruction::holding(
+            tenta_model_formats::GgufReadInput::Reader {
+                reader: &bytes[..],
+                file_len: bytes.len() as u64,
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut source, None).expect("tiny model document");
+        let tenta_model_formats::GgufReadOutcome::Ready(source) = source.into_ready() else {
+            panic!("the tiny source must retain its completed document");
+        };
+        let expected = source.document().sha256();
+        assert_eq!(identity.digest(), &expected);
+        assert_eq!(
+            model.source_artifact_length(),
+            tiny_model_bytes().len() as u64
+        );
+        drop(model);
+        remove_file(path).expect("remove temporary model file");
+    }
+
+    #[test]
+    fn bounded_source_reads_project_refusals_and_preserve_destination() {
+        let (path, model) = tiny_model("source-read");
+        let offset = model.source_artifact_length() - 4;
+        let mut bytes = [0xaa; 4];
+        model.read_into(offset, &mut bytes).expect("source payload");
+        assert_eq!(bytes, [1, 2, 3, 4]);
+
+        let mut unchanged = [0xaa; 1];
+        assert!(matches!(
+            model.read_into(model.source_artifact_length(), &mut unchanged),
+            Err(ServingRefusal::ModelAdmissionRefused { .. })
+        ));
+        assert_eq!(unchanged, [0xaa; 1]);
+        drop(model);
+        remove_file(path).expect("remove temporary model file");
+    }
+
+    #[test]
+    fn allocating_tensor_reads_preserve_empty_results_and_refuse_invalid_extents() {
+        let (path, model) = tiny_model("tensor-read");
+        let tensor = model.tensor("weight").expect("tiny tensor");
+        assert!(
+            tensor
+                .read(u64::MAX, 0)
+                .expect("empty tensor read")
+                .is_empty()
+        );
+        assert!(tensor.read_f32(0).expect("empty f32 read").is_empty());
+        let error = tensor
+            .read(0, usize::MAX)
+            .expect_err("an invalid extent is refused before allocation");
+        match error {
+            ServingRefusal::ModelTensorRefused { reason, .. } => {
+                assert_eq!(reason, "TensorRangeOutOfBounds")
+            }
+            other => panic!("expected a tensor refusal, got {other:?}"),
+        }
+        let mut unchanged = [0xaa; 2];
+        assert!(matches!(
+            tensor.read_into(3, &mut unchanged),
+            Err(ServingRefusal::ModelTensorRefused { .. })
+        ));
+        assert_eq!(unchanged, [0xaa; 2]);
+        drop(model);
+        remove_file(path).expect("remove temporary model file");
+    }
+
+    #[test]
+    fn snapshot_refuses_a_fixture_shape_instead_of_inventing_identity() {
+        let (path, model) = tiny_model("snapshot-shape");
+        let error = model.snapshot().expect_err("incomplete fixture shape");
+        assert!(matches!(
+            error,
+            ServingRefusal::ModelAdmissionRefused {
+                subject: "the model shape",
+                ..
+            }
+        ));
+        drop(model);
+        remove_file(path).expect("remove temporary model file");
+    }
+
+    #[test]
+    fn canonical_shape_identity_includes_float_bits_and_recurrence_tag() {
+        let mut shape = tenta_core_types::ModelShape {
+            moe: None,
+            stream: None,
+            layers: 40,
+            hidden: 4096,
+            feed_forward: 11264,
+            query_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            kv_elements: 1024,
+            rotary_dim: 128,
+            rope_base: 1_000_000.0,
+            epsilon: 1.0e-5,
+            context: 32768,
+            vocabulary: 32128,
+            recurrence: None,
+        };
+        let original = hash_shape(&shape).expect("shape hash");
+        shape.epsilon = f32::from_bits(shape.epsilon.to_bits() ^ 1);
+        assert_ne!(original, hash_shape(&shape).expect("changed float hash"));
+        shape.epsilon = 1.0e-5;
+        shape.recurrence = Some(tenta_core_types::RecurrenceShape {
+            state: 128,
+            key_heads: 16,
+            value_heads: 48,
+            conv_kernel: 4,
+            full_attention_interval: 4,
+        });
+        assert_ne!(
+            original,
+            hash_shape(&shape).expect("changed recurrence hash")
+        );
+    }
+
+    #[test]
+    fn canonical_snapshot_identity_uses_the_v1_prefix_and_transcript() {
+        let schema = SchemaId::new("model-snapshot", 1).expect("snapshot schema");
+        assert_eq!(schema.canonical_prefix(), b"tentaforge/model-snapshot/1\0");
+        let hash_with_byte = |domain: &str, byte| {
+            ContentHash::new(SchemaId::new(domain, 1).expect("hash schema"), [byte; 32])
+        };
+        let shape = tenta_core_types::ModelShape {
+            moe: None,
+            stream: None,
+            layers: 1,
+            hidden: 2,
+            feed_forward: 3,
+            query_heads: 4,
+            kv_heads: 5,
+            head_dim: 6,
+            kv_elements: 7,
+            rotary_dim: 8,
+            rope_base: 1.5,
+            epsilon: 0.5,
+            context: 9,
+            vocabulary: 10,
+            recurrence: None,
+        };
+        let profile = ProfileDescriptor {
+            name: "fixture".to_owned(),
+            version: 1,
+            body_hash: hash_with_byte("profile-body", 2),
+            schema_ref: hash_with_byte("profile-schema", 3),
+        };
+        let pins = PinnedVersions::pin(
+            hash_with_byte("model-pin", 4),
+            hash_with_byte("processor-pin", 5),
+            hash_with_byte("configuration-pin", 6),
+            9,
+        );
+        let hash = hash_snapshot(
+            &hash_with_byte("gguf-artifact", 1),
+            11,
+            &profile,
+            &shape,
+            &hash_shape(&shape).expect("shape hash"),
+            &pins,
+        )
+        .expect("snapshot transcript hash");
+        assert_eq!(hash.domain().name(), "model-snapshot");
+        assert_eq!(
+            hash.digest(),
+            &[
+                0x2f, 0xae, 0x9a, 0x66, 0x56, 0x92, 0x03, 0xcb, 0x43, 0xfd, 0x0a, 0x21, 0x28, 0x25,
+                0xf3, 0x67, 0xf3, 0xf8, 0xa2, 0x1b, 0xa3, 0x1b, 0x69, 0x50, 0xec, 0xb2, 0x90, 0xd7,
+                0x86, 0x3e, 0xf9, 0x8d,
+            ]
+        );
+    }
+
+    #[test]
+    fn recurrent_shape_and_snapshot_match_independent_goldens() {
+        let shape = tenta_core_types::ModelShape {
+            moe: None,
+            stream: None,
+            layers: 1,
+            hidden: 2,
+            feed_forward: 3,
+            query_heads: 4,
+            kv_heads: 5,
+            head_dim: 6,
+            kv_elements: 7,
+            rotary_dim: 8,
+            rope_base: 1.5,
+            epsilon: 0.5,
+            context: 9,
+            vocabulary: 10,
+            recurrence: Some(tenta_core_types::RecurrenceShape {
+                state: 11,
+                key_heads: 12,
+                value_heads: 13,
+                conv_kernel: 14,
+                full_attention_interval: 15,
+            }),
+        };
+        let shape_hash = hash_shape(&shape).expect("recurrent shape hash");
+        assert_eq!(
+            shape_hash.digest(),
+            &[
+                0xbe, 0x74, 0x3e, 0x0b, 0x1d, 0x93, 0xdc, 0xd5, 0xe3, 0x84, 0x2b, 0x7e, 0x8b, 0x13,
+                0x33, 0x44, 0x62, 0x39, 0xdb, 0x26, 0x4e, 0x0e, 0x78, 0x4f, 0x48, 0x8e, 0x0b, 0x66,
+                0xb2, 0x93, 0xa1, 0x4d,
+            ]
+        );
+        let profile = ProfileDescriptor {
+            name: "fixture".to_owned(),
+            version: 1,
+            body_hash: ContentHash::new(
+                SchemaId::new("profile-body", 1).expect("profile body schema"),
+                [2; 32],
+            ),
+            schema_ref: ContentHash::new(
+                SchemaId::new("profile-schema", 1).expect("profile schema"),
+                [3; 32],
+            ),
+        };
+        let pins = PinnedVersions::pin(
+            ContentHash::new(
+                SchemaId::new("model-pin", 1).expect("model pin schema"),
+                [4; 32],
+            ),
+            ContentHash::new(
+                SchemaId::new("processor-pin", 1).expect("processor pin schema"),
+                [5; 32],
+            ),
+            ContentHash::new(
+                SchemaId::new("configuration-pin", 1).expect("configuration pin schema"),
+                [6; 32],
+            ),
+            9,
+        );
+        let snapshot_hash = hash_snapshot(
+            &ContentHash::new(
+                SchemaId::new("gguf-artifact", 1).expect("artifact schema"),
+                [1; 32],
+            ),
+            11,
+            &profile,
+            &shape,
+            &shape_hash,
+            &pins,
+        )
+        .expect("recurrent snapshot hash");
+        assert_eq!(
+            snapshot_hash.digest(),
+            &[
+                0x3f, 0x82, 0x91, 0x44, 0xa0, 0x4b, 0xcf, 0xc9, 0xd1, 0x16, 0x8c, 0xf5, 0x48, 0x57,
+                0x9f, 0x2e, 0xe0, 0xbc, 0x60, 0x0a, 0xb0, 0x4d, 0xbd, 0x47, 0xbe, 0x15, 0xee, 0x01,
+                0xd2, 0x23, 0x13, 0xb4,
+            ]
+        );
+
+        for (label, field) in [
+            ("state", 0_u8),
+            ("key heads", 1),
+            ("value heads", 2),
+            ("convolution kernel", 3),
+            ("full attention interval", 4),
+        ] {
+            let mut changed = shape;
+            let recurrence = changed.recurrence.as_mut().expect("recurrent shape field");
+            match field {
+                0 => recurrence.state += 1,
+                1 => recurrence.key_heads += 1,
+                2 => recurrence.value_heads += 1,
+                3 => recurrence.conv_kernel += 1,
+                4 => recurrence.full_attention_interval += 1,
+                _ => unreachable!("recurrence field index"),
+            }
+            assert_ne!(
+                hash_shape(&changed).expect("mutated recurrent shape hash"),
+                shape_hash,
+                "changing {label} must change the shape identity"
+            );
+        }
+    }
+
+    /// **Every hash a model snapshot carries has to fit the ABI's schema-name field.**
+    ///
+    /// `ContentHashRepr` holds thirty-two bytes of schema name and refuses a longer one, so a pin
+    /// named past that makes the snapshot unrepresentable and every model load refuses — which is
+    /// exactly what `tenta-serving-configuration-version` did at thirty-five characters. The domains
+    /// are read from [`PIN_DOMAINS`] — the same constants admission passes to [`version_of`] — and
+    /// each is put through the conversion, so the next one that grows is caught by a test rather
+    /// than by a load on the card.
+    ///
+    /// Mutation caught: any of the three domains lengthened past thirty-two.
+    #[test]
+    fn every_pin_domain_crosses_the_abi() {
+        for domain in PIN_DOMAINS {
+            assert!(
+                domain.len() <= ContentHashRepr::SCHEMA_NAME_CAPACITY,
+                "{domain} is {} bytes and the ABI carries {}",
+                domain.len(),
+                ContentHashRepr::SCHEMA_NAME_CAPACITY
+            );
+            let hash = version_of(domain, FrozenModelProfile::Bielik7BQ4Km).expect("a pin");
+            ContentHashRepr::of(&hash).expect("the pin crosses the ABI");
+        }
+    }
+
+    /// **Every admitted file's prompts tokenize to the same ids, before and after BOS became
+    /// optional** (TF-P02-077, the PM's decision on review M-4). For each frozen file present in
+    /// the bench directory (`TENTA_BENCH_MODELS` or `<test models>/bench`), three texts — Polish
+    /// and English prose, and a ChatML turn with its markers — are encoded with no framing, and with
+    /// the model's own framing where it declares one (an undeclared flag resolved to "add nothing"),
+    /// and every id list is hashed. The digests were taken on the code before the change and pinned
+    /// here; the BOS id each contract reads is pinned beside them.
+    ///
+    /// **What it cannot see** (the second review's LOW 5): none of these eight files asks for a BOS
+    /// — the Bielik files declare `add_bos_token = false` and the others declare none or false — so
+    /// no id list here begins with one, and a BOS dropped from a file that asks for it is not
+    /// visible. That case is the tokenizer's fixture test
+    /// `a_file_that_asks_for_its_bos_gets_exactly_one_where_framing_asks`.
+    ///
+    /// **Mutation.** Read an absent BOS as the end token again (the alias), change any id of the
+    /// prompts' tokenization, or prepend a BOS where a file does not ask for one: a pin moves.
+    #[test]
+    #[ignore = "reads every frozen model file in the bench directory, up to 16 GB each"]
+    fn every_admitted_file_tokenizes_its_prompts_as_before() {
+        use sha2::{Digest, Sha256};
+        use tenta_tokenizer::{AddedTokens, EncodeOptions, SpecialTokenParsing};
+        const TEXTS: [&str; 3] = [
+            "Wisła jest najdłuższą rzeką Polski: zażółć gęślą jaźń, 1047 km.",
+            "The quick brown fox jumps over the lazy dog; 2 + 2 = 4.",
+            "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+        ];
+        let directory = std::env::var_os("TENTA_BENCH_MODELS").map_or_else(
+            || std::path::PathBuf::from(tenta_test_models::path("bench")),
+            Into::into,
+        );
+        // The digests taken on `4757d8a2`, before BOS became optional; the BOS each contract now
+        // reads (`None` for the Qwen3.5 files, which declare none — the alias wrote 248046).
+        const BIELIK: &str = "76e01f0036e36505ddde03aa29e5171d4236685aec48bc2ebbe66de19b790c22";
+        const QWEN35_FAMILY: &str =
+            "47defe5810478fe97423a468913fab14cd4fb7251e7740da7aa68efedfce436e";
+        const QWEN3: &str = "e31d34923df176c1abe4c4442b1d70e316835f2c5f197a409cf486bab350d15c";
+        let mut lines = Vec::new();
+        let mut checked = 0;
+        for (name, expected, bos) in [
+            ("bielik-7b-Q4_K_M.gguf", BIELIK, Some(1)),
+            ("bielik-11b-Q4_K_M.gguf", BIELIK, Some(1)),
+            ("qwen38-27b-Q4_K_M.gguf", QWEN35_FAMILY, Some(248_044)),
+            ("qwen36-27b-NVFP4.gguf", QWEN35_FAMILY, Some(248_044)),
+            ("jina-v5-small-retrieval-Q5_K_M.gguf", QWEN3, Some(151_643)),
+            ("Qwen3-Reranker-0.6B-q5_k_m.gguf", QWEN3, Some(151_643)),
+            ("Qwen3.5-0.8B-Q4_K_M.gguf", QWEN35_FAMILY, None),
+            ("Qwen3.5-4B-Q4_K_M.gguf", QWEN35_FAMILY, None),
+        ] {
+            let path = directory.join(name);
+            if !path.is_file() {
+                lines.push(format!("{name} absent"));
+                continue;
+            }
+            let mut original = ModelAdmissionBody::prepare();
+            assert!(
+                AdmittedModel::admit(&mut original, &path),
+                "{name}: {:?}",
+                original.refusal().map(|cause| cause.to_string())
+            );
+            let model = original.model().expect("admitted");
+            let tokenizer = model.tokenizer().expect("a tokenizer");
+            let mut digest = Sha256::new();
+            for text in TEXTS {
+                for added in [
+                    AddedTokens::None,
+                    AddedTokens::ResolvingUndeclared {
+                        beginning: false,
+                        end: false,
+                    },
+                ] {
+                    let ids = tokenizer
+                        .encode(
+                            text.as_bytes(),
+                            EncodeOptions {
+                                special_tokens: SpecialTokenParsing::AsMarkers,
+                                added,
+                            },
+                        )
+                        .expect("encoded");
+                    digest.update((ids.len() as u32).to_le_bytes());
+                    for id in ids {
+                        digest.update(id.to_le_bytes());
+                    }
+                }
+            }
+            let hex: String = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            lines.push(format!(
+                "{name} bos={:?} eos={} ids_sha256={hex}",
+                tokenizer.contract().special_tokens.bos,
+                tokenizer.contract().special_tokens.eos
+            ));
+            assert_eq!(hex, expected, "{name}: the prompts' ids moved");
+            assert_eq!(tokenizer.contract().special_tokens.bos, bos, "{name}: BOS");
+            checked += 1;
+        }
+        println!("{}", lines.join("\n"));
+        assert!(checked > 0, "no frozen file was found to check");
+    }
+}

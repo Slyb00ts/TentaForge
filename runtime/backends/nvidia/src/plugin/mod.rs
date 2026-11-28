@@ -1,0 +1,113 @@
+// =============================================================================
+// File: mod.rs
+// Description: The NVIDIA backend's side of the Plugin ABI: what it declares, the C surface that
+//              declares it, the state behind that surface, and the two ways it is hosted.
+// Example: let tables = plugin::tables::tables();
+// =============================================================================
+
+//! The skeleton offers exactly the groups [`capability`] admits: core, telemetry/health, memory,
+//! queues/events and the opened device identity (group 14). Every other group is absent. Memory
+//! is real device memory on one CUDA card per device entry, through `crate::driver`; every
+//! operation completes inside its own call, so the events it hands out are already complete.
+//! Nothing here compiles or runs a kernel, so no `CoreInference` scope is confirmed.
+//!
+//! ## Where the `unsafe` is
+//!
+//! [`ffi`] dereferences the caller's pointers after checking them; `crate::driver::ffi` is the
+//! CUDA driver boundary. Everything else in this module is safe Rust.
+
+mod async_step;
+pub mod capability;
+mod card;
+#[cfg(test)]
+pub(crate) use card::test_cards_or_skip;
+mod chained_greedy;
+mod composition;
+mod encode;
+pub(crate) mod error;
+mod executor;
+mod ffi;
+mod graph;
+mod image_runs;
+pub use graph::{graph_class_cap, serial_fallbacks};
+pub mod hosting;
+mod identity;
+mod model_load;
+
+pub(crate) mod model_tables;
+mod models;
+pub(crate) use models::kernel_block_indices;
+pub use models::workspace_pool_blocks;
+mod pass_cost;
+mod pinned_pool;
+pub use pass_cost::pass_cost_of;
+mod placement;
+mod runtime_overhead;
+#[cfg(test)]
+pub(crate) use placement::planned_streamed_cut;
+pub use placement::{
+    HYBRID_WIDE_MIN_CARD, NVIDIA_LONGEST_PROMPT_PASS, SEAT_RECORD_STATE_VALUE_BYTES,
+    encoder_step_allocations, engine_pass_rows, one_budget_seat_records, packed_pass_ceiling,
+    packed_pass_rows, prefill_call_rows, prefill_call_rule, seat_record_bytes, wide_pass_ceiling,
+};
+#[cfg(test)]
+pub(crate) use placement::{StreamedCut, shape_repr_of, working_set_in_mode};
+#[cfg(test)]
+pub(crate) use precision::effective;
+pub use runtime_overhead::runtime_overhead_bytes;
+#[cfg(test)]
+pub(crate) use seats::{MapSpilled, NvidiaSeatPool, SpillRule};
+#[cfg(test)]
+pub(crate) use span::{NvidiaResidentEngine, NvidiaTensorGroup, rank_order, stream_past_the_pool};
+mod precision;
+mod reason;
+#[cfg(test)]
+mod refusal_golden_tests;
+mod resident_weights;
+mod seats;
+mod serving;
+mod sharing;
+mod span;
+mod speech;
+pub mod tables;
+mod voice;
+
+/// The step logic's engine calls, which `crate::dense_step` answers for the dense llama engine.
+pub(crate) use serving::{NvidiaSpeechRegion, ServedPoolDevice, StepEngine, empty_page_window};
+
+/// The conformance matrix, behind the `matrix` feature: `tenta-conformance` is unshipped by design.
+#[cfg(all(test, feature = "matrix"))]
+mod matrix;
+#[cfg(test)]
+mod memory_parts_tests;
+#[cfg(test)]
+mod release_golden_tests;
+#[cfg(test)]
+mod speech_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vision_tests;
+#[cfg(test)]
+mod voice_tests;
+#[cfg(test)]
+mod working_set_tests;
+
+/// **Whether a model of resident profile `profile` runs on the hybrid engine** (one card's `engine::Engine`): the
+/// mixed Qwen 3.x profiles.
+#[must_use]
+pub fn hybrid_card_profile(profile: &str) -> bool {
+    model_load::PROFILE_NAMES[..4].contains(&profile)
+}
+
+/// **Whether a model of resident profile `profile` runs on the dense decoder** (`dense::LlamaEngine`).
+#[must_use]
+pub(crate) fn dense_card_profile(profile: &str) -> bool {
+    profile == model_load::NVIDIA_DENSE_PROFILE_NAME
+}
+
+/// **Whether a model of resident profile `profile` runs on the whole-input encoder** (`encoder::NvidiaEncoderEngine`).
+#[must_use]
+pub fn encoder_profile(profile: &str) -> bool {
+    model_load::ENCODER_PROFILE_NAMES.contains(&profile)
+}

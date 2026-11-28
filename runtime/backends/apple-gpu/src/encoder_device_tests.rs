@@ -1,0 +1,782 @@
+// =============================================================================
+// File: encoder_device_tests.rs
+// Description: Physical differential controls for bidirectional/sliding attention, compensated
+//              rotary and encoder reduction/activation kernels, using independent arithmetic.
+// Example: cargo test -p tenta-backend-apple-gpu --features apple-gpu encoder_primitives -- --ignored
+// =============================================================================
+
+use crate::device::{MetalBuffer, MetalDevice};
+use crate::engine::{floats, uploaded};
+use crate::kernels::KernelSet;
+use crate::shape::{BlockFormat, ENCODER_TILE_WORDS, GatherShape};
+use crate::shape::{
+    ElementwiseShape, EncoderAttentionShape, KvPaging, RmsNormShape, RotaryPairing, RotaryShape,
+};
+use tenta_quant::{f32_to_fp16, fp16_to_f32};
+
+fn read(buffer: &MetalBuffer) -> Vec<f32> {
+    buffer
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+fn close(got: &[f32], want: &[f64], tolerance: f64) {
+    assert_eq!(got.len(), want.len());
+    let mut worst = 0.0_f64;
+    for (index, (&got, &want)) in got.iter().zip(want).enumerate() {
+        assert!(
+            got.is_finite() && want.is_finite(),
+            "nonfinite index {index}"
+        );
+        let error = (f64::from(got) - want).abs();
+        assert!(
+            error <= tolerance,
+            "index {index}: {got} versus {want}, error {error}"
+        );
+        worst = worst.max(error);
+    }
+    eprintln!(
+        "encoder primitive values={} max_error={worst:.9}",
+        got.len()
+    );
+}
+
+#[test]
+#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[allow(clippy::too_many_lines)]
+fn encoder_primitives_match_independent_arithmetic() {
+    let device = MetalDevice::open_default().expect("designated Metal device");
+    let kernels = KernelSet::compile(&device).expect("family-7-valid source compiles");
+    let mut packed = vec![0x80_u8; 128 * 2 * 272];
+    let expected_word = |row: usize, column: usize| {
+        let q = ((row * 7 + column * 3) % 255) as i32 - 127;
+        q as f32 / 128.0
+    };
+    for row in 0..128 {
+        for step in 0..2 {
+            let at = ((row / 32 * 2 + step) * 32 + row % 32) * 272;
+            for scale in 0..8 {
+                packed[at + scale * 2..at + scale * 2 + 2]
+                    .copy_from_slice(&f32_to_fp16(1.0 / 128.0).to_le_bytes());
+            }
+            for i in 0..256 {
+                let q = (expected_word(row, step * 256 + i) * 128.0) as i8;
+                packed[at + 16 + i] = (q as u8) ^ 0x80;
+            }
+        }
+    }
+    let ids = [127_u32, 0, 65, 31];
+    let table = uploaded(&device, &packed).unwrap();
+    let tokens = uploaded(
+        &device,
+        &ids.into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut gathered = device.allocate(ids.len() * 512 * 4).unwrap();
+    let gather = GatherShape::new(BlockFormat::Q8Step, 128, 512, ids.len() as u32)
+        .unwrap()
+        .with_group_shift(5)
+        .unwrap();
+    device
+        .run(&[kernels
+            .gather_rows_f32(gather, &table, &tokens, &mut gathered)
+            .unwrap()])
+        .unwrap();
+    let expected: Vec<f64> = ids
+        .iter()
+        .flat_map(|id| (0..512).map(move |column| f64::from(expected_word(*id as usize, column))))
+        .collect();
+    close(&read(&gathered), &expected, 0.0);
+    for (width, query_heads, kv_heads, tokens, radius, nonzero, causal) in [
+        (64, 32, 8, 37, None, true, false),
+        (256, 4, 2, 37, Some(512), true, false),
+        (512, 4, 1, 37, None, true, false),
+        (256, 4, 2, 1025, Some(512), false, false),
+        (512, 4, 1, 17, None, false, false),
+        (512, 4, 1, 300, None, true, false),
+        (128, 16, 8, 37, None, true, true),
+        (128, 32, 8, 67, None, true, true),
+        (128, 16, 8, 513, None, false, true),
+    ] {
+        let query_count = tokens * query_heads * width;
+        let kv_count = tokens * kv_heads * width;
+        let q: Vec<f32> = (0..query_count)
+            .map(|i| {
+                if nonzero {
+                    ((i % 17) as f32 - 8.0) / 32.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let half_values = |i: usize| f32_to_fp16(((i % 101) as f32 - 50.0) / 128.0);
+        let k: Vec<u16> = (0..kv_count).map(half_values).collect();
+        let v: Vec<u16> = (0..kv_count).map(|i| half_values(i * 7 + 13)).collect();
+        let paging =
+            KvPaging::new((kv_heads * width) as u32, 16, tokens.div_ceil(16) as u32).unwrap();
+        let padded = |values: &[u16]| {
+            let mut bytes = vec![0_u8; paging.key_cache_bytes()];
+            for (at, value) in values.iter().enumerate() {
+                bytes[at * 2..at * 2 + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        };
+        let query = uploaded(&device, &floats(&q)).unwrap();
+        let keys = uploaded(&device, &padded(&k)).unwrap();
+        let values = uploaded(&device, &padded(&v)).unwrap();
+        let table_bytes: Vec<u8> = (0..tokens.div_ceil(16) as u32)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let table = uploaded(&device, &table_bytes).unwrap();
+        let mut output = uploaded(&device, &floats(&vec![13.25; query_count])).unwrap();
+        let scale = if width == 64 { 0.125 } else { 1.0 };
+        // The query rows in windows of 13: a tile is any run of up to 64 rows of an input.
+        let windows: Vec<u32> = (0..tokens)
+            .step_by(13)
+            .flat_map(|first| {
+                let rows = (tokens - first).min(13);
+                [0, tokens as u32, 0, first as u32, rows as u32]
+            })
+            .collect();
+        let tile_count = windows.len() / ENCODER_TILE_WORDS;
+        let tiles = uploaded(
+            &device,
+            &windows
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let shape = EncoderAttentionShape::new(
+            query_heads as u32,
+            kv_heads as u32,
+            width as u32,
+            tokens as u32,
+            tile_count as u32,
+            tokens as u32,
+            radius,
+            scale,
+        )
+        .unwrap()
+        .with_causal(causal);
+        device
+            .run(&[kernels
+                .encoder_attention_paged_f16(
+                    shape,
+                    paging,
+                    &query,
+                    &tiles,
+                    &table,
+                    (&keys, &values),
+                    &mut output,
+                )
+                .unwrap()])
+            .unwrap();
+        let mut expected = vec![0.0_f64; query_count];
+        for row in 0..tokens {
+            let start = row.saturating_sub(radius.unwrap_or(u32::MAX) as usize);
+            let end = row
+                .saturating_add(radius.unwrap_or(u32::MAX) as usize)
+                .saturating_add(1)
+                .min(if causal { row + 1 } else { tokens });
+            for head in 0..query_heads {
+                let kv = head / (query_heads / kv_heads);
+                let scores: Vec<f64> = (start..end)
+                    .map(|position| {
+                        (0..width)
+                            .map(|column| {
+                                f64::from(q[(row * query_heads + head) * width + column])
+                                    * f64::from(fp16_to_f32(
+                                        k[(position * kv_heads + kv) * width + column],
+                                    ))
+                            })
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|x| (x - max).exp()).collect();
+                let denominator: f64 = weights.iter().sum();
+                for column in 0..width {
+                    expected[(row * query_heads + head) * width + column] = (start..end)
+                        .zip(&weights)
+                        .map(|(position, weight)| {
+                            weight
+                                * f64::from(fp16_to_f32(
+                                    v[(position * kv_heads + kv) * width + column],
+                                ))
+                        })
+                        .sum::<f64>()
+                        / denominator;
+                }
+            }
+        }
+        // On the matrix units (widths 64, 128, 256) the query and the weights are rounded to half.
+        let tolerance = if matches!(width, 64 | 128 | 256) {
+            2e-4
+        } else {
+            3e-5
+        };
+        close(&read(&output), &expected, tolerance);
+        eprintln!(
+            "attention width={width} tokens={tokens} radius={radius:?} causal={causal} verdict=pass"
+        );
+    }
+    for (width, pairing) in [
+        (64, RotaryPairing::Adjacent),
+        (128, RotaryPairing::Split),
+        (256, RotaryPairing::Split),
+        (512, RotaryPairing::Split),
+    ] {
+        let rates: Vec<f64> = (0..width / 2)
+            .map(|p| 1e6_f64.powf(-2.0 * f64::from(p) / f64::from(width)) / std::f64::consts::TAU)
+            .collect();
+        let split: Vec<f32> = rates
+            .iter()
+            .flat_map(|x| {
+                let hi = *x as f32;
+                [hi, (*x - f64::from(hi)) as f32]
+            })
+            .collect();
+        let rate_buffer = uploaded(&device, &floats(&split)).unwrap();
+        for position in [0_u32, 8191, 65535] {
+            let input: Vec<f32> = (0..width).map(|i| (i as f32 - 13.0) / 1024.0).collect();
+            let mut values = uploaded(&device, &floats(&input)).unwrap();
+            let shape = RotaryShape::new(1, 1, width, width, pairing).unwrap();
+            let positions = uploaded(&device, &position.to_le_bytes()).unwrap();
+            device
+                .run(&[kernels
+                    .encoder_rotary_f32(shape, &positions, &mut values, &rate_buffer)
+                    .unwrap()])
+                .unwrap();
+            let mut expected: Vec<f64> = input.iter().map(|x| f64::from(*x)).collect();
+            for (p, rate) in rates.iter().enumerate() {
+                let (lo, hi) = if pairing == RotaryPairing::Adjacent {
+                    (2 * p, 2 * p + 1)
+                } else {
+                    (p, p + width as usize / 2)
+                };
+                let (s, c) = (f64::from(position) * rate * std::f64::consts::TAU).sin_cos();
+                expected[lo] = f64::from(input[lo]) * c - f64::from(input[hi]) * s;
+                expected[hi] = f64::from(input[lo]) * s + f64::from(input[hi]) * c;
+            }
+            close(&read(&values), &expected, 2e-5);
+        }
+    }
+    let input: Vec<f32> = (0..1024).map(|i| (i as f32 - 512.0) / 128.0).collect();
+    let left = uploaded(&device, &floats(&input)).unwrap();
+    let right = uploaded(&device, &floats(&vec![0.75; 1024])).unwrap();
+    let mut output = device.allocate(4096).unwrap();
+    for mode in 0..3 {
+        device
+            .run(&[kernels
+                .encoder_elementwise_f32(
+                    ElementwiseShape::new(1024).unwrap(),
+                    mode,
+                    1.25,
+                    &left,
+                    &right,
+                    &mut output,
+                )
+                .unwrap()])
+            .unwrap();
+        let expected: Vec<f64> = input
+            .iter()
+            .map(|x| {
+                let x = f64::from(*x);
+                match mode {
+                    0 => x * 1.25,
+                    1 => x * 0.75,
+                    _ => {
+                        0.5 * x
+                            * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh())
+                            * 0.75
+                    }
+                }
+            })
+            .collect();
+        close(&read(&output), &expected, 3e-6);
+    }
+    let mut mean = device.allocate(128 * 4).unwrap();
+    device
+        .run(&[kernels
+            .encoder_mean_f32(RmsNormShape::new(8, 128, 1e-5).unwrap(), &left, &mut mean)
+            .unwrap()])
+        .unwrap();
+    let expected: Vec<f64> = (0..128)
+        .map(|c| (0..8).map(|r| f64::from(input[r * 128 + c])).sum::<f64>() / 8.0)
+        .collect();
+    close(&read(&mean), &expected, 1e-6);
+}
+
+#[test]
+#[ignore = "opens the designated Metal device; run alone on the M4"]
+fn affine_products_and_gather_read_every_exact_setting() {
+    use crate::shape::GemmShape;
+    use tenta_execution_artifact::AffineResident;
+    let device = MetalDevice::open_default().expect("designated Metal device");
+    let kernels = KernelSet::compile(&device).expect("family-7-valid source compiles");
+    for bits in [2_u32, 3, 4, 5, 6, 8] {
+        for group in [32_usize, 64, 128] {
+            for columns in [384_usize, 896] {
+                let rows = 37_usize;
+                let tokens = 67_usize;
+                let steps = columns / 128;
+                let header = 8 * (128 / group);
+                let stride = header + 16 * bits as usize;
+                let mut bytes = vec![0_u8; 128 * steps * stride];
+                let mut weights = vec![0_f32; rows * columns];
+                for row in 0..rows {
+                    for step in 0..steps {
+                        let at = ((row / 32 * steps + step) * 32 + row % 32) * stride;
+                        for g in 0..128 / group {
+                            let scale = (1 + (row + step + g) % 3) as f32 / 256.0;
+                            let bias = ((row * 3 + step + g) % 7) as f32 / 32.0 - 0.125;
+                            bytes[at + 8 * g..at + 8 * g + 4].copy_from_slice(&scale.to_le_bytes());
+                            bytes[at + 8 * g + 4..at + 8 * g + 8]
+                                .copy_from_slice(&bias.to_le_bytes());
+                            for c in g * group..(g + 1) * group {
+                                let q = ((row * 17 + step * 13 + c * 7) as u32) & ((1 << bits) - 1);
+                                weights[row * columns + step * 128 + c] =
+                                    scale.mul_add(q as f32, bias);
+                                let chunk = c / 8;
+                                let start =
+                                    at + header + (chunk % 2 * 8 + chunk / 2) * bits as usize;
+                                for bit in 0..bits as usize {
+                                    let position = (c % 8) * bits as usize + bit;
+                                    bytes[start + position / 8] |=
+                                        (((q >> bit) & 1) as u8) << (position % 8);
+                                }
+                            }
+                        }
+                    }
+                }
+                let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
+                let table = uploaded(&device, &bytes).unwrap();
+                let ids = [36_u32, 0, 31, 32, 36];
+                let named = uploaded(
+                    &device,
+                    &ids.into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let mut gathered = device.allocate(ids.len() * columns * 4).unwrap();
+                let shape = GatherShape::new(format, rows as u32, columns as u32, ids.len() as u32)
+                    .unwrap()
+                    .with_group_shift(5)
+                    .unwrap();
+                device
+                    .run(&[kernels
+                        .gather_rows_f32(shape, &table, &named, &mut gathered)
+                        .unwrap()])
+                    .unwrap();
+                let expected: Vec<f64> = ids
+                    .iter()
+                    .flat_map(|id| {
+                        weights[*id as usize * columns..(*id as usize + 1) * columns]
+                            .iter()
+                            .map(|x| f64::from(*x))
+                    })
+                    .collect();
+                close(&read(&gathered), &expected, 0.0);
+                let input: Vec<f32> = (0..tokens * columns)
+                    .map(|i| ((i * 11 % 101) as f32 - 50.0) / 128.0)
+                    .collect();
+                let operands = uploaded(&device, &floats(&input)).unwrap();
+                for count in [1, tokens] {
+                    let mut result =
+                        uploaded(&device, &floats(&vec![13.25; count * rows])).unwrap();
+                    crate::test_support::run_product(
+                        &device,
+                        &kernels,
+                        GemmShape::new(format, count as u32, rows as u32, columns as u32)
+                            .unwrap()
+                            .with_group_shift(5)
+                            .unwrap(),
+                        &table,
+                        &operands,
+                        &mut result,
+                    )
+                    .unwrap();
+                    let mut expected = Vec::with_capacity(count * rows);
+                    let mut bound = 1e-6_f64;
+                    for token in 0..count {
+                        for row in 0..rows {
+                            let terms = (0..columns).map(|c| {
+                                f64::from(input[token * columns + c])
+                                    * f64::from(weights[row * columns + c])
+                            });
+                            let sum: f64 = terms.clone().sum();
+                            let absolute: f64 = terms.map(f64::abs).sum();
+                            bound = bound.max(2e-6 * absolute + 1e-6);
+                            expected.push(sum);
+                        }
+                    }
+                    close(&read(&result), &expected, bound);
+                    eprintln!(
+                        "affine bits={bits} group={group} columns={columns} rows={rows} tokens={count} bound={bound:.9} verdict=pass"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// **Several inputs in one attention dispatch answer each input's bits as its own dispatch does.**
+/// Three inputs of different lengths (a tile of 64 rows or fewer, one longer than a tile) are laid
+/// one after another with their keys at whole cache blocks, as an encoder pass lays them; one
+/// dispatch over the three and one dispatch per input write the same bytes, for the generic
+/// kernel's width and the matrix units' widths.
+#[test]
+#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[allow(clippy::too_many_lines)]
+fn packed_attention_inputs_answer_the_bits_of_each_alone() {
+    let device = MetalDevice::open_default().expect("designated Metal device");
+    let kernels = KernelSet::compile(&device).expect("family-7-valid source compiles");
+    let lengths = [37_usize, 20, 150];
+    for (width, query_heads, kv_heads, radius, causal) in [
+        (64_usize, 8_usize, 2_usize, None, false),
+        (128, 8, 2, None, true),
+        (256, 4, 2, Some(24), false),
+        (512, 4, 1, None, false),
+        (96, 4, 2, None, false),
+    ] {
+        let blocks: Vec<usize> = lengths.iter().map(|length| length.div_ceil(16)).collect();
+        let total_blocks: usize = blocks.iter().sum();
+        let rows: usize = lengths.iter().sum();
+        let q: Vec<f32> = (0..rows * query_heads * width)
+            .map(|i| ((i * 31 % 17) as f32 - 8.0) / 32.0)
+            .collect();
+        let paging = KvPaging::new((kv_heads * width) as u32, 16, total_blocks as u32).unwrap();
+        let cache = |salt: usize| {
+            let mut bytes = vec![0_u8; paging.key_cache_bytes()];
+            let mut block_base = 0;
+            for (input, &length) in lengths.iter().enumerate() {
+                for position in 0..length {
+                    for element in 0..kv_heads * width {
+                        let value = f32_to_fp16(
+                            (((input * 5 + position * 3 + element * 7 + salt) % 101) as f32 - 50.0)
+                                / 128.0,
+                        );
+                        let at = ((block_base * 16 + position) * kv_heads * width + element) * 2;
+                        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                block_base += blocks[input];
+            }
+            bytes
+        };
+        let query = uploaded(&device, &floats(&q)).unwrap();
+        let keys = uploaded(&device, &cache(1)).unwrap();
+        let values = uploaded(&device, &cache(13)).unwrap();
+        let table_bytes: Vec<u8> = (0..total_blocks as u32)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let table = uploaded(&device, &table_bytes).unwrap();
+        let tiles_of = |inputs: &[usize]| {
+            let mut words: Vec<u32> = Vec::new();
+            for &input in inputs {
+                let row_base: usize = lengths[..input].iter().sum();
+                let block_base: usize = blocks[..input].iter().sum();
+                for first in (0..lengths[input]).step_by(64) {
+                    words.extend([
+                        row_base as u32,
+                        lengths[input] as u32,
+                        block_base as u32,
+                        first as u32,
+                        (lengths[input] - first).min(64) as u32,
+                    ]);
+                }
+            }
+            words
+        };
+        let run = |inputs: &[usize], output: &mut MetalBuffer| {
+            let words = tiles_of(inputs);
+            let tiles = uploaded(
+                &device,
+                &words
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .unwrap();
+            let shape = EncoderAttentionShape::new(
+                query_heads as u32,
+                kv_heads as u32,
+                width as u32,
+                rows as u32,
+                (words.len() / ENCODER_TILE_WORDS) as u32,
+                total_blocks as u32 * 16,
+                radius,
+                if width == 64 { 0.125 } else { 1.0 },
+            )
+            .unwrap()
+            .with_causal(causal);
+            device
+                .run(&[kernels
+                    .encoder_attention_paged_f16(
+                        shape,
+                        paging,
+                        &query,
+                        &tiles,
+                        &table,
+                        (&keys, &values),
+                        output,
+                    )
+                    .unwrap()])
+                .unwrap();
+        };
+        let fill = floats(&vec![13.25; rows * query_heads * width]);
+        let mut together = uploaded(&device, &fill).unwrap();
+        run(&[0, 1, 2], &mut together);
+        let mut apart = uploaded(&device, &fill).unwrap();
+        for input in 0..lengths.len() {
+            run(&[input], &mut apart);
+        }
+        assert_eq!(
+            together.as_bytes(),
+            apart.as_bytes(),
+            "width {width}: packed inputs differ from each alone"
+        );
+        assert!(read(&together).iter().all(|value| *value != 13.25));
+    }
+}
+
+/// An affine resident of `rows` x `columns`, 32-row interleaved (`group_shift` 5, a resident model's layout), whose
+/// scales, biases and codes are a fixed pattern.
+fn affine_resident(bits: u32, group: usize, rows: usize, columns: usize) -> Vec<u8> {
+    let steps = columns / 128;
+    let header = 8 * (128 / group);
+    let stride = header + 16 * bits as usize;
+    let mut bytes = vec![0_u8; rows.div_ceil(32) * 32 * steps * stride];
+    for row in 0..rows {
+        for step in 0..steps {
+            let at = ((row / 32 * steps + step) * 32 + row % 32) * stride;
+            for g in 0..128 / group {
+                let scale = (1 + (row + step + g) % 3) as f32 / 256.0;
+                let bias = ((row * 3 + step + g) % 7) as f32 / 32.0 - 0.125;
+                bytes[at + 8 * g..at + 8 * g + 4].copy_from_slice(&scale.to_le_bytes());
+                bytes[at + 8 * g + 4..at + 8 * g + 8].copy_from_slice(&bias.to_le_bytes());
+            }
+            for c in 0..128 {
+                let q = ((row * 17 + step * 13 + c * 7 + (row ^ c) * 5) as u32) & ((1 << bits) - 1);
+                let chunk = c / 8;
+                let start = at + header + (chunk % 2 * 8 + chunk / 2) * bits as usize;
+                for bit in 0..bits as usize {
+                    let position = (c % 8) * bits as usize + bit;
+                    bytes[start + position / 8] |= (((q >> bit) & 1) as u8) << (position % 8);
+                }
+            }
+        }
+    }
+    bytes
+}
+
+/// **The affine decode tile writes the bits of the prompt product** (the permanent equality behind
+/// `gemv_nax_decode`'s affine route, ADR-0050's one-order rule): every setting the engines read (2 to 8 bits, groups of
+/// 32, 64 and 128), a matrix of one K group (at most `NAXD_SMALL_BYTES`) and one of four (above it), the tokens
+/// batched (two full tiles of 16 and a tail) and each alone, against the prompt product over the same input.
+#[test]
+#[ignore = "opens the designated Metal device; run alone on the M4"]
+fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
+    use crate::shape::{GemmShape, GemvShape};
+    use tenta_execution_artifact::AffineResident;
+    let device = MetalDevice::open_default().expect("designated Metal device");
+    let kernels = KernelSet::compile(&device).expect("family-7-valid source compiles");
+    if !kernels.nax_decode_serves(
+        BlockFormat::Affine(AffineResident::new(4, 64).unwrap()),
+        1_024,
+    ) {
+        eprintln!("the matrix-unit kernels did not compile on this device: SKIPPED");
+        return;
+    }
+    let tokens = 37_usize;
+    for (bits, group, rows, columns) in [
+        (2_u32, 32_usize, 70_usize, 512_usize),
+        (3, 128, 40, 896),
+        (4, 64, 70, 1_024),
+        (5, 64, 33, 1_280),
+        (6, 32, 64, 2_048),
+        (8, 64, 100, 1_024),
+        (8, 128, 8_704, 4_096),
+        (4, 32, 5_120, 9_216),
+    ] {
+        let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
+        let bytes = affine_resident(bits, group, rows, columns);
+        let table = uploaded(&device, &bytes).unwrap();
+        let gemv = GemvShape::new(format, rows as u32, columns as u32)
+            .unwrap()
+            .with_group_shift(5)
+            .unwrap();
+        let split = kernels.product_split_of(format, gemv.weight_bytes());
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|i| ((i * 11 % 101) as f32 - 50.0) / 128.0)
+            .collect();
+        let source = uploaded(&device, &floats(&input)).unwrap();
+        let mut half = device.allocate(tokens * columns * 2).unwrap();
+        device
+            .run(&[kernels
+                .convert_f16((tokens * columns) as u32, &source, &mut half)
+                .unwrap()])
+            .unwrap();
+        let mut prompt = uploaded(&device, &floats(&vec![f32::NAN; tokens * rows])).unwrap();
+        device
+            .run(&[kernels
+                .gemm_mpp_f16(
+                    GemmShape::new(format, tokens as u32, rows as u32, columns as u32)
+                        .unwrap()
+                        .with_group_shift(5)
+                        .unwrap(),
+                    &table,
+                    &half,
+                    &mut prompt,
+                )
+                .unwrap()])
+            .unwrap();
+        let prompt = read(&prompt);
+        let mut batched = uploaded(&device, &floats(&vec![f32::NAN; tokens * rows])).unwrap();
+        device
+            .run(&[kernels
+                .gemv_nax_decode(gemv, tokens as u32, &table, &half, &mut batched)
+                .unwrap()])
+            .unwrap();
+        let batched = read(&batched);
+        for (at, (got, want)) in batched.iter().zip(&prompt).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{bits} bits group {group} {rows}x{columns} (split {split}): element {at} batched decode {got} against the prompt product {want}"
+            );
+        }
+        for token in [0_usize, 15, 16, tokens - 1] {
+            let row = uploaded(
+                &device,
+                &floats(&input[token * columns..(token + 1) * columns]),
+            )
+            .unwrap();
+            let mut row_half = device.allocate(columns * 2).unwrap();
+            device
+                .run(&[kernels
+                    .convert_f16(columns as u32, &row, &mut row_half)
+                    .unwrap()])
+                .unwrap();
+            let mut alone = uploaded(&device, &floats(&vec![f32::NAN; rows])).unwrap();
+            device
+                .run(&[kernels
+                    .gemv_nax_decode(gemv, 1, &table, &row_half, &mut alone)
+                    .unwrap()])
+                .unwrap();
+            let alone = read(&alone);
+            for r in 0..rows {
+                assert_eq!(
+                    alone[r].to_bits(),
+                    prompt[token * rows + r].to_bits(),
+                    "{bits} bits group {group} {rows}x{columns} (split {split}): token {token} row {r} alone"
+                );
+            }
+        }
+        eprintln!(
+            "affine {bits} bits group {group} {rows}x{columns} split {split}: decode tile equals the prompt product"
+        );
+    }
+}
+
+/// **The two routes of a product agree on both sides of the row limit that chooses between them** (the choice is by
+/// the pass's total rows, so it must never move a bit): an affine plane takes the decode tile below 33 rows
+/// (`ENCODER_AFFINE_DECODE_MAX_TOKENS`) and the prompt product from 33, a Q8 step plane the tile below 192
+/// (`ENCODER_DECODE_MAX_TOKENS`) and the prompt product from 192. Each row count is run through both kernels over the
+/// same input and every element compared.
+#[test]
+#[ignore = "opens the designated Metal device; run alone on the M4"]
+fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder() {
+    use crate::shape::{GemmShape, GemvShape};
+    use tenta_execution_artifact::AffineResident;
+    let device = MetalDevice::open_default().expect("designated Metal device");
+    let kernels = KernelSet::compile(&device).expect("family-7-valid source compiles");
+    let (rows, columns) = (96_usize, 1_024_usize);
+    let affine = BlockFormat::Affine(AffineResident::new(4, 64).unwrap());
+    if !kernels.nax_decode_serves(affine, columns as u32) {
+        eprintln!("the matrix-unit kernels did not compile on this device: SKIPPED");
+        return;
+    }
+    // a Q8 step plane: eight valid half scales and 256 values stored XOR 0x80 a step
+    let mut state = 0x9e37_79b9_u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 16
+    };
+    let mut q8 = Vec::new();
+    for _ in 0..rows * columns / 256 {
+        for _ in 0..8 {
+            q8.extend((0x2400_u16 + (next() % 0x300) as u16).to_le_bytes());
+        }
+        for _ in 0..256 {
+            q8.push((next() & 0xff) as u8);
+        }
+    }
+    for (format, bytes, counts) in [
+        (
+            affine,
+            affine_resident(4, 64, rows, columns),
+            [31_usize, 32, 33, 34],
+        ),
+        (BlockFormat::Q8Step, q8, [191, 192, 193, 194]),
+    ] {
+        let table = uploaded(&device, &bytes).unwrap();
+        let gemv = GemvShape::new(format, rows as u32, columns as u32)
+            .unwrap()
+            .with_group_shift(if matches!(format, BlockFormat::Q8Step) {
+                0
+            } else {
+                5
+            })
+            .unwrap();
+        for tokens in counts {
+            let input: Vec<f32> = (0..tokens * columns)
+                .map(|i| ((i * 13 % 103) as f32 - 51.0) / 128.0)
+                .collect();
+            let source = uploaded(&device, &floats(&input)).unwrap();
+            let mut half = device.allocate(tokens * columns * 2).unwrap();
+            device
+                .run(&[kernels
+                    .convert_f16((tokens * columns) as u32, &source, &mut half)
+                    .unwrap()])
+                .unwrap();
+            let mut prompt = uploaded(&device, &floats(&vec![f32::NAN; tokens * rows])).unwrap();
+            device
+                .run(&[kernels
+                    .gemm_mpp_f16(
+                        GemmShape::new(format, tokens as u32, rows as u32, columns as u32)
+                            .unwrap()
+                            .with_group_shift(gemv.group_shift())
+                            .unwrap(),
+                        &table,
+                        &half,
+                        &mut prompt,
+                    )
+                    .unwrap()])
+                .unwrap();
+            let mut tile = uploaded(&device, &floats(&vec![f32::NAN; tokens * rows])).unwrap();
+            device
+                .run(&[kernels
+                    .gemv_nax_decode(gemv, tokens as u32, &table, &half, &mut tile)
+                    .unwrap()])
+                .unwrap();
+            for (at, (got, want)) in read(&tile).iter().zip(read(&prompt)).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{format:?} {tokens} rows: element {at}: decode tile {got} against the prompt product {want}"
+                );
+            }
+            eprintln!("{format:?}: {tokens} rows, both routes equal");
+        }
+    }
+}

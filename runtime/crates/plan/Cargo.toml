@@ -1,0 +1,18 @@
+[package]
+name = "tenta-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+tenta-device = { path = "../device" }
+tenta-ir = { path = "../ir" }
+tenta-memory = { path = "../memory" }
+tenta-quant = { path = "../quant" }
+tenta-tensor = { path = "../tensor" }
+
+[lib]
+path = "src/lib.rs"

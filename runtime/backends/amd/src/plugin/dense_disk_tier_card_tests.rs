@@ -1,0 +1,411 @@
+// =============================================================================
+// File: dense_disk_tier_card_tests.rs
+// Description: One request of the dense engine staged from the key/value disk tier, on card 0 (ADR-0069 amendment of 2026-11-25, step 3, slice (f); decision 8 of the amendment of 2026-11-23): Bielik 7B's long context passes the card and the host store and answers the rows of a pool that holds every block.
+// Example: cargo test --release -p tenta-backend-amd --features amd --lib plugin::dense_disk_tier_card_tests -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+//! **The script** (two seats): seat 1 writes a short prompt and stays live. Seat 0 is promised
+//! and writes one prompt of [`LONG`] tokens, then decodes alone and in a batch with seat 1; at
+//! the end both seats write a chunk in one packed prompt pass and step twice more. It runs twice
+//! on fresh loads of Bielik 7B. The reference holds every block on the card. The
+//! staged run is cut under a `P` of 2 GiB with a host store of 1 GiB and a disk tier below it:
+//! the long context alone passes the card and the store, so its promise is granted over the
+//! tier, its oldest blocks sink while it prompts and stay on the tier while it steps, and every
+//! pass reads them through the stage window a layer at a time
+//! (`kernels::schedule::kv_stage::submit_staged_pass`, the mixed engine's road over this
+//! engine's plan). Every row the two runs read is held equal bit for bit.
+//!
+//! **A staged seat verifies no run** on this engine either: the verify word answers its ordinary
+//! wait, names no shortage, and the seats step on.
+//!
+//! The sink and the rise of idle seats under this engine are held by
+//! `dense_store_card_tests::a_dense_seat_reused_inside_a_sunk_block_answers_the_resident_rows`.
+
+use super::async_card_tests::try_load_qwen_spanning;
+use super::executor;
+use super::rewinding_store_card_tests::{Waits, tokens_of, waits, write};
+use super::vision_card_tests::{Host, Resident, argmax};
+use std::time::{Duration, Instant};
+use tenta_device::plugin::Status;
+use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
+use tenta_device::plugin::repr::{
+    BatchedStepRepr, PrecisionRoleRepr, PrefillChunkInput, VerifyRunInput, WorkspacePolicyRepr,
+    precision_role as role,
+};
+
+/// `P` of the staged run: 767 blocks of this model.
+const STAGED_BUDGET: u64 = 2 << 30;
+
+/// The host store of the staged run: with the card, fewer blocks than the long context holds.
+const HOST_STORE_BYTES: u64 = 1 << 30;
+
+/// The disk tier below it: room for far more than the long context.
+const DISK_STORE_BYTES: u64 = 8 << 30;
+
+/// `P` of the reference: every block of the script on the card.
+const RESIDENT_BUDGET: u64 = 6 << 30;
+
+/// The long context: 1,500 blocks, past the card's and the store's together.
+const LONG: usize = 24_000;
+
+/// The short context beside it.
+const SHORT: usize = 3_000;
+
+/// A seat's window.
+const WINDOW: u64 = 28_672;
+
+/// The dense engine's prompt pass.
+const PASS: u64 = 256;
+
+/// The tokens each seat's chunk of the packed prompt pass writes (inside the engine's head tile).
+const PACKED: usize = 96;
+
+/// The longest a refused word is asked again before the test gives up on it.
+const WORD_WAIT: Duration = Duration::from_secs(120);
+
+/// One batched step of `at` (`(slot, token, position)` each), asked again while it waits.
+pub(super) fn steps(
+    host: &mut Host,
+    text: &Resident,
+    at: &[(u32, u32, u64)],
+    vocabulary: usize,
+    counted: &mut Waits,
+) -> Vec<Vec<f32>> {
+    let seat = host.seat(text, 0);
+    let entries: Vec<BatchedStepRepr> = at
+        .iter()
+        .map(|&(slot, token, position)| BatchedStepRepr {
+            struct_size: std::mem::size_of::<BatchedStepRepr>(),
+            slot,
+            token,
+            position,
+        })
+        .collect();
+    let started = Instant::now();
+    loop {
+        let mut rows = vec![vec![0.0_f32; vocabulary]; at.len()];
+        let mut presence = vec![0_u8; at.len()];
+        let answered = {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            host.adapter
+                .step_rows(text.executable, &seat, &entries, &mut views, &mut presence)
+                .map_err(|refusal| refusal.status())
+        };
+        match answered {
+            Ok(_) => return rows,
+            Err(refused) => {
+                assert!(
+                    started.elapsed() < WORD_WAIT,
+                    "the step of {at:?} still waits after {WORD_WAIT:?}"
+                );
+                waits(host, refused, "a batched step", counted);
+            }
+        }
+    }
+}
+
+/// One `prefill_rows` call of `chunks` (`(slot, first position, tokens)`, each deciding), asked
+/// again while it waits: the engine packs distinct seats' chunks into one pass.
+pub(super) fn packed(
+    host: &mut Host,
+    text: &Resident,
+    chunks: &[(u32, u64, &[u32])],
+    vocabulary: usize,
+    counted: &mut Waits,
+) -> Vec<Vec<f32>> {
+    let seat = host.seat(text, 0);
+    let inputs: Vec<PrefillChunkInput<'_>> = chunks
+        .iter()
+        .map(|&(slot, first_position, tokens)| PrefillChunkInput {
+            slot,
+            decides: true,
+            decode_row: false,
+            first_position,
+            tokens,
+            prompt_end: first_position + tokens.len() as u64,
+        })
+        .collect();
+    let started = Instant::now();
+    loop {
+        let mut rows = vec![vec![0.0_f32; vocabulary]; chunks.len()];
+        let answered = {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            host.adapter
+                .prefill_rows(text.executable, &seat, &inputs, &mut views)
+                .map_err(|refusal| refusal.status())
+        };
+        match answered {
+            Ok(_) => return rows,
+            Err(refused) => {
+                assert!(
+                    started.elapsed() < WORD_WAIT,
+                    "the packed prompt pass still waits after {WORD_WAIT:?}"
+                );
+                waits(host, refused, "a packed prompt pass", counted);
+            }
+        }
+    }
+}
+
+/// What one run read and how long its two halves took.
+struct Run {
+    rows: Vec<Vec<f32>>,
+    prompts: Duration,
+    decode: Duration,
+    waits: Waits,
+    shifted: u64,
+}
+
+/// **One run of the script** (the module's doc); `staged` cuts the store and the tier under the
+/// smaller `P`.
+fn script(staged: bool, file: &std::path::Path) -> Run {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    super::resident::kv_host_store_for_tests::set(if staged { HOST_STORE_BYTES } else { 0 });
+    super::resident::kv_disk_store_for_tests::set(staged.then_some((DISK_STORE_BYTES, false)));
+    let mut host = Host::open();
+    host.plan = Some(vec![PrecisionRoleRepr::request(
+        role::POOL_ACCOUNTING,
+        PrecisionRoleRepr::REQUIRED,
+        PrecisionRoleRepr::NATIVE,
+        [1, 0, 0, 0],
+    )]);
+    host.pool = Some((
+        WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        if staged {
+            STAGED_BUDGET
+        } else {
+            RESIDENT_BUDGET
+        },
+    ));
+    if staged {
+        // the build directory: a real disk under the checkout, and the tier's file has no name
+        host.disk_directory =
+            Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    }
+    let loaded = try_load_qwen_spanning(&mut host, file, 2, WINDOW, false, PASS);
+    super::resident::kv_host_store_for_tests::set(0);
+    super::resident::kv_disk_store_for_tests::set(None);
+    let (text, vocabulary, _) =
+        loaded.unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let workspace = host.seat(&text, 0);
+    for slot in 0..2 {
+        assert_eq!(
+            host.adapter
+                .acquire_seat(&workspace)
+                .expect("an answer")
+                .seat,
+            slot
+        );
+    }
+    // `(the tier's slots, its free slots, the seat's blocks in it, blocks sunk and risen)`
+    let tier = |seat: usize| {
+        executor::disk_tier_for_a_test(text.model.0.raw, seat).expect("the card's pool")
+    };
+    assert_eq!(
+        tier(0).0 > 0,
+        staged,
+        "the dense pool cuts the disk tier it was granted, and none unasked"
+    );
+    let promise = |host: &mut Host, slot: u32, positions: u64| {
+        let answered = host
+            .adapter
+            .reserve_seat(&host.seat(&text, slot), positions)
+            .expect("an answer");
+        assert_eq!(
+            answered.granted,
+            1,
+            "seat {slot} is promised {positions} positions: {} blocks wanted, {} available; the \
+             tier's (slots, free, the seat's blocks, shifted): {:?}",
+            answered.blocks_wanted,
+            answered.blocks_available,
+            tier(slot as usize)
+        );
+    };
+    let (short, long) = (tokens_of(7, SHORT), tokens_of(29, LONG));
+    let mut counted = Waits::default();
+    let mut rows = Vec::new();
+    let mut next = [0_u32; 2];
+    let mut at = [0_u64; 2];
+    promise(&mut host, 1, SHORT as u64 + 512);
+    let started = Instant::now();
+    let row = write(&mut host, &text, 1, 0, &short, vocabulary, &mut counted);
+    next[1] = argmax(&row);
+    at[1] = SHORT as u64;
+    rows.push(row);
+    // **promised exactly what the script maps**, its 20 steps and the packed pass's padded run:
+    // the table counts a staged seat's unmapped promise against the card and the store, so a
+    // seat beside it maps nothing new until that promise is mapped (a server swaps such a
+    // request out until the staged one ends; no host does that here)
+    let reach = LONG + 20 + crate::kernels::chunk::HEAD_TOKENS;
+    promise(&mut host, 0, reach as u64);
+    let row = write(&mut host, &text, 0, 0, &long, vocabulary, &mut counted);
+    let prompts = started.elapsed();
+    next[0] = argmax(&row);
+    at[0] = LONG as u64;
+    rows.push(row);
+    if staged {
+        assert!(
+            tier(0).2 > 0 && tier(1).2 == 0,
+            "the long context lies partly on the tier after its prompt and the short one does \
+             not: {} and {} blocks",
+            tier(0).2,
+            tier(1).2
+        );
+        eprintln!(
+            "dense staged seat: {} of its blocks on the tier after a prompt of {LONG} tokens",
+            tier(0).2
+        );
+    }
+    let started = Instant::now();
+    for seats in [&[0_u32][..], &[0, 1][..]] {
+        for _ in 0..8 {
+            let entries: Vec<(u32, u32, u64)> = seats
+                .iter()
+                .map(|&slot| (slot, next[slot as usize], at[slot as usize]))
+                .collect();
+            let answered = steps(&mut host, &text, &entries, vocabulary, &mut counted);
+            for (&slot, row) in seats.iter().zip(answered) {
+                next[slot as usize] = argmax(&row);
+                at[slot as usize] += 1;
+                rows.push(row);
+            }
+            if staged {
+                assert!(
+                    tier(0).2 > 0,
+                    "the staged seat stepped with blocks on the tier"
+                );
+            }
+        }
+    }
+    if staged {
+        // a staged seat verifies no run: refused as the verify word's wait, never as a shortage
+        // (a host gives an idle seat for that), and the seats step on as if never asked
+        let run = [next[0], 110, 220, 330];
+        let inputs = [VerifyRunInput {
+            slot: 0,
+            first_position: at[0],
+            tokens: &run,
+        }];
+        let mut verified = vec![vec![0.0_f32; vocabulary]; run.len()];
+        let refused = {
+            let mut views: Vec<&mut [f32]> = verified.iter_mut().map(Vec::as_mut_slice).collect();
+            host.adapter
+                .verify_rows(text.executable, &workspace, &inputs, &mut views)
+                .map_err(|refusal| refusal.status())
+                .expect_err("a verify run on a staged seat was answered")
+        };
+        let record = host
+            .adapter
+            .refusal_reason(host.device)
+            .expect("the device's reason");
+        let said = record.text().unwrap_or("").to_owned();
+        assert_eq!(refused, Status::BUSY, "{said}");
+        assert!(
+            said.starts_with("the verify word waits: seat 0 is staged from the disk tier")
+                && !said.contains("records-short")
+                && !said.contains("pool_room_short"),
+            "a staged seat's verify is the verify word's wait and names no shortage: {} {said:?}",
+            record.code
+        );
+    }
+    for _ in 0..4 {
+        let entries = [(0, next[0], at[0])];
+        for row in steps(&mut host, &text, &entries, vocabulary, &mut counted) {
+            next[0] = argmax(&row);
+            at[0] += 1;
+            rows.push(row);
+        }
+    }
+    let decode = started.elapsed();
+    // **one packed prompt pass of both seats' next chunks** (TF-P02-100): the staged seat's run
+    // beside a resident seat's in one pass, then both step on what it wrote
+    let tails = [tokens_of(41, PACKED), tokens_of(43, PACKED)];
+    let chunks = [(0_u32, at[0], &tails[0][..]), (1, at[1], &tails[1][..])];
+    let answered = packed(&mut host, &text, &chunks, vocabulary, &mut counted);
+    for (slot, row) in answered.into_iter().enumerate() {
+        next[slot] = argmax(&row);
+        at[slot] += PACKED as u64;
+        rows.push(row);
+    }
+    for _ in 0..2 {
+        let entries = [(0, next[0], at[0]), (1, next[1], at[1])];
+        let answered = steps(&mut host, &text, &entries, vocabulary, &mut counted);
+        for (slot, row) in answered.into_iter().enumerate() {
+            next[slot] = argmax(&row);
+            at[slot] += 1;
+            rows.push(row);
+        }
+    }
+    let (slots, free, held, shifted) = tier(0);
+    if staged {
+        eprintln!(
+            "dense staged seat: the tier's {slots} slots, {free} free, {held} the seat's at the \
+             end, {shifted} blocks sunk; words asked again: {counted:?}"
+        );
+        assert!(
+            held > 0 && shifted > 0,
+            "the staged seat ends with blocks on the tier: {held} held, {shifted} sunk"
+        );
+    } else {
+        assert_eq!(slots, 0, "the resident run has no tier");
+        assert_eq!(
+            counted,
+            Waits::default(),
+            "a pool with no store waits for nothing"
+        );
+    }
+    drop(host);
+    executor::reset();
+    Run {
+        rows,
+        prompts,
+        decode,
+        waits: counted,
+        shifted,
+    }
+}
+
+/// **One request of the dense engine whose own window passes the card and the host store is
+/// staged from the disk tier, every row the resident run's** (decision 8 of ADR-0069's amendment
+/// of 2026-11-23, over the dense engine by slice (f) of the amendment of 2026-11-25): a context
+/// of 24,000 positions over a card `P` of 2 GiB and a store of 1 GiB. Each prompt's deciding
+/// row, the steps alone and the steps in a batch with a resident seat.
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd and needs bielik-7b-Q4_K_M.gguf (TENTA_DENSE); card 0 under its lock"]
+fn a_dense_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows() {
+    let file = std::path::PathBuf::from(
+        std::env::var("TENTA_DENSE")
+            .unwrap_or_else(|_| tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf").to_owned()),
+    );
+    if !file.exists() {
+        eprintln!("SKIPPED: {} is absent", file.display());
+        return;
+    }
+    let resident = script(false, &file);
+    let staged = script(true, &file);
+    assert_eq!(resident.rows.len(), staged.rows.len());
+    for (index, (a, b)) in resident.rows.iter().zip(&staged.rows).enumerate() {
+        assert!(
+            a.iter().all(|value| value.is_finite()),
+            "row {index} is finite"
+        );
+        assert!(
+            a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "row {index} of the staged run differs from the resident run's"
+        );
+    }
+    eprintln!(
+        "dense staged seat: {} rows equal; prompts {SHORT} + {LONG} tokens [diagnostic]: resident \
+         prompts {:?} steps {:?}; staged prompts {:?} steps {:?} ({} blocks sunk, {:?})",
+        resident.rows.len(),
+        resident.prompts,
+        resident.decode,
+        staged.prompts,
+        staged.decode,
+        staged.shifted,
+        staged.waits,
+    );
+}

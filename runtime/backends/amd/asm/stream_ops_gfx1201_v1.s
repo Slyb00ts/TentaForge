@@ -1,0 +1,385 @@
+// =============================================================================
+// File: stream_ops_gfx1201_v1.s
+// Description: Project-owned gfx1201 elementwise family of the Flash-Next stream engine (TF-P02-138 F3b): SiLU, the gated-residual read's branch mean, its write and the exchange's write with BF16 partials, the sigmoid gate, the broadcast into four branches, the partial rotate-half rotary, the half-precision cache append, and the addition; one thread an element, a row's bits its own.
+// Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj stream_ops_gfx1201_v1.s
+// =============================================================================
+
+        .text
+        // s[4:5] out, s[6:7] a, s[8:9] b, s[10:11] c, s12 operation, s13 width, s14 rows,
+        // s15 chunks, s16 their magic, s17 a stride, s18 b stride, s19 out stride,
+        // s20 c stride, s21 p0, s22 p1, s23 p2
+        s_load_dwordx8 s[4:11], s[0:1], 0x0
+        s_load_dwordx8 s[12:19], s[0:1], 0x20
+        s_load_dwordx4 s[20:23], s[0:1], 0x40
+        s_wait_kmcnt 0x0
+        s_mov_b32 s26, ttmp9
+        s_mul_hi_u32 s27, s26, s16
+        s_mul_i32 s28, s27, s15
+        s_sub_u32 s28, s26, s28
+        s_cmp_ge_u32 s28, s15
+        s_cbranch_scc0 .Lo_split
+        s_add_u32 s27, s27, 1
+        s_sub_u32 s28, s28, s15
+.Lo_split:
+        s_lshl_b32 s29, s28, 8
+        v_add_u32 v1, s29, v0
+        v_cmp_gt_u32 vcc_lo, s13, v1
+        s_and_saveexec_b32 s30, vcc_lo
+        s_cbranch_execz .Lo_end
+        s_mul_i32 s31, s27, s17
+        s_mul_i32 s33, s27, s18
+        s_mul_i32 s34, s27, s19
+        s_mul_i32 s35, s27, s20
+        s_cmp_eq_u32 s12, 0
+        s_cbranch_scc1 .Lo_silu
+        s_cmp_eq_u32 s12, 1
+        s_cbranch_scc1 .Lo_mix
+        s_cmp_eq_u32 s12, 2
+        s_cbranch_scc1 .Lo_write
+        s_cmp_eq_u32 s12, 3
+        s_cbranch_scc1 .Lo_write
+        s_cmp_eq_u32 s12, 9
+        s_cbranch_scc1 .Lo_write
+        s_cmp_eq_u32 s12, 4
+        s_cbranch_scc1 .Lo_gate
+        s_cmp_eq_u32 s12, 5
+        s_cbranch_scc1 .Lo_broadcast
+        s_cmp_eq_u32 s12, 6
+        s_cbranch_scc1 .Lo_rotary
+        s_cmp_eq_u32 s12, 7
+        s_cbranch_scc1 .Lo_append
+        s_cmp_eq_u32 s12, 8
+        s_cbranch_scc1 .Lo_add
+        s_cmp_eq_u32 s12, 10
+        s_cbranch_scc1 .Lo_copy
+        s_branch .Lo_end
+.Lo_silu:
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v5, 0xbfb8aa3b, v3
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v6, v5
+        s_nop 1
+        v_mul_f32 v4, v3, v6
+        v_add_u32 v2, s34, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v4, s[4:5]
+        s_branch .Lo_end
+.Lo_mix:
+        s_mul_i32 s36, s13, 0
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v7, v5, v4
+        s_mul_i32 s36, s13, 1
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        s_mul_i32 s36, s13, 2
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        s_mul_i32 s36, s13, 3
+        v_add_u32 v2, s31, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        v_mul_f32 v7, 0x3e800000, v7
+        v_add_u32 v2, s34, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v7, s[4:5]
+        s_branch .Lo_end
+.Lo_write:
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v8, v2, s[6:7]
+        s_cmp_eq_u32 s12, 9
+        s_cbranch_scc1 .Lo_sum
+        s_cmp_eq_u32 s12, 3
+        s_cbranch_scc0 .Lo_plain
+        v_add_u32 v2, s35, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v9, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_bfe_u32 v10, v8, 16, 1
+        v_add3_u32 v10, v8, 0x7fff, v10
+        v_and_b32 v10, 0xffff0000, v10
+        v_cmp_u_f32 vcc_lo, v8, v8
+        v_cndmask_b32_e64 v10, v10, 0x7fc00000, vcc_lo
+        v_bfe_u32 v11, v9, 16, 1
+        v_add3_u32 v11, v9, 0x7fff, v11
+        v_and_b32 v11, 0xffff0000, v11
+        v_cmp_u_f32 vcc_lo, v9, v9
+        v_cndmask_b32_e64 v11, v11, 0x7fc00000, vcc_lo
+        v_add_f32 v8, v10, v11
+        s_branch .Lo_plain
+.Lo_sum:
+        v_add_u32 v2, s35, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v9, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_add_f32 v8, v8, v9
+.Lo_plain:
+        s_wait_loadcnt 0x0
+        // the row's four write pre-activations, as scalars
+        s_add_u32 s40, s33, s21
+        s_lshl_b32 s40, s40, 2
+        s_load_dwordx4 s[36:39], s[8:9], s40
+        s_wait_kmcnt 0x0
+        v_mov_b32 v3, s36
+        v_mul_f32 v5, 0xbfb8aa3b, v3
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v4, v5
+        s_nop 1
+        v_add_f32 v4, v4, v4
+        s_mul_i32 s41, s13, 0
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s41, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v6, v2, s[4:5]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v7, v4, v8
+        v_add_f32 v6, v6, v7
+        global_store_dword v2, v6, s[4:5]
+        v_mov_b32 v3, s37
+        v_mul_f32 v5, 0xbfb8aa3b, v3
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v4, v5
+        s_nop 1
+        v_add_f32 v4, v4, v4
+        s_mul_i32 s41, s13, 1
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s41, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v6, v2, s[4:5]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v7, v4, v8
+        v_add_f32 v6, v6, v7
+        global_store_dword v2, v6, s[4:5]
+        v_mov_b32 v3, s38
+        v_mul_f32 v5, 0xbfb8aa3b, v3
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v4, v5
+        s_nop 1
+        v_add_f32 v4, v4, v4
+        s_mul_i32 s41, s13, 2
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s41, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v6, v2, s[4:5]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v7, v4, v8
+        v_add_f32 v6, v6, v7
+        global_store_dword v2, v6, s[4:5]
+        v_mov_b32 v3, s39
+        v_mul_f32 v5, 0xbfb8aa3b, v3
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v4, v5
+        s_nop 1
+        v_add_f32 v4, v4, v4
+        s_mul_i32 s41, s13, 3
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s41, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v6, v2, s[4:5]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v7, v4, v8
+        v_add_f32 v6, v6, v7
+        global_store_dword v2, v6, s[4:5]
+        s_branch .Lo_end
+.Lo_gate:
+        v_mov_b32 v14, v1
+        v_cvt_f32_u32 v12, s21
+        v_rcp_iflag_f32 v12, v12
+        s_nop 1
+        v_mul_f32 v12, 0x3f7ffffc, v12
+        v_cvt_f32_u32 v13, v14
+        v_mul_f32 v12, v13, v12
+        v_trunc_f32 v12, v12
+        v_cvt_u32_f32 v12, v12
+        v_mul_lo_u32 v13, s21, v12
+        v_sub_u32 v13, v14, v13
+        v_cmp_ge_u32 vcc_lo, v13, s21
+        v_mov_b32 v14, s21
+        v_cndmask_b32 v14, 0, v14, vcc_lo
+        v_sub_u32 v13, v13, v14
+        v_mov_b32 v14, 1
+        v_cndmask_b32 v14, 0, v14, vcc_lo
+        v_add_u32 v12, v12, v14
+        v_mul_lo_u32 v15, s22, v12
+        v_add_u32 v15, v15, v13
+        v_add_u32 v15, s23, v15
+        v_add_u32 v15, s33, v15
+        v_lshlrev_b32 v15, 2, v15
+        global_load_dword v3, v15, s[8:9]
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[6:7]
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v4, v4, v5
+        v_add_u32 v2, s34, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v4, s[4:5]
+        s_branch .Lo_end
+.Lo_broadcast:
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        s_wait_loadcnt 0x0
+        s_mul_i32 s36, s13, 0
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v3, s[4:5]
+        s_mul_i32 s36, s13, 1
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v3, s[4:5]
+        s_mul_i32 s36, s13, 2
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v3, s[4:5]
+        s_mul_i32 s36, s13, 3
+        v_add_u32 v2, s34, v1
+        v_add_u32 v2, s36, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v3, s[4:5]
+        s_branch .Lo_end
+.Lo_rotary:
+        // element j is pair i = j mod 32 of head h = j / 32
+        s_lshl_b32 s36, s27, 2
+        s_load_dword s37, s[8:9], s36
+        s_wait_kmcnt 0x0
+        v_lshrrev_b32 v2, 5, v1
+        v_and_b32 v3, 31, v1
+        v_mul_lo_u32 v2, s21, v2
+        v_add_u32 v2, s31, v2
+        v_add_u32 v2, v3, v2
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[6:7]
+        global_load_dword v5, v2, s[6:7] offset:128
+        s_lshl_b32 s38, s37, 6
+        v_add_u32 v6, s38, v3
+        v_lshlrev_b32 v6, 2, v6
+        global_load_dword v7, v6, s[10:11]
+        global_load_dword v8, v6, s[10:11] offset:128
+        s_wait_loadcnt 0x0
+        v_mul_f32 v9, v4, v7
+        v_mul_f32 v10, v5, v8
+        v_sub_f32 v9, v9, v10
+        v_mul_f32 v11, v5, v7
+        v_mul_f32 v12, v4, v8
+        v_add_f32 v11, v11, v12
+        global_store_dword v2, v9, s[6:7]
+        global_store_dword v2, v11, s[6:7] offset:128
+        s_branch .Lo_end
+.Lo_append:
+        s_lshl_b32 s36, s27, 2
+        s_load_dword s37, s[8:9], s36
+        s_wait_kmcnt 0x0
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        s_mul_i32 s38, s37, s21
+        v_add_u32 v4, s38, v1
+        v_lshlrev_b32 v4, 1, v4
+        s_wait_loadcnt 0x0
+        v_cvt_f16_f32 v3, v3
+        global_store_short v4, v3, s[4:5]
+        s_branch .Lo_end
+.Lo_add:
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        v_add_u32 v2, s35, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v4, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_add_f32 v3, v3, v4
+        v_add_u32 v2, s34, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v3, s[4:5]
+        s_branch .Lo_end
+.Lo_copy:
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        s_wait_loadcnt 0x0
+        v_add_u32 v2, s34, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_store_dword v2, v3, s[4:5]
+.Lo_end:
+        s_endpgm

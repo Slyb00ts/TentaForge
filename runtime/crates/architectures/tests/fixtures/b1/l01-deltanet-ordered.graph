@@ -1,0 +1,12 @@
+# The input of the frozen unit test deltanet_lowers_to_ordered_convolution_and_recurrence.
+phase high
+node 0 TokenInput - U32 1,1 -
+node 1 TokenEmbedding:Q8_0 0 F32 1,1,16 -
+node 2 GatedDeltaNet:Nvfp4,Q8_0,Q8_0,Q8_0 1 F32 1,1,16 Convolution,Recurrent
+expect-validation Ok
+core 0 TokenInput - U32 1,1 -
+core 1 EmbeddingGather:Q8_0 0 F32 1,1,16 -
+core 3 DeltaConvolution 1 F32 1,1,16 Convolution
+core 4 DeltaRecurrentUpdate:Nvfp4,Q8_0,Q8_0,Q8_0 3 F32 1,1,16 Recurrent
+expect-lowering Ok
+expect-capabilities QuantizedProjection,DeltaConvolution,DeltaRecurrence

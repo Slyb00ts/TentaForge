@@ -1,0 +1,143 @@
+[workspace]
+members = [
+    "tools/kernel-forge",
+    "tools/task-validator",
+    "tools/tenta",
+    "crates/core-types",
+    "crates/test-models",
+    "crates/tensor",
+    "crates/ir",
+    "crates/ir-verifier",
+    "crates/graph",
+    "crates/compiler",
+    "crates/execution-artifact",
+    "crates/placement",
+    "crates/placement-host",
+    "crates/schedule",
+    "crates/spill",
+    "crates/plan",
+    "crates/executor",
+    "crates/kernels",
+    "crates/autotune",
+    "crates/device",
+    "crates/memory",
+    "crates/state",
+    "crates/scheduler",
+    "crates/cache",
+    "crates/pool-runtime",
+    "crates/distributed",
+    "crates/transport",
+    "crates/collectives",
+    "crates/tensor-parallel",
+    "crates/model-runtime",
+    "crates/model-formats",
+    "crates/architectures",
+    "crates/quant",
+    "crates/tokenizer",
+    "crates/processors",
+    "crates/audio",
+    "crates/whisper",
+    "crates/tts",
+    "crates/rng",
+    "crates/numerics",
+    "crates/tensor-processors",
+    "crates/vision-tower",
+    "crates/cpu-simd",
+    "crates/w4a8",
+    "crates/templates",
+    "crates/structured-output",
+    "crates/speculative",
+    "crates/catalog",
+    "crates/fetch",
+    "crates/adapters",
+    "crates/request-runtime",
+    "crates/serving",
+    "crates/security",
+    "crates/telemetry",
+    "crates/reference",
+    "crates/conformance",
+    "backends/cpu",
+    "backends/nvidia",
+    "backends/amd",
+    "backends/intel",
+    "backends/apple-gpu",
+    "backends/apple-ane",
+    "backends/amd-xdna",
+    "backends/amd-xdna-native",
+    "backends/amd-xdna-xrt",
+    "backends/amd-xdna-hrx",
+    "backends/qualcomm",
+    "backends/vulkan",
+    "backends/webgpu",
+]
+resolver = "2"
+
+[workspace.package]
+# The engine's version: what `tenta --version` prints and what a release tag must equal.
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.98"
+
+[workspace.dependencies]
+sha2 = "0.11"
+fs2 = "0.4.3"
+# TF-P02-068 slice N4: the prefix file tiers' AEAD and the key buffer. Exact pins; see
+# `crates/serving/Cargo.toml` for why these features and no others.
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
+zeroize = { version = "=1.9.0", default-features = false }
+# The key/value disk tier's seal (`tenta-pool-runtime`'s `kv_disk`, `--nvme-seal on`; owner's approval of 2026-11-23):
+# AES-256-GCM in the assembly of the host's own instructions (AES-NI/VAES with CLMUL, the ARMv8 extensions), which a
+# streamed decode pays for every block of a seat for every token. Exact pin.
+ring = { version = "=0.17.14", default-features = false }
+# TF-P02-026 (ADR-0056, persistent L3): the manifest and the wrapped
+# per-entry keys of `tenta serve --prefix-cache-disk-persist`. The same crate and version the
+# standalone UI already keeps its `ui.db` in (`ui/tenta-ui/Cargo.toml`), with SQLite compiled in
+# (`bundled`), so no system library is linked. Exact pin; the tree and licences are in
+# `THIRD_PARTY_NOTICES.md`.
+rusqlite = { version = "=0.32.1", features = ["bundled"] }
+# TF-P02-080 S4d step 4 (owner decision 2026-10-09, task-level vision API): `png` decodes
+# `/v1/vision/detect` uploads; `zune-jpeg` is only the JPEG test oracle (the project-owned decoder
+# serves). Exact pins; `zune-jpeg` without its default `x86`/`neon` features is
+# `#![forbid(unsafe_code)]`. Evaluation, licences and the transitive tree:
+# `decisions/ADR-0047-amendment-2026-10-09-task-level-vision-api.md`.
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
+zune-core = { version = "=0.5.3", default-features = false, features = ["std"] }
+png = { version = "=0.18.1", default-features = false }
+
+# TF-P02-080 S3 (packet, pm-decisions S3-8, measured): the graph kernels and the ONNX reference
+# run YuNet end to end in the default gate, ~344 M multiply-adds per run. Unoptimised they took
+# 393 s for one control (C17, eight runs) and 45 s per reference seed; these two packages are
+# compiled optimised in dev and test builds so the gate's controls stay in minutes. Debug
+# assertions and overflow checks stay on: only the optimiser changes, never the semantics the
+# controls compare bit for bit.
+[profile.dev.package.tenta-backend-cpu]
+opt-level = 3
+
+[profile.dev.package.tenta-reference]
+opt-level = 3
+
+# TF-P02-096: on Apple targets LLVM lowers a `sin`/`cos` pair to `__sincosf_stret` once it optimises,
+# and that answers a bit or two differently from the separate `sinf` and `cosf` calls an unoptimised
+# build makes. The rotary table (built here) is held bit for bit to the reference's (optimised just
+# above), so the two are built at one optimisation level; only the optimiser changes.
+[profile.dev.package.tenta-backend-apple-gpu]
+opt-level = 3
+
+# TF-P02-080 S4a (measured on this machine, load average about 30, one test thread): the processor
+# controls hash every tensor they compare with the oracle, 320 tensors of up to 4.9 MB in F13
+# alone. That control took 96.7 s unoptimised, 29.8 s with the processors optimised and 1.5 s with
+# `sha2` optimised as well; C4 went from 9.1 s to 0.3 s. As above, only the optimiser changes:
+# debug assertions and overflow checks stay on, and every compared bit is the same.
+[profile.dev.package.tenta-tensor-processors]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# TF-P02-138 F2a: the W4A8 kernels' permanent equality controls run every kernel over the real expert
+# shapes (640 × 2560 and 2560 × 640), batches of up to 16 rows and the SiLU and quantizer censuses
+# against the scalar definition. As above, only the optimiser changes: debug assertions and overflow
+# checks stay on, and every compared bit is the same.
+[profile.dev.package.tenta-w4a8]
+opt-level = 3

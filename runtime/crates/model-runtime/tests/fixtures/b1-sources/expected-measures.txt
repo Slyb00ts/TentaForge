@@ -1,0 +1,116 @@
+measures h01_initializer_only fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h01_initializer_only 0 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h02_request_only fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures h03_input_with_default fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h03_input_with_default 0 name="x" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h04_omitted_slots fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h04_omitted_slots 0 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h05_case_sensitive_names fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h05_case_sensitive_names 0 name="W" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor h05_case_sensitive_names 1 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h06_typed_float_payload fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h06_typed_float_payload 0 name="w" q=1 objs=2 text=10 shape=1 validate=2 valid=1 intermediate=0 sidecars=[]
+measures h07_scalar fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h07_scalar 0 name="s" q=1 objs=1 text=10 shape=0 validate=0 valid=1 intermediate=0 sidecars=[]
+measures h08_empty_extents fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h08_empty_extents 0 name="early_zero" q=10 objs=1 text=19 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor h08_empty_extents 1 name="late_zero" q=9 objs=1 text=18 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor h08_empty_extents 2 name="large_prefix_zero" q=17 objs=1 text=26 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+measures h09_external_sidecar fmt=12 htext=13 A=2 factobjs=2 facts=84 K=0 mtext=0
+tensor h09_external_sidecar 0 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h10_int4_raw fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h10_int4_raw 0 name="q" q=1 objs=1 text=9 shape=2 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h11_float6_raw_ir14 fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h11_float6_raw_ir14 0 name="f6" q=2 objs=1 text=16 shape=2 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h12_string_tensor fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h12_string_tensor 0 name="labels" q=6 objs=3 text=16 shape=1 validate=3 valid=1 intermediate=0 sidecars=[]
+measures h13_metadata_and_chain fmt=12 htext=13 A=1 factobjs=1 facts=35 K=2 mtext=21
+tensor h13_metadata_and_chain 0 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h14_fan_out_and_repeated_slot fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures h15_multi_output_node fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures h16_output_is_input_and_initializer fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h16_output_is_input_and_initializer 0 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h17_nested_graph fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h17_nested_graph 0 name="w" q=1 objs=1 text=10 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures h18_function_body fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures h19_sparse_initializer fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor h19_sparse_initializer 0 name="s" q=1 objs=3 text=29 shape=3 validate=3 valid=1 intermediate=0 sidecars=[]
+measures predecessor33/add_bool fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_broadcast fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_empty_broadcast fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_extra_operand fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_incompatible_shapes fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_int8_opset13 fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_int8_opset14 fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_missing_required fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_mixed_type_variables fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_omitted_required_node_slot fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_scalar fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_symbolic fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_unrecognized_attribute fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/add_wrong_output fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/custom_imported fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/function_bad_operator_arity fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/function_unresolved_output fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/identity_optional fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/identity_sequence fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/identity_tensor fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/initializer_default_input fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+tensor predecessor33/initializer_default_input 0 name="CaseSensitive.Weight" q=20 objs=1 text=29 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures predecessor33/matmul_batched fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/matmul_contraction fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/matmul_dot fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/matmul_matrix fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/matmul_scalar fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/matmul_wrong_output fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/standard_alias fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures predecessor33/standard_overload fmt=12 htext=13 A=1 factobjs=1 facts=35 K=0 mtext=0
+measures f01-duplicate-after-progress fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f01-duplicate-after-progress 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f01-duplicate-after-progress 1 name="b.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f01-duplicate-after-progress 2 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures f02-late-invalid-geometry fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f02-late-invalid-geometry 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f02-late-invalid-geometry 1 name="b.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f02-late-invalid-geometry 2 name="c.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=0 intermediate=0 sidecars=[]
+measures f03-missing-sidecar fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f03-missing-sidecar 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f03-missing-sidecar 1 name="b.weight" q=8 objs=2 text=29 shape=1 validate=2 valid=1 intermediate=0 sidecars=["absent.scale"]
+measures f04-sidecar-cycle fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f04-sidecar-cycle 0 name="a.weight" q=8 objs=2 text=25 shape=1 validate=2 valid=1 intermediate=0 sidecars=["b.weight"]
+tensor f04-sidecar-cycle 1 name="b.weight" q=8 objs=2 text=25 shape=1 validate=2 valid=1 intermediate=0 sidecars=["a.weight"]
+measures f05-incomplete-group fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f05-incomplete-group 0 name="a.weight" q=8 objs=2 text=24 shape=1 validate=2 valid=1 intermediate=0 sidecars=["b.scale"]
+tensor f05-incomplete-group 1 name="b.scale" q=7 objs=1 text=16 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures f06-unnamed-binding fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f06-unnamed-binding 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f06-unnamed-binding 1 name="" q=0 objs=1 text=9 shape=1 validate=1 valid=0 intermediate=0 sidecars=[]
+measures f07-max-artifact-tensors tensors=65537 (above MAX_ARTIFACT_TENSORS; refused at RegistryStart)
+measures f08-derive-unknown-name fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f08-derive-unknown-name 0 name="model.embed_tokens.weight" q=25 objs=1 text=34 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor f08-derive-unknown-name 1 name="model.unknown.weight" q=20 objs=1 text=29 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures f09-two-names-one-canonical fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f09-two-names-one-canonical 0 name="layers.0.self_attn.q_proj.weight" q=32 objs=1 text=41 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor f09-two-names-one-canonical 1 name="model.layers.0.self_attn.q_proj.weight" q=38 objs=1 text=47 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+measures f10-mapping-hole fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f10-mapping-hole 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures f11-unclaimed-registry-name fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f11-unclaimed-registry-name 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f11-unclaimed-registry-name 1 name="b.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures f12-intermediate-use fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f12-intermediate-use 0 name="q.weight" q=8 objs=1 text=18 shape=1 validate=1 valid=1 intermediate=1 sidecars=[]
+measures f13-derive-malformed-gguf-name fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor f13-derive-malformed-gguf-name 0 name="a.weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor f13-derive-malformed-gguf-name 1 name="z.Weight" q=8 objs=1 text=17 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+measures s01-registry-gguf-derive fmt=0 htext=17 A=1 factobjs=1 facts=24 K=1 mtext=25
+tensor s01-registry-gguf-derive 0 name="token_embd.weight" q=17 objs=1 text=26 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor s01-registry-gguf-derive 1 name="blk.0.attn_q.weight" q=19 objs=1 text=29 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor s01-registry-gguf-derive 2 name="output.weight" q=13 objs=1 text=22 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+measures s02-sidecar-fan-in-explicit fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor s02-sidecar-fan-in-explicit 0 name="blk.0.ffn_down.weight" q=21 objs=2 text=51 shape=2 validate=3 valid=1 intermediate=0 sidecars=["blk.0.ffn_down.scale"]
+tensor s02-sidecar-fan-in-explicit 1 name="blk.0.ffn_down.scale" q=20 objs=1 text=29 shape=1 validate=1 valid=1 intermediate=0 sidecars=[]
+tensor s02-sidecar-fan-in-explicit 2 name="blk.0.ffn_gate.weight" q=21 objs=2 text=50 shape=1 validate=2 valid=1 intermediate=0 sidecars=["blk.0.ffn_down.scale"]
+measures s03-registry-hf-derive fmt=0 htext=17 A=1 factobjs=1 facts=24 K=0 mtext=0
+tensor s03-registry-hf-derive 0 name="model.embed_tokens.weight" q=25 objs=1 text=34 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor s03-registry-hf-derive 1 name="model.layers.0.self_attn.q_proj.weight" q=38 objs=1 text=47 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]
+tensor s03-registry-hf-derive 2 name="lm_head.weight" q=14 objs=1 text=23 shape=2 validate=2 valid=1 intermediate=0 sidecars=[]

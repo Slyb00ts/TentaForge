@@ -1,0 +1,5 @@
+# A two-node cycle is also non-topological; the cycle pass runs before the order pass.
+phase high
+node 1 RmsNorm 2 F32 1,4,16 -
+node 2 RmsNorm 1 F32 1,4,16 -
+expect-validation Cycle(NodeId(1))

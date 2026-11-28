@@ -1,0 +1,1214 @@
+// =============================================================================
+// File: paged_flash_decode.rs
+// Description: The half-probability tensor-core attention of ONE query row per sequence (a decode step, a row of a
+//              verify run, a prompt row of one) over the engine's paged half-precision pool, the key range cut into
+//              fixed absolute splits (`paged_flash_decode_split_positions` of the key heads, doubled for a row too long for
+//              `paged_flash_decode_max_splits` of them), one block each: a block is a (key head,
+//              row, split), its mma tile the query heads that share the key head (the grouped-query rows), so the keys
+//              and values are read once for the whole group, and the splits fill the card at any length. A launch has a
+//              fixed grid (`splits` = the window's splits, at most the cap; a block past the row's length returns at once), so a decode
+//              graph can record it; `paged_flash_combine_f32` folds the row's records in ascending split order.
+// Example: paged_flash_decode_split_f16(Target::Sm86, 256, AttentionAccumulate::F16)?
+// =============================================================================
+
+//! **Arithmetic.** As `paged_flash_split_f16` (f16 query, key and value, `S = Q K^T` accumulated in `f32` (in `f16` where the
+//! kernel is built with [`AttentionAccumulate::F16`], the products of `Q K^T` and `P V` both, converted to `f32` before the
+//! scale and for the record, as the split kernel does) over the
+//! head width, scale and log2(e) multiplied in, online softmax in the base-2 domain over key tiles of 32 (64 below
+//! heads of 256) absolute positions, `ex2.approx` probabilities rounded to `f16` for `P V` with `f32` accumulation,
+//! a split's `[max, sum, output]` record). A row's bits are a function of its own query, its sequence's keys and
+//! values up to its length and the head, nothing else: the splits and tiles are absolute, and the matrix unit mixes
+//! no two rows. A row too long for `splits` splits of `split` positions doubles the split until it fits, so a row's
+//! split is a function of its own length, never of the window the launch was sized for.
+//! The same bits as the key-split kernel's row of one run at the same (effective) split.
+//!
+//! **Layout.** Pool `[block][kv_head][position_in_block (16)][head_dim]` `f16`; the table row of row `r` is
+//! `table[r * max_blocks ..]`, its length `lens[r]`; `q`, `out` `f32` `[row][q_heads * head_dim]`; the workspace
+//! `[row][head][split]` records of `head_dim + 4` floats ([`super::paged_flash_split::split_record_floats`]).
+//! The group (`q_heads / kv_heads`) is at most 16.
+
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::kernel::{ArgKind, LaunchConfig, Target};
+
+use super::paged_flash::{
+    AttentionAccumulate, emit_half_rescale, emit_half_to_f32, emit_half_zero, emit_mma_half,
+    emit_piece_split, key_tile, paged_flash_supports,
+};
+
+/// Positions a split covers (a multiple of every key tile) for a rank of many key heads. Part of the numerics of a row.
+pub const PAGED_FLASH_DECODE_SPLIT: u32 = 256;
+const _: () = assert!(PAGED_FLASH_DECODE_SPLIT.is_multiple_of(64));
+
+/// Positions of the finest split: the key tile, the base split of a rank of one or two key heads.
+pub const PAGED_FLASH_DECODE_FINE_SPLIT: u32 = 64;
+
+/// The most splits a row of at most [`PAGED_FLASH_DECODE_LONG_ROW`] positions is cut into on a rank that starts at the
+/// finest split.
+pub const PAGED_FLASH_DECODE_SHORT_SPLITS: u32 = 64;
+
+/// Positions past which a row on a rank that starts at the finest split may be cut into as many splits as the rank's
+/// grid has ([`FlashSplitRule::max_splits`]). Up to it a row keeps at most [`PAGED_FLASH_DECODE_SHORT_SPLITS`].
+pub const PAGED_FLASH_DECODE_LONG_ROW: u32 = 32_768;
+
+/// Blocks a row's splits fill across a rank of more than two key heads on sm_86 ([`FlashSplitRule::split_blocks`]).
+const PAGED_FLASH_SPLIT_BLOCKS_SM86: u32 = 192;
+
+/// How an architecture cuts a row into splits and how many blocks of the attention kernels it keeps on an SM. One row
+/// of this table per architecture; the split numbers are part of the numerics of a row on that architecture (its golden
+/// digests carry them), the blocks per SM only bound the registers of the kernels and never move a bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlashSplitRule {
+    /// Positions a split covers on a rank of many key heads.
+    pub base: u32,
+    /// Positions a split covers on a rank of one or two key heads.
+    pub base_few_heads: u32,
+    /// The most splits a row is cut into (the launch's grid) on a rank of one key head, of two, of more.
+    pub max_splits: [u32; 3],
+    /// Where not zero, the blocks a row's splits fill across a rank of more than two key heads: such a rank cuts a row
+    /// into at most `max(1, split_blocks / key_heads)` splits, in place of the third of [`Self::max_splits`].
+    pub split_blocks: u32,
+    /// What the matrix unit accumulates the attention products in where the plan names nothing.
+    pub accumulate: AttentionAccumulate,
+    /// Blocks an SM holds of the decode split kernel (zero: the compiler's own choice).
+    pub decode_blocks_per_sm: u32,
+    /// Blocks an SM holds of the prompt tile kernel at the head widths 64, 112 and 128, and at every other width (zero:
+    /// the compiler's own choice). Three blocks leave the registers a narrow width needs; from a width of 144 the
+    /// accumulators and fragments need more than three blocks allow and the kernel spills to local memory.
+    pub tile_blocks_per_sm: [u32; 2],
+}
+
+/// The rule of `target`. sm_121a (the GB10, 273 GB/s of memory): at most 8 splits of 256 positions a row whatever the key
+/// heads, because the records of the splits a long row would otherwise write and combine (a prompt pass of 512 rows over
+/// a 16,384-position row: 550 MB a layer at 64 splits) cost more than the parallelism they buy; the tile kernel keeps two
+/// blocks an SM from a head width of 144 (65.7 TFLOP/s at width 256, against 8.9 with three blocks that spill). Every
+/// other architecture keeps the splits it had: 256 positions (64 below three key heads), at most 128 and 64 splits below
+/// three key heads. sm_86 (82 SMs, 936 GB/s): a rank of more than two key heads cuts a row into at most
+/// `max(1, 192 / key_heads)` splits (about 2.3 blocks an SM; 24 splits of 256 positions for 8 key heads), which leaves the
+/// 16,384-position prefill 10 % sooner and its decode 3 to 9 % faster against the 512 splits it had, and accumulates
+/// `Q K^T` and `P V` in half precision on the matrix unit (llama.cpp's mode), the card's wider ceiling.
+#[must_use]
+pub(crate) const fn flash_split_rule(target: Target) -> FlashSplitRule {
+    match target {
+        Target::Sm121a => FlashSplitRule {
+            base: PAGED_FLASH_DECODE_SPLIT,
+            base_few_heads: PAGED_FLASH_DECODE_SPLIT,
+            max_splits: [8, 8, 8],
+            split_blocks: 0,
+            accumulate: AttentionAccumulate::F32,
+            decode_blocks_per_sm: 3,
+            tile_blocks_per_sm: [3, 2],
+        },
+        Target::Sm89 => FlashSplitRule {
+            base: PAGED_FLASH_DECODE_SPLIT,
+            base_few_heads: PAGED_FLASH_DECODE_FINE_SPLIT,
+            max_splits: [
+                2 * PAGED_FLASH_DECODE_SHORT_SPLITS,
+                PAGED_FLASH_DECODE_SHORT_SPLITS,
+                512,
+            ],
+            split_blocks: 0,
+            accumulate: AttentionAccumulate::F32,
+            decode_blocks_per_sm: 0,
+            tile_blocks_per_sm: [0, 0],
+        },
+        Target::Sm86 => FlashSplitRule {
+            base: PAGED_FLASH_DECODE_SPLIT,
+            base_few_heads: PAGED_FLASH_DECODE_FINE_SPLIT,
+            max_splits: [
+                2 * PAGED_FLASH_DECODE_SHORT_SPLITS,
+                PAGED_FLASH_DECODE_SHORT_SPLITS,
+                512,
+            ],
+            split_blocks: PAGED_FLASH_SPLIT_BLOCKS_SM86,
+            accumulate: AttentionAccumulate::F16,
+            decode_blocks_per_sm: 0,
+            tile_blocks_per_sm: [0, 0],
+        },
+    }
+}
+
+/// Positions a split covers on a rank of `kv_heads` key heads: a block is a (key head, row, split), so where the rule
+/// starts a rank of one or two key heads at the smallest split (the key tile) it fills the card at a short length. Part
+/// of the numerics of a row, a function of the architecture and the rank's key heads alone.
+#[must_use]
+pub const fn paged_flash_decode_split_positions(target: Target, kv_heads: u32) -> u32 {
+    let rule = flash_split_rule(target);
+    if kv_heads <= 2 {
+        rule.base_few_heads
+    } else {
+        rule.base
+    }
+}
+
+/// The most splits a row of a rank of `kv_heads` key heads is cut into (the launch's grid): a row of more positions
+/// than that many base splits doubles its split in the kernels until it fits, so a long row keeps few blocks and a
+/// short combine. Where the base is the finest split a row of at most [`PAGED_FLASH_DECODE_LONG_ROW`] positions keeps
+/// at most [`PAGED_FLASH_DECODE_SHORT_SPLITS`] of them (a longer row gains from the finer cut, a shorter one pays more
+/// for the extra splits than it saves).
+#[must_use]
+pub const fn paged_flash_decode_max_splits(target: Target, kv_heads: u32) -> u32 {
+    let rule = flash_split_rule(target);
+    match kv_heads {
+        1 => rule.max_splits[0],
+        2 => rule.max_splits[1],
+        _ if rule.split_blocks != 0 && kv_heads != 0 => {
+            let cap = rule.split_blocks / kv_heads;
+            if cap == 0 { 1 } else { cap }
+        }
+        _ => rule.max_splits[2],
+    }
+}
+
+/// The positions a split covers in a row of `len` positions on a rank of `kv_heads` key heads: the base split doubled
+/// until the row fits in its cap of splits. The host model of the rule the kernels emit
+/// (`emit_effective_split`); a function of the row's own length and the rank's key heads, never of its window or of
+/// the rows of its launch.
+#[must_use]
+pub const fn paged_flash_decode_effective_split(target: Target, kv_heads: u32, len: u32) -> u32 {
+    let mut split = paged_flash_decode_split_positions(target, kv_heads);
+    let mut cap = paged_flash_decode_max_splits(target, kv_heads);
+    if split == PAGED_FLASH_DECODE_FINE_SPLIT
+        && len <= PAGED_FLASH_DECODE_LONG_ROW
+        && cap > PAGED_FLASH_DECODE_SHORT_SPLITS
+    {
+        cap = PAGED_FLASH_DECODE_SHORT_SPLITS;
+    }
+    while len.div_ceil(split) > cap {
+        split *= 2;
+    }
+    split
+}
+
+/// Positions in a pool block.
+const FLASH_BLOCK_POSITIONS: u32 = 16;
+
+/// Whether the kernel is built for a model of `head_dim` and `q_heads` over `kv_heads` key heads.
+#[must_use]
+pub const fn paged_flash_decode_supports(head_dim: u32, q_heads: u32, kv_heads: u32) -> bool {
+    paged_flash_supports(head_dim)
+        && kv_heads != 0
+        && q_heads.is_multiple_of(kv_heads)
+        && q_heads / kv_heads <= 16
+}
+
+/// Splits that cover a window of `positions`.
+#[must_use]
+pub const fn paged_flash_decode_splits(positions: u32) -> u32 {
+    positions.div_ceil(PAGED_FLASH_DECODE_SPLIT)
+}
+
+/// Rows a launch may carry so that its workspace stays within `budget_bytes`: at least one.
+#[must_use]
+pub fn paged_flash_decode_rows_per_launch(
+    budget_bytes: u64,
+    q_heads: u32,
+    head_dim: u32,
+    splits: u32,
+) -> u32 {
+    let record = u64::from(super::paged_flash_split::split_record_floats(head_dim)) * 4;
+    let per_row = u64::from(q_heads) * u64::from(splits.max(1)) * record;
+    u32::try_from((budget_bytes / per_row.max(1)).max(1)).unwrap_or(u32::MAX)
+}
+
+/// The launch for `m` rows over `kv_heads` key heads and `splits` splits: grid `(kv_heads, m, splits)`, block
+/// `(128, 1, 1)`.
+#[must_use]
+pub fn paged_flash_decode_launch_config(
+    m: u32,
+    kv_heads: u32,
+    splits: u32,
+) -> Option<LaunchConfig> {
+    (m != 0 && m <= 65_535 && kv_heads != 0 && splits != 0).then_some(LaunchConfig {
+        grid: [kv_heads, m, splits],
+        block: [128, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Builds `paged_flash_decode_split_f16_d{head_dim}`. Parameters `q, k_pool, v_pool, table, lens, partial`, `q_heads`,
+/// `kv_heads`, `max_blocks`, `per_seat` (1), `splits` (records a (row, head) of `partial`), `split` (positions a
+/// split), `first_split` (0: the split the launch's first block is, so a row's splits may be launched in spans over
+/// different pools), `scale` (`f32`): the split kernel's, so one workspace and one combine serve both. Then `tier_k`,
+/// `tier_v`, `tier_from`: a table entry at or past `tier_from` names slot `entry - tier_from` of a one-depth tier's
+/// mapped file, read over those bases (`u32::MAX` for none).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_decode_split_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_decode_split(target, head_dim, false, accumulate)
+}
+
+/// Builds `paged_flash_decode_split_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim`
+/// code bytes then one `f32` scale (stride `head_dim + 4`); a staged element is the code's value (decoded with
+/// integers, portable PTX: the sm_86 profile has no E4M3 conversion) times the row's scale in `f32`, rounded to
+/// nearest-even `f16`, so everything after the staging is the `f16` kernel's. The keys and values are staged
+/// together and synchronously (no copy engine path).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
+pub fn paged_flash_decode_split_e4m3(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_decode_split(target, head_dim, true, accumulate)
+}
+
+#[allow(clippy::too_many_lines)]
+/// **The base a block id is read over** (`paged_flash_decode_split`): an id at or past `tier_from` is a one-depth tier's
+/// slot, `id - tier_from`, over the tier's mapped file (`tier`), any other the card pool's block (`pool`). The offset
+/// arithmetic after it is the same for both, so a block's bits do not depend on where it lies.
+fn emit_tier_select(
+    k: &mut KernelBuilder,
+    (blk, deep, base): (Reg, Reg, Reg),
+    tier_from: Reg,
+    (tier, pool): (Reg, Reg),
+) {
+    k.line(format!("setp.ge.u32 {deep}, {blk}, {tier_from};"));
+    k.line(format!("@{deep} sub.u32 {blk}, {blk}, {tier_from};"));
+    k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
+}
+
+fn paged_flash_decode_split(
+    target: Target,
+    head_dim: u32,
+    e4m3: bool,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    if !paged_flash_supports(head_dim) {
+        return Err(EmitError::BadOperand(
+            "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
+        ));
+    }
+    let d = head_dim;
+    let key_tile = key_tile(d);
+    let ksteps = d / 16;
+    // The four warps all form the scores and the probabilities (the same bits); the output columns are shared: where the
+    // 16-column pairs divide by four a warp owns a quarter of them (each output element keeps its own accumulation).
+    let split_columns = (d / 16).is_multiple_of(4);
+    let npw = if split_columns { d / 64 } else { d / 16 };
+    // A row of 128-byte multiples is stored without padding, its 16-byte pieces swizzled by the row (piece ^ row % 8), so the
+    // keys' word reads and the values' matrix loads stay free of bank conflicts; other widths keep the padded pitch.
+    let swizzled = (d * 2).is_multiple_of(128);
+    let pitch = if swizzled { d * 2 } else { d * 2 + 16 };
+    let tile_bytes = key_tile * pitch;
+    let parts = if e4m3 { d / 8 } else { d * 2 / 16 }; // pieces a key: 16 bytes of f16, or 8 E4M3 codes
+    let per_thread = key_tile * parts / 128;
+    let mut k = KernelBuilder::new(
+        target,
+        &format!(
+            "paged_flash_decode_split_{}_d{d}{}",
+            if e4m3 { "e4m3" } else { "f16" },
+            accumulate.suffix()
+        ),
+    )?;
+    k.exact_block([128, 1, 1])?;
+    k.min_ctas(flash_split_rule(target).decode_blocks_per_sm);
+    k.shared(2 * tile_bytes, 0);
+    for name in ["q", "k_pool", "v_pool", "table", "lens", "partial"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in [
+        "q_heads",
+        "kv_heads",
+        "max_blocks",
+        "per_seat",
+        "splits",
+        "split",
+        "first_split",
+    ] {
+        k.param(name, ArgKind::U32)?;
+    }
+    k.param("scale", ArgKind::F32)?;
+    // **the tier's bases** (a one-depth tier's mapped file): an entry at or past `tier_from` names slot `entry -
+    // tier_from` over `tier_k`/`tier_v`; `tier_from` `u32::MAX` reads every entry over the pools
+    for name in ["tier_k", "tier_v"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("tier_from", ArgKind::U32)?;
+    let (q, kp, vp, table, lens, partial) = (
+        k.ld_param("q")?,
+        k.ld_param("k_pool")?,
+        k.ld_param("v_pool")?,
+        k.ld_param("table")?,
+        k.ld_param("lens")?,
+        k.ld_param("partial")?,
+    );
+    let (q_heads, kv_heads, max_blocks, per_seat, splits, split, first_split) = (
+        k.ld_param("q_heads")?,
+        k.ld_param("kv_heads")?,
+        k.ld_param("max_blocks")?,
+        k.ld_param("per_seat")?,
+        k.ld_param("splits")?,
+        k.ld_param("split")?,
+        k.ld_param("first_split")?,
+    );
+    let scale = k.ld_param("scale")?;
+    let (tier_k, tier_v, tier_from) = (
+        k.ld_param("tier_k")?,
+        k.ld_param("tier_v")?,
+        k.ld_param("tier_from")?,
+    );
+    // (the launch is the split kernel's: one row a seat)
+    let _ = per_seat;
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+
+    let (tid, lane, wid, g, t) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (kvh, row, group, tmp, tmp2) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {g}, {lane}, 2;"));
+    k.line(format!("and.b32 {t}, {lane}, 3;"));
+    k.line(format!("mov.u32 {kvh}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!("div.u32 {group}, {q_heads}, {kv_heads};"));
+    // this lane's two rows of the mma tile are two query heads of the key head's group (rows past the group are
+    // clamped copies of the last head and never stored); every warp holds the same tile
+    let (head0, head1, len, kmax) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (ok0, ok1, lead) = (p(&mut k), p(&mut k), p(&mut k));
+    let la = rd(&mut k);
+    k.line(format!("setp.lt.u32 {ok0}, {g}, {group};"));
+    k.line(format!("add.u32 {tmp}, {g}, 8;"));
+    k.line(format!("setp.lt.u32 {ok1}, {tmp}, {group};"));
+    k.line(format!("setp.eq.u32 {lead}, {wid}, 0;"));
+    k.line(format!("and.pred {ok0}, {ok0}, {lead};"));
+    k.line(format!("and.pred {ok1}, {ok1}, {lead};"));
+    k.line(format!("sub.u32 {tmp2}, {group}, 1;"));
+    k.line(format!("min.u32 {head0}, {g}, {tmp2};"));
+    k.line(format!("min.u32 {head1}, {tmp}, {tmp2};"));
+    k.line(format!("mad.lo.u32 {head0}, {kvh}, {group}, {head0};"));
+    k.line(format!("mad.lo.u32 {head1}, {kvh}, {group}, {head1};"));
+    k.line(format!("mad.wide.u32 {la}, {row}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {len}, [{la}];"));
+    k.line(format!("mov.u32 {kmax}, {len};"));
+    let (len0, len1) = (len, len);
+    // the split's positions: a block whose split starts past the row's length has nothing to add
+    let (z, start, end) = (r(&mut k), r(&mut k), r(&mut k));
+    let idle = p(&mut k);
+    let split =
+        super::paged_flash_split::emit_effective_split(&mut k, kmax, split, splits, "EFFECTIVE")?;
+    // a launch may cover a span of the row's splits: its first block is split `first_split`, so every record lands in its
+    // own slot and the combine folds all of them as one launch's
+    k.line(format!("mov.u32 {z}, %ctaid.z;"));
+    k.line(format!("add.u32 {z}, {z}, {first_split};"));
+    k.line(format!("mul.lo.u32 {start}, {z}, {split};"));
+    k.line(format!("setp.ge.u32 {idle}, {start}, {kmax};"));
+    k.line(format!("@{idle} ret;"));
+    k.line(format!("add.u32 {end}, {start}, {split};"));
+    k.line(format!("min.u32 {end}, {end}, {kmax};"));
+
+    // Q fragments: the f32 rows rounded to half
+    let afr: Vec<[Reg; 4]> = (0..ksteps)
+        .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+        .collect();
+    {
+        let (a0, a1) = (rd(&mut k), rd(&mut k));
+        let (lo, hi) = (fr(&mut k), fr(&mut k));
+        for (hd, a) in [(head0, a0), (head1, a1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {hd};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
+        }
+        for (ks, f) in afr.iter().enumerate() {
+            let off = ks as u32 * 64;
+            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 32), (a1, 32)]
+                .into_iter()
+                .enumerate()
+            {
+                k.line(format!(
+                    "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
+                    off + extra
+                ));
+                k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+            }
+        }
+    }
+    // the table row of the seat
+    let tbase = rd(&mut k);
+    k.line(format!("mul.lo.u32 {tmp}, {row}, {max_blocks};"));
+    k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
+
+    // state
+    let half = accumulate == AttentionAccumulate::F16;
+    let o: Vec<[Reg; 4]> = (0..2 * npw)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    let o16: Vec<[Reg; 2]> = if half {
+        (0..2 * npw).map(|_| [r(&mut k), r(&mut k)]).collect()
+    } else {
+        Vec::new()
+    };
+    for h in &o16 {
+        emit_half_zero(&mut k, *h);
+    }
+    if !half {
+        for c in &o {
+            for reg in c {
+                k.line(format!("mov.b32 {reg}, 0f00000000;"));
+            }
+        }
+    }
+    let (m0, m1, l0, l1) = (fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k));
+    k.line(format!("mov.b32 {m0}, 0fFF800000;"));
+    k.line(format!("mov.b32 {m1}, 0fFF800000;"));
+    k.line(format!("mov.b32 {l0}, 0f00000000;"));
+    k.line(format!("mov.b32 {l1}, 0f00000000;"));
+    let (sbase, vbase) = (r(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("add.u32 {vbase}, {sbase}, {tile_bytes};"));
+    let scale2 = fr(&mut k);
+    k.line(format!("mul.rn.f32 {scale2}, {scale}, 0f3FB8AA3B;"));
+    let s: Vec<[Reg; 4]> = (0..key_tile / 8)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    let pfr: Vec<[Reg; 4]> = (0..key_tile / 16)
+        .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
+        .collect();
+    let more = p(&mut k);
+    let bfr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    let (bits, other_bits, other) = (r(&mut k), r(&mut k), fr(&mut k));
+    let ts = r(&mut k);
+    k.line(format!("mov.u32 {ts}, {start};"));
+
+    // the staging registers
+    let (piece, key, part, pos, blk, dst, size) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (inside, wide) = (p(&mut k), rd(&mut k));
+    let (src_k, src_v, ta) = (rd(&mut k), rd(&mut k), rd(&mut k));
+    let (deep, base) = (p(&mut k), rd(&mut k));
+    let (pair16, half2, lo16, hi16) = (
+        k.reg(RegClass::B16),
+        r(&mut k),
+        k.reg(RegClass::B16),
+        k.reg(RegClass::B16),
+    );
+    let (words, scale_v, code, lo, hi, out4) = (
+        [r(&mut k), r(&mut k)],
+        fr(&mut k),
+        r(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+    );
+    // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
+    // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
+    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool| {
+        for j in 0..per_thread {
+            k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
+            emit_piece_split(k, key, part, piece, parts);
+            k.line(format!("add.u32 {pos}, {tile}, {key};"));
+            k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
+            k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
+            k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+            k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+            k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
+            k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
+            emit_tier_select(
+                k,
+                (blk, deep, base),
+                tier_from,
+                if values { (tier_v, vp) } else { (tier_k, kp) },
+            );
+            k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+            k.line(format!(
+                "and.b32 {tmp2}, {pos}, {};",
+                FLASH_BLOCK_POSITIONS - 1
+            ));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
+            k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
+            k.line(format!("add.u64 {src_k}, {wide}, {base};"));
+            k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
+            if swizzled {
+                k.line(format!("and.b32 {tmp2}, {key}, 7;"));
+                k.line(format!("xor.b32 {tmp2}, {tmp2}, {part};"));
+                k.line(format!("mad.lo.u32 {dst}, {tmp2}, 16, {dst};"));
+            } else {
+                k.line(format!("mad.lo.u32 {dst}, {part}, 16, {dst};"));
+            }
+            if values {
+                k.line(format!("add.u32 {dst}, {dst}, {tile_bytes};"));
+            }
+            k.line(format!(
+                "cp.async.cg.shared.global [{dst}], [{src_k}], 16, {size};"
+            ));
+        }
+        k.line("cp.async.commit_group;");
+    };
+    // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
+    // while its scores are formed, the next tile's keys while its probabilities meet the values.
+    if !e4m3 {
+        copy_f16(&mut k, ts, false);
+    }
+    let next_ts = r(&mut k);
+
+    k.label("TILES")?;
+    k.line(format!("setp.ge.u32 {more}, {ts}, {end};"));
+    k.line(format!("@{more} bra FINISH;"));
+    // ---- the key and value tiles through the block table, positions past `kmax` zero-filled ----
+    if e4m3 {
+        for j in 0..per_thread {
+            k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
+            emit_piece_split(&mut k, key, part, piece, parts);
+            k.line(format!("add.u32 {pos}, {ts}, {key};"));
+            k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            // the position the load names stays inside what the sequence holds
+            k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
+            k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+            k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
+            k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
+            k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
+            k.line(format!("setp.ge.u32 {deep}, {blk}, {tier_from};"));
+            k.line(format!("@{deep} sub.u32 {blk}, {blk}, {tier_from};"));
+            k.line(format!("mad.lo.u32 {tmp}, {blk}, {kv_heads}, {kvh};"));
+            k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
+            k.line(format!(
+                "and.b32 {tmp2}, {pos}, {};",
+                FLASH_BLOCK_POSITIONS - 1
+            ));
+            k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
+            k.line(format!("mul.wide.u32 {wide}, {tmp}, {};", d + 4));
+            for (pool, tier, base_dst) in [(kp, tier_k, 0u32), (vp, tier_v, tile_bytes)] {
+                k.line(format!("selp.b64 {base}, {tier}, {pool}, {deep};"));
+                k.line(format!("add.u64 {src_k}, {wide}, {base};"));
+                k.line(format!("mad.wide.u32 {src_v}, {part}, 8, {src_k};"));
+                k.line(format!("mov.b32 {}, 0;", words[0]));
+                k.line(format!("mov.b32 {}, 0;", words[1]));
+                k.line(format!("mov.b32 {scale_v}, 0f00000000;"));
+                k.line(format!(
+                    "@{inside} ld.global.nc.u32 {}, [{src_v}];",
+                    words[0]
+                ));
+                k.line(format!(
+                    "@{inside} ld.global.nc.u32 {}, [{src_v}+4];",
+                    words[1]
+                ));
+                k.line(format!(
+                    "@{inside} ld.global.nc.f32 {scale_v}, [{src_k}+{d}];"
+                ));
+                if target != Target::Sm121a {
+                    k.line(format!("mul.rn.f32 {scale_v}, {scale_v}, 0f43800000;"));
+                }
+                for (i, word) in words.iter().enumerate() {
+                    for half in 0..2usize {
+                        if target == Target::Sm121a {
+                            // two codes to two halves in one conversion
+                            k.line(format!("shr.u32 {code}, {word}, {};", 16 * half));
+                            k.line(format!("cvt.u16.u32 {pair16}, {code};"));
+                            k.line(format!("cvt.rn.f16x2.e4m3x2 {half2}, {pair16};"));
+                            k.line(format!("mov.b32 {{{lo16}, {hi16}}}, {half2};"));
+                            k.line(format!("cvt.f32.f16 {lo}, {lo16};"));
+                            k.line(format!("cvt.f32.f16 {hi}, {hi16};"));
+                            k.line(format!("mul.rn.f32 {lo}, {lo}, {scale_v};"));
+                            k.line(format!("mul.rn.f32 {hi}, {hi}, {scale_v};"));
+                        } else {
+                            // the portable profile has no E4M3 conversion: a pair of codes becomes a pair of halves by
+                            // placing each code's seven magnitude bits under an f16 exponent field (the value divided
+                            // by 2^8, exact, subnormals included; the scale carries the 2^8)
+                            let selector = if half == 0 { "0x4140" } else { "0x4342" };
+                            k.line(format!("prmt.b32 {code}, {word}, 0, {selector};"));
+                            k.line(format!("and.b32 {half2}, {code}, 0x007f007f;"));
+                            k.line(format!("shl.b32 {half2}, {half2}, 7;"));
+                            k.line(format!("and.b32 {code}, {code}, 0x00800080;"));
+                            k.line(format!("shl.b32 {code}, {code}, 8;"));
+                            k.line(format!("or.b32 {code}, {code}, {half2};"));
+                            k.line(format!("mov.b32 {{{lo16}, {hi16}}}, {code};"));
+                            k.line(format!("cvt.f32.f16 {lo}, {lo16};"));
+                            k.line(format!("cvt.f32.f16 {hi}, {hi16};"));
+                            k.line(format!("mul.rn.f32 {lo}, {lo}, {scale_v};"));
+                            k.line(format!("mul.rn.f32 {hi}, {hi}, {scale_v};"));
+                        }
+                        k.line(format!(
+                            "cvt.rn.f16x2.f32 {}, {hi}, {lo};",
+                            out4[2 * i + half]
+                        ));
+                    }
+                }
+                k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {sbase};"));
+                if swizzled {
+                    k.line(format!("and.b32 {tmp2}, {key}, 7;"));
+                    k.line(format!("xor.b32 {tmp2}, {tmp2}, {part};"));
+                    k.line(format!("mad.lo.u32 {dst}, {tmp2}, 16, {dst};"));
+                } else {
+                    k.line(format!("mad.lo.u32 {dst}, {part}, 16, {dst};"));
+                }
+                if base_dst != 0 {
+                    k.line(format!("add.u32 {dst}, {dst}, {base_dst};"));
+                }
+                k.line(format!(
+                    "st.shared.v4.b32 [{dst}], {{{},{},{},{}}};",
+                    out4[0], out4[1], out4[2], out4[3]
+                ));
+            }
+        }
+        k.line("bar.sync 0;");
+    } else {
+        copy_f16(&mut k, ts, true);
+        // the tile's keys are in (its values may still be on their way)
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+    }
+    // ---- S = Q K^T ----
+    let s16: Vec<[Reg; 2]> = if half {
+        s.iter().map(|_| [r(&mut k), r(&mut k)]).collect()
+    } else {
+        Vec::new()
+    };
+    for h in &s16 {
+        emit_half_zero(&mut k, *h);
+    }
+    if !half {
+        for c in &s {
+            for reg in c {
+                k.line(format!("mov.b32 {reg}, 0f00000000;"));
+            }
+        }
+    }
+    {
+        // The key fragments by matrix loads: one load a pair of eight-key tiles and a 16-wide step (the same bytes the
+        // word loads read, in the same fragments).
+        let (kbase, kxor, rr, hi) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("and.b32 {rr}, {lane}, 7;"));
+        k.line(format!("shr.u32 {hi}, {lane}, 4;"));
+        k.line(format!("and.b32 {hi}, {hi}, 1;"));
+        k.line(format!("mad.lo.u32 {kbase}, {hi}, 8, {rr};"));
+        k.line(format!("mad.lo.u32 {kbase}, {kbase}, {pitch}, {sbase};"));
+        k.line(format!("shr.u32 {hi}, {lane}, 3;"));
+        k.line(format!("and.b32 {hi}, {hi}, 1;"));
+        if swizzled {
+            k.line(format!("xor.b32 {kxor}, {hi}, {rr};"));
+        } else {
+            k.line(format!("mad.lo.u32 {kbase}, {hi}, 16, {kbase};"));
+        }
+        let kaddr = r(&mut k);
+        for ks in 0..ksteps {
+            if swizzled {
+                k.line(format!("xor.b32 {kaddr}, {kxor}, {};", 2 * ks));
+                k.line(format!("mad.lo.u32 {kaddr}, {kaddr}, 16, {kbase};"));
+            } else {
+                k.line(format!("add.u32 {kaddr}, {kbase}, {};", ks * 32));
+            }
+            for ntp in 0..s.len() / 2 {
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{},{},{},{}}}, [{kaddr}+{}];",
+                    bfr[0],
+                    bfr[1],
+                    bfr[2],
+                    bfr[3],
+                    ntp as u32 * 16 * pitch
+                ));
+                if half {
+                    emit_mma_half(&mut k, s16[2 * ntp], afr[ks as usize], [bfr[0], bfr[1]]);
+                    emit_mma_half(&mut k, s16[2 * ntp + 1], afr[ks as usize], [bfr[2], bfr[3]]);
+                } else {
+                    k.mma_f16_m16n8k16_to(
+                        s[2 * ntp],
+                        afr[ks as usize],
+                        [bfr[0], bfr[1]],
+                        s[2 * ntp],
+                    )?;
+                    k.mma_f16_m16n8k16_to(
+                        s[2 * ntp + 1],
+                        afr[ks as usize],
+                        [bfr[2], bfr[3]],
+                        s[2 * ntp + 1],
+                    )?;
+                }
+            }
+        }
+    }
+    for (c, h) in s.iter().zip(&s16) {
+        emit_half_to_f32(&mut k, *h, *c);
+    }
+    for c in &s {
+        for reg in c {
+            k.line(format!("mul.rn.f32 {reg}, {reg}, {scale2};"));
+        }
+    }
+    if !e4m3 {
+        // every warp has read the keys: the next tile's go in their place
+        k.line("bar.sync 0;");
+        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        copy_f16(&mut k, next_ts, false);
+    }
+    // ---- the mask: a key at or past the row's length scores -inf ----
+    {
+        let (key, bad) = (r(&mut k), p(&mut k));
+        for (nt, c) in s.iter().enumerate() {
+            for (i, reg) in c.iter().enumerate() {
+                k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
+                k.line(format!(
+                    "add.u32 {key}, {key}, {};",
+                    nt as u32 * 8 + (i as u32 & 1)
+                ));
+                k.line(format!(
+                    "setp.ge.u32 {bad}, {key}, {};",
+                    if i < 2 { len0 } else { len1 }
+                ));
+                k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
+            }
+        }
+    }
+    // ---- online softmax ----
+    let (tmax0, tmax1, mnew0, mnew1, alpha0, alpha1, msafe0, msafe1) = (
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+        fr(&mut k),
+    );
+    k.line(format!("mov.b32 {tmax0}, 0fFF800000;"));
+    k.line(format!("mov.b32 {tmax1}, 0fFF800000;"));
+    for c in &s {
+        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[0]));
+        k.line(format!("max.f32 {tmax0}, {tmax0}, {};", c[1]));
+        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[2]));
+        k.line(format!("max.f32 {tmax1}, {tmax1}, {};", c[3]));
+    }
+    for tm in [tmax0, tmax1] {
+        for offset in [1u32, 2] {
+            k.line(format!("mov.b32 {bits}, {tm};"));
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("mov.b32 {other}, {other_bits};"));
+            k.line(format!("max.f32 {tm}, {tm}, {other};"));
+        }
+    }
+    let neg_inf = p(&mut k);
+    for (tmax, m, mnew, msafe, alpha) in [
+        (tmax0, m0, mnew0, msafe0, alpha0),
+        (tmax1, m1, mnew1, msafe1, alpha1),
+    ] {
+        k.line(format!("max.f32 {mnew}, {m}, {tmax};"));
+        k.line(format!("setp.eq.f32 {neg_inf}, {mnew}, 0fFF800000;"));
+        k.line(format!("selp.f32 {msafe}, 0f00000000, {mnew}, {neg_inf};"));
+        k.line(format!("sub.rn.f32 {alpha}, {m}, {msafe};"));
+        k.line(format!("ex2.approx.ftz.f32 {alpha}, {alpha};"));
+        k.line(format!("mov.b32 {m}, {mnew};"));
+    }
+    for c in &s {
+        for (i, reg) in c.iter().enumerate() {
+            let msafe = if i < 2 { msafe0 } else { msafe1 };
+            k.line(format!("sub.rn.f32 {reg}, {reg}, {msafe};"));
+            k.line(format!("ex2.approx.ftz.f32 {reg}, {reg};"));
+        }
+    }
+    k.line(format!("mul.rn.f32 {l0}, {l0}, {alpha0};"));
+    k.line(format!("mul.rn.f32 {l1}, {l1}, {alpha1};"));
+    for c in &s {
+        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[0]));
+        k.line(format!("add.rn.f32 {l0}, {l0}, {};", c[1]));
+        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[2]));
+        k.line(format!("add.rn.f32 {l1}, {l1}, {};", c[3]));
+    }
+    if half {
+        emit_half_rescale(&mut k, &o16, alpha0, alpha1);
+    } else {
+        for c in &o {
+            k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[0], c[0]));
+            k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[1], c[1]));
+            k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[2], c[2]));
+            k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[3], c[3]));
+        }
+    }
+    // ---- P as half A fragments ----
+    for (kk, frag) in pfr.iter().enumerate() {
+        let (lo, hi) = (&s[2 * kk], &s[2 * kk + 1]);
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[0], lo[1], lo[0]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[1], lo[3], lo[2]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[2], hi[1], hi[0]
+        ));
+        k.line(format!(
+            "cvt.rn.f16x2.f32 {}, {}, {};",
+            frag[3], hi[3], hi[2]
+        ));
+    }
+    if !e4m3 {
+        // the tile's values are in (the next keys may still be on their way)
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.sync 0;");
+    }
+    // ---- O += P V ----
+    {
+        let (m, rr, vaddr, base) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("shr.u32 {m}, {lane}, 3;"));
+        k.line(format!("and.b32 {rr}, {lane}, 7;"));
+        k.line(format!("and.b32 {tmp}, {m}, 1;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 8, {rr};"));
+        k.line(format!("mad.lo.u32 {base}, {tmp}, {pitch}, {vbase};"));
+        k.line(format!("shr.u32 {m}, {m}, 1;"));
+        // the 16-byte piece of the lane's matrix: the pair's two pieces by the matrix, the warp's pairs by the warp
+        let first_piece = r(&mut k);
+        if split_columns {
+            k.line(format!(
+                "mad.lo.u32 {first_piece}, {wid}, {}, {m};",
+                2 * npw
+            ));
+        } else {
+            k.line(format!("mov.u32 {first_piece}, {m};"));
+        }
+        let vcol: Vec<Reg> = (0..npw).map(|_| r(&mut k)).collect();
+        for (ndp, col) in vcol.iter().enumerate() {
+            k.line(format!("add.u32 {tmp}, {first_piece}, {};", 2 * ndp));
+            if swizzled {
+                k.line(format!("xor.b32 {tmp}, {tmp}, {rr};"));
+            }
+            k.line(format!("mad.lo.u32 {col}, {tmp}, 16, {base};"));
+        }
+        for (kk, frag) in pfr.iter().enumerate() {
+            for ndp in 0..npw {
+                let off = kk as u32 * 16 * pitch;
+                k.line(format!("add.u32 {vaddr}, {}, {off};", vcol[ndp as usize]));
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{{},{},{},{}}}, [{vaddr}];",
+                    bfr[0], bfr[1], bfr[2], bfr[3]
+                ));
+                if half {
+                    emit_mma_half(&mut k, o16[2 * ndp as usize], *frag, [bfr[0], bfr[1]]);
+                    emit_mma_half(&mut k, o16[2 * ndp as usize + 1], *frag, [bfr[2], bfr[3]]);
+                } else {
+                    k.mma_f16_m16n8k16_to(
+                        o[2 * ndp as usize],
+                        *frag,
+                        [bfr[0], bfr[1]],
+                        o[2 * ndp as usize],
+                    )?;
+                    k.mma_f16_m16n8k16_to(
+                        o[2 * ndp as usize + 1],
+                        *frag,
+                        [bfr[2], bfr[3]],
+                        o[2 * ndp as usize + 1],
+                    )?;
+                }
+            }
+        }
+    }
+    k.line("bar.sync 0;");
+    k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    k.line("bra TILES;");
+
+    // ---- the sums over the quad, the output divided, stored for the rows the tile holds ----
+    k.label("FINISH")?;
+    if !e4m3 {
+        // the copy of the keys past the last tile, never read
+        k.line("cp.async.wait_all;");
+    }
+    for l in [l0, l1] {
+        for offset in [1u32, 2] {
+            k.line(format!("mov.b32 {bits}, {l};"));
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
+            ));
+            k.line(format!("mov.b32 {other}, {other_bits};"));
+            k.line(format!("add.rn.f32 {l}, {l}, {other};"));
+        }
+    }
+    for (c, h) in o.iter().zip(&o16) {
+        emit_half_to_f32(&mut k, *h, *c);
+    }
+    // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
+    {
+        let (a0, a1, o0, o1) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
+        let first_lane = p(&mut k);
+        // the rows' own heads (any warp) store the columns it owns; the lead warp alone stores m and l
+        let (okc0, okc1) = if split_columns {
+            let (c0, c1) = (p(&mut k), p(&mut k));
+            k.line(format!("setp.lt.u32 {c0}, {g}, {group};"));
+            k.line(format!("add.u32 {tmp}, {g}, 8;"));
+            k.line(format!("setp.lt.u32 {c1}, {tmp}, {group};"));
+            (c0, c1)
+        } else {
+            (ok0, ok1)
+        };
+        k.line(format!("setp.eq.u32 {first_lane}, {t}, 0;"));
+        k.line(format!("mad.lo.u32 {tmp2}, {t}, 8, 16;"));
+        for (hd, a, oa) in [(head0, a0, o0), (head1, a1, o1)] {
+            k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {hd};"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {splits}, {z};"));
+            k.line(format!("mul.lo.u32 {tmp}, {tmp}, {};", d + 4));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {partial};"));
+            k.line(format!("mad.wide.u32 {oa}, {tmp2}, 1, {a};"));
+            if split_columns {
+                k.line(format!("mad.wide.u32 {oa}, {wid}, {}, {oa};", npw * 64));
+            }
+        }
+        let both = p(&mut k);
+        for (ok, a, m, l) in [(ok0, a0, m0, l0), (ok1, a1, m1, l1)] {
+            k.line(format!("and.pred {both}, {ok}, {first_lane};"));
+            k.line(format!("@{both} st.global.v2.f32 [{a}], {{{m},{l}}};"));
+        }
+        for (nd, c) in o.iter().enumerate() {
+            let off = nd * 32;
+            k.line(format!(
+                "@{okc0} st.global.v2.f32 [{o0}+{off}], {{{},{}}};",
+                c[0], c[1]
+            ));
+            k.line(format!(
+                "@{okc1} st.global.v2.f32 [{o1}+{off}], {{{},{}}};",
+                c[2], c[3]
+            ));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernel_is_built_for_every_supported_head_width() {
+        for d in [64, 128, 256] {
+            let kernel = paged_flash_decode_split_f16(Target::Sm86, d, AttentionAccumulate::F32)
+                .expect("a kernel");
+            assert_eq!(
+                kernel.descriptor.name,
+                format!("paged_flash_decode_split_f16_d{d}")
+            );
+        }
+        assert!(paged_flash_decode_split_f16(Target::Sm86, 72, AttentionAccumulate::F32).is_err());
+        for d in [64, 128, 256] {
+            let kernel = paged_flash_decode_split_e4m3(Target::Sm86, d, AttentionAccumulate::F32)
+                .expect("a kernel");
+            assert_eq!(
+                kernel.descriptor.name,
+                format!("paged_flash_decode_split_e4m3_d{d}")
+            );
+            // portable integer decode: no E4M3 conversion instruction, no copy engine
+            let text = kernel.image.text();
+            assert!(!text.contains("e4m3x2") && !text.contains("cp.async"));
+            let gb10 = paged_flash_decode_split_e4m3(Target::Sm121a, d, AttentionAccumulate::F32)
+                .expect("a kernel");
+            assert!(gb10.image.text().contains("cvt.rn.f16x2.e4m3x2"));
+        }
+    }
+
+    /// The host model of the rule the kernels emit: a row's split is a function of its own length and the rank's key
+    /// heads, and any row up to the window fits the launch's grid.
+    #[test]
+    fn a_rows_split_is_a_function_of_its_length_and_fits_the_grid() {
+        let effective =
+            |kv_heads, len| paged_flash_decode_effective_split(Target::Sm86, kv_heads, len);
+        assert_eq!(effective(1, 2048), 64);
+        assert_eq!(effective(1, 4096), 64);
+        assert_eq!(effective(1, 4097), 128);
+        assert_eq!(effective(1, 8192), 128);
+        assert_eq!(effective(1, 32_768), 512);
+        // past the long-row length the cap is the grid's 128 splits
+        assert_eq!(effective(1, 32_769), 512);
+        assert_eq!(effective(1, 65_536), 512);
+        assert_eq!(effective(1, 65_537), 1024);
+        assert_eq!(effective(1, 131_072), 1024);
+        assert_eq!(effective(2, 32_768), 512);
+        assert_eq!(effective(2, 32_769), 1024);
+        assert_eq!(effective(2, 131_072), 2048);
+        // four key heads: at most 48 splits, the split doubling until the row fits
+        assert_eq!(effective(4, 12_288), 256);
+        assert_eq!(effective(4, 12_289), 512);
+        assert_eq!(effective(4, 131_072), 4096);
+        assert_eq!(effective(8, 6_144), 256);
+        assert_eq!(effective(8, 6_145), 512);
+        assert_eq!(effective(8, 131_072), 8192);
+        for kv_heads in [1, 2, 4, 8] {
+            for len in (0..300_000).step_by(97) {
+                let split = effective(kv_heads, len);
+                assert!(
+                    len.div_ceil(split) <= paged_flash_decode_max_splits(Target::Sm86, kv_heads)
+                );
+                assert!(split.is_multiple_of(64));
+                // up to the long-row length the cap is the earlier 64 splits (the rank's own with many key heads)
+                if len <= PAGED_FLASH_DECODE_LONG_ROW {
+                    let cap = if kv_heads <= 2 {
+                        64
+                    } else {
+                        paged_flash_decode_max_splits(Target::Sm86, kv_heads)
+                    };
+                    let mut earlier = paged_flash_decode_split_positions(Target::Sm86, kv_heads);
+                    while len.div_ceil(earlier) > cap {
+                        earlier *= 2;
+                    }
+                    assert_eq!(split, earlier);
+                }
+            }
+        }
+    }
+
+    /// The GB10's rule: at most 8 splits a row whatever the key heads, a function of the row's length and the key heads
+    /// alone; every other target keeps its caps.
+    #[test]
+    fn the_gb10_cuts_a_row_into_at_most_eight_splits() {
+        let gb10 =
+            |kv_heads, len| paged_flash_decode_effective_split(Target::Sm121a, kv_heads, len);
+        for kv_heads in [1, 2, 4, 8] {
+            assert_eq!(paged_flash_decode_max_splits(Target::Sm121a, kv_heads), 8);
+            for len in (1..300_000).step_by(89) {
+                let split = gb10(kv_heads, len);
+                assert!(len.div_ceil(split) <= 8, "kv{kv_heads} len {len}");
+                assert!(split.is_multiple_of(64));
+                // never finer than the earlier rule: the cap only coarsens
+                assert!(split >= paged_flash_decode_effective_split(Target::Sm86, kv_heads, len));
+            }
+        }
+        // 4 key heads: 256 positions a split up to 2,048, then 512 up to 4,096, and so on
+        assert_eq!(gb10(4, 2048), 256);
+        assert_eq!(gb10(4, 2049), 512);
+        assert_eq!(gb10(4, 16_384), 2048);
+        assert_eq!(
+            paged_flash_decode_effective_split(Target::Sm86, 4, 16_384),
+            512
+        );
+    }
+
+    /// The table rows are the architectures' own: sm_86 caps a rank of many key heads by blocks and accumulates in half
+    /// precision, the GB10 caps every rank at 8 splits and accumulates in single precision.
+    #[test]
+    fn every_architecture_has_its_own_row_of_the_split_table() {
+        let sm86 = flash_split_rule(Target::Sm86);
+        assert_eq!((sm86.base, sm86.base_few_heads), (256, 64));
+        assert_eq!(sm86.max_splits, [128, 64, 512]);
+        assert_eq!(sm86.split_blocks, 192);
+        assert_eq!(sm86.accumulate, AttentionAccumulate::F16);
+        assert_eq!(
+            flash_split_rule(Target::Sm121a).accumulate,
+            AttentionAccumulate::F32
+        );
+        assert_eq!(flash_split_rule(Target::Sm121a).split_blocks, 0);
+        assert_eq!(
+            (sm86.decode_blocks_per_sm, sm86.tile_blocks_per_sm),
+            (0, [0, 0])
+        );
+        let gb10 = flash_split_rule(Target::Sm121a);
+        assert_eq!(
+            (gb10.base, gb10.base_few_heads, gb10.max_splits),
+            (256, 256, [8, 8, 8])
+        );
+    }
+
+    #[test]
+    fn the_group_of_a_key_head_is_at_most_sixteen() {
+        // Qwen 3.8 27B: 24 query heads over 4 key heads; Bielik: 32 over 8
+        assert!(paged_flash_decode_supports(256, 24, 4));
+        assert!(paged_flash_decode_supports(128, 32, 8));
+        assert!(!paged_flash_decode_supports(128, 34, 2));
+        assert!(!paged_flash_decode_supports(128, 24, 5));
+        assert!(!paged_flash_decode_supports(72, 24, 4));
+        assert!(!paged_flash_decode_supports(128, 24, 0));
+    }
+
+    #[test]
+    fn a_launch_covers_the_key_heads_the_rows_and_the_splits() {
+        let launch = paged_flash_decode_launch_config(3, 4, 9).expect("a launch");
+        assert_eq!((launch.grid, launch.block), ([4, 3, 9], [128, 1, 1]));
+        assert!(paged_flash_decode_launch_config(0, 4, 9).is_none());
+        assert!(paged_flash_decode_launch_config(1, 4, 0).is_none());
+        assert_eq!(paged_flash_decode_splits(1), 1);
+        assert_eq!(paged_flash_decode_splits(PAGED_FLASH_DECODE_SPLIT + 1), 2);
+        assert_eq!(paged_flash_decode_split_positions(Target::Sm86, 1), 64);
+        assert_eq!(paged_flash_decode_split_positions(Target::Sm86, 2), 64);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 1), 128);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 2), 64);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 3), 64);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 4), 48);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 8), 24);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 16), 12);
+        assert_eq!(paged_flash_decode_max_splits(Target::Sm86, 200), 1);
+        assert_eq!(
+            paged_flash_decode_split_positions(Target::Sm86, 4),
+            PAGED_FLASH_DECODE_SPLIT
+        );
+    }
+
+    /// **sm_89 (the RTX 4090) keeps the rule and the arithmetic the Ampere profile had before the sm_86 row moved**: the
+    /// earlier caps, single-precision accumulators, and kernels whose text is the sm_86 profile's `f32` text byte for byte.
+    #[test]
+    fn sm_89_keeps_the_earlier_rule_and_the_earlier_kernels() {
+        let rule = flash_split_rule(Target::Sm89);
+        assert_eq!((rule.base, rule.base_few_heads), (256, 64));
+        assert_eq!(rule.max_splits, [128, 64, 512]);
+        assert_eq!(rule.split_blocks, 0);
+        assert_eq!(rule.accumulate, AttentionAccumulate::F32);
+        for kv_heads in [3, 4, 8, 16] {
+            assert_eq!(paged_flash_decode_max_splits(Target::Sm89, kv_heads), 512);
+        }
+        // the split of a row is the earlier doubling of 256 positions until the row fits 512 splits
+        for kv_heads in [3, 4, 8] {
+            for len in (1_u32..400_000).step_by(89) {
+                let mut split = 256;
+                while len.div_ceil(split) > 512 {
+                    split *= 2;
+                }
+                assert_eq!(
+                    paged_flash_decode_effective_split(Target::Sm89, kv_heads, len),
+                    split
+                );
+            }
+        }
+        for d in [64, 128, 256] {
+            assert_eq!(
+                paged_flash_decode_split_f16(Target::Sm89, d, AttentionAccumulate::F32)
+                    .expect("builds")
+                    .image
+                    .text(),
+                paged_flash_decode_split_f16(Target::Sm86, d, AttentionAccumulate::F32)
+                    .expect("builds")
+                    .image
+                    .text()
+            );
+        }
+    }
+
+    /// **A half accumulator that overflowed is saturated, a single-precision kernel carries no such code.**
+    #[test]
+    fn half_precision_accumulators_are_saturated_when_converted() {
+        for d in [64, 128, 256] {
+            let half = paged_flash_decode_split_f16(Target::Sm86, d, AttentionAccumulate::F16)
+                .expect("builds");
+            let text = half.image.text();
+            assert!(text.contains("min.f32") && text.contains("0f477FE000"));
+            assert!(text.contains("0fC77FE000"));
+            let single = paged_flash_decode_split_f16(Target::Sm86, d, AttentionAccumulate::F32)
+                .expect("builds");
+            assert!(!single.image.text().contains("0f477FE000"));
+        }
+    }
+
+    #[test]
+    fn rows_a_launch_keep_the_workspace_within_the_budget() {
+        // 24 heads x 8 splits x (256 + 4) floats x 4 B = 199,680 B a row
+        assert_eq!(paged_flash_decode_rows_per_launch(1 << 20, 24, 256, 8), 5);
+        // never fewer than one row
+        assert_eq!(paged_flash_decode_rows_per_launch(1, 24, 256, 512), 1);
+    }
+}

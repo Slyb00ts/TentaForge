@@ -1,0 +1,1552 @@
+// =============================================================================
+// File: model_load.rs
+// Description: The model artifact load protocol (ABI group 13) on Metal: which resident profiles
+//              and destination encodings this backend computes, the manifest and policy it admits,
+//              and one load from its first chunk to a sealed arena, written as values.
+// Example: let admitted = model_load::admit_manifest(&bytes, hash, &snapshot)?;
+// =============================================================================
+
+//! **One arena, one buffer, charged before the first byte** (ADR-0016). A manifest declares every
+//! span with its absolute arena offset, so the arena is one Metal shared-storage buffer as long as
+//! the furthest span reaches. The executor charges it against the device's working set and
+//! allocates it at `begin_model_load`, before any chunk is accepted; weights and constants are
+//! written straight into it at `span offset + chunk offset`. No staging copy of the model exists:
+//! the host's chunk is the only other copy, and it is the caller's.
+//!
+//! **Verified before it can be read** (ADR-0035). A weights write must start on a leaf of one
+//! tensor and end on a leaf boundary or at the tensor's end; its leaves are hashed while it is
+//! placed, compared with the write's own `tentaforge-model-chunk`/2 node and with the manifest's
+//! leaves for its range before the call answers. A metadata or constants write carries the flat
+//! `tentaforge-model-chunk`/1 digest of its own bytes, checked before it is placed; the constants
+//! tensors are compared with the manifest leaf by leaf at seal, read back out of the arena. The seal
+//! refuses while any weights leaf is unverified, any byte of a constants tensor is unwritten or the
+//! metadata does not decode against the manifest. Bytes of a span that no tensor covers — alignment
+//! padding, the metadata section's place in the constants span — are not verified and must never be
+//! read by an engine: everything it reads is a manifest tensor. Any refusal of a write **poisons** the load and releases
+//! the arena at once, so the bytes a refused write placed are never reachable.
+//!
+//! **What this backend computes, and therefore admits** (ADR-0012 amendment of 2026-10-04: "a bit
+//! is a claim that the backend has a kernel for that destination"). The destinations are read off
+//! [`COMPUTED_DESTINATIONS`] and [`COMPUTED_REGISTRY_DESTINATIONS`]: F32 constants, row-major
+//! `Q4_K`/`Q6_K` (the dense engine, `crate::engine`), ADR-0016's interleaved `Q8_0` step, `Q4_K`
+//! and `Q6_K` (codes 6, 7, 8) and resident `Q5_K` (registry code 121) — the layouts the hybrid
+//! engine (`crate::hybrid`) reads. A resident profile is admitted only when every destination of
+//! its fixed body is one of them, its schedule class is one this backend cuts an engine for — the
+//! dense decoder (class 0) or the mixed recurrence-and-attention one (class 1) — and a real model of
+//! it has been run on Metal ([`RUN_PROFILES`]). Resident NVFP4
+//! (5) has no Metal kernel, so the NVFP4 profile is refused by name and its bit is not set.
+//! `Q8_0` has a Metal product over raw 34-byte blocks, but no destination code names that layout
+//! (code 9 is source-only and its registry spelling is refused as a fixed overlap), so it is not
+//! advertised either.
+
+use crate::refusal::{AppleRefusal, AppleResult};
+use std::collections::BTreeMap;
+use tenta_device::plugin::repr::{
+    ContentHashRepr, ModelArtifactLoadCapabilityRepr, ModelSnapshotRepr, ProfileRefRepr,
+    SecurityEnvelope, WorkspacePolicyRepr,
+};
+use tenta_execution_artifact::{
+    AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_CONSTANTS, COMPONENT_METADATA,
+    COMPONENT_WEIGHTS, ExecutionManifest, MAX_RESIDENT_PROFILE_METADATA_BYTES, ResidentMetadata,
+    ResidentMetadataContext, ResidentProfile, TREE_CHUNK_BYTES, chunk_hash, chunk_leaves,
+    chunk_leaves_parallel, resident_profiles, write_tree_hash,
+};
+use tenta_pool_runtime::weights::StreamArena;
+
+/// **The destination encodings a Metal kernel of this backend reads**, each with the kernels that
+/// make the claim true. The capability row and every admission below are derived from this table.
+pub(crate) const COMPUTED_DESTINATIONS: [(u32, &str); 6] = [
+    (0, "F32 constants: the norm weight rows rms_norm_f32 reads"),
+    (
+        3,
+        "Q4_K row-major: the matrix-unit products and the q4_k_rows_f32 gather",
+    ),
+    (
+        4,
+        "Q6_K row-major: the matrix-unit products and the q6_k_rows_f32 gather",
+    ),
+    (
+        6,
+        "ADR-0016's Q8_0 step, interleaved by 32: the matrix-unit products",
+    ),
+    (
+        7,
+        "Q4_K interleaved by 32: the matrix-unit products at group shift 5",
+    ),
+    (
+        8,
+        "Q6_K interleaved by 32: the matrix-unit products and the q6_k_rows_f32 gather at \
+         group shift 5",
+    ),
+];
+
+/// Whether a kernel of this backend reads `code` for a profile that stores it: [`computes`] and the
+/// FP4 and BF16 residents of [`FP_DESTINATIONS`], which no tensor of an admitted profile carries
+/// yet.
+#[must_use]
+pub(crate) fn has_kernel_for(code: u32) -> bool {
+    computes(code) || FP_DESTINATIONS.iter().any(|(known, _)| *known == code)
+}
+
+/// **The registry destinations a Metal kernel of this backend reads** (ABI 18): resident `Q5_K`,
+/// the 176-byte blocks interleaved by 32, which the matrix-unit products read.
+pub(crate) const COMPUTED_REGISTRY_DESTINATIONS: [(u32, &str); 2] = [
+    (
+        tenta_core_types::encoding_code::Q5_K_RESIDENT,
+        "Q5_K interleaved by 32: the matrix-unit products at group shift 5",
+    ),
+    (
+        tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT,
+        "Exact affine resident steps: the matrix-unit products and affine_rows_f32",
+    ),
+];
+
+/// **The destinations of the FP4 and BF16 profiles that have Metal kernels** (the matrix-unit
+/// products and `fp_rows_f32`): resident NVFP4 (fixed code 5), and the
+/// registry codes of resident BF16 (71) and MXFP4 (95). They are not yet in any capability row: a profile that
+/// stores them is admitted only once a real model of it has run on Metal ([`RUN_PROFILES`]), and
+/// its row is written with that run.
+pub(crate) const FP_DESTINATIONS: [(u32, &str); 3] = [
+    (
+        5,
+        "NVFP4 resident: the matrix-unit products and the nvfp4_rows_f32 gather",
+    ),
+    (
+        tenta_core_types::encoding_code::BF16_RESIDENT,
+        "BF16 resident: the matrix-unit products and the bf16_rows_f32 gather",
+    ),
+    (
+        tenta_core_types::encoding_code::MXFP4_RESIDENT,
+        "MXFP4 resident: the matrix-unit products and the mxfp4_rows_f32 gather",
+    ),
+];
+
+/// The Whisper profile (ADR-0016 amendment of 2026-10-27): half-precision planes (destination
+/// code 2, read by `ws_gemm_f16`, `ws_conv1d` and `ws_embed`) and F32 constants, run by the
+/// encoder-decoder speech schedule (class 2).
+pub(crate) const SPEECH_PROFILE: &str = "whisper-encoder-decoder";
+
+/// The Piper voice profile (ADR-0016 amendment of 2026-11-01), schedule class 3.
+pub(crate) const VOICE_PROFILE: &str = "piper-vits";
+
+/// The Qwen3-VL vision tower profile (ADR-0016 amendment of 2026-11-01), kind 10, on the speech
+/// schedule class: BF16 row-major planes (destination code 1) and F32 constants.
+pub(crate) const TOWER_PROFILE: &str = "qwen3vl-vision-tower";
+
+/// The destination code of a half-precision row-major plane.
+const HALF_DESTINATION: u32 = 2;
+
+/// The schedule class of the encoder-decoder speech schedule.
+pub(crate) const SPEECH_SCHEDULE_CLASS: u32 = 2;
+
+/// The most ids one request may carry on this engine: the figure its working set is bounded at.
+pub(crate) const VOICE_MAX_IDS: u32 = 512;
+
+/// What a resident voice is, as the engine states it (the facts `get_voice` answers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VoiceFacts {
+    pub(crate) sample_rate: u32,
+    pub(crate) id_count: u32,
+    pub(crate) max_frames_per_id: u32,
+    pub(crate) hop: u32,
+    pub(crate) noise_scale: f32,
+    pub(crate) length_scale: f32,
+    pub(crate) noise_w: f32,
+    /// An upper bound of the device bytes one request needs at [`VOICE_MAX_IDS`] and the voice's frame bound.
+    pub(crate) working_set_bytes: u64,
+}
+
+pub(crate) use tenta_execution_artifact::VOICE_SCHEDULE_CLASS;
+
+/// The profiles whose matrices are resident NVFP4 or MXFP4 with a BF16 or `Q8_0` head.
+pub(crate) const FP_PROFILES: [&str; 2] = ["amd-qwen36-nvfp4", "amd-qwen38-mxfp4"];
+
+/// Whether a tensor of `profile` may name destination `code`: the codes [`computes`] reads, and for
+/// a profile of [`FP_PROFILES`] the FP4 and BF16 residents too.
+fn kernel_for_profile(profile: &str, code: u32) -> bool {
+    (profile == SPEECH_PROFILE && code == HALF_DESTINATION)
+        || (profile == TOWER_PROFILE && code == tenta_execution_artifact::VISION_PLANE_ENCODING)
+        || computes(code)
+        || (FP_PROFILES.contains(&profile) && has_kernel_for(code))
+}
+
+/// **The destination bits a profile of [`FP_PROFILES`] stores**, read off its own fixed body: the
+/// F32 constants (code 0) and every destination of its rows, as fixed-code bits and registry bits.
+fn fp_profile_bits(
+    profile: &ResidentProfile,
+) -> AppleResult<(
+    u64,
+    [u64; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS],
+)> {
+    let body = profile
+        .decode_body()
+        .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+    let mut fixed = 1_u64;
+    let mut registry = [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS];
+    for recipe in &body.recipes {
+        for format in &recipe.formats {
+            let code = format.destination_encoding;
+            if code < tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE {
+                fixed |= 1_u64 << code;
+            } else {
+                let ordinal = code - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
+                registry[ordinal as usize / 64] |= 1 << (ordinal % 64);
+            }
+        }
+    }
+    Ok((fixed, registry))
+}
+
+/// **The profiles a Metal engine has been run on**, each with the test that runs a real model of it
+/// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
+/// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
+/// a profile of that kind is refused by name until a run of it is recorded here.
+pub(crate) const RUN_PROFILES: [(&str, &str); 11] = [
+    (
+        "amd-dense-native",
+        "real_model_tests::bielik_7b_gives_its_frozen_tokens_through_group_4",
+    ),
+    (
+        "qwen35-hybrid",
+        "real_model_tests::qwen35_hybrids_give_their_frozen_tokens_through_group_4",
+    ),
+    (
+        "amd-qwen36-nvfp4",
+        "real_model_tests::qwen36_27b_nvfp4_gives_its_frozen_tokens_through_group_4",
+    ),
+    (
+        "amd-qwen38-mxfp4",
+        "real_model_tests::qwen38_27b_mxfp4_gives_its_frozen_tokens_through_group_4",
+    ),
+    (
+        "amd-qwen38-mixed",
+        "real_model_tests::qwen38_27b_q4_k_m_gives_its_frozen_tokens_through_group_4",
+    ),
+    (
+        "amd-llama-bidirectional",
+        "real_model_tests::resident_encoders_run_group_20_and_preserve_refused_seats",
+    ),
+    (
+        "amd-gemma-embedding2",
+        "real_model_tests::resident_encoders_run_group_20_and_preserve_refused_seats",
+    ),
+    (
+        "amd-qwen3-dense",
+        "real_model_tests::qwen3_encoders_run_group_20_and_preserve_refused_seats",
+    ),
+    (
+        SPEECH_PROFILE,
+        "real_model_tests::whisper_base_transcribes_the_jfk_clip_through_group_32",
+    ),
+    (
+        VOICE_PROFILE,
+        "real_model_tests::a_sealed_voice_speaks_through_group_34_what_the_onnx_voice_speaks",
+    ),
+    (
+        TOWER_PROFILE,
+        "real_model_tests::a_sealed_vision_tower_leaves_the_rows_of_the_reference_through_group_32",
+    ),
+];
+
+/// The schedule classes whose arena this backend cuts an engine for: the dense decoder (class 0)
+/// and the mixed recurrence-and-attention model (class 1).
+pub(crate) const COMPUTED_SCHEDULE_CLASSES: u64 = 0b11;
+
+/// The weights and constants span ordinals of ADR-0016's arena.
+const WEIGHTS_SPAN: u32 = 0;
+const CONSTANTS_SPAN: u32 = 1;
+
+/// The most threads one weights write is hashed on: a 16 MiB write is 16 leaves.
+const LEAF_HASH_THREADS: usize = 16;
+
+/// Whether a Metal kernel reads `code` as a destination.
+#[must_use]
+pub(crate) fn computes(code: u32) -> bool {
+    COMPUTED_DESTINATIONS
+        .iter()
+        .chain(&COMPUTED_REGISTRY_DESTINATIONS)
+        .any(|(known, _)| *known == code)
+}
+
+/// The registry-code bits of [`COMPUTED_REGISTRY_DESTINATIONS`]: bit `b` of word `w` is code
+/// `REGISTRY_ENCODING_BASE + 64w + b`.
+#[must_use]
+pub(crate) fn computed_registry_bits()
+-> [u64; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS] {
+    let mut words = [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS];
+    for (code, _) in COMPUTED_REGISTRY_DESTINATIONS {
+        let ordinal = code - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
+        if let Some(word) = words.get_mut(ordinal as usize / 64) {
+            *word |= 1 << (ordinal % 64);
+        }
+    }
+    words
+}
+
+/// The fixed-code bits of [`COMPUTED_DESTINATIONS`].
+#[must_use]
+pub(crate) fn computed_encoding_bits() -> u64 {
+    COMPUTED_DESTINATIONS
+        .iter()
+        .fold(0, |bits, (code, _)| bits | (1_u64 << code))
+}
+
+/// The wire reference of one registered profile.
+fn reference_of(profile: &ResidentProfile) -> AppleResult<ProfileRefRepr> {
+    let hash = |value| {
+        ContentHashRepr::of(value).map_err(|_| AppleRefusal::MalformedStruct("profile hash"))
+    };
+    ProfileRefRepr::new(
+        profile.name,
+        profile.version,
+        hash(&profile.body_hash)?,
+        hash(&profile.schema_ref)?,
+    )
+    .map_err(|_| AppleRefusal::MalformedStruct("profile reference"))
+}
+
+/// **The registered profile `reference` names, if this backend computes every destination of
+/// it.** Refused when the reference names no registered profile, when its schedule class is not
+/// the dense decoder's, or when its fixed body names a destination no Metal kernel reads — the
+/// last refusal names the code.
+pub(crate) fn computed_profile(
+    reference: &ProfileRefRepr,
+) -> AppleResult<&'static ResidentProfile> {
+    let profiles =
+        resident_profiles().map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+    let profile = profiles
+        .iter()
+        .find(|candidate| reference_of(candidate).is_ok_and(|known| known == *reference))
+        .ok_or_else(|| {
+            AppleRefusal::NotComputed(
+                "the profile reference names no registered profile".to_owned(),
+            )
+        })?;
+    let body = profile
+        .decode_body()
+        .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+    for recipe in &body.recipes {
+        for format in &recipe.formats {
+            if !has_kernel_for(format.destination_encoding)
+                && !(profile.name == SPEECH_PROFILE
+                    && format.destination_encoding == HALF_DESTINATION)
+                && !(profile.name == TOWER_PROFILE
+                    && format.destination_encoding
+                        == tenta_execution_artifact::VISION_PLANE_ENCODING)
+            {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "profile {} stores destination encoding {}, which no Metal kernel of this \
+                     backend reads",
+                    profile.name, format.destination_encoding
+                )));
+            }
+        }
+    }
+    let speech = profile.name == SPEECH_PROFILE;
+    let voice = profile.name == VOICE_PROFILE;
+    let vision = profile.name == TOWER_PROFILE;
+    if !speech
+        && !voice
+        && !vision
+        && (1_u64 << body.profile_kind.schedule_class()) & COMPUTED_SCHEDULE_CLASSES == 0
+    {
+        return Err(AppleRefusal::NotComputed(format!(
+            "profile {} runs schedule class {}, and this backend admits the dense decoder (class \
+             0) and the mixed model (class 1)",
+            profile.name,
+            body.profile_kind.schedule_class()
+        )));
+    }
+    if !RUN_PROFILES.iter().any(|(name, _)| *name == profile.name) {
+        return Err(AppleRefusal::NotComputed(format!(
+            "profile {} has no Metal run yet: its layouts are read by the kernels, but no real \
+             model of it has been run on this backend",
+            profile.name
+        )));
+    }
+    Ok(profile)
+}
+
+/// **The capability row for one profile**: the fixed codes of [`COMPUTED_DESTINATIONS`], the
+/// registry codes of [`COMPUTED_REGISTRY_DESTINATIONS`], the schedule classes this backend cuts an
+/// engine for — or the refusal of [`computed_profile`].
+pub(crate) fn capability_row(
+    reference: &ProfileRefRepr,
+) -> AppleResult<ModelArtifactLoadCapabilityRepr> {
+    let profile = computed_profile(reference)?;
+    let encoder = matches!(
+        profile.name,
+        "amd-llama-bidirectional" | "amd-gemma-embedding2"
+    );
+    let gemma = profile.name == "amd-gemma-embedding2";
+    let qwen3 = profile.name == "amd-qwen3-dense";
+    let fp4_profile = FP_PROFILES.contains(&profile.name);
+    let vision = profile.name == TOWER_PROFILE;
+    let speech = profile.name == SPEECH_PROFILE || vision;
+    let voice = profile.name == VOICE_PROFILE;
+    Ok(ModelArtifactLoadCapabilityRepr {
+        struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
+        profile: *reference,
+        manifest_version: ModelArtifactLoadCapabilityRepr::MANIFEST_VERSION,
+        supported_encodings: if voice {
+            1 << 0
+        } else if vision {
+            (1 << 0) | (1 << tenta_execution_artifact::VISION_PLANE_ENCODING)
+        } else if speech {
+            (1 << 0) | (1 << HALF_DESTINATION)
+        } else if encoder {
+            if gemma {
+                (1 << 0) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8)
+            } else {
+                (1 << 0) | (1 << 6)
+            }
+        } else if fp4_profile {
+            fp_profile_bits(profile)?.0
+        } else if qwen3 {
+            (1 << 0) | (1 << 6) | (1 << 8)
+        } else {
+            computed_encoding_bits()
+        },
+        supported_schedule_classes: if voice {
+            1 << VOICE_SCHEDULE_CLASS
+        } else if speech {
+            1 << SPEECH_SCHEDULE_CLASS
+        } else if encoder || qwen3 {
+            1 << tenta_schedule::mixed::SCHEDULE_MIXED
+        } else {
+            COMPUTED_SCHEDULE_CLASSES
+        },
+        max_chunk_bytes: ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES,
+        supported_registry_encodings: if encoder && gemma {
+            let mut words = [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS];
+            let code = tenta_core_types::encoding_code::Q5_K_RESIDENT
+                - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
+            words[code as usize / 64] |= 1 << (code % 64);
+            words
+        } else if encoder || speech || voice {
+            [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
+        } else if fp4_profile {
+            fp_profile_bits(profile)?.1
+        } else if qwen3 {
+            computed_registry_bits()
+        } else {
+            let mut words = computed_registry_bits();
+            let code = tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT
+                - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
+            words[code as usize / 64] &= !(1 << (code % 64));
+            words
+        },
+
+        max_in_flight: 1,
+        max_in_flight_per_seat: 1,
+    })
+}
+
+/// A manifest this backend admits, and the arena it needs.
+pub(crate) struct AdmittedManifest {
+    pub(crate) manifest: ExecutionManifest,
+    /// The resident profile, or `None` for a drafter image (the MTP head), which has none.
+    pub(crate) profile: Option<&'static ResidentProfile>,
+    /// The bytes from arena offset zero to the furthest span end.
+    pub(crate) arena_bytes: u64,
+}
+
+/// **A manifest and the content address it is named by**, decoded and compared — what group 19's
+/// window question reads before any load exists.
+pub(crate) fn addressed_manifest(
+    bytes: &[u8],
+    hash: ContentHashRepr,
+) -> AppleResult<ExecutionManifest> {
+    let manifest = ExecutionManifest::decode(bytes)
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    let address = manifest
+        .content_address()
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    if hash_repr(&address)? != hash {
+        return Err(AppleRefusal::ArtifactHashMismatch);
+    }
+    Ok(manifest)
+}
+
+fn hash_repr(hash: &tenta_core_types::ContentHash) -> AppleResult<ContentHashRepr> {
+    ContentHashRepr::of(hash).map_err(|_| AppleRefusal::ArtifactHashMismatch)
+}
+
+/// **Admits a manifest before anything is allocated**: decoded by the one codec, its content
+/// address equal to `artifact_hash`, its profile and model snapshot the ones the load declares, its
+/// profile one this backend computes ([`computed_profile`]), its schedule class one this backend
+/// cuts an engine for, every tensor's encoding computed, and a weights span present.
+pub(crate) fn admit_manifest(
+    manifest_bytes: &[u8],
+    artifact_hash: ContentHashRepr,
+    snapshot: &ModelSnapshotRepr,
+) -> AppleResult<AdmittedManifest> {
+    let manifest = ExecutionManifest::decode(manifest_bytes)
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    let address = manifest
+        .content_address()
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    if hash_repr(&address)? != artifact_hash {
+        return Err(AppleRefusal::ArtifactHashMismatch);
+    }
+    let declared = snapshot.profile.name().map_err(|_| {
+        AppleRefusal::ModelManifest("the load's profile name is unreadable".to_owned())
+    })?;
+    if manifest.profile.name != declared
+        || manifest.profile.version != snapshot.profile.version
+        || hash_repr(&manifest.profile.body_hash)? != snapshot.profile.body_hash
+        || hash_repr(&manifest.profile.schema_ref)? != snapshot.profile.schema_ref
+    {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest and the load declare different resident profiles".to_owned(),
+        ));
+    }
+    let snapshot_hash = snapshot
+        .snapshot_hash
+        .to_hash()
+        .map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+    if manifest.model_snapshot_hash != snapshot_hash {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest names a different model snapshot than the one the load declares"
+                .to_owned(),
+        ));
+    }
+    let profile = computed_profile(&snapshot.profile)?;
+    let body = profile
+        .decode_body()
+        .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+    let encoder = match body.profile_kind {
+        tenta_execution_artifact::ResidentProfileKind::LlamaBidirectional => {
+            Some(crate::encoder_layout::EncoderFamily::Nemotron)
+        }
+        tenta_execution_artifact::ResidentProfileKind::GemmaEmbedding2 => {
+            Some(crate::encoder_layout::EncoderFamily::Gemma)
+        }
+        tenta_execution_artifact::ResidentProfileKind::Qwen3Dense => Some(
+            crate::encoder_layout::EncoderFamily::of(&snapshot.shape)
+                .filter(|family| family.is_qwen3())
+                .ok_or_else(|| {
+                    AppleRefusal::NotComputed(
+                        "the Qwen3 resident profile requires its verified Metal shape".to_owned(),
+                    )
+                })?,
+        ),
+        _ => None,
+    };
+    if encoder.is_some() && crate::encoder_layout::EncoderFamily::of(&snapshot.shape) != encoder {
+        return Err(AppleRefusal::NotComputed(
+            "the resident encoder profile requires its verified Metal shape".to_owned(),
+        ));
+    }
+    // **The manifest runs its profile's schedule class**, so the engine cut for it is the one that
+    // profile's layouts were written for: a dense profile's arena is never read by the hybrid
+    // engine, nor the reverse.
+    if manifest.schedule_class != body.profile_kind.schedule_class() {
+        return Err(AppleRefusal::NotComputed(format!(
+            "the manifest declares schedule class {} and its profile {} runs class {}",
+            manifest.schedule_class,
+            profile.name,
+            body.profile_kind.schedule_class()
+        )));
+    }
+    // **Every tensor is in a layout a Metal kernel reads.** Whether it is the layout its profile
+    // stores for that tensor is the metadata's to say, checked against the manifest at seal.
+    if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
+        !kernel_for_profile(profile.name, tensor.encoding)
+            || (encoder.is_some_and(|family| !family.is_qwen3())
+                && !matches!(tensor.encoding, 0 | 3 | 4 | 6 | 7 | 8 | 121))
+            || (encoder.is_some_and(|family| family.is_qwen3())
+                && !matches!(tensor.encoding, 0 | 6 | 8 | 121 | 185))
+    }) {
+        return Err(AppleRefusal::NotComputed(format!(
+            "tensor {} names destination encoding {}, which this Metal profile does not admit",
+            tensor.name, tensor.encoding
+        )));
+    }
+    if !manifest
+        .spans
+        .iter()
+        .any(|span| span.ordinal == WEIGHTS_SPAN)
+    {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest declares no weights span".to_owned(),
+        ));
+    }
+    let arena_bytes = manifest
+        .spans
+        .iter()
+        .try_fold(0_u64, |end, span| {
+            span.arena_offset
+                .checked_add(span.length)
+                .map(|span_end| end.max(span_end))
+        })
+        .ok_or_else(|| AppleRefusal::ModelManifest("a span ends past u64".to_owned()))?;
+    if arena_bytes == 0 {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest's arena is empty".to_owned(),
+        ));
+    }
+    Ok(AdmittedManifest {
+        manifest,
+        profile: Some(profile),
+        arena_bytes,
+    })
+}
+
+/// **Admits the manifest of a drafter image** (the model's own MTP head): decoded by the one codec,
+/// its content address equal to `artifact_hash`, its profile the drafter profile the snapshot
+/// declares (by name, version and both hashes) and its model snapshot the one the load declares, a
+/// weights span present. Nothing here is a resident profile: the image is read by `crate::hybrid`'s
+/// head, not cut into an engine.
+pub(crate) fn admit_drafter_manifest(
+    manifest_bytes: &[u8],
+    artifact_hash: ContentHashRepr,
+    snapshot: &ModelSnapshotRepr,
+) -> AppleResult<AdmittedManifest> {
+    let manifest = ExecutionManifest::decode(manifest_bytes)
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    let address = manifest
+        .content_address()
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    if hash_repr(&address)? != artifact_hash {
+        return Err(AppleRefusal::ArtifactHashMismatch);
+    }
+    let declared = snapshot.profile.name().map_err(|_| {
+        AppleRefusal::ModelManifest("the load's profile name is unreadable".to_owned())
+    })?;
+    // The profile the load declares picks the drafter kind: the MTP head, a DFlash drafter (with or
+    // without a DFlash 2 candidate selector) or a DSpine drafter.
+    let expected = if declared == tenta_execution_artifact::DFLASH_PROFILE_NAME {
+        tenta_execution_artifact::dflash_profile_version(snapshot.profile.version)
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
+    } else if declared == tenta_execution_artifact::DSPINE_PROFILE_NAME {
+        tenta_execution_artifact::dspine_profile()
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
+    } else {
+        tenta_execution_artifact::mtp_profile_ref()
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
+    };
+    if declared != expected.name
+        || snapshot.profile.version != expected.version
+        || hash_repr(&expected.body_hash)? != snapshot.profile.body_hash
+        || hash_repr(&expected.schema_ref)? != snapshot.profile.schema_ref
+        || manifest.profile.name != expected.name
+        || manifest.profile.version != expected.version
+        || hash_repr(&manifest.profile.body_hash)? != snapshot.profile.body_hash
+        || hash_repr(&manifest.profile.schema_ref)? != snapshot.profile.schema_ref
+    {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest and the load do not declare the drafter profile".to_owned(),
+        ));
+    }
+    let snapshot_hash = snapshot
+        .snapshot_hash
+        .to_hash()
+        .map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+    if manifest.model_snapshot_hash != snapshot_hash {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest names a different model snapshot than the one the load declares"
+                .to_owned(),
+        ));
+    }
+    if let Some(tensor) = manifest
+        .tensors
+        .iter()
+        .find(|tensor| !computes(tensor.encoding))
+    {
+        return Err(AppleRefusal::NotComputed(format!(
+            "tensor {} names destination encoding {}, which this Metal profile does not admit",
+            tensor.name, tensor.encoding
+        )));
+    }
+    if !manifest
+        .spans
+        .iter()
+        .any(|span| span.ordinal == WEIGHTS_SPAN)
+    {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest declares no weights span".to_owned(),
+        ));
+    }
+    let arena_bytes = manifest
+        .spans
+        .iter()
+        .try_fold(0_u64, |end, span| {
+            span.arena_offset
+                .checked_add(span.length)
+                .map(|span_end| end.max(span_end))
+        })
+        .ok_or_else(|| AppleRefusal::ModelManifest("a span ends past u64".to_owned()))?;
+    if arena_bytes == 0 {
+        return Err(AppleRefusal::ModelManifest(
+            "the manifest's arena is empty".to_owned(),
+        ));
+    }
+    Ok(AdmittedManifest {
+        manifest,
+        profile: None,
+        arena_bytes,
+    })
+}
+
+/// **Whether a workspace policy lets an arena of `arena_bytes` be placed whole on the device.** A
+/// weight ceiling below the arena (`--weights-on-card`) is honoured by the disk tier (ADR-0040 and
+/// its amendment of 2026-10-06): the arena is placed only when the host sets the tiers, and the
+/// ceiling is what the resident layers may take.
+#[must_use]
+pub(crate) const fn whole_on_device(policy: &WorkspacePolicyRepr, arena_bytes: u64) -> bool {
+    !(policy.weights_on_card_kind == WorkspacePolicyRepr::WEIGHTS_AT_MOST
+        && policy.weights_on_card_value < arena_bytes)
+}
+
+/// **The memory an arena is written into** (`tenta_pool_runtime::weights::ArenaBuffer`): a Metal
+/// buffer on the device, read and written in place; a plain vector in tests (the shared crate's).
+impl tenta_pool_runtime::weights::ArenaBuffer for crate::platform::PlatformBuffer {
+    fn length(&self) -> u64 {
+        self.bytes().len() as u64
+    }
+
+    fn read(&self, at: usize, length: usize) -> Option<&[u8]> {
+        self.bytes().get(at..at.checked_add(length)?)
+    }
+
+    fn write(&mut self, at: usize, bytes: &[u8]) -> std::io::Result<()> {
+        at.checked_add(bytes.len())
+            .and_then(|end| self.bytes_mut().get_mut(at..end))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "a write past the buffer")
+            })?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// The half-open extents a component has been written over.
+#[derive(Default)]
+struct Written {
+    spans: BTreeMap<u64, u64>,
+}
+
+impl Written {
+    /// Records `[offset, end)`. A second write at a recorded offset replaces the first: losing
+    /// coverage is the safe direction, refused at seal; a hole reported as covered is not possible.
+    fn add(&mut self, offset: u64, end: u64) {
+        self.spans.insert(offset, end);
+    }
+
+    /// Whether every byte of `[start, end)` has been written.
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let mut reached = start;
+        for (at, span_end) in &self.spans {
+            if reached >= end {
+                break;
+            }
+            if *at > reached {
+                return false;
+            }
+            reached = reached.max(*span_end);
+        }
+        reached >= end
+    }
+}
+
+/// One model load in progress, from `begin_model_load` to its seal or its abort.
+pub(crate) struct ModelLoad<A: tenta_pool_runtime::weights::ArenaBuffer> {
+    /// The raw device handle the load belongs to.
+    pub(crate) device: u64,
+    /// The envelope the load was begun under.
+    pub(crate) security: SecurityEnvelope,
+    /// The device incarnation the context named.
+    pub(crate) incarnation: u64,
+    /// The raw workspace handle begun beside it.
+    pub(crate) workspace: u64,
+    snapshot: ModelSnapshotRepr,
+    manifest: ExecutionManifest,
+    profile: Option<&'static ResidentProfile>,
+    metadata: Vec<u8>,
+    metadata_written: Written,
+    constants_written: Written,
+    /// The arena: not yet placed (a model past the device's memory, placed once its disk tier is
+    /// set), placed, or released when the load is poisoned — dropping it zeroes and releases it.
+    arena: ArenaState<A>,
+    /// The arena's length, from the manifest.
+    arena_bytes: u64,
+    /// Whether any chunk has been written: the tiers are set before the first write or never.
+    written: bool,
+    /// The compute-precision plan (ADR-0050), set once before the first write; the native path
+    /// until then.
+    precision: Option<crate::precision::LoadPrecision>,
+    /// **The directory the load's own unnamed disk files are made in** (group 46, ADR-0013 amendment of
+    /// 2026-11-22), set once before the first write; `None` for a load the host set none on.
+    disk_directory: Option<std::path::PathBuf>,
+    /// `(offset, manifest tensor index)` of every weights tensor, ordered by offset.
+    starts: Vec<(u64, usize)>,
+    /// Per manifest tensor, one flag per leaf; empty outside the weights span.
+    verified: Vec<Vec<bool>>,
+    poisoned: bool,
+}
+
+/// **Whether an unnamed file can be made in `directory`** (group 46: the backend refuses a directory it cannot make one
+/// in, and tries no other): the key/value disk tier's own file (`tenta_spill::CachedSpillFile`, the one
+/// `tenta_pool_runtime::kv_disk::KvDisk::create` makes), made empty and dropped at once, so nothing is left there.
+///
+/// # Errors
+///
+/// [`AppleRefusal::DiskDirectory`] with the system's sentence, which names the directory and why.
+pub(crate) fn probe_disk_directory(directory: &std::path::Path) -> AppleResult<()> {
+    tenta_spill::CachedSpillFile::create(directory, 0)
+        .map(drop)
+        .map_err(|error| AppleRefusal::DiskDirectory(error.to_string()))
+}
+
+/// Where a load's arena is.
+enum ArenaState<A> {
+    /// Not placed yet: the arena is past what the device's memory holds whole, and is placed when
+    /// the host sets its disk tier (ADR-0040), before the first write.
+    Pending,
+    /// Placed, whole or tiered.
+    Ready(StreamArena<A>),
+    /// Released by a refusal that poisoned the load.
+    Released,
+}
+
+/// A sealed model: its arena, every byte verified, and the metadata that describes it.
+pub(crate) struct SealedModel<A: tenta_pool_runtime::weights::ArenaBuffer> {
+    pub(crate) device: u64,
+    /// The envelope the load was begun under: every later call on the model is held to it.
+    pub(crate) security: SecurityEnvelope,
+    /// The arena, whole or tiered: the engine reads it, and dropping it releases it.
+    pub(crate) arena: StreamArena<A>,
+    /// The decoded per-model metadata the arena was sealed against: shape, sources, layers. The
+    /// Metal engine is cut from it.
+    #[allow(dead_code)]
+    pub(crate) metadata: ResidentMetadata,
+    /// `(arena offset, length)` of the weights span and of the constants span: where the planes'
+    /// offsets start, and the norms the engine reads.
+    #[allow(dead_code)]
+    pub(crate) weights_span: (u64, u64),
+    #[allow(dead_code)]
+    pub(crate) constants_span: (u64, u64),
+    /// What the load's compute-precision plan chose: the cache the engine is cut in and the pass.
+    pub(crate) precision: crate::precision::LoadPrecision,
+    /// **The directory group 46 set** (the key/value disk tier's file is made there at pool set-up), `None` where the
+    /// host set none.
+    pub(crate) disk_directory: Option<std::path::PathBuf>,
+}
+
+/// **The shape a drafter image declares**, by kind.
+// read only by the Metal platform module, which a non-Apple build does not compile
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) enum DrafterShape {
+    Mtp(tenta_execution_artifact::MtpShape),
+    DFlash(tenta_execution_artifact::DFlashShape),
+    DSpine(tenta_execution_artifact::DSpineShape),
+}
+
+/// A sealed drafter image: its arena, every byte verified, and the head's shape.
+pub(crate) struct SealedDrafter<A: tenta_pool_runtime::weights::ArenaBuffer> {
+    pub(crate) security: SecurityEnvelope,
+    /// Shared with an engine that reads the image in place, so the card holds it once; the arena
+    /// is released when the last of the two lets go.
+    pub(crate) arena: std::sync::Arc<StreamArena<A>>,
+    pub(crate) shape: DrafterShape,
+    /// `(arena offset, length)` of the weights span: where the image starts.
+    pub(crate) image: (u64, u64),
+}
+
+/// What a seal made.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Sealed<A: tenta_pool_runtime::weights::ArenaBuffer> {
+    Model(SealedModel<A>),
+    Drafter(SealedDrafter<A>),
+}
+
+impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
+    #[cfg(all(
+        test,
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn report_host_backings(&self) {
+        let owner = "loading-model-until-seal-poison-or-abort";
+        crate::host_backings::manifest(owner, &self.manifest);
+        crate::host_backings::vector(owner, "load.metadata", &self.metadata);
+        crate::host_backings::vector(owner, "load.starts", &self.starts);
+        crate::host_backings::vector(owner, "load.verified", &self.verified);
+        for (index, flags) in self.verified.iter().enumerate() {
+            crate::host_backings::vector(owner, &format!("load.verified[{index}]"), flags);
+        }
+        for (site, ranges) in [
+            ("load.metadata_written", &self.metadata_written.spans),
+            ("load.constants_written", &self.constants_written.spans),
+        ] {
+            eprintln!(
+                "host_backing owner={owner} site={site} kind=BTreeMap len={} element_bytes={} value_header_bytes={} capacity=unexposed node_bytes=unexposed allocator_page_slack=unexposed",
+                ranges.len(),
+                std::mem::size_of::<(u64, u64)>(),
+                std::mem::size_of_val(ranges),
+            );
+        }
+        if let ArenaState::Ready(arena) = &self.arena
+            && let Some(stream) = arena.stream()
+        {
+            crate::host_backings::tier_plan(owner, &stream.plan);
+        }
+    }
+
+    /// Opens a load over an admitted manifest and the arena already charged and allocated for it —
+    /// or, with `None`, over an arena placed later, when the host sets its disk tier.
+    pub(crate) fn begin(
+        device: u64,
+        security: SecurityEnvelope,
+        incarnation: u64,
+        workspace: u64,
+        snapshot: &ModelSnapshotRepr,
+        admitted: AdmittedManifest,
+        arena: Option<A>,
+    ) -> Self {
+        let AdmittedManifest {
+            manifest,
+            profile,
+            arena_bytes,
+        } = admitted;
+        let mut starts: Vec<(u64, usize)> = manifest
+            .tensors
+            .iter()
+            .enumerate()
+            .filter(|(_, tensor)| tensor.span == WEIGHTS_SPAN)
+            .map(|(index, tensor)| (tensor.offset, index))
+            .collect();
+        starts.sort_unstable();
+        let verified = manifest
+            .tensors
+            .iter()
+            .map(|tensor| {
+                if tensor.span == WEIGHTS_SPAN {
+                    vec![false; tensor.chunks.len()]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        Self {
+            device,
+            security,
+            incarnation,
+            workspace,
+            snapshot: *snapshot,
+            manifest,
+            profile,
+            metadata: Vec::new(),
+            metadata_written: Written::default(),
+            constants_written: Written::default(),
+            arena: arena.map_or(ArenaState::Pending, |arena| {
+                ArenaState::Ready(StreamArena::whole(arena))
+            }),
+            arena_bytes,
+            written: false,
+            precision: None,
+            disk_directory: None,
+            starts,
+            verified,
+            poisoned: false,
+        }
+    }
+
+    /// Whether a refusal has made this load unusable.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Whether the arena was released (a poisoned load holds none).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn arena_released(&self) -> bool {
+        matches!(self.arena, ArenaState::Released)
+    }
+
+    /// **Poisons the load and releases its arena now**, not when the host aborts: the bytes a
+    /// refused write placed go with it.
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.arena = ArenaState::Released;
+    }
+
+    /// The arena, once placed (tests only).
+    #[cfg(test)]
+    pub(crate) const fn placed(&self) -> Option<&StreamArena<A>> {
+        match &self.arena {
+            ArenaState::Ready(arena) => Some(arena),
+            _ => None,
+        }
+    }
+
+    /// The snapshot the load was begun with.
+    pub(crate) const fn snapshot(&self) -> &ModelSnapshotRepr {
+        &self.snapshot
+    }
+
+    /// The manifest the load was begun with.
+    pub(crate) const fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    /// The arena's length.
+    pub(crate) const fn arena_bytes(&self) -> u64 {
+        self.arena_bytes
+    }
+
+    /// The bytes the arena placed whole holds now: what setting its tiers gives back.
+    pub(crate) fn placed_bytes(&self) -> u64 {
+        match &self.arena {
+            ArenaState::Ready(arena) if arena.stream().is_none() => self.arena_bytes,
+            _ => 0,
+        }
+    }
+
+    /// The weights span's arena offset and length.
+    pub(crate) fn weights_span(&self) -> AppleResult<(u64, u64)> {
+        self.span(WEIGHTS_SPAN)
+    }
+
+    /// **Places the arena the host's disk tier decided** (ADR-0040): before the first write and only
+    /// once — whatever was placed whole before is released with it. Refused after a write, on a
+    /// poisoned load, or a second time.
+    pub(crate) fn set_tiers(&mut self, arena: StreamArena<A>) -> AppleResult<()> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if self.written {
+            return Err(AppleRefusal::WeightTiers(
+                "the tiers are set before the first write, and a chunk was already written"
+                    .to_owned(),
+            ));
+        }
+        if matches!(&self.arena, ArenaState::Ready(placed) if placed.stream().is_some()) {
+            return Err(AppleRefusal::WeightTiers(
+                "the tiers of this load were already set".to_owned(),
+            ));
+        }
+        self.arena = ArenaState::Ready(arena);
+        Ok(())
+    }
+
+    /// **Sets the load's compute-precision plan** (ADR-0050): before the first write, once.
+    pub(crate) fn set_precision(
+        &mut self,
+        precision: crate::precision::LoadPrecision,
+    ) -> AppleResult<()> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if self.written {
+            return Err(AppleRefusal::PrecisionRefused(
+                "the load's weights were already placed: a plan is set before the first write"
+                    .to_owned(),
+            ));
+        }
+        if self.precision.is_some() {
+            return Err(AppleRefusal::PrecisionRefused(
+                "the load's plan was already set".to_owned(),
+            ));
+        }
+        self.precision = Some(precision);
+        Ok(())
+    }
+
+    /// **Whether the load still takes a disk directory** (group 46): before the first write, once, group 19's rule.
+    pub(crate) fn admits_disk_directory(&self) -> AppleResult<()> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if self.written {
+            return Err(AppleRefusal::DiskDirectory(
+                "the directory is set before the first write, and a chunk was already written"
+                    .to_owned(),
+            ));
+        }
+        if self.disk_directory.is_some() {
+            return Err(AppleRefusal::DiskDirectory(
+                "the directory of this load was already set".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// **Sets the directory the load's own unnamed disk files are made in** (group 46), under
+    /// [`Self::admits_disk_directory`]'s rule. The caller has already made and dropped an unnamed file there.
+    pub(crate) fn set_disk_directory(&mut self, directory: std::path::PathBuf) -> AppleResult<()> {
+        self.admits_disk_directory()?;
+        self.disk_directory = Some(directory);
+        Ok(())
+    }
+
+    /// The directory the load's own unnamed disk files are made in, where the host set one.
+    #[cfg(test)]
+    pub(crate) fn disk_directory(&self) -> Option<&std::path::Path> {
+        self.disk_directory.as_deref()
+    }
+
+    /// The plan the load chose, or the native one.
+    pub(crate) fn precision(&self) -> crate::precision::LoadPrecision {
+        self.precision.clone().unwrap_or_default()
+    }
+
+    /// **Gives back an arena placed whole**, before the first write, so the tiered parts can be
+    /// placed in its memory; the load holds none until [`Self::set_tiers`].
+    pub(crate) fn set_tiers_pending(&mut self) -> AppleResult<()> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if self.written {
+            return Err(AppleRefusal::WeightTiers(
+                "the tiers are set before the first write, and a chunk was already written"
+                    .to_owned(),
+            ));
+        }
+        if matches!(&self.arena, ArenaState::Ready(placed) if placed.stream().is_some()) {
+            return Err(AppleRefusal::WeightTiers(
+                "the tiers of this load were already set".to_owned(),
+            ));
+        }
+        self.arena = ArenaState::Pending;
+        Ok(())
+    }
+
+    /// **Marks the load failed**: a disk tier that could not be placed after the arena placed whole
+    /// was given back leaves the load no arena, so it is poisoned rather than left waiting for one
+    /// (TF-P02-077 Q9 review L-4).
+    pub(crate) fn fail(&mut self) {
+        self.poison();
+    }
+
+    /// The arena, once placed.
+    fn placed_mut(&mut self) -> AppleResult<&mut StreamArena<A>> {
+        match &mut self.arena {
+            ArenaState::Ready(arena) => Ok(arena),
+            ArenaState::Pending => Err(AppleRefusal::WeightTiers(
+                "this model is past what the device's memory holds whole, and no disk tier was \
+                 set before its first write"
+                    .to_owned(),
+            )),
+            ArenaState::Released => Err(AppleRefusal::ModelLoadPoisoned),
+        }
+    }
+
+    /// The absolute arena offset of a span, and its length.
+    fn span(&self, ordinal: u32) -> AppleResult<(u64, u64)> {
+        self.manifest
+            .spans
+            .iter()
+            .find(|span| span.ordinal == ordinal)
+            .map(|span| (span.arena_offset, span.length))
+            .ok_or_else(|| {
+                AppleRefusal::ModelManifest(format!("the manifest declares no span {ordinal}"))
+            })
+    }
+
+    /// Places one chunk of one component. Every refusal poisons the load.
+    pub(crate) fn write_chunk(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+    ) -> AppleResult<()> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        self.written = true;
+        let outcome = if bytes.is_empty() {
+            Err(AppleRefusal::ModelManifest(
+                "an empty model chunk".to_owned(),
+            ))
+        } else if component == COMPONENT_WEIGHTS {
+            self.write_weights(offset, bytes, hash)
+        } else {
+            self.write_flat(component, offset, bytes, hash)
+        };
+        if outcome.is_err() {
+            self.poison();
+        }
+        outcome
+    }
+
+    /// A metadata or constants write: its flat digest checked, then staged or placed.
+    fn write_flat(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+    ) -> AppleResult<()> {
+        let digest =
+            chunk_hash(bytes).map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        if hash_repr(&digest)? != hash {
+            return Err(AppleRefusal::ArtifactHashMismatch);
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| AppleRefusal::ModelManifest("a chunk ends past u64".to_owned()))?;
+        match component {
+            COMPONENT_METADATA => {
+                if end > MAX_RESIDENT_PROFILE_METADATA_BYTES as u64 {
+                    return Err(AppleRefusal::ModelManifest(format!(
+                        "metadata past its {MAX_RESIDENT_PROFILE_METADATA_BYTES}-byte ceiling"
+                    )));
+                }
+                let (start, end_index) = (offset as usize, end as usize);
+                if self.metadata.len() < end_index {
+                    self.metadata.resize(end_index, 0);
+                }
+                self.metadata[start..end_index].copy_from_slice(bytes);
+                self.metadata_written.add(offset, end);
+                Ok(())
+            }
+            COMPONENT_CONSTANTS => {
+                let (base, length) = self.span(CONSTANTS_SPAN)?;
+                if end > length {
+                    return Err(AppleRefusal::ModelManifest(format!(
+                        "a constants write ends at {end}, past the span's {length} bytes"
+                    )));
+                }
+                self.place(base + offset, bytes)?;
+                self.constants_written.add(offset, end);
+                Ok(())
+            }
+            other => Err(AppleRefusal::ModelManifest(format!(
+                "model chunk component {other} is not one of ADR-0012's three"
+            ))),
+        }
+    }
+
+    /// Copies `bytes` into the arena at the absolute `at`: a buffer, or the spill file for a write
+    /// inside a streamed run (`crate::tiers`).
+    fn place(&mut self, at: u64, bytes: &[u8]) -> AppleResult<()> {
+        if at
+            .checked_add(bytes.len() as u64)
+            .is_none_or(|end| end > self.arena_bytes)
+        {
+            return Err(AppleRefusal::OutOfRange);
+        }
+        self.placed_mut()?.write(at, bytes).map_err(|error| {
+            // a write across two parts is the caller's range; a refusal of the spill file the disk
+            // tier's, its text kept
+            if error.kind() == std::io::ErrorKind::InvalidInput
+                && error
+                    .get_ref()
+                    .is_none_or(|inner| !inner.is::<tenta_spill::StreamingRefused>())
+            {
+                AppleRefusal::OutOfRange
+            } else {
+                AppleRefusal::WeightTiers(error.to_string())
+            }
+        })
+    }
+
+    /// The weights tensor a write of `length` bytes at `offset` belongs to, and its first leaf. The
+    /// write starts on a leaf of one tensor and ends on a leaf boundary or at the tensor's end.
+    fn locate(&self, offset: u64, length: u64) -> AppleResult<(usize, usize)> {
+        let position = self.starts.partition_point(|(start, _)| *start <= offset);
+        let index = position
+            .checked_sub(1)
+            .and_then(|at| self.starts.get(at))
+            .map(|(_, index)| *index)
+            .filter(|index| {
+                self.manifest.tensors.get(*index).is_some_and(|tensor| {
+                    tensor
+                        .offset
+                        .checked_add(tensor.length)
+                        .is_some_and(|end| offset < end)
+                })
+            })
+            .ok_or_else(|| {
+                AppleRefusal::ModelManifest(format!(
+                    "a weights write at {offset} lies in no tensor of the manifest"
+                ))
+            })?;
+        let tensor = &self.manifest.tensors[index];
+        let relative = offset - tensor.offset;
+        let first = usize::try_from(relative / TREE_CHUNK_BYTES).unwrap_or(usize::MAX);
+        let off_grid = AppleRefusal::ModelChunkMismatch {
+            tensor: tensor.name.clone(),
+            leaf: first as u64,
+        };
+        let Some(end) = relative.checked_add(length) else {
+            return Err(off_grid);
+        };
+        if !relative.is_multiple_of(TREE_CHUNK_BYTES)
+            || end > tensor.length
+            || (end % TREE_CHUNK_BYTES != 0 && end != tensor.length)
+        {
+            return Err(off_grid);
+        }
+        Ok((index, first))
+    }
+
+    /// One weights write: located on the leaf grid before a byte is placed, its leaves hashed
+    /// while the calling thread places the bytes, and every leaf compared before the call answers.
+    /// Placing before the comparison is safe because nothing reads the arena before the seal, the
+    /// seal refuses an unverified leaf, and a refusal here poisons the load and drops the arena.
+    fn write_weights(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+    ) -> AppleResult<()> {
+        let (index, first) = self.locate(offset, bytes.len() as u64)?;
+        let (base, _) = self.span(WEIGHTS_SPAN)?;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(LEAF_HASH_THREADS);
+        let (leaves, placed) = std::thread::scope(|scope| {
+            let hashing = scope.spawn(|| chunk_leaves_parallel(bytes, threads));
+            let placed = self.place(base + offset, bytes);
+            (hashing.join(), placed)
+        });
+        let leaves = leaves.map_err(|_| {
+            AppleRefusal::ModelManifest("a weights hash worker panicked".to_owned())
+        })?;
+        placed?;
+        let node = write_tree_hash(bytes.len() as u64, &leaves)
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        if hash_repr(&node)? != hash {
+            return Err(AppleRefusal::ArtifactHashMismatch);
+        }
+        let tensor = &self.manifest.tensors[index];
+        if let Some(at) =
+            (0..leaves.len()).find(|at| tensor.chunks.get(first + at) != leaves.get(*at))
+        {
+            return Err(AppleRefusal::ModelChunkMismatch {
+                tensor: tensor.name.clone(),
+                leaf: (first + at) as u64,
+            });
+        }
+        if let Some(flags) = self
+            .verified
+            .get_mut(index)
+            .and_then(|flags| flags.get_mut(first..first + leaves.len()))
+        {
+            flags.fill(true);
+        }
+        Ok(())
+    }
+
+    /// The metadata, decoded against the manifest and the load's own snapshot.
+    fn decode_metadata(&self) -> AppleResult<ResidentMetadata> {
+        if self.metadata.is_empty() || !self.metadata_written.covers(0, self.metadata.len() as u64)
+        {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "the resident metadata is not complete: {} bytes were staged and the written \
+                 extents do not cover them",
+                self.metadata.len()
+            )));
+        }
+        let to_hash = |value: &ContentHashRepr| {
+            value
+                .to_hash()
+                .map_err(|_| AppleRefusal::ArtifactHashMismatch)
+        };
+        let admitted_source = AdmittedSourceDescriptor {
+            identity: to_hash(&self.snapshot.source_artifact_hash)?,
+            length: self.snapshot.source_artifact_length,
+        };
+        let expected_snapshot = to_hash(&self.snapshot.snapshot_hash)?;
+        let expected_binding_schema = BindingSchemaExpectation {
+            id: self.manifest.binding_schema_id.clone(),
+            version: self.manifest.binding_schema_version,
+            hash: self.manifest.binding_schema_hash.clone(),
+        };
+        let metadata = ResidentMetadata::decode(
+            &self.metadata,
+            &ResidentMetadataContext {
+                profile: self.profile.ok_or_else(|| {
+                    AppleRefusal::NotComputed("a drafter image has no resident profile".to_owned())
+                })?,
+                manifest: Some(&self.manifest),
+                admitted_source: &admitted_source,
+                expected_model_snapshot: &expected_snapshot,
+                expected_binding_schema: &expected_binding_schema,
+            },
+        )
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        if crate::placement::shape_repr(&metadata.shape) != self.snapshot.shape {
+            return Err(AppleRefusal::ModelManifest(
+                "the decoded resident metadata shape differs from the load snapshot".to_owned(),
+            ));
+        }
+        if let Some(source) = metadata.sources.iter().find(|source| {
+            !kernel_for_profile(
+                self.profile.map_or("", |p| p.name),
+                source.destination_encoding,
+            )
+        }) {
+            return Err(AppleRefusal::NotComputed(format!(
+                "source {} names destination encoding {}",
+                source.name, source.destination_encoding
+            )));
+        }
+        Ok(metadata)
+    }
+
+    /// Every constants tensor written and equal to the manifest's leaves, read back from the arena.
+    fn check_constants(&self, arena: &StreamArena<A>) -> AppleResult<()> {
+        let constants = self
+            .manifest
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.span == CONSTANTS_SPAN);
+        for tensor in constants {
+            let end = tensor.offset.checked_add(tensor.length).ok_or_else(|| {
+                AppleRefusal::ModelManifest(format!(
+                    "constants tensor {} ends past u64",
+                    tensor.name
+                ))
+            })?;
+            if !self.constants_written.covers(tensor.offset, end) {
+                return Err(AppleRefusal::ModelManifest(format!(
+                    "constants tensor {} was never written over [{}, {end})",
+                    tensor.name, tensor.offset
+                )));
+            }
+            let (base, _) = self.span(CONSTANTS_SPAN)?;
+            let bytes = arena
+                .bytes(base + tensor.offset, tensor.length)
+                .ok_or(AppleRefusal::OutOfRange)?;
+            let leaves = chunk_leaves(bytes);
+            if let Some(leaf) = (0..tensor.chunks.len().max(leaves.len()))
+                .find(|leaf| leaves.get(*leaf) != tensor.chunks.get(*leaf))
+            {
+                return Err(AppleRefusal::ModelChunkMismatch {
+                    tensor: tensor.name.clone(),
+                    leaf: leaf as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// **Finishes the load**: every weights leaf verified, every constants tensor written and equal
+    /// to its leaves, the metadata decoded against the manifest. The first point at which anything
+    /// may read the arena.
+    pub(crate) fn seal(self) -> AppleResult<SealedModel<A>> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if let Some((tensor, leaf)) =
+            self.verified
+                .iter()
+                .enumerate()
+                .find_map(|(index, leaves)| {
+                    let leaf = leaves.iter().position(|verified| !verified)?;
+                    Some((self.manifest.tensors.get(index)?.name.clone(), leaf))
+                })
+        {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "weights leaf {leaf} of tensor {tensor} was never written"
+            )));
+        }
+        let metadata = self.decode_metadata()?;
+        let weights_span = self.span(WEIGHTS_SPAN)?;
+        let constants_span = self.span(CONSTANTS_SPAN)?;
+        let ArenaState::Ready(arena) = &self.arena else {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        };
+        self.check_constants(arena)?;
+        let Self {
+            device,
+            security,
+            arena,
+            precision,
+            disk_directory,
+            ..
+        } = self;
+        let ArenaState::Ready(arena) = arena else {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        };
+        Ok(SealedModel {
+            device,
+            security,
+            arena,
+            metadata,
+            weights_span,
+            constants_span,
+            precision: precision.unwrap_or_default(),
+            disk_directory,
+        })
+    }
+}
+
+impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
+    /// **Finishes the load whatever it is**: a resident model is sealed as [`Self::seal`] seals it;
+    /// a drafter image has every weights leaf verified and its shape decoded from the metadata
+    /// section, and its arena is kept as it is.
+    pub(crate) fn seal_any(self) -> AppleResult<Sealed<A>> {
+        if self.profile.is_some() {
+            return self.seal().map(Sealed::Model);
+        }
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if let Some((tensor, leaf)) =
+            self.verified
+                .iter()
+                .enumerate()
+                .find_map(|(index, leaves)| {
+                    let leaf = leaves.iter().position(|verified| !verified)?;
+                    Some((self.manifest.tensors.get(index)?.name.clone(), leaf))
+                })
+        {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "weights leaf {leaf} of tensor {tensor} was never written"
+            )));
+        }
+        if self.metadata.is_empty() || !self.metadata_written.covers(0, self.metadata.len() as u64)
+        {
+            return Err(AppleRefusal::ModelManifest(
+                "the drafter's shape metadata is not complete".to_owned(),
+            ));
+        }
+        let shape = if self.manifest.profile.name == tenta_execution_artifact::DFLASH_PROFILE_NAME {
+            let shape = tenta_execution_artifact::decode_dflash_shape(&self.metadata)
+                .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+            if !tenta_execution_artifact::dflash_profile_fits(&shape, self.manifest.profile.version)
+            {
+                return Err(AppleRefusal::ModelManifest(
+                    "the drafter's profile version is not the one its shape loads under".to_owned(),
+                ));
+            }
+            DrafterShape::DFlash(shape)
+        } else if tenta_execution_artifact::is_dspine_profile(
+            &self.manifest.profile.name,
+            self.manifest.profile.version,
+        ) {
+            DrafterShape::DSpine(
+                tenta_execution_artifact::decode_dspine_shape(&self.metadata)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
+            )
+        } else {
+            DrafterShape::Mtp(
+                tenta_execution_artifact::decode_mtp_shape(&self.metadata)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
+            )
+        };
+        let image = self.span(WEIGHTS_SPAN)?;
+        let Self {
+            security, arena, ..
+        } = self;
+        let ArenaState::Ready(arena) = arena else {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        };
+        Ok(Sealed::Drafter(SealedDrafter {
+            security,
+            arena: std::sync::Arc::new(arena),
+            shape,
+            image,
+        }))
+    }
+}

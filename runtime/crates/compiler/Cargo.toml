@@ -1,0 +1,31 @@
+[package]
+name = "tenta-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+tenta-device = { path = "../device" }
+tenta-graph = { path = "../graph" }
+tenta-ir = { path = "../ir" }
+tenta-ir-verifier = { path = "../ir-verifier" }
+tenta-plan = { path = "../plan" }
+tenta-quant = { path = "../quant" }
+tenta-tensor = { path = "../tensor" }
+
+[dev-dependencies]
+tenta-memory = { path = "../memory" }
+
+[features]
+# The shared test and evidence fixture. Off by default so the shipped library does not carry it.
+fixture = []
+
+[lib]
+path = "src/lib.rs"
+
+[[example]]
+name = "plan-variants"
+required-features = ["fixture"]

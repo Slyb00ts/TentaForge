@@ -1,0 +1,5 @@
+# Both nodes also name a missing input 9; the duplicate pass runs first.
+phase high
+node 1 TokenEmbedding:Q4K 9 F32 1,4,16 -
+node 1 TokenEmbedding:Q4K 9 F32 1,4,16 -
+expect-validation DuplicateNode(NodeId(1))

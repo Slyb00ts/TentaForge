@@ -1,0 +1,27 @@
+# Expected output of the synthetic GatedDeltaNet architecture (qkv Nvfp4, alpha/beta/output Q8_0)
+# at build_high_graph(4), and its expected lowering (convolution 10, recurrence 11, node 4 rewired).
+phase high
+node 0 TokenInput - U32 1,4 -
+node 1 TokenEmbedding:Q8_0 0 F32 1,4,32 -
+node 2 RmsNorm 1 F32 1,4,32 -
+node 3 GatedDeltaNet:Nvfp4,Q8_0,Q8_0,Q8_0 2 F32 1,4,32 Convolution,Recurrent
+node 4 ResidualAdd 1,3 F32 1,4,32 -
+node 5 RmsNorm 4 F32 1,4,32 -
+node 6 GatedSiluMlp:Nvfp4,Nvfp4,Nvfp4 5 F32 1,4,32 -
+node 7 ResidualAdd 4,6 F32 1,4,32 -
+node 8 RmsNorm 7 F32 1,4,32 -
+node 9 LogitsProjection:Q8_0 8 F32 1,4,128 -
+expect-validation Ok
+core 0 TokenInput - U32 1,4 -
+core 1 EmbeddingGather:Q8_0 0 F32 1,4,32 -
+core 2 RmsNorm 1 F32 1,4,32 -
+core 10 DeltaConvolution 2 F32 1,4,32 Convolution
+core 11 DeltaRecurrentUpdate:Nvfp4,Q8_0,Q8_0,Q8_0 10 F32 1,4,32 Recurrent
+core 4 Add 1,11 F32 1,4,32 -
+core 5 RmsNorm 4 F32 1,4,32 -
+core 6 GatedSilu:Nvfp4,Nvfp4,Nvfp4 5 F32 1,4,32 -
+core 7 Add 4,6 F32 1,4,32 -
+core 8 RmsNorm 7 F32 1,4,32 -
+core 9 LogitsProjection:Q8_0 8 F32 1,4,128 -
+expect-lowering Ok
+expect-capabilities QuantizedProjection,GatedSilu,DeltaConvolution,DeltaRecurrence

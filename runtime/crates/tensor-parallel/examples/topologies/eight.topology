@@ -1,0 +1,2 @@
+# One machine of eight cards, peer-mapped, nothing measured: eight replicas of one card.
+machine 0 cards=8 target=gfx1201 memory=32GiB links=peer

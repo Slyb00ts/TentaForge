@@ -1,0 +1,1596 @@
+// =============================================================================
+// File: graph_engine.rs
+// Description: The Metal side of the tensor-graph group (ADR-0045): one dispatch per node of an admitted program, run on a seat's arena over the load's weights, the request's inputs and its outputs.
+// Example: let seconds = engine.run(device, &job, &mut arena, &mut weights, &inputs, &mut outputs)?;
+// =============================================================================
+
+//! **One buffer a kind of value.** The arena, the outputs, the weights and the inputs are four
+//! buffers a kernel is handed whole; a value is named by its space and byte offset, so a node reads
+//! an operand wherever the program's own plan put it. The program is the shared one
+//! (`tenta_schedule::graph`), unfused: every node a dispatch, in program order, on a serial
+//! encoder, so a dispatch sees the writes of the ones before it.
+//!
+//! **Every element is f32 and every sum is the reference's**: a convolution adds one product at a
+//! time in the reference's order (the kernel is compiled with contraction off), so its result is
+//! the reference's bit for bit. The shape-moving nodes read through per-axis offset maps the host
+//! builds for the request's symbols.
+
+mod chain;
+
+use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
+use crate::error::MetalError;
+use std::collections::BTreeMap;
+use tenta_schedule::graph::{FusedProgram, FusedStep, GraphOp, GraphProgram, ValueLocation};
+
+pub(crate) const SOURCE: &str = include_str!("graph.metal");
+pub(crate) const WORDS: usize = 64;
+pub(crate) const GROUP_THREADS: usize = 256;
+/// The (output channels, columns) register tiles `g_conv_tiled` is instantiated for.
+pub(crate) const CONV_TILES: [(u32, u32); 12] = [
+    (8, 4),
+    (8, 2),
+    (4, 4),
+    (4, 2),
+    (4, 1),
+    (2, 4),
+    (2, 2),
+    (2, 1),
+    (1, 8),
+    (1, 4),
+    (1, 2),
+    (1, 1),
+];
+/// The largest register tile (output channels times columns) with an epilogue-chain kernel: the
+/// 32-value tile, holding the chain's held-back values beside its sums, ran slower than the plain tile and
+/// the chain's own dispatch (the first YuNet convolution, M5 Max).
+const EPILOGUE_TILE_VALUES: u32 = 16;
+/// The dispatch after which a graph run commits what it has encoded, and the stride after that.
+const FIRST_FLUSH: usize = 48;
+const FLUSH_EVERY: usize = 192;
+/// Rank bound of a map-read node (the head grammar bounds every rank by 8).
+const MAP_RANK: usize = 8;
+
+/// The register tile of a convolution with `m` output channels in groups of `per_group`, `wo`
+/// columns and `outputs` values in all. A thread computes as many values as keep at least
+/// `TILE_THREADS` threads on the device (a small map has too few values to tile deeply: measured,
+/// a 13 by 13 map is fastest at one value a thread), the channels first (as many as divide the
+/// group's), then columns.
+fn conv_tile(m: u32, per_group: u32, wo: u32, outputs: u64) -> (u32, u32) {
+    const TILE_THREADS: u64 = 12_288;
+    let mut values = 1_u32;
+    while values < 32 && outputs / u64::from(values * 2) >= TILE_THREADS {
+        values *= 2;
+    }
+    let wanted = match values {
+        1 => 1,
+        2 | 4 => 2,
+        8 | 16 => 4,
+        _ => 8,
+    };
+    let channels = [8_u32, 4, 2, 1]
+        .into_iter()
+        .find(|c| *c <= wanted && m.is_multiple_of(*c) && per_group.is_multiple_of(*c))
+        .unwrap_or(1);
+    // The columns: what is left of the values, at most as many as the tiles are built for.
+    let widest = if channels == 1 { 8 } else { 4 };
+    let columns = (values / channels)
+        .clamp(1, widest)
+        .min(wo.next_power_of_two());
+    (channels, columns.max(if channels == 8 { 2 } else { 1 }))
+}
+
+fn invalid(reason: impl Into<String>) -> MetalError {
+    MetalError::InvalidShape {
+        kernel: "graph",
+        reason: reason.into(),
+    }
+}
+
+/// The kernels of the graph programs, compiled once per load.
+pub(crate) struct GraphEngine {
+    /// The one-thread-per-output reference convolution, run by the tests beside the tiled ones.
+    #[cfg(test)]
+    pub(crate) conv_reference: MetalPipeline,
+    /// The register tiles: (output channels, columns, pipeline, the pipeline with an epilogue chain
+    /// where the tile has one), largest first.
+    conv_tiles: Vec<(u32, u32, MetalPipeline, Option<MetalPipeline>)>,
+    conv_pointwise: MetalPipeline,
+    conv_pointwise_chained: MetalPipeline,
+    conv_tap: MetalPipeline,
+    maxpool: MetalPipeline,
+    map: MetalPipeline,
+    unary: MetalPipeline,
+    chain: MetalPipeline,
+    batchnorm: MetalPipeline,
+    gap: MetalPipeline,
+    convt: MetalPipeline,
+    reduce_mean: MetalPipeline,
+    softmax: MetalPipeline,
+    pick_row: MetalPipeline,
+    matmul: MetalPipeline,
+    matmul_tile: MetalPipeline,
+    avgpool: MetalPipeline,
+    cast: MetalPipeline,
+    where_: MetalPipeline,
+    embedding: MetalPipeline,
+    layernorm: MetalPipeline,
+    layernorm_row: MetalPipeline,
+}
+
+/// What one request needs to run: the program, its dispatch list, the request's symbols and the
+/// weights' offsets in the load's span.
+pub(crate) struct GraphJob<'a> {
+    pub(crate) program: &'a GraphProgram,
+    pub(crate) fused: &'a FusedProgram,
+    pub(crate) symbols: &'a BTreeMap<u32, (u64, u64)>,
+    pub(crate) weight_offsets: &'a [u64],
+}
+
+/// A value's home as a kernel names it: the space (0 arena, 1 outputs, 2 weights, 3 inputs) and the
+/// byte offset in it.
+#[derive(Clone, Copy)]
+struct Home {
+    space: u32,
+    offset: u32,
+}
+
+/// One dispatch to encode: its pipeline, its parameter words and the threads it needs.
+pub(crate) struct Step<'e> {
+    pub(crate) pipeline: &'e MetalPipeline,
+    pub(crate) words: [u32; WORDS],
+    pub(crate) threads: usize,
+}
+
+impl GraphEngine {
+    pub(crate) fn new(device: &MetalDevice) -> Result<Self, MetalError> {
+        let library = device.compile(SOURCE)?;
+        Ok(Self {
+            #[cfg(test)]
+            conv_reference: device.pipeline(&library, "g_conv_ref")?,
+            conv_tiles: CONV_TILES
+                .iter()
+                .map(|(co, px)| {
+                    Ok((
+                        *co,
+                        *px,
+                        device.pipeline(&library, &format!("g_conv_c{co}p{px}"))?,
+                        if co * px <= EPILOGUE_TILE_VALUES {
+                            Some(device.pipeline(&library, &format!("g_conv_c{co}p{px}_chained"))?)
+                        } else {
+                            None
+                        },
+                    ))
+                })
+                .collect::<Result<_, MetalError>>()?,
+            conv_pointwise: device.pipeline(&library, "g_conv_pw")?,
+            conv_pointwise_chained: device.pipeline(&library, "g_conv_pw_chained")?,
+            conv_tap: device.pipeline(&library, "g_conv_tap")?,
+            maxpool: device.pipeline(&library, "g_maxpool")?,
+            map: device.pipeline(&library, "g_map")?,
+            unary: device.pipeline(&library, "g_unary")?,
+            chain: device.pipeline(&library, "g_chain")?,
+            batchnorm: device.pipeline(&library, "g_batchnorm")?,
+            gap: device.pipeline(&library, "g_gap")?,
+            convt: device.pipeline(&library, "g_convt")?,
+            reduce_mean: device.pipeline(&library, "g_reduce_mean")?,
+            softmax: device.pipeline(&library, "g_softmax")?,
+            pick_row: device.pipeline(&library, "g_pick_row")?,
+            matmul: device.pipeline(&library, "g_matmul")?,
+            matmul_tile: device.pipeline(&library, "g_matmul_tile")?,
+            avgpool: device.pipeline(&library, "g_avgpool")?,
+            cast: device.pipeline(&library, "g_cast")?,
+            where_: device.pipeline(&library, "g_where")?,
+            embedding: device.pipeline(&library, "g_embedding")?,
+            layernorm: device.pipeline(&library, "g_layernorm")?,
+            layernorm_row: device.pipeline(&library, "g_layernorm_row")?,
+        })
+    }
+
+    /// The elementwise chain kernel, which the tests drive with words of their own.
+    #[cfg(test)]
+    pub(crate) fn chain_pipeline(&self) -> &MetalPipeline {
+        &self.chain
+    }
+
+    /// The kernel that runs `pipeline`'s convolution with the chain of words 31..63 in its epilogue,
+    /// for the register tiles and the pointwise matrix-unit kernel; `None` for any other pipeline.
+    pub(crate) fn chained(&self, pipeline: &MetalPipeline) -> Option<&MetalPipeline> {
+        if std::ptr::eq(pipeline, &self.conv_pointwise) {
+            return Some(&self.conv_pointwise_chained);
+        }
+        self.conv_tiles
+            .iter()
+            .find(|(_, _, plain, _)| std::ptr::eq(pipeline, plain))
+            .and_then(|(_, _, _, chained)| chained.as_ref())
+    }
+
+    /// The dispatch of one Conv node, from its parameter words (g_conv_ref's layout): the matrix
+    /// units for a pointwise or 1-D tap convolution whose extents tile (Conv is held to its dot
+    /// bound there, so the order of the sum is free), the register-tiled kernel otherwise.
+    pub(crate) fn conv_step(&self, mut words: [u32; WORDS]) -> Result<Step<'_>, MetalError> {
+        let [n, c, h, wd, m, cg, kh, kw, ho, wo] =
+            [9, 10, 11, 12, 13, 14, 15, 16, 17, 18].map(|slot| u64::from(words[slot]));
+        let single_group = u64::from(words[25]) == m;
+        let (unit_stride, no_pad_top) = (words[19] == 1 && words[20] == 1, words[21] == 0);
+        let positions = h * wd;
+        if (kh, kw, single_group, h, wd) == (1, 1, true, ho, wo)
+            && unit_stride
+            && no_pad_top
+            && words[22] == 0
+            && c == cg
+            && m % 16 == 0
+            && positions % 16 == 0
+            && c % 8 == 0
+        {
+            let tiles_p = positions.div_ceil(32);
+            let tiles_m = m.div_ceil(64);
+            words[27] = word(tiles_p)?;
+            words[28] = word(tiles_m)?;
+            return Ok(Step {
+                pipeline: &self.conv_pointwise,
+                words,
+                threads: usize::try_from(n * tiles_p * tiles_m)
+                    .map_err(|_| invalid("a tile count"))?
+                    * GROUP_THREADS,
+            });
+        }
+        // A 1-D convolution with taps, the same product with the taps folded in.
+        if (kh, single_group, h, ho) == (1, true, 1, 1)
+            && kw > 1
+            && unit_stride
+            && no_pad_top
+            && c == cg
+            && m % 16 == 0
+            && wo % 16 == 0
+        {
+            let tiles_p = wo.div_ceil(32);
+            let tiles_m = m.div_ceil(64);
+            words[27] = word(tiles_p)?;
+            words[28] = word(tiles_m)?;
+            return Ok(Step {
+                pipeline: &self.conv_tap,
+                words,
+                threads: usize::try_from(n * tiles_p * tiles_m)
+                    .map_err(|_| invalid("a tile count"))?
+                    * GROUP_THREADS,
+            });
+        }
+        self.conv_tiled_step(words)
+    }
+
+    /// The register-tiled convolution step for `words`, on the largest tile the extents allow and
+    /// the device can fill: every output adds its products in g_conv_ref's order whatever the tile,
+    /// so the result is its bits.
+    pub(crate) fn conv_tiled_step(&self, words: [u32; WORDS]) -> Result<Step<'_>, MetalError> {
+        let (n, m, ho, wo) = (words[9], words[13], words[17], words[18]);
+        let outputs = u64::from(n) * u64::from(m) * u64::from(ho) * u64::from(wo);
+        let (co, px) = conv_tile(m, words[25], wo, outputs);
+        self.conv_tile_step(words, co, px)
+    }
+
+    /// The step on one named tile of [`CONV_TILES`] (the tile's channels must divide the group's).
+    pub(crate) fn conv_tile_step(
+        &self,
+        words: [u32; WORDS],
+        co: u32,
+        px: u32,
+    ) -> Result<Step<'_>, MetalError> {
+        let pipeline = self
+            .conv_tiles
+            .iter()
+            .find(|(c, p, _, _)| (*c, *p) == (co, px))
+            .map(|(_, _, pipeline, _)| pipeline)
+            .ok_or_else(|| invalid("a convolution tile that is not built"))?;
+        let (n, m, ho, wo) = (
+            u64::from(words[9]),
+            u64::from(words[13]),
+            u64::from(words[17]),
+            u64::from(words[18]),
+        );
+        let threads = n * (m / u64::from(co)) * ho * wo.div_ceil(u64::from(px));
+        Ok(Step {
+            pipeline,
+            words,
+            threads: usize::try_from(threads).map_err(|_| invalid("a thread count"))?,
+        })
+    }
+
+    /// **Runs the program once**: `inputs` are the request's input tensors' bytes in port order,
+    /// `outputs` the buffers the output ports are written to (each at least its port's size).
+    /// Answers the device time.
+    ///
+    /// # Errors
+    /// A shape or a value the dispatch cannot name, or a device refusal.
+    pub(crate) fn run(
+        &self,
+        device: &MetalDevice,
+        job: &GraphJob<'_>,
+        arena: &mut MetalBuffer,
+        weights: &mut MetalBuffer,
+        inputs: &[&[u8]],
+        outputs: &mut [&mut [u8]],
+    ) -> Result<f64, MetalError> {
+        let program = job.program;
+        // The request's inputs and the output buffers, packed at 16-byte offsets.
+        let mut input_offsets = Vec::with_capacity(inputs.len());
+        let mut total = 0_usize;
+        for bytes in inputs {
+            input_offsets.push(total);
+            total += bytes.len().next_multiple_of(16);
+        }
+        let mut input_buffer = device.allocate(total.max(16))?;
+        for (bytes, at) in inputs.iter().zip(&input_offsets) {
+            input_buffer.as_bytes_mut()[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut output_offsets = Vec::with_capacity(outputs.len());
+        let mut total = 0_usize;
+        for (port, bytes) in outputs.iter().enumerate() {
+            output_offsets.push(total);
+            let value = *program
+                .outputs
+                .get(port)
+                .ok_or_else(|| invalid("an output port the program lacks"))?;
+            let need = program
+                .bytes_with(value, job.symbols)
+                .ok_or_else(|| invalid("an output size that cannot be evaluated"))?;
+            if (bytes.len() as u64) < need {
+                return Err(invalid("an output buffer shorter than its port"));
+            }
+            total += usize::try_from(need)
+                .map_err(|_| invalid("an output size"))?
+                .next_multiple_of(16);
+        }
+        let output_buffer = device.allocate(total.max(16))?;
+        let homes = Homes {
+            fused: job.fused,
+            inputs: &input_offsets,
+            outputs: &output_offsets,
+            weights: job.weight_offsets,
+        };
+        let mut geometry: Vec<u32> = vec![0];
+        let mut steps: Vec<Step<'_>> = Vec::new();
+        let profile = crate::diagnostics::get().graph_profile;
+        let mut labels: Vec<String> = Vec::new();
+        let mut access: Vec<chain::Access> = Vec::new();
+        let range = |value: u32| -> Result<chain::Range, MetalError> {
+            let home = homes.of(value)?;
+            Ok(chain::Range {
+                space: home.space,
+                offset: u64::from(home.offset),
+                bytes: program
+                    .bytes_with(value, job.symbols)
+                    .ok_or_else(|| invalid("a value size that cannot be evaluated"))?,
+            })
+        };
+        for step in &job.fused.steps {
+            match step {
+                FusedStep::Node {
+                    node, reads, write, ..
+                } => {
+                    let made = self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
+                    let mut own = chain::Access {
+                        exact: made.len() == 1,
+                        reads: reads.iter().map(|r| range(*r)).collect::<Result<_, _>>()?,
+                        write: Some(range(*write)?),
+                    };
+                    if made.len() != 1 {
+                        // Several dispatches share the node: unknown order inside, so the
+                        // node is read-everything and covers nothing.
+                        own.reads.push(chain::Range {
+                            space: 0,
+                            offset: 0,
+                            bytes: u64::MAX / 4,
+                        });
+                        own.write = None;
+                    }
+                    access.extend(std::iter::repeat_n(own, made.len()));
+                    steps.extend(made);
+                    if profile {
+                        let op = format!("{:?}", program.nodes[*node].op);
+                        let op = op.split([' ', '{', '(']).next().unwrap_or("").to_owned();
+                        labels.resize(steps.len(), op);
+                    }
+                }
+                FusedStep::PortCopy { port, value } => {
+                    let count = element_count(job, *value)?;
+                    let mut words = [0_u32; WORDS];
+                    let to = Home {
+                        space: 1,
+                        offset: *homes
+                            .outputs
+                            .get(*port)
+                            .ok_or_else(|| invalid("a port copy to a port the program lacks"))?
+                            as u32,
+                    };
+                    set_home(&mut words, 0, to);
+                    set_home(&mut words, 2, homes.of(*value)?);
+                    words[4] = count;
+                    words[5] = 0;
+                    steps.push(Step {
+                        pipeline: &self.unary,
+                        words,
+                        threads: count as usize,
+                    });
+                    access.push(chain::Access {
+                        exact: false,
+                        reads: vec![range(*value)?],
+                        write: None,
+                    });
+                }
+            }
+        }
+        if profile {
+            labels.resize(steps.len(), String::new());
+        }
+        let (steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
+        let mut geometry_buffer = device.allocate((geometry.len() * 4).max(16))?;
+        for (word, chunk) in geometry
+            .iter()
+            .zip(geometry_buffer.as_bytes_mut().as_chunks_mut::<4>().0)
+        {
+            *chunk = word.to_le_bytes();
+        }
+        // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry.
+        let placeholder = device.allocate(16)?;
+        let mut set = vec![
+            std::mem::replace(arena, placeholder),
+            output_buffer,
+            std::mem::replace(weights, device.allocate(16)?),
+            input_buffer,
+            geometry_buffer,
+        ];
+        let outcome = (|| -> Result<f64, MetalError> {
+            // `--diagnostics apple-graph-profile` (diagnostic): every dispatch runs in a command buffer of
+            // its own and the device time of each kernel is summed and printed, so the figures say
+            // where a graph spends its time (the whole run is slower for it).
+            if profile {
+                let mut by_kernel: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+                let mut elapsed = 0.0;
+                for (step, label) in steps
+                    .into_iter()
+                    .zip(labels.iter().chain(std::iter::repeat(&String::new())))
+                {
+                    let block = step_block(&step.words);
+                    let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
+                    let pipeline = step.pipeline;
+                    let mut one = device.batch(&mut set)?;
+                    one.encode(move |set| step_dispatch(set, pipeline, block, groups))?;
+                    let seconds = one.finish()?.gpu_seconds;
+                    elapsed += seconds;
+                    let name = if pipeline.function().starts_with("g_conv_c") {
+                        format!(
+                            "g_conv m={} cg={} k={} d={} wo={}",
+                            step.words[13],
+                            step.words[14],
+                            step.words[16],
+                            step.words[24],
+                            step.words[18]
+                        )
+                    } else if pipeline.function() == "g_matmul" {
+                        format!(
+                            "g_matmul m={} n={} k={} batch={}",
+                            step.words[6],
+                            step.words[7],
+                            step.words[8],
+                            step.words[11] / (step.words[6] * step.words[7])
+                        )
+                    } else {
+                        format!("{} {label}", pipeline.function())
+                    };
+                    let entry = by_kernel.entry(name).or_insert((0, 0.0));
+                    entry.0 += 1;
+                    entry.1 += seconds;
+                }
+                let mut rows: Vec<_> = by_kernel.into_iter().collect();
+                rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                eprintln!(
+                    "tenta graph profile: {:.3} ms in {} kernels",
+                    elapsed * 1e3,
+                    rows.len()
+                );
+                for (name, (count, seconds)) in rows.iter().take(40) {
+                    eprintln!("  {name:<28} {count:>5} x {:>9.3} ms", seconds * 1e3);
+                }
+                return Ok(elapsed);
+            }
+            let mut batch = device.batch(&mut set)?;
+            for (index, step) in steps.into_iter().enumerate() {
+                let block = step_block(&step.words);
+                let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
+                let pipeline = step.pipeline;
+                batch.encode(move |set| step_dispatch(set, pipeline, block, groups))?;
+                // The device starts on the first dispatches while the rest are still being
+                // encoded; a command buffer of the queue runs after the one before it.
+                if index + 1 == FIRST_FLUSH || (index + 1) % FLUSH_EVERY == 0 {
+                    batch.flush()?;
+                }
+            }
+            Ok(batch.finish()?.gpu_seconds)
+        })();
+        let mut taken = set.into_iter();
+        let (restored_arena, produced, restored_weights) =
+            (taken.next(), taken.next(), taken.next());
+        if let Some(buffer) = restored_arena {
+            *arena = buffer;
+        }
+        if let Some(buffer) = restored_weights {
+            *weights = buffer;
+        }
+        let seconds = outcome?;
+        let produced = produced.ok_or_else(|| invalid("the outputs buffer was lost"))?;
+        for (port, destination) in outputs.iter_mut().enumerate() {
+            let value = program.outputs[port];
+            let need = usize::try_from(
+                program
+                    .bytes_with(value, job.symbols)
+                    .ok_or_else(|| invalid("an output size"))?,
+            )
+            .map_err(|_| invalid("an output size"))?;
+            let at = output_offsets[port];
+            destination[..need].copy_from_slice(&produced.as_bytes()[at..at + need]);
+        }
+        Ok(seconds)
+    }
+
+    /// The dispatches of node `node`: one, except a Concat's, which writes each operand into its
+    /// place in the result.
+    fn node_steps<'e>(
+        &'e self,
+        job: &GraphJob<'_>,
+        homes: &Homes<'_>,
+        node: usize,
+        reads: &[u32],
+        write: u32,
+        geometry: &mut Vec<u32>,
+    ) -> Result<Vec<Step<'e>>, MetalError> {
+        let program = job.program;
+        let dims = |value: u32| -> Result<Vec<u64>, MetalError> {
+            program
+                .dims_with(value, job.symbols)
+                .ok_or_else(|| invalid("a dimension that cannot be evaluated"))
+        };
+        let op = &program
+            .nodes
+            .get(node)
+            .ok_or_else(|| invalid("a node the program lacks"))?
+            .op;
+        match op {
+            GraphOp::Concat { axis } => {
+                let out_dims = dims(write)?;
+                let rank = out_dims.len();
+                let axis = normalized_axis(*axis, rank)?;
+                let out_strides = row_major_strides(&out_dims);
+                let mut at = 0_u64;
+                let mut steps = Vec::with_capacity(reads.len());
+                for operand in reads {
+                    let operand_dims = dims(*operand)?;
+                    let total = u32::try_from(product(&operand_dims))
+                        .map_err(|_| invalid("a Concat operand past 2^32 elements"))?;
+                    let mut words = [0_u32; WORDS];
+                    set_home(&mut words, 0, homes.of(write)?);
+                    set_home(&mut words, 2, homes.of(*operand)?);
+                    let zeros = vec![0_u64; rank];
+                    fill_map(
+                        &mut words,
+                        &operand_dims,
+                        geometry,
+                        &row_major_strides(&operand_dims),
+                        &zeros,
+                        0,
+                        total,
+                    )?;
+                    for (k, extent) in operand_dims.iter().enumerate() {
+                        words[33 + k] = geometry.len() as u32;
+                        for i in 0..*extent {
+                            geometry.push(word(i * out_strides[k])?);
+                        }
+                    }
+                    words[42] = 1;
+                    words[43] = word(at * out_strides[axis])?;
+                    at += operand_dims[axis];
+                    steps.push(Step {
+                        pipeline: &self.map,
+                        words,
+                        threads: total as usize,
+                    });
+                }
+                Ok(steps)
+            }
+            GraphOp::Slice {
+                starts,
+                ends: _,
+                axes,
+                steps: step_list,
+            } => {
+                let x = *reads
+                    .first()
+                    .ok_or_else(|| invalid("an operand is missing"))?;
+                let x_dims = dims(x)?;
+                let out_dims = dims(write)?;
+                let strides = row_major_strides(&x_dims);
+                let rank = x_dims.len();
+                // Per axis, the first source index and the step; an unlisted axis is whole.
+                let mut first = vec![0_i64; rank];
+                let mut step = vec![1_i64; rank];
+                for (k, axis) in axes.iter().enumerate() {
+                    let axis = normalized_axis(*axis, rank)?;
+                    let dim = x_dims[axis] as i64;
+                    let by = *step_list.get(k).ok_or_else(|| invalid("a Slice step"))?;
+                    let start = *starts.get(k).ok_or_else(|| invalid("a Slice start"))?;
+                    let start = if start < 0 { start + dim } else { start };
+                    first[axis] = if by > 0 {
+                        start.clamp(0, dim)
+                    } else {
+                        start.clamp(0, dim - 1)
+                    };
+                    step[axis] = by;
+                }
+                let total = u32::try_from(product(&out_dims))
+                    .map_err(|_| invalid("a result past 2^32 elements"))?;
+                let mut words = [0_u32; WORDS];
+                set_home(&mut words, 0, homes.of(write)?);
+                set_home(&mut words, 2, homes.of(x)?);
+                if out_dims.len() > MAP_RANK {
+                    return Err(invalid("a rank past the bound"));
+                }
+                words[6] = out_dims.len() as u32;
+                words[7] = total;
+                words[8] = 0;
+                let zero_at = geometry.len() as u32;
+                geometry.extend(std::iter::repeat_n(
+                    0_u32,
+                    out_dims.iter().copied().max().unwrap_or(1) as usize,
+                ));
+                for (axis, extent) in out_dims.iter().enumerate() {
+                    words[9 + axis] = word(*extent)?;
+                    words[17 + axis] = geometry.len() as u32;
+                    for i in 0..*extent as i64 {
+                        let index = first[axis] + i * step[axis];
+                        let index = u64::try_from(index).map_err(|_| invalid("a Slice index"))?;
+                        geometry.push(word(index * strides[axis])?);
+                    }
+                    words[25 + axis] = zero_at;
+                }
+                Ok(vec![Step {
+                    pipeline: &self.map,
+                    words,
+                    threads: total as usize,
+                }])
+            }
+            GraphOp::Tile { .. } | GraphOp::Pad { edge: true, .. } => {
+                let x = *reads
+                    .first()
+                    .ok_or_else(|| invalid("an operand is missing"))?;
+                let x_dims = dims(x)?;
+                let out_dims = dims(write)?;
+                let strides = row_major_strides(&x_dims);
+                let tables: Vec<Vec<u64>> = out_dims
+                    .iter()
+                    .enumerate()
+                    .map(|(axis, extent)| {
+                        let own = x_dims[axis].max(1);
+                        (0..*extent)
+                            .map(|i| {
+                                let source = match op {
+                                    GraphOp::Pad { pads, .. } => {
+                                        let shift = pads.get(axis).copied().unwrap_or(0);
+                                        match i.wrapping_sub(shift) {
+                                            relative if relative < own => relative,
+                                            _ if i < shift => 0,
+                                            _ => own - 1,
+                                        }
+                                    }
+                                    _ => i % own,
+                                };
+                                source * strides[axis]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let total = u32::try_from(product(&out_dims))
+                    .map_err(|_| invalid("a result past 2^32 elements"))?;
+                let mut words = [0_u32; WORDS];
+                set_home(&mut words, 0, homes.of(write)?);
+                set_home(&mut words, 2, homes.of(x)?);
+                fill_tables(&mut words, &out_dims, geometry, &tables, total)?;
+                Ok(vec![Step {
+                    pipeline: &self.map,
+                    words,
+                    threads: total as usize,
+                }])
+            }
+            GraphOp::Pad {
+                pads,
+                edge: false,
+                value,
+            } => {
+                let x = *reads
+                    .first()
+                    .ok_or_else(|| invalid("an operand is missing"))?;
+                let x_dims = dims(x)?;
+                let out_dims = dims(write)?;
+                let rank = out_dims.len();
+                let out_strides = row_major_strides(&out_dims);
+                let out_total = u32::try_from(product(&out_dims))
+                    .map_err(|_| invalid("a result past 2^32 elements"))?;
+                let total = u32::try_from(product(&x_dims))
+                    .map_err(|_| invalid("an operand past 2^32 elements"))?;
+                // the constant everywhere, then the operand over its window
+                let mut fill = [0_u32; WORDS];
+                set_home(&mut fill, 0, homes.of(write)?);
+                set_home(&mut fill, 2, homes.of(write)?);
+                fill[4] = out_total;
+                fill[5] = 14;
+                fill[6] = *value;
+                let mut words = [0_u32; WORDS];
+                set_home(&mut words, 0, homes.of(write)?);
+                set_home(&mut words, 2, homes.of(x)?);
+                fill_map(
+                    &mut words,
+                    &x_dims,
+                    geometry,
+                    &row_major_strides(&x_dims),
+                    &vec![0_u64; rank],
+                    0,
+                    total,
+                )?;
+                let mut base = 0_u64;
+                for (k, extent) in x_dims.iter().enumerate() {
+                    words[33 + k] = geometry.len() as u32;
+                    for i in 0..*extent {
+                        geometry.push(word(i * out_strides[k])?);
+                    }
+                    base += pads.get(k).copied().unwrap_or(0) * out_strides[k];
+                }
+                words[42] = 1;
+                words[43] = word(base)?;
+                Ok(vec![
+                    Step {
+                        pipeline: &self.unary,
+                        words: fill,
+                        threads: out_total as usize,
+                    },
+                    Step {
+                        pipeline: &self.map,
+                        words,
+                        threads: total as usize,
+                    },
+                ])
+            }
+            _ => self
+                .node_step(job, homes, node, reads, write, geometry)
+                .map(|step| vec![step]),
+        }
+    }
+
+    /// The dispatch of node `node`, whose operands are `reads` and whose result is `write`.
+    fn node_step<'e>(
+        &'e self,
+        job: &GraphJob<'_>,
+        homes: &Homes<'_>,
+        node: usize,
+        reads: &[u32],
+        write: u32,
+        geometry: &mut Vec<u32>,
+    ) -> Result<Step<'e>, MetalError> {
+        let program = job.program;
+        let dims = |value: u32| -> Result<Vec<u64>, MetalError> {
+            program
+                .dims_with(value, job.symbols)
+                .ok_or_else(|| invalid("a dimension that cannot be evaluated"))
+        };
+        let op = &program
+            .nodes
+            .get(node)
+            .ok_or_else(|| invalid("a node the program lacks"))?
+            .op;
+        let out_dims = dims(write)?;
+        let total = u32::try_from(product(&out_dims))
+            .map_err(|_| invalid("a result past 2^32 elements"))?;
+        let mut words = [0_u32; WORDS];
+        set_home(&mut words, 0, homes.of(write)?);
+        let read = |index: usize| -> Result<u32, MetalError> {
+            reads
+                .get(index)
+                .copied()
+                .ok_or_else(|| invalid("an operand is missing"))
+        };
+        match op {
+            GraphOp::Conv {
+                group,
+                kernel,
+                pads,
+                strides,
+                dilations,
+            } => {
+                let (x, w) = (read(0)?, read(1)?);
+                let (x_dims, w_dims) = (dims(x)?, dims(w)?);
+                let ([n, c, h, wd], [m, cg, kh, kw], [_, _, ho, wo]) =
+                    (four(&x_dims)?, four(&w_dims)?, four(&out_dims)?);
+                set_home(&mut words, 2, homes.of(x)?);
+                set_home(&mut words, 4, homes.of(w)?);
+                if let Some(bias) = reads.get(2) {
+                    set_home(&mut words, 6, homes.of(*bias)?);
+                    words[8] = 1;
+                }
+                let group_outputs = m / (*group).max(1);
+                for (slot, value) in [
+                    (9, n),
+                    (10, c),
+                    (11, h),
+                    (12, wd),
+                    (13, m),
+                    (14, cg),
+                    (15, kh),
+                    (16, kw),
+                    (17, ho),
+                    (18, wo),
+                    (19, strides[0]),
+                    (20, strides[1]),
+                    (21, pads[0]),
+                    (22, pads[1]),
+                    (23, dilations[0]),
+                    (24, dilations[1]),
+                    (25, group_outputs),
+                ] {
+                    words[slot] = word(value)?;
+                }
+                words[26] = total;
+                let _ = kernel;
+                self.conv_step(words)
+            }
+            GraphOp::MaxPool {
+                kernel,
+                pads,
+                strides,
+            } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let ([n, c, h, wd], [_, _, ho, wo]) = (four(&x_dims)?, four(&out_dims)?);
+                set_home(&mut words, 2, homes.of(x)?);
+                for (slot, value) in [
+                    (4, n * c),
+                    (5, h),
+                    (6, wd),
+                    (7, ho),
+                    (8, wo),
+                    (9, kernel[0]),
+                    (10, kernel[1]),
+                    (11, strides[0]),
+                    (12, strides[1]),
+                    (13, pads[0]),
+                    (14, pads[1]),
+                ] {
+                    words[slot] = word(value)?;
+                }
+                words[15] = total;
+                Ok(Step {
+                    pipeline: &self.maxpool,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Relu
+            | GraphOp::Sigmoid
+            | GraphOp::Identity
+            | GraphOp::Reshape
+            | GraphOp::Squeeze { .. }
+            | GraphOp::Unsqueeze { .. }
+            | GraphOp::Sqrt
+            | GraphOp::Pow
+            | GraphOp::Erf
+            | GraphOp::Tanh
+            | GraphOp::Sin
+            | GraphOp::Cos
+            | GraphOp::Exp
+            | GraphOp::Reciprocal
+            | GraphOp::Softplus
+            | GraphOp::Clip { .. } => {
+                let x = read(0)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                words[4] = total;
+                words[5] = match op {
+                    GraphOp::Relu => 1,
+                    GraphOp::Sigmoid => 2,
+                    GraphOp::Sqrt => 4,
+                    GraphOp::Pow => 5,
+                    GraphOp::Erf => 6,
+                    GraphOp::Tanh => 7,
+                    GraphOp::Sin => 8,
+                    GraphOp::Cos => 9,
+                    GraphOp::Exp => 10,
+                    GraphOp::Reciprocal => 11,
+                    GraphOp::Softplus => 12,
+                    GraphOp::Clip { .. } => 13,
+                    _ => 0,
+                };
+                if let GraphOp::Clip { lo, hi } = op {
+                    words[6] = lo.unwrap_or(0);
+                    words[7] = hi.unwrap_or(0);
+                    words[8] = u32::from(lo.is_some()) | (u32::from(hi.is_some()) << 1);
+                }
+                Ok(Step {
+                    pipeline: &self.unary,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Add
+            | GraphOp::Mul
+            | GraphOp::Sub
+            | GraphOp::Div
+            | GraphOp::PRelu
+            | GraphOp::Equal => {
+                let (a, b) = (read(0)?, read(1)?);
+                let (a_dims, b_dims) = (dims(a)?, dims(b)?);
+                set_home(&mut words, 2, homes.of(a)?);
+                set_home(&mut words, 4, homes.of(b)?);
+                let a_maps = steps_of(&a_dims, &out_dims)?;
+                let b_maps = steps_of(&b_dims, &out_dims)?;
+                fill_map_merged(
+                    &mut words,
+                    &out_dims,
+                    &a_maps,
+                    &b_maps,
+                    match op {
+                        GraphOp::Sub => 2,
+                        GraphOp::Mul => 3,
+                        GraphOp::Div => 4,
+                        GraphOp::PRelu => 5,
+                        GraphOp::Equal => 6,
+                        _ => 1,
+                    },
+                    total,
+                )?;
+                Ok(Step {
+                    pipeline: &self.map,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Transpose { perm } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let strides = row_major_strides(&x_dims);
+                let a_maps: Vec<u64> = perm
+                    .iter()
+                    .map(|axis| {
+                        strides
+                            .get(*axis)
+                            .copied()
+                            .ok_or_else(|| invalid("a permutation past the rank"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                set_home(&mut words, 2, homes.of(x)?);
+                let b_maps = vec![0_u64; out_dims.len()];
+                fill_map_merged(&mut words, &out_dims, &a_maps, &b_maps, 0, total)?;
+                Ok(Step {
+                    pipeline: &self.map,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Resize { scales } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                let strides = row_major_strides(&x_dims);
+                if out_dims.len() > MAP_RANK || scales.len() != x_dims.len() {
+                    return Err(invalid("a Resize past the rank bound"));
+                }
+                let mut starts_a = [0_u32; MAP_RANK];
+                let mut starts_b = [0_u32; MAP_RANK];
+                let zero_len = out_dims.iter().copied().max().unwrap_or(1) as usize;
+                let zero_at = geometry.len() as u32;
+                geometry.extend(std::iter::repeat_n(0_u32, zero_len));
+                for axis in 0..out_dims.len() {
+                    let scale = f64::from(f32::from_bits(scales[axis]));
+                    let last = x_dims[axis] - 1;
+                    starts_a[axis] = geometry.len() as u32;
+                    for i in 0..out_dims[axis] {
+                        let source = (i as f64 / scale).floor();
+                        let index = if source >= last as f64 {
+                            last
+                        } else {
+                            source as u64
+                        };
+                        geometry.push(word(index * strides[axis])?);
+                    }
+                    starts_b[axis] = zero_at;
+                }
+                words[6] = out_dims.len() as u32;
+                words[7] = total;
+                words[8] = 0;
+                for axis in 0..out_dims.len() {
+                    words[9 + axis] = word(out_dims[axis])?;
+                    words[17 + axis] = starts_a[axis];
+                    words[25 + axis] = starts_b[axis];
+                }
+                Ok(Step {
+                    pipeline: &self.map,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Expand { .. } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                fill_map_merged(
+                    &mut words,
+                    &out_dims,
+                    &steps_of(&x_dims, &out_dims)?,
+                    &vec![0_u64; out_dims.len()],
+                    0,
+                    total,
+                )?;
+                Ok(Step {
+                    pipeline: &self.map,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Fill { value, .. } => {
+                set_home(&mut words, 2, homes.of(write)?);
+                words[4] = total;
+                words[5] = 14;
+                words[6] = *value;
+                Ok(Step {
+                    pipeline: &self.unary,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::ConstantList { values, .. } => {
+                if values.len() as u64 != u64::from(total) {
+                    return Err(invalid("a constant list that does not fill its result"));
+                }
+                set_home(&mut words, 2, homes.of(write)?);
+                words[4] = total;
+                words[5] = 15;
+                words[6] = geometry.len() as u32;
+                geometry.extend_from_slice(values);
+                Ok(Step {
+                    pipeline: &self.unary,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Embedding => {
+                let (table, ids) = (read(0)?, read(1)?);
+                let table_dims = dims(table)?;
+                set_home(&mut words, 2, homes.of(table)?);
+                set_home(&mut words, 4, homes.of(ids)?);
+                words[6] = word(
+                    *table_dims
+                        .first()
+                        .ok_or_else(|| invalid("a scalar table"))?,
+                )?;
+                words[7] = word(product(&table_dims[1..]))?;
+                words[8] = total;
+                Ok(Step {
+                    pipeline: &self.embedding,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::LayerNorm { epsilon } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let extent = *x_dims
+                    .last()
+                    .ok_or_else(|| invalid("a normalization of a scalar"))?;
+                set_home(&mut words, 2, homes.of(x)?);
+                set_home(&mut words, 4, homes.of(read(1)?)?);
+                if let Ok(bias) = read(2) {
+                    set_home(&mut words, 6, homes.of(bias)?);
+                    words[8] = 1;
+                } else {
+                    set_home(&mut words, 6, homes.of(x)?);
+                }
+                words[9] = *epsilon;
+                let rows = product(&x_dims) / extent.max(1);
+                words[10] = word(rows)?;
+                words[11] = word(extent)?;
+                if extent <= 1024 {
+                    return Ok(Step {
+                        pipeline: &self.layernorm_row,
+                        words,
+                        threads: (rows as usize) * 32,
+                    });
+                }
+                Ok(Step {
+                    pipeline: &self.layernorm,
+                    words,
+                    threads: rows as usize,
+                })
+            }
+            GraphOp::ReduceMean | GraphOp::ReduceSum | GraphOp::Softmax => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let extent = *x_dims
+                    .last()
+                    .ok_or_else(|| invalid("a reduction of a scalar"))?;
+                set_home(&mut words, 2, homes.of(x)?);
+                let rows = product(&x_dims) / extent.max(1);
+                words[4] = word(rows)?;
+                words[5] = word(extent)?;
+                words[6] = u32::from(matches!(op, GraphOp::ReduceSum));
+                Ok(Step {
+                    pipeline: if matches!(op, GraphOp::Softmax) {
+                        &self.softmax
+                    } else {
+                        &self.reduce_mean
+                    },
+                    words,
+                    threads: if matches!(op, GraphOp::Softmax) {
+                        (rows as usize) * 32
+                    } else {
+                        rows as usize
+                    },
+                })
+            }
+            GraphOp::ArgMax | GraphOp::ReduceMax => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let extent = *x_dims.last().ok_or_else(|| invalid("a pick of a scalar"))?;
+                set_home(&mut words, 2, homes.of(x)?);
+                let rows = product(&x_dims) / extent.max(1);
+                words[4] = word(rows)?;
+                words[5] = word(extent)?;
+                words[6] = u32::from(matches!(op, GraphOp::ArgMax));
+                Ok(Step {
+                    pipeline: &self.pick_row,
+                    words,
+                    threads: (rows as usize) * GROUP_THREADS,
+                })
+            }
+            GraphOp::MatMul => {
+                let (a, b) = (read(0)?, read(1)?);
+                let (a_dims, b_dims) = (dims(a)?, dims(b)?);
+                set_home(&mut words, 2, homes.of(a)?);
+                set_home(&mut words, 4, homes.of(b)?);
+                let rank = out_dims.len();
+                if rank < 2 || a_dims.len() < 2 || b_dims.len() < 2 {
+                    return Err(invalid("a MatMul of rank below two"));
+                }
+                let (m, n) = (out_dims[rank - 2], out_dims[rank - 1]);
+                let k = a_dims[a_dims.len() - 1];
+                let batch_rank = rank - 2;
+                let batches: u64 = out_dims[..batch_rank].iter().product();
+                let offsets = |d: &[u64]| -> Vec<u32> {
+                    let strides = row_major_strides(d);
+                    let own = d.len() - 2;
+                    let mut coord = vec![0_u64; batch_rank];
+                    let mut table = Vec::with_capacity(batches as usize);
+                    for _ in 0..batches {
+                        let mut offset = 0_u64;
+                        for axis in 0..own {
+                            if d[axis] != 1 {
+                                offset += coord[batch_rank - own + axis] * strides[axis];
+                            }
+                        }
+                        table.push(offset as u32);
+                        for axis in (0..batch_rank).rev() {
+                            coord[axis] += 1;
+                            if coord[axis] < out_dims[axis] {
+                                break;
+                            }
+                            coord[axis] = 0;
+                        }
+                    }
+                    table
+                };
+                words[6] = word(m)?;
+                words[7] = word(n)?;
+                words[8] = word(k)?;
+                words[9] = geometry.len() as u32;
+                geometry.extend(offsets(&a_dims));
+                words[10] = geometry.len() as u32;
+                geometry.extend(offsets(&b_dims));
+                words[11] = total;
+                // Past a few thousand outputs the operands are staged in tiles (the same sum, in
+                // the same order, per output).
+                if total >= 4096 {
+                    let tiles_n = n.div_ceil(64);
+                    let tiles_m = m.div_ceil(32);
+                    words[12] = word(tiles_n)?;
+                    words[13] = word(tiles_m)?;
+                    return Ok(Step {
+                        pipeline: &self.matmul_tile,
+                        words,
+                        threads: usize::try_from(batches * tiles_n * tiles_m)
+                            .map_err(|_| invalid("a tile count"))?
+                            * GROUP_THREADS,
+                    });
+                }
+                Ok(Step {
+                    pipeline: &self.matmul,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::AveragePool { kernel, strides } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let [_, _, h, wd] = four(&x_dims)?;
+                let [_, _, ho, wo] = four(&out_dims)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                words[4] = word(h)?;
+                words[5] = word(wd)?;
+                words[6] = word(ho)?;
+                words[7] = word(wo)?;
+                words[8] = word(kernel[0])?;
+                words[9] = word(kernel[1])?;
+                words[10] = word(strides[0])?;
+                words[11] = word(strides[1])?;
+                words[12] = total;
+                Ok(Step {
+                    pipeline: &self.avgpool,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Cast { from, to } => {
+                let x = read(0)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                words[4] = total;
+                words[5] = match (*from, *to) {
+                    (66, 100) => 0,
+                    (100, 66) => 1,
+                    (100, 100) => 2, // a bool cast to bool: the bytes
+                    _ => {
+                        return Err(invalid(
+                            "a Cast between types the Metal programs do not hold",
+                        ));
+                    }
+                };
+                Ok(Step {
+                    pipeline: &self.cast,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::Where => {
+                let (c, x, y) = (read(0)?, read(1)?, read(2)?);
+                for (value, at) in [(c, 2), (x, 4), (y, 6)] {
+                    set_home(&mut words, at, homes.of(value)?);
+                }
+                if out_dims.len() > MAP_RANK {
+                    return Err(invalid("a rank past the bound"));
+                }
+                words[8] = out_dims.len() as u32;
+                words[9] = total;
+                for (axis, extent) in out_dims.iter().enumerate() {
+                    words[10 + axis] = word(*extent)?;
+                }
+                for (value, base) in [(c, 18), (x, 26), (y, 34)] {
+                    let steps = steps_of(&dims(value)?, &out_dims)?;
+                    for (axis, extent) in out_dims.iter().enumerate() {
+                        words[base + axis] = geometry.len() as u32;
+                        for i in 0..*extent {
+                            geometry.push(word(i * steps[axis])?);
+                        }
+                    }
+                }
+                Ok(Step {
+                    pipeline: &self.where_,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::HardSigmoid { alpha, beta } => {
+                let x = read(0)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                words[4] = total;
+                words[5] = 3;
+                words[6] = *alpha;
+                words[7] = *beta;
+                Ok(Step {
+                    pipeline: &self.unary,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::BatchNormalization { epsilon } => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                for (k, at) in [(1, 4), (2, 6), (3, 8), (4, 10)] {
+                    set_home(&mut words, at, homes.of(read(k)?)?);
+                }
+                words[12] = *epsilon;
+                words[13] = word(
+                    *x_dims
+                        .get(1)
+                        .ok_or_else(|| invalid("a BatchNormalization of rank one"))?,
+                )?;
+                words[14] = word(x_dims.iter().skip(2).product::<u64>())?;
+                words[15] = total;
+                Ok(Step {
+                    pipeline: &self.batchnorm,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            GraphOp::GlobalAveragePool => {
+                let x = read(0)?;
+                let x_dims = dims(x)?;
+                let [n, c, h, wd] = four(&x_dims)?;
+                set_home(&mut words, 2, homes.of(x)?);
+                words[4] = word(n * c)?;
+                words[5] = word(h * wd)?;
+                Ok(Step {
+                    pipeline: &self.gap,
+                    words,
+                    // a SIMD group (32 lanes) a plane
+                    threads: (n * c) as usize * 32,
+                })
+            }
+            GraphOp::ConvTranspose { kernel } => {
+                let (x, w) = (read(0)?, read(1)?);
+                let (x_dims, w_dims) = (dims(x)?, dims(w)?);
+                let ([_, c, h, wd], [_, m, _, _], [_, _, ho, wo]) =
+                    (four(&x_dims)?, four(&w_dims)?, four(&out_dims)?);
+                set_home(&mut words, 2, homes.of(x)?);
+                set_home(&mut words, 4, homes.of(w)?);
+                if let Some(bias) = reads.get(2) {
+                    set_home(&mut words, 6, homes.of(*bias)?);
+                    words[8] = 1;
+                }
+                words[9] = word(c)?;
+                words[10] = word(h)?;
+                words[11] = word(wd)?;
+                words[12] = word(m)?;
+                words[13] = word(kernel[0].max(1))?;
+                words[14] = word(kernel[1].max(1))?;
+                words[15] = word(ho)?;
+                words[16] = word(wo)?;
+                words[17] = total;
+                Ok(Step {
+                    pipeline: &self.convt,
+                    words,
+                    threads: total as usize,
+                })
+            }
+            _ => Err(invalid("an operation the Metal graph programs do not run")),
+        }
+    }
+}
+
+/// Where the values of one run live.
+struct Homes<'a> {
+    fused: &'a FusedProgram,
+    inputs: &'a [usize],
+    outputs: &'a [usize],
+    weights: &'a [u64],
+}
+
+impl Homes<'_> {
+    fn of(&self, value: u32) -> Result<Home, MetalError> {
+        let location = self
+            .fused
+            .arena
+            .locations
+            .get(value as usize)
+            .copied()
+            .ok_or_else(|| invalid("a value with no location"))?;
+        let (space, offset) = match location {
+            ValueLocation::Input(port) => (
+                3,
+                *self
+                    .inputs
+                    .get(port)
+                    .ok_or_else(|| invalid("an input port"))? as u64,
+            ),
+            ValueLocation::Weight(index) => (
+                2,
+                *self.weights.get(index).ok_or_else(|| invalid("a weight"))?,
+            ),
+            ValueLocation::Output(port) => (
+                1,
+                *self
+                    .outputs
+                    .get(port)
+                    .ok_or_else(|| invalid("an output port"))? as u64,
+            ),
+            ValueLocation::Arena(offset) => (0, offset),
+            ValueLocation::Unused | ValueLocation::Absorbed => {
+                return Err(invalid("a value no dispatch writes"));
+            }
+        };
+        Ok(Home {
+            space,
+            offset: u32::try_from(offset).map_err(|_| invalid("an offset past 4 GiB"))?,
+        })
+    }
+}
+
+fn set_home(words: &mut [u32; WORDS], at: usize, home: Home) {
+    words[at] = home.space;
+    words[at + 1] = home.offset;
+}
+
+fn word(value: u64) -> Result<u32, MetalError> {
+    u32::try_from(value).map_err(|_| invalid("a figure past 32 bits"))
+}
+
+fn normalized_axis(axis: i64, rank: usize) -> Result<usize, MetalError> {
+    let rank = rank as i64;
+    let axis = if axis < 0 { axis + rank } else { axis };
+    usize::try_from(axis)
+        .ok()
+        .filter(|a| (*a as i64) < rank)
+        .ok_or_else(|| invalid("an axis past the rank"))
+}
+
+fn product(dims: &[u64]) -> u64 {
+    dims.iter().product()
+}
+
+fn four(dims: &[u64]) -> Result<[u64; 4], MetalError> {
+    <[u64; 4]>::try_from(dims).map_err(|_| invalid("a tensor that is not rank four"))
+}
+
+fn element_count(job: &GraphJob<'_>, value: u32) -> Result<u32, MetalError> {
+    let dims = job
+        .program
+        .dims_with(value, job.symbols)
+        .ok_or_else(|| invalid("a dimension that cannot be evaluated"))?;
+    word(product(&dims))
+}
+
+/// A step's parameter words as the bytes the kernel reads.
+pub(crate) fn step_block(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// One step's dispatch over the five slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry.
+pub(crate) fn step_dispatch<'c, 's>(
+    set: crate::device::BatchSet<'c, 's>,
+    pipeline: &'c MetalPipeline,
+    block: Vec<u8>,
+    groups: usize,
+) -> Result<MetalDispatch<'c>, MetalError> {
+    let ([weights, inputs, geometry], [arena, outputs]) = set.slots([2, 3, 4], [0, 1])?;
+    Ok(MetalDispatch::checked(
+        pipeline,
+        vec![
+            MetalBinding::Write(arena),
+            MetalBinding::Write(outputs),
+            MetalBinding::Read(weights),
+            MetalBinding::Read(inputs),
+            MetalBinding::Read(geometry),
+            MetalBinding::Inline(block),
+        ],
+        [groups, 1, 1],
+        [GROUP_THREADS, 1, 1],
+    ))
+}
+
+fn row_major_strides(dims: &[u64]) -> Vec<u64> {
+    let mut strides = vec![1_u64; dims.len()];
+    for axis in (0..dims.len().saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * dims[axis + 1];
+    }
+    strides
+}
+
+/// The element steps of an operand of `dims` read at every position of `out_dims`: its row-major
+/// stride on an axis it spans, zero on an axis it broadcasts.
+fn steps_of(dims: &[u64], out_dims: &[u64]) -> Result<Vec<u64>, MetalError> {
+    let lead = out_dims
+        .len()
+        .checked_sub(dims.len())
+        .ok_or_else(|| invalid("an operand of higher rank than the result"))?;
+    let strides = row_major_strides(dims);
+    Ok((0..out_dims.len())
+        .map(|axis| {
+            axis.checked_sub(lead)
+                .map_or(0, |own| if dims[own] == 1 { 0 } else { strides[own] })
+        })
+        .collect())
+}
+
+/// [`fill_map`] over the fewest axes: an axis of extent one is dropped, and two neighbouring axes
+/// are one when both operands step over the inner one's extent in the outer (the elements of
+/// the merged axis are read at `i * inner step`), so a broadcast over a contiguous run is one axis and
+/// the kernel walks fewer axes and reads fewer table entries a thread.
+fn fill_map_merged(
+    words: &mut [u32; WORDS],
+    out_dims: &[u64],
+    a_steps: &[u64],
+    b_steps: &[u64],
+    op: u32,
+    total: u32,
+) -> Result<(), MetalError> {
+    let mut merged: Vec<(u64, u64, u64)> = Vec::with_capacity(out_dims.len());
+    for ((extent, a), b) in out_dims.iter().zip(a_steps).zip(b_steps) {
+        if *extent == 1 {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((outer, outer_a, outer_b)) if *outer_a == a * extent && *outer_b == b * extent => {
+                *outer *= extent;
+                *outer_a = *a;
+                *outer_b = *b;
+            }
+            _ => merged.push((*extent, *a, *b)),
+        }
+    }
+    if merged.is_empty() {
+        merged.push((1, 0, 0));
+    }
+    if merged.len() > MAP_RANK {
+        return Err(invalid("a rank past the bound"));
+    }
+    // The maps are strides here (word 44), so the table of a long merged axis is never built.
+    words[6] = merged.len() as u32;
+    words[7] = total;
+    words[8] = op;
+    words[44] = 1;
+    for (axis, (extent, a, b)) in merged.iter().enumerate() {
+        words[9 + axis] = word(*extent)?;
+        words[17 + axis] = word(*a)?;
+        words[25 + axis] = word(*b)?;
+    }
+    Ok(())
+}
+
+/// Writes the extents and the two operands' per-axis maps (`i * step`) of a map-read node.
+fn fill_map(
+    words: &mut [u32; WORDS],
+    out_dims: &[u64],
+    geometry: &mut Vec<u32>,
+    a_steps: &[u64],
+    b_steps: &[u64],
+    op: u32,
+    total: u32,
+) -> Result<(), MetalError> {
+    if out_dims.len() > MAP_RANK {
+        return Err(invalid("a rank past the bound"));
+    }
+    words[6] = out_dims.len() as u32;
+    words[7] = total;
+    words[8] = op;
+    for (axis, extent) in out_dims.iter().enumerate() {
+        words[9 + axis] = word(*extent)?;
+        for (base, steps) in [(17, a_steps), (25, b_steps)] {
+            words[base + axis] = geometry.len() as u32;
+            for i in 0..*extent {
+                geometry.push(word(i * steps[axis])?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the extents and, for the first operand, per-axis source offset tables (the node's own, not `i * step`) of a map-read copy.
+fn fill_tables(
+    words: &mut [u32; WORDS],
+    out_dims: &[u64],
+    geometry: &mut Vec<u32>,
+    tables: &[Vec<u64>],
+    total: u32,
+) -> Result<(), MetalError> {
+    if out_dims.len() > MAP_RANK {
+        return Err(invalid("a rank past the bound"));
+    }
+    words[6] = out_dims.len() as u32;
+    words[7] = total;
+    words[8] = 0;
+    let zero_at = geometry.len() as u32;
+    geometry.extend(std::iter::repeat_n(
+        0_u32,
+        out_dims.iter().copied().max().unwrap_or(1) as usize,
+    ));
+    for (axis, extent) in out_dims.iter().enumerate() {
+        words[9 + axis] = word(*extent)?;
+        words[17 + axis] = geometry.len() as u32;
+        for offset in &tables[axis] {
+            geometry.push(word(*offset)?);
+        }
+        words[25 + axis] = zero_at;
+    }
+    Ok(())
+}

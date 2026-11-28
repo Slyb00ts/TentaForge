@@ -1,0 +1,713 @@
+// =============================================================================
+// File: routed.rs
+// Description: The routed-experts layer of the mixed engine (schedule class 4, ADR-0066, OLMoE):
+//              the routed block's buffers and dispatches (router, sort, gather, gate and up expert
+//              products, SiLU, down expert products, combine into the residual), and the decode and
+//              verify-row attention planned over per-row records.
+// Example: plan.extend(routed_block(&layer, planes, &buffers, addresses, count));
+// =============================================================================
+
+//! **What a routed layer runs in place of a dense feed-forward** (the AMD design note §4, slices S6
+//! and S7): the normalized rows (`f32`, the engine's `normed` buffer) go through `MoeRoute` (64
+//! logits, the top 8 and their weights, a row's own arithmetic), `MoeGroup` (a stable counting sort
+//! of the pass's `(row, slot)` pairs by expert into tiles of sixteen sorted rows), `MoeGatherHalf`
+//! (each sorted row's half-precision input), the gate and up expert products and `SiluHalf` over the
+//! sorted rows, the down expert products, and `MoeCombine`, which adds each row's eight weighted
+//! outputs in ascending expert order to its residual in place.
+//!
+//! **A row's bits are its own in any batch** (design note §4.2): the route reads the row alone, an
+//! expert product's output column depends on its own operand column only (S6's tests), the combine
+//! adds the row's own slots in a fixed order, and the grid is a function of the sub-pass's width.
+//! A pass wider than the buffers runs the block in sub-passes of [`routed_rows`] rows, each over its
+//! own rows; by the same rules a row's bits do not depend on the sub-pass it lands in.
+//!
+//! **The decode and verify-row attention** are the S5 programs `AttentionDecodeMha128` and
+//! `AttentionDecodeRowsMha128`, planned by the dense engine's [`decode_attention_plan`] over a record
+//! a row (position, seat, block-table row), every row cut into the slices its own reach asks for.
+//! The query arrives normed and turned, and the cache already holds the step's rows (the engine's
+//! own append), so neither program rotates or appends.
+
+use std::io;
+
+use tenta_core_types::seat::BatchStream;
+use tenta_core_types::{ModelShape, MoeShape};
+
+use crate::kernels::chunk::{
+    ATTENTION_DECODE_SPLIT, AttentionRoad, AttentionSpread, DecodeAttentionAddresses, DenseHeads,
+    attention_slices, attention_split_scratch_bytes, decode_attention_plan,
+};
+use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::qwen::{
+    allocation_bytes, gemm_arguments, half_arguments, silu_half_arguments, sliced_workgroups,
+};
+use crate::kernels::resident::{Kind, Plane};
+use crate::memory::MemoryBuffer;
+use tenta_schedule::mixed::RoutedLayer;
+
+/// Sorted rows a tile of the expert products holds, and the rows of one product workgroup.
+const TILE_ROWS: usize = 16;
+const PRODUCT_ROWS: usize = 32;
+/// Rows of one workgroup of the `Q4_K` expert product: two waves of two row tiles
+/// (`kernel-forge`'s `gemm_q4::EXPERT_ROW_TILES`).
+const Q4_PRODUCT_ROWS: usize = 64;
+
+/// **The rows the routed block's buffers are cut for**: a prompt pass runs the block in sub-passes
+/// of [`crate::kernels::working::CHUNK_TOKENS`] rows (so a pass of 8,192 rows does not cut a
+/// gibibyte of expert outputs), a batched step carries one row a seat (at most [`super::BATCH_TILE`])
+/// and a verify pass at most [`super::VERIFY_PASS_ROWS`]; one set of buffers serves all three, so the
+/// largest. A function of the pass and the seats only, never of the routing (design note §5).
+#[must_use]
+pub(crate) fn routed_rows(pass: usize, seats: usize) -> usize {
+    pass.min(crate::kernels::working::CHUNK_TOKENS)
+        .max(seats.min(super::BATCH_TILE))
+        .max(super::VERIFY_PASS_ROWS)
+}
+
+/// **The vector table of a routed shape**: each layer's two RMS weights (`attn_norm`, `ffn_norm`),
+/// the whole-vector query and key norms (`query_heads · head_dim` and `kv_elements` values, not a
+/// head's, ADR-0066 §1) and the router's `expert_count · hidden` `f32` rows, then `output_norm`.
+#[must_use]
+pub(crate) fn routed_vector_elements(shape: &ModelShape, moe: &MoeShape) -> usize {
+    let layer = 2 * shape.hidden
+        + shape.query_heads * shape.head_dim
+        + shape.kv_elements
+        + moe.expert_count * shape.hidden;
+    shape.layers * layer + shape.hidden
+}
+
+/// **The tiles a sub-pass of `rows` rows can fill**: its pairs' whole tiles beside the last, partly
+/// filled tile of every expert they can reach. `top_k · rows` pairs reach at most
+/// `min(experts, top_k · rows)` experts, so a step of one row fills at most nine tiles, not the
+/// 72 every expert's last tile would ask for. A function of the rows alone; the expert products'
+/// grid is this many tiles (tile-major, `gemm_q4::workgroup_tile`), so no workgroup is launched
+/// for a tile no pass can fill, and which tiles exist moves no bit (a tile's rows are its own).
+#[must_use]
+pub(crate) const fn routed_filled_tiles(moe: &MoeShape, rows: usize) -> usize {
+    let pairs = moe.top_k * rows;
+    let last_tiles = if moe.expert_count < pairs {
+        moe.expert_count
+    } else {
+        pairs
+    };
+    pairs.div_ceil(TILE_ROWS) + last_tiles
+}
+
+/// **The sort's tile table of a sub-pass of `rows` rows**: [`routed_filled_tiles`] rounded up to a
+/// power of two, the length the sort lays the table out over (its fill loops write whole runs of
+/// the table). A function of the rows alone.
+#[must_use]
+pub(crate) const fn routed_tiles(moe: &MoeShape, rows: usize) -> usize {
+    routed_filled_tiles(moe, rows).next_power_of_two()
+}
+
+/// **The routed block's buffers for sub-passes of `rows` rows**, as `DispatchRunner::allocate_device`
+/// is asked for them and in the order the engine allocates them: the route (`2 · top_k` words a
+/// row), the tile table (a word a tile), every sorted row's pair (a word a sorted row), every pair's
+/// sorted row (a word a pair), the counts (a word an expert), the gathered half-precision inputs
+/// (`hidden` halves a sorted row), the gate and up outputs (`width` `f32` each a sorted row), the
+/// gated half-precision activations (`width` halves a sorted row) and the expert outputs before the
+/// combine (`hidden` `f32` a sorted row).
+#[must_use]
+pub(crate) fn routed_working_bytes(moe: &MoeShape, hidden: usize, rows: usize) -> [u64; 10] {
+    let (experts, k, width) = (moe.expert_count, moe.top_k, moe.expert_width);
+    let tiles = routed_tiles(moe, rows);
+    let sorted = tiles * TILE_ROWS;
+    [
+        rows * 2 * k * 4,
+        tiles * 4,
+        sorted * 4,
+        rows * k * 4,
+        experts * 4,
+        sorted * hidden * 2,
+        sorted * width * 4,
+        sorted * width * 4,
+        sorted * width * 2,
+        sorted * hidden * 4,
+    ]
+    .map(|bytes| allocation_bytes(bytes as u64))
+}
+
+/// The routed block's buffers, allocated in [`routed_working_bytes`]' order.
+pub(super) struct RoutedBuffers {
+    /// The sub-pass rows they are cut for.
+    rows: usize,
+    routes: MemoryBuffer,
+    tiles: MemoryBuffer,
+    slots: MemoryBuffer,
+    places: MemoryBuffer,
+    counts: MemoryBuffer,
+    gathered: MemoryBuffer,
+    gate: MemoryBuffer,
+    up: MemoryBuffer,
+    activated: MemoryBuffer,
+    experts: MemoryBuffer,
+}
+
+impl RoutedBuffers {
+    /// Allocates the buffers for sub-passes of `rows` rows.
+    pub(super) fn allocate(
+        runner: &crate::kernels::qwen::DispatchRunner,
+        moe: &MoeShape,
+        hidden: usize,
+        rows: usize,
+    ) -> io::Result<Self> {
+        let [
+            routes,
+            tiles,
+            slots,
+            places,
+            counts,
+            gathered,
+            gate,
+            up,
+            activated,
+            experts,
+        ] = routed_working_bytes(moe, hidden, rows);
+        Ok(Self {
+            rows,
+            routes: runner.allocate_device(routes)?,
+            tiles: runner.allocate_device(tiles)?,
+            slots: runner.allocate_device(slots)?,
+            places: runner.allocate_device(places)?,
+            counts: runner.allocate_device(counts)?,
+            gathered: runner.allocate_device(gathered)?,
+            gate: runner.allocate_device(gate)?,
+            up: runner.allocate_device(up)?,
+            activated: runner.allocate_device(activated)?,
+            experts: runner.allocate_device(experts)?,
+        })
+    }
+
+    /// Their addresses, which the plan is built from.
+    pub(super) fn addresses(&self) -> RoutedBufferAddresses {
+        RoutedBufferAddresses {
+            rows: self.rows,
+            routes: self.routes.va(),
+            tiles: self.tiles.va(),
+            slots: self.slots.va(),
+            places: self.places.va(),
+            counts: self.counts.va(),
+            gathered: self.gathered.va(),
+            gate: self.gate.va(),
+            up: self.up.va(),
+            activated: self.activated.va(),
+            experts: self.experts.va(),
+        }
+    }
+}
+
+/// The routed block's buffers as the card addresses them ([`RoutedBuffers::addresses`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoutedBufferAddresses {
+    rows: usize,
+    routes: u64,
+    tiles: u64,
+    slots: u64,
+    places: u64,
+    counts: u64,
+    gathered: u64,
+    gate: u64,
+    up: u64,
+    activated: u64,
+    experts: u64,
+}
+
+/// **Admits a routed layer the programs are written for**: the route's top-k a power of two (the
+/// gather reads a pair's row as `pair >> log2 top_k`), an expert width and a model width that are
+/// whole 256-element steps and whole product workgroups, `Q4_K` or `Q6_K` expert planes in the
+/// interleaved resident layout, and the hidden width the combine walks in 256-element slices of a
+/// power of two.
+///
+/// # Errors
+///
+/// `Unsupported` naming what the programs are not written for.
+pub(super) fn admit_routed_layer(
+    shape: &ModelShape,
+    layer: &RoutedLayer,
+    planes: [&Plane; 3],
+) -> io::Result<()> {
+    let refuse = |why: String| io::Error::new(io::ErrorKind::Unsupported, why);
+    if !layer.top_k.is_power_of_two()
+        || layer.top_k > layer.experts
+        || !layer.width.is_multiple_of(256)
+        || !shape.hidden.is_multiple_of(256)
+        || !(shape.hidden / 256).is_power_of_two()
+    {
+        return Err(refuse(format!(
+            "the routed programs take a power-of-two top_k, whole 256-element widths and a model \
+             width of a power of two of 256-element slices; this layer routes top {} of {} at an \
+             expert width of {} beside a model width of {}",
+            layer.top_k, layer.experts, layer.width, shape.hidden
+        )));
+    }
+    for plane in planes {
+        if !matches!(plane.kind, Kind::Q4 | Kind::Q6)
+            || plane.group_shift != 5
+            || !plane.rows.is_multiple_of(PRODUCT_ROWS)
+            || !(plane.rows / PRODUCT_ROWS).is_power_of_two()
+        {
+            return Err(refuse(format!(
+                "the expert products read Q4_K and Q6_K planes of the interleaved layout in a power \
+                 of two of whole groups of {PRODUCT_ROWS} rows (their grid's low bits); this plane \
+                 is {:?} at group shift {} with {} rows",
+                plane.kind, plane.group_shift, plane.rows
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Where a routed block reads and writes on the card.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoutedAddresses {
+    /// Row zero of the normalized rows (`f32`, `hidden` a row).
+    pub(super) normed: u64,
+    /// Row zero of the residual stream the combine adds into, in place.
+    pub(super) hidden: u64,
+    /// The layer's router in the vector table.
+    pub(super) router: u64,
+    /// The addresses of the three expert tensors' first planes (gate, up, down): expert `e`'s plane
+    /// is `e` planes past.
+    pub(super) planes: [u64; 3],
+}
+
+/// The expert product over a sub-pass's sorted tiles, on `plane`'s experts at `base`.
+///
+/// **Its grid is tile-major** (`gemm_q4::workgroup_tile`): the plane's row groups (a power of two,
+/// admitted) in the low bits and the tile above them, so words `0x20` and `0x24` are the row groups'
+/// shift and mask, and the grid holds the tiles the sub-pass can fill, not the table's length.
+fn experts_dispatch(
+    plane: &Plane,
+    plane_bytes: usize,
+    base: u64,
+    output: u64,
+    activation: u64,
+    // the tiles the sub-pass can fill, and its tile table's address
+    (tiles, table): (usize, u64),
+    barrier: bool,
+) -> Dispatch {
+    let groups = plane.rows
+        / if plane.kind == Kind::Q6 {
+            PRODUCT_ROWS
+        } else {
+            Q4_PRODUCT_ROWS
+        };
+    let mut arguments = gemm_arguments(
+        output,
+        base,
+        activation,
+        plane.rows,
+        plane.columns,
+        // the low bits of the grid are the row groups (tile-major)
+        groups,
+        0,
+        false,
+        plane.group_shift,
+    );
+    arguments.push((128, table));
+    arguments.push((136, plane_bytes as u64));
+    Dispatch {
+        program: if plane.kind == Kind::Q6 {
+            Program::Q6GemmF16Experts
+        } else {
+            Program::Q4GemmF16Experts
+        },
+        barrier,
+        workgroups: (groups * tiles) as u32,
+        arguments,
+    }
+}
+
+/// **The routed block over `count` rows**, in sub-passes of the buffers' rows: route, sort, gather,
+/// gate and up, `SiluHalf`, down, combine into the residual in place. `planes` are the gate, up and
+/// down expert tensors (each describing one expert's plane).
+pub(super) fn routed_block(
+    shape: &ModelShape,
+    layer: &RoutedLayer,
+    planes: [&Plane; 3],
+    buffers: RoutedBufferAddresses,
+    at: RoutedAddresses,
+    count: usize,
+) -> Vec<Dispatch> {
+    let moe = MoeShape {
+        expert_count: layer.experts,
+        top_k: layer.top_k,
+        expert_width: layer.width,
+        shared_experts: 0,
+        shared_width: 0,
+        moe_layers: shape.layers,
+        shared_gate: false,
+    };
+    let hidden = shape.hidden;
+    let [gate, up, down] = planes;
+    let mut plan = Vec::new();
+    let mut first = 0;
+    while first < count {
+        let rows = buffers.rows.min(count - first);
+        let tiles = routed_tiles(&moe, rows);
+        let filled = routed_filled_tiles(&moe, rows);
+        // **The gather and the activation walk the rows of the tiles a sub-pass can fill**: the
+        // sort writes every row of the table, but no product reads a tile past `filled` (their grid
+        // ends there), so the rows past it are neither gathered nor activated (no bit moves).
+        let sorted = filled * TILE_ROWS;
+        let row_at = |base: u64| base + (first * hidden * 4) as u64;
+        plan.push(Dispatch {
+            program: Program::MoeRoute,
+            barrier: true,
+            workgroups: rows as u32,
+            arguments: vec![
+                (0, buffers.routes),
+                (8, row_at(at.normed)),
+                (16, at.router),
+                (24, hidden as u64),
+                (28, u64::from(layer.normalise)),
+                (32, u64::from(layer.scale.to_bits())),
+                // no logits read back
+                (40, 0),
+            ],
+        });
+        plan.push(Dispatch {
+            program: Program::MoeGroup,
+            barrier: true,
+            workgroups: 1,
+            arguments: vec![
+                (0, buffers.routes),
+                (8, buffers.tiles),
+                (16, buffers.slots),
+                (24, buffers.places),
+                (32, rows as u64),
+                (36, tiles as u64),
+                (40, buffers.counts),
+            ],
+        });
+        let mut gather = half_arguments(buffers.gathered, row_at(at.normed), hidden);
+        gather.push((32, buffers.slots));
+        gather.push((40, u64::from(layer.top_k.trailing_zeros())));
+        plan.push(Dispatch {
+            program: Program::MoeGatherHalf,
+            barrier: true,
+            workgroups: sliced_workgroups(hidden, sorted),
+            arguments: gather,
+        });
+        plan.push(experts_dispatch(
+            gate,
+            layer.gate_plane_bytes,
+            at.planes[0],
+            buffers.gate,
+            buffers.gathered,
+            (filled, buffers.tiles),
+            true,
+        ));
+        // the up product reads the same gathered rows and writes its own buffer
+        plan.push(experts_dispatch(
+            up,
+            layer.up_plane_bytes,
+            at.planes[1],
+            buffers.up,
+            buffers.gathered,
+            (filled, buffers.tiles),
+            false,
+        ));
+        plan.push(Dispatch {
+            program: Program::SiluHalf,
+            barrier: true,
+            workgroups: sliced_workgroups(layer.width, sorted),
+            arguments: silu_half_arguments(
+                buffers.activated,
+                buffers.gate,
+                buffers.up,
+                layer.width,
+            ),
+        });
+        plan.push(experts_dispatch(
+            down,
+            layer.down_plane_bytes,
+            at.planes[2],
+            buffers.experts,
+            buffers.activated,
+            (filled, buffers.tiles),
+            true,
+        ));
+        plan.push(Dispatch {
+            program: Program::MoeCombine,
+            barrier: true,
+            workgroups: (rows * hidden / 256) as u32,
+            arguments: vec![
+                (0, row_at(at.hidden)),
+                (8, row_at(at.hidden)),
+                (16, buffers.experts),
+                (24, buffers.routes),
+                (32, buffers.places),
+                (40, hidden as u64),
+                (44, u64::from((hidden / 256).trailing_zeros())),
+            ],
+        });
+        first += rows;
+    }
+    plan
+}
+
+/// **Bytes of one row's record** the routed decode attention reads: its position and seat (`u32`
+/// each) and its block-table row (`u64`).
+pub(super) const RECORD_BYTES: usize = 16;
+
+/// **The scratch a row of the routed decode attention folds its slices through**: the dense
+/// engine's layout at sixteen query heads, whose counters must start at zero (the slice that
+/// closes a head resets its own).
+#[must_use]
+pub(super) const fn routed_scratch_bytes() -> u64 {
+    attention_split_scratch_bytes(16)
+}
+
+/// Where a routed decode attention reads and writes, a layer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RoutedDecodeAddresses {
+    pub(super) attended: u64,
+    pub(super) query: u64,
+    pub(super) keys: u64,
+    pub(super) values: u64,
+    pub(super) scratch: u64,
+    pub(super) records: u64,
+}
+
+/// **The decode or verify-row attention of a layer over `streams`** (one a row, in pass order):
+/// [`decode_attention_plan`] at sixteen query heads with the routed readers in place of the share
+/// programs it names — the plain step's fused reader a row, or a verify pass's rows reader over
+/// each seat's run — and without the append-only dispatch a verify plan begins with (the engine
+/// appended every row before). Each row's slices are its own reach's ([`attention_slices`]).
+///
+/// # Errors
+///
+/// What the plan refuses (a run past the reader's rows).
+pub(super) fn routed_decode_attention(
+    streams: &[BatchStream],
+    verify: bool,
+    at: RoutedDecodeAddresses,
+) -> io::Result<Vec<Dispatch>> {
+    let addresses = DecodeAttentionAddresses {
+        attention: at.attended,
+        query: at.query,
+        keys: at.keys,
+        values: at.values,
+        key_stage: 0,
+        value_stage: 0,
+        scratch: at.scratch,
+        positions: at.records,
+        cosine: 0,
+        sine: 0,
+        // sixteen query heads: the scratch, the head groups and the query row the routed readers
+        // share with the four-key-head share programs (the routed readers take a key head a query
+        // head themselves)
+        heads: DenseHeads {
+            first_key: 0,
+            key_heads: 4,
+        },
+        cache: crate::kernels::catalogue::CacheStreams::HALF,
+        // one workgroup a slice: the routed readers' walk is held by no card test
+        spread: AttentionSpread::Stated(ATTENTION_DECODE_SPLIT),
+    };
+    let mut plan = decode_attention_plan(
+        streams,
+        verify,
+        AttentionRoad::Rows,
+        // the routed readers' cut stays the whole model's: past four slices is not measured there
+        |reach| attention_slices(reach, ATTENTION_DECODE_SPLIT),
+        &addresses,
+    )?;
+    if verify && !plan.is_empty() {
+        // the append-only pass of the dense verify plan: the engine appended every row already
+        plan.remove(0);
+    }
+    for dispatch in &mut plan {
+        dispatch.program = match dispatch.program {
+            Program::AttentionDecodeFusedH16 => Program::AttentionDecodeMha128,
+            Program::AttentionDecodeRowsH16 => Program::AttentionDecodeRowsMha128,
+            other => {
+                return Err(io::Error::other(format!(
+                    "the routed decode plan dispatched {other:?}"
+                )));
+            }
+        };
+    }
+    if let Some(first) = plan.first_mut() {
+        first.barrier = true;
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn olmoe() -> MoeShape {
+        MoeShape {
+            expert_count: 64,
+            top_k: 8,
+            expert_width: 1_024,
+            shared_experts: 0,
+            shared_width: 0,
+            moe_layers: 16,
+            shared_gate: false,
+        }
+    }
+
+    /// **The block's buffers are the S6 chain's**: at 256 rows the tile table is 192 tiles rounded
+    /// to 256, 4,096 sorted rows, so the gathered inputs are 16 MiB, the gate and up outputs 16 MiB
+    /// each, the activations 8 MiB and the expert outputs 32 MiB; the small tables are a page.
+    ///
+    /// **Mutation caught:** a tile table cut at the pairs alone (no last tile an expert), one not
+    /// rounded to a power of two, one that counts a last tile for an expert no pair can reach (one
+    /// row: 128 in place of 16), or a buffer cut a pair rather than a sorted row.
+    #[test]
+    fn the_routed_buffers_are_cut_for_the_sorted_rows() {
+        let moe = olmoe();
+        assert_eq!(routed_tiles(&moe, 256), 256);
+        assert_eq!(routed_tiles(&moe, 64), 128);
+        // a few rows route to at most their own pairs' experts: 1 + 8 tiles for one row, 2 + 16
+        // for two, 4 + 32 for four; from eight rows every expert may hold a last tile (the grid
+        // covers the tiles a pass can fill, the table their power of two)
+        assert_eq!(routed_filled_tiles(&moe, 1), 9);
+        assert_eq!(routed_filled_tiles(&moe, 8), 68);
+        assert_eq!(routed_filled_tiles(&moe, 32), 80);
+        assert_eq!(routed_filled_tiles(&moe, 256), 192);
+        assert_eq!(routed_tiles(&moe, 1), 16);
+        assert_eq!(routed_tiles(&moe, 2), 32);
+        assert_eq!(routed_tiles(&moe, 4), 64);
+        assert_eq!(routed_tiles(&moe, 8), 128);
+        let bytes = routed_working_bytes(&moe, 2_048, 256);
+        assert_eq!(
+            bytes,
+            [
+                16_384,
+                4_096,
+                16_384,
+                8_192,
+                4_096,
+                16 << 20,
+                16 << 20,
+                16 << 20,
+                8 << 20,
+                32 << 20,
+            ]
+        );
+        // a sub-pass is the chunk, or a step's seats, or a verify pass's rows
+        assert_eq!(routed_rows(8_192, 1), 256);
+        assert_eq!(routed_rows(256, 1_024), 256);
+    }
+
+    /// **A block of 300 rows runs two sub-passes**, each its own route, sort and combine over its
+    /// own rows; the grid of every dispatch is a function of the sub-pass's width only.
+    #[test]
+    fn a_wide_pass_runs_the_block_in_sub_passes_over_its_own_rows() {
+        let shape = ModelShape {
+            layers: 16,
+            hidden: 2_048,
+            feed_forward: 1_024,
+            query_heads: 16,
+            kv_heads: 16,
+            head_dim: 128,
+            rotary_dim: 128,
+            kv_elements: 2_048,
+            rope_base: 10_000.0,
+            epsilon: 1e-5,
+            context: 4_096,
+            vocabulary: 50_304,
+            recurrence: None,
+            moe: Some(olmoe()),
+            stream: None,
+        };
+        let layer = RoutedLayer {
+            router: 0,
+            experts: 64,
+            top_k: 8,
+            width: 1_024,
+            normalise: false,
+            scale: 1.0,
+            gate_plane_bytes: 1_179_648,
+            up_plane_bytes: 1_179_648,
+            down_plane_bytes: 1_720_320,
+        };
+        let plane = |rows: usize, columns: usize, kind: Kind, block: usize| {
+            let mut plane = Plane::row_major(0, rows, columns, kind, block);
+            plane.group_shift = 5;
+            plane
+        };
+        let (gate, up, down) = (
+            plane(1_024, 2_048, Kind::Q4, 144),
+            plane(1_024, 2_048, Kind::Q4, 144),
+            plane(2_048, 1_024, Kind::Q6, 210),
+        );
+        admit_routed_layer(&shape, &layer, [&gate, &up, &down]).expect("OLMoE's layer");
+        let runner_free = RoutedAddresses {
+            normed: 0x1_0000_0000,
+            hidden: 0x2_0000_0000,
+            router: 0x3_0000_0000,
+            planes: [0x4_0000_0000, 0x5_0000_0000, 0x6_0000_0000],
+        };
+        let words = |dispatch: &Dispatch, at: usize| {
+            dispatch
+                .arguments
+                .iter()
+                .rev()
+                .find(|(offset, _)| *offset == at)
+                .map(|(_, value)| *value)
+        };
+        let plan = routed_block_rows(&shape, &layer, [&gate, &up, &down], 256, runner_free, 300);
+        let routes: Vec<&Dispatch> = plan
+            .iter()
+            .filter(|dispatch| dispatch.program == Program::MoeRoute)
+            .collect();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes
+                .iter()
+                .map(|route| route.workgroups)
+                .collect::<Vec<_>>(),
+            [256, 44]
+        );
+        assert_eq!(words(routes[1], 8), Some(0x1_0000_0000 + 256 * 2_048 * 4));
+        let combines: Vec<&Dispatch> = plan
+            .iter()
+            .filter(|dispatch| dispatch.program == Program::MoeCombine)
+            .collect();
+        assert_eq!(words(combines[1], 0), Some(0x2_0000_0000 + 256 * 2_048 * 4));
+        assert_eq!(words(combines[1], 8), words(combines[1], 0));
+        let downs: Vec<&Dispatch> = plan
+            .iter()
+            .filter(|dispatch| dispatch.program == Program::Q6GemmF16Experts)
+            .collect();
+        // 64 workgroups of 32 rows (the grid's low bits: shift 6, mask 63), over the tiles each
+        // sub-pass can fill: 128 + 64 for 256 rows, 22 + 64 for 44
+        assert_eq!(downs[0].workgroups, 64 * 192);
+        assert_eq!(downs[1].workgroups, 64 * 86);
+        assert_eq!(words(downs[0], 32), Some(6));
+        assert_eq!(words(downs[0], 36), Some(63));
+        assert_eq!(words(downs[0], 120), Some(5));
+        assert_eq!(words(downs[0], 136), Some(1_720_320));
+    }
+
+    /// [`routed_block`]'s plan for buffers of `rows` rows at made-up addresses, without a card.
+    fn routed_block_rows(
+        shape: &ModelShape,
+        layer: &RoutedLayer,
+        planes: [&Plane; 3],
+        rows: usize,
+        at: RoutedAddresses,
+        count: usize,
+    ) -> Vec<Dispatch> {
+        let buffers = RoutedBufferAddresses {
+            rows,
+            routes: 0x10_0000,
+            tiles: 0x20_0000,
+            slots: 0x30_0000,
+            places: 0x40_0000,
+            counts: 0x50_0000,
+            gathered: 0x60_0000,
+            gate: 0x70_0000,
+            up: 0x80_0000,
+            activated: 0x90_0000,
+            experts: 0xa0_0000,
+        };
+        routed_block(shape, layer, planes, buffers, at, count)
+    }
+}

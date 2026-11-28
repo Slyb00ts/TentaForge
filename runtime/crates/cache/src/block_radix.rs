@@ -1,0 +1,821 @@
+// =============================================================================
+// File: block_radix.rs
+// Description: The serving road's prefix tree: a radix over whole blocks of token identifiers,
+//              each node naming the prefix handles that hold it (ADR-0052).
+// Example: let hit = tree.longest(&scope, &prompt);
+// =============================================================================
+
+//! A node of this tree says "the blocks of tokens on the path from the root to here are held, on
+//! the backend, by these prefix handles". A handle is the backend's ordered, reference-counted list
+//! of physical key/value blocks of one published prompt prefix; this tree holds only the handle's
+//! number. What a block of the pool holds, and when it is freed, is the backend's: the tree decides
+//! which handle a prompt may attach and which handle to give back.
+//!
+//! **Keyed by scope first.** Every lookup and every insertion names the scope it runs in, and a
+//! scope is a tree of its own: a prompt in one scope cannot reach a node another scope inserted,
+//! whether or not the tokens match. The scope is the serving runtime's: the security context, the
+//! tenant or the whole deployment (ADR-0009's three policies, carried by ADR-0052).
+//!
+//! **Whole blocks only.** A path is cut into blocks of [`BlockRadix::block_tokens`]; the remainder of
+//! a prompt that does not fill a block is never inserted and never matched. A shared block is
+//! therefore always full, and the first write past a handle always lands in a fresh block.
+//!
+//! **Subsumption.** A handle whose whole path is a prefix of a newer handle's path holds nothing the
+//! newer one does not reach, so inserting the newer one answers the older handles to give back.
+//!
+//! **Eviction order.** [`BlockRadix::victim`] answers the handle used longest ago among those no
+//! live request has pinned, and only then among the pinned ones.
+//!
+//! This is `std` only, like [`crate::capacity`]: the serving path links it without the State
+//! Runtime. [`crate::radix::RadixCache`] is the logical ledger of chapter 18 and answers a different
+//! question (an exact fingerprint of a logical state); ADR-0052 records why the serving road uses
+//! this tree instead.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One node: the block that leads here, the children by their block, and the handles that hold the
+/// path from the root through this node.
+#[derive(Clone, Debug)]
+struct Node {
+    parent: Option<usize>,
+    block: Vec<u32>,
+    children: BTreeMap<Vec<u32>, usize>,
+    holders: BTreeSet<u64>,
+    /// **The block's content address**, when the caller keyed it: a digest of every block of the
+    /// path and of the scope's pins (the serving road's `prefix_cache::block_keys`). What a tier
+    /// below the device — host memory, a disk, a remote cache server — will name a block by.
+    key: Option<[u8; 32]>,
+}
+
+/// What the tree records of one handle.
+#[derive(Clone, Debug)]
+struct HandleEntry<S> {
+    scope: S,
+    /// The deepest node of the handle's path.
+    node: usize,
+    /// How many blocks the path holds.
+    blocks: usize,
+    /// The tick this handle was last published or attached at.
+    used: u64,
+    /// How many live requests have it attached.
+    pins: usize,
+}
+
+/// **The answer to a lookup: which handle, and how many of the prompt's blocks it holds.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRadixHit {
+    pub handle: u64,
+    pub blocks: usize,
+}
+
+/// **Which handles a new one makes redundant.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subsumption {
+    /// Every handle whose whole path is a prefix of the new one's (blocks alone: ADR-0052).
+    Prefixes,
+    /// Only a handle ending at the same node (a snapshot valid at its own end: ADR-0053).
+    SameEnd,
+}
+
+/// A refusal of this tree. Every one leaves the tree as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BlockRadixRefusal {
+    /// A path that is not a whole, positive number of blocks.
+    NotWholeBlocks { tokens: usize, block_tokens: usize },
+    /// A handle already in the tree.
+    HandleInUse { handle: u64 },
+    /// A handle the tree does not hold.
+    UnknownHandle { handle: u64 },
+    /// A tree of blocks of zero tokens.
+    EmptyBlock,
+}
+
+impl std::fmt::Display for BlockRadixRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotWholeBlocks {
+                tokens,
+                block_tokens,
+            } => write!(
+                formatter,
+                "a path of {tokens} tokens is not a positive whole number of {block_tokens}-token \
+                 blocks"
+            ),
+            Self::HandleInUse { handle } => write!(formatter, "prefix handle {handle} is in use"),
+            Self::UnknownHandle { handle } => {
+                write!(formatter, "prefix handle {handle} is not in the tree")
+            }
+            Self::EmptyBlock => formatter.write_str("a block of zero tokens holds nothing"),
+        }
+    }
+}
+
+impl std::error::Error for BlockRadixRefusal {}
+
+/// **The prefix tree of one served model, over blocks of `block_tokens` tokens, keyed by scope.**
+#[derive(Clone, Debug)]
+pub struct BlockRadix<S: Ord + Clone> {
+    block_tokens: usize,
+    roots: BTreeMap<S, usize>,
+    nodes: Vec<Option<Node>>,
+    vacant: Vec<usize>,
+    handles: BTreeMap<u64, HandleEntry<S>>,
+    /// Every keyed node, by its content address.
+    keyed: BTreeMap<[u8; 32], usize>,
+    tick: u64,
+}
+
+impl<S: Ord + Clone> BlockRadix<S> {
+    /// An empty tree over blocks of `block_tokens` tokens.
+    pub fn new(block_tokens: usize) -> Result<Self, BlockRadixRefusal> {
+        if block_tokens == 0 {
+            return Err(BlockRadixRefusal::EmptyBlock);
+        }
+        Ok(Self {
+            block_tokens,
+            roots: BTreeMap::new(),
+            nodes: Vec::new(),
+            vacant: Vec::new(),
+            handles: BTreeMap::new(),
+            keyed: BTreeMap::new(),
+            tick: 0,
+        })
+    }
+
+    /// The tokens one block of a path holds.
+    #[must_use]
+    pub const fn block_tokens(&self) -> usize {
+        self.block_tokens
+    }
+
+    /// How many handles the tree holds.
+    #[must_use]
+    pub fn handles(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// How many nodes the tree holds, every scope together.
+    #[must_use]
+    pub fn nodes(&self) -> usize {
+        self.nodes.len() - self.vacant.len()
+    }
+
+    /// Whether the tree holds `handle`.
+    #[must_use]
+    pub fn holds(&self, handle: u64) -> bool {
+        self.handles.contains_key(&handle)
+    }
+
+    /// The scope `handle` was inserted in, or `None` for a handle the tree does not hold.
+    #[must_use]
+    pub fn scope_of(&self, handle: u64) -> Option<&S> {
+        self.handles.get(&handle).map(|entry| &entry.scope)
+    }
+
+    /// The blocks `handle`'s path holds, or `None` for a handle the tree does not hold.
+    #[must_use]
+    pub fn blocks_of(&self, handle: u64) -> Option<usize> {
+        self.handles.get(&handle).map(|entry| entry.blocks)
+    }
+
+    /// **Inserts `handle` as the holder of `tokens` in `scope`, and answers the handles it
+    /// subsumes** — every handle of the same scope whose whole path is a prefix of this one's. They
+    /// stay in the tree until the caller [`Self::remove`]s them, which it does once the backend has
+    /// given them back.
+    pub fn insert(
+        &mut self,
+        scope: &S,
+        tokens: &[u32],
+        handle: u64,
+    ) -> Result<Vec<u64>, BlockRadixRefusal> {
+        self.insert_keyed(scope, tokens, &[], handle)
+    }
+
+    /// **[`Self::insert`], recording each block's content address** — `keys[i]` for block `i`,
+    /// one per whole block, or none at all. A node already keyed keeps its key: the same path in
+    /// the same scope is the same content.
+    pub fn insert_keyed(
+        &mut self,
+        scope: &S,
+        tokens: &[u32],
+        keys: &[[u8; 32]],
+        handle: u64,
+    ) -> Result<Vec<u64>, BlockRadixRefusal> {
+        self.insert_subsuming(scope, tokens, keys, handle, Subsumption::Prefixes)
+    }
+
+    /// **[`Self::insert_keyed`] for a handle valid only at its own end** (ADR-0053): a prefix whose
+    /// recurrent snapshot stands at exactly its last block. A shorter handle on the path is not a
+    /// prefix of this one's use — it attaches where this one cannot — so only a handle ending at the
+    /// same node is subsumed.
+    pub fn insert_ending(
+        &mut self,
+        scope: &S,
+        tokens: &[u32],
+        keys: &[[u8; 32]],
+        handle: u64,
+    ) -> Result<Vec<u64>, BlockRadixRefusal> {
+        self.insert_subsuming(scope, tokens, keys, handle, Subsumption::SameEnd)
+    }
+
+    fn insert_subsuming(
+        &mut self,
+        scope: &S,
+        tokens: &[u32],
+        keys: &[[u8; 32]],
+        handle: u64,
+        subsumption: Subsumption,
+    ) -> Result<Vec<u64>, BlockRadixRefusal> {
+        if !keys.is_empty() && keys.len() * self.block_tokens != tokens.len() {
+            return Err(BlockRadixRefusal::NotWholeBlocks {
+                tokens: tokens.len(),
+                block_tokens: self.block_tokens,
+            });
+        }
+        if tokens.is_empty() || !tokens.len().is_multiple_of(self.block_tokens) {
+            return Err(BlockRadixRefusal::NotWholeBlocks {
+                tokens: tokens.len(),
+                block_tokens: self.block_tokens,
+            });
+        }
+        if self.handles.contains_key(&handle) {
+            return Err(BlockRadixRefusal::HandleInUse { handle });
+        }
+        let mut at = match self.roots.get(scope) {
+            Some(root) => *root,
+            None => {
+                let root = self.allocate(Node {
+                    parent: None,
+                    block: Vec::new(),
+                    children: BTreeMap::new(),
+                    holders: BTreeSet::new(),
+                    key: None,
+                });
+                self.roots.insert(scope.clone(), root);
+                root
+            }
+        };
+        let mut path = Vec::with_capacity(tokens.len() / self.block_tokens);
+        for (depth, block) in tokens.chunks(self.block_tokens).enumerate() {
+            let key = keys.get(depth).copied();
+            let next = self
+                .node(at)
+                .and_then(|node| node.children.get(block).copied());
+            at = match next {
+                Some(child) => child,
+                None => {
+                    let child = self.allocate(Node {
+                        parent: Some(at),
+                        block: block.to_vec(),
+                        children: BTreeMap::new(),
+                        holders: BTreeSet::new(),
+                        key,
+                    });
+                    if let Some(key) = key {
+                        self.keyed.insert(key, child);
+                    }
+                    if let Some(node) = self.node_mut(at) {
+                        node.children.insert(block.to_vec(), child);
+                    }
+                    child
+                }
+            };
+            path.push(at);
+        }
+        let deepest = at;
+        let mut subsumed = BTreeSet::new();
+        for node in &path {
+            if let Some(held) = self.node_mut(*node) {
+                for other in &held.holders {
+                    subsumed.insert(*other);
+                }
+                held.holders.insert(handle);
+            }
+        }
+        // A holder of a node on the path whose own deepest node is on the path is a handle whose
+        // whole path is a prefix of this one's.
+        let on_path: BTreeSet<usize> = match subsumption {
+            Subsumption::Prefixes => path.iter().copied().collect(),
+            Subsumption::SameEnd => std::iter::once(deepest).collect(),
+        };
+        let subsumed = subsumed
+            .into_iter()
+            .filter(|other| {
+                self.handles
+                    .get(other)
+                    .is_some_and(|entry| on_path.contains(&entry.node))
+            })
+            .collect();
+        self.tick = self.tick.saturating_add(1);
+        self.handles.insert(
+            handle,
+            HandleEntry {
+                scope: scope.clone(),
+                node: deepest,
+                blocks: path.len(),
+                used: self.tick,
+                pins: 0,
+            },
+        );
+        Ok(subsumed)
+    }
+
+    /// **The handle holding the most of `tokens`' whole blocks in `scope`, and how many**, or
+    /// nothing when no handle holds even the first block. A tie between handles of one node goes to
+    /// the one used most recently.
+    #[must_use]
+    pub fn longest(&self, scope: &S, tokens: &[u32]) -> Option<BlockRadixHit> {
+        let mut at = *self.roots.get(scope)?;
+        let mut best = None;
+        for (depth, block) in tokens.chunks_exact(self.block_tokens).enumerate() {
+            let Some(child) = self
+                .node(at)
+                .and_then(|node| node.children.get(block).copied())
+            else {
+                break;
+            };
+            at = child;
+            let holder = self.node(at).and_then(|node| {
+                node.holders
+                    .iter()
+                    .filter_map(|handle| {
+                        self.handles.get(handle).map(|entry| (entry.used, *handle))
+                    })
+                    .max()
+                    .map(|(_, handle)| handle)
+            });
+            match holder {
+                Some(handle) => {
+                    best = Some(BlockRadixHit {
+                        handle,
+                        blocks: depth + 1,
+                    });
+                }
+                None => break,
+            }
+        }
+        best
+    }
+
+    /// **The deepest handle that ends on `tokens`' path, at most `most_blocks` deep**, and how many
+    /// blocks deep it ends (ADR-0053): the hit of a prefix that is valid only at its own end. A tie
+    /// between handles ending at one node goes to the one used most recently.
+    #[must_use]
+    pub fn longest_ending(
+        &self,
+        scope: &S,
+        tokens: &[u32],
+        most_blocks: usize,
+    ) -> Option<BlockRadixHit> {
+        let mut at = *self.roots.get(scope)?;
+        let mut best = None;
+        for (depth, block) in tokens
+            .chunks_exact(self.block_tokens)
+            .take(most_blocks)
+            .enumerate()
+        {
+            let Some(child) = self
+                .node(at)
+                .and_then(|node| node.children.get(block).copied())
+            else {
+                break;
+            };
+            at = child;
+            let Some(node) = self.node(at) else {
+                break;
+            };
+            if node.holders.is_empty() {
+                break;
+            }
+            let ending = node
+                .holders
+                .iter()
+                .filter_map(|handle| {
+                    self.handles
+                        .get(handle)
+                        .filter(|entry| entry.node == at)
+                        .map(|entry| (entry.used, *handle))
+                })
+                .max()
+                .map(|(_, handle)| handle);
+            if let Some(handle) = ending {
+                best = Some(BlockRadixHit {
+                    handle,
+                    blocks: depth + 1,
+                });
+            }
+        }
+        best
+    }
+
+    /// **The content address of the deepest block `handle` holds**, when it was keyed: the name a
+    /// tier below the device gives the handle's whole chain.
+    #[must_use]
+    pub fn key_of(&self, handle: u64) -> Option<[u8; 32]> {
+        let entry = self.handles.get(&handle)?;
+        self.node(entry.node)?.key
+    }
+
+    /// **The tokens of `handle`'s whole path**, from the root to its deepest node, or `None` for a
+    /// handle the tree does not hold: what a tier below the device indexes the handle's image by.
+    #[must_use]
+    pub fn path_of(&self, handle: u64) -> Option<Vec<u32>> {
+        let entry = self.handles.get(&handle)?;
+        let mut blocks = Vec::with_capacity(entry.blocks);
+        let mut at = Some(entry.node);
+        while let Some(index) = at {
+            let node = self.node(index)?;
+            if node.parent.is_some() {
+                blocks.push(node.block.as_slice());
+            }
+            at = node.parent;
+        }
+        Some(blocks.into_iter().rev().flatten().copied().collect())
+    }
+
+    /// **The handle holding the block a content address names**, and how many blocks deep it is,
+    /// or `None`: a lookup by content rather than by tokens, for a tier that names blocks only by
+    /// their address.
+    #[must_use]
+    pub fn by_key(&self, key: &[u8; 32]) -> Option<BlockRadixHit> {
+        let mut index = *self.keyed.get(key)?;
+        let node = self.node(index)?;
+        let handle = node
+            .holders
+            .iter()
+            .filter_map(|handle| self.handles.get(handle).map(|entry| (entry.used, *handle)))
+            .max()
+            .map(|(_, handle)| handle)?;
+        let mut blocks = 0;
+        while let Some(parent) = self.node(index).and_then(|node| node.parent) {
+            blocks += 1;
+            index = parent;
+        }
+        Some(BlockRadixHit { handle, blocks })
+    }
+
+    /// Marks `handle` used now, so eviction gives up another one first.
+    pub fn touch(&mut self, handle: u64) {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.handles.get_mut(&handle) {
+            entry.used = tick;
+        }
+    }
+
+    /// One more live request has `handle` attached.
+    pub fn pin(&mut self, handle: u64) {
+        if let Some(entry) = self.handles.get_mut(&handle) {
+            entry.pins = entry.pins.saturating_add(1);
+        }
+    }
+
+    /// One fewer live request has `handle` attached.
+    pub fn unpin(&mut self, handle: u64) {
+        if let Some(entry) = self.handles.get_mut(&handle) {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+
+    /// How many live requests have `handle` attached.
+    #[must_use]
+    pub fn pins(&self, handle: u64) -> usize {
+        self.handles.get(&handle).map_or(0, |entry| entry.pins)
+    }
+
+    /// **The handle to give back first**: the one used longest ago that no live request has
+    /// pinned, else the one used longest ago. `None` for an empty tree.
+    #[must_use]
+    pub fn victim(&self) -> Option<u64> {
+        let unpinned = self
+            .handles
+            .iter()
+            .filter(|(_, entry)| entry.pins == 0)
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(handle, _)| *handle);
+        unpinned.or_else(|| {
+            self.handles
+                .iter()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(handle, _)| *handle)
+        })
+    }
+
+    /// **Every handle no live request has pinned, used longest ago first**: the order a host weighs
+    /// them in when it needs room.
+    #[must_use]
+    pub fn unpinned_by_age(&self) -> Vec<u64> {
+        let mut unpinned: Vec<(u64, u64)> = self
+            .handles
+            .iter()
+            .filter(|(_, entry)| entry.pins == 0)
+            .map(|(handle, entry)| (entry.used, *handle))
+            .collect();
+        unpinned.sort_unstable();
+        unpinned.into_iter().map(|(_, handle)| handle).collect()
+    }
+
+    /// **Every handle, pinned or not, used longest ago first** (ADR-0053: a full snapshot store).
+    #[must_use]
+    pub fn all_by_age(&self) -> Vec<u64> {
+        let mut all: Vec<(u64, u64)> = self
+            .handles
+            .iter()
+            .map(|(handle, entry)| (entry.used, *handle))
+            .collect();
+        all.sort_unstable();
+        all.into_iter().map(|(_, handle)| handle).collect()
+    }
+
+    /// **The handle to give back first among those no live request has pinned**, or `None`.
+    #[must_use]
+    pub fn unpinned_victim(&self) -> Option<u64> {
+        self.handles
+            .iter()
+            .filter(|(_, entry)| entry.pins == 0)
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(handle, _)| *handle)
+    }
+
+    /// **Forgets `handle`**, and every node only it held. Refused for a handle the tree does not
+    /// hold.
+    pub fn remove(&mut self, handle: u64) -> Result<(), BlockRadixRefusal> {
+        let entry = self
+            .handles
+            .remove(&handle)
+            .ok_or(BlockRadixRefusal::UnknownHandle { handle })?;
+        let mut at = Some(entry.node);
+        while let Some(index) = at {
+            let Some(node) = self.node_mut(index) else {
+                break;
+            };
+            node.holders.remove(&handle);
+            let parent = node.parent;
+            let empty = node.holders.is_empty() && node.children.is_empty();
+            if empty && parent.is_some() {
+                let block = node.block.clone();
+                if let Some(key) = node.key {
+                    self.keyed.remove(&key);
+                }
+                if let Some(parent) = parent.and_then(|parent| self.node_mut(parent)) {
+                    parent.children.remove(&block);
+                }
+                self.release(index);
+            }
+            at = parent;
+        }
+        // A root with no children is a scope with nothing left in it.
+        let root = self.roots.get(&entry.scope).copied();
+        if let Some(root) = root
+            && self
+                .node(root)
+                .is_some_and(|node| node.children.is_empty() && node.holders.is_empty())
+        {
+            self.roots.remove(&entry.scope);
+            self.release(root);
+        }
+        Ok(())
+    }
+
+    fn allocate(&mut self, node: Node) -> usize {
+        if let Some(index) = self.vacant.pop()
+            && let Some(slot) = self.nodes.get_mut(index)
+        {
+            *slot = Some(node);
+            return index;
+        }
+        self.nodes.push(Some(node));
+        self.nodes.len() - 1
+    }
+
+    fn release(&mut self, index: usize) {
+        if let Some(slot) = self.nodes.get_mut(index)
+            && slot.take().is_some()
+        {
+            self.vacant.push(index);
+        }
+    }
+
+    fn node(&self, index: usize) -> Option<&Node> {
+        self.nodes.get(index).and_then(Option::as_ref)
+    }
+
+    fn node_mut(&mut self, index: usize) -> Option<&mut Node> {
+        self.nodes.get_mut(index).and_then(Option::as_mut)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn blocks(values: &[u32]) -> Vec<u32> {
+        values
+            .iter()
+            .flat_map(|value| std::iter::repeat_n(*value, 4))
+            .collect()
+    }
+
+    #[test]
+    fn the_longest_holder_of_a_prompts_whole_blocks_is_found() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        assert!(tree.insert(&1, &blocks(&[1, 2, 3]), 10).unwrap().is_empty());
+        assert!(tree.insert(&1, &blocks(&[1, 5]), 11).unwrap().is_empty());
+        // Three blocks shared, then a block nobody holds.
+        let mut prompt = blocks(&[1, 2, 3, 9]);
+        prompt.extend([7, 7]);
+        assert_eq!(
+            tree.longest(&1, &prompt),
+            Some(BlockRadixHit {
+                handle: 10,
+                blocks: 3
+            })
+        );
+        // The first block is held by both; the second only by 11.
+        assert_eq!(
+            tree.longest(&1, &blocks(&[1, 5, 5])),
+            Some(BlockRadixHit {
+                handle: 11,
+                blocks: 2
+            })
+        );
+        assert_eq!(tree.longest(&1, &blocks(&[2])), None);
+        // A partial block is never matched.
+        assert_eq!(tree.longest(&1, &[1, 1, 1]), None);
+    }
+
+    #[test]
+    fn a_scope_never_reaches_another_scopes_nodes() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        tree.insert(&1, &blocks(&[1, 2]), 10).unwrap();
+        assert_eq!(tree.longest(&2, &blocks(&[1, 2])), None);
+        tree.insert(&2, &blocks(&[1, 2]), 20).unwrap();
+        assert_eq!(tree.longest(&2, &blocks(&[1, 2])).unwrap().handle, 20);
+        assert_eq!(tree.longest(&1, &blocks(&[1, 2])).unwrap().handle, 10);
+    }
+
+    #[test]
+    fn a_handle_whose_path_is_a_prefix_of_a_newer_one_is_subsumed() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        tree.insert(&1, &blocks(&[1, 2]), 10).unwrap();
+        tree.insert(&1, &blocks(&[1, 3]), 11).unwrap();
+        // 10's whole path is a prefix of 12's; 11's is not.
+        assert_eq!(tree.insert(&1, &blocks(&[1, 2, 4]), 12).unwrap(), vec![10]);
+        // An equal path subsumes too.
+        assert_eq!(tree.insert(&1, &blocks(&[1, 3]), 13).unwrap(), vec![11]);
+        // A shorter path subsumes nothing.
+        assert!(tree.insert(&1, &blocks(&[1]), 14).unwrap().is_empty());
+        // Another scope's handle is never subsumed.
+        tree.insert(&2, &blocks(&[1, 2]), 20).unwrap();
+        assert!(
+            tree.insert(&1, &blocks(&[1, 2, 4, 5]), 15)
+                .unwrap()
+                .contains(&12)
+        );
+        assert!(tree.holds(20));
+    }
+
+    #[test]
+    fn removal_prunes_only_what_nobody_else_holds() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        tree.insert(&1, &blocks(&[1, 2]), 10).unwrap();
+        tree.insert(&1, &blocks(&[1, 3]), 11).unwrap();
+        assert_eq!(tree.nodes(), 4);
+        tree.remove(10).unwrap();
+        assert_eq!(tree.nodes(), 3);
+        assert_eq!(tree.longest(&1, &blocks(&[1, 2])).unwrap().blocks, 1);
+        tree.remove(11).unwrap();
+        assert_eq!(tree.nodes(), 0);
+        assert_eq!(tree.handles(), 0);
+        assert_eq!(
+            tree.remove(11),
+            Err(BlockRadixRefusal::UnknownHandle { handle: 11 })
+        );
+    }
+
+    #[test]
+    fn eviction_prefers_the_oldest_unpinned_handle() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        tree.insert(&1, &blocks(&[1]), 10).unwrap();
+        tree.insert(&1, &blocks(&[2]), 11).unwrap();
+        tree.insert(&1, &blocks(&[3]), 12).unwrap();
+        assert_eq!(tree.victim(), Some(10));
+        tree.pin(10);
+        assert_eq!(tree.victim(), Some(11));
+        tree.touch(11);
+        assert_eq!(tree.victim(), Some(12));
+        tree.pin(11);
+        tree.pin(12);
+        assert_eq!(tree.unpinned_victim(), None);
+        // Everything pinned: the oldest overall.
+        assert_eq!(tree.victim(), Some(10));
+        tree.unpin(12);
+        assert_eq!(tree.unpinned_victim(), Some(12));
+        tree.unpin(10);
+        assert_eq!(tree.unpinned_by_age(), vec![10, 12]);
+    }
+
+    #[test]
+    fn a_keyed_block_is_found_by_its_content_address_and_forgotten_with_its_node() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        let keys = [[1_u8; 32], [2_u8; 32]];
+        tree.insert_keyed(&1, &blocks(&[1, 2]), &keys, 10).unwrap();
+        assert_eq!(tree.key_of(10), Some([2_u8; 32]));
+        assert_eq!(
+            tree.by_key(&[1_u8; 32]),
+            Some(BlockRadixHit {
+                handle: 10,
+                blocks: 1
+            })
+        );
+        assert_eq!(tree.by_key(&[2_u8; 32]).unwrap().blocks, 2);
+        assert!(
+            tree.insert_keyed(&1, &blocks(&[1, 2]), &keys[..1], 11)
+                .is_err()
+        );
+        tree.remove(10).unwrap();
+        assert_eq!(tree.by_key(&[1_u8; 32]), None);
+        assert_eq!(tree.key_of(10), None);
+    }
+
+    /// **A handle's path is the tokens it was inserted with**, whatever other handles share of it.
+    ///
+    /// **Mutation.** Drop the `.rev()` (blocks root-last) or push the root's empty block: a row
+    /// moves.
+    #[test]
+    fn a_handles_path_is_the_tokens_it_was_inserted_with() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        tree.insert(&1, &blocks(&[1, 2, 3]), 10).unwrap();
+        tree.insert(&1, &blocks(&[1, 2]), 11).unwrap();
+        tree.insert(&1, &blocks(&[1, 5]), 12).unwrap();
+        assert_eq!(tree.path_of(10), Some(blocks(&[1, 2, 3])));
+        assert_eq!(tree.path_of(11), Some(blocks(&[1, 2])));
+        assert_eq!(tree.path_of(12), Some(blocks(&[1, 5])));
+        assert_eq!(tree.path_of(13), None);
+    }
+
+    /// **A handle valid only at its end is found where it ends, and subsumes only its own end**
+    /// (ADR-0053).
+    ///
+    /// **Mutation.** Answer `longest` (any holder's depth) for `longest_ending`, or subsume
+    /// prefixes in `insert_ending`: a row moves.
+    #[test]
+    fn a_handle_valid_at_its_end_is_found_where_it_ends() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        assert!(
+            tree.insert_ending(&1, &blocks(&[1, 2]), &[], 10)
+                .unwrap()
+                .is_empty()
+        );
+        // A longer handle on the same path keeps the shorter one: it attaches where 12 cannot.
+        assert!(
+            tree.insert_ending(&1, &blocks(&[1, 2, 3, 4]), &[], 12)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(tree.holds(10));
+        // A prompt matching three blocks hits the handle ending at two, never 12's depth.
+        let prompt = blocks(&[1, 2, 3, 9]);
+        assert_eq!(
+            tree.longest_ending(&1, &prompt, 8),
+            Some(BlockRadixHit {
+                handle: 10,
+                blocks: 2
+            })
+        );
+        assert_eq!(tree.longest(&1, &prompt).unwrap().blocks, 3);
+        // The whole longer path, but capped below it.
+        let whole = blocks(&[1, 2, 3, 4, 5]);
+        assert_eq!(tree.longest_ending(&1, &whole, 8).unwrap().handle, 12);
+        assert_eq!(tree.longest_ending(&1, &whole, 3).unwrap().handle, 10);
+        assert_eq!(tree.longest_ending(&1, &whole, 1), None);
+        // The same end subsumes.
+        assert_eq!(
+            tree.insert_ending(&1, &blocks(&[1, 2]), &[], 13).unwrap(),
+            vec![10]
+        );
+    }
+
+    #[test]
+    fn refusals_change_nothing() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        assert!(BlockRadix::<u64>::new(0).is_err());
+        assert_eq!(
+            tree.insert(&1, &[1, 2, 3], 10),
+            Err(BlockRadixRefusal::NotWholeBlocks {
+                tokens: 3,
+                block_tokens: 4
+            })
+        );
+        assert!(tree.insert(&1, &[], 10).is_err());
+        tree.insert(&1, &blocks(&[1]), 10).unwrap();
+        assert_eq!(
+            tree.insert(&1, &blocks(&[2]), 10),
+            Err(BlockRadixRefusal::HandleInUse { handle: 10 })
+        );
+        assert_eq!(tree.handles(), 1);
+        assert_eq!(tree.nodes(), 2);
+    }
+}

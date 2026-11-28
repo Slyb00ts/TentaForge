@@ -1,0 +1,1181 @@
+// =============================================================================
+// File: graph.metal
+// Description: The tensor-graph kernels of the Apple GPU backend (ADR-0045, group 21): f32 operators over caller-sized tensors, one dispatch per node of the admitted program. Every value lives in one of four buffers (the seat's arena, the request's outputs, the load's weights, the request's inputs) and is named by a space and a byte offset.
+// Example: compiled by `graph_engine::GraphPipelines::compile`; a dispatch binds arena, outputs, weights, inputs, geometry, then a parameter block of 64 words.
+// =============================================================================
+
+// The reference adds products one rounding at a time; a fused multiply-add would differ in the last bit.
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+
+struct G {
+    uint w[64];
+};
+
+// A value's home: 0 the arena, 1 the outputs (both writable), 2 the weights, 3 the inputs.
+inline device const float *src_ptr(device uchar *arena, device uchar *outputs, device const uchar *weights,
+                                   device const uchar *inputs, uint space, uint offset) {
+    device const uchar *base = space == 0 ? (device const uchar *)arena
+        : space == 1 ? (device const uchar *)outputs
+        : space == 2 ? weights : inputs;
+    return (device const float *)(base + offset);
+}
+
+inline device float *dst_ptr(device uchar *arena, device uchar *outputs, uint space, uint offset) {
+    return (device float *)((space == 0 ? arena : outputs) + offset);
+}
+
+#define GRAPH_ARGS \
+    device uchar *arena [[buffer(0)]], device uchar *outputs [[buffer(1)]], \
+    device const uchar *weights [[buffer(2)]], device const uchar *inputs [[buffer(3)]], \
+    device const uint *geometry [[buffer(4)]], constant G &g [[buffer(5)]], \
+    uint id [[thread_position_in_grid]]
+
+#define SRC(space_word, offset_word) src_ptr(arena, outputs, weights, inputs, g.w[space_word], g.w[offset_word])
+#define DST(space_word, offset_word) dst_ptr(arena, outputs, g.w[space_word], g.w[offset_word])
+
+
+// tenta-erf v2: binary32, every step one rounded operation, the reference's coefficients.
+constant uint ERF_NEAR[10] = {0x3F7728F6u, 0xBE0FE8B1u, 0x3CA2A1B4u, 0xBB15C816u, 0x39641552u,
+                              0xB7931CC9u, 0x35A4326Cu, 0xB3A14F68u, 0x318E34B9u, 0xAF6050A4u};
+constant uint ERF_FAR[15] = {0x3F7FDF03u, 0x3B7E27E8u, 0xBC643668u, 0x3CFAAC72u, 0xBD388367u,
+                             0x3D38C34Du, 0xBCE90C2Bu, 0x3BD4B623u, 0x3BF0D391u, 0xBC13DC7Bu,
+                             0x3B5A7FFCu, 0x3ACF644Cu, 0xBAD4CBBEu, 0x37747A27u, 0x3964B69Fu};
+
+inline float tenta_erf(float x) {
+    if (isnan(x)) {
+        return x;
+    }
+    const uint bits = as_type<uint>(x);
+    const uint sign = bits & 0x80000000u;
+    const float a = as_type<float>(bits & 0x7FFFFFFFu);
+    float y;
+    if (a >= as_type<float>(0x407AE148u)) {
+        y = 1.0f;
+    } else if (a < 1.0f) {
+        const float z = a * a;
+        const float t = z * 2.0f - 1.0f;
+        float acc = as_type<float>(ERF_NEAR[9]);
+        for (int i = 8; i >= 0; --i) {
+            acc = acc * t;
+            acc = acc + as_type<float>(ERF_NEAR[i]);
+        }
+        y = a * acc;
+    } else {
+        const float t = a * as_type<float>(0x3F2F57ACu) - as_type<float>(0x3FD7ABD6u);
+        float acc = as_type<float>(ERF_FAR[14]);
+        for (int i = 13; i >= 0; --i) {
+            acc = acc * t;
+            acc = acc + as_type<float>(ERF_FAR[i]);
+        }
+        y = acc > 1.0f ? 1.0f : acc;
+    }
+    return as_type<float>(as_type<uint>(y) | sign);
+}
+
+// The parameterless unary operators of g_unary, one expression each (a chain runs them in a thread).
+inline float chain_unary(uint code, float x) {
+    switch (code) {
+        case 1: return (x > 0.0f || isnan(x)) ? x : 0.0f;
+        case 4: return precise::sqrt(x);
+        case 5: return x * x;
+        case 6: return tenta_erf(x);
+        case 7: return precise::tanh(x);
+        case 8: return precise::sin(x);
+        case 9: return precise::cos(x);
+        case 10: return precise::exp(x);
+        case 11: return 1.0f / x;
+        case 12: {
+            float t = precise::exp(x);
+            float u = 1.0f + t;
+            return x > 38.0f ? x : (u == 1.0f ? t : precise::log(u) * (t / (u - 1.0f)));
+        }
+        default: return isnan(x) ? x : 1.0f / (1.0f + precise::exp(-x));
+    }
+}
+
+// A chain of elementwise operations on the value `x` of element `i` of the result, the intermediate
+// results kept in registers. The block at word `base`: +0 the operation count | hold the first value
+// back << 8; operation k at base + 1 + 4k: +0 code (below 20 a unary operator of g_unary, 3 HardSigmoid
+// with alpha and beta in +2/+3 as f32 bits; 21 Add, 22 Sub, 23 Mul, 24 Div) | stream is a << 8 | side
+// indexing << 9 (0 same element, 1 one scalar, 2 i % p1, 3 (i / p1) % p2, 4 the value held back) | side
+// space << 12 | hold the result back << 15, +1 side offset, +2 p1, +3 p2. A convolution's epilogue names
+// its output channel `co` of `m` over planes of `plane` elements, so the (i / p1) % p2 of a per-channel
+// side is `co` there (the same index, without the division); `plane` 0 names none.
+// Where a thread's chain values lie: value r * PX + p (r < ROWS, p < PX) is element at0 + r * at_step + p
+// of the result, of channel ch0 + r * ch_step; a column p at or past `live` is outside the result (it
+// reads no side and the caller does not store it). `plane` and `m` are a convolution's (0: none).
+struct ChainSpan {
+    uint at0, at_step, ch0, ch_step, live, plane, m;
+};
+
+// `chain_values` runs the chain on a thread's ROWS * PX values at once, each operation decoded once for
+// all of them.
+template <uint ROWS, uint PX>
+inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan span, device uchar *arena,
+                         device uchar *outputs, device const uchar *weights, device const uchar *inputs) {
+    const uint head = g.w[base];
+    float held[ROWS * PX];
+    for (uint n = 0; n < ROWS * PX; ++n) {
+        held[n] = (head & 256u) != 0 ? x[n] : 0.0f;
+    }
+    const uint count = head & 255u;
+    for (uint k = 0; k < count; ++k) {
+        const uint at_word = base + 1 + 4 * k;
+        const uint op = g.w[at_word];
+        const uint code = op & 255u;
+        if (code == 3u) {
+            const float alpha = as_type<float>(g.w[at_word + 2]), beta = as_type<float>(g.w[at_word + 3]);
+            for (uint n = 0; n < ROWS * PX; ++n) {
+                const float v = alpha * x[n] + beta;
+                const float t = (v > 1.0f || isnan(v)) ? 1.0f : v;
+                x[n] = t > 0.0f ? t : 0.0f;
+            }
+        } else if (code < 20u) {
+            for (uint n = 0; n < ROWS * PX; ++n) {
+                x[n] = chain_unary(code, x[n]);
+            }
+        } else {
+            const uint mode = (op >> 9) & 7u;
+            const uint p1 = g.w[at_word + 2], p2 = g.w[at_word + 3];
+            const bool per_channel = mode == 3u && p1 == span.plane && p2 == span.m;
+            device const float *side = src_ptr(arena, outputs, weights, inputs, (op >> 12) & 3u, g.w[at_word + 1]);
+            const bool stream_is_a = ((op >> 8) & 1u) != 0;
+            for (uint r = 0; r < ROWS; ++r) {
+                for (uint p = 0; p < PX; ++p) {
+                    const uint n = r * PX + p;
+                    float y = held[n];
+                    if (mode != 4u) {
+                        uint i = span.at0 + r * span.at_step + p;
+                        if (mode == 1u) {
+                            i = 0;
+                        } else if (mode == 2u) {
+                            i = i % p1;
+                        } else if (per_channel) {
+                            i = span.ch0 + r * span.ch_step;
+                        } else if (mode == 3u) {
+                            i = (i / p1) % p2;
+                        }
+                        y = p < span.live ? side[i] : 0.0f;
+                    }
+                    const float a = stream_is_a ? x[n] : y;
+                    const float b = stream_is_a ? y : x[n];
+                    switch (code) {
+                        case 21: x[n] = a + b; break;
+                        case 22: x[n] = a - b; break;
+                        case 23: x[n] = a * b; break;
+                        default: x[n] = a / b; break;
+                    }
+                }
+            }
+        }
+        if ((op & (1u << 15)) != 0) {
+            for (uint n = 0; n < ROWS * PX; ++n) {
+                held[n] = x[n];
+            }
+        }
+    }
+}
+
+inline float chain_apply(constant G &g, uint base, float x, uint i, device uchar *arena, device uchar *outputs,
+                         device const uchar *weights, device const uchar *inputs) {
+    float value[1] = {x};
+    chain_values<1, 1>(g, base, value, ChainSpan{i, 0, 0, 0, 1, 0, 0}, arena, outputs, weights, inputs);
+    return value[0];
+}
+
+// Conv-11 on NCHW f32. w: 0/1 destination, 2/3 x, 4/5 w, 6/7 bias, 8 has_bias, 9 n, 10 c, 11 h, 12 w,
+// 13 m, 14 c per group, 15 kh, 16 kw, 17 ho, 18 wo, 19 sh, 20 sw, 21 pad top, 22 pad left,
+// 23 dilation h, 24 dilation w, 25 outputs per group, 26 total.
+// This is the REFERENCE kernel (one thread per output value): the engine no longer dispatches it, the
+// tests run it beside `g_conv_tiled` and demand the same bits.
+kernel void g_conv_ref(GRAPH_ARGS) {
+    if (id >= g.w[26]) {
+        return;
+    }
+    const uint n = g.w[9], c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13], cg = g.w[14];
+    const uint kh = g.w[15], kw = g.w[16], ho = g.w[17], wo = g.w[18];
+    const uint ox = id % wo;
+    const uint oy = (id / wo) % ho;
+    const uint co = (id / (wo * ho)) % m;
+    const uint batch = id / (wo * ho * m);
+    device const float *x = SRC(2, 3);
+    device const float *w = SRC(4, 5);
+    const uint first_input = (co / g.w[25]) * cg;
+    const int row_start = int(oy * g.w[19]) - int(g.w[21]);
+    const int col_start = int(ox * g.w[20]) - int(g.w[22]);
+    float acc = 0.0f;
+    for (uint channel = 0; channel < cg; ++channel) {
+        device const float *plane = x + ulong((batch * c + first_input + channel)) * h * width;
+        device const float *filter = w + ulong(co * cg + channel) * kh * kw;
+        for (uint i = 0; i < kh; ++i) {
+            const int row = row_start + int(i * g.w[23]);
+            for (uint j = 0; j < kw; ++j) {
+                const int col = col_start + int(j * g.w[24]);
+                float value = 0.0f;
+                if (row >= 0 && row < int(h) && col >= 0 && col < int(width)) {
+                    value = plane[row * int(width) + col];
+                }
+                acc += value * filter[i * kw + j];
+            }
+        }
+    }
+    if (g.w[8] != 0) {
+        acc += SRC(6, 7)[co];
+    }
+    DST(0, 1)[id] = acc;
+    (void)n;
+}
+
+// Conv-11 register tile: one thread computes CO output channels by PX consecutive output columns of
+// one row, so each loaded weight serves PX outputs and each loaded input CO outputs. Every output
+// still adds its products one at a time in g_conv_ref's order (channel, kernel row, kernel column;
+// contraction is off for the file) and takes its bias last, so the bits are g_conv_ref's. The host
+// dispatches it only when the CO channels of a tile share a group (outputs per group % CO == 0).
+// Same words as g_conv_ref; the thread count is n * (m / CO) * ho * ceil(wo / PX).
+// The `_chained` instantiation (CHAINED) runs the chain of words 31..63 (chain_values) on the tile's values
+// before it stores them; the plain one is the kernel without it. The 32-value tile (8 by 4) has none: with the
+// chain's held-back values beside them it ran slower than the plain tile and the chain's own dispatch (yunet).
+template <uint CO, uint PX, bool CHAINED>
+kernel void g_conv_tiled(GRAPH_ARGS) {
+    const uint c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13], cg = g.w[14];
+    const uint kh = g.w[15], kw = g.w[16], ho = g.w[17], wo = g.w[18];
+    const uint sw = g.w[20], dh = g.w[23], dw = g.w[24];
+    const uint blocks_x = (wo + PX - 1) / PX;
+    const uint blocks_m = m / CO;
+    if (id >= g.w[9] * blocks_m * ho * blocks_x) {
+        return;
+    }
+    const uint xb = id % blocks_x;
+    const uint oy = (id / blocks_x) % ho;
+    const uint cb = (id / (blocks_x * ho)) % blocks_m;
+    const uint batch = id / (blocks_x * ho * blocks_m);
+    const uint ox0 = xb * PX;
+    const uint co0 = cb * CO;
+    device const float *x = SRC(2, 3);
+    device const float *w = SRC(4, 5);
+    const uint first_input = (co0 / g.w[25]) * cg;
+    const int row_start = int(oy * g.w[19]) - int(g.w[21]);
+    int col_start[PX];
+    for (uint p = 0; p < PX; ++p) {
+        col_start[p] = int((ox0 + p) * sw) - int(g.w[22]);
+    }
+    float acc[CO][PX];
+    for (uint k = 0; k < CO; ++k) {
+        for (uint p = 0; p < PX; ++p) {
+            acc[k][p] = 0.0f;
+        }
+    }
+    const uint taps = kh * kw;
+    for (uint channel = 0; channel < cg; ++channel) {
+        device const float *plane = x + ulong((batch * c + first_input + channel)) * h * width;
+        device const float *filter = w + ulong(co0 * cg + channel) * taps;
+        for (uint i = 0; i < kh; ++i) {
+            const int row = row_start + int(i * dh);
+            const bool row_in = row >= 0 && row < int(h);
+            device const float *line = plane + row * int(width);
+            for (uint j = 0; j < kw; ++j) {
+                float wv[CO];
+                for (uint k = 0; k < CO; ++k) {
+                    wv[k] = filter[ulong(k) * cg * taps + i * kw + j];
+                }
+                for (uint p = 0; p < PX; ++p) {
+                    const int col = col_start[p] + int(j * dw);
+                    float value = 0.0f;
+                    if (row_in && col >= 0 && col < int(width)) {
+                        value = line[col];
+                    }
+                    for (uint k = 0; k < CO; ++k) {
+                        acc[k][p] += value * wv[k];
+                    }
+                }
+            }
+        }
+    }
+    device float *out = DST(0, 1);
+    if (CHAINED) {
+        // The chain of this convolution's epilogue (words 31..63, chain_values) on the tile's values.
+        float v[CO * PX];
+        for (uint k = 0; k < CO; ++k) {
+            const float bias = g.w[8] != 0 ? SRC(6, 7)[co0 + k] : 0.0f;
+            for (uint p = 0; p < PX; ++p) {
+                v[k * PX + p] = g.w[8] != 0 ? acc[k][p] + bias : acc[k][p];
+            }
+        }
+        const uint first = ((batch * m + co0) * ho + oy) * wo + ox0;
+        const ChainSpan span{first, ho * wo, co0, 1, wo - ox0, ho * wo, m};
+        chain_values<CO, PX>(g, 31, v, span, arena, outputs, weights, inputs);
+        for (uint k = 0; k < CO; ++k) {
+            for (uint p = 0; p < PX; ++p) {
+                if (ox0 + p < wo) {
+                    out[first + k * ho * wo + p] = v[k * PX + p];
+                }
+            }
+        }
+        return;
+    }
+    for (uint k = 0; k < CO; ++k) {
+        const uint co = co0 + k;
+        if (g.w[8] != 0) {
+            const float bias = SRC(6, 7)[co];
+            for (uint p = 0; p < PX; ++p) {
+                acc[k][p] += bias;
+            }
+        }
+        for (uint p = 0; p < PX; ++p) {
+            if (ox0 + p < wo) {
+                out[((ulong(batch) * m + co) * ho + oy) * wo + ox0 + p] = acc[k][p];
+            }
+        }
+    }
+}
+
+#define GRAPH_ARGS_TYPES \
+    device uchar *, device uchar *, device const uchar *, device const uchar *, device const uint *, \
+    constant G &, uint
+template [[host_name("g_conv_c8p4")]] kernel void g_conv_tiled<8, 4, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c8p2")]] kernel void g_conv_tiled<8, 2, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c8p2_chained")]] kernel void g_conv_tiled<8, 2, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c4p4")]] kernel void g_conv_tiled<4, 4, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c4p4_chained")]] kernel void g_conv_tiled<4, 4, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c4p2")]] kernel void g_conv_tiled<4, 2, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c4p2_chained")]] kernel void g_conv_tiled<4, 2, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c4p1")]] kernel void g_conv_tiled<4, 1, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c4p1_chained")]] kernel void g_conv_tiled<4, 1, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c2p4")]] kernel void g_conv_tiled<2, 4, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c2p4_chained")]] kernel void g_conv_tiled<2, 4, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c2p2")]] kernel void g_conv_tiled<2, 2, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c2p2_chained")]] kernel void g_conv_tiled<2, 2, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c2p1")]] kernel void g_conv_tiled<2, 1, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c2p1_chained")]] kernel void g_conv_tiled<2, 1, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p8")]] kernel void g_conv_tiled<1, 8, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p8_chained")]] kernel void g_conv_tiled<1, 8, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p4")]] kernel void g_conv_tiled<1, 4, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p4_chained")]] kernel void g_conv_tiled<1, 4, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p2")]] kernel void g_conv_tiled<1, 2, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p2_chained")]] kernel void g_conv_tiled<1, 2, true>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p1")]] kernel void g_conv_tiled<1, 1, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c1p1_chained")]] kernel void g_conv_tiled<1, 1, true>(GRAPH_ARGS_TYPES);
+
+// Pointwise Conv-11 (1x1, stride 1, no padding, one group) as a matrix product on the matrix units:
+// out[n][co][p] = sum over c of w[co][c] * x[n][c][p] + bias[co], p over the h * w positions. The sum is
+// not in the reference's order (Conv is held to its dot bound, not to the bit). One threadgroup is eight
+// SIMD groups in a 4 (co) by 2 (p) arrangement of 16 by 16 tiles: 64 outputs channels by 32 positions;
+// co and p are multiples of 16, c of 8. w as g_conv, 27: tiles over p, 28: tiles over co.
+template <bool CHAINED>
+kernel void g_conv_pw(GRAPH_ARGS) {
+    const uint group = id / 256;
+    const uint simd = (id % 256) / 32;
+    const uint lane = id % 32;
+    const uint c = g.w[10], m = g.w[13], positions = g.w[11] * g.w[12];
+    const uint tiles_p = g.w[27], tiles_m = g.w[28];
+    const uint tile_p = group % tiles_p;
+    const uint tile_m = (group / tiles_p) % tiles_m;
+    const uint batch = group / (tiles_p * tiles_m);
+    const uint co0 = tile_m * 64 + (simd % 4) * 16;
+    const uint p0 = tile_p * 32 + (simd / 4) * 16;
+    if (batch >= g.w[9] || co0 >= m || p0 >= positions) {
+        return;
+    }
+    device const float *x = SRC(2, 3) + ulong(batch) * c * positions;
+    device const float *w = SRC(4, 5);
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    uint k = 0;
+    // Sixteen channels a turn: all eight operand tiles are loaded before the first product, so the
+    // loads of the second half are in flight while the first half multiplies (the order of the sum
+    // is the same as eight at a time).
+    for (; k + 16 <= c; k += 16) {
+        simdgroup_float8x8 a[2][2], b[2][2];
+        for (uint h = 0; h < 2; ++h) {
+            simdgroup_load(a[h][0], w + ulong(co0) * c + k + 8 * h, c);
+            simdgroup_load(a[h][1], w + ulong(co0 + 8) * c + k + 8 * h, c);
+            simdgroup_load(b[h][0], x + ulong(k + 8 * h) * positions + p0, positions);
+            simdgroup_load(b[h][1], x + ulong(k + 8 * h) * positions + p0 + 8, positions);
+        }
+        for (uint h = 0; h < 2; ++h) {
+            for (uint i = 0; i < 2; ++i) {
+                for (uint j = 0; j < 2; ++j) {
+                    simdgroup_multiply_accumulate(acc[i][j], a[h][i], b[h][j], acc[i][j]);
+                }
+            }
+        }
+    }
+    for (; k < c; k += 8) {
+        simdgroup_float8x8 a[2], b[2];
+        simdgroup_load(a[0], w + ulong(co0) * c + k, c);
+        simdgroup_load(a[1], w + ulong(co0 + 8) * c + k, c);
+        simdgroup_load(b[0], x + ulong(k) * positions + p0, positions);
+        simdgroup_load(b[1], x + ulong(k) * positions + p0 + 8, positions);
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) {
+                simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+    }
+    device float *out = DST(0, 1) + ulong(batch) * m * positions;
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            simdgroup_store(acc[i][j], out + ulong(co0 + 8 * i) * positions + p0 + 8 * j, positions);
+        }
+    }
+    // The chained kernel (`g_conv_pw_chained`) runs the chain of words 31..63 (chain_values): a
+    // lane rereads its eight elements as the bias pass does, takes the bias, runs the chain and stores the
+    // results over them (the host gives the chain's result no byte a thread of this step reads).
+    if (CHAINED) {
+        simdgroup_barrier(mem_flags::mem_device);
+        device const float *bias = SRC(6, 7);
+        // Lane l holds the elements l + 32 n (n < 8): row co0 + l / 16 + 2 n, column p0 + l % 16.
+        const uint row0 = co0 + lane / 16, column = p0 + lane % 16;
+        float v[8];
+        for (uint n = 0; n < 8; ++n) {
+            const float stored = out[ulong(row0 + 2 * n) * positions + column];
+            v[n] = g.w[8] != 0 ? stored + bias[row0 + 2 * n] : stored;
+        }
+        const ChainSpan span{(batch * m + row0) * positions + column, 2 * positions, row0, 2, 1, positions, m};
+        chain_values<8, 1>(g, 31, v, span, arena, outputs, weights, inputs);
+        for (uint n = 0; n < 8; ++n) {
+            out[ulong(row0 + 2 * n) * positions + column] = v[n];
+        }
+    } else if (g.w[8] != 0) {
+        simdgroup_barrier(mem_flags::mem_device);
+        device const float *bias = SRC(6, 7);
+        for (uint e = lane; e < 256; e += 32) {
+            const uint row = co0 + e / 16;
+            out[ulong(row) * positions + p0 + e % 16] += bias[row];
+        }
+    }
+}
+
+template [[host_name("g_conv_pw")]] kernel void g_conv_pw<false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_pw_chained")]] kernel void g_conv_pw<true>(GRAPH_ARGS_TYPES);
+
+// A 1-D Conv-11 (kernel 1 by kw, one group, stride 1, height 1) as the same matrix product with the taps
+// folded into the sum: out[co][p] = sum over (c, j) of w[co][c][j] * x[c][p + j * dilation - pad], the
+// weights read as the matrix [m][cg * kw] they are and the input as the matrix [cg * kw][p] of shifted
+// rows (zero outside the signal). Both are staged in threadgroup memory, 16 of the folded k at a time.
+// Held to Conv's dot bound, not to the bit. w as g_conv_pw; the extents m and wo are multiples of 16.
+kernel void g_conv_tap(GRAPH_ARGS) {
+    threadgroup float a_tile[64][16];
+    threadgroup float b_tile[16][32];
+    const uint group = id / 256;
+    const uint t = id % 256;
+    const uint simd = t / 32;
+    const uint lane = t % 32;
+    const uint c_total = g.w[10], width = g.w[12], m = g.w[13], cg = g.w[14], kw = g.w[16], wo = g.w[18];
+    const uint pad = g.w[22], dilation = g.w[24];
+    const uint tiles_p = g.w[27], tiles_m = g.w[28];
+    const uint tile_p = group % tiles_p;
+    const uint tile_m = (group / tiles_p) % tiles_m;
+    const uint batch = group / (tiles_p * tiles_m);
+    const uint co_base = tile_m * 64, p_base = tile_p * 32;
+    const uint co0 = co_base + (simd % 4) * 16;
+    const uint p0 = p_base + (simd / 4) * 16;
+    const bool active = batch < g.w[9] && co0 < m && p0 < wo;
+    const uint depth = cg * kw;
+    device const float *x = SRC(2, 3) + ulong(batch) * c_total * width;
+    device const float *w = SRC(4, 5);
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint k0 = 0; k0 < depth; k0 += 16) {
+        for (uint e = t; e < 64 * 16; e += 256) {
+            const uint r = e / 16, c = e % 16;
+            const uint co = co_base + r, kk = k0 + c;
+            a_tile[r][c] = (co < m && kk < depth) ? w[ulong(co) * depth + kk] : 0.0f;
+        }
+        for (uint e = t; e < 16 * 32; e += 256) {
+            const uint r = e / 32, c = e % 32;
+            const uint kk = k0 + r, p = p_base + c;
+            float v = 0.0f;
+            if (kk < depth && p < wo) {
+                const int col = int(p) + int((kk % kw) * dilation) - int(pad);
+                if (col >= 0 && col < int(width)) {
+                    v = x[ulong(kk / kw) * width + col];
+                }
+            }
+            b_tile[r][c] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (uint half_step = 0; half_step < 2; ++half_step) {
+                simdgroup_float8x8 a[2], b[2];
+                const uint row = (simd % 4) * 16, col = (simd / 4) * 16;
+                simdgroup_load(a[0], &a_tile[row][half_step * 8], 16);
+                simdgroup_load(a[1], &a_tile[row + 8][half_step * 8], 16);
+                simdgroup_load(b[0], &b_tile[half_step * 8][col], 32);
+                simdgroup_load(b[1], &b_tile[half_step * 8][col + 8], 32);
+                for (uint i = 0; i < 2; ++i) {
+                    for (uint j = 0; j < 2; ++j) {
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!active) {
+        return;
+    }
+    device float *out = DST(0, 1) + ulong(batch) * m * wo;
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            simdgroup_store(acc[i][j], out + ulong(co0 + 8 * i) * wo + p0 + 8 * j, wo);
+        }
+    }
+    if (g.w[8] != 0) {
+        simdgroup_barrier(mem_flags::mem_device);
+        device const float *bias = SRC(6, 7);
+        for (uint e = lane; e < 256; e += 32) {
+            const uint row = co0 + e / 16;
+            out[ulong(row) * wo + p0 + e % 16] += bias[row];
+        }
+    }
+}
+
+// MaxPool-8 on NCHW f32 (a NaN in the window gives NaN). w: 0/1 destination, 2/3 x, 4 planes (n * c),
+// 5 h, 6 w, 7 ho, 8 wo, 9 kh, 10 kw, 11 sh, 12 sw, 13 pad top, 14 pad left, 15 total.
+kernel void g_maxpool(GRAPH_ARGS) {
+    if (id >= g.w[15]) {
+        return;
+    }
+    const uint h = g.w[5], width = g.w[6], ho = g.w[7], wo = g.w[8], kh = g.w[9], kw = g.w[10];
+    const uint ox = id % wo;
+    const uint oy = (id / wo) % ho;
+    const uint plane_index = id / (wo * ho);
+    device const float *plane = SRC(2, 3) + ulong(plane_index) * h * width;
+    const int row_start = int(oy * g.w[11]) - int(g.w[13]);
+    const int col_start = int(ox * g.w[12]) - int(g.w[14]);
+    float best = -INFINITY;
+    bool nan = false;
+    for (uint i = 0; i < kh; ++i) {
+        const int row = row_start + int(i);
+        if (row < 0 || row >= int(h)) {
+            continue;
+        }
+        for (uint j = 0; j < kw; ++j) {
+            const int col = col_start + int(j);
+            if (col < 0 || col >= int(width)) {
+                continue;
+            }
+            const float value = plane[row * int(width) + col];
+            if (isnan(value)) {
+                nan = true;
+            } else if (value > best) {
+                best = value;
+            }
+        }
+    }
+    DST(0, 1)[id] = nan ? NAN : best;
+}
+
+// One element a thread, read through per-axis offset maps: element i of the result has the
+// multi-index (i_0 .. i_{r-1}) over the result extents, and reads the source at the sum of
+// geometry[map_k + i_k]. w: 0/1 destination, 2/3 source a, 4/5 source b, 6 rank, 7 total, 8 op
+// (0 copy of a, 1 a + b, 2 a - b, 3 a * b, 4 a / b), 9..16 extents, 17..24 map starts of a,
+// 25..32 map starts of b, 33..40 map starts of the destination (read when w[42] is 1: the result
+// goes to w[43] + the sum of its maps, a scatter, as a Concat operand needs; otherwise to the
+// thread's own index), 41 the element offset added to a's index.
+kernel void g_map(GRAPH_ARGS) {
+    if (id >= g.w[7]) {
+        return;
+    }
+    const uint rank = g.w[6];
+    uint rest = id;
+    uint a_at = g.w[41], b_at = 0, d_at = g.w[43];
+    for (uint k = rank; k > 0; --k) {
+        const uint axis = k - 1;
+        const uint extent = g.w[9 + axis];
+        const uint index = rest % extent;
+        rest /= extent;
+        if (g.w[44] != 0) {
+            // 44: the maps are strides (the axes were merged on the host), not tables.
+            a_at += index * g.w[17 + axis];
+            b_at += index * g.w[25 + axis];
+        } else {
+            a_at += geometry[g.w[17 + axis] + index];
+            b_at += geometry[g.w[25 + axis] + index];
+        }
+        if (g.w[42] != 0) {
+            d_at += geometry[g.w[33 + axis] + index];
+        }
+    }
+    const float a = SRC(2, 3)[a_at];
+    float r;
+    switch (g.w[8]) {
+        case 0: r = a; break;
+        case 1: r = a + SRC(4, 5)[b_at]; break;
+        case 2: r = a - SRC(4, 5)[b_at]; break;
+        case 3: r = a * SRC(4, 5)[b_at]; break;
+        case 5: {
+            const float slope = SRC(4, 5)[b_at];
+            r = a < 0.0f ? slope * a : a;
+            break;
+        }
+        case 6:
+            ((device uchar *)DST(0, 1))[g.w[42] != 0 ? d_at : id] = a == SRC(4, 5)[b_at] ? 1 : 0;
+            return;
+        default: r = a / SRC(4, 5)[b_at]; break;
+    }
+    DST(0, 1)[g.w[42] != 0 ? d_at : id] = r;
+}
+
+// Elementwise on one operand. w: 0/1 destination, 2/3 source, 4 count, 5 op (0 copy, 1 Relu,
+// 2 Sigmoid, 3 HardSigmoid with alpha in w[6] and beta in w[7] as f32 bits, 4 Sqrt, 5 x * x, 6 Erf, 7 Tanh, 8 Sin, 9 Cos, 10 Exp, 11 Reciprocal, 12 Softplus,
+// 13 Clip with the bounds in w[6] (lo) and w[7] (hi) as f32 bits and w[8] bit 0 'has lo', bit 1 'has hi', 14 fill with the f32 bits in w[6],
+// 15 a constant list read from the geometry at w[6]; both ignore the source).
+kernel void g_unary(GRAPH_ARGS) {
+    if (id >= g.w[4]) {
+        return;
+    }
+    const float x = SRC(2, 3)[id];
+    float r;
+    switch (g.w[5]) {
+        case 0: r = x; break;
+        case 1: r = (x > 0.0f || isnan(x)) ? x : 0.0f; break;
+        case 3: {
+            const float v = as_type<float>(g.w[6]) * x + as_type<float>(g.w[7]);
+            const float t = (v > 1.0f || isnan(v)) ? 1.0f : v;
+            r = t > 0.0f ? t : 0.0f;
+            break;
+        }
+        case 4: r = precise::sqrt(x); break;
+        case 5: r = x * x; break;
+        case 6: r = tenta_erf(x); break;
+        case 7: r = precise::tanh(x); break;
+        case 8: r = precise::sin(x); break;
+        case 9: r = precise::cos(x); break;
+        case 10: r = precise::exp(x); break;
+        case 11: r = 1.0f / x; break;
+        case 12: {
+            float t = precise::exp(x);
+            float u = 1.0f + t;
+            r = x > 38.0f ? x : (u == 1.0f ? t : precise::log(u) * (t / (u - 1.0f)));
+            break;
+        }
+        case 13: {
+            r = x;
+            if (!isnan(x)) {
+                if ((g.w[8] & 1) != 0 && x < as_type<float>(g.w[6])) {
+                    r = as_type<float>(g.w[6]);
+                }
+                if ((g.w[8] & 2) != 0 && r > as_type<float>(g.w[7])) {
+                    r = as_type<float>(g.w[7]);
+                }
+            }
+            break;
+        }
+        case 14: r = as_type<float>(g.w[6]); break;
+        case 15: r = as_type<float>(geometry[g.w[6] + id]); break;
+        default: r = isnan(x) ? x : 1.0f / (1.0f + precise::exp(-x)); break;
+    }
+    DST(0, 1)[id] = r;
+}
+
+// A chain of elementwise operations, one element a thread. w: 0/1 destination, 2/3 stream source,
+// 4 count, the chain block (chain_apply) at 6.
+kernel void g_chain(GRAPH_ARGS) {
+    if (id >= g.w[4]) {
+        return;
+    }
+    const float x = SRC(2, 3)[id];
+    DST(0, 1)[id] = chain_apply(g, 6, x, id, arena, outputs, weights, inputs);
+}
+
+// BatchNormalization-9, inference form, each operation rounded. w: 0/1 destination, 2/3 x, 4/5 scale,
+// 6/7 bias, 8/9 mean, 10/11 variance, 12 epsilon bits, 13 channels, 14 plane, 15 total.
+kernel void g_batchnorm(GRAPH_ARGS) {
+    if (id >= g.w[15]) {
+        return;
+    }
+    const uint c = (id / max(g.w[14], 1u)) % max(g.w[13], 1u);
+    const float d = SRC(2, 3)[id] - SRC(8, 9)[c];
+    const float t = sqrt(SRC(10, 11)[c] + as_type<float>(g.w[12]));
+    const float q = d / t;
+    DST(0, 1)[id] = q * SRC(4, 5)[c] + SRC(6, 7)[c];
+}
+
+// GlobalAveragePool-1, the serial reference: one thread a plane, the sum in row-major order from +0.0, one
+// division. Only the tests build it (graph_gap_tests.rs); the engine does not.
+// w: 0/1 destination, 2/3 x, 4 planes, 5 plane size.
+kernel void g_gap_serial(GRAPH_ARGS) {
+    if (id >= g.w[4]) {
+        return;
+    }
+    device const float *plane = SRC(2, 3) + ulong(id) * g.w[5];
+    float sum = 0.0f;
+    for (uint i = 0; i < g.w[5]; ++i) {
+        sum += plane[i];
+    }
+    DST(0, 1)[id] = g.w[6] != 0 ? sum : sum / float(g.w[5]);
+}
+
+// GlobalAveragePool-1 as a fixed reduction (owner decision 2026-11-05, TF-P02-104: a numerics exception for the Apple
+// GPU graph engine). The definition is the single written one in
+// evidence/TF-P02-104/graph-globalavgpool-fixed-order-sm86-20261105.md ("Reduction definition"), which the NVIDIA
+// kernel and the CPU executor implement too; the AMD kernel still sums one ascending chain (as `g_gap_serial` does), so
+// bit equality with it is claimed only once it lands the definition. Apple matches the shared golden file
+// (globalavgpool-reduction-golden.txt) except where subnormals enter the sum: this GPU flushes them to zero. All
+// binary32 adds and one
+// division, so it is the same on every Apple GPU: 256 partials, partial p the ascending-order sum from +0.0 of the elements i with i % 256 == p (empty
+// partials stay +0.0); partials 32 w .. 32 w + 31 are warp w's lanes, reduced by the xor-shuffle tree 16, 8, 4, 2, 1;
+// the eight warp sums are added left to right; one division by f32(N). One SIMD group does a whole plane here: lane l
+// keeps the eight partials 32 w + l (w = 0..7), which are independent chains, then each warp's tree is run on its
+// own value, so every addition is the 256-thread kernel's. A function of the plane size only. w: 0/1 destination,
+// 2/3 x, 4 planes, 5 plane size, 6 sum only (no division).
+kernel void g_gap(GRAPH_ARGS) {
+    const uint plane_id = id / 32;
+    const uint lane = id % 32;
+    if (plane_id >= g.w[4]) {
+        return;
+    }
+    const uint n = g.w[5];
+    device const float *plane = SRC(2, 3) + ulong(plane_id) * n;
+    float part[8];
+    for (uint w = 0; w < 8; ++w) {
+        part[w] = 0.0f;
+    }
+    uint base = 0;
+    for (; base + 256 <= n; base += 256) {
+        for (uint w = 0; w < 8; ++w) {
+            part[w] += plane[base + w * 32 + lane];
+        }
+    }
+    if (base < n) {
+        for (uint w = 0; w < 8; ++w) {
+            const uint at = base + w * 32 + lane;
+            if (at < n) {
+                part[w] += plane[at];
+            }
+        }
+    }
+    float sum = 0.0f;
+    for (uint w = 0; w < 8; ++w) {
+        float v = part[w];
+        v += simd_shuffle_xor(v, 16);
+        v += simd_shuffle_xor(v, 8);
+        v += simd_shuffle_xor(v, 4);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 1);
+        sum = w == 0 ? v : sum + v;
+    }
+    if (lane == 0) {
+        DST(0, 1)[plane_id] = g.w[6] != 0 ? sum : sum / float(n);
+    }
+}
+
+// ConvTranspose-11, kernel equal to stride, one group, no padding. w: 0/1 destination, 2/3 x, 4/5 w,
+// 6/7 bias, 8 has_bias, 9 c, 10 h, 11 w, 12 m, 13 kh, 14 kw, 15 ho, 16 wo, 17 total.
+kernel void g_convt(GRAPH_ARGS) {
+    if (id >= g.w[17]) {
+        return;
+    }
+    const uint c_ = g.w[9], h_ = g.w[10], w_ = g.w[11], m_ = g.w[12], kh = g.w[13], kw = g.w[14];
+    const uint ho = g.w[15], wo = g.w[16];
+    const uint ow = id % wo;
+    const uint oh = (id / wo) % ho;
+    const uint m = (id / (wo * ho)) % m_;
+    const uint n = id / (wo * ho * m_);
+    const uint ih = oh / kh, iw = ow / kw, th = oh % kh, tw = ow % kw;
+    device const float *x = SRC(2, 3);
+    device const float *w = SRC(4, 5);
+    float acc = 0.0f;
+    for (uint c = 0; c < c_; ++c) {
+        const float xv = x[ulong((n * c_ + c) * h_ + ih) * w_ + iw];
+        const float wv = w[ulong((c * m_ + m) * kh + th) * kw + tw];
+        acc += xv * wv;
+    }
+    if (g.w[8] != 0) {
+        acc += SRC(6, 7)[m];
+    }
+    DST(0, 1)[id] = acc;
+}
+
+// ReduceMean over the last axis: one thread a row, the sum ascending from +0.0, one division (none when w[6] is 1: ReduceSum).
+// w: 0/1 destination, 2/3 x, 4 rows, 5 extent, 6 sum only.
+kernel void g_reduce_mean(GRAPH_ARGS) {
+    if (id >= g.w[4]) {
+        return;
+    }
+    device const float *row = SRC(2, 3) + ulong(id) * g.w[5];
+    float sum = 0.0f;
+    for (uint i = 0; i < g.w[5]; ++i) {
+        sum += row[i];
+    }
+    DST(0, 1)[id] = g.w[6] != 0 ? sum : sum / float(g.w[5]);
+}
+
+// ArgMax and ReduceMax over the last axis (ADR-0045 amendment of 2026-11-04): one threadgroup of 256 threads a row. The elements are
+// compared as integers (the sign-magnitude order of the bits, both zeros one key), so a device that flushes subnormal operands in
+// float compares cannot change an answer: the comparison is exact, and a pick is a copy of one element. Each thread walks its strided
+// elements ascending and keeps the first element whose key is strictly larger than what it holds (a NaN never wins); the threads of
+// a SIMD group are then merged by key, the lowest index among equal keys, and the eight groups the same way through threadgroup
+// memory. Maximum and lowest-index-among-equal are exact in any order, so no summation order is involved. A row of nothing but NaN
+// gives index 4294967295 and value negative infinity. w: 0/1 destination, 2/3 x, 4 rows, 5 extent, 6 index (an int64 result) or value.
+inline int pick_key(uint bits) {
+    const uint magnitude = bits & 0x7FFFFFFFu;
+    return (bits >> 31) != 0u ? -int(magnitude) : int(magnitude);
+}
+
+struct Pick {
+    int key;
+    uint bits;
+    uint at;
+};
+
+inline bool pick_beats(Pick a, Pick b) {
+    return a.at != 0xFFFFFFFFu && (b.at == 0xFFFFFFFFu || a.key > b.key || (a.key == b.key && a.at < b.at));
+}
+
+kernel void g_pick_row(GRAPH_ARGS) {
+    threadgroup Pick staged[8];
+    const uint row_id = id / 256;
+    const uint local = id % 256;
+    const uint lane = local % 32;
+    if (row_id >= g.w[4]) {
+        return;
+    }
+    const uint n = g.w[5];
+    device const uint *row = (device const uint *)(SRC(2, 3) + ulong(row_id) * n);
+    Pick mine = {0, 0xFF800000u, 0xFFFFFFFFu};
+    for (uint i = local; i < n; i += 256) {
+        const uint bits = row[i];
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+            continue;
+        }
+        const int key = pick_key(bits);
+        if (mine.at == 0xFFFFFFFFu || key > mine.key) {
+            mine = {key, bits, i};
+        }
+    }
+    Pick top = mine;
+    for (uint other = 0; other < 32; ++other) {
+        const Pick candidate = {simd_shuffle(mine.key, other), simd_shuffle(mine.bits, other), simd_shuffle(mine.at, other)};
+        if (pick_beats(candidate, top)) {
+            top = candidate;
+        }
+    }
+    if (lane == 0) {
+        staged[local / 32] = top;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local == 0) {
+        Pick best = staged[0];
+        for (uint group = 1; group < 8; ++group) {
+            if (pick_beats(staged[group], best)) {
+                best = staged[group];
+            }
+        }
+        if (g.w[6] != 0) {
+            ((device ulong *)DST(0, 1))[row_id] = ulong(best.at);
+        } else {
+            ((device uint *)DST(0, 1))[row_id] = best.bits;
+        }
+    }
+}
+
+// The thread-a-row softmax: the reference arithmetic `g_softmax` reproduces bit for bit. Only the tests
+// build it (graph_softmax_tests.rs); the engine does not. One thread a row. The maximum, e = exp(x - max) stored, the sum of the
+// e ascending, then each e divided by it. w: 0/1 destination, 2/3 x, 4 rows, 5 extent.
+kernel void g_softmax_serial(GRAPH_ARGS) {
+    if (id >= g.w[4]) {
+        return;
+    }
+    device const float *row = SRC(2, 3) + ulong(id) * g.w[5];
+    device float *out = DST(0, 1) + ulong(id) * g.w[5];
+    float m = row[0];
+    for (uint i = 1; i < g.w[5]; ++i) {
+        if (row[i] > m) {
+            m = row[i];
+        }
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < g.w[5]; ++i) {
+        const float e = precise::exp(row[i] - m);
+        out[i] = e;
+        sum += e;
+    }
+    for (uint i = 0; i < g.w[5]; ++i) {
+        out[i] = out[i] / sum;
+    }
+}
+
+
+// Softmax over the last axis: one SIMD group (32 lanes) a row, every value the thread-a-row
+// `g_softmax_serial`'s, bit for bit. The maximum: each lane takes the maximum of its strided elements
+// from row[0] with the same `>` (a NaN never replaces, a NaN row[0] stays), the lanes' are combined with
+// the same `>`; a maximum is exact, and a zero of either sign gives the same exp. Each e = exp(x - max)
+// is stored by its lane. The sum is then added in element order, ascending, from +0.0: every lane
+// receives the stored e of 32 consecutive elements by shuffle and adds them one after another, so the
+// accumulator sees the serial kernel's additions in the serial order (all lanes hold the same sum).
+// Last, each lane divides its elements. w: 0/1 destination, 2/3 x, 4 rows, 5 extent. 32 threads a row.
+kernel void g_softmax(GRAPH_ARGS) {
+    const uint row_id = id / 32;
+    const uint lane = id % 32;
+    if (row_id >= g.w[4]) {
+        return;
+    }
+    const uint n = g.w[5];
+    device const float *row = SRC(2, 3) + ulong(row_id) * n;
+    device float *out = DST(0, 1) + ulong(row_id) * n;
+    float part = row[0];
+    for (uint i = lane; i < n; i += 32) {
+        if (row[i] > part) {
+            part = row[i];
+        }
+    }
+    float m = simd_shuffle(part, 0);
+    for (uint k = 1; k < 32; ++k) {
+        const float other = simd_shuffle(part, k);
+        if (other > m) {
+            m = other;
+        }
+    }
+    for (uint i = lane; i < n; i += 32) {
+        out[i] = precise::exp(row[i] - m);
+    }
+    float sum = 0.0f;
+    for (uint base = 0; base < n; base += 32) {
+        const uint at = base + lane;
+        const float e = at < n ? out[at] : 0.0f;
+        const uint count = min(32u, n - base);
+        for (uint k = 0; k < count; ++k) {
+            sum += simd_shuffle(e, k);
+        }
+    }
+    for (uint i = lane; i < n; i += 32) {
+        out[i] = out[i] / sum;
+    }
+}
+
+// MatMul over the last two axes, the batch axes broadcast by per-batch offsets the host built.
+// w: 0/1 destination, 2/3 a, 4/5 b, 6 m, 7 n, 8 k, 9 batch offsets of a (geometry index), 10 the same
+// for b, 11 total.
+kernel void g_matmul(GRAPH_ARGS) {
+    if (id >= g.w[11]) {
+        return;
+    }
+    const uint m_ = g.w[6], n_ = g.w[7], k_ = g.w[8];
+    const uint n = id % n_;
+    const uint m = (id / n_) % m_;
+    const uint batch = id / (n_ * m_);
+    device const float *a = SRC(2, 3) + geometry[g.w[9] + batch];
+    device const float *b = SRC(4, 5) + geometry[g.w[10] + batch];
+    float acc = 0.0f;
+    for (uint k = 0; k < k_; ++k) {
+        acc += a[m * k_ + k] * b[k * n_ + n];
+    }
+    DST(0, 1)[id] = acc;
+}
+
+// The same MatMul with the operands staged in threadgroup memory: a tile of 32 rows by 64 columns a
+// threadgroup, each of its 256 threads owning 2 by 4 outputs, k walked in steps of 16. Every output is
+// still the sum over k ascending of one rounded product added to a running sum from +0.0, so the result
+// is the thread-an-output kernel's, bit for bit. w as g_matmul, with 12: the tiles over n, 13: over m.
+kernel void g_matmul_tile(GRAPH_ARGS) {
+    threadgroup float a_tile[32][16];
+    threadgroup float b_tile[16][64];
+    const uint group = id / 256;
+    const uint t = id % 256;
+    const uint m_ = g.w[6], n_ = g.w[7], k_ = g.w[8];
+    const uint tile_n = group % g.w[12];
+    const uint tile_m = (group / g.w[12]) % g.w[13];
+    const uint batch = group / (g.w[12] * g.w[13]);
+    device const float *a = SRC(2, 3) + geometry[g.w[9] + batch];
+    device const float *b = SRC(4, 5) + geometry[g.w[10] + batch];
+    const uint row0 = tile_m * 32, col0 = tile_n * 64;
+    const uint ty = t / 16, tx = t % 16;
+    float acc[2][4];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 4; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+    for (uint k0 = 0; k0 < k_; k0 += 16) {
+        for (uint e = t; e < 32 * 16; e += 256) {
+            const uint r = e / 16, c = e % 16;
+            a_tile[r][c] = (row0 + r < m_ && k0 + c < k_) ? a[ulong(row0 + r) * k_ + k0 + c] : 0.0f;
+        }
+        for (uint e = t; e < 16 * 64; e += 256) {
+            const uint r = e / 64, c = e % 64;
+            b_tile[r][c] = (k0 + r < k_ && col0 + c < n_) ? b[ulong(k0 + r) * n_ + col0 + c] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint steps = min(16u, k_ - k0);
+        for (uint kk = 0; kk < steps; ++kk) {
+            for (uint i = 0; i < 2; ++i) {
+                const float av = a_tile[ty * 2 + i][kk];
+                for (uint j = 0; j < 4; ++j) {
+                    acc[i][j] += av * b_tile[kk][tx * 4 + j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *out = DST(0, 1) + ulong(batch) * m_ * n_;
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 4; ++j) {
+            const uint row = row0 + ty * 2 + i, col = col0 + tx * 4 + j;
+            if (row < m_ && col < n_) {
+                out[ulong(row) * n_ + col] = acc[i][j];
+            }
+        }
+    }
+}
+
+// AveragePool-11, no padding. w: 0/1 destination, 2/3 x, 4 h, 5 w, 6 ho, 7 wo, 8 kh, 9 kw, 10 sh,
+// 11 sw, 12 total.
+kernel void g_avgpool(GRAPH_ARGS) {
+    if (id >= g.w[12]) {
+        return;
+    }
+    const uint ow = id % g.w[7];
+    const uint oh = (id / g.w[7]) % g.w[6];
+    const uint plane = id / (g.w[7] * g.w[6]);
+    device const float *x = SRC(2, 3) + ulong(plane) * g.w[4] * g.w[5];
+    float sum = 0.0f;
+    for (uint i = 0; i < g.w[8]; ++i) {
+        for (uint j = 0; j < g.w[9]; ++j) {
+            sum += x[(oh * g.w[10] + i) * g.w[5] + ow * g.w[11] + j];
+        }
+    }
+    DST(0, 1)[id] = sum / float(g.w[8] * g.w[9]);
+}
+
+// Cast between f32 and the bool byte. w: 0/1 destination, 2/3 source, 4 count, 5 mode (0 f32 to
+// bool: nonzero is 1, a NaN is 1; 1 bool to f32; 2 bool to bool, a byte copy).
+kernel void g_cast(GRAPH_ARGS) {
+    if (id >= g.w[4]) {
+        return;
+    }
+    if (g.w[5] == 0) {
+        const float x = SRC(2, 3)[id];
+        ((device uchar *)DST(0, 1))[id] = (x != 0.0f) ? 1 : 0;
+    } else if (g.w[5] == 1) {
+        const device uchar *bytes = (const device uchar *)SRC(2, 3);
+        DST(0, 1)[id] = bytes[id] != 0 ? 1.0f : 0.0f;
+    } else {
+        ((device uchar *)DST(0, 1))[id] = ((const device uchar *)SRC(2, 3))[id];
+    }
+}
+
+// Where: cond ? x : y, the three broadcast. w: 0/1 destination, 2/3 cond (bool bytes), 4/5 x, 6/7 y,
+// 8 rank, 9 total, 10..17 extents, 18..25 cond maps, 26..33 x maps, 34..41 y maps.
+kernel void g_where(GRAPH_ARGS) {
+    if (id >= g.w[9]) {
+        return;
+    }
+    uint rest = id, c_at = 0, x_at = 0, y_at = 0;
+    for (uint k = g.w[8]; k > 0; --k) {
+        const uint axis = k - 1;
+        const uint extent = g.w[10 + axis];
+        const uint index = rest % extent;
+        rest /= extent;
+        c_at += geometry[g.w[18 + axis] + index];
+        x_at += geometry[g.w[26 + axis] + index];
+        y_at += geometry[g.w[34 + axis] + index];
+    }
+    const device uchar *cond = (const device uchar *)SRC(2, 3);
+    DST(0, 1)[id] = cond[c_at] != 0 ? SRC(4, 5)[x_at] : SRC(6, 7)[y_at];
+}
+
+// The embedding lookup (Gather-11 on axis 0): one thread an element of the result. An index outside [-rows, rows) gives zeros.
+// w: 0/1 destination, 2/3 table, 4/5 int64 indices, 6 rows, 7 row width, 8 total.
+kernel void g_embedding(GRAPH_ARGS) {
+    if (id >= g.w[8]) {
+        return;
+    }
+    const uint k = id / g.w[7], column = id % g.w[7];
+    device const uint *ids = (device const uint *)SRC(4, 5);
+    long index = long(ulong(ids[2 * k]) | (ulong(ids[2 * k + 1]) << 32));
+    if (index < 0) {
+        index += long(g.w[6]);
+    }
+    DST(0, 1)[id] = (index >= 0 && index < long(g.w[6])) ? SRC(2, 3)[ulong(index) * g.w[7] + column] : 0.0f;
+}
+
+// The same normalization with a SIMD group a row (extent up to 1024): the row is staged in threadgroup
+// memory by the 32 lanes together, lane 0 adds it up in the reference's order (the sum, then the sum of
+// squares, each ascending, from threadgroup memory), and the lanes then normalize its elements
+// side by side. Every value is the one the thread-a-row kernel computes. w as g_layernorm, with 12: the
+// row count again, which sizes the dispatch (32 threads a row).
+kernel void g_layernorm_row(GRAPH_ARGS) {
+    threadgroup float staged[8][1024];
+    const uint row_id = id / 32;
+    const uint lane = id % 32;
+    const uint slot = (id % 256) / 32;
+    if (row_id >= g.w[10]) {
+        return;
+    }
+    const uint n = g.w[11];
+    device const float *row = SRC(2, 3) + ulong(row_id) * n;
+    device const float *scale = SRC(4, 5);
+    device const float *bias = SRC(6, 7);
+    device float *out = DST(0, 1) + ulong(row_id) * n;
+    for (uint i = lane; i < n; i += 32) {
+        staged[slot][i] = row[i];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = 0.0f, root = 0.0f;
+    if (lane == 0) {
+        float sum = 0.0f;
+        for (uint i = 0; i < n; ++i) {
+            sum += staged[slot][i];
+        }
+        mean = sum / float(n);
+        float squares = 0.0f;
+        for (uint i = 0; i < n; ++i) {
+            const float d = staged[slot][i] - mean;
+            squares += d * d;
+        }
+        root = precise::sqrt(squares / float(n) + as_type<float>(g.w[9]));
+    }
+    mean = simd_broadcast(mean, 0);
+    root = simd_broadcast(root, 0);
+    for (uint i = lane; i < n; i += 32) {
+        float y = (staged[slot][i] - mean) / root * scale[i];
+        if (g.w[8] != 0) {
+            y += bias[i];
+        }
+        out[i] = y;
+    }
+}
+
+// LayerNormalization over the last axis: one thread a row, every sum ascending and every operation rounded.
+// w: 0/1 destination, 2/3 x, 4/5 scale, 6/7 bias, 8 has bias, 9 epsilon bits, 10 rows, 11 extent.
+kernel void g_layernorm(GRAPH_ARGS) {
+    if (id >= g.w[10]) {
+        return;
+    }
+    const uint n = g.w[11];
+    device const float *row = SRC(2, 3) + ulong(id) * n;
+    device const float *scale = SRC(4, 5);
+    device const float *bias = SRC(6, 7);
+    device float *out = DST(0, 1) + ulong(id) * n;
+    float sum = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        sum += row[i];
+    }
+    const float mean = sum / float(n);
+    float squares = 0.0f;
+    for (uint i = 0; i < n; ++i) {
+        const float d = row[i] - mean;
+        squares += d * d;
+    }
+    const float root = precise::sqrt(squares / float(n) + as_type<float>(g.w[9]));
+    for (uint i = 0; i < n; ++i) {
+        float y = (row[i] - mean) / root * scale[i];
+        if (g.w[8] != 0) {
+            y += bias[i];
+        }
+        out[i] = y;
+    }
+}

@@ -1,0 +1,69 @@
+[package]
+name = "tenta-backend-nvidia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+nvidia = []
+# The conformance matrix, for this crate's own tests and nothing that ships: `tenta-conformance`
+# compares backends and `unshipped-by-design.md` requires that no binary links it, so the matrix and
+# its one dependency sit behind this feature, which only the development edge below turns on.
+matrix = ["dep:tenta-conformance"]
+
+[dependencies]
+tenta-core-types = { path = "../../crates/core-types" }
+sha2 = { workspace = true }
+# The plugin boundary. A backend depends on the device crate; the device crate depends on no backend.
+tenta-device = { path = "../../crates/device" }
+# The one manifest, resident-profile and metadata codec (ADR-0017), read by the model load (group 13).
+tenta-execution-artifact = { path = "../../crates/execution-artifact" }
+# The neutral block table a workspace's seats map their pool blocks through (groups 15 and 16), the
+# one the AMD and Apple engines use; without its state runtime.
+tenta-cache = { path = "../../crates/cache", default-features = false }
+# **The shared pool manager's device traits** (ADR-0069 step 2b-1): the extents, the places, the compute stream's order
+# and the engine views this backend answers (`engine::pool_device`), so one seat and key/value pool manager runs over every
+# backend's primitives.
+tenta-pool-runtime = { path = "../../crates/pool-runtime" }
+# The conformance matrix vocabulary. This crate produces rows; it does not define what a row is.
+tenta-conformance = { path = "../../crates/conformance", optional = true }
+# The partition core of tensor parallelism (ADR-0049): the feed-forward, recurrence and key-head shares a rank of
+# the `tp` module holds and the rank tree its exchange adds by.
+tenta-tensor-parallel = { path = "../../crates/tensor-parallel" }
+# The shared graph admission, fused program and arena plan the tensor-graph loads (group 21) run (TF-P02-080).
+tenta-schedule = { path = "../../crates/schedule" }
+tenta-numerics = { path = "../../crates/numerics" }
+# A Piper voice's tensors and convolution table rebuilt from the sealed arena, the host step between its two runs (log
+# durations to frames, clamped to the voice's bound) and the Philox noise every backend draws (TF-P02-082, group 34).
+tenta-tts = { path = "../../crates/tts" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../../crates/test-models" }
+tenta-reference = { path = "../../crates/reference" }
+# The registered GGUF block decode, the ground truth the K-quant gather is compared with bit for bit.
+tenta-quant = { path = "../../crates/quant" }
+# The drafter's converter, for the example that checks the drafter against the target's own continuation.
+tenta-serving = { path = "../../crates/serving" }
+tenta-model-runtime = { path = "../../crates/model-runtime" }
+# The crate's own matrix profile, for the tests, without turning it on for the shipped library.
+tenta-backend-nvidia = { path = ".", features = ["matrix"] }
+# The Whisper engine's real-file controls (TF-P02-081), run by hand: TF-P02-090's original GGML reader admits the pinned
+# file, and the host's audio front end and window and decoding loops drive the engine. Development edges only.
+tenta-model-formats = { path = "../../crates/model-formats" }
+tenta-audio = { path = "../../crates/audio" }
+# The vision tower's CPU reference, the oracle the NVIDIA tower is compared with (ADR-0065).
+tenta-vision-tower = { path = "../../crates/vision-tower" }
+tenta-whisper = { path = "../../crates/whisper" }
+# The tensor-graph kernels' oracle (TF-P02-080): the CPU backend's binary32 reference kernels, which the other backends are held to.
+tenta-backend-cpu = { path = "../cpu" }
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata.tentaforge]
+target_gating = "backend-specific platform, opt-in"
+capabilities = "memory-and-copy, opened-device-identity"

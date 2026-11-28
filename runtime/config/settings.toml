@@ -1,0 +1,3 @@
+# Central settings of the runtime scaffold.
+schema_version = 1
+backend_capabilities = "none"

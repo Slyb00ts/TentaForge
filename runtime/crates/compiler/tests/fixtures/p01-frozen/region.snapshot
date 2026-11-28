@@ -1,0 +1,116 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use tenta_graph::{GraphError, ValidatedCoreGraph, ValidatedHighGraph};
+use tenta_ir::{
+    Capability, CoreNode, CoreOperation, HighOperation, NodeId, StateKind, state_effect,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoweredProgram {
+    pub graph: ValidatedCoreGraph,
+    pub required_capabilities: BTreeSet<Capability>,
+}
+
+pub fn lower_to_core(graph: &ValidatedHighGraph) -> Result<LoweredProgram, CompilerError> {
+    let mut nodes = Vec::new();
+    let mut outputs = BTreeMap::new();
+    let mut next_id = graph
+        .nodes()
+        .iter()
+        .map(|node| node.id.0)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or(CompilerError::NodeIdOverflow)?;
+    let mut required_capabilities = BTreeSet::new();
+
+    for node in graph.nodes() {
+        required_capabilities.extend(node.operation.required_capabilities());
+        let inputs: Vec<_> = node
+            .inputs
+            .iter()
+            .map(|input| outputs.get(input).copied().unwrap_or(*input))
+            .collect();
+        let lowered = match node.operation {
+            HighOperation::TokenInput => CoreOperation::TokenInput,
+            HighOperation::TokenEmbedding { weights } => CoreOperation::EmbeddingGather { weights },
+            HighOperation::RmsNorm => CoreOperation::RmsNorm,
+            HighOperation::Projection { role, weights } => {
+                CoreOperation::QuantizedProjection { role, weights }
+            }
+            HighOperation::Rotary { encoding } => CoreOperation::Rotary { encoding },
+            HighOperation::CausalAttention { gate } => CoreOperation::KvCausalAttention { gate },
+            HighOperation::ResidualAdd => CoreOperation::Add,
+            HighOperation::GatedSiluMlp { gate, up, down } => {
+                CoreOperation::GatedSilu { gate, up, down }
+            }
+            HighOperation::LogitsProjection { weights } => {
+                CoreOperation::LogitsProjection { weights }
+            }
+            HighOperation::GatedDeltaNet {
+                qkv,
+                alpha,
+                beta,
+                output,
+            } => {
+                let convolution_id = NodeId(next_id);
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or(CompilerError::NodeIdOverflow)?;
+                nodes.push(CoreNode {
+                    id: convolution_id,
+                    operation: CoreOperation::DeltaConvolution,
+                    inputs,
+                    output: node.output.clone(),
+                    state_effects: vec![state_effect(StateKind::Convolution)],
+                });
+                let recurrent_id = NodeId(next_id);
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or(CompilerError::NodeIdOverflow)?;
+                nodes.push(CoreNode {
+                    id: recurrent_id,
+                    operation: CoreOperation::DeltaRecurrentUpdate {
+                        qkv,
+                        alpha,
+                        beta,
+                        output,
+                    },
+                    inputs: vec![convolution_id],
+                    output: node.output.clone(),
+                    state_effects: vec![state_effect(StateKind::Recurrent)],
+                });
+                outputs.insert(node.id, recurrent_id);
+                continue;
+            }
+        };
+        nodes.push(CoreNode {
+            id: node.id,
+            operation: lowered,
+            inputs,
+            output: node.output.clone(),
+            state_effects: node.state_effects.clone(),
+        });
+        outputs.insert(node.id, node.id);
+    }
+
+    let graph = ValidatedCoreGraph::new(nodes).map_err(CompilerError::InvalidLoweredGraph)?;
+    Ok(LoweredProgram {
+        graph,
+        required_capabilities,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompilerError {
+    NodeIdOverflow,
+    InvalidLoweredGraph(GraphError),
+}
+
+impl fmt::Display for CompilerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for CompilerError {}

@@ -1,0 +1,19 @@
+[package]
+name = "tenta-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+tenta-model-runtime = { path = "../model-runtime" }
+tenta-quant = { path = "../quant" }
+tenta-security = { path = "../security" }
+
+[dev-dependencies]
+tenta-model-runtime = { path = "../model-runtime", features = ["fixture"] }
+
+[lib]
+path = "src/lib.rs"

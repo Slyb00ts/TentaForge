@@ -1,0 +1,600 @@
+0 Ok
+1 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+2 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+3 Refused phase=Inference BindingSymbol symbol=Né
+4 Refused phase=Inference NoComputation nodes=0
+5 Ok
+6 Ok
+7 Refused phase=Inference NoComputation nodes=0
+8 Ok
+9 Ok
+10 Ok
+11 Refused phase=Inference NoComputation nodes=0
+12 Ok
+13 Refused phase=Inference NoComputation nodes=0
+14 Ok
+15 Ok
+16 Refused phase=Inference NoComputation nodes=0
+17 Refused phase=Inference UnusedBinding symbol=M
+18 Refused phase=Inference NoComputation nodes=0
+19 Refused phase=Inference BindingSymbol symbol=Né
+20 Ok
+21 Refused phase=Inference BindingSymbol symbol=N
+22 Ok
+23 Refused phase=Inference BindingSymbol symbol=N
+24 Ok
+25 Refused phase=Inference UnusedBinding symbol=M
+26 Ok
+27 Ok
+28 Ok
+29 Ok
+30 Refused phase=Inference NoComputation nodes=0
+31 Ok
+32 Refused phase=Inference NoComputation nodes=0
+33 Ok
+34 Ok
+35 Ok
+36 Ok
+37 Refused phase=Inference NoComputation nodes=0
+38 Ok
+39 Refused phase=Inference NoComputation nodes=0
+40 Refused phase=Inference UnusedBinding symbol=M
+41 Ok
+42 Ok
+43 Ok
+44 Ok
+45 Refused phase=Inference BindingSymbol symbol=N
+46 Ok
+47 Ok
+48 Refused phase=Inference BindingSymbol symbol=Né
+49 Ok
+50 Ok
+51 Refused phase=Inference NoComputation nodes=0
+52 Refused phase=Inference BindingSymbol symbol=N
+53 Ok
+54 Refused phase=Inference NoComputation nodes=0
+55 Ok
+56 Refused phase=Inference BindingSymbol symbol=N
+57 Ok
+58 Refused phase=Inference UnusedBinding symbol=M
+59 Refused phase=Inference NoComputation nodes=0
+60 Refused phase=Inference BindingSymbol symbol=N
+61 Ok
+62 Ok
+63 Ok
+64 Ok
+65 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+66 Ok
+67 Ok
+68 Refused phase=Inference NoComputation nodes=0
+69 Ok
+70 Ok
+71 Ok
+72 Refused phase=Inference UnusedBinding symbol=M
+73 Ok
+74 Ok
+75 Refused phase=Inference NoComputation nodes=0
+76 Ok
+77 Refused phase=Inference UnusedBinding symbol=M
+78 Refused phase=Inference NoComputation nodes=0
+79 Ok
+80 Ok
+81 Ok
+82 Refused phase=Inference UnusedBinding symbol=M
+83 Ok
+84 Ok
+85 Ok
+86 Refused phase=Inference BindingSymbol symbol=N
+87 Ok
+88 Ok
+89 Ok
+90 Ok
+91 Ok
+92 Refused phase=Inference BindingSymbol symbol=Né
+93 Ok
+94 Ok
+95 Refused phase=Inference BindingSymbol symbol=N
+96 Ok
+97 Refused phase=Inference NoComputation nodes=0
+98 Ok
+99 Ok
+100 Ok
+101 Ok
+102 Ok
+103 Ok
+104 Ok
+105 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+106 Ok
+107 Ok
+108 Ok
+109 Ok
+110 Refused phase=Inference NoComputation nodes=0
+111 Ok
+112 Refused phase=Inference BindingSymbol symbol=N
+113 Ok
+114 Ok
+115 Ok
+116 Refused phase=Inference UnusedBinding symbol=M
+117 Refused phase=Inference UnusedBinding symbol=M
+118 Ok
+119 Refused phase=Inference NoComputation nodes=0
+120 Ok
+121 Refused phase=Inference BindingSymbol symbol=N
+122 Ok
+123 Refused phase=Inference BindingSymbol symbol=Né
+124 Refused phase=Inference UnusedBinding symbol=M
+125 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+126 Ok
+127 Ok
+128 Refused phase=Inference BindingSymbol symbol=Né
+129 Refused phase=Inference NoComputation nodes=0
+130 Refused phase=Inference UnusedBinding symbol=M
+131 Ok
+132 Ok
+133 Ok
+134 Refused phase=Inference NoComputation nodes=0
+135 Ok
+136 Refused phase=Inference UnusedBinding symbol=M
+137 Ok
+138 Ok
+139 Ok
+140 Refused phase=Inference NoComputation nodes=0
+141 Ok
+142 Ok
+143 Ok
+144 Ok
+145 Refused phase=Inference NoComputation nodes=0
+146 Ok
+147 Refused phase=Inference UnusedBinding symbol=M
+148 Ok
+149 Refused phase=Inference NoComputation nodes=0
+150 Refused phase=Inference NoComputation nodes=0
+151 Ok
+152 Ok
+153 Ok
+154 Refused phase=Inference UnusedBinding symbol=M
+155 Ok
+156 Ok
+157 Refused phase=Inference BindingSymbol symbol=N
+158 Ok
+159 Ok
+160 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+161 Ok
+162 Ok
+163 Ok
+164 Ok
+165 Ok
+166 Ok
+167 Refused phase=Inference BindingSymbol symbol=N
+168 Ok
+169 Ok
+170 Ok
+171 Ok
+172 Ok
+173 Refused phase=Inference NoComputation nodes=0
+174 Ok
+175 Refused phase=Inference BindingSymbol symbol=Né
+176 Ok
+177 Ok
+178 Ok
+179 Ok
+180 Refused phase=Inference BindingSymbol symbol=Né
+181 Refused phase=Inference UnusedBinding symbol=M
+182 Ok
+183 Ok
+184 Ok
+185 Ok
+186 Ok
+187 Ok
+188 Ok
+189 Ok
+190 Refused phase=Inference NoComputation nodes=0
+191 Ok
+192 Ok
+193 Ok
+194 Ok
+195 Ok
+196 Refused phase=Inference BindingSymbol symbol=Né
+197 Ok
+198 Refused phase=Inference NoComputation nodes=0
+199 Ok
+200 Refused phase=Inference UnusedBinding symbol=M
+201 Ok
+202 Ok
+203 Ok
+204 Ok
+205 Refused phase=Inference BindingSymbol symbol=Né
+206 Ok
+207 Refused phase=Inference BindingSymbol symbol=Né
+208 Ok
+209 Ok
+210 Ok
+211 Ok
+212 Refused phase=Inference NoComputation nodes=0
+213 Ok
+214 Ok
+215 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+216 Refused phase=Inference BindingSymbol symbol=Né
+217 Ok
+218 Refused phase=Inference NoComputation nodes=0
+219 Ok
+220 Ok
+221 Ok
+222 Ok
+223 Ok
+224 Refused phase=Inference BindingSymbol symbol=N
+225 Ok
+226 Ok
+227 Ok
+228 Ok
+229 Ok
+230 Ok
+231 Refused phase=Inference NoComputation nodes=0
+232 Ok
+233 Ok
+234 Ok
+235 Ok
+236 Ok
+237 Ok
+238 Refused phase=Inference BindingSymbol symbol=N
+239 Ok
+240 Refused phase=Inference NoComputation nodes=0
+241 Refused phase=Inference BindingSymbol symbol=N
+242 Ok
+243 Ok
+244 Ok
+245 Ok
+246 Refused phase=Inference NoComputation nodes=0
+247 Refused phase=Inference UnusedBinding symbol=M
+248 Ok
+249 Refused phase=Inference NoComputation nodes=0
+250 Ok
+251 Refused phase=Inference BindingSymbol symbol=N
+252 Ok
+253 Ok
+254 Ok
+255 Refused phase=Inference BindingSymbol symbol=N
+256 Ok
+257 Ok
+258 Ok
+259 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+260 Refused phase=Inference NoComputation nodes=0
+261 Ok
+262 Refused phase=Inference UnusedBinding symbol=M
+263 Ok
+264 Ok
+265 Refused phase=Inference BindingSymbol symbol=N
+266 Refused phase=Inference UnusedBinding symbol=M
+267 Ok
+268 Ok
+269 Ok
+270 Ok
+271 Ok
+272 Ok
+273 Ok
+274 Ok
+275 Ok
+276 Ok
+277 Ok
+278 Refused phase=Inference BindingSymbol symbol=N
+279 Ok
+280 Refused phase=Inference BindingSymbol symbol=Né
+281 Refused phase=Inference NoComputation nodes=0
+282 Refused phase=Inference BindingSymbol symbol=N
+283 Refused phase=Inference UnusedBinding symbol=M
+284 Refused phase=Inference BindingSymbol symbol=N
+285 Ok
+286 Refused phase=Inference UnusedBinding symbol=M
+287 Ok
+288 Ok
+289 Ok
+290 Ok
+291 Refused phase=Inference NoComputation nodes=0
+292 Refused phase=Inference BindingSymbol symbol=Né
+293 Ok
+294 Ok
+295 Ok
+296 Ok
+297 Ok
+298 Refused phase=Inference NoComputation nodes=0
+299 Refused phase=Inference NoComputation nodes=0
+300 Ok
+301 Ok
+302 Ok
+303 Refused phase=Inference NoComputation nodes=0
+304 Refused phase=Inference NoComputation nodes=0
+305 Ok
+306 Ok
+307 Refused phase=Inference NoComputation nodes=0
+308 Refused phase=Inference UnusedBinding symbol=M
+309 Ok
+310 Refused phase=Inference NoComputation nodes=0
+311 Ok
+312 Ok
+313 Refused phase=Inference NoComputation nodes=0
+314 Ok
+315 Ok
+316 Refused phase=Inference UnusedBinding symbol=M
+317 Refused phase=Inference NoComputation nodes=0
+318 Ok
+319 Refused phase=Inference NoComputation nodes=0
+320 Ok
+321 Ok
+322 Ok
+323 Ok
+324 Refused phase=Inference UnusedBinding symbol=M
+325 Ok
+326 Ok
+327 Ok
+328 Ok
+329 Ok
+330 Refused phase=Inference UnusedBinding symbol=M
+331 Ok
+332 Ok
+333 Refused phase=Inference BindingSymbol symbol=N
+334 Ok
+335 Ok
+336 Ok
+337 Refused phase=Inference BindingSymbol symbol=Né
+338 Refused phase=Inference NoComputation nodes=0
+339 Ok
+340 Ok
+341 Ok
+342 Refused phase=Inference NoComputation nodes=0
+343 Ok
+344 Ok
+345 Ok
+346 Ok
+347 Ok
+348 Ok
+349 Ok
+350 Ok
+351 Ok
+352 Ok
+353 Ok
+354 Ok
+355 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+356 Ok
+357 Ok
+358 Ok
+359 Ok
+360 Ok
+361 Ok
+362 Refused phase=Inference NoComputation nodes=0
+363 Ok
+364 Ok
+365 Refused phase=Inference NoComputation nodes=0
+366 Ok
+367 Ok
+368 Refused phase=Inference UnusedBinding symbol=M
+369 Refused phase=Inference NoComputation nodes=0
+370 Ok
+371 Ok
+372 Ok
+373 Refused phase=Inference NoComputation nodes=0
+374 Ok
+375 Ok
+376 Ok
+377 Refused phase=Inference NoComputation nodes=0
+378 Ok
+379 Ok
+380 Refused phase=Inference NoComputation nodes=0
+381 Refused phase=Inference NoComputation nodes=0
+382 Ok
+383 Ok
+384 Ok
+385 Refused phase=Inference NoComputation nodes=0
+386 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+387 Ok
+388 Ok
+389 Ok
+390 Refused phase=Inference BindingSymbol symbol=N
+391 Ok
+392 Ok
+393 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+394 Refused phase=Inference BindingSymbol symbol=N
+395 Ok
+396 Ok
+397 Ok
+398 Ok
+399 Refused phase=Inference BindingSymbol symbol=Né
+400 Ok
+401 Ok
+402 Ok
+403 Refused phase=Inference BindingSymbol symbol=N
+404 Refused phase=Inference NoComputation nodes=0
+405 Ok
+406 Refused phase=Inference NoComputation nodes=0
+407 Ok
+408 Refused phase=Inference BindingSymbol symbol=N
+409 Refused phase=Inference NoComputation nodes=0
+410 Refused phase=Inference NoComputation nodes=0
+411 Ok
+412 Ok
+413 Ok
+414 Ok
+415 Refused phase=Inference UnusedBinding symbol=M
+416 Refused phase=Inference NoComputation nodes=0
+417 Ok
+418 Refused phase=Inference BindingSymbol symbol=N
+419 Refused phase=Inference BindingSymbol symbol=Né
+420 Refused phase=Inference BindingSymbol symbol=Né
+421 Refused phase=Inference BindingSymbol symbol=Né
+422 Ok
+423 Ok
+424 Refused phase=Inference BindingSymbol symbol=N
+425 Ok
+426 Ok
+427 Refused phase=Inference UnusedBinding symbol=M
+428 Refused phase=Inference UnusedBinding symbol=M
+429 Refused phase=Inference BindingSymbol symbol=N
+430 Refused phase=Inference NoComputation nodes=0
+431 Refused phase=Inference UnusedBinding symbol=M
+432 Refused phase=Inference NoComputation nodes=0
+433 Refused phase=Inference NoComputation nodes=0
+434 Refused phase=Inference BindingSymbol symbol=Né
+435 Ok
+436 Refused phase=Inference BindingSymbol symbol=Né
+437 Refused phase=Inference UnusedBinding symbol=M
+438 Ok
+439 Refused phase=Inference NoComputation nodes=0
+440 Ok
+441 Refused phase=Inference UnusedBinding symbol=M
+442 Refused phase=Inference UnusedBinding symbol=M
+443 Ok
+444 Ok
+445 Ok
+446 Refused phase=Inference BindingSymbol symbol=N
+447 Ok
+448 Refused phase=Inference NoComputation nodes=0
+449 Refused phase=Inference NoComputation nodes=0
+450 Ok
+451 Ok
+452 Ok
+453 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+454 Ok
+455 Ok
+456 Ok
+457 Ok
+458 Refused phase=Inference NoComputation nodes=0
+459 Ok
+460 Ok
+461 Ok
+462 Ok
+463 Ok
+464 Refused phase=Inference NoComputation nodes=0
+465 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+466 Ok
+467 Ok
+468 Ok
+469 Ok
+470 Refused phase=Inference NoComputation nodes=0
+471 Ok
+472 Ok
+473 Ok
+474 Ok
+475 Refused phase=Inference NoComputation nodes=0
+476 Refused phase=Inference BindingSymbol symbol=Né
+477 Ok
+478 Ok
+479 Refused phase=Inference BindingSymbol symbol=Né
+480 Ok
+481 Ok
+482 Refused phase=Inference NoComputation nodes=0
+483 Ok
+484 Refused phase=Inference NoComputation nodes=0
+485 Ok
+486 Ok
+487 Ok
+488 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+489 Refused phase=Inference BindingSymbol symbol=Né
+490 Ok
+491 Refused phase=Inference NoComputation nodes=0
+492 Ok
+493 Refused phase=Inference BindingSymbol symbol=N
+494 Refused phase=Inference BindingSymbol symbol=N
+495 Ok
+496 Refused phase=Inference UnusedBinding symbol=M
+497 Ok
+498 Ok
+499 Ok
+500 Ok
+501 Refused phase=Inference BindingSymbol symbol=N
+502 Refused phase=Inference NoComputation nodes=0
+503 Refused phase=Inference BindingSymbol symbol=Né
+504 Ok
+505 Ok
+506 Refused phase=Inference BindingSymbol symbol=Né
+507 Ok
+508 Ok
+509 Refused phase=Inference NoComputation nodes=0
+510 Ok
+511 Ok
+512 Ok
+513 Ok
+514 Ok
+515 Refused phase=Inference BindingSymbol symbol=Né
+516 Ok
+517 Ok
+518 Ok
+519 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+520 Refused phase=Inference NoComputation nodes=0
+521 Ok
+522 Ok
+523 Ok
+524 Refused phase=Inference BindingSymbol symbol=N
+525 Ok
+526 Ok
+527 Ok
+528 Refused phase=Inference NoComputation nodes=0
+529 Ok
+530 Refused phase=Inference NoComputation nodes=0
+531 Refused phase=Inference BindingSymbol symbol=N
+532 Ok
+533 Refused phase=Inference NoComputation nodes=0
+534 Refused phase=Inference UnusedBinding symbol=M
+535 Refused phase=Inference UnusedBinding symbol=M
+536 Refused phase=Inference UnusedBinding symbol=M
+537 Ok
+538 Refused phase=Inference NoComputation nodes=0
+539 Ok
+540 Ok
+541 Ok
+542 Ok
+543 Ok
+544 Refused phase=Inference UnusedBinding symbol=M
+545 Ok
+546 Ok
+547 Ok
+548 Ok
+549 Refused phase=Inference NoComputation nodes=0
+550 Ok
+551 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+552 Ok
+553 Ok
+554 Ok
+555 Ok
+556 Ok
+557 Ok
+558 Refused phase=Inference UnusedBinding symbol=M
+559 Refused phase=Inference NoComputation nodes=0
+560 Ok
+561 Refused phase=Inference UnusedBinding symbol=M
+562 Refused phase=Inference NoComputation nodes=0
+563 Refused phase=Inference UnusedBinding symbol=M
+564 Ok
+565 Ok
+566 Ok
+567 Ok
+568 Ok
+569 Ok
+570 Refused phase=Inference NoComputation nodes=0
+571 Refused phase=Inference NoComputation nodes=0
+572 Ok
+573 Ok
+574 Ok
+575 Ok
+576 Ok
+577 Ok
+578 Refused phase=Inference BindingSymbol symbol=Né
+579 Ok
+580 Ok
+581 Refused phase=Inference NoComputation nodes=0
+582 Ok
+583 Ok
+584 Ok
+585 Refused phase=Inference UnboundSymbol input=x axis=0 symbol=N
+586 Ok
+587 Refused phase=Inference UnusedBinding symbol=M
+588 Ok
+589 Refused phase=Inference NoComputation nodes=0
+590 Ok
+591 Refused phase=Inference BindingSymbol symbol=N
+592 Ok
+593 Ok
+594 Refused phase=Inference NoComputation nodes=0
+595 Ok
+596 Ok
+597 Refused phase=Inference BindingSymbol symbol=Né
+598 Ok
+599 Ok

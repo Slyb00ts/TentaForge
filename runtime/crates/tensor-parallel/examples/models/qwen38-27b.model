@@ -1,0 +1,6 @@
+# Qwen 3.8 27B as placement sees it (TF-P02-026 E3 and the S24 design note's shapes): 64 layers,
+# 16 of them full attention over 4 key heads of 256, 68 feed-forward and 24 recurrent units. The
+# byte figures are round numbers of the right size for the MXFP4 file, not its manifest's; a served
+# model's figures are read off its own manifest, never off a description.
+model layers=64 attention_layers=16 split=16GiB replicated=3GiB working=1GiB recurrent_seat=151MiB ffn_units=68 recurrent_units=24 query_heads=24 key_heads=4 head_dim=256 cache=f16 group_pair=256MiB group_per_sender=128MiB
+context positions=32768 seats=1

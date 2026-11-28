@@ -1,0 +1,1259 @@
+// =============================================================================
+// File: vision.rs
+// Description: The Qwen3-VL vision tower on Metal (ADR-0065, TF-P02-104): an image window's patch rows to the merged 5,120-wide image rows, every product on the Apple matrix units over half-precision weights with float sums, the activations between products half and the residual stream f32. Heads are padded from 72 to 96 channels, the feed-forward from 4,304 to 4,352, with zero rows and columns, so every product's depth is a whole 128.
+// Example: let engine = VisionEngine::new(&device, &parts)?; let rows = engine.encode(&device, 8, 6, &patches)?;
+// =============================================================================
+
+//! **The graph is the CPU oracle's** (`tenta_vision_tower::VisionTower::forward`): patch projection
+//! (the two temporal taps share one input, so their weights are summed once, in `f32`, at load) with
+//! the interpolated position table added in the product's epilogue; 27 blocks of LayerNorm, fused
+//! QKV, the vision rotary, non-causal attention, output product and residual, LayerNorm, up with the
+//! tanh GELU, down and residual; the post LayerNorm; the four patches of a merge group read as one
+//! `4 * hidden` row; `mm.0` with GELU and `mm.2`.
+//!
+//! **Numerics.** Weights are rounded once to half (exact for the BF16 file; a value half cannot hold
+//! is refused by name), activations entering a product are half, sums are `f32`, and the residual
+//! stream is `f32`. The position rows and the rotary table are built on the host in binary64 and
+//! rounded once to `f32`.
+//!
+//! **Padding.** A head's 72 channels sit in a 96-wide slot (pairs `j` and `j + 36` of the rotary
+//! are the first 72 channels of the slot), so the QKV product writes the padded layout directly
+//! (its weight rows and bias for the pad channels are zero), the attention kernel runs at head width
+//! 96 (the dot products and the weighted sums over zero channels add nothing) and the output product
+//! reads 1,536 columns whose pad weights are zero. The up product pads its 4,304 rows to 4,352 with
+//! zero rows and bias (GELU(0) = 0) and the down product pads its depth the same way.
+
+use crate::device::{MetalBuffer, MetalDevice, MetalPipeline};
+use crate::error::MetalError;
+use crate::refusal::{AppleRefusal, AppleResult};
+use crate::whisper::{
+    EXTERNAL, EncoderKernels, Part, Pass, WHISPER_NAX_SOURCE, WHISPER_SOURCE,
+    attention_known_answer, half_product_known_answer, invalid, narrow, run, whole,
+};
+use tenta_device::plugin::repr::{
+    CROSS_REGION_FLAG_EMBEDDING_ROWS, CROSS_REGION_FLAG_IMAGE_WINDOWS,
+    CROSS_REGION_FLAG_MULTI_WINDOW, CrossRegionRepr, FEATURE_WINDOW_FLAG_IMAGE_PATCHES,
+    FeatureWindowInput,
+};
+use tenta_execution_artifact::{ResidentMetadata, VISION_PLANE_ENCODING};
+use tenta_quant::f32_to_fp16;
+use tenta_vision_tower::{BlockWeights, MERGE, StoredMatrix, TowerParts, TowerShape, position};
+
+/// The Metal source of the tower's own kernels.
+pub(crate) const VISION_SOURCE: &str = include_str!("vision.metal");
+/// The tower's attention on the matrix units, compiled only where the device has the layout it is hand-mapped for.
+const VISION_NAX_SOURCE: &str = include_str!("vision_nax.metal");
+
+/// The head slot the kernels run at and the depth every product is a multiple of.
+const SLOT: usize = 96;
+const DEPTH: usize = 128;
+/// The gemm flags (`ws_nax_gemm`): bias, the tanh GELU, a residual added after it.
+const BIAS: u32 = 1;
+const GELU_TANH: u32 = 8;
+const RESIDUAL: u32 = 4;
+/// The most patches one window holds (ADR-0065: 16,384).
+const WINDOW_PATCH_CEILING: usize = 16_384;
+
+fn round_up(value: usize, to: usize) -> usize {
+    value.div_ceil(to) * to
+}
+
+pub(crate) struct Pipelines {
+    gemm_f32: MetalPipeline,
+    gemm_h: MetalPipeline,
+    layer_norm_h: MetalPipeline,
+    attention: MetalPipeline,
+    rotary: MetalPipeline,
+    to_half: MetalPipeline,
+    /// Which kernels serve the products and the attention.
+    kernels: EncoderKernels,
+}
+
+impl Pipelines {
+    /// The kernels the open-time layout probe selects; the tests name the simdgroup-matrix and the
+    /// scalar reference kernels through `compile_with`.
+    fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+        Self::compile_with(device, EncoderKernels::of(device)?)
+    }
+
+    /// The matrix-unit kernels where the device has the layout they are hand-mapped for, otherwise
+    /// (an M4) the simdgroup-matrix kernels, whose known answers are checked at open (as the scalar
+    /// reference's are when it is named): a device that answers wrong is refused by name.
+    pub(crate) fn compile_with(
+        device: &MetalDevice,
+        kernels: EncoderKernels,
+    ) -> Result<Self, MetalError> {
+        let combined = if kernels == EncoderKernels::MatrixUnits {
+            format!("{WHISPER_SOURCE}\n{WHISPER_NAX_SOURCE}\n{VISION_SOURCE}\n{VISION_NAX_SOURCE}")
+        } else {
+            format!("{WHISPER_SOURCE}\n{VISION_SOURCE}")
+        };
+        let library = device.compile(&combined)?;
+        let (gemm_f32, gemm_h, attention) = match kernels {
+            EncoderKernels::MatrixUnits => ("ws_nax_gemm_f32", "ws_nax_gemm_h", "vt_nax_attention"),
+            EncoderKernels::Simdgroup => ("ws_sg_gemm_f32", "ws_sg_gemm_h", "vt_sg_attention"),
+            EncoderKernels::Scalar => {
+                ("ws_plain_gemm_f32", "ws_plain_gemm_h", "vt_plain_attention")
+            }
+        };
+        let pipelines = Self {
+            gemm_f32: device.pipeline(&library, gemm_f32)?,
+            gemm_h: device.pipeline(&library, gemm_h)?,
+            layer_norm_h: device.pipeline(&library, "ws_layer_norm_h")?,
+            attention: device.pipeline(&library, attention)?,
+            rotary: device.pipeline(&library, "vt_rotary")?,
+            to_half: device.pipeline(&library, "vt_to_half")?,
+            kernels,
+        };
+        if kernels != EncoderKernels::MatrixUnits {
+            half_product_known_answer(
+                device,
+                &pipelines.gemm_f32,
+                kernels,
+                "vision tower product",
+            )?;
+            attention_known_answer(
+                device,
+                &pipelines.attention,
+                SLOT,
+                false,
+                kernels,
+                "vision tower attention",
+            )?;
+        }
+        Ok(pipelines)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn kernels(&self) -> EncoderKernels {
+        self.kernels
+    }
+}
+
+/// Where one block's matrices (half, in the weights buffer) and vectors (f32, in the constants
+/// buffer) sit, in bytes.
+#[derive(Clone, Copy, Default)]
+struct BlockAt {
+    qkv: usize,
+    out: usize,
+    up: usize,
+    down: usize,
+    ln1_weight: usize,
+    ln1_bias: usize,
+    qkv_bias: usize,
+    out_bias: usize,
+    ln2_weight: usize,
+    ln2_bias: usize,
+    up_bias: usize,
+    down_bias: usize,
+}
+
+/// A matrix in the weights buffer or a vector in the constants buffer, by byte offset.
+#[derive(Default)]
+struct Layout {
+    patch: usize,
+    patch_bias: usize,
+    blocks: Vec<BlockAt>,
+    post_weight: usize,
+    post_bias: usize,
+    merger_up: usize,
+    merger_up_bias: usize,
+    merger_down: usize,
+    merger_down_bias: usize,
+}
+
+struct Staging {
+    weights: Vec<u8>,
+    constants: Vec<u8>,
+}
+
+impl Staging {
+    /// Appends `values` as half, 256-byte aligned; answers the offset. A value half cannot hold is
+    /// refused by `what`.
+    fn half(&mut self, values: &[f32], what: &str) -> Result<usize, MetalError> {
+        self.weights.resize(round_up(self.weights.len(), 256), 0);
+        let at = self.weights.len();
+        self.weights.reserve(values.len() * 2);
+        for value in values {
+            let bits = f32_to_fp16(*value);
+            if bits & 0x7c00 == 0x7c00 {
+                return Err(invalid(format!(
+                    "{what}: a value of {value} is not a finite half"
+                )));
+            }
+            self.weights.extend_from_slice(&bits.to_le_bytes());
+        }
+        Ok(at)
+    }
+
+    /// Appends `values` as `f32`, 16-byte aligned; answers the offset.
+    fn float(&mut self, values: &[f32]) -> usize {
+        self.constants.resize(round_up(self.constants.len(), 16), 0);
+        let at = self.constants.len();
+        for value in values {
+            self.constants.extend_from_slice(&value.to_le_bytes());
+        }
+        at
+    }
+}
+
+/// One output row of `matrix` widened into `row`.
+fn row_of(matrix: &StoredMatrix, output: usize, row: &mut [f32]) -> Result<(), MetalError> {
+    if matrix.row_into(output, row) {
+        Ok(())
+    } else {
+        Err(invalid("a matrix row is outside its matrix"))
+    }
+}
+
+/// The weights of the tower in the layout the kernels read.
+fn stage(parts: &TowerParts, slot: usize) -> Result<(Staging, Layout), MetalError> {
+    let shape = &parts.shape;
+    let (hidden, heads, head_dim) = (shape.hidden, shape.heads, shape.head_dim());
+    let ffn_padded = round_up(shape.ffn, DEPTH);
+    let mut staging = Staging {
+        weights: Vec::new(),
+        constants: Vec::new(),
+    };
+    let mut layout = Layout::default();
+
+    let summed: Vec<f32> = parts
+        .patch_weight0
+        .iter()
+        .zip(&parts.patch_weight1)
+        .map(|(a, b)| a + b)
+        .collect();
+    layout.patch = staging.half(&summed, "v.patch_embd.weight")?;
+    layout.patch_bias = staging.float(&parts.patch_bias);
+
+    let mut row = vec![0.0_f32; hidden];
+    let mut wide = vec![0.0_f32; shape.ffn];
+    for block in &parts.blocks {
+        let mut at = BlockAt::default();
+        // QKV: output row (c * heads + h) * slot + d is source row c * hidden + h * head_dim + d.
+        let mut padded = vec![0.0_f32; 3 * heads * slot * hidden];
+        let mut padded_bias = vec![0.0_f32; 3 * heads * slot];
+        for c in 0..3 {
+            for h in 0..heads {
+                for d in 0..head_dim {
+                    let source = c * hidden + h * head_dim + d;
+                    let target = (c * heads + h) * slot + d;
+                    row_of(&block.qkv, source, &mut row)?;
+                    padded[target * hidden..(target + 1) * hidden].copy_from_slice(&row);
+                    padded_bias[target] = *block
+                        .qkv_bias
+                        .get(source)
+                        .ok_or_else(|| invalid("the QKV bias is short"))?;
+                }
+            }
+        }
+        at.qkv = staging.half(&padded, "attn_qkv.weight")?;
+        at.qkv_bias = staging.float(&padded_bias);
+        // Output: source columns h * head_dim + d go to h * slot + d.
+        let context = heads * slot;
+        let mut padded = vec![0.0_f32; hidden * context];
+        for output in 0..hidden {
+            row_of(&block.out, output, &mut row)?;
+            for h in 0..heads {
+                let target = output * context + h * slot;
+                padded[target..target + head_dim]
+                    .copy_from_slice(&row[h * head_dim..(h + 1) * head_dim]);
+            }
+        }
+        at.out = staging.half(&padded, "attn_out.weight")?;
+        at.out_bias = staging.float(&block.out_bias);
+        // Up: ffn rows padded to ffn_padded with zero rows.
+        let mut padded = vec![0.0_f32; ffn_padded * hidden];
+        for output in 0..shape.ffn {
+            row_of(&block.up, output, &mut row)?;
+            padded[output * hidden..(output + 1) * hidden].copy_from_slice(&row);
+        }
+        at.up = staging.half(&padded, "ffn_up.weight")?;
+        let mut padded_bias = block.up_bias.clone();
+        padded_bias.resize(ffn_padded, 0.0);
+        at.up_bias = staging.float(&padded_bias);
+        // Down: depth padded with zero columns.
+        let mut padded = vec![0.0_f32; hidden * ffn_padded];
+        for output in 0..hidden {
+            row_of(&block.down, output, &mut wide)?;
+            padded[output * ffn_padded..output * ffn_padded + shape.ffn].copy_from_slice(&wide);
+        }
+        at.down = staging.half(&padded, "ffn_down.weight")?;
+        at.down_bias = staging.float(&block.down_bias);
+        at.ln1_weight = staging.float(&block.ln1_weight);
+        at.ln1_bias = staging.float(&block.ln1_bias);
+        at.ln2_weight = staging.float(&block.ln2_weight);
+        at.ln2_bias = staging.float(&block.ln2_bias);
+        layout.blocks.push(at);
+    }
+    layout.post_weight = staging.float(&parts.post_ln_weight);
+    layout.post_bias = staging.float(&parts.post_ln_bias);
+
+    let merged = shape.merged_width();
+    let mut matrix = vec![0.0_f32; merged * merged];
+    for output in 0..merged {
+        row_of(
+            &parts.merger_up,
+            output,
+            &mut matrix[output * merged..(output + 1) * merged],
+        )?;
+    }
+    layout.merger_up = staging.half(&matrix, "mm.0.weight")?;
+    layout.merger_up_bias = staging.float(&parts.merger_up_bias);
+    let mut matrix = vec![0.0_f32; shape.output_width * merged];
+    for output in 0..shape.output_width {
+        row_of(
+            &parts.merger_down,
+            output,
+            &mut matrix[output * merged..(output + 1) * merged],
+        )?;
+    }
+    layout.merger_down = staging.half(&matrix, "mm.2.weight")?;
+    layout.merger_down_bias = staging.float(&parts.merger_down_bias);
+    Ok((staging, layout))
+}
+
+/// Checks that the Metal tower runs this geometry.
+fn check(shape: &TowerShape) -> Result<(), MetalError> {
+    let head_dim = shape.head_dim();
+    if !shape.hidden.is_multiple_of(DEPTH)
+        || !shape.patch_values().is_multiple_of(DEPTH)
+        || !shape.merged_width().is_multiple_of(DEPTH)
+        || head_dim == 0
+        || !head_dim.is_multiple_of(4)
+        || head_dim > SLOT
+        || !(shape.heads * SLOT).is_multiple_of(DEPTH)
+        || MERGE != 2
+    {
+        return Err(invalid(
+            "a vision tower geometry the Metal tower does not run",
+        ));
+    }
+    Ok(())
+}
+
+// The buffers of one window's set, by slot (the weights and constants are the pass's arena).
+const PATCHES: usize = 0;
+const POSITIONS: usize = 1;
+const TABLE: usize = 2;
+const X: usize = 3;
+const X_NEXT: usize = 4;
+const NORMED: usize = 5;
+const QKV: usize = 6;
+const CONTEXT: usize = 7;
+const UP: usize = 8;
+const MERGED: usize = 9;
+const ROWS: usize = 10;
+/// The fused Q, K and V rows in half, what the attention reads.
+const QKV_HALF: usize = 11;
+
+/// **The tower on one Metal device.** Weights and constants are uploaded once into one arena; a
+/// window allocates its working buffers and leaves its rows in a half buffer the caller keeps.
+pub(crate) struct VisionEngine {
+    pipelines: Pipelines,
+    shape: TowerShape,
+    layout: Layout,
+    /// Half matrices, then (at `constants_base`) the f32 vectors.
+    arena: MetalBuffer,
+    constants_base: usize,
+    position_table: Vec<f32>,
+    ffn_padded: usize,
+}
+
+/// The arguments of one product.
+struct Product {
+    input: Part,
+    weight: usize,
+    bias: usize,
+    residual: Option<Part>,
+    output: Part,
+    half_output: bool,
+    rows: usize,
+    columns: usize,
+    depth: usize,
+    gelu: bool,
+}
+
+impl VisionEngine {
+    /// Builds the engine from the tower's parts: pads and rounds the weights, uploads them and
+    /// compiles the kernels.
+    ///
+    /// # Errors
+    /// A geometry the kernels do not run, a weight half cannot hold, or a device refusal.
+    pub(crate) fn new(device: &MetalDevice, parts: &TowerParts) -> Result<Self, MetalError> {
+        check(&parts.shape)?;
+        let (staging, layout) = stage(parts, SLOT)?;
+        let constants_base = round_up(staging.weights.len(), 256);
+        let mut bytes = staging.weights;
+        bytes.resize(constants_base, 0);
+        bytes.extend_from_slice(&staging.constants);
+        let mut arena = device.allocate_as(crate::device::HeldAs::Weights, bytes.len().max(16))?;
+        arena.write(&bytes)?;
+        Ok(Self {
+            pipelines: Pipelines::compile(device)?,
+            shape: parts.shape,
+            layout,
+            arena,
+            constants_base,
+            position_table: parts.position_table.clone(),
+            ffn_padded: round_up(parts.shape.ffn, DEPTH),
+        })
+    }
+
+    fn matrix(&self, offset: usize, rows: usize, depth: usize) -> Part {
+        Part {
+            slot: EXTERNAL,
+            offset,
+            length: rows * depth * 2,
+        }
+    }
+
+    fn vector(&self, offset: usize, length: usize) -> Part {
+        Part {
+            slot: EXTERNAL,
+            offset: self.constants_base + offset,
+            length: length * 4,
+        }
+    }
+
+    fn product<'s>(&'s self, pass: &mut Pass<'s>, p: Product) -> Result<(), MetalError> {
+        let weight = self.matrix(p.weight, p.columns, p.depth);
+        let bias = self.vector(p.bias, p.columns);
+        let flags = BIAS
+            | if p.gelu { GELU_TANH } else { 0 }
+            | if p.residual.is_some() { RESIDUAL } else { 0 };
+        let (groups, threads) = self.pipelines.kernels.product_grid(p.rows, p.columns);
+        run(
+            pass,
+            if p.half_output {
+                &self.pipelines.gemm_h
+            } else {
+                &self.pipelines.gemm_f32
+            },
+            [p.input, weight, bias, p.residual.unwrap_or(p.input)],
+            [p.output],
+            &[narrow(p.rows)?, narrow(p.columns)?, narrow(p.depth)?, flags],
+            groups,
+            threads,
+        )
+    }
+
+    fn layer_norm<'s>(
+        &'s self,
+        pass: &mut Pass<'s>,
+        input: usize,
+        weight: usize,
+        bias: usize,
+        output: usize,
+        rows: usize,
+    ) -> Result<(), MetalError> {
+        let hidden = self.shape.hidden;
+        run(
+            pass,
+            &self.pipelines.layer_norm_h,
+            [
+                whole(input),
+                self.vector(weight, hidden),
+                self.vector(bias, hidden),
+            ],
+            [whole(output)],
+            &[narrow(hidden)?, self.shape.layer_norm_eps.to_bits()],
+            [rows, 1, 1],
+            [256, 1, 1],
+        )
+    }
+
+    /// Encodes the whole window.
+    fn passes<'s>(&'s self, pass: &mut Pass<'s>, tokens: usize) -> Result<(), MetalError> {
+        let shape = &self.shape;
+        let (hidden, heads) = (shape.hidden, shape.heads);
+        let head_dim = shape.head_dim();
+        let context = heads * SLOT;
+        let qkv_width = 3 * context;
+        let merged_width = shape.merged_width();
+        let merged_rows = tokens / (MERGE * MERGE);
+        let layout = &self.layout;
+        // The patch projection with the positions added in the epilogue.
+        self.product(
+            pass,
+            Product {
+                input: whole(PATCHES),
+                weight: layout.patch,
+                bias: layout.patch_bias,
+                residual: Some(whole(POSITIONS)),
+                output: whole(X),
+                half_output: false,
+                rows: tokens,
+                columns: hidden,
+                depth: shape.patch_values(),
+                gelu: false,
+            },
+        )?;
+        let (current, other) = (X, X_NEXT);
+        let qkv_half_bytes = tokens * qkv_width * 2;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let (attention_groups, attention_threads) =
+            self.pipelines.kernels.attention_grid(heads, tokens);
+        for block in &layout.blocks {
+            self.layer_norm(
+                pass,
+                current,
+                block.ln1_weight,
+                block.ln1_bias,
+                NORMED,
+                tokens,
+            )?;
+            self.product(
+                pass,
+                Product {
+                    input: whole(NORMED),
+                    weight: block.qkv,
+                    bias: block.qkv_bias,
+                    residual: None,
+                    output: whole(QKV),
+                    half_output: false,
+                    rows: tokens,
+                    columns: qkv_width,
+                    depth: hidden,
+                    gelu: false,
+                },
+            )?;
+            run(
+                pass,
+                &self.pipelines.rotary,
+                [whole(TABLE)],
+                [whole(QKV)],
+                &[
+                    narrow(tokens)?,
+                    narrow(2 * heads)?,
+                    narrow(qkv_width)?,
+                    narrow(SLOT)?,
+                    narrow(head_dim / 2)?,
+                ],
+                [1, 2 * heads, tokens],
+                [head_dim / 2, 1, 1],
+            )?;
+            run(
+                pass,
+                &self.pipelines.to_half,
+                [whole(QKV)],
+                [whole(QKV_HALF)],
+                &[narrow(tokens * qkv_width / 4)?],
+                [(tokens * qkv_width / 4).div_ceil(256), 1, 1],
+                [256, 1, 1],
+            )?;
+            let block_of = |index: usize| Part {
+                slot: QKV_HALF,
+                offset: index * context * 2,
+                length: qkv_half_bytes - index * context * 2,
+            };
+            run(
+                pass,
+                &self.pipelines.attention,
+                [block_of(0), block_of(1), block_of(2)],
+                [whole(CONTEXT)],
+                &[
+                    narrow(tokens)?,
+                    narrow(tokens)?,
+                    narrow(heads)?,
+                    narrow(qkv_width)?,
+                    scale.to_bits(),
+                ],
+                attention_groups,
+                attention_threads,
+            )?;
+            self.product(
+                pass,
+                Product {
+                    input: whole(CONTEXT),
+                    weight: block.out,
+                    bias: block.out_bias,
+                    residual: Some(whole(current)),
+                    output: whole(other),
+                    half_output: false,
+                    rows: tokens,
+                    columns: hidden,
+                    depth: context,
+                    gelu: false,
+                },
+            )?;
+            self.layer_norm(
+                pass,
+                other,
+                block.ln2_weight,
+                block.ln2_bias,
+                NORMED,
+                tokens,
+            )?;
+            self.product(
+                pass,
+                Product {
+                    input: whole(NORMED),
+                    weight: block.up,
+                    bias: block.up_bias,
+                    residual: None,
+                    output: whole(UP),
+                    half_output: true,
+                    rows: tokens,
+                    columns: self.ffn_padded,
+                    depth: hidden,
+                    gelu: true,
+                },
+            )?;
+            self.product(
+                pass,
+                Product {
+                    input: whole(UP),
+                    weight: block.down,
+                    bias: block.down_bias,
+                    residual: Some(whole(other)),
+                    output: whole(current),
+                    half_output: false,
+                    rows: tokens,
+                    columns: hidden,
+                    depth: self.ffn_padded,
+                    gelu: false,
+                },
+            )?;
+        }
+        self.layer_norm(
+            pass,
+            current,
+            layout.post_weight,
+            layout.post_bias,
+            NORMED,
+            tokens,
+        )?;
+        // Four consecutive patches are one merge group: the normed rows read `4 * hidden` wide.
+        self.product(
+            pass,
+            Product {
+                input: whole(NORMED),
+                weight: layout.merger_up,
+                bias: layout.merger_up_bias,
+                residual: None,
+                output: whole(MERGED),
+                half_output: true,
+                rows: merged_rows,
+                columns: merged_width,
+                depth: merged_width,
+                gelu: true,
+            },
+        )?;
+        self.product(
+            pass,
+            Product {
+                input: whole(MERGED),
+                weight: layout.merger_down,
+                bias: layout.merger_down_bias,
+                residual: None,
+                output: whole(ROWS),
+                half_output: true,
+                rows: merged_rows,
+                columns: shape.output_width,
+                depth: merged_width,
+                gelu: false,
+            },
+        )
+    }
+
+    /// **Runs one window**: `grid_w x grid_h` patches (both even, at most 128) in merge-group
+    /// order, `patch_values` each. Answers the merged rows, `grid_w / 2 * grid_h / 2` rows of
+    /// `output_width` half values, in a buffer of their own, and the device's span in seconds.
+    ///
+    /// # Errors
+    /// A grid or patch buffer that does not fit, a value that is not finite, or a device refusal.
+    pub(crate) fn encode(
+        &self,
+        device: &MetalDevice,
+        grid_w: usize,
+        grid_h: usize,
+        patches: &[f32],
+    ) -> Result<(MetalBuffer, f64), MetalError> {
+        let shape = &self.shape;
+        if grid_w == 0
+            || grid_h == 0
+            || !grid_w.is_multiple_of(MERGE)
+            || !grid_h.is_multiple_of(MERGE)
+            || grid_w > tenta_vision_tower::MAX_GRID_SIDE
+            || grid_h > tenta_vision_tower::MAX_GRID_SIDE
+        {
+            return Err(invalid(format!(
+                "a {grid_w}x{grid_h} patch grid is not a whole even grid of at most 128 a side"
+            )));
+        }
+        let tokens = grid_w * grid_h;
+        if tokens > WINDOW_PATCH_CEILING || patches.len() != tokens * shape.patch_values() {
+            return Err(invalid(
+                "the patch buffer does not hold the window's patches",
+            ));
+        }
+        if !patches.iter().all(|value| value.is_finite()) {
+            return Err(invalid("a patch value is not finite"));
+        }
+        let (hidden, heads) = (shape.hidden, shape.heads);
+        let head_dim = shape.head_dim();
+        let context = heads * SLOT;
+        let qkv_width = 3 * context;
+        let merged_width = shape.merged_width();
+        let merged_rows = tokens / (MERGE * MERGE);
+        let coords = position::merge_group_coordinates(grid_w, grid_h);
+
+        // The host's inputs: half patches, the interpolated positions in merge-group order, and the
+        // rotary angles' cosines and sines.
+        let patch_bytes: Vec<u8> = patches
+            .iter()
+            .flat_map(|value| f32_to_fp16(*value).to_le_bytes())
+            .collect();
+        let raster = position::interpolate_table(
+            &self.position_table,
+            shape.position_side,
+            hidden,
+            grid_w,
+            grid_h,
+        )
+        .map_err(|refusal| invalid(refusal.to_string()))?;
+        let mut position_bytes = Vec::with_capacity(tokens * hidden * 4);
+        for (row, col) in &coords {
+            let at = (row * grid_w + col) * hidden;
+            let source = raster
+                .get(at..at + hidden)
+                .ok_or_else(|| invalid("a position row is outside the grid"))?;
+            for value in source {
+                position_bytes.extend_from_slice(&(*value as f32).to_le_bytes());
+            }
+        }
+        drop(raster);
+        let pairs = head_dim / 2;
+        let section = pairs / 2;
+        let mut table = Vec::with_capacity(tokens * pairs * 2 * 4);
+        for (row, col) in &coords {
+            let angles: Vec<f64> = (0..pairs)
+                .map(|j| {
+                    let (place, k) = if j < section {
+                        (*row, j)
+                    } else {
+                        (*col, j - section)
+                    };
+                    place as f64 * shape.rope_theta.powf(-2.0 * k as f64 / pairs as f64)
+                })
+                .collect();
+            for angle in &angles {
+                table.extend_from_slice(&(angle.cos() as f32).to_le_bytes());
+            }
+            for angle in &angles {
+                table.extend_from_slice(&(angle.sin() as f32).to_le_bytes());
+            }
+        }
+
+        // the tower's patch and position tables are model data wherever they live
+        let upload = |bytes: &[u8]| -> Result<MetalBuffer, MetalError> {
+            let mut buffer =
+                device.allocate_as(crate::device::HeldAs::Weights, bytes.len().max(16))?;
+            buffer.write(bytes)?;
+            Ok(buffer)
+        };
+        let scratch = |bytes: usize| device.allocate(bytes.max(16));
+        let mut set = vec![
+            upload(&patch_bytes)?,
+            upload(&position_bytes)?,
+            upload(&table)?,
+            scratch(tokens * hidden * 4)?,
+            scratch(tokens * hidden * 4)?,
+            scratch(tokens * hidden * 2)?,
+            scratch(tokens * qkv_width * 4)?,
+            scratch(tokens * context * 2)?,
+            scratch(tokens * self.ffn_padded * 2)?,
+            scratch(merged_rows * merged_width * 2)?,
+            scratch(merged_rows * shape.output_width * 2)?,
+            scratch(tokens * qkv_width * 2)?,
+        ];
+        drop((patch_bytes, position_bytes, table));
+        let seconds = {
+            let mut pass = Pass {
+                batch: device.batch(&mut set)?,
+                arena: Some(&self.arena),
+                bases: Vec::new(),
+            };
+            self.passes(&mut pass, tokens)?;
+            pass.batch.finish()?.gpu_seconds
+        };
+        let rows = set.swap_remove(ROWS);
+        Ok((rows, seconds))
+    }
+}
+
+// ---- The tower as a sealed model (ADR-0016 amendment of 2026-11-01, profile kind 10) ---------------
+
+/// Reads the image's sources by name, each held to its span, encoding and size.
+struct Sources<'a> {
+    metadata: &'a ResidentMetadata,
+    weights: &'a [u8],
+    constants: &'a [u8],
+}
+
+impl Sources<'_> {
+    fn find(&self, name: &str, span: u32, encoding: u32, elements: usize) -> AppleResult<&[u8]> {
+        let refuse = |reason: String| AppleRefusal::NotComputed(reason);
+        let source = self
+            .metadata
+            .sources
+            .iter()
+            .find(|source| source.name == name)
+            .ok_or_else(|| refuse(format!("the vision image has no `{name}`")))?;
+        let width = if encoding == VISION_PLANE_ENCODING {
+            2
+        } else {
+            4
+        };
+        let start = usize::try_from(source.destination_offset)
+            .map_err(|_| refuse(format!("`{name}` lies past this host's addresses")))?;
+        if source.destination_span != span
+            || source.destination_encoding != encoding
+            || source.destination_length != (elements * width) as u64
+        {
+            return Err(refuse(format!(
+                "`{name}` is not {elements} values of encoding {encoding} in span {span}"
+            )));
+        }
+        let within = if span == 0 {
+            self.weights
+        } else {
+            self.constants
+        };
+        within
+            .get(start..start + elements * width)
+            .ok_or_else(|| refuse(format!("`{name}` lies past its span")))
+    }
+
+    fn vector(&self, name: &str, count: usize) -> AppleResult<Vec<f32>> {
+        Ok(self
+            .find(name, 1, 0, count)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect())
+    }
+
+    fn matrix(&self, name: &str, outputs: usize, inputs: usize) -> AppleResult<StoredMatrix> {
+        let bits = self
+            .find(name, 0, VISION_PLANE_ENCODING, outputs * inputs)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        StoredMatrix::from_bf16(inputs, outputs, bits)
+            .map_err(|error| AppleRefusal::NotComputed(error.to_string()))
+    }
+}
+
+/// **The tower's parts from a sealed `qwen3vl-vision-tower` image**: the shape from the vision
+/// block, every tensor by its source name; the `BF16` planes from the weights span (code 1) and the
+/// `F32` tensors from the constants span (code 0).
+fn parts_of(
+    metadata: &ResidentMetadata,
+    weights: &[u8],
+    constants: &[u8],
+) -> AppleResult<TowerParts> {
+    let vision = metadata.vision.as_ref().ok_or_else(|| {
+        AppleRefusal::NotComputed("a vision tower image carries the vision block".to_owned())
+    })?;
+    vision
+        .admit()
+        .map_err(|error| AppleRefusal::NotComputed(format!("the vision block: {error}")))?;
+    let count = |value: u32| value as usize;
+    let shape = TowerShape {
+        hidden: count(vision.hidden),
+        heads: count(vision.heads),
+        ffn: count(vision.feed_forward),
+        blocks: count(vision.blocks),
+        patch: count(vision.patch_size),
+        position_side: count(vision.position_side),
+        output_width: count(vision.projection),
+        layer_norm_eps: f32::from_bits(vision.epsilon_bits),
+        rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
+    };
+    if count(vision.spatial_merge) != MERGE {
+        return Err(AppleRefusal::NotComputed(
+            "a spatial merge other than two is not qwen3vl_merger's".to_owned(),
+        ));
+    }
+    let sources = Sources {
+        metadata,
+        weights,
+        constants,
+    };
+    let (h, f, m) = (shape.hidden, shape.ffn, shape.merged_width());
+    let taps = h * shape.patch_values();
+    let side = shape.position_side;
+    let mut blocks = Vec::with_capacity(shape.blocks);
+    for block in 0..shape.blocks {
+        let name = |suffix: &str| format!("v.blk.{block}.{suffix}");
+        blocks.push(BlockWeights {
+            ln1_weight: sources.vector(&name("ln1.weight"), h)?,
+            ln1_bias: sources.vector(&name("ln1.bias"), h)?,
+            qkv: sources.matrix(&name("attn_qkv.weight"), 3 * h, h)?,
+            qkv_bias: sources.vector(&name("attn_qkv.bias"), 3 * h)?,
+            out: sources.matrix(&name("attn_out.weight"), h, h)?,
+            out_bias: sources.vector(&name("attn_out.bias"), h)?,
+            ln2_weight: sources.vector(&name("ln2.weight"), h)?,
+            ln2_bias: sources.vector(&name("ln2.bias"), h)?,
+            up: sources.matrix(&name("ffn_up.weight"), f, h)?,
+            up_bias: sources.vector(&name("ffn_up.bias"), f)?,
+            down: sources.matrix(&name("ffn_down.weight"), h, f)?,
+            down_bias: sources.vector(&name("ffn_down.bias"), h)?,
+        });
+    }
+    Ok(TowerParts {
+        shape,
+        patch_weight0: sources.vector("v.patch_embd.weight", taps)?,
+        patch_weight1: sources.vector("v.patch_embd.weight.1", taps)?,
+        patch_bias: sources.vector("v.patch_embd.bias", h)?,
+        position_table: sources.vector("v.position_embd.weight", side * side * h)?,
+        blocks,
+        post_ln_weight: sources.vector("v.post_ln.weight", h)?,
+        post_ln_bias: sources.vector("v.post_ln.bias", h)?,
+        merger_up: sources.matrix("mm.0.weight", m, m)?,
+        merger_up_bias: sources.vector("mm.0.bias", m)?,
+        merger_down: sources.matrix("mm.2.weight", shape.output_width, m)?,
+        merger_down_bias: sources.vector("mm.2.bias", shape.output_width)?,
+    })
+}
+
+/// What a seat holds: its region of half rows (made at the first window, released with the rows) and
+/// each window's patch grid in call order.
+#[derive(Default)]
+struct VisionSeat {
+    region: Option<MetalBuffer>,
+    rows: usize,
+    windows: Vec<(u16, u16)>,
+}
+
+/// **A sealed vision tower and its seats** (ABI 31 group 32 with image windows).
+pub(crate) struct VisionTowerModel {
+    engine: VisionEngine,
+    max_rows: usize,
+    seats: Vec<VisionSeat>,
+    /// **Whether each seat's region is charged to the pool's budget** (`OneBudget(P)`, ABI 50): a
+    /// record of [`Self::seat_record_bytes`] taken at `acquire_seat` or at the first window of a seat
+    /// that holds none, and given back with the region (`drop_cross`, `release_seat`, `retire_seat`);
+    /// the region is made inside it.
+    charged: Vec<bool>,
+    /// The seats' bookkeeping; under `OneBudget(P)` it holds the budget the seats' records are
+    /// charged to ([`crate::seats::SeatPool::hold_records_under`]).
+    pool: crate::seats::SeatPool,
+}
+
+impl VisionTowerModel {
+    /// Cuts the tower from the sealed image's spans.
+    ///
+    /// # Errors
+    /// An image that is not a Qwen3-VL tower this engine runs, or a device refusal.
+    pub(crate) fn from_resident(
+        device: &MetalDevice,
+        metadata: &ResidentMetadata,
+        weights: &[u8],
+        constants: &[u8],
+        seats: usize,
+        budget: Option<u64>,
+        (account_cap, owner): (u64, u64),
+    ) -> AppleResult<Self> {
+        let parts = parts_of(metadata, weights, constants)?;
+        let max_rows = metadata
+            .vision
+            .as_ref()
+            .map_or(0, |vision| vision.max_rows as usize);
+        let engine = VisionEngine::new(device, &parts)?;
+        let mut pool = crate::seats::SeatPool::new(
+            device,
+            1,
+            1,
+            crate::placement::SeatPlan {
+                seats,
+                window: 1,
+                pool_blocks: seats,
+                cache: crate::placement::CacheKind::Half,
+                budget,
+                account_cap,
+                owner,
+            },
+        )?;
+        if let Some(bytes) = budget {
+            let page = crate::platform::page_bytes().ok_or(AppleRefusal::OutOfRange)?;
+            pool.hold_records_under(device.budget_ledger(), bytes, page)?;
+        }
+        Ok(Self {
+            engine,
+            max_rows,
+            seats: (0..seats).map(|_| VisionSeat::default()).collect(),
+            charged: vec![false; seats],
+            pool,
+        })
+    }
+
+    /// **The bytes a seat's region is charged** under the pool's budget, in whole pages of it.
+    pub(crate) fn seat_record_bytes(&self) -> u64 {
+        let page = self
+            .pool
+            .budget()
+            .map_or(1, crate::seats::PoolBudget::granule);
+        crate::seats::paged(self.region_bytes().max(16), page)
+    }
+
+    /// **Charges `seat`'s record** to the pool's budget, once (`OneBudget(P)`): `false`, with nothing
+    /// taken, when it does not fit. Without a budget nothing is charged and the answer is `true`.
+    fn charge(&mut self, seat: usize) -> bool {
+        if self.pool.budget().is_none() || self.charged.get(seat).copied().unwrap_or(true) {
+            return true;
+        }
+        if self.pool.hold_record(self.seat_record_bytes()).is_err() {
+            return false;
+        }
+        self.charged[seat] = true;
+        true
+    }
+
+    /// **`acquire_seat`**: the lowest id nobody took and, under the pool's budget, its region's
+    /// record (held until the region is dropped); `Err(pool)` (the ABI's pool code) with nothing taken when there is none or the budget
+    /// cannot give it (`EXHAUSTED_BLOCKS`: a seat's record is the region its rows are cached in).
+    pub(crate) fn acquire(&mut self, device: &MetalDevice) -> Result<usize, u32> {
+        // what refused maps took comes back first, where the device has it again (plan 3.5)
+        self.pool.recover(|| crate::seats::device_can_give(device));
+        let Some(seat) = self.pool.first_free() else {
+            return Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_SEAT_IDS);
+        };
+        if !self.charge(seat) {
+            return Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_BLOCKS);
+        }
+        self.pool.mark_live(seat);
+        Ok(seat)
+    }
+
+    /// **Gives a seat's record back** to the budget (`drop_cross`, and `retire_seat` after it).
+    pub(crate) fn release_record(&mut self, seat: usize) -> AppleResult<()> {
+        if self.charged.get(seat).copied().unwrap_or(false) {
+            self.charged[seat] = false;
+            self.pool.release_record(self.seat_record_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Tests: the pool's budget figures under `OneBudget(P)`.
+    #[cfg(test)]
+    pub(crate) fn budget_figures(&self) -> Option<crate::seats::BudgetFigures> {
+        self.pool.budget_figures()
+    }
+
+    /// Tests: what the device allocated for the seats' regions.
+    #[cfg(test)]
+    pub(crate) fn allocated_seat_bytes(&self) -> u64 {
+        self.seats
+            .iter()
+            .filter_map(|held| held.region.as_ref())
+            .map(|region| region.allocated_bytes() as u64)
+            .sum()
+    }
+
+    pub(crate) const fn pool(&self) -> &crate::seats::SeatPool {
+        &self.pool
+    }
+
+    pub(crate) const fn pool_mut(&mut self) -> &mut crate::seats::SeatPool {
+        &mut self.pool
+    }
+
+    pub(crate) const fn seat_count(&self) -> usize {
+        self.seats.len()
+    }
+
+    /// The bytes one seat's region holds: `max_rows` rows of half values.
+    pub(crate) const fn region_bytes(&self) -> usize {
+        self.max_rows * self.engine.shape.output_width * 2
+    }
+
+    /// **`get_cross_region`**: rows of the projection's width, several image windows to a region.
+    pub(crate) fn cross_region(&self) -> CrossRegionRepr {
+        let shape = &self.engine.shape;
+        CrossRegionRepr {
+            struct_size: std::mem::size_of::<CrossRegionRepr>(),
+            needs_cross: 1,
+            bins: shape.patch_values() as u32,
+            frames: WINDOW_PATCH_CEILING as u32,
+            cross_positions: self.max_rows as u32,
+            bytes: self.region_bytes() as u64,
+            flags: CROSS_REGION_FLAG_EMBEDDING_ROWS
+                | CROSS_REGION_FLAG_MULTI_WINDOW
+                | CROSS_REGION_FLAG_IMAGE_WINDOWS,
+            row_width: shape.output_width as u32,
+        }
+    }
+
+    pub(crate) fn seat_figures(&self, seat: usize) -> AppleResult<crate::placement::SeatFigures> {
+        self.pool.admit(seat)?;
+        Ok(crate::placement::SeatFigures {
+            held_positions: 0,
+            held_blocks: 0,
+            pool_blocks: self.pool.pool_blocks() as u64,
+            free_blocks: self.pool.free_blocks() as u64,
+            // under the pool's budget the records it charges; otherwise every id's region
+            cache_bytes: match self.pool.budget_records() {
+                Some(records) => records,
+                None => (self.seats.len() * self.region_bytes()) as u64,
+            },
+            occupancy: self.pool.occupancy(seat),
+            rewinds: true,
+        })
+    }
+
+    /// The width of a row, which a paired text model's hidden width must equal.
+    pub(crate) const fn row_width(&self) -> usize {
+        self.engine.shape.output_width
+    }
+
+    /// The rows `seat` holds.
+    pub(crate) fn rows_held(&self, seat: usize) -> usize {
+        self.seats.get(seat).map_or(0, |held| held.rows)
+    }
+
+    /// The patch grid of each window `seat` holds, in call order.
+    pub(crate) fn windows(&self, seat: usize) -> &[(u16, u16)] {
+        self.seats
+            .get(seat)
+            .map_or(&[][..], |held| held.windows.as_slice())
+    }
+
+    /// The half rows `start..start + count` of `seat`'s region as bytes, `None` past the rows it holds.
+    pub(crate) fn row_bytes(&self, seat: usize, start: usize, count: usize) -> Option<&[u8]> {
+        let held = self.seats.get(seat)?;
+        let width = self.engine.shape.output_width * 2;
+        if start.checked_add(count)? > held.rows {
+            return None;
+        }
+        held.region
+            .as_ref()?
+            .as_bytes()
+            .get(start * width..(start + count) * width)
+    }
+
+    /// The seat's region and the rows it holds, as half values: what a paired text seat reads.
+    #[cfg(test)]
+    pub(crate) fn held_rows(&self, seat: usize) -> Option<(&MetalBuffer, usize)> {
+        let held = self.seats.get(seat)?;
+        held.region.as_ref().map(|region| (region, held.rows))
+    }
+
+    /// **`encode_features`**: one image window appended to the seat's region, after the rows it
+    /// holds. Answers the rows added. Every rule is checked before any work.
+    pub(crate) fn encode_features(
+        &mut self,
+        device: &MetalDevice,
+        seat: usize,
+        window: &FeatureWindowInput<'_>,
+    ) -> AppleResult<usize> {
+        self.pool.admit(seat)?;
+        let shape = self.engine.shape;
+        if window.flags != FEATURE_WINDOW_FLAG_IMAGE_PATCHES {
+            return Err(AppleRefusal::NotComputed(
+                "a vision tower takes image windows only (FLAG_IMAGE_PATCHES): a mel window is \
+                 refused"
+                    .to_owned(),
+            ));
+        }
+        let (grid_w, grid_h) = (
+            usize::from(window.grid_width),
+            usize::from(window.grid_height),
+        );
+        if window.bins as usize != shape.patch_values()
+            || grid_w * grid_h != window.frames as usize
+            || window.values.len() != grid_w * grid_h * shape.patch_values()
+        {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a window of {} patches of {} values on a {grid_w} x {grid_h} grid is not this \
+                 tower's patch window",
+                window.frames, window.bins
+            )));
+        }
+        let held = self.seats.get(seat).ok_or(AppleRefusal::OutOfRange)?;
+        let added = grid_w * grid_h / (MERGE * MERGE);
+        if held.rows + added > self.max_rows {
+            return Err(AppleRefusal::InputRefused(format!(
+                "image-rows-past-the-region: {} rows held and {added} more exceed the {} a seat \
+                 holds",
+                held.rows, self.max_rows
+            )));
+        }
+        // **A seat a word took implicitly, or whose region was dropped, is charged at its first
+        // window** (`OneBudget(P)`): the window is what its region is made for. A budget that cannot
+        // give is a shortfall the host resolves (`BUSY`), with nothing taken.
+        self.pool.recover(|| crate::seats::device_can_give(device));
+        if !self.charge(seat) {
+            return Err(AppleRefusal::BudgetShort {
+                asked: self.seat_record_bytes(),
+                free: self.pool.budget().map_or(0, crate::seats::PoolBudget::free),
+            });
+        }
+        self.pool.mark_live(seat);
+        let (rows, _) = self
+            .engine
+            .encode(device, grid_w, grid_h, window.values)
+            .map_err(AppleRefusal::from)?;
+        let width_bytes = shape.output_width * 2;
+        let region_bytes = self.region_bytes();
+        // **the region a seat's record was charged for, made before anything is written**: when the
+        // device refuses it, the record goes back and the budget shrinks (plan 3.5)
+        if self
+            .seats
+            .get(seat)
+            .is_some_and(|held| held.region.is_none())
+        {
+            // a map past what the device can give is refused before it is made (plan 3.5)
+            // (the record charged for it goes back first, then the budget shrinks)
+            let free = || crate::seats::device_can_give(device);
+            let record = self.seat_record_bytes();
+            if let Some(can_give) = self.pool.past_device(record, free) {
+                self.release_record(seat)?;
+                return Err(self.pool.refuse_map(record, can_give));
+            }
+            match device.allocate_as(self.pool.holding(), region_bytes.max(16)) {
+                Ok(region) => {
+                    if let Some(held) = self.seats.get_mut(seat) {
+                        held.region = Some(region);
+                    }
+                }
+                Err(error) => {
+                    self.release_record(seat)?;
+                    return self
+                        .pool
+                        .backed(record, free, Err(AppleRefusal::from(error)));
+                }
+            }
+        }
+        let held = self.seats.get_mut(seat).ok_or(AppleRefusal::OutOfRange)?;
+        let region = held.region.as_mut().ok_or(AppleRefusal::OutOfRange)?;
+        let at = held.rows * width_bytes;
+        region
+            .as_bytes_mut()
+            .get_mut(at..at + added * width_bytes)
+            .ok_or(AppleRefusal::OutOfRange)?
+            .copy_from_slice(
+                rows.as_bytes()
+                    .get(..added * width_bytes)
+                    .ok_or(AppleRefusal::OutOfRange)?,
+            );
+        held.rows += added;
+        held.windows.push((window.grid_width, window.grid_height));
+        Ok(added)
+    }
+
+    /// **`drop_cross`**: the seat's rows and windows released, and its region given back; under the
+    /// pool's budget its record too (the host reaches a tower's seats through the text slot's words,
+    /// which drop the region between requests and never retire the seat).
+    pub(crate) fn drop_cross(&mut self, seat: usize) -> AppleResult<()> {
+        self.pool.admit(seat)?;
+        let held = self.seats.get_mut(seat).ok_or(AppleRefusal::OutOfRange)?;
+        *held = VisionSeat::default();
+        self.release_record(seat)
+    }
+}

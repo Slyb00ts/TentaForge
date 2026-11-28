@@ -1,0 +1,90 @@
+[package]
+name = "tenta-backend-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+cpu = []
+# Deliberate misbehaviour, for the refusal paths that need something to misbehave: a panic inside an
+# `extern "C"` function and a plugin that answers without writing. Off by default, so the shipped
+# library carries none of it, and every probe that turns it on says so in its own name.
+fault-injection = []
+# **The conformance matrix, for this crate's own tests and nothing that ships** (TF-P02-068 phase C,
+# slice S6). `tenta-conformance` compares backends, and `task-validator`'s
+# `unshipped-by-design.md` requires that no binary links it. `tools/tenta` links this backend since
+# slice S6 (`tenta placement --backend cpu`), so the matrix and its one dependency sit behind this
+# feature, which only the development edge below turns on — the same pattern as `fault-injection`.
+matrix = ["dep:tenta-conformance"]
+# Diagnostic only (TF-P02-092 CG1): one standard-error line per executed graph node with its wall
+# time, its kernel road and the SIMD level. Never on in a shipped or gated build.
+graph-node-profile = []
+
+[dependencies]
+tenta-core-types = { path = "../../crates/core-types" }
+# The plugin boundary. A backend depends on the device crate; the device crate depends on no
+# backend, and its own test proves that.
+tenta-device = { path = "../../crates/device" }
+# The block formats, and only the formats. `Q8_0` has one layout in this tree and decoding it a
+# second time here would be the pair of tables this tree has already paid for.
+tenta-quant = { path = "../../crates/quant" }
+# The `onnx-graph` head codec and the shared leaf ledger (TF-P02-080 S3).
+tenta-execution-artifact = { path = "../../crates/execution-artifact" }
+# The shared graph admission and arena plan (TF-P02-080 S3, decision S3-2).
+tenta-schedule = { path = "../../crates/schedule" }
+# The existing sealed binding schema identity for this bounded resident consumer.
+tenta-plan = { path = "../../crates/plan" }
+# The one definition of a workspace's pool accounting (ABI 50's one-budget pool, `one_budget::PoolMode`), and only that:
+# without the runtime feature the crate is the descriptor, no store.
+tenta-cache = { path = "../../crates/cache", default-features = false }
+tenta-pool-runtime = { path = "../../crates/pool-runtime" }
+# The conformance matrix vocabulary. This crate produces rows; it does not define what a row is.
+tenta-conformance = { path = "../../crates/conformance", optional = true }
+sha2 = { workspace = true }
+# The one reviewed SIMD boundary (TF-P02-092): detection, dispatch tokens and safe lane types for
+# the graph kernels. This crate keeps `deny(unsafe_code)`; every instruction goes through it.
+tenta-cpu-simd = { path = "../../crates/cpu-simd" }
+# `tenta-exp` v1 for the graph Sigmoid's `exp` (TF-P02-080 decision S6-14): the same bits on every
+# host, and the reference's. `no_std`, no dependencies.
+tenta-numerics = { path = "../../crates/numerics" }
+# The Piper voice's shared definitions (weights by node scope, the Philox draws, the duration plan): one voice on every backend (ABI 35 group 34).
+tenta-tts = { path = "../../crates/tts" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../../crates/test-models" }
+# The differential oracle, and a dev-dependency on purpose: `ADR-0002` says the reference stops
+# being a reference the moment the backend shares code with it. A dev-dependency links the two in
+# the test binary and in nothing that ships.
+tenta-reference = { path = "../../crates/reference" }
+# Actual canonical production and upload in explicitly ignored native hosting controls.
+tenta-serving = { path = "../../crates/serving" }
+# The crate's own fault-injection profile, for the refusal tests, without turning it on for the
+# shipped library.
+tenta-backend-cpu = { path = ".", features = ["fault-injection", "matrix"] }
+# The device crate's process worker fixture — the status table and the process deadline the worker
+# conformance test shares with the device crate's own — for the tests only. The shipped library
+# keeps its plain dependency without the fixture.
+tenta-device = { path = "../../crates/device", features = ["fixture"] }
+# The Whisper engine's real-file controls (TF-P02-118), run by hand: TF-P02-090's original GGML
+# reader admits the pinned file, and the host's audio front end and window and decoding loops drive
+# the engine through `SpeechBackend`. Development edges only: the shipped backend parses no format.
+tenta-model-formats = { path = "../../crates/model-formats" }
+tenta-audio = { path = "../../crates/audio" }
+tenta-whisper = { path = "../../crates/whisper" }
+# The vision tower's reference (ADR-0065), the oracle the CPU tower's rows are compared with, and its
+# merge order and position interpolation the engine's are held to. A development edge only: the
+# backend shares no code with the reference (ADR-0002).
+tenta-vision-tower = { path = "../../crates/vision-tower" }
+# The workspace's one pinned inflater and deflater (already resolved for `tenta-model-formats`):
+# the retained oracles are gzip files, and the host's compression ratio is zlib's.
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+
+[lib]
+path = "src/lib.rs"
+
+[package.metadata.tentaforge]
+target_gating = "all platforms with a CPU"
+capabilities = "memory-and-copy, core-inference(any profile), state-binding"

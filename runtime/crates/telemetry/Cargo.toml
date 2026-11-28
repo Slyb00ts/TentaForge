@@ -1,0 +1,15 @@
+[package]
+name = "tenta-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+# The reference side of a ratio is identified by the SHA-256 of the binary that produced it, which
+# is the door that keeps a number of ours out of that position. See `src/reference.rs`.
+sha2.workspace = true

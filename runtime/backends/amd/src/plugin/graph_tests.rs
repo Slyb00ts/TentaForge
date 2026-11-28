@@ -1,0 +1,1525 @@
+// =============================================================================
+// File: graph_tests.rs
+// Description: The S6-AMD-2 controls of TF-P02-080 (group 21 on gfx1201): device-free checks of
+//              the plan, the answered arena, the capability row and the refusals made before any
+//              card is touched; and the on-card controls (ignored by the gate) through
+//              GraphSession in this process and in a worker process — C2–C5, C8–C12, C14–C17,
+//              C21, C24, C32, C33 and C35 of the S6 packet (the on-card half in graph_card_tests.rs).
+// Example: cargo test -p tenta-backend-amd
+//          --lib plugin::graph_card_tests -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+//! **The truth is the CPU reference** (`tenta_reference::onnx`, ADR-0002 tensor-graph amendment),
+//! and the fixtures are the S3/S6 byte copies the reference and schedule crates pin in their
+//! `MANIFEST.sha256`. An on-card control opens `/dev/kfd` and is `#[ignore]`d; each prints one line
+//! per figure it checks, which is what the S6-AMD-2 evidence quotes.
+
+use super::graph::{self, CardGraphError};
+use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GraphKernel};
+use std::path::PathBuf;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_execution_artifact::{
+    ExecutionManifest, OnnxGraphHead, OnnxGraphParseLimits, ProfileDescriptor,
+    decode_onnx_graph_head, onnx_graph_body_hash,
+};
+use tenta_schedule::graph::{
+    FusionSite, GPU_F32_REALIZATIONS, GraphProgram, StagingLayout, admit, dispatch_access,
+    dispatch_order, fuse, program_host_staging_bytes,
+};
+
+// ---- fixtures ----------------------------------------------------------------------------------
+
+pub(super) fn s3(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/reference/tests/fixtures/s3-onnx")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn profile() -> ProfileDescriptor {
+    ProfileDescriptor {
+        name: "onnx-graph".into(),
+        version: 1,
+        body_hash: onnx_graph_body_hash().expect("body"),
+        schema_ref: ContentHash::new(
+            SchemaId::new("onnx-schema-table", 1).expect("id"),
+            tenta_device::plugin::conformance::onnx_graph_schema_table_digest(1)
+                .expect("profile 1"),
+        ),
+    }
+}
+
+pub(super) fn decode(bytes: &[u8]) -> OnnxGraphHead {
+    decode_onnx_graph_head(bytes, &profile(), &OnnxGraphParseLimits::FIXED)
+        .expect("the fixtures parse")
+        .0
+}
+
+/// The entries of a `TFS3PACK` file: label, head, weights.
+pub(super) fn unpack(bytes: &[u8]) -> Vec<(String, Vec<u8>, Vec<Vec<u8>>)> {
+    let mut at = 0_usize;
+    let mut take = |n: usize| {
+        let slice = bytes[at..at + n].to_vec();
+        at += n;
+        slice
+    };
+    assert_eq!(take(8), b"TFS3PACK");
+    let count = u32::from_le_bytes(take(4).try_into().expect("u32"));
+    (0..count)
+        .map(|_| {
+            let n = u16::from_le_bytes(take(2).try_into().expect("u16")) as usize;
+            let label = String::from_utf8(take(n)).expect("label");
+            let n = u64::from_le_bytes(take(8).try_into().expect("u64")) as usize;
+            let head = take(n);
+            let weights = u32::from_le_bytes(take(4).try_into().expect("u32"));
+            let weights = (0..weights)
+                .map(|_| {
+                    let n = u64::from_le_bytes(take(8).try_into().expect("u64")) as usize;
+                    take(n)
+                })
+                .collect();
+            (label, head, weights)
+        })
+        .collect()
+}
+
+fn yunet_program() -> (OnnxGraphHead, GraphProgram) {
+    let head = decode(&s3("heads/yunet.bin"));
+    let program = admit(1, &head, &GPU_F32_REALIZATIONS, 1).expect("YuNet is all f32");
+    (head, program)
+}
+
+fn weight_offsets(head: &OnnxGraphHead) -> Vec<u64> {
+    let manifest = ExecutionManifest::decode(&head.manifest).expect("manifest");
+    let mut offsets = vec![0; head.weight_count as usize];
+    for binding in &head.bindings {
+        offsets[(binding.value - head.input_count) as usize] =
+            manifest.tensors[binding.tensor as usize].offset;
+    }
+    offsets
+}
+
+// ---- device-free -------------------------------------------------------------------------------
+
+/// **C12's backend half and the kernel selection**: YuNet's fused plan is 71 dispatches — 26
+/// pointwise Conv (21 of at least 64 input channels on the tiled product since profile version 6, five
+/// on the lane program), 26 depthwise (the 20 depthwise layers and the six 1 → 1 score heads, whose group
+/// is their one channel), 1 direct (the stem), 4 MaxPool, 2 Add
+/// with the F2 gather and 12 strided port copies — with F1 ×15, F2 ×2 and F3 ×12 (6 with a
+/// Sigmoid), every barrier the shared `dispatch_order` derives (52) and the last dispatch, which
+/// carries the completion signal.
+///
+/// **Mutation.** Select the direct program for every Conv, drop a barrier the shared function
+/// derives, or leave the last packet without one: a figure below changes.
+#[test]
+fn yunet_plans_into_the_shared_fused_program_with_its_kernels_and_barriers() {
+    let (head, program) = yunet_program();
+    let plan = graph::card_plan(&program, weight_offsets(&head), 1, true).expect("planned");
+    assert_eq!(plan.dispatches(), 71);
+    let mut counts = std::collections::BTreeMap::new();
+    for kernel in plan.kernels() {
+        *counts.entry(kernel).or_insert(0) += 1;
+    }
+    assert_eq!(
+        counts.into_iter().collect::<Vec<_>>(),
+        [
+            (GraphKernel::ConvPointwise, 5),
+            (GraphKernel::ConvDepthwise3, 26),
+            (GraphKernel::ConvDirect, 1),
+            (GraphKernel::MaxPool, 4),
+            (GraphKernel::Add, 2),
+            (GraphKernel::CopyStrided, 12),
+            (GraphKernel::ConvPointwiseTile, 21),
+        ]
+    );
+    let sites = plan.sites();
+    let f1 = sites
+        .iter()
+        .filter(|s| matches!(s, FusionSite::ConvRelu { .. }))
+        .count();
+    let f2 = sites
+        .iter()
+        .filter(|s| matches!(s, FusionSite::ResizeAdd { .. }))
+        .count();
+    let f3 = sites
+        .iter()
+        .filter(|s| matches!(s, FusionSite::TransposePort { .. }))
+        .count();
+    assert_eq!((f1, f2, f3), (15, 2, 12));
+    let fused = fuse(&program, true).expect("fused");
+    let layout = StagingLayout::of(&program).expect("layout");
+    let derived: Vec<usize> =
+        dispatch_order(&dispatch_access(&program, &layout, &fused).expect("access"))
+            .into_iter()
+            .map(|barrier| barrier.dispatch)
+            .collect();
+    assert_eq!(derived.len(), 52);
+    let mut expected = derived.clone();
+    if !expected.contains(&70) {
+        expected.push(70);
+    }
+    assert_eq!(
+        plan.barriers(),
+        expected,
+        "the shared barriers and the last packet"
+    );
+}
+
+/// **The figures a YuNet load holds** (packet §8, erratum E6-1, PM decisions (1), (3), (4)): one
+/// seat's arena is the fused program's own plan, 16,384,000 bytes (never the unfused 13,107,200);
+/// the pinned staging is the host's figure, 5,472,256 bytes at one seat and one more staging pair
+/// at two; the geometry blocks are 4,544 bytes (twelve port copies of 256 bytes and the two F2
+/// Adds with their Resize maps). Unfused (C32's build) the arena is plan v1's and the argument
+/// block counts 106 dispatches.
+#[test]
+fn a_yunet_load_holds_the_fused_arena_and_the_hosts_staging_and_geometry() {
+    let (head, program) = yunet_program();
+    let one = graph::card_plan(&program, weight_offsets(&head), 1, true).expect("one seat");
+    assert_eq!(one.arena(), 16_384_000);
+    assert_eq!(one.seat_device_bytes(), 16_384_000 + 4_915_200 + 4_096);
+    assert_eq!(one.staging_bytes(), 5_472_256);
+    assert_eq!(
+        Some(one.staging_bytes()),
+        program_host_staging_bytes(&program, 1, true)
+    );
+    assert_eq!(one.geometry_bytes(), 12 * 256 + (256 + 320) + (256 + 640));
+    let two = graph::card_plan(&program, weight_offsets(&head), 2, true).expect("two seats");
+    assert_eq!(two.staging_bytes(), 5_472_256 + 4_915_200 + 540_672);
+    let unfused = graph::card_plan(&program, weight_offsets(&head), 1, false).expect("unfused");
+    assert_eq!(unfused.dispatches(), 106);
+    assert_eq!(unfused.arena(), 13_107_200);
+    assert_eq!(unfused.staging_bytes(), 5_472_256 - 16_384 + 20_480);
+}
+
+/// **The answered arena is the backend's whole per-seat cost** (PM decision (3), the ADR-0045 note
+/// of 2026-10-13): one seat's granule-charged fused arena plus its share of what the begin charged
+/// beside the arenas — the geometry buffer, and the card's graph executor (code buffer, the queue's
+/// EOP and context-save areas) only for the load that finds the card without one (the ADR-0039
+/// amendment of 2026-11-02) — a seat's buffer being its arena, its device copy of the request input
+/// and that copy's argument page, so the host's `seats × answer` covers every device byte the begin
+/// charged. At one seat it is the sum exactly; at two the share is rounded up to the granule.
+#[test]
+fn the_answered_arena_carries_the_per_load_device_bytes() {
+    const G: u64 = 2 * 1024 * 1024;
+    // A context-save area of 30 MiB (the R9700 reports its own; this is arithmetic).
+    let cwsr = 30 * 1024 * 1024;
+    let executor = G /* code, 884,736 B */ + G /* EOP */ + (30 * G / 2 + G);
+    let geometry = G;
+    assert_eq!(GRAPH_CODE_BYTES, 884_736);
+    // YuNet's seat buffer: the arena, the input copy and one copy's tail page — 21,303,296 bytes,
+    // 23,068,672 granule-charged (eleven granules).
+    let seat = 16_384_000 + 4_915_200 + 4_096;
+    assert_eq!(
+        graph::answered_arena_for_a_test(seat, 4_544, cwsr, 1, true),
+        Some(23_068_672 + geometry + executor)
+    );
+    assert_eq!(
+        graph::answered_arena_for_a_test(seat, 4_544, cwsr, 2, true),
+        Some(23_068_672 + ((geometry + executor) / 2).div_ceil(G) * G)
+    );
+    // A load that joins the card's executor answers its geometry and arena only.
+    assert_eq!(
+        graph::answered_arena_for_a_test(seat, 4_544, cwsr, 1, false),
+        Some(23_068_672 + geometry)
+    );
+    // 36 MiB for this arithmetic's 30 MiB context save (32 MiB with its extra pages, granule-charged);
+    // the R9700's own report charges 34 MiB.
+    assert_eq!(executor, 36 * 1024 * 1024);
+}
+
+/// **The capability row** (packet §7): the `onnx-graph` v1 profile answers fixed code 0 (`f32`)
+/// only, no registry code, schedule class 1; any other profile is not this row.
+#[test]
+fn the_graph_capability_row_is_f32_only() {
+    let v1 = graph::profile_for_a_test(1).expect("version 1");
+    let row = graph::capability(&v1).expect("the row");
+    assert_eq!(row.supported_encodings, 1);
+    assert_eq!(row.supported_schedule_classes, 1);
+    assert!(
+        row.supported_registry_encodings
+            .iter()
+            .all(|word| *word == 0)
+    );
+    assert!(graph::is_graph_profile(&row.profile));
+    let mut other = row.profile;
+    other.version = 2;
+    assert!(!graph::is_graph_profile(&other));
+    // Versions 2 (Concat, Mul and Slice), 3 (BatchNormalization, ConvTranspose,
+    // GlobalAveragePool, HardSigmoid), 4 (AveragePool, Div, MatMul, Pow, ReduceMean, Softmax-11,
+    // Sqrt, Squeeze, Sub, Unsqueeze), 5 (Softmax-13, Split) and 6 (the Supertonic-3 elementwise
+    // operators and the wider Conv-11) and 7 (the structural operators) are rows of their own, with
+    // their own schema tables; version 8 is not loaded.
+    let v2 = graph::profile_for_a_test(2).expect("version 2");
+    assert_ne!(v1, v2);
+    let row = graph::capability(&v2).expect("the version 2 row");
+    assert_eq!(row.profile, v2);
+    assert_eq!(row.supported_encodings, 1);
+    assert!(graph::is_graph_profile(&v2));
+    let v3 = graph::profile_for_a_test(3).expect("version 3");
+    assert!(v3 != v1 && v3 != v2);
+    let row = graph::capability(&v3).expect("the version 3 row");
+    assert_eq!(row.profile, v3);
+    assert_eq!(row.supported_encodings, 1);
+    assert!(graph::is_graph_profile(&v3));
+    let v4 = graph::profile_for_a_test(4).expect("version 4");
+    let v5 = graph::profile_for_a_test(5).expect("version 5");
+    let v6 = graph::profile_for_a_test(6).expect("version 6");
+    let v7 = graph::profile_for_a_test(7).expect("version 7");
+    for (version, row_profile) in [(4, v4), (5, v5), (6, v6), (7, v7)] {
+        assert!([v1, v2, v3].iter().all(|other| *other != row_profile));
+        let row = graph::capability(&row_profile).expect("the row");
+        assert_eq!(row.profile, row_profile, "version {version}");
+        assert_eq!(row.supported_encodings, 1);
+        assert!(graph::is_graph_profile(&row_profile));
+    }
+    assert_ne!(v4, v5);
+    assert!(v6 != v4 && v6 != v5);
+    assert!(v7 != v6 && v7 != v5);
+    assert!(graph::profile_for_a_test(8).is_none());
+    let mut eight = v7;
+    eight.version = 8;
+    assert!(!graph::is_graph_profile(&eight));
+    assert!(graph::capability(&eight).is_err());
+    assert!(graph::capability(&other).is_err());
+}
+
+/// **C2's integer half and C7 at the backend, before any card**: on a backend with a test device
+/// and no context, `begin_graph_load` refuses each of the eleven integer S3 cases `UNSUPPORTED`
+/// (`DtypeNotRealized`), and every hostile S3 head with its golden status — Constant
+/// (`NotExecutable`), dilations 2 and MaxPool pads reaching the kernel (`RecordNotAdmitted`,
+/// `RecordValue`), a head past the work cap, a head past the graph class cap (h32, refused here by
+/// the AMD class cap) — and the card's context is never opened, so no device memory was taken.
+///
+/// **Mutation.** Admit with the CPU's table, or check the class cap only after opening the card: a
+/// head is admitted and the begin opens the card, which this test sees.
+#[test]
+fn integer_and_hostile_heads_are_refused_before_the_card_is_touched() {
+    use tenta_device::plugin::status::Status;
+    const INTEGER: [&str; 11] = [
+        "add06_int32_wraps",
+        "add07_int64_wraps",
+        "identity02_int64",
+        "identity03_uint8",
+        "reshape03_int32",
+        "reshape04_uint8",
+        "resize04_uint8",
+        "resize05_int32",
+        "resize06_int64",
+        "transpose05_uint8",
+        "transpose06_int64",
+    ];
+    let _lock = super::executor::plugin_lock();
+    let mut backend = super::executor::AmdBackend::isolated();
+    let security = tenta_device::plugin::repr::SecurityEnvelope {
+        security_context: 11,
+        tenant: 23,
+    };
+    let created = backend
+        .create(&tenta_device::plugin::api::BackendCreateInfo {
+            struct_size: std::mem::size_of::<tenta_device::plugin::api::BackendCreateInfo>(),
+            abi_version: tenta_device::plugin::version::PLUGIN_ABI_VERSION,
+            generation: 1,
+            security,
+        })
+        .expect("created");
+    let device = backend.opened_on_a_test_backend(created.0.raw, 1, security);
+    for name in INTEGER {
+        let refused = raw_begin(
+            &mut backend,
+            device,
+            security,
+            &s3(&format!("cases/{name}.head")),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(CardGraphError::Admission(
+                    tenta_schedule::graph::GraphRefusal::DtypeNotRealized { .. }
+                ))
+            ),
+            "{name}: {refused:?}"
+        );
+        assert_eq!(refused.expect_err("refused").status(), Status::UNSUPPORTED);
+    }
+    let goldens = String::from_utf8(s3("s3-goldens.txt")).expect("utf8");
+    let mut hostile = 0;
+    for line in goldens.lines().filter(|l| l.starts_with("hostile ")) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (name, outcome) = (words[1], words[5]);
+        if outcome == "Ok" {
+            continue;
+        }
+        let want = match outcome {
+            "UNSUPPORTED" => Status::UNSUPPORTED,
+            "INVALID" => Status::INVALID,
+            other => panic!("{name}: {other}"),
+        };
+        let refused = raw_begin(
+            &mut backend,
+            device,
+            security,
+            &s3(&format!("hostile/{name}.head")),
+        )
+        .expect_err(name);
+        assert_eq!(refused.status(), want, "{name}: {refused:?}");
+        println!(
+            "s6-amd-2 c7 {name} {:?} status={}",
+            refused,
+            refused.status().0
+        );
+        hostile += 1;
+    }
+    assert_eq!(hostile, 46);
+    assert!(!backend.has_retained_context(), "no card was opened");
+    assert_eq!(backend.graphs().charged(), 0);
+}
+
+/// `begin_graph_load` straight on a backend, with the head's own ports.
+fn raw_begin(
+    backend: &mut super::executor::AmdBackend,
+    device: tenta_device::plugin::repr::DeviceHandle,
+    security: tenta_device::plugin::repr::SecurityEnvelope,
+    head_bytes: &[u8],
+) -> Result<tenta_device::plugin::repr::GraphLoadAnswerRepr, CardGraphError> {
+    with_graph_load(
+        device,
+        security,
+        head_bytes,
+        |context, identity, load, inputs, outputs| {
+            graph::begin(
+                backend, device, context, identity, head_bytes, load, inputs, outputs,
+            )
+        },
+    )
+}
+
+/// The arguments of a `begin_graph_load` of `head_bytes` with the head's own ports, lent to
+/// `body`: the load context, the artifact identity, the load and its ports.
+fn with_graph_load<R>(
+    device: tenta_device::plugin::repr::DeviceHandle,
+    security: tenta_device::plugin::repr::SecurityEnvelope,
+    head_bytes: &[u8],
+    body: impl FnOnce(
+        &tenta_device::plugin::repr::ModelLoadContextRepr,
+        &tenta_device::plugin::repr::ContentHashRepr,
+        &tenta_device::plugin::repr::GraphLoadRepr,
+        &[tenta_device::plugin::repr::GraphPortRepr],
+        &[tenta_device::plugin::repr::GraphPortRepr],
+    ) -> R,
+) -> R {
+    use tenta_device::plugin::graph::{graph_signature_hash, graph_snapshot_hash};
+    use tenta_device::plugin::repr::{
+        ContentHashRepr, GraphLoadRepr, GraphPortRepr, ModelLoadContextRepr, SliceRepr,
+        SourceOperationContext,
+    };
+    let head = decode(head_bytes);
+    let port = |row: &tenta_execution_artifact::OnnxGraphPortRow| GraphPortRepr {
+        struct_size: std::mem::size_of::<GraphPortRepr>(),
+        role: row.role,
+        pair: row.pair,
+        dtype: row.dtype,
+        rank: row.rank,
+        min: row.min,
+        max: row.max,
+        symbol: row.symbol,
+        value_dependent: row.value_dependent,
+        reserved: 0,
+    };
+    let inputs: Vec<GraphPortRepr> = head.inputs.iter().map(port).collect();
+    let outputs: Vec<GraphPortRepr> = head.outputs.iter().map(|(row, _)| port(row)).collect();
+    let identity = ContentHashRepr::of(
+        &tenta_execution_artifact::onnx_graph_identity(head_bytes).expect("identity"),
+    )
+    .expect("repr");
+    let own = tenta_device::plugin::repr::ProfileRefRepr::new(
+        "onnx-graph",
+        1,
+        ContentHashRepr::of(&onnx_graph_body_hash().expect("body")).expect("repr"),
+        ContentHashRepr::of(&profile().schema_ref).expect("repr"),
+    )
+    .expect("profile");
+    let signature = graph_signature_hash(&inputs, &outputs);
+    let load = GraphLoadRepr {
+        struct_size: std::mem::size_of::<GraphLoadRepr>(),
+        source_artifact_hash: identity,
+        source_artifact_length: head_bytes.len() as u64,
+        profile: own,
+        signature_hash: signature,
+        snapshot_hash: graph_snapshot_hash(&identity, head_bytes.len() as u64, &own, &signature),
+        seats: 1,
+        max_requests: 1,
+        weights_on_card_kind: tenta_device::plugin::repr::WorkspacePolicyRepr::WEIGHTS_FIT,
+        reserved: 0,
+        weights_on_card_value: 0,
+        inputs: SliceRepr {
+            ptr: inputs.as_ptr(),
+            len: inputs.len(),
+        },
+        outputs: SliceRepr {
+            ptr: outputs.as_ptr(),
+            len: outputs.len(),
+        },
+    };
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security,
+        device_incarnation: device.generation(),
+        source_operation: SourceOperationContext {
+            struct_size: std::mem::size_of::<SourceOperationContext>() as u64,
+            revision: 1,
+            reserved: 0,
+            endpoint_id: 1,
+            parent_incarnation: 1,
+            row_id: 1,
+            row_incarnation: 1,
+            transport_incarnation: 1,
+            operation_nonce: 1,
+        },
+    };
+    body(&context, &identity, &load, &inputs, &outputs)
+}
+
+/// **A refused graph load names its rule in the device's refusal record** (ABI 42 group 39),
+/// through the plugin's own tables, before any card is touched: an integer head the AMD graph
+/// programs do not realise is refused `UNSUPPORTED` and leaves `unsupported-format` with the
+/// admission's own words; the device answered `NONE` before it.
+///
+/// **Mutation.** Drop the `noted_graph` call from `begin_graph_load`: the record stays `NONE`.
+#[test]
+fn a_refused_graph_load_names_its_rule_in_the_refusal_record() {
+    use tenta_device::plugin::repr::{ArtifactRepr, GraphLoadAnswerRepr, RefusalReasonRepr};
+    use tenta_device::plugin::status::Status;
+    let _lock = super::executor::plugin_lock();
+    super::executor::reset();
+    let security = tenta_device::plugin::repr::SecurityEnvelope {
+        security_context: 11,
+        tenant: 23,
+    };
+    let device = {
+        let mut backend = super::executor::backend();
+        let created = backend
+            .create(&tenta_device::plugin::api::BackendCreateInfo {
+                struct_size: std::mem::size_of::<tenta_device::plugin::api::BackendCreateInfo>(),
+                abi_version: tenta_device::plugin::version::PLUGIN_ABI_VERSION,
+                generation: 1,
+                security,
+            })
+            .expect("created");
+        backend.opened_on_a_test_backend(created.0.raw, 1, security)
+    };
+    let offered = super::tables::tables();
+    let get_reason = offered
+        .refusal_reason
+        .table
+        .get_refusal_reason
+        .expect("the group's one word");
+    let begin = offered
+        .tensor_graph
+        .table
+        .begin_graph_load
+        .expect("the graph group's begin");
+    let ask = || {
+        let mut record = RefusalReasonRepr::UNWRITTEN;
+        assert_eq!(get_reason(device, &mut record), Status::OK);
+        assert!(record.admit().is_ok(), "{:?}", record.admit());
+        record
+    };
+    assert_eq!(ask().code, RefusalReasonRepr::NONE);
+
+    let head = s3("cases/identity03_uint8.head");
+    let status = with_graph_load(device, security, &head, |context, identity, load, _, _| {
+        let artifact = ArtifactRepr {
+            hash: *identity,
+            bytes: head.as_ptr(),
+            len: head.len() as u64,
+        };
+        let mut answer = std::mem::MaybeUninit::<GraphLoadAnswerRepr>::uninit();
+        begin(device, context, &artifact, load, answer.as_mut_ptr())
+    });
+    assert_eq!(status, Status::UNSUPPORTED);
+    let record = ask();
+    assert_eq!(record.code, RefusalReasonRepr::UNSUPPORTED_FORMAT);
+    let text = record.text().expect("UTF-8");
+    assert!(text.contains("DtypeNotRealized"), "{text}");
+    assert!(
+        !super::executor::backend().has_retained_context(),
+        "no card was opened"
+    );
+    super::executor::reset();
+}
+
+/// **The ABI's statuses of the graph refusals** (ADR-0045): `UNSUPPORTED` only for what a load
+/// cannot run — never for a run's refusal, which is `INVALID`, `BUSY` or `DEVICE_LOST`.
+#[test]
+fn only_a_loads_refusals_cross_as_unsupported() {
+    use tenta_device::plugin::status::Status;
+    assert_eq!(
+        CardGraphError::Unsupported("x").status(),
+        Status::UNSUPPORTED
+    );
+    for run_refusal in [
+        CardGraphError::Invalid("request"),
+        CardGraphError::Busy("a run holds the load's argument block"),
+        CardGraphError::Device("fenced".to_owned()),
+    ] {
+        assert_ne!(run_refusal.status(), Status::UNSUPPORTED, "{run_refusal:?}");
+    }
+}
+
+// ---- the Conv lowering to a patch matrix and the tiled product (TF-P02-080, YOLOX) -------------
+
+/// An ONNX file's admitted program and its weights' offsets, as a load plans it (one seat).
+fn onnx_program(file: &[u8], bindings: &[(&str, u64)]) -> (GraphProgram, Vec<u64>) {
+    use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
+    let bindings = bindings
+        .iter()
+        .map(|(name, extent)| ((*name).to_owned(), *extent))
+        .collect();
+    let mut construction =
+        prepare_onnx_graph(file, bindings, &OnnxGraphAllowance::DEFAULT).expect("a graph");
+    build_onnx_graph(&mut construction).expect("built");
+    let artifact = construction.result().expect("an artifact");
+    let profile = artifact.profile().clone();
+    let (head, _) = decode_onnx_graph_head(artifact.head(), &profile, &OnnxGraphParseLimits::FIXED)
+        .expect("a head");
+    let program = admit(profile.version, &head, &GPU_F32_REALIZATIONS, 1).expect("admitted");
+    (program, weight_offsets(&head))
+}
+
+/// A 2-D Conv node's attributes: a square kernel, symmetric padding, a stride and a group.
+fn conv2d(kernel: i64, pad: i64, stride: i64, group: i64) -> Vec<Vec<u8>> {
+    use super::graph_card_tests::onnx_writer::{int_attribute, ints_attribute};
+    vec![
+        ints_attribute("kernel_shape", &[kernel, kernel]),
+        ints_attribute("pads", &[pad, pad, pad, pad]),
+        ints_attribute("strides", &[stride, stride]),
+        int_attribute("group", group),
+    ]
+}
+
+fn page(bytes: u64) -> u64 {
+    bytes.div_ceil(4_096) * 4_096
+}
+
+/// **A written graph of HardSwish blocks** (TF-P02-080, the PP-OCR detector's PP-LCNet pattern): `x`
+/// `[1, 8, 16, 16]` through three branches, each an affine `(x + b) · s + a` (broadcast `[1, 8, 1, 1]` and
+/// scalar operands), a HardSigmoid of it (`t`, `h`), then:
+/// - `t · h`, then `· s2 + a2` (a chain tail, the Mul naming `t` first);
+/// - `h · t` (a plain Mul, the HardSigmoid first);
+/// - `t · h + t`: `t` has a third reader, so this HardSigmoid and its Mul stay their own dispatches.
+///
+/// The three results are summed into `y`. Folded, the first two branches lose two dispatches each.
+pub(super) fn hardswish_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{float_attribute, floats, model, node, value_info};
+    let values = |count: usize, salt: usize| -> Vec<f32> {
+        (0..count)
+            .map(|k| ((k * 13 + salt) % 29) as f32 / 9.0 - 1.5)
+            .collect()
+    };
+    let hard = || {
+        vec![
+            float_attribute("alpha", 1.0 / 6.0),
+            float_attribute("beta", 0.5),
+        ]
+    };
+    let mut nodes = Vec::new();
+    for (k, tail) in ["chain", "mul", "reader"].iter().enumerate() {
+        let n = |s: &str| format!("{s}{k}");
+        nodes.push(node("Add", &["x", &n("b")], &[&n("p")], &[]));
+        nodes.push(node("Mul", &[&n("p"), &n("s")], &[&n("q")], &[]));
+        nodes.push(node("Add", &[&n("q"), &n("a")], &[&n("t")], &[]));
+        nodes.push(node("HardSigmoid", &[&n("t")], &[&n("h")], &hard()));
+        match *tail {
+            "chain" => {
+                nodes.push(node("Mul", &[&n("t"), &n("h")], &[&n("u")], &[]));
+                nodes.push(node("Mul", &[&n("u"), &n("s2")], &[&n("v")], &[]));
+                nodes.push(node("Add", &[&n("v"), &n("a2")], &[&n("r")], &[]));
+            }
+            "mul" => nodes.push(node("Mul", &[&n("h"), &n("t")], &[&n("r")], &[])),
+            _ => {
+                nodes.push(node("Mul", &[&n("t"), &n("h")], &[&n("u")], &[]));
+                nodes.push(node("Add", &[&n("u"), &n("t")], &[&n("r")], &[]));
+            }
+        }
+    }
+    nodes.push(node("Add", &["r0", "r1"], &["r01"], &[]));
+    nodes.push(node("Add", &["r01", "r2"], &["y"], &[]));
+    let mut initializers = Vec::new();
+    for k in 0..3 {
+        initializers.push(floats(&format!("b{k}"), &[1, 8, 1, 1], &values(8, 1 + k)));
+        initializers.push(floats(&format!("s{k}"), &[1], &values(1, 4 + k)));
+        initializers.push(floats(&format!("a{k}"), &[1], &values(1, 7 + k)));
+        initializers.push(floats(&format!("s2{k}"), &[1], &values(1, 10 + k)));
+        initializers.push(floats(&format!("a2{k}"), &[1], &values(1, 13 + k)));
+    }
+    model(
+        &nodes,
+        &initializers,
+        &[value_info("x", &[1, 8, 16, 16])],
+        &value_info("y", &[1, 8, 16, 16]),
+    )
+}
+
+/// **A written graph of squeeze-excitation gates** (TF-P02-080, the PP-OCR detector's pattern): `x` `[1, 8, 16, 16]`
+/// and a gate `[1, 8, 1, 1]` made by a chain of three elementwise steps over two `[1, 8, 1, 1]` inputs (`(g + b) · s + a`),
+/// then its HardSigmoid, then `x` times the gate (broadcast) plus `x`. The gate's HardSigmoid rides the chain before it.
+pub(super) fn gate_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{float_attribute, floats, model, node, value_info};
+    let values = |count: usize, salt: usize| -> Vec<f32> {
+        (0..count)
+            .map(|k| ((k * 11 + salt) % 31) as f32 / 7.0 - 2.0)
+            .collect()
+    };
+    model(
+        &[
+            node("Add", &["g", "b"], &["p"], &[]),
+            node("Mul", &["p", "s"], &["q"], &[]),
+            node("Add", &["q", "a"], &["t"], &[]),
+            node(
+                "HardSigmoid",
+                &["t"],
+                &["h"],
+                &[float_attribute("alpha", 0.2), float_attribute("beta", 0.5)],
+            ),
+            node("Mul", &["x", "h"], &["u"], &[]),
+            node("Add", &["u", "x"], &["y"], &[]),
+        ],
+        &[
+            floats("b", &[1, 8, 1, 1], &values(8, 1)),
+            floats("s", &[1], &values(1, 2)),
+            floats("a", &[1], &values(1, 3)),
+        ],
+        &[
+            value_info("x", &[1, 8, 16, 16]),
+            value_info("g", &[1, 8, 1, 1]),
+        ],
+        &value_info("y", &[1, 8, 16, 16]),
+    )
+}
+
+/// **A squeeze-excitation gate's HardSigmoid rides the chain of its producer**: in [`gate_graph`] the three
+/// elementwise steps and the HardSigmoid are one chain (one dispatch fewer than with every HardSigmoid its own,
+/// `graph::SeparateHardSigmoids`), and [`hardswish_graph`] keeps its HardSwish folds (a HardSigmoid whose input the
+/// next step reads again is not chained); no pair of either plan is left unordered.
+#[test]
+fn a_gates_hardsigmoid_rides_the_chain_before_it() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&gate_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let separate = {
+        let _switch = graph::SeparateHardSigmoids::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "gate plan kernels={:?} separate={:?}",
+        plan.kernels(),
+        separate.kernels()
+    );
+    assert_eq!(count_of(&plan, GraphKernel::Unary), 0);
+    assert_eq!(count_of(&separate, GraphKernel::Unary), 1);
+    assert_eq!(plan.dispatches(), separate.dispatches() - 1);
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+    let (program, offsets) = onnx_program(&hardswish_graph(), &[]);
+    let swish = graph::card_plan(&program, offsets, 1, true).expect("planned");
+    assert_eq!(count_of(&swish, GraphKernel::Unary), 1);
+}
+
+/// **A HardSigmoid and its Mul ride the chain before them**: in [`hardswish_graph`] the first two branches
+/// fold (two dispatches fewer each), the third (a third reader of `t`) keeps its HardSigmoid; the plan with
+/// the fold held off (`graph::ChainedHardSwish`) has every HardSigmoid as its own Unary dispatch; no pair of
+/// either plan is left unordered.
+#[test]
+fn a_hardswish_rides_the_chain_before_it() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&hardswish_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let chained = {
+        let _switch = graph::ChainedHardSwish::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "hardswish plan kernels={:?} chained={:?}",
+        plan.kernels(),
+        chained.kernels()
+    );
+    assert_eq!(count_of(&chained, GraphKernel::Unary), 3);
+    assert_eq!(count_of(&plan, GraphKernel::Unary), 1);
+    assert_eq!(plan.dispatches(), chained.dispatches() - 4);
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+    assert_eq!(chained.unordered_hazards(&program), Vec::new());
+}
+
+/// **A written graph of 3x3 Convs the tiled direct walk takes** (TF-P02-080): `x` `[1, 6, 24, 24]` into two
+/// 6 → 8 Convs of group one and stride one (54 patch rows each, under the lowering's 64): one with a bias
+/// and its padding on every side, one without a bias and with uneven padding (`[1, 0, 1, 2]`); their sum is
+/// `y` `[1, 8, 24, 24]`.
+pub(super) fn direct_tile_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, ints_attribute, model, node, value_info};
+    let values = |count: u64, salt: u64| -> Vec<f32> {
+        (0..count)
+            .map(|k| ((k * 7 + salt) % 23) as f32 / 11.0 - 1.0)
+            .collect()
+    };
+    let uneven = vec![
+        ints_attribute("kernel_shape", &[3, 3]),
+        ints_attribute("pads", &[1, 0, 1, 2]),
+        ints_attribute("strides", &[1, 1]),
+    ];
+    model(
+        &[
+            node("Conv", &["x", "wa", "ba"], &["a"], &conv2d(3, 1, 1, 1)),
+            node("Conv", &["x", "wb"], &["b"], &uneven),
+            node("Add", &["a", "b"], &["y"], &[]),
+        ],
+        &[
+            floats("wa", &[8, 6, 3, 3], &values(8 * 6 * 9, 1)),
+            floats("ba", &[8], &values(8, 2)),
+            floats("wb", &[8, 6, 3, 3], &values(8 * 6 * 9, 3)),
+        ],
+        &[value_info("x", &[1, 6, 24, 24])],
+        &value_info("y", &[1, 8, 24, 24]),
+    )
+}
+
+/// **The written 3x3 Convs run the tiled direct walk**: every Conv of [`direct_tile_graph`] is
+/// `ConvDirectTile`, and with the walk held off (`graph::DirectWalks`) every one is `ConvDirect`, the
+/// same dispatches otherwise.
+#[test]
+fn written_3x3_convs_run_the_tiled_direct_walk() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&direct_tile_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let direct = {
+        let _switch = graph::DirectWalks::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "direct-tile plan kernels={:?} direct={:?}",
+        plan.kernels(),
+        direct.kernels()
+    );
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTile), 2);
+    assert_eq!(count_of(&direct, GraphKernel::ConvDirect), 2);
+    assert_eq!(plan.dispatches(), direct.dispatches());
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+}
+
+/// **A Conv the direct program ran becomes its patch matrix and the tiled product**: in a written
+/// graph, the 3x3 Convs of `32 · 9 = 288` and `40 · 9 = 360` patch rows (one with a bias, one of stride
+/// two without) each run as two dispatches, `ConvPatches` then `ConvPointwiseTile`, both with the
+/// barrier bit; the 3x3 Conv of `6 · 9 = 54` rows (under the tiled product's 64; group one, stride one,
+/// eight output channels) runs the tiled direct walk, and the grouped Conv stays on the direct program. The seat's buffer grows by one patch region, the largest matrix
+/// (`288 × 24 × 24` floats, 663,552 bytes), after the input copy's tail; the staging stays the host's
+/// figure.
+///
+/// **Mutation.** Lower a Conv under 64 patch rows or a grouped one, drop a barrier, size the region
+/// by the last matrix instead of the largest, or charge the region nowhere: a figure below changes.
+#[test]
+fn written_3x3_convs_run_as_their_patch_matrix_and_the_tiled_product() {
+    // the card controls switch the lowering off under this lock (`graph::DirectConvs`)
+    let _lock = crate::plugin::executor::plugin_lock();
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    let values = |count: u64| vec![0.25_f32; count as usize];
+    let bytes = model(
+        &[
+            node("Conv", &["x", "wa", "ba"], &["a"], &conv2d(3, 1, 1, 1)),
+            node("Conv", &["a", "wb"], &["b"], &conv2d(3, 1, 2, 1)),
+            node("Conv", &["b", "wc"], &["c"], &conv2d(3, 1, 1, 1)),
+            node("Conv", &["c", "wd"], &["y"], &conv2d(3, 1, 1, 2)),
+        ],
+        &[
+            floats("wa", &[40, 32, 3, 3], &values(40 * 32 * 9)),
+            floats("ba", &[40], &values(40)),
+            floats("wb", &[6, 40, 3, 3], &values(6 * 40 * 9)),
+            floats("wc", &[8, 6, 3, 3], &values(8 * 6 * 9)),
+            floats("wd", &[8, 4, 3, 3], &values(8 * 4 * 9)),
+        ],
+        &[value_info("x", &[1, 32, 24, 24])],
+        &value_info("y", &[1, 8, 12, 12]),
+    );
+    let (program, offsets) = onnx_program(&bytes, &[]);
+    let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+    let kernels = plan.kernels();
+    println!(
+        "lowered-conv plan kernels={kernels:?} barriers={:?}",
+        plan.barriers()
+    );
+    assert_eq!(
+        kernels[..6],
+        [
+            GraphKernel::ConvPatches,
+            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPatches,
+            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvDirectTile,
+            GraphKernel::ConvDirect,
+        ]
+    );
+    assert!(kernels[6..].iter().all(|k| *k == GraphKernel::CopyStrided));
+    let barriers = plan.barriers();
+    assert!((0..4).all(|index| barriers.contains(&index)));
+    assert_eq!(plan.patches_bytes(), 288 * 24 * 24 * 4);
+    let input = 32 * 24 * 24 * 4;
+    assert_eq!(
+        plan.seat_device_bytes(),
+        page(plan.arena()) + page(input) + 4_096 + page(288 * 24 * 24 * 4)
+    );
+    assert_eq!(
+        Some(plan.staging_bytes()),
+        program_host_staging_bytes(&program, 1, true)
+    );
+}
+
+/// **The lowering takes only the kernel-argument blocks the host's staging holds**: a chain of twelve
+/// 3x3 Convs of `8 · 9 = 72` patch rows is twelve dispatches and its port copies on the host's figure
+/// (one 4 KiB page of 192-byte blocks: 21), so only the first `21 − dispatches` Convs are lowered and
+/// the rest keep the direct program; the plan's argument blocks still fit the staging.
+#[test]
+fn the_lowering_stops_where_the_hosts_argument_page_ends() {
+    // the card controls switch the lowering off under this lock (`graph::DirectConvs`)
+    let _lock = crate::plugin::executor::plugin_lock();
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    const CONVS: usize = 12;
+    let names: Vec<String> = (0..=CONVS).map(|k| format!("v{k}")).collect();
+    let weights: Vec<String> = (0..CONVS).map(|k| format!("w{k}")).collect();
+    let mut nodes = Vec::new();
+    for k in 0..CONVS {
+        let output = if k + 1 == CONVS {
+            "y"
+        } else {
+            names[k + 1].as_str()
+        };
+        nodes.push(node(
+            "Conv",
+            &[names[k].as_str(), weights[k].as_str()],
+            &[output],
+            &conv2d(3, 1, 1, 1),
+        ));
+    }
+    let initializers: Vec<Vec<u8>> = weights
+        .iter()
+        .map(|name| floats(name, &[8, 8, 3, 3], &vec![0.125_f32; 8 * 8 * 9]))
+        .collect();
+    let bytes = model(
+        &nodes,
+        &initializers,
+        &[value_info("v0", &[1, 8, 16, 16])],
+        &value_info("y", &[1, 8, 16, 16]),
+    );
+    let (program, offsets) = onnx_program(&bytes, &[]);
+    let hosts = fuse(&program, true).expect("fused").steps.len();
+    let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+    let kernels = plan.kernels();
+    let lowered = kernels
+        .iter()
+        .filter(|k| **k == GraphKernel::ConvPatches)
+        .count();
+    // a Conv the lowering leaves runs the direct program or the tiled direct walk
+    let direct = kernels
+        .iter()
+        .filter(|k| matches!(k, GraphKernel::ConvDirect | GraphKernel::ConvDirectTile))
+        .count();
+    println!("argument-page lowering host_dispatches={hosts} lowered={lowered} direct={direct}");
+    assert_eq!(lowered, 4_096 / 192 - hosts);
+    assert_eq!(lowered + direct, CONVS);
+    assert!(plan.dispatches() as u64 * 192 <= 4_096);
+}
+
+/// The real detectors' plans (the files under `<test models>/onnx`; skipped where absent): the
+/// dispatch count, each program's count and the patch region.
+fn detector_plan(path: &str, bindings: &[(&str, u64)]) -> Option<graph::CardPlan> {
+    // the card controls switch the lowering off under this lock (`graph::DirectConvs`)
+    let _lock = crate::plugin::executor::plugin_lock();
+    let Ok(file) = std::fs::read(path) else {
+        println!("{path} is not on this machine; skipped");
+        return None;
+    };
+    let (program, offsets) = onnx_program(&file, bindings);
+    let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+    let mut counts = std::collections::BTreeMap::new();
+    for kernel in plan.kernels() {
+        *counts.entry(format!("{kernel:?}")).or_insert(0) += 1;
+    }
+    println!(
+        "detector-plan {path} dispatches={} barriers={} patches_bytes={} seat_device_bytes={} staging={} counts={counts:?}",
+        plan.dispatches(),
+        plan.barriers().len(),
+        plan.patches_bytes(),
+        plan.seat_device_bytes(),
+        plan.staging_bytes()
+    );
+    assert_eq!(
+        Some(plan.staging_bytes()),
+        program_host_staging_bytes(&program, 1, true)
+    );
+    Some(plan)
+}
+
+fn count_of(plan: &graph::CardPlan, kernel: GraphKernel) -> usize {
+    plan.kernels().iter().filter(|k| **k == kernel).count()
+}
+
+/// **YOLOX-tiny's plan** (`yolox_tiny.onnx`, SHA-256 `427cc366…`): its 31 group-one 3x3 Convs, each of
+/// at least 108 patch rows, run as the patch matrix and the tiled product: 31 more dispatches than the
+/// direct plan's 221, no direct Conv left, and one patch region of the largest matrix (the stem's
+/// `12 · 9 = 108` rows of `208²` pixels). Of its 67 SiLU chains right behind a Conv, 58 are that Conv's
+/// epilogue; the other 9 (1x1 Convs whose SiLU's result takes the bytes of the Conv's input) and 7
+/// other chains stay: 252 − 58 = 194 dispatches, 16 chains. Its Focus (eight Slices and four Concat
+/// parts) is one strided view (−11), and the `26²` and `13²` levels of its head write their three
+/// Concat parts straight into the `[1, 85, 3549]` Concat, whose own parts for them go (−2; the `52²`
+/// level's result shares bytes with values the later levels use, so it keeps its part): 181 dispatches,
+/// 39 copies.
+#[test]
+fn the_yolox_plan_lowers_every_direct_conv() {
+    let Some(plan) = detector_plan(
+        tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+        &[],
+    ) else {
+        return;
+    };
+    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 31);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 0);
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 16);
+    let operations = plan.operations();
+    let named = |name: &str| operations.iter().filter(|op| *op == name).count();
+    assert_eq!(named("StridedView"), 1);
+    assert_eq!(named("Slice"), 0);
+    assert_eq!(named("ConcatInto"), 6);
+    assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 2);
+    assert_eq!(plan.dispatches(), 221 + 31 - 58 - 11 - 2);
+    assert_eq!(plan.patches_bytes(), 108 * 208 * 208 * 4);
+}
+
+/// **The PP-OCR detector's plan** (`ppocrv5_det.onnx`, SHA-256 `1eb7b4f7…`, at its served 960 canvas):
+/// its five 96 → 24 3x3 Convs of 864 patch rows are lowered at the `30²`, `60²` and `120²` levels; the
+/// two at `240²` (190 MiB of patch matrix) run the tiled direct walk (24 output channels, three tiles
+/// of eight), and the stem (27 rows, stride two) keeps the direct program. The patch region is the
+/// `120²` level's matrix.
+#[test]
+fn the_ppocr_detector_plan_lowers_its_wide_convs() {
+    let Some(plan) = detector_plan(
+        tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+        &[
+            ("DynamicDimension.0", 1),
+            ("DynamicDimension.1", 960),
+            ("DynamicDimension.2", 960),
+        ],
+    ) else {
+        return;
+    };
+    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 3);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTile), 2);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 1);
+    // the 24 PP-LCNet blocks' HardSigmoid and Mul ride the chain before them (`hardswish_steps`), and four of the ten
+    // squeeze-excitation gates' HardSigmoids the chain of their producer (the other six follow a lone Add)
+    assert_eq!(plan.dispatches(), 213 + 3 - 2 * 24 - 4);
+    assert_eq!(plan.patches_bytes(), 864 * 120 * 120 * 4);
+}
+
+// ---- the SiLU epilogue (TF-P02-080, YOLOX) ------------------------------------------------------
+
+/// **A written graph of every Conv program followed by its SiLU** (`Sigmoid`, then `Mul` of the Conv's
+/// result with it), in both Mul orders, each a branch reading an input port (so no SiLU's result can
+/// take the bytes of the value its Conv reads): a lane pointwise Conv (`x8`, a bias, `x · σ`), a 3x3 Conv
+/// of 72 patch rows (lowered, `σ · x`), a tiled pointwise Conv (`x64`, a bias), a 3x3 depthwise
+/// (`σ · x`), a 5x5 depthwise with a bias, a grouped 3x3 (the direct program), and a last lane Conv whose
+/// SiLU runs on into an Add of the Conv's result (a chain of three, which no epilogue takes); the seven
+/// branches are summed. The weights are `weight(k)`; inputs `x8` `[1, 8, 16, 16]` and `x64`
+/// `[1, 64, 16, 16]`, output `[1, 8, 16, 16]`.
+pub(super) fn silu_graph(weight: impl Fn(usize) -> f32) -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    let values = |count: usize, salt: usize| -> Vec<f32> {
+        (0..count).map(|k| weight(k * 7 + salt)).collect()
+    };
+    let silu = |x: &str, sigmoid: &str, y: &str, sigmoid_first: bool| -> [Vec<u8>; 2] {
+        let operands = if sigmoid_first {
+            [sigmoid, x]
+        } else {
+            [x, sigmoid]
+        };
+        [
+            node("Sigmoid", &[x], &[sigmoid], &[]),
+            node("Mul", &operands, &[y], &[]),
+        ]
+    };
+    let mut nodes = vec![node(
+        "Conv",
+        &["x8", "w1", "b1"],
+        &["a"],
+        &conv2d(1, 0, 1, 1),
+    )];
+    nodes.extend(silu("a", "sa", "a2", false));
+    nodes.push(node("Conv", &["x8", "w2"], &["b"], &conv2d(3, 1, 1, 1)));
+    nodes.extend(silu("b", "sb", "b2", true));
+    nodes.push(node(
+        "Conv",
+        &["x64", "w3", "b3"],
+        &["c"],
+        &conv2d(1, 0, 1, 1),
+    ));
+    nodes.extend(silu("c", "sc", "c2", false));
+    nodes.push(node("Conv", &["x8", "w4"], &["d"], &conv2d(3, 1, 1, 8)));
+    nodes.extend(silu("d", "sd", "d2", true));
+    nodes.push(node(
+        "Conv",
+        &["x8", "w5", "b5"],
+        &["e"],
+        &conv2d(5, 2, 1, 8),
+    ));
+    nodes.extend(silu("e", "se", "e2", false));
+    nodes.push(node("Conv", &["x8", "w6"], &["f"], &conv2d(3, 1, 1, 2)));
+    nodes.extend(silu("f", "sf", "f2", false));
+    nodes.push(node("Conv", &["x8", "w7"], &["g"], &conv2d(1, 0, 1, 1)));
+    nodes.extend(silu("g", "sg", "h", false));
+    nodes.push(node("Add", &["h", "g"], &["k"], &[]));
+    nodes.push(node("Add", &["a2", "b2"], &["s1"], &[]));
+    nodes.push(node("Add", &["s1", "c2"], &["s2"], &[]));
+    nodes.push(node("Add", &["s2", "d2"], &["s3"], &[]));
+    nodes.push(node("Add", &["s3", "e2"], &["s4"], &[]));
+    nodes.push(node("Add", &["s4", "f2"], &["s5"], &[]));
+    nodes.push(node("Add", &["s5", "k"], &["y"], &[]));
+    model(
+        &nodes,
+        &[
+            floats("w1", &[8, 8, 1, 1], &values(64, 1)),
+            floats("b1", &[8], &values(8, 2)),
+            floats("w2", &[8, 8, 3, 3], &values(8 * 72, 3)),
+            floats("w3", &[8, 64, 1, 1], &values(8 * 64, 4)),
+            floats("b3", &[8], &values(8, 5)),
+            floats("w4", &[8, 1, 3, 3], &values(8 * 9, 6)),
+            floats("w5", &[8, 1, 5, 5], &values(8 * 25, 7)),
+            floats("b5", &[8], &values(8, 8)),
+            floats("w6", &[8, 4, 3, 3], &values(8 * 4 * 9, 9)),
+            floats("w7", &[8, 8, 1, 1], &values(64, 10)),
+        ],
+        &[
+            value_info("x8", &[1, 8, 16, 16]),
+            value_info("x64", &[1, 64, 16, 16]),
+        ],
+        &value_info("y", &[1, 8, 16, 16]),
+    )
+}
+
+/// **A Conv's SiLU runs as its epilogue**: in [`silu_graph`], each of the six Convs' `Sigmoid` and `Mul`
+/// chain is gone into the Conv's dispatch (every program that has the epilogue: the lane and the tiled
+/// pointwise, the lowered product, both depthwise programs and the direct one), and the last SiLU, whose
+/// chain runs on into an Add of the Conv's result, keeps its chain. Each fused Conv carries the barrier
+/// its chain carried; the staging stays the host's figure.
+///
+/// **Mutation.** Fuse a SiLU whose Conv result has another reader, drop the fused Conv's barrier, or let
+/// the lowered Conv's product keep its chain: a figure below changes.
+#[test]
+fn a_convs_silu_runs_as_its_epilogue() {
+    let _lock = crate::plugin::executor::plugin_lock();
+    let bytes = silu_graph(|k| 0.01 * (k % 13) as f32 - 0.05);
+    let (program, offsets) = onnx_program(&bytes, &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let kernels = plan.kernels();
+    println!(
+        "silu-epilogue plan kernels={kernels:?} barriers={:?}",
+        plan.barriers()
+    );
+    assert_eq!(
+        kernels[..9],
+        [
+            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPatches,
+            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvDepthwise3,
+            GraphKernel::ConvDepthwise,
+            GraphKernel::ConvDirect,
+            GraphKernel::ConvPointwise,
+            GraphKernel::Chain,
+        ]
+    );
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 2);
+    // the sum of the branches: a chain of Adds, and the last Add
+    assert_eq!(kernels[9..], [GraphKernel::Chain, GraphKernel::Add]);
+    let barriers = plan.barriers();
+    assert!((0..9).all(|index| barriers.contains(&index)));
+    assert_eq!(
+        Some(plan.staging_bytes()),
+        program_host_staging_bytes(&program, 1, true)
+    );
+    // the chained plan: one chain a SiLU, the Convs as before
+    let chained = {
+        let _switch = graph::ChainedSilu::for_a_test(&_lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    assert_eq!(count_of(&chained, GraphKernel::Chain), 2 + 6);
+    assert_eq!(chained.dispatches(), plan.dispatches() + 6);
+}
+
+// ---- merged copies (TF-P02-080, YOLOX's Focus and head) ----------------------------------------
+
+/// **A written graph of YOLOX's copies**: a Focus (`x` `[1, 3, 8, 8]` sliced by rows and columns of step
+/// two, each a Slice of a Slice, the four quarters concatenated on the channels in YOLOX's order) into
+/// `f` `[1, 12, 4, 4]`; then a head of two levels, each the Concat on the channels of a value and its
+/// Sigmoid (`f`; a 2x2 MaxPool of `f`), reshaped to `[1, 24, h · w]` and concatenated on the last axis
+/// into `[1, 24, 20]`, transposed to the output `[1, 20, 24]`.
+pub(super) fn copies_graph() -> Vec<u8> {
+    copies_graph_of(1)
+}
+
+/// [`copies_graph`] over a batch of `batch` images: `x` `[batch, 3, 8, 8]`, the output
+/// `[batch, 20, 24]`.
+pub(super) fn copies_graph_of(batch: u64) -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{int64s, ints_attribute, model, node, value_info};
+    let n = i64::try_from(batch).expect("batch");
+    let mut nodes = Vec::new();
+    let mut constants = Vec::new();
+    let mut slice = |input: &str, output: &str, axis: i64, start: i64| {
+        let names = [
+            format!("{output}_starts"),
+            format!("{output}_ends"),
+            format!("{output}_axes"),
+            format!("{output}_steps"),
+        ];
+        for (name, value) in names.iter().zip([start, i64::MAX, axis, 2]) {
+            constants.push(int64s(name, &[1], &[value]));
+        }
+        nodes.push(node(
+            "Slice",
+            &[input, &names[0], &names[1], &names[2], &names[3]],
+            &[output],
+            &[],
+        ));
+    };
+    for (quarter, (row, column)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
+        let rows = format!("rows{quarter}");
+        slice("x", &rows, 2, row);
+        slice(&rows, &format!("q{quarter}"), 3, column);
+    }
+    nodes.push(node(
+        "Concat",
+        &["q0", "q1", "q2", "q3"],
+        &["f"],
+        &[super::graph_card_tests::onnx_writer::int_attribute(
+            "axis", 1,
+        )],
+    ));
+    let concat = |axis: i64| {
+        vec![super::graph_card_tests::onnx_writer::int_attribute(
+            "axis", axis,
+        )]
+    };
+    nodes.push(node("Sigmoid", &["f"], &["fs"], &[]));
+    nodes.push(node("Concat", &["f", "fs"], &["level1"], &concat(1)));
+    nodes.push(node("Reshape", &["level1", "shape1"], &["flat1"], &[]));
+    nodes.push(node(
+        "MaxPool",
+        &["f"],
+        &["g"],
+        &[
+            ints_attribute("kernel_shape", &[2, 2]),
+            ints_attribute("strides", &[2, 2]),
+        ],
+    ));
+    nodes.push(node("Sigmoid", &["g"], &["gs"], &[]));
+    nodes.push(node("Concat", &["g", "gs"], &["level2"], &concat(1)));
+    nodes.push(node("Reshape", &["level2", "shape2"], &["flat2"], &[]));
+    nodes.push(node("Concat", &["flat1", "flat2"], &["levels"], &concat(2)));
+    nodes.push(node(
+        "Transpose",
+        &["levels"],
+        &["y"],
+        &[ints_attribute("perm", &[0, 2, 1])],
+    ));
+    constants.push(int64s("shape1", &[3], &[n, 24, 16]));
+    constants.push(int64s("shape2", &[3], &[n, 24, 4]));
+    model(
+        &nodes,
+        &constants,
+        &[value_info("x", &[batch, 3, 8, 8])],
+        &value_info("y", &[batch, 20, 24]),
+    )
+}
+
+/// **YOLOX's copies merged** in [`copies_graph`]: the Focus's eight Slices and four Concat parts are
+/// one strided view of `x` (the Concat axis split into the quarter's column and row: firsts `0, 8, 1,
+/// 9`), and each head level's two Concat parts write straight into the `[1, 24, 20]` Concat, whose own
+/// two parts go; the separate plan has every copy.
+///
+/// **Mutation.** Merge Slices whose result has another reader, swap the radices of the view, keep an
+/// outer part a level now writes, or drop the barrier of the dispatch after the outer Concat: a figure
+/// below changes (and the card control's bytes do).
+#[test]
+fn yoloxs_copies_merge() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&copies_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let separate = {
+        let _switch = graph::SeparateCopies::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "merged-copies plan operations={:?} barriers={:?} separate={:?}",
+        plan.operations(),
+        plan.barriers(),
+        separate.operations()
+    );
+    let operations = plan.operations();
+    let named = |list: &[String], name: &str| list.iter().filter(|op| *op == name).count();
+    assert_eq!(named(&operations, "StridedView"), 1);
+    assert_eq!(named(&operations, "Slice"), 0);
+    assert_eq!(named(&operations, "ConcatInto"), 4);
+    assert_eq!(named(&separate.operations(), "Slice"), 8);
+    assert_eq!(named(&separate.operations(), "ConcatInto"), 0);
+    assert_eq!(plan.dispatches(), separate.dispatches() - 11 - 2);
+    assert_eq!(operations.first().map(String::as_str), Some("StridedView"));
+    // the Transpose after the outer Concat waits for every earlier dispatch
+    assert!(plan.barriers().contains(&(plan.dispatches() - 1)));
+    assert_eq!(
+        Some(plan.staging_bytes()),
+        program_host_staging_bytes(&program, 1, true)
+    );
+}
+
+// ---- the barriers of the rewritten list (the review of the SiLU epilogue and the copy merges) ----
+
+/// **A graph whose fused SiLU Conv's input is overwritten right after it** (the review of
+/// TF-P02-080's SiLU epilogue). `x` `[1, 32, 16, 16]` (a Conv of the input port) feeds two 1x1 Convs,
+/// each followed by its SiLU: `a` (32 channels) and `b` (64 channels); `x` dies at the second. Then `m`
+/// (a 1x1 Conv of `a`, 32 channels) and `y = m + Conv(GlobalAveragePool(b))`.
+///
+/// The arena plan (first fit, node order) puts `x` at offset 0; the second Conv's result and its
+/// Sigmoid (64 channels each) do not fit the hole `x` leaves, so they and `b` lie past it, and `m`
+/// takes `x`'s bytes. In the chained list `m`'s Conv is ordered against `b`'s chain alone, which reads
+/// and writes none of those bytes: no barrier. Once the chain is the Conv's epilogue, that Conv reads
+/// `x` and `m`'s Conv writes `x`'s bytes right after it.
+pub(super) fn silu_overwrite_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    let weights = |count: usize, salt: usize| -> Vec<f32> {
+        (0..count)
+            .map(|k| ((k * 7 + salt) % 17) as f32 / 16.0 - 0.5)
+            .collect()
+    };
+    let nodes = vec![
+        node("Conv", &["in", "w0"], &["x"], &conv2d(1, 0, 1, 1)),
+        node("Conv", &["x", "wa", "ba"], &["ca"], &conv2d(1, 0, 1, 1)),
+        node("Sigmoid", &["ca"], &["sa"], &[]),
+        node("Mul", &["ca", "sa"], &["a"], &[]),
+        node("Conv", &["x", "wb", "bb"], &["cb"], &conv2d(1, 0, 1, 1)),
+        node("Sigmoid", &["cb"], &["sb"], &[]),
+        node("Mul", &["cb", "sb"], &["b"], &[]),
+        node("Conv", &["a", "wm"], &["m"], &conv2d(1, 0, 1, 1)),
+        node("GlobalAveragePool", &["b"], &["g"], &[]),
+        node("Conv", &["g", "wg"], &["h"], &conv2d(1, 0, 1, 1)),
+        node("Add", &["m", "h"], &["y"], &[]),
+    ];
+    let dims = [1, 32, 16, 16];
+    model(
+        &nodes,
+        &[
+            floats("w0", &[32, 32, 1, 1], &weights(1024, 1)),
+            floats("wa", &[32, 32, 1, 1], &weights(1024, 2)),
+            floats("ba", &[32], &weights(32, 3)),
+            floats("wb", &[64, 32, 1, 1], &weights(2048, 4)),
+            floats("bb", &[64], &weights(64, 5)),
+            floats("wm", &[32, 32, 1, 1], &weights(1024, 6)),
+            floats("wg", &[32, 64, 1, 1], &weights(2048, 7)),
+        ],
+        &[value_info("in", &dims)],
+        &value_info("y", &dims),
+    )
+}
+
+/// **The barriers are ordered over the list that runs**: in [`silu_overwrite_graph`] both SiLUs are
+/// their Convs' epilogues, a later dispatch writes bytes of the value a fused Conv reads (the hazard
+/// the fold opens is there, so the control is not vacuous), and a barrier stands between them; no pair
+/// of dispatches of this plan, of [`silu_graph`]'s, of [`copies_graph`]'s, or of the real detectors'
+/// (where present) is left unordered ([`graph::CardPlan::unordered_hazards`], pairwise, apart from
+/// the greedy walk that placed the barriers).
+///
+/// **Mutation.** Keep the barriers the rewrites carried without ordering the list again: the fused
+/// Conv's overwrite is unordered and the first assertion fails.
+#[test]
+fn the_barriers_follow_the_rewritten_list() {
+    let _lock = crate::plugin::executor::plugin_lock();
+    {
+        let (program, offsets) = onnx_program(&silu_overwrite_graph(), &[]);
+        let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+        let overwritten = plan.silu_convs_overwritten(&program);
+        println!(
+            "silu-overwrite kernels={:?} operations={:?} barriers={:?} overwritten={overwritten:?}",
+            plan.kernels(),
+            plan.operations(),
+            plan.barriers()
+        );
+        assert_eq!(plan.unordered_hazards(&program), Vec::new());
+        assert!(!overwritten.is_empty(), "the overlap is planned");
+        assert_eq!(count_of(&plan, GraphKernel::Chain), 0, "both SiLUs fused");
+    }
+    let written: [(&str, Vec<u8>); 2] = [
+        ("silu", silu_graph(|k| 0.01 * (k % 13) as f32 - 0.05)),
+        ("copies", copies_graph()),
+    ];
+    for (name, bytes) in written {
+        let (program, offsets) = onnx_program(&bytes, &[]);
+        let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+        assert_eq!(plan.unordered_hazards(&program), Vec::new(), "{name}");
+    }
+    for (path, bindings) in [
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[][..],
+        ),
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            &[
+                ("DynamicDimension.0", 1),
+                ("DynamicDimension.1", 960),
+                ("DynamicDimension.2", 960),
+            ][..],
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[][..],
+        ),
+    ] {
+        let Ok(file) = std::fs::read(path) else {
+            println!("{path} is not on this machine; skipped");
+            continue;
+        };
+        let (program, offsets) = onnx_program(&file, bindings);
+        let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+        println!(
+            "ordered {path} dispatches={} barriers={}",
+            plan.dispatches(),
+            plan.barriers().len()
+        );
+        assert_eq!(plan.unordered_hazards(&program), Vec::new(), "{path}");
+    }
+}
+
+/// **An outer Concat that names one inner Concat twice keeps its own parts** (the review of the
+/// nested-Concat merge): the input ports `a`, `b` `[1, 1, 4]`, `inner = Concat(a, b, axis 1)` `[1, 2, 4]`, `outer =
+/// Concat(inner, inner, axis 2)` `[1, 2, 8]`, the output `Relu(outer)`. The inner parts can be written at
+/// one place only, so nothing is rewritten: no `ConcatInto`, and both outer parts stay.
+///
+/// **Mutation.** Drop the repeated-operand refusal: the inner parts are written at offset 0 alone, the
+/// outer's second half is never written, and the counts below change.
+pub(super) fn repeated_inner_concat_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{int_attribute, model, node, value_info};
+    model(
+        &[
+            node(
+                "Concat",
+                &["a", "b"],
+                &["inner"],
+                &[int_attribute("axis", 1)],
+            ),
+            node(
+                "Concat",
+                &["inner", "inner"],
+                &["outer"],
+                &[int_attribute("axis", 2)],
+            ),
+            node("Relu", &["outer"], &["y"], &[]),
+        ],
+        &[],
+        &[value_info("a", &[1, 1, 4]), value_info("b", &[1, 1, 4])],
+        &value_info("y", &[1, 2, 8]),
+    )
+}
+
+#[test]
+fn an_inner_concat_named_twice_is_not_scattered() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&repeated_inner_concat_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let separate = {
+        let _switch = graph::SeparateCopies::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "repeated-inner plan operations={:?} separate={:?}",
+        plan.operations(),
+        separate.operations()
+    );
+    let named = |list: &[String], name: &str| list.iter().filter(|op| *op == name).count();
+    assert_eq!(named(&plan.operations(), "ConcatInto"), 0);
+    assert_eq!(named(&plan.operations(), "ConcatPart"), 4);
+    assert_eq!(plan.dispatches(), separate.dispatches());
+    assert_eq!(plan.operations(), separate.operations());
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+}
+
+/// **A Conv whose result has a reader past its SiLU keeps its chain** (the review's low-severity
+/// gap): `c = Conv(x)`, `s = Sigmoid(c)`, `y1 = Mul(c, s)`, and `y2 = MaxPool(c)`; `c` is read by the
+/// MaxPool too, so the Conv cannot write `y1` in its place and the chain stays.
+pub(super) fn silu_with_another_reader_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, ints_attribute, model, node, value_info};
+    model(
+        &[
+            node("Conv", &["x", "w"], &["c"], &conv2d(1, 0, 1, 1)),
+            node("Sigmoid", &["c"], &["s"], &[]),
+            node("Mul", &["c", "s"], &["y1"], &[]),
+            node(
+                "MaxPool",
+                &["c"],
+                &["p"],
+                &[
+                    ints_attribute("kernel_shape", &[1, 1]),
+                    ints_attribute("strides", &[1, 1]),
+                ],
+            ),
+            node("Add", &["y1", "p"], &["y"], &[]),
+        ],
+        &[floats(
+            "w",
+            &[8, 8, 1, 1],
+            &(0..64)
+                .map(|k| (k % 9) as f32 / 8.0 - 0.5)
+                .collect::<Vec<_>>(),
+        )],
+        &[value_info("x", &[1, 8, 16, 16])],
+        &value_info("y", &[1, 8, 16, 16]),
+    )
+}
+
+#[test]
+fn a_silu_whose_conv_result_has_another_reader_stays_chained() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&silu_with_another_reader_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let chained = {
+        let _switch = graph::ChainedSilu::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "silu-reader plan kernels={:?} operations={:?}",
+        plan.kernels(),
+        plan.operations()
+    );
+    assert_eq!(plan.operations(), chained.operations());
+    assert_eq!(plan.kernels(), chained.kernels());
+    assert!(
+        plan.operations()
+            .iter()
+            .zip(plan.kernels())
+            .any(|(op, kernel)| op == "Chain" && kernel == GraphKernel::Chain)
+    );
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+}
+
+/// **[`copies_graph`] over a batch of two merges as over one** (the review's low-severity gap): the
+/// Focus is one strided view of `x` `[2, 3, 8, 8]` and both head levels write into the outer Concat,
+/// the same 13 dispatches fewer than the separate plan; no pair is left unordered.
+#[test]
+fn yoloxs_copies_merge_over_a_batch_of_two() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&copies_graph_of(2), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let separate = {
+        let _switch = graph::SeparateCopies::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    let operations = plan.operations();
+    let named = |list: &[String], name: &str| list.iter().filter(|op| *op == name).count();
+    assert_eq!(named(&operations, "StridedView"), 1);
+    assert_eq!(named(&operations, "ConcatInto"), 4);
+    assert_eq!(plan.dispatches(), separate.dispatches() - 13);
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+}

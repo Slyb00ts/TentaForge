@@ -1,0 +1,306 @@
+// =============================================================================
+// File: image_input.rs
+// Description: Reads the image parts of a chat message (ADR-0065 §6.1): a base64 `data:` URL of a PNG or JPEG, never a remote address.
+// =============================================================================
+
+use crate::error::{ServingRefusal, ServingResult};
+
+/// The most images one request may carry.
+pub const MAX_IMAGES_PER_REQUEST: usize = 16;
+
+/// The most bytes of one encoded image, the `image-decode` v1 file bound (32 MiB).
+pub const MAX_IMAGE_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+const FIELD: &str = "content[].image_url.url";
+
+fn not_a_data_url() -> ServingRefusal {
+    ServingRefusal::RequestFieldWrongType {
+        field: FIELD,
+        expected: "a base64 data: URL of a PNG or JPEG image",
+    }
+}
+
+/// The bytes of an image a request named by `url`.
+///
+/// Only `data:image/png;base64,…` and `data:image/jpeg;base64,…` are read. A remote address
+/// (`http`, `https`, `file`, anything else) is refused by name and never fetched: a server that
+/// fetches what a client names is a request forgery channel into the network it runs in.
+pub fn bytes_of_image_url(url: &str) -> ServingResult<Vec<u8>> {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return Err(ServingRefusal::RequestFieldNotImplemented {
+            field: "content[].image_url.url (a remote address is never fetched; send a data: URL)"
+                .to_owned(),
+        });
+    };
+    let Some((header, payload)) = rest.split_once(',') else {
+        return Err(not_a_data_url());
+    };
+    let mut parameters = header.split(';');
+    let media = parameters.next().unwrap_or_default();
+    if !media.eq_ignore_ascii_case("image/png") && !media.eq_ignore_ascii_case("image/jpeg") {
+        return Err(not_a_data_url());
+    }
+    if parameters.next_back() != Some("base64") {
+        return Err(not_a_data_url());
+    }
+    if payload.len() / 4 * 3 > MAX_IMAGE_FILE_BYTES {
+        return Err(ServingRefusal::RequestFieldOutOfRange {
+            field: FIELD,
+            value: (payload.len() / 4 * 3) as f64,
+            lowest: 1.0,
+            highest: MAX_IMAGE_FILE_BYTES as f64,
+        });
+    }
+    let bytes = base64_decode(payload).ok_or_else(not_a_data_url)?;
+    if bytes.is_empty() {
+        return Err(not_a_data_url());
+    }
+    Ok(bytes)
+}
+
+/// Standard base64 with padding, nothing else: no whitespace, no URL alphabet, no stray bits.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn sextet(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let raw = text.as_bytes();
+    if raw.len() & 3 != 0 {
+        return None;
+    }
+    let groups = raw.len() / 4;
+    let mut out = Vec::with_capacity(groups * 3);
+    for index in 0..groups {
+        let group = raw.get(index * 4..index * 4 + 4)?;
+        let last = index + 1 == groups;
+        let pad = if last {
+            group.iter().rev().take_while(|byte| **byte == b'=').count()
+        } else {
+            0
+        };
+        if pad > 2 {
+            return None;
+        }
+        let mut word = 0_u32;
+        for (position, byte) in group.iter().enumerate() {
+            let value = if position >= 4 - pad {
+                0
+            } else {
+                sextet(*byte)?
+            };
+            word = (word << 6) | value;
+        }
+        // The bits a padded group leaves unused must be zero, so one image has one spelling.
+        if (pad == 1 && word & 0xff != 0) || (pad == 2 && word & 0xffff != 0) {
+            return None;
+        }
+        let bytes = word.to_be_bytes();
+        out.extend_from_slice(bytes.get(1..4 - pad)?);
+    }
+    Some(out)
+}
+
+/// The spelling of the placeholder token a Qwen vision model reads image rows at (ADR-0065 §4).
+/// The model's manifest names it once a manifest field exists; until then this is the one place
+/// the spelling is written.
+pub const IMAGE_PAD_SPELLING: &str = "<|image_pad|>";
+
+/// One image of a request after the host's own work: its patch rows and the number of embedding
+/// rows the vision tower answers for it, which is the number of pads its place in the prompt holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedImage {
+    /// The merged grid's width and height in patches before the 2x2 merge.
+    pub grid_w: u32,
+    pub grid_h: u32,
+    /// `grid_w * grid_h` rows of the tower's input width.
+    pub patches: Vec<f32>,
+    /// `(grid_w / 2) * (grid_h / 2)` rows the tower answers, one `<|image_pad|>` each.
+    pub rows: usize,
+}
+
+/// Decodes an encoded image (`image-decode` v1) and cuts it into the Qwen tower's patch rows
+/// (`qwen-vl-patches` v1).
+pub fn prepare_image(bytes: &[u8]) -> ServingResult<PreparedImage> {
+    use tenta_tensor_processors::vision_patches::{QWEN3_VL_SPEC, qwen_vl_patches};
+    use tenta_tensor_processors::{IMAGE_LIMITS, ImageHeader, decode_rgb};
+    let header = ImageHeader::read(bytes, &IMAGE_LIMITS).map_err(ServingRefusal::Image)?;
+    let image = decode_rgb(bytes, &header).map_err(ServingRefusal::Image)?;
+    let cut = qwen_vl_patches(&image.rgb, image.width, image.height, &QWEN3_VL_SPEC).map_err(
+        |refusal| ServingRefusal::RequestFieldWrongType {
+            field: FIELD,
+            expected: match refusal {
+                tenta_tensor_processors::vision_patches::VisionPatchRefusal::FrameTooLarge => {
+                    "an image within the tower's patch budget"
+                }
+                _ => "an image the vision preprocessing admits",
+            },
+        },
+    )?;
+    let rows = cut.merged_tokens(&QWEN3_VL_SPEC);
+    Ok(PreparedImage {
+        grid_w: cut.grid_w,
+        grid_h: cut.grid_h,
+        patches: cut.patches,
+        rows: usize::try_from(rows).map_err(|_| ServingRefusal::RequestFieldWrongType {
+            field: FIELD,
+            expected: "an image within the tower's patch budget",
+        })?,
+    })
+}
+
+/// Replaces the single pad the template wrote for each image by as many pads as the image has
+/// rows. `pad` is the model's placeholder id; there must be exactly one in `tokens` for every
+/// image, because the template wrote exactly one and a client's text cannot spell the id. A
+/// prompt that ends on a placeholder is refused (a pad alone in its last chunk).
+pub fn expand_image_pads(tokens: &[u32], pad: u32, rows: &[usize]) -> ServingResult<Vec<u32>> {
+    let found = tokens.iter().filter(|token| **token == pad).count();
+    if found != rows.len() {
+        return Err(ServingRefusal::ChatTemplateLacks {
+            field: "image_url".to_owned(),
+            reason: format!(
+                "the rendered prompt holds {found} image placeholders for {} images",
+                rows.len()
+            ),
+        });
+    }
+    // **A prompt that ends on a placeholder is refused** (TF-P02-136): a backend runs a one-token
+    // prompt chunk as a step and takes no image rows there, and cut from zero on the pinned grid
+    // the only chunk of one token a prompt can have is its last. A template that writes its
+    // `<|vision_end|>` after the pads (every Qwen-VL template) never ends on one.
+    if found > 0 && tokens.last() == Some(&pad) {
+        return Err(ServingRefusal::ChatTemplateLacks {
+            field: "image_url".to_owned(),
+            reason: "the rendered prompt ends on an image placeholder; the template must close \
+                     the image before the prompt ends"
+                .to_owned(),
+        });
+    }
+    let total = rows
+        .iter()
+        .fold(0_usize, |sum, count| sum.saturating_add(*count));
+    let mut out = Vec::with_capacity(tokens.len().saturating_add(total).saturating_sub(found));
+    let mut next = rows.iter();
+    for token in tokens {
+        if *token == pad {
+            let count = next.next().copied().unwrap_or(1);
+            out.extend(std::iter::repeat_n(pad, count));
+        } else {
+            out.push(*token);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        for (plain, coded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_decode(coded).as_deref(), Some(plain.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn base64_refuses_what_is_not_the_canonical_spelling() {
+        for bad in [
+            "Zg=", "Zg", "Zh==", "Zm9=", "Zm9v\n", "Zm 9v", "Z===", "Zm9v====", "=m9v", "Zg-_",
+        ] {
+            assert_eq!(base64_decode(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_png_data_url_is_read() {
+        let bytes = bytes_of_image_url("data:image/png;base64,Zm9vYmFy").expect("a data URL");
+        assert_eq!(bytes, b"foobar");
+        assert!(bytes_of_image_url("data:image/jpeg;charset=x;base64,Zm9v").is_ok());
+    }
+
+    #[test]
+    fn a_remote_address_is_refused_and_never_fetched() {
+        for url in [
+            "http://example.com/a.png",
+            "https://example.com/a.png",
+            "file:///etc/passwd",
+            "ftp://x/y",
+        ] {
+            assert!(matches!(
+                bytes_of_image_url(url),
+                Err(ServingRefusal::RequestFieldNotImplemented { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn other_data_urls_are_refused() {
+        for url in [
+            "data:text/plain;base64,Zm9v",
+            "data:image/gif;base64,Zm9v",
+            "data:image/png,Zm9v",
+            "data:image/png;base64",
+            "data:image/png;base64,",
+            "data:image/png;base64,Zm9",
+        ] {
+            assert!(
+                matches!(
+                    bytes_of_image_url(url),
+                    Err(ServingRefusal::RequestFieldWrongType { .. })
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_pad_becomes_as_many_as_its_image_has_rows() {
+        assert_eq!(
+            expand_image_pads(&[1, 9, 2, 9, 3], 9, &[3, 2]).expect("two images"),
+            vec![1, 9, 9, 9, 2, 9, 9, 3]
+        );
+        assert_eq!(
+            expand_image_pads(&[1, 2], 9, &[]).expect("none"),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn a_pad_count_that_differs_from_the_image_count_is_refused() {
+        assert!(expand_image_pads(&[1, 9, 2], 9, &[1, 1]).is_err());
+        assert!(expand_image_pads(&[1, 9, 9, 2], 9, &[1]).is_err());
+    }
+
+    /// **A prompt that ends on an image placeholder is refused** (TF-P02-136): its last chunk
+    /// could be the pad alone, which a backend runs as a step without image rows; the same prompt
+    /// closed by any token after the pad expands, and a prompt with no image is never asked.
+    #[test]
+    fn a_prompt_that_ends_on_a_placeholder_is_refused() {
+        assert!(matches!(
+            expand_image_pads(&[1, 9], 9, &[4]),
+            Err(ServingRefusal::ChatTemplateLacks { .. })
+        ));
+        assert_eq!(
+            expand_image_pads(&[1, 9, 3], 9, &[2]).expect("closed"),
+            vec![1, 9, 9, 3]
+        );
+        assert_eq!(
+            expand_image_pads(&[1, 9], 8, &[]).expect("no image"),
+            vec![1, 9]
+        );
+    }
+}

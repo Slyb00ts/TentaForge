@@ -1,0 +1,93 @@
+/* Real-app additions on top of the shared TentaFlow tokens (styles.css) and forge.css. */
+html, body { height: 100%; overflow: hidden; }
+.app.forge { height: 100vh; height: 100dvh; min-height: 0; position: relative; }
+.main { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.main > .page { overflow-y: auto; flex: 1; min-height: 0; }
+.nav-item { text-decoration: none; }
+.nav-item.active { color: var(--text); }
+.lb-cell.idle .v span { opacity: .6; }
+.lb-cell .v small { margin-left: 4px; }
+.lb-model { cursor: pointer; }
+.livebar.open .livebar-more { display: grid; }
+.msg.err .txt { color: var(--danger); }
+.hist-item mark, .snip mark, .cmd-r mark { background: transparent; color: var(--accent-2); font-weight: 800; }
+.hist-item .snip { font-size: 11px; color: var(--text-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-item .acts { position: absolute; right: 4px; top: 5px; display: none; gap: 2px; }
+.hist-item:hover .acts { display: flex; }
+.msg .txt pre { white-space: pre; }
+.msg .txt h3, .msg .txt h4, .msg .txt h5, .msg .txt h6 { margin: 12px 0 6px; font-weight: 800; }
+.msg .txt ol { margin: 6px 0 10px 20px; }
+.msg .txt blockquote { border-left: 3px solid var(--accent-1); padding: 2px 12px; color: var(--text-2); margin: 8px 0; }
+.msg .txt a { color: var(--accent-2); }
+.table-wrap { overflow-x: auto; margin: 8px 0; }
+.empty-hint { padding: 28px 18px; color: var(--text-3); font-size: 12px; text-align: center; }
+.caret-blink::after { content: '▍'; color: var(--accent-2); animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+[data-motion="off"] *, [data-motion="off"] *::before, [data-motion="off"] *::after { animation: none !important; transition: none !important; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+#toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
+.toast { background: var(--bg-2); border: 1px solid var(--border-hover); border-radius: var(--radius); padding: 10px 14px; font-size: 12.5px; box-shadow: var(--shadow-lg); max-width: 380px; animation: fadeUp .25s var(--ease) both; }
+.toast.error { border-color: var(--danger); }
+.toast.out { opacity: 0; transition: opacity .3s; }
+.page { padding: 18px 26px; }
+.state-box { border: 1px dashed var(--border-hover); border-radius: var(--radius); padding: 22px; text-align: center; color: var(--text-2); font-size: 13px; }
+.state-box b { display: block; color: var(--text); margin-bottom: 4px; font-size: 14px; }
+.err-box { border: 1px solid var(--danger); border-radius: var(--radius); padding: 12px 14px; font-size: 12.5px; color: var(--danger); background: rgba(239,68,68,.06); margin-top: 10px; white-space: pre-wrap; }
+.logbox { background: var(--bg-1, #0a0d1e); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; font: 500 11px/1.6 var(--mono); max-height: 260px; overflow: auto; white-space: pre-wrap; color: var(--text-2); }
+.logbox .e { color: var(--warning); }
+.form-grid { display: grid; grid-template-columns: 140px 1fr; gap: 10px 12px; align-items: center; font-size: 12.5px; }
+.diff { font: 500 11.5px/1.6 var(--mono); padding: 12px; overflow: auto; height: 100%; white-space: pre; }
+.diff .add { background: rgba(34,197,94,.14); display: block; } .diff .del { background: rgba(239,68,68,.14); display: block; } .diff .same { display: block; color: var(--text-3); }
+.pv-frame iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+.pv-frame.phone { width: 360px; margin: 0 auto; }
+.chart-wrap svg { width: 100%; height: 100%; }
+.hint { font-size: 11px; color: var(--text-3); }
+.slider-row output { font: 700 12px var(--mono); }
+.pv { transition: width .25s var(--ease); }
+.chat-shell.preview .hist { display: none; }
+/* The chat header's source line under each figure (live / last turn), and its link to the dashboard. */
+.lb-cell .lb-src { font: 600 9.5px var(--mono); color: var(--text-3); min-height: 11px; }
+.lb-actions { display: flex; align-items: center; gap: 6px; }
+/* The KV pool and seat squares: one square per share of the blocks, or per seat, coloured by holder. */
+.kv-model + .kv-model { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+.kv-title { font-weight: 800; font-size: 12.5px; margin-bottom: 4px; }
+.kv-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-3); font-weight: 700; margin: 6px 0 4px; }
+.kv-grid i.r { background: var(--accent-1); cursor: pointer; }
+.kv-grid i.u { opacity: .55; }
+.kv-grid i:hover { outline: 2px solid var(--text); outline-offset: 1px; }
+.kv-grid.seats { grid-template-columns: repeat(32, 1fr); }
+.kv-info { font-size: 10.5px; color: var(--text-2); min-height: 30px; margin: 8px 0 4px; line-height: 1.4; }
+.kv-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 6px; }
+.kv-key { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-2); background: none; border: 0; padding: 0; font-family: inherit; }
+button.kv-key { cursor: pointer; } button.kv-key:hover { color: var(--text); }
+.kv-key i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; background: var(--bg-3); }
+.kv-key i.u { background: var(--kv); opacity: .55; }
+.kv-key b { font: 600 10.5px var(--mono); color: var(--text-3); }
+.mem-stack i.d { background: var(--warning); opacity: .8; }
+.tier-row .bar i.fill { transform: none; }
+/* The throughput chart (timechart.js): the card is a column, the chart fills what the title leaves.
+   Series colours validated against the card surface (#0a0d24, dark): lightness band, chroma, CVD and
+   contrast all pass. The UI has one (dark) theme. */
+:root { --series-decode: #6366f1; --series-gpu: #0ea5c4; }
+.chart-card { display: flex; flex-direction: column; min-height: 300px; }
+.chart-card .card-h { margin-bottom: 6px; flex-wrap: wrap; row-gap: 4px; }
+.tchart { position: relative; flex: 1; min-height: 240px; outline: none; touch-action: pan-y; cursor: crosshair; }
+.tchart:focus-visible { box-shadow: 0 0 0 2px var(--accent-glow); border-radius: 6px; }
+.tchart-svg { position: absolute; inset: 0; display: block; overflow: visible; }
+.tchart-title { fill: var(--text-2); font-size: 11px; font-weight: 600; }
+.tchart-tick { fill: var(--text-3); font: 500 10.5px var(--mono); font-variant-numeric: tabular-nums; }
+.tchart-grid { stroke: var(--border); stroke-width: 1; }
+.tchart-base { stroke: var(--border-hover); stroke-width: 1; }
+.tchart-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.tchart-area { opacity: .1; stroke: none; }
+.tchart-cross { stroke: var(--text-3); stroke-width: 1; }
+.tchart-dot { stroke: var(--bg-2); stroke-width: 2; }
+.tchart-tip { position: absolute; z-index: 2; pointer-events: none; background: var(--bg-3); border: 1px solid var(--border-hover); border-radius: 8px; padding: 7px 10px; box-shadow: var(--shadow-lg); font-size: 11.5px; white-space: nowrap; }
+.tchart-tip-t { color: var(--text-3); font: 500 10.5px var(--mono); margin-bottom: 4px; }
+.tchart-tip-row { display: flex; align-items: center; gap: 7px; line-height: 1.6; }
+.tchart-tip-row i { width: 12px; height: 2px; border-radius: 1px; display: inline-block; }
+.tchart-tip-row b { color: var(--text); font: 700 12px var(--mono); font-variant-numeric: tabular-nums; min-width: 64px; }
+.tchart-tip-row span { color: var(--text-2); }
+.tchart-legend { display: flex; gap: 14px; font-size: 11px; color: var(--text-2); }
+.tchart-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.tchart-legend i { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }

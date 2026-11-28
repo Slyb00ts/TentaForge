@@ -1,0 +1,41 @@
+[package]
+name = "tenta-distributed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Identities, content hashes, monotonic counters and the refusal vocabulary the tree already agrees
+# about. Nothing here mints a second spelling of a request, a tenant or a version.
+tenta-core-types = { path = "../core-types" }
+# `BackendIncarnationId`, the attempt identity and the idempotency key an admission is issued for.
+tenta-executor = { path = "../executor" }
+# `RepresentationGeneration`. A handoff compares the generation the target activated against the
+# one the source published; it does not carry its own counter for it.
+tenta-memory = { path = "../memory" }
+# `TF-P02-016`. `StepCommitStore`, `CommittedSafePoint`, `CanonicalResumeDescriptor`, the outbox and
+# its acknowledgement cursor, the durability class, and the one canonical encoder plus the content
+# address computed from a body. This card is their consumer, not their author.
+tenta-request-runtime = { path = "../request-runtime" }
+# `TF-P02-018`. `AdmissionBinding` as a linear token, the two operation kinds `StateImport` and
+# `HandoffPublish`, the authorization state machine and the two authoritative stores that consume
+# them. The live check is taken there, never recomputed here.
+tenta-security = { path = "../security" }
+# `StateId`, the lineage root, the error contract, the fingerprint, the state kind — and the
+# `BlockStore` boundary with its real barriers, which is what makes a durability claim here a claim
+# about a directory that was reopened.
+tenta-state = { path = "../state" }
+# `TF-P02-025`. Fencing, the control epoch, the node identity and the three declarations chapter 30
+# asks of a refusal. The fencing *decision* is `ControlGate::check_not_fenced`'s and is not
+# re-derived here.
+tenta-transport = { path = "../transport" }
+# `TF-P02-026`. Membership at the moment of publication: the owner CAS refuses a node the
+# communicator does not hold at the applied epoch. The member set and its epoch are theirs.
+tenta-collectives = { path = "../collectives" }
+# `CommunicatorId`. The identity a communicator is named by is the IR's, not a second spelling
+# minted here — `tenta-collectives` names the same one.
+tenta-ir = { path = "../ir" }

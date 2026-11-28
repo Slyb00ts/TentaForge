@@ -1,0 +1,8 @@
+# A 32 GiB and a 16 GiB card, peer-mapped: the model does not fit the smaller card alone, and a
+# pass measured faster on the pair (an example's figure) splits it so the 16 GiB card holds its
+# half. Without the passes the larger card runs it alone and the smaller idles.
+device 0 node=0 target=gfx1201 memory=32GiB
+device 1 node=0 target=gfx1201 memory=16GiB
+link 0-1 kind=peer
+pass degree=1 us=40000
+pass degree=2 us=30000

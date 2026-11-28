@@ -1,0 +1,17 @@
+[package]
+name = "tenta-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tenta-ir = { path = "../ir" }
+
+[dev-dependencies]
+# The SHA-256 manifest check that keeps this crate's B1 fixture copy byte-identical to the
+# other two crates' copies (TF-P02-023, decision D3).
+sha2.workspace = true
+
+[lib]
+path = "src/lib.rs"

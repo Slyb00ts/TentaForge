@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["tenta-ui"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"

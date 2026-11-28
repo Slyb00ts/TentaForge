@@ -1,0 +1,3357 @@
+// =============================================================================
+// File: program.rs
+// Description: Every gfx1201 program this backend builds, in one list, with the geometry each one is dispatched with. Two engines kept two lists and one name meant two different programs in them; `TF-P02-055` step two made it one.
+// Example: Program::AttentionDecodeFused.threads()
+// =============================================================================
+
+use crate::emitter::{Emitter, EmitterError, NativeModule};
+use crate::memory::{MemoryBuffer, MemoryKind};
+use crate::submit::NativeContext;
+use std::io;
+
+use super::affine::AFFINE_GATHER_THREADS;
+use super::chunk::{
+    ATTENTION_DECODE_GROUP_SEGMENT, ATTENTION_DECODE_ROWS_SEGMENT, ATTENTION_DECODE_WAVES,
+    COPY_THREADS,
+};
+use super::qwen::{
+    GEMM_MXFP4_MICRO_ROWS_PER_GROUP, GEMM_MXFP4_STREAMED_ROWS_PER_GROUP,
+    GEMM_Q4_NARROW_WORKGROUP_THREADS, GEMM_Q4_WIDE_WORKGROUP_THREADS,
+    GEMM_Q6_NARROW_WORKGROUP_THREADS, GEMM_Q8_WIDE_WORKGROUP_THREADS,
+    GEMM_SINGLE_WORKGROUP_THREADS, GEMM_TILED_WORKGROUP_THREADS, GEMV_GROUP_SEGMENT_BYTES,
+    SAMPLING_THREADS,
+};
+
+/// **The delta rule's group segment** (TF-P02-095 S12): the output normalization's sums, then the
+/// register-resident walk's two halves of a token's key and query rows. Bound to `kernel-forge`'s
+/// `recurrence::DELTA_RULE_SEGMENT`.
+pub const DELTA_RULE_SEGMENT: u32 = 2_112;
+
+/// **The routed feed-forward's router** (ADR-0066): threads of one workgroup, thirty-two experts'
+/// sixteen partial sums at a time, and its local memory (the partials, the logits, the selection
+/// keys, the ranks, the peak and the exponentials). Bound to `kernel-forge`'s `moe::ROUTE_THREADS`
+/// and `moe::ROUTE_GROUP_SEGMENT`.
+pub const MOE_ROUTE_THREADS: u16 = 512;
+pub const MOE_ROUTE_GROUP_SEGMENT: u32 = 5_440;
+/// **The routed feed-forward's sort**: one lane an expert, and the experts' tile counts in local
+/// memory. Bound to `moe::GROUP_THREADS`.
+pub const MOE_GROUP_THREADS: u16 = 64;
+pub const MOE_GROUP_GROUP_SEGMENT: u32 = 256;
+/// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two
+/// hundred and fifty-six columns of one row. Bound to `moe::GATHER_HALF_THREADS` and
+/// `moe::COMBINE_THREADS`.
+pub const MOE_GATHER_THREADS: u16 = 256;
+pub const MOE_COMBINE_THREADS: u16 = 256;
+
+/// **Bytes one dispatch's arguments occupy in the arena, wide enough for every program.**
+///
+/// It was a hundred and twenty-eight in the dense engine, sized for the widest program *that*
+/// engine dispatched, and two hundred and fifty-six in the recurrence one, sized for the widest
+/// program *that* one did. Two numbers for one fact, and the smaller was already too small for the
+/// merged list: `delta_rule` takes a `dwordx4` at offset a hundred and twenty and needs a hundred
+/// and thirty-six, so one plan builder emitting it into the dense arena would have it reading over
+/// its neighbour's block.
+///
+/// `the_argument_block_covers_every_program` derives what this has to be from the sources rather
+/// than from anyone's memory of them. Widening it was measured on `bielik-7b` and costs nothing:
+/// 107.82 tokens a second at a hundred and twenty-eight, 107.90 at a hundred and ninety-two.
+pub const KERNARG_BLOCK: usize = 192;
+
+/// **Bytes one program's code object is given in the shared buffer.**
+///
+/// A slot rather than a packed offset: `Program::index` is the slot, so a program's descriptor is
+/// where its index says and nowhere else. It sat in the dense engine while the recurrence one
+/// packed its modules end to end and kept the order in a hand-written array — which is how the two
+/// orders came apart the moment there was one list. `TF-P02-055` step two.
+///
+/// **Nine pages, which is the emitter's 33 280-byte image and the page it ends in.** It was sixteen
+/// pages, a slot twice what any image needs, until TF-P02-068 phase C item 3 added five programs
+/// and the buffer below would have grown with them; see [`CODE_BYTES`] for why it must not.
+pub const MODULE_BYTES: u64 = 36_864;
+
+/// **The one device buffer every program of the list is emitted into**: a module slot each. What
+/// [`load_every_program`] allocates and what a working-set prediction counts (ADR-0039).
+///
+/// **A fixed size, not `MODULE_BYTES * Program::COUNT`.** It was that product, so every program
+/// added to the list moved every engine's working set — the `working=` figure of every placement
+/// line, and under a budget the pool fitted after it — for models that never dispatch the new
+/// program. The accepted Gemma profile used a four-MiB buffer, 113 programs at nine pages a slot;
+/// the Quark MXFP4 profile's ten programs (TF-P02-095) took the list past it, so it was five MiB,
+/// 142 programs; the FP8 cache's two prompt attentions (TF-P02-095 S23) made it 144 programs in
+/// eighty-one 64 KiB granules, and the one-key-head share programs of a tensor-parallel group
+/// (ADR-0049 S24-7: three prompt attentions and two appends) 149 in eighty-four, and the dense
+/// engine's share programs (ADR-0049 S24-7b: prompt, fused decode and verify-row attentions at four,
+/// eight, twelve and sixteen heads, two appends and a rotary) 164 in ninety-three, and the
+/// tensor-parallel grid's slice programs (ADR-0049 S24-8: a decode scan, three prompt attentions and
+/// the slices' merge) 169 in ninety-six, and the two-shot exchange's list copy (ADR-0049 S24-9) 170
+/// in the same ninety-six, and the decode batch's 48- and 64-token MXFP4 products (TF-P02-101)
+/// 172 in ninety-seven, and the streamed gated product of 64 tokens (TF-P02-131) 173 in
+/// ninety-eight, and the half-precision delta rule 174 in the same ninety-eight, and the IMROPE
+/// rotary (ADR-0065 S4a-2) 175 in ninety-nine, and the two prompt attentions of Qwen3.5's small hybrids
+/// (TF-P02-104) 178 in a hundred and one, and the routed engine's prompt attention and cache append
+/// at a row of 2,048 (ADR-0066) 181 in a hundred and two, and its decode and verify-row readers 183
+/// in a hundred and three, and its routed feed-forward's six programs (the router, the sort, the
+/// gather, the two expert products and the combine) 189 in a hundred and seven, and lever B's two
+/// shared verify attentions (TF-P02-104) 192 in a hundred and eight, and the dispatch levers' gate
+/// with its MXFP4 half form and head preparation with its FP8 append (TF-P02-104) 194 in a hundred
+/// and ten, and the chained greedy step's prologue (ABI 44 group 41) 195 in the same hundred
+/// and ten, and the DSpine drafter's block attention and code bridge's three row programs
+/// (TF-P02-104 S3) 199 in a hundred and twelve, and its head's candidate resolve (TF-P02-104 S4) 200 in a
+/// hundred and thirteen, and its rotary of every seat's rows at their own positions 201 in a hundred and
+/// fourteen, and its block attention over every seat 202 in a hundred and fifteen, and that attention over
+/// a rank's 16 and 8 heads and the split drafter's exchange sum 205 in a hundred and sixteen, and the three W4A8
+/// decode and verify product prototypes (TF-P02-104 S2-3) 208 in a hundred and seventeen, and the
+/// decode-activation FP8 option's per-token quantization (TF-P02-104) 209 in a hundred and eighteen, and its
+/// gated activation's E4M3 form (TF-P02-104 S2-2) 210 in a hundred and nineteen, and the sampled pick (ABI 45) 211 in
+/// the same hundred and nineteen, and the speculative pick (ABI 46) 212 in a hundred and twenty, and lever B's
+/// shared verify attentions of five and six waves (TF-P02-104) 215 in a hundred and twenty-one, and the rerank over a
+/// `Q6_K` head (TF-P02-104, DSpine over a quantized head) 216 in a hundred and twenty-two, and the FP8 W8A8 product's
+/// activation quantizer and its four product shapes (TF-P02-139, resident code 199) 221 in a hundred and twenty-five,
+/// and a tensor group's FP8 token maxima (TF-P02-139) 222 in the same, and the NVFP4 prompt product with the shared
+/// unpack (TF-P02-139) 223 in a hundred and twenty-six, and the dense engine's FP8 append (ADR-0050 amendment of
+/// 2026-11-27) 224 in the same, and its FP8 prompt attention 225 in a hundred and twenty-seven, and its FP8
+/// fused decode attention and its rows reader 227 in a hundred and twenty-eight, and the sixteen programs of a
+/// tensor group's shares over that cache (the append, the prompt attention, the fused step and the rows reader
+/// at one to four key heads) 243 in a hundred and thirty-seven.
+/// Allocation and
+/// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
+/// than writing past its end.
+pub const CODE_BYTES: u64 = 137 * 65_536;
+
+const _: () = assert!(
+    MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
+    "the program list has outgrown the code buffer"
+);
+const _: () = assert!(
+    MODULE_BYTES.is_multiple_of(4_096),
+    "a slot starts on a page"
+);
+const _: () = assert!(
+    crate::emitter::IMAGE_BYTES as u64 <= MODULE_BYTES,
+    "a slot holds one emitted image"
+);
+
+/// **Emits every program of the one list into one device buffer, and answers where each descriptor
+/// landed.**
+///
+/// Written 2026-09-05 for `TF-P02-055` step five. This loop stood **twice**, character for
+/// character apart from the name of its loop variable: once in `NativePrefillEngine::open_with_cache`
+/// and once in `DispatchRunner::open`. Two encodings of one rule — *a module goes at
+/// `MODULE_BYTES * index` and its descriptor is read from that base plus the module's own offset* —
+/// and the card's own step two records what happens when two such encodings drift: the descriptor
+/// array and the dispatch disagreed about which slot a program owned, and the first dispatch
+/// refused on alignment.
+///
+/// The two engines differ in what they allocate **around** this — the mixed one reads two
+/// diagnostic environment variables, the dense one checks its widths first — and neither of those
+/// belongs to the loading. What belongs to the loading is here, once.
+pub fn load_every_program(
+    context: &NativeContext,
+) -> io::Result<(MemoryBuffer, [u64; Program::COUNT])> {
+    let mut code = MemoryBuffer::allocate(context, CODE_BYTES, MemoryKind::DeviceCode)?;
+    code.zero()?;
+    let mut descriptor_vas = [0_u64; Program::COUNT];
+    for program in Program::ALL {
+        let module = program
+            .build(Emitter::gfx1201())
+            .map_err(|error| io::Error::other(format!("{program:?} emission failed: {error:?}")))?;
+        module.validate().map_err(|error| {
+            io::Error::other(format!("{program:?} validation failed: {error:?}"))
+        })?;
+        if module.image.len() as u64 > MODULE_BYTES {
+            return Err(io::Error::other(format!(
+                "{program:?} is a {}-byte image and a slot holds {MODULE_BYTES}",
+                module.image.len()
+            )));
+        }
+        let base = MODULE_BYTES * program.index() as u64;
+        code.write(base as usize, &module.image)?;
+        descriptor_vas[program.index()] = code.va() + base + module.descriptor_offset;
+    }
+    Ok((code, descriptor_vas))
+}
+
+/// **Argument blocks the arena holds, which is the longest plan one submission may carry.**
+///
+/// One number, in one place, since `TF-P02-055` step five: both engines declared `4_096` and each
+/// sized its own arena by its own copy. They are the same fact — how many dispatches a plan may
+/// hold before its argument blocks would run past the buffer — and nothing tied the two together.
+pub const MAX_DISPATCHES: usize = 4_096;
+
+/// **One dispatch, described the way both engines describe one.**
+///
+/// A program, how many workgroups of it, whether it waits, and the argument words it reads. Nothing
+/// resolved: the descriptor address, the workgroup width and the group segment all come from
+/// [`Program`] at submission, and the argument block is written then too. That is what makes a
+/// dispatch something a plan builder can *return* rather than something it has to stage into an
+/// engine it belongs to — which is the whole of why the two builders could not share a line.
+///
+/// It was two records with different fields until `TF-P02-055` step five. The dense engine carried
+/// a resolved descriptor address, a thread count and a group segment — three fields derivable from
+/// the program, back when the program was not in the record — and called the ordering bit
+/// `barrier`. The recurrence engine carried the program and called the bit `independent`, the same
+/// bit with the opposite sense. Two spellings of one thing is how two engines stay two.
+#[derive(Clone)]
+pub struct Dispatch {
+    pub program: Program,
+    /// How many workgroups of it. The width of one is [`Program::threads`].
+    pub workgroups: u32,
+    /// **Whether this dispatch waits for the one in front of it.**
+    ///
+    /// Clearing it lets a dispatch start while its neighbour is still running, which is correct
+    /// only when it reads nothing an unfinished predecessor writes. The fence still orders the
+    /// caches, so this changes when work starts and not what it sees.
+    pub barrier: bool,
+    /// Byte offset and value of every argument word the program reads.
+    pub arguments: Vec<(usize, u64)>,
+}
+
+/// **Every program this backend builds, and the geometry it is dispatched with.**
+///
+/// One list. There were two — `Stage` in the dense engine and `QwenOp` in the recurrence one — and
+/// they overlapped in seven programs, disagreed about the name of an eighth, and used one name for
+/// two *different* programs twice: `GemvQ4` meant `q4_gemv_wave32` in one and `q4_gemv_f16` in the
+/// other, and `GemvQ4C2` likewise. A plan builder that wanted the other engine's better-shaped
+/// program for a layer had no way to name it.
+///
+/// **A variant is named after the program it builds**, in the emitter's own words, and
+/// `every_variant_is_named_after_its_program` is what keeps that true. It is not a style rule: it
+/// is the only naming under which one name cannot come to mean two programs again.
+///
+/// The geometry travels here with the program because it is a property of the program — how many
+/// threads its workgroup has and how much local memory it declares — and not of the caller. Three
+/// times now a caller has written its own copy of one of these numbers and the two have drifted:
+/// `TF-P02-053` in `gemm_stage`, and twice in `TF-P02-055`.
+/// **Not `#[non_exhaustive]`, deliberately.** Every match over this list in this workspace is
+/// exhaustive and carries no wildcard arm, which is what makes adding a program a decision rather
+/// than a silent default: `weight_bytes` accounted for no bytes at all under a `_ => return 0`, and
+/// the two geometry tables dispatched a program nobody had shaped under a `_ => 256`. Sealing the
+/// enum would put those wildcards back by force.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Program {
+    /// The batched root-mean-square normalization: a row a workgroup, the residual folded in.
+    RmsBatched,
+    /// The continuation's normalization, which stages a whole row for the pass behind it.
+    RmsSum,
+    /// One wave quantizes one activation row into the tile the Q8 products read.
+    Q8Quantize,
+    /// The prompt attention on the matrix unit: one wave owns a sixteen-query tile of a head.
+    AttentionFlash,
+    /// The same over a four-bit integer key cache, widened into the operand in registers.
+    AttentionFlashInt4Keys,
+    /// The same again with the value stream in eight-bit floats.
+    AttentionFlashInt4KeysFp8Values,
+    /// The dense engine's prompt attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): E4M3
+    /// keys under a power-of-two scale a position and key head, plain E4M3 values.
+    AttentionFlashFp8KeysFp8Values,
+    /// One card's share of a dense tensor-parallel group's prompt attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionFlashFp8KeysFp8Values` at 4 heads of 128 over 1 key heads.
+    AttentionFlashFp8KeysFp8ValuesH4,
+    /// One card's share of a dense tensor-parallel group's prompt attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionFlashFp8KeysFp8Values` at 8 heads of 128 over 2 key heads.
+    AttentionFlashFp8KeysFp8ValuesH8,
+    /// One card's share of a dense tensor-parallel group's prompt attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionFlashFp8KeysFp8Values` at 12 heads of 128 over 3 key heads.
+    AttentionFlashFp8KeysFp8ValuesH12,
+    /// One card's share of a dense tensor-parallel group's prompt attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionFlashFp8KeysFp8Values` at 16 heads of 128 over 4 key heads.
+    AttentionFlashFp8KeysFp8ValuesH16,
+    /// The continuation attention, as its own dispatch.
+    AttentionDecode,
+    /// The same, with the rotary and the cache append folded in: three dispatches become one.
+    AttentionDecodeFused,
+    /// The dense engine's fused decode attention over its FP8 cache (ADR-0050 amendment of 2026-11-27):
+    /// `AttentionDecodeFused`'s arguments, both streams read and appended as E4M3 codes.
+    AttentionDecodeFusedFp8,
+    /// One card's share of a dense tensor-parallel group's fused decode attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeFusedFp8` at 4 heads of 128 over 1 key heads.
+    AttentionDecodeFusedFp8H4,
+    /// One card's share of a dense tensor-parallel group's fused decode attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeFusedFp8` at 8 heads of 128 over 2 key heads.
+    AttentionDecodeFusedFp8H8,
+    /// One card's share of a dense tensor-parallel group's fused decode attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeFusedFp8` at 12 heads of 128 over 3 key heads.
+    AttentionDecodeFusedFp8H12,
+    /// One card's share of a dense tensor-parallel group's fused decode attention over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeFusedFp8` at 16 heads of 128 over 4 key heads.
+    AttentionDecodeFusedFp8H16,
+    /// **A seat's run of rows over its cache in one workgroup** (TF-P02-021): the verify pass's
+    /// attention, each row the fused program's arithmetic, each bank of the cache read once a run.
+    AttentionDecodeRows,
+    /// The same over the dense engine's FP8 cache (ADR-0050 amendment of 2026-11-27): each row the
+    /// fused FP8 program's arithmetic.
+    AttentionDecodeRowsFp8,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeRowsFp8` at 4 heads of 128 over 1 key heads.
+    AttentionDecodeRowsFp8H4,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeRowsFp8` at 8 heads of 128 over 2 key heads.
+    AttentionDecodeRowsFp8H8,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeRowsFp8` at 12 heads of 128 over 3 key heads.
+    AttentionDecodeRowsFp8H12,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows over its FP8 cache (ADR-0050 amendment of 2026-11-27): `AttentionDecodeRowsFp8` at 16 heads of 128 over 4 key heads.
+    AttentionDecodeRowsFp8H16,
+    /// **The hybrid engine's twin** (TF-P02-021): the wide attention over a seat's run of rows,
+    /// each position of the seat's cache read once a run.
+    AttentionWideRows,
+    /// The same again over a four-bit integer key cache: the same three stages folded in, the key
+    /// read and appended in nibbles under a block scale, the value left in half precision.
+    AttentionDecodeInt4Keys,
+    /// The same again with the value stream in eight-bit floats.
+    AttentionDecodeInt4KeysFp8Values,
+    /// A float activation narrowed into the half-precision tile the matrix products read.
+    PrefillHalf,
+    /// The wide Q4_K matrix product.
+    Q4GemmF16,
+    /// The wide Q6_K matrix product.
+    Q6GemmF16,
+    /// The same product over a thirty-two token tile.
+    Q4GemmF16T32,
+    /// The same product over a thirty-two token tile.
+    Q6GemmF16T32,
+    /// The sixteen-token tile, which splits its contraction across the group's waves.
+    Q4GemmF16T16,
+    /// The sixteen-token tile of the Q6_K product.
+    Q6GemmF16T16,
+    /// The rotary over a whole chunk of positions.
+    RotaryBatched,
+    /// The same rotary writing half precision.
+    RotaryHalf,
+    /// The same turn over a four-bit key row, which quantizes the block again.
+    RotaryInt4,
+    /// The write that puts a chunk's keys and values into the cache, through the block table.
+    KvAppendBatched,
+    /// The same append with the key written in four bits, into the row the resident cache holds.
+    KvAppendBatchedInt4Keys,
+    /// The same again with the value stream in eight-bit floats.
+    KvAppendBatchedInt4KeysFp8Values,
+    /// The gated activation written straight into the Q8 tile.
+    GatedSiluQ8,
+    /// An elementwise sum, which is how the dense path carries a residual.
+    F32Add,
+    /// The embedding lookup.
+    EmbedGather,
+    /// The peak of a distribution, folded across the waves of its workgroup.
+    F32Argmax,
+    /// The Q4_K matrix-vector product a continuation runs, a wave to a row.
+    Q4GemvWave32,
+    /// The Q6_K matrix-vector product.
+    Q6Gemv,
+    /// The gated activation written into the half-precision tile.
+    SiluHalf,
+    /// A head's norm and rotary in one pass, one wave a head row (TF-P02-079).
+    HeadNormRotary,
+    /// [`Self::HeadNormRotary`] with each row's position from a table (TF-P02-104 S4).
+    HeadNormRotaryRows,
+    /// The rotary over adjacent pairs at per-pair frequencies from a table (TF-P02-079, Nemotron).
+    RotaryPairsTable,
+    /// The column-wise mean of a run of rows (TF-P02-079, ABI 19's mean pooling).
+    RowMean,
+    /// The batched cache append over a row of 512 elements (TF-P02-079, Nemotron).
+    KvAppendBatched512,
+    /// The batched cache append over a row of 256 elements: one card's key head of a
+    /// tensor-parallel group (ADR-0049 S24-7).
+    KvAppendBatched256,
+    /// Bidirectional prompt attention at 32 heads of 64 over 8 (TF-P02-079, Nemotron).
+    AttentionFlashH64x32Bidirectional,
+    /// The DFlash drafter's block attention: 32 heads of 128 over 8, no causal mask, radius 2047
+    /// (TF-P02-021).
+    AttentionFlashDflash,
+    /// The DFlash drafter's two-tap convolution with per-token deltas (TF-P02-021).
+    DflashConv,
+    /// **The DSpine drafter's block attention** (TF-P02-104 S3): `AttentionFlashDflash`'s geometry and
+    /// arguments, causal, a key at most 8,191 positions behind its query, the walk cut into
+    /// sixteen splits ([`crate::kernels::dflash::DSPINE_KEY_SPLITS`]).
+    AttentionFlashDspine,
+    /// [`Self::AttentionFlashDspine`] over every seat of a draft, a record a seat (TF-P02-104 S4).
+    AttentionFlashDspineSeats,
+    /// [`Self::AttentionFlashDspineSeats`] over one rank's sixteen heads of the drafter split over a
+    /// tensor pair (TF-P02-104 S4).
+    AttentionFlashDspineSeatsH16,
+    /// The same over one rank's eight heads of a group of four.
+    AttentionFlashDspineSeatsH8,
+    /// **The DSpine code bridge's normalization** (TF-P02-104 S3): one row a workgroup, `out = x *
+    /// scale / (norm + eps)` with `norm = sqrt(max(sum x^2 * inverse, FLT_MIN))` kept a row.
+    DspineRowScale,
+    /// **The DSpine code bridge's message** (TF-P02-104 S3): `sigmoid((q + s_prev) + b) * v_prev` from
+    /// a block's packed rows, zero on its first row.
+    DspineMessage,
+    /// **The DSpine code bridge's write** (TF-P02-104 S3): `u = fma(rms, delta, u)` in place, a
+    /// block's first row left alone.
+    DspineFinish,
+    /// **The DSpine split drafter's exchange sum** (TF-P02-104 S4): the partials of a tensor group's
+    /// ranks summed in rank order from rank zero's value, BF16 slots widened or `f32` slots as read.
+    DspineRankSum,
+    /// Each row's sixteen chosen candidates as the head's rows (TF-P02-104 S4).
+    DspineResolve,
+    /// The sixteen largest logits of each row, for the DFlash 2 candidate selector (TF-P02-095).
+    F32Top16,
+    /// A flat copy, which reduces nothing and shares nothing.
+    CopyFlat,
+    /// The Q4_K matrix-vector product over two activation columns: one pass over the weights, two tokens answered.
+    Q4GemvC2,
+    /// A row normalization, one workgroup to a row.
+    RmsRow,
+    /// **Several narrow rows a workgroup** (TF-P02-095 S18): `RmsRow`'s arithmetic over rows of
+    /// 128 or 256, eight or four to a workgroup, for a prompt's per-head norms.
+    RmsRows,
+    /// The same with four passes over the row in flight, which is the shape a continuation runs.
+    RmsRowWide,
+    /// The length normalization the recurrence carries.
+    L2Row,
+    /// The elementwise operations of the recurrence: gates, decay, sums.
+    Elementwise,
+    /// The rotary over the leading elements of a head, the rest carried through unturned.
+    RotaryPartial,
+    /// **The same rotary with each pair turned at its section's position id** (IMROPE, ADR-0065
+    /// slice S4a-2): a per-row table of three ids `t`, `row`, `column`, so the rows of an image run
+    /// turn as the Qwen 3.8 language model turns them; a row of three equal ids is `RotaryPartial`'s
+    /// row bit for bit.
+    RotaryImrope,
+    /// The causal convolution in front of the recurrence.
+    ConvCausal,
+    /// One step of the gated delta rule.
+    DeltaRule,
+    /// The same rule over a recurrent state kept in half precision.
+    DeltaRuleF16,
+    /// The same rule over a group of tokens, which is what a prompt uses.
+    DeltaChunked,
+    /// The lossy W4A8 mode's gated delta rule of a prompt on the matrix unit (TF-P02-095 S17,
+    /// default off).
+    DeltaWmma,
+    /// The attention of a model whose head is twice the width the narrow programs are built for.
+    AttentionWide,
+    /// The same wide-head scan over a four-bit key cache and eight-bit float values.
+    AttentionWideInt4KeysFp8Values,
+    /// The same, one workgroup to a tile of consecutive prompt tokens rather than to a token.
+    AttentionWideTiled,
+    /// The wide prompt attention on the matrix unit.
+    AttentionFlashWide,
+    /// The same wide-head prompt attention over a four-bit key cache and eight-bit float values.
+    AttentionFlashWideInt4KeysFp8Values,
+    /// The wide Q8_0 matrix product.
+    Q8GemmF16,
+    /// The Q4_K product over a single token tile.
+    Q4GemmF16T1,
+    Q4GemmF16T1c,
+    /// The Q6_K product over a single token tile.
+    Q6GemmF16T1,
+    Q6GemmF16T1c,
+    /// The Q8_0 product over a single token tile.
+    Q8GemmF16T1,
+    /// The Q8_0 product over one tile of sixteen tokens, which is what a small batch takes.
+    Q8GemmF16T16,
+    /// The Q8_0 product over two tiles of sixteen tokens.
+    Q8GemmF16T32,
+    /// The same narrowing as `PrefillHalf`, for a single token held once.
+    HalfFlat,
+    /// The gated activation for a single token.
+    SiluHalfFlat,
+    /// **The gated activation for a single token with the MXFP4 activation quantization folded in**
+    /// (TF-P02-104): every half `SiluHalfFlat` then `MxQuantizeHalf` leave, one dispatch, the block of
+    /// thirty-two held by four lanes.
+    SiluHalfFlatMx,
+    /// **Flat rows converted to half precision with the MXFP4 activation quantization folded in**
+    /// (TF-P02-104, the flat rows of a batched step): every half `HalfFlat` then `MxQuantizeHalf`
+    /// leave, one dispatch, the block of thirty-two held by four lanes.
+    HalfFlatMx,
+    /// **A gated attention head's norm, partial rotary and, for a key head, FP8 E4M3 append in one
+    /// pass a head row** (TF-P02-104, dispatch lever D): every value the norm, the rotary and the
+    /// append write in turn.
+    HeadNormRotaryFp8,
+    /// **The attention output gate with the MXFP4 activation quantization of its half form folded
+    /// in** (TF-P02-104, dispatch lever E): the elementwise pass's arguments for the sigmoid gate,
+    /// the half form stored into this card's and, at `0x50`, the other card's gather — one token's
+    /// flat row, or, named at `0x58`, a batched step's tile.
+    SigmoidGateHalfMx,
+    /// The Q8_0 matrix-vector product, with a folded normalization staged for the loop.
+    Q8GemvF16,
+    /// The Q4_K matrix-vector product in the wide model's shape.
+    Q4GemvF16,
+    /// The same over two activation columns, with no normalization epilogue.
+    Q4GemvF16C2,
+    /// The nucleus sampler, one program dispatched once per pass over the row.
+    NucleusSampling,
+    /// The wide NVFP4 matrix product, sixty-four tokens a tile.
+    Nvfp4GemmF16,
+    /// The NVFP4 product over a single token.
+    Nvfp4GemmF16T1,
+    /// The NVFP4 product over one tile of sixteen tokens.
+    Nvfp4GemmF16T16,
+    /// The NVFP4 product over two tiles of sixteen tokens.
+    Nvfp4GemmF16T32,
+    /// The wide MXFP4 matrix product, sixty-four tokens a tile (TF-P02-095).
+    Mxfp4GemmF16,
+    /// The MXFP4 product over 48 tokens a workgroup of 128 rows: the wide product at three token tiles (TF-P02-101).
+    Mxfp4GemmF16T48,
+    /// The MXFP4 product over a single token.
+    Mxfp4GemmF16T1,
+    /// The MXFP4 product over one tile of sixteen tokens.
+    Mxfp4GemmF16T16,
+    /// The verify pass's gate and up products with the gated activation and its quantization as
+    /// the epilogue (TF-P02-095 S18).
+    Mxfp4GemmF16T16Glu,
+    /// The 33-to-64-token gate and up products, each weight streamed once, with the gated
+    /// activation and its quantization as the epilogue (TF-P02-131).
+    Mxfp4GemmF16T64Glu,
+    /// The exact BF16 rerank of an approximate head's candidates (TF-P02-095 S19, the lossy decode mode).
+    Bf16Rerank,
+    /// **The rerank over a resident `Q6_K` head** (TF-P02-104): each candidate's `Q6_K` row decoded as
+    /// `dequantize_row_q6_K` does, dotted with the half-precision tile in the BF16 rerank's order (a
+    /// DSpine drafter's base logits over a quantized target head).
+    Q6Rerank,
+    /// **A verify pass's or decode batch's MXFP4 product of 17 to 32 tokens, 32 rows by 32 tokens a
+    /// workgroup**, each weight read and unpacked once for both token tiles (TF-P02-131).
+    Mxfp4GemmF16T32,
+    /// The prompt pass's MXFP4 product, 256 tokens a workgroup with its unpack shared through
+    /// the group segment (TF-P02-095 S11).
+    Mxfp4GemmF16T256,
+    /// **A verify pass's or decode batch's MXFP4 product of 33 to 64 tokens, 32 rows by 64 tokens a
+    /// workgroup**, sixteen rows by all 64 tokens a wave, each weight read and unpacked once for
+    /// every token and its loads kept ahead of what it computes (TF-P02-131; the shared-unpack
+    /// form of TF-P02-101 it replaces kept nothing in flight).
+    Mxfp4GemmF16T64,
+    /// The prompt's gate and up products with the gated activation and its quantization as the
+    /// epilogue (TF-P02-095 S16).
+    Mxfp4GemmF16T256Glu,
+    /// The dynamic MXFP4 quantize-dequantize of half-precision activations in place (TF-P02-095).
+    MxQuantizeHalf,
+    /// **The per-token E4M3 quantize-dequantize of half-precision activations in place**
+    /// (TF-P02-104, the `decode-activation` FP8 option): `MxQuantizeHalf`'s arguments and layouts,
+    /// one workgroup a token, the FP8 prompt mode's scale `max |x| / 448`.
+    Fp8QuantizeHalf,
+    /// **The single-token gated activation with the per-token E4M3 quantize-dequantize folded in**
+    /// (TF-P02-104, the `decode-activation` FP8 option, S2-2): `SiluHalfFlat` then `Fp8QuantizeHalf`,
+    /// one dispatch, the workgroup that closes the row rounding it.
+    SiluHalfFlatFp8,
+    /// The wide BF16 matrix product, sixty-four tokens a tile: the BF16 head (TF-P02-095).
+    Bf16GemmF16,
+    /// The BF16 product over a single token.
+    Bf16GemmF16T1,
+    /// The BF16 product over one tile of sixteen tokens.
+    Bf16GemmF16T16,
+    /// The BF16 product over two tiles of sixteen tokens.
+    Bf16GemmF16T32,
+    /// The embedding lookup over a resident BF16 table (TF-P02-095).
+    EmbedGatherBf16,
+    /// The FP8 path cost probe of the S4 decision, not a product (TF-P02-095).
+    Mxfp4Fp8CostProbe,
+    /// The embedding lookup over a resident Q8_0 table.
+    EmbedGatherQ8,
+    /// The `Q5_K` products, at the `Q4_K` shapes (TF-P02-079): the wide tile of sixty-four tokens
+    /// over one row tile, thirty-two, sixteen and the single token.
+    Q5GemmF16,
+    Q5GemmF16T32,
+    Q5GemmF16T16,
+    Q5GemmF16T1,
+    /// **Dense `qwen3`'s prompt attention** (TF-P02-079): `AttentionFlashWide`'s body at sixteen
+    /// heads of one hundred and twenty-eight over eight key heads, over the same block-tabled
+    /// cache and with the same arguments.
+    AttentionFlashH128,
+    /// **Qwen3-Reranker 4B's prompt attention** (TF-P02-079 slice 4): the same body at thirty-two
+    /// heads of one hundred and twenty-eight over eight key heads, four to a key head.
+    AttentionFlashH128x32,
+    /// **One card's half of a tensor-parallel pair's prompt attention** (TF-P02-095 S13):
+    /// `AttentionFlashWide`'s body at twelve heads of 256 over two key heads.
+    AttentionFlashWideH12,
+    /// **One card's key head of a tensor-parallel group's prompt attention** (ADR-0049 S24-7):
+    /// `AttentionFlashWide`'s body at six heads of 256 over one key head.
+    AttentionFlashWideH6,
+    /// **Qwen3.5 0.8B: 8 heads over 2 key heads, prompt attention**: `AttentionFlashWide`'s body at four query heads to a key
+    /// head of 256 (TF-P02-104).
+    AttentionFlashWideQ8,
+    /// **Qwen3.5 4B: 16 heads over 4 key heads, prompt attention**: `AttentionFlashWide`'s body at four query heads to a key
+    /// head of 256 (TF-P02-104).
+    AttentionFlashWideQ16,
+    /// **One sequence slice of a tensor-parallel grid's decode and verify attention** (ADR-0049
+    /// S24-8): `AttentionWide`'s scan and fold over the slice's compacted cache, a partial softmax
+    /// record of every row and head in place of the attended row.
+    AttentionWideGrid,
+    /// **One sequence slice of a tensor-parallel grid's prompt attention over every key head**
+    /// (ADR-0049 S24-8): `AttentionFlashWide`'s tiles over the slice's compacted cache, records of the
+    /// partial softmax.
+    AttentionFlashWideGrid,
+    /// **The same over a key-head group of two key heads** (ADR-0049 S24-8): twelve heads of 256.
+    AttentionFlashWideGridH12,
+    /// **The same over a key-head group of one key head** (ADR-0049 S24-8): six heads of 256.
+    AttentionFlashWideGridH6,
+    /// **The merge of a tensor-parallel grid's sequence slices** (ADR-0049 S24-8): a head's partial
+    /// softmax records of every slice folded in slice order into the attended row.
+    AttentionGridMerge,
+    /// **Up to seven flat copies in one dispatch** (ADR-0049 S24-9): a tensor group's two-shot
+    /// slices to every peer, each range copied with [`Self::CopyFlat`]'s body.
+    CopyList,
+    /// One card's share of a dense tensor-parallel group's prompt attention (ADR-0049 S24-7b): `AttentionFlash`'s body at 4 heads of 128 over 1 key heads.
+    AttentionFlashH4,
+    /// One card's share of a dense tensor-parallel group's prompt attention (ADR-0049 S24-7b): `AttentionFlash`'s body at 8 heads of 128 over 2 key heads.
+    AttentionFlashH8,
+    /// One card's share of a dense tensor-parallel group's prompt attention (ADR-0049 S24-7b): `AttentionFlash`'s body at 12 heads of 128 over 3 key heads.
+    AttentionFlashH12,
+    /// One card's share of a dense tensor-parallel group's prompt attention (ADR-0049 S24-7b): `AttentionFlash`'s body at 16 heads of 128 over 4 key heads.
+    AttentionFlashH16,
+    /// One card's share of a dense tensor-parallel group's fused decode attention (ADR-0049 S24-7b): `AttentionDecodeFused` at 4 heads of 128 over 1 key heads.
+    AttentionDecodeFusedH4,
+    /// One card's share of a dense tensor-parallel group's fused decode attention (ADR-0049 S24-7b): `AttentionDecodeFused` at 8 heads of 128 over 2 key heads.
+    AttentionDecodeFusedH8,
+    /// One card's share of a dense tensor-parallel group's fused decode attention (ADR-0049 S24-7b): `AttentionDecodeFused` at 12 heads of 128 over 3 key heads.
+    AttentionDecodeFusedH12,
+    /// One card's share of a dense tensor-parallel group's fused decode attention (ADR-0049 S24-7b): `AttentionDecodeFused` at 16 heads of 128 over 4 key heads.
+    AttentionDecodeFusedH16,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows (ADR-0049 S24-7b): `AttentionDecodeRows` at 4 heads of 128 over 1 key heads.
+    AttentionDecodeRowsH4,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows (ADR-0049 S24-7b): `AttentionDecodeRows` at 8 heads of 128 over 2 key heads.
+    AttentionDecodeRowsH8,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows (ADR-0049 S24-7b): `AttentionDecodeRows` at 12 heads of 128 over 3 key heads.
+    AttentionDecodeRowsH12,
+    /// One card's share of a dense tensor-parallel group's verify-pass attention over runs of rows (ADR-0049 S24-7b): `AttentionDecodeRows` at 16 heads of 128 over 4 key heads.
+    AttentionDecodeRowsH16,
+    /// The batched cache append over a row of 128 elements: one card's key head of a dense tensor-parallel group (ADR-0049 S24-7b).
+    KvAppendBatched128,
+    /// The batched cache append over a row of 384 elements: one card's three key heads of a dense tensor-parallel group (ADR-0049 S24-7b).
+    KvAppendBatched384,
+    /// The batched rotary over tokens of any number of heads of 128, the token found by a division (ADR-0049 S24-7b: three key heads of a dense tensor-parallel group's card).
+    RotaryBatchedHeads,
+    /// **The lossy W4A8 mode's prompt attention on the eight-bit matrix instruction** (TF-P02-095
+    /// S18, default off): `AttentionFlashWide`'s grouped shape and arguments, the query and each
+    /// staged key and value tile narrowed to E4M3.
+    AttentionFlashFp8,
+    /// The same at one card's twelve heads over two key heads on a tensor-parallel pair.
+    AttentionFlashFp8H12,
+    /// The same at one card's six heads over one key head on a tensor-parallel group (S24-7).
+    AttentionFlashFp8H6,
+    /// **The default FP8 mode's prompt attention over the FP8 cache** (TF-P02-095 S23):
+    /// `AttentionFlashFp8`'s grouped shape and arguments, the staged tile copied from the cache's
+    /// E4M3 codes and each position's key and value scales applied in single precision.
+    AttentionFlashFp8Cache,
+    /// The same at one card's twelve heads over two key heads on a tensor-parallel pair.
+    AttentionFlashFp8CacheH12,
+    /// The same at one card's six heads over one key head on a tensor-parallel group (S24-7).
+    AttentionFlashFp8CacheH6,
+    /// The first half of the lossy W4A8 prototype's activation quantization: each token's largest magnitude over a part of its tiles (TF-P02-095 S14, default off).
+    MxActivationFp8Maximum,
+    /// The lossy W4A8 prototype's activation quantization to E4M3 under a token's scale (TF-P02-095 S14, default off).
+    MxActivationFp8,
+    /// The lossy W4A8 prototype's hidden-state normalization straight into the product's E4M3
+    /// operand (TF-P02-095 S17, default off).
+    RmsFp8,
+    /// The lossy W4A8 prototype's E4M3 quantization of the gated activation (TF-P02-095 S17,
+    /// default off).
+    HalfFp8,
+    /// The lossy W4A8 prompt product prototype: MXFP4 weights by E4M3 activations on the eight-bit matrix instruction (TF-P02-095 S14, default off).
+    Mxfp4W4a8T256,
+    /// **A W4A8 decode and verify product prototype** (TF-P02-104 S2-3, default off): the prompt W4A8
+    /// product's arithmetic and bits at thirty-two rows by sixteen tokens.
+    Mxfp4W4a8R32T16,
+    /// **A W4A8 decode and verify product prototype** (TF-P02-104 S2-3, default off): the prompt W4A8
+    /// product's arithmetic and bits at sixty-four rows by sixteen tokens.
+    Mxfp4W4a8R64T16,
+    /// **A W4A8 decode and verify product prototype** (TF-P02-104 S2-3, default off): the prompt W4A8
+    /// product's arithmetic and bits at sixty-four rows by sixty-four tokens.
+    Mxfp4W4a8R64T64,
+    /// **The FP8 W8A8 product's per-token activation quantizer** (TF-P02-139): each token's scale
+    /// `max(max |x| / 448, 1 / (448 · 512))` and its E4M3 codes `x / s`, into the eight-bit tile.
+    Fp8ChannelActivation,
+    /// **The first half of a tensor group's FP8 activation quantization** (TF-P02-139): each token's
+    /// maximum over this card's share of its row, into this card's and the peer's buffer.
+    Fp8ChannelMaximum,
+    /// **The FP8 W8A8 prompt product of a release's FP8 matrices as released** (TF-P02-139, resident
+    /// code 199): 128 rows by 256 tokens on the eight-bit matrix instruction.
+    Fp8ChannelT256,
+    /// **The FP8 W8A8 decode and verify product** (TF-P02-139): the prompt product's arithmetic and bits
+    /// at thirty-two rows by sixteen tokens.
+    Fp8ChannelR32T16,
+    /// **The FP8 W8A8 decode and verify product** (TF-P02-139): the prompt product's arithmetic and bits
+    /// at sixty-four rows by sixteen tokens.
+    Fp8ChannelR64T16,
+    /// **The FP8 W8A8 verify and short-prompt product** (TF-P02-139): the prompt product's arithmetic and
+    /// bits at sixty-four rows by sixty-four tokens.
+    Fp8ChannelR64T64,
+    /// **The prompt pass's NVFP4 product, 32 rows by 256 tokens a workgroup**, each group's weights
+    /// unpacked once and shared through the group segment (TF-P02-139): the MXFP4 prompt product's
+    /// shape over NVFP4's step, the sixty-four-token product's bits.
+    Nvfp4GemmF16T256,
+    /// The fold of the FP8 cache prototype's attention slices (TF-P02-095 S14, default off).
+    AttentionFp8Fold,
+    /// The FP8 cache prototype's attention of a verify run's query tiles, three waves a workgroup
+    /// over one shared half-precision image of each key tile (TF-P02-104, lever B).
+    AttentionFp8Shared3,
+    /// The same, four waves a workgroup.
+    AttentionFp8Shared4,
+    /// The same, five waves a workgroup.
+    AttentionFp8Shared5,
+    /// The same, six waves a workgroup: a verify run of fourteen to sixteen rows in one workgroup.
+    AttentionFp8Shared6,
+    /// The lossy FP8 cache prototype's attention for prompts, verify runs and steps (TF-P02-095 S14, default off).
+    AttentionFp8,
+    /// The batched append of the dense engine's FP8 cache over heads of 128 (ADR-0050 amendment of 2026-11-27, lossy, the operator's word only).
+    KvAppendFp8H128,
+    /// One card's share of a dense tensor-parallel group's batched append of its FP8 cache (ADR-0050 amendment of 2026-11-27): `KvAppendFp8H128` at 4 heads of 128 over 1 key heads.
+    KvAppendFp8H128Keys1,
+    /// One card's share of a dense tensor-parallel group's batched append of its FP8 cache (ADR-0050 amendment of 2026-11-27): `KvAppendFp8H128` at 8 heads of 128 over 2 key heads.
+    KvAppendFp8H128Keys2,
+    /// One card's share of a dense tensor-parallel group's batched append of its FP8 cache (ADR-0050 amendment of 2026-11-27): `KvAppendFp8H128` at 12 heads of 128 over 3 key heads.
+    KvAppendFp8H128Keys3,
+    /// One card's share of a dense tensor-parallel group's batched append of its FP8 cache (ADR-0050 amendment of 2026-11-27): `KvAppendFp8H128` at 16 heads of 128 over 4 key heads.
+    KvAppendFp8H128Keys4,
+    /// The lossy FP8 cache prototype's append over a cache row of 1024 (TF-P02-095 S14, default off).
+    KvAppendFp8R1024,
+    /// The lossy FP8 cache prototype's append over a cache row of 512 (TF-P02-095 S14, default off).
+    KvAppendFp8R512,
+    /// The FP8 cache's append over a cache row of 256: one card's key head of a tensor-parallel
+    /// group (ADR-0049 S24-7).
+    KvAppendFp8R256,
+    /// **The embedding lookup over an interleaved resident `Q4_K` table** (ADR-0016 code 7, group
+    /// shift 5): the stock Qwen 3.8 27B `Q4_K_M` file's embedding under `qwen35-hybrid`, whose
+    /// steps `EmbedGather` (row-major code 3) cannot address.
+    EmbedGatherQ4,
+    /// The embedding lookup over a resident `Q5_K` table (TF-P02-089): the `unsloth`
+    /// `UD-Q5_K_XL` EmbeddingGemma file's embedding, interleaved like every other plane of the
+    /// mixed engine.
+    EmbedGatherQ5,
+    /// The embedding lookup over a resident `Q6_K` table (TF-P02-079): dense `qwen3`'s tied
+    /// embedding, interleaved like every other plane of the mixed engine.
+    EmbedGatherQ6,
+    /// **The MLX affine products** (TF-P02-079, ADR-0016 amendment of 2026-10-07): at each width,
+    /// the wide tile of 128 tokens, thirty-two, sixteen and the single token, the group an
+    /// argument. Compared on the card by `examples/mlx-affine-ops.rs`; no plan dispatches them yet.
+    MlxAffineQ2GemmF16,
+    MlxAffineQ2GemmF16T32,
+    MlxAffineQ2GemmF16T16,
+    MlxAffineQ2GemmF16T1,
+    MlxAffineQ3GemmF16,
+    MlxAffineQ3GemmF16T32,
+    MlxAffineQ3GemmF16T16,
+    MlxAffineQ3GemmF16T1,
+    MlxAffineQ4GemmF16,
+    MlxAffineQ4GemmF16T32,
+    MlxAffineQ4GemmF16T16,
+    MlxAffineQ4GemmF16T1,
+    MlxAffineQ5GemmF16,
+    MlxAffineQ5GemmF16T32,
+    MlxAffineQ5GemmF16T16,
+    MlxAffineQ5GemmF16T1,
+    MlxAffineQ6GemmF16,
+    MlxAffineQ6GemmF16T32,
+    MlxAffineQ6GemmF16T16,
+    MlxAffineQ6GemmF16T1,
+    MlxAffineQ8GemmF16,
+    MlxAffineQ8GemmF16T32,
+    MlxAffineQ8GemmF16T16,
+    MlxAffineQ8GemmF16T1,
+    /// The embedding gather over an MLX affine resident table, every width and group.
+    MlxAffineGather,
+    AttentionFlashGemmaSliding,
+    AttentionFlashGemmaFull,
+    GeluTanhHalf,
+    /// **The diagnostic real-time stamp** (TF-P02-095 S16, `--diagnostics gpu-stamps`): one wave stores the
+    /// device clock into a slot, so a pass is timed on the device between its dispatches.
+    Stamp,
+    /// **A prompt tile's half-precision conversion with the MXFP4 activation quantization folded
+    /// in** (TF-P02-095 S16): `PrefillHalf`'s arguments; every half is the one `PrefillHalf` and
+    /// then `MxQuantizeHalf` leave, in one pass over the rows instead of two over the tile.
+    PrefillHalfMx,
+    /// **The gated activation into a prompt's tile with the MXFP4 activation quantization folded
+    /// in** (TF-P02-095 S16): `SiluHalf`'s arguments; every half is the one `SiluHalf` and then
+    /// `MxQuantizeHalf` leave.
+    SiluHalfMx,
+    /// **The greedy pick** (ADR-0063, ABI 32 group 33): `F32Argmax`'s scan and selection word, and
+    /// a sixteen-byte record of the row's pick — the token, the count above negative infinity and
+    /// the value — at its fourth argument, so the host reads the record instead of the row.
+    F32ArgmaxPick,
+    /// **The sampled pick** (ABI 45 group 42): `SampledPickRepr::of_row` of a row on the card, one
+    /// workgroup a row; the token into the stream's selection word and a sixteen-byte
+    /// `SampledPickRepr` record beside it, so the host reads sixteen bytes instead of the row.
+    F32SampledPick,
+    /// **The speculative pick** (ABI 46 group 42): `SpeculativePickRepr::of_row` of a row judging
+    /// one drafted token on the card, one workgroup a row; the answered token into the stream's
+    /// selection word and a sixteen-byte `SpeculativePickRepr` record beside it.
+    F32SpeculativePick,
+    /// **A chained greedy step's prologue** (ABI 44 group 41): each row's token id from the previous
+    /// pass's pick word of its seat (a pick outside the vocabulary feeds token zero), and the pass's
+    /// own selection page armed on the card. It writes no operand any arithmetic reads differently.
+    ChainIds,
+    /// **The routed engine's prompt attention** (OLMoE, ADR-0066 amendment of 2026-11-05):
+    /// `AttentionFlashH128`'s body at sixteen heads of one hundred and twenty-eight over sixteen key
+    /// heads, one query head a key head, a query and a cache row of 2,048; its arguments.
+    AttentionFlashMha128,
+    /// **The batched cache append over a row of 2,048 elements** (the routed engine): sixteen key
+    /// heads of 128. `KvAppendBatched`'s arguments.
+    KvAppendBatched2048,
+    /// **The routed engine's decode attention** (OLMoE, ADR-0066 amendment of 2026-11-05):
+    /// `AttentionDecodeFusedH16`'s transformation at sixteen heads over sixteen key heads of 128, one
+    /// query head a key head, a cache row of 2,048, with no rotary and no append folded in (the query
+    /// arrives normed and rotated, the cache already holds the step's row); its arguments.
+    AttentionDecodeMha128,
+    /// **The routed engine's verify-pass attention over runs of rows**: `AttentionDecodeRowsH16` at
+    /// the same geometry with no rotary; every row answers what `AttentionDecodeMha128` answers.
+    AttentionDecodeRowsMha128,
+    /// **The routed feed-forward's router** (OLMoE, ADR-0066): one workgroup a row, the sixty-four
+    /// logits as ADR-0066's product, the top eight by the selection order (NaN below every number,
+    /// equal values by ascending index) in ascending expert index, and their weights
+    /// `f32(f32(e / Z) * scale)`; bit for bit `tenta_reference::olmoe::route`.
+    MoeRoute,
+    /// **The counting sort of a pass's pairs by expert**: one workgroup, the tile table, every
+    /// expert-sorted row's pair and every pair's sorted row, a function of the routes alone.
+    MoeGroup,
+    /// **`PrefillHalf` over the rows a pass's expert tiles name**, a padding slot a zero row.
+    MoeGatherHalf,
+    /// **The routed experts' `Q4_K` product**: `Q4GemmF16T16`'s program over one expert-sorted tile,
+    /// each tile reading its own expert's plane; a row answers what `Q4GemmF16T16` answers for it.
+    Q4GemmF16Experts,
+    /// **The routed experts' `Q6_K` product**: the same over `Q6GemmF16T16`.
+    Q6GemmF16Experts,
+    /// **The routed feed-forward's combine**: a row's eight expert outputs weighted and summed from
+    /// `+0` in ascending expert order, then added into its residual.
+    MoeCombine,
+}
+
+impl Program {
+    /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
+    pub const COUNT: usize = 243;
+
+    /// Every program, in the order their code objects sit in the shared buffer.
+    ///
+    /// The order is the declaration order and [`Self::index`] is the position in it, so a
+    /// program added anywhere but the end moves the descriptors of the ones after it — which is
+    /// safe, because nothing outside this file writes an index down.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::RmsBatched,
+        Self::RmsSum,
+        Self::Q8Quantize,
+        Self::AttentionFlash,
+        Self::AttentionFlashInt4Keys,
+        Self::AttentionFlashInt4KeysFp8Values,
+        Self::AttentionFlashFp8KeysFp8Values,
+        Self::AttentionFlashFp8KeysFp8ValuesH4,
+        Self::AttentionFlashFp8KeysFp8ValuesH8,
+        Self::AttentionFlashFp8KeysFp8ValuesH12,
+        Self::AttentionFlashFp8KeysFp8ValuesH16,
+        Self::AttentionDecode,
+        Self::AttentionDecodeFused,
+        Self::AttentionDecodeFusedFp8,
+        Self::AttentionDecodeFusedFp8H4,
+        Self::AttentionDecodeFusedFp8H8,
+        Self::AttentionDecodeFusedFp8H12,
+        Self::AttentionDecodeFusedFp8H16,
+        Self::AttentionDecodeRows,
+        Self::AttentionDecodeRowsFp8,
+        Self::AttentionDecodeRowsFp8H4,
+        Self::AttentionDecodeRowsFp8H8,
+        Self::AttentionDecodeRowsFp8H12,
+        Self::AttentionDecodeRowsFp8H16,
+        Self::AttentionWideRows,
+        Self::AttentionDecodeInt4Keys,
+        Self::AttentionDecodeInt4KeysFp8Values,
+        Self::PrefillHalf,
+        Self::Q4GemmF16,
+        Self::Q6GemmF16,
+        Self::Q4GemmF16T32,
+        Self::Q6GemmF16T32,
+        Self::Q4GemmF16T16,
+        Self::Q6GemmF16T16,
+        Self::RotaryBatched,
+        Self::RotaryHalf,
+        Self::RotaryInt4,
+        Self::KvAppendBatched,
+        Self::KvAppendBatchedInt4Keys,
+        Self::KvAppendBatchedInt4KeysFp8Values,
+        Self::GatedSiluQ8,
+        Self::F32Add,
+        Self::EmbedGather,
+        Self::F32Argmax,
+        Self::Q4GemvWave32,
+        Self::Q6Gemv,
+        Self::SiluHalf,
+        Self::HeadNormRotary,
+        Self::HeadNormRotaryRows,
+        Self::RotaryPairsTable,
+        Self::RowMean,
+        Self::KvAppendBatched512,
+        Self::KvAppendBatched256,
+        Self::AttentionFlashH64x32Bidirectional,
+        Self::AttentionFlashDflash,
+        Self::DflashConv,
+        Self::AttentionFlashDspine,
+        Self::AttentionFlashDspineSeats,
+        Self::AttentionFlashDspineSeatsH16,
+        Self::AttentionFlashDspineSeatsH8,
+        Self::DspineRowScale,
+        Self::DspineMessage,
+        Self::DspineFinish,
+        Self::DspineRankSum,
+        Self::DspineResolve,
+        Self::F32Top16,
+        Self::CopyFlat,
+        Self::Q4GemvC2,
+        Self::RmsRow,
+        Self::RmsRows,
+        Self::RmsRowWide,
+        Self::L2Row,
+        Self::Elementwise,
+        Self::RotaryPartial,
+        Self::RotaryImrope,
+        Self::ConvCausal,
+        Self::DeltaRule,
+        Self::DeltaRuleF16,
+        Self::DeltaChunked,
+        Self::DeltaWmma,
+        Self::AttentionWide,
+        Self::AttentionWideInt4KeysFp8Values,
+        Self::AttentionWideTiled,
+        Self::AttentionFlashWide,
+        Self::AttentionFlashWideInt4KeysFp8Values,
+        Self::Q8GemmF16,
+        Self::Q4GemmF16T1,
+        Self::Q4GemmF16T1c,
+        Self::Q6GemmF16T1,
+        Self::Q6GemmF16T1c,
+        Self::Q8GemmF16T1,
+        Self::Q8GemmF16T16,
+        Self::Q8GemmF16T32,
+        Self::HalfFlat,
+        Self::SiluHalfFlat,
+        Self::SiluHalfFlatMx,
+        Self::HalfFlatMx,
+        Self::HeadNormRotaryFp8,
+        Self::SigmoidGateHalfMx,
+        Self::Q8GemvF16,
+        Self::Q4GemvF16,
+        Self::Q4GemvF16C2,
+        Self::NucleusSampling,
+        Self::Nvfp4GemmF16,
+        Self::Nvfp4GemmF16T1,
+        Self::Nvfp4GemmF16T16,
+        Self::Nvfp4GemmF16T32,
+        Self::Mxfp4GemmF16,
+        Self::Mxfp4GemmF16T48,
+        Self::Mxfp4GemmF16T1,
+        Self::Mxfp4GemmF16T16,
+        Self::Mxfp4GemmF16T16Glu,
+        Self::Mxfp4GemmF16T64Glu,
+        Self::Bf16Rerank,
+        Self::Q6Rerank,
+        Self::Mxfp4GemmF16T32,
+        Self::Mxfp4GemmF16T256,
+        Self::Mxfp4GemmF16T64,
+        Self::Mxfp4GemmF16T256Glu,
+        Self::MxQuantizeHalf,
+        Self::Fp8QuantizeHalf,
+        Self::SiluHalfFlatFp8,
+        Self::Bf16GemmF16,
+        Self::Bf16GemmF16T1,
+        Self::Bf16GemmF16T16,
+        Self::Bf16GemmF16T32,
+        Self::EmbedGatherBf16,
+        Self::Mxfp4Fp8CostProbe,
+        Self::EmbedGatherQ8,
+        Self::Q5GemmF16,
+        Self::Q5GemmF16T32,
+        Self::Q5GemmF16T16,
+        Self::Q5GemmF16T1,
+        Self::AttentionFlashH128,
+        Self::AttentionFlashH128x32,
+        Self::AttentionFlashWideH12,
+        Self::AttentionFlashWideH6,
+        Self::AttentionFlashWideQ8,
+        Self::AttentionFlashWideQ16,
+        Self::AttentionFlashH4,
+        Self::AttentionFlashH8,
+        Self::AttentionFlashH12,
+        Self::AttentionFlashH16,
+        Self::AttentionDecodeFusedH4,
+        Self::AttentionDecodeFusedH8,
+        Self::AttentionDecodeFusedH12,
+        Self::AttentionDecodeFusedH16,
+        Self::AttentionDecodeRowsH4,
+        Self::AttentionDecodeRowsH8,
+        Self::AttentionDecodeRowsH12,
+        Self::AttentionDecodeRowsH16,
+        Self::KvAppendBatched128,
+        Self::KvAppendBatched384,
+        Self::RotaryBatchedHeads,
+        Self::AttentionFlashFp8,
+        Self::AttentionFlashFp8H12,
+        Self::AttentionFlashFp8H6,
+        Self::AttentionFlashFp8Cache,
+        Self::AttentionFlashFp8CacheH12,
+        Self::AttentionFlashFp8CacheH6,
+        Self::MxActivationFp8Maximum,
+        Self::MxActivationFp8,
+        Self::RmsFp8,
+        Self::HalfFp8,
+        Self::Mxfp4W4a8T256,
+        Self::Mxfp4W4a8R32T16,
+        Self::Mxfp4W4a8R64T16,
+        Self::Mxfp4W4a8R64T64,
+        Self::Fp8ChannelActivation,
+        Self::Fp8ChannelMaximum,
+        Self::Fp8ChannelT256,
+        Self::Fp8ChannelR32T16,
+        Self::Fp8ChannelR64T16,
+        Self::Fp8ChannelR64T64,
+        Self::Nvfp4GemmF16T256,
+        Self::AttentionFp8Fold,
+        Self::AttentionFp8,
+        Self::AttentionFp8Shared3,
+        Self::AttentionFp8Shared4,
+        Self::AttentionFp8Shared5,
+        Self::AttentionFp8Shared6,
+        Self::KvAppendFp8H128,
+        Self::KvAppendFp8H128Keys1,
+        Self::KvAppendFp8H128Keys2,
+        Self::KvAppendFp8H128Keys3,
+        Self::KvAppendFp8H128Keys4,
+        Self::KvAppendFp8R1024,
+        Self::KvAppendFp8R512,
+        Self::KvAppendFp8R256,
+        Self::EmbedGatherQ4,
+        Self::EmbedGatherQ5,
+        Self::EmbedGatherQ6,
+        Self::MlxAffineQ2GemmF16,
+        Self::MlxAffineQ2GemmF16T32,
+        Self::MlxAffineQ2GemmF16T16,
+        Self::MlxAffineQ2GemmF16T1,
+        Self::MlxAffineQ3GemmF16,
+        Self::MlxAffineQ3GemmF16T32,
+        Self::MlxAffineQ3GemmF16T16,
+        Self::MlxAffineQ3GemmF16T1,
+        Self::MlxAffineQ4GemmF16,
+        Self::MlxAffineQ4GemmF16T32,
+        Self::MlxAffineQ4GemmF16T16,
+        Self::MlxAffineQ4GemmF16T1,
+        Self::MlxAffineQ5GemmF16,
+        Self::MlxAffineQ5GemmF16T32,
+        Self::MlxAffineQ5GemmF16T16,
+        Self::MlxAffineQ5GemmF16T1,
+        Self::MlxAffineQ6GemmF16,
+        Self::MlxAffineQ6GemmF16T32,
+        Self::MlxAffineQ6GemmF16T16,
+        Self::MlxAffineQ6GemmF16T1,
+        Self::MlxAffineQ8GemmF16,
+        Self::MlxAffineQ8GemmF16T32,
+        Self::MlxAffineQ8GemmF16T16,
+        Self::MlxAffineQ8GemmF16T1,
+        Self::MlxAffineGather,
+        Self::AttentionFlashGemmaSliding,
+        Self::AttentionFlashGemmaFull,
+        Self::GeluTanhHalf,
+        Self::Stamp,
+        Self::PrefillHalfMx,
+        Self::SiluHalfMx,
+        Self::AttentionWideGrid,
+        Self::AttentionFlashWideGrid,
+        Self::AttentionFlashWideGridH12,
+        Self::AttentionFlashWideGridH6,
+        Self::AttentionGridMerge,
+        Self::CopyList,
+        Self::F32ArgmaxPick,
+        Self::F32SampledPick,
+        Self::F32SpeculativePick,
+        Self::ChainIds,
+        Self::AttentionFlashMha128,
+        Self::KvAppendBatched2048,
+        Self::AttentionDecodeMha128,
+        Self::AttentionDecodeRowsMha128,
+        Self::MoeRoute,
+        Self::MoeGroup,
+        Self::MoeGatherHalf,
+        Self::Q4GemmF16Experts,
+        Self::Q6GemmF16Experts,
+        Self::MoeCombine,
+    ];
+
+    /// Where this program's descriptor sits.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|program| *program == self)
+            .expect("every program is in ALL")
+    }
+
+    /// **The name a probe, a plan or a diagnostic names this program by.**
+    ///
+    /// The variant's own name, which is the program's name, which is the emitter's name — the
+    /// three cannot come apart, and `every_variant_is_named_after_its_program` is why.
+    #[must_use]
+    pub fn name(self) -> String {
+        format!("{self:?}")
+    }
+
+    /// The name of the emitter that builds this program, which is also this variant's own name in
+    /// snake case. Read by the test that keeps the two from drifting.
+    #[must_use]
+    pub const fn emitter(self) -> &'static str {
+        match self {
+            Self::RmsBatched => "emit_rms_batched",
+            Self::RmsSum => "emit_rms_sum",
+            Self::Q8Quantize => "emit_q8_quantize",
+            Self::AttentionFlash => "emit_attention_flash",
+            Self::AttentionFlashInt4Keys => "emit_attention_flash_int4_keys",
+            Self::AttentionFlashInt4KeysFp8Values => "emit_attention_flash_int4_keys_fp8_values",
+            Self::AttentionFlashFp8KeysFp8Values => "emit_attention_flash_fp8_keys_fp8_values",
+            Self::AttentionFlashFp8KeysFp8ValuesH4 => "emit_attention_flash_fp8_keys_fp8_values_h4",
+            Self::AttentionFlashFp8KeysFp8ValuesH8 => "emit_attention_flash_fp8_keys_fp8_values_h8",
+            Self::AttentionFlashFp8KeysFp8ValuesH12 => {
+                "emit_attention_flash_fp8_keys_fp8_values_h12"
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH16 => {
+                "emit_attention_flash_fp8_keys_fp8_values_h16"
+            }
+            Self::AttentionDecode => "emit_attention_decode",
+            Self::AttentionDecodeFused => "emit_attention_decode_fused",
+            Self::AttentionDecodeFusedFp8 => "emit_attention_decode_fused_fp8",
+            Self::AttentionDecodeFusedFp8H4 => "emit_attention_decode_fused_fp8_h4",
+            Self::AttentionDecodeFusedFp8H8 => "emit_attention_decode_fused_fp8_h8",
+            Self::AttentionDecodeFusedFp8H12 => "emit_attention_decode_fused_fp8_h12",
+            Self::AttentionDecodeFusedFp8H16 => "emit_attention_decode_fused_fp8_h16",
+            Self::AttentionDecodeRows => "emit_attention_decode_rows",
+            Self::AttentionDecodeRowsFp8 => "emit_attention_decode_rows_fp8",
+            Self::AttentionDecodeRowsFp8H4 => "emit_attention_decode_rows_fp8_h4",
+            Self::AttentionDecodeRowsFp8H8 => "emit_attention_decode_rows_fp8_h8",
+            Self::AttentionDecodeRowsFp8H12 => "emit_attention_decode_rows_fp8_h12",
+            Self::AttentionDecodeRowsFp8H16 => "emit_attention_decode_rows_fp8_h16",
+            Self::AttentionWideRows => "emit_attention_wide_rows",
+            Self::AttentionDecodeInt4Keys => "emit_attention_decode_int4_keys",
+            Self::AttentionDecodeInt4KeysFp8Values => "emit_attention_decode_int4_keys_fp8_values",
+            Self::PrefillHalf => "emit_prefill_half",
+            Self::Q4GemmF16 => "emit_q4_gemm_f16",
+            Self::Q6GemmF16 => "emit_q6_gemm_f16",
+            Self::Q4GemmF16T32 => "emit_q4_gemm_f16_t32",
+            Self::Q6GemmF16T32 => "emit_q6_gemm_f16_t32",
+            Self::Q4GemmF16T16 => "emit_q4_gemm_f16_t16",
+            Self::Q6GemmF16T16 => "emit_q6_gemm_f16_t16",
+            Self::RotaryBatched => "emit_rotary_batched",
+            Self::RotaryHalf => "emit_rotary_half",
+            Self::RotaryInt4 => "emit_rotary_int4",
+            Self::KvAppendBatched => "emit_kv_append_batched",
+            Self::KvAppendBatchedInt4Keys => "emit_kv_append_batched_int4_keys",
+            Self::KvAppendBatchedInt4KeysFp8Values => "emit_kv_append_batched_int4_keys_fp8_values",
+            Self::GatedSiluQ8 => "emit_gated_silu_q8",
+            Self::F32Add => "emit_f32_add",
+            Self::EmbedGather => "emit_embed_gather",
+            Self::F32Argmax => "emit_f32_argmax",
+            Self::F32ArgmaxPick => "emit_f32_argmax_pick",
+            Self::F32SampledPick => "emit_f32_sampled_pick",
+            Self::F32SpeculativePick => "emit_f32_speculative_pick",
+            Self::ChainIds => "emit_chain_ids",
+            Self::Q4GemvWave32 => "emit_q4_gemv_wave32",
+            Self::Q6Gemv => "emit_q6_gemv",
+            Self::SiluHalf => "emit_silu_half",
+            Self::HeadNormRotary => "emit_head_norm_rotary",
+            Self::HeadNormRotaryRows => "emit_head_norm_rotary_rows",
+            Self::RotaryPairsTable => "emit_rotary_pairs_table",
+            Self::RowMean => "emit_row_mean",
+            Self::KvAppendBatched512 => "emit_kv_append_batched512",
+            Self::KvAppendBatched256 => "emit_kv_append_batched256",
+            Self::AttentionFlashH64x32Bidirectional => "emit_attention_flash_h64x32_bidirectional",
+            Self::AttentionFlashDflash => "emit_attention_flash_dflash",
+            Self::DflashConv => "emit_dflash_conv",
+            Self::AttentionFlashDspine => "emit_attention_flash_dspine",
+            Self::AttentionFlashDspineSeats => "emit_attention_flash_dspine_seats",
+            Self::AttentionFlashDspineSeatsH16 => "emit_attention_flash_dspine_seats_h16",
+            Self::AttentionFlashDspineSeatsH8 => "emit_attention_flash_dspine_seats_h8",
+            Self::DspineRowScale => "emit_dspine_row_scale",
+            Self::DspineMessage => "emit_dspine_message",
+            Self::DspineFinish => "emit_dspine_finish",
+            Self::DspineRankSum => "emit_dspine_rank_sum",
+            Self::DspineResolve => "emit_dspine_resolve",
+            Self::F32Top16 => "emit_f32_top16",
+            Self::CopyFlat => "emit_copy_flat",
+            Self::Q4GemvC2 => "emit_q4_gemv_c2",
+            Self::AttentionFlashGemmaSliding => "emit_attention_flash_gemma_sliding",
+            Self::AttentionFlashGemmaFull => "emit_attention_flash_gemma_full",
+            Self::GeluTanhHalf => "emit_gelu_tanh_half",
+            Self::Stamp => "emit_stamp",
+            Self::PrefillHalfMx => "emit_prefill_half_mx",
+            Self::SiluHalfMx => "emit_silu_half_mx",
+            Self::RmsRow => "emit_rms_row",
+            Self::RmsRows => "emit_rms_rows",
+            Self::RmsRowWide => "emit_rms_row_wide",
+            Self::L2Row => "emit_l2_row",
+            Self::Elementwise => "emit_elementwise",
+            Self::RotaryPartial => "emit_rotary_partial",
+            Self::RotaryImrope => "emit_rotary_imrope",
+            Self::ConvCausal => "emit_conv_causal",
+            Self::DeltaRule => "emit_delta_rule",
+            Self::DeltaRuleF16 => "emit_delta_rule_f16",
+            Self::DeltaChunked => "emit_delta_chunked",
+            Self::DeltaWmma => "emit_delta_wmma",
+            Self::AttentionWide => "emit_attention_wide",
+            Self::AttentionWideInt4KeysFp8Values => "emit_attention_wide_int4_keys_fp8_values",
+            Self::AttentionWideTiled => "emit_attention_wide_tiled",
+            Self::AttentionFlashWide => "emit_attention_flash_wide",
+            Self::AttentionFlashWideInt4KeysFp8Values => {
+                "emit_attention_flash_wide_int4_keys_fp8_values"
+            }
+            Self::Q8GemmF16 => "emit_q8_gemm_f16",
+            Self::Q4GemmF16T1 => "emit_q4_gemm_f16_t1",
+            Self::Q4GemmF16T1c => "emit_q4_gemm_f16_t1c",
+            Self::Q6GemmF16T1 => "emit_q6_gemm_f16_t1",
+            Self::Q6GemmF16T1c => "emit_q6_gemm_f16_t1c",
+            Self::Q8GemmF16T1 => "emit_q8_gemm_f16_t1",
+            Self::Q8GemmF16T16 => "emit_q8_gemm_f16_t16",
+            Self::Q8GemmF16T32 => "emit_q8_gemm_f16_t32",
+            Self::HalfFlat => "emit_half_flat",
+            Self::SiluHalfFlat => "emit_silu_half_flat",
+            Self::SiluHalfFlatMx => "emit_silu_half_flat_mx",
+            Self::HalfFlatMx => "emit_half_flat_mx",
+            Self::HeadNormRotaryFp8 => "emit_head_norm_rotary_fp8",
+            Self::SigmoidGateHalfMx => "emit_sigmoid_gate_half_mx",
+            Self::Q8GemvF16 => "emit_q8_gemv_f16",
+            Self::Q4GemvF16 => "emit_q4_gemv_f16",
+            Self::Q4GemvF16C2 => "emit_q4_gemv_f16_c2",
+            Self::NucleusSampling => "emit_nucleus_sampling",
+            Self::Nvfp4GemmF16 => "emit_nvfp4_gemm_f16",
+            Self::Nvfp4GemmF16T1 => "emit_nvfp4_gemm_f16_t1",
+            Self::Nvfp4GemmF16T16 => "emit_nvfp4_gemm_f16_t16",
+            Self::Nvfp4GemmF16T32 => "emit_nvfp4_gemm_f16_t32",
+            Self::Mxfp4GemmF16 => "emit_mxfp4_gemm_f16",
+            Self::Mxfp4GemmF16T48 => "emit_mxfp4_gemm_f16_t48",
+            Self::Mxfp4GemmF16T1 => "emit_mxfp4_gemm_f16_t1",
+            Self::Mxfp4GemmF16T16 => "emit_mxfp4_gemm_f16_t16",
+            Self::Mxfp4GemmF16T16Glu => "emit_mxfp4_gemm_f16_t16_glu",
+            Self::Mxfp4GemmF16T64Glu => "emit_mxfp4_gemm_f16_t64_glu",
+            Self::Bf16Rerank => "emit_bf16_rerank",
+            Self::Q6Rerank => "emit_q6_rerank",
+            Self::Mxfp4GemmF16T32 => "emit_mxfp4_gemm_f16_t32",
+            Self::Mxfp4GemmF16T256 => "emit_mxfp4_gemm_f16_t256",
+            Self::Mxfp4GemmF16T64 => "emit_mxfp4_gemm_f16_t64",
+            Self::Mxfp4GemmF16T256Glu => "emit_mxfp4_gemm_f16_t256_glu",
+            Self::MxQuantizeHalf => "emit_mx_quantize_half",
+            Self::Fp8QuantizeHalf => "emit_fp8_quantize_half",
+            Self::SiluHalfFlatFp8 => "emit_silu_half_flat_fp8",
+            Self::Bf16GemmF16 => "emit_bf16_gemm_f16",
+            Self::Bf16GemmF16T1 => "emit_bf16_gemm_f16_t1",
+            Self::Bf16GemmF16T16 => "emit_bf16_gemm_f16_t16",
+            Self::Bf16GemmF16T32 => "emit_bf16_gemm_f16_t32",
+            Self::EmbedGatherBf16 => "emit_embed_gather_bf16",
+            Self::Mxfp4Fp8CostProbe => "emit_mxfp4_fp8_cost_probe",
+            Self::EmbedGatherQ8 => "emit_embed_gather_q8",
+            Self::Q5GemmF16 => "emit_q5_gemm_f16",
+            Self::Q5GemmF16T32 => "emit_q5_gemm_f16_t32",
+            Self::Q5GemmF16T16 => "emit_q5_gemm_f16_t16",
+            Self::Q5GemmF16T1 => "emit_q5_gemm_f16_t1",
+            Self::AttentionFlashH128 => "emit_attention_flash_h128",
+            Self::AttentionFlashH128x32 => "emit_attention_flash_h128x32",
+            Self::AttentionFlashMha128 => "emit_attention_flash_mha128",
+            Self::KvAppendBatched2048 => "emit_kv_append_batched2048",
+            Self::AttentionDecodeMha128 => "emit_attention_decode_mha128",
+            Self::AttentionDecodeRowsMha128 => "emit_attention_decode_rows_mha128",
+            Self::MoeRoute => "emit_moe_route",
+            Self::MoeGroup => "emit_moe_group",
+            Self::MoeGatherHalf => "emit_moe_gather_half",
+            Self::Q4GemmF16Experts => "emit_q4_gemm_f16_experts",
+            Self::Q6GemmF16Experts => "emit_q6_gemm_f16_experts",
+            Self::MoeCombine => "emit_moe_combine",
+            Self::AttentionFlashWideH12 => "emit_attention_flash_wide_h12",
+            Self::AttentionFlashWideQ8 => "emit_attention_flash_wide_q8",
+            Self::AttentionFlashWideQ16 => "emit_attention_flash_wide_q16",
+            Self::AttentionFlashWideH6 => "emit_attention_flash_wide_h6",
+            Self::AttentionWideGrid => "emit_attention_wide_grid",
+            Self::AttentionFlashWideGrid => "emit_attention_flash_wide_grid",
+            Self::AttentionFlashWideGridH12 => "emit_attention_flash_wide_grid_h12",
+            Self::AttentionFlashWideGridH6 => "emit_attention_flash_wide_grid_h6",
+            Self::AttentionGridMerge => "emit_attention_grid_merge",
+            Self::CopyList => "emit_copy_list",
+            Self::AttentionFlashH4 => "emit_attention_flash_h4",
+            Self::AttentionFlashH8 => "emit_attention_flash_h8",
+            Self::AttentionFlashH12 => "emit_attention_flash_h12",
+            Self::AttentionFlashH16 => "emit_attention_flash_h16",
+            Self::AttentionDecodeFusedH4 => "emit_attention_decode_fused_h4",
+            Self::AttentionDecodeFusedH8 => "emit_attention_decode_fused_h8",
+            Self::AttentionDecodeFusedH12 => "emit_attention_decode_fused_h12",
+            Self::AttentionDecodeFusedH16 => "emit_attention_decode_fused_h16",
+            Self::AttentionDecodeRowsH4 => "emit_attention_decode_rows_h4",
+            Self::AttentionDecodeRowsH8 => "emit_attention_decode_rows_h8",
+            Self::AttentionDecodeRowsH12 => "emit_attention_decode_rows_h12",
+            Self::AttentionDecodeRowsH16 => "emit_attention_decode_rows_h16",
+            Self::KvAppendBatched128 => "emit_kv_append_batched128",
+            Self::KvAppendBatched384 => "emit_kv_append_batched384",
+            Self::RotaryBatchedHeads => "emit_rotary_batched_heads",
+            Self::AttentionFlashFp8 => "emit_attention_flash_fp8",
+            Self::AttentionFlashFp8H12 => "emit_attention_flash_fp8_h12",
+            Self::AttentionFlashFp8H6 => "emit_attention_flash_fp8_h6",
+            Self::AttentionFlashFp8Cache => "emit_attention_flash_fp8_cache",
+            Self::AttentionFlashFp8CacheH12 => "emit_attention_flash_fp8_cache_h12",
+            Self::AttentionFlashFp8CacheH6 => "emit_attention_flash_fp8_cache_h6",
+            Self::MxActivationFp8Maximum => "emit_mx_activation_fp8_maximum",
+            Self::MxActivationFp8 => "emit_mx_activation_fp8",
+            Self::RmsFp8 => "emit_rms_fp8",
+            Self::HalfFp8 => "emit_half_fp8",
+            Self::Mxfp4W4a8T256 => "emit_mxfp4_w4a8_t256",
+            Self::Mxfp4W4a8R32T16 => "emit_mxfp4_w4a8_r32_t16",
+            Self::Mxfp4W4a8R64T16 => "emit_mxfp4_w4a8_r64_t16",
+            Self::Mxfp4W4a8R64T64 => "emit_mxfp4_w4a8_r64_t64",
+            Self::Fp8ChannelActivation => "emit_fp8_channel_activation",
+            Self::Fp8ChannelMaximum => "emit_fp8_channel_maximum",
+            Self::Fp8ChannelT256 => "emit_fp8_channel_t256",
+            Self::Fp8ChannelR32T16 => "emit_fp8_channel_r32_t16",
+            Self::Fp8ChannelR64T16 => "emit_fp8_channel_r64_t16",
+            Self::Fp8ChannelR64T64 => "emit_fp8_channel_r64_t64",
+            Self::Nvfp4GemmF16T256 => "emit_nvfp4_gemm_f16_t256",
+            Self::AttentionFp8Fold => "emit_attention_fp8_fold",
+            Self::AttentionFp8 => "emit_attention_fp8",
+            Self::AttentionFp8Shared3 => "emit_attention_fp8_shared3",
+            Self::AttentionFp8Shared4 => "emit_attention_fp8_shared4",
+            Self::AttentionFp8Shared5 => "emit_attention_fp8_shared5",
+            Self::AttentionFp8Shared6 => "emit_attention_fp8_shared6",
+            Self::KvAppendFp8H128 => "emit_kv_append_fp8_h128",
+            Self::KvAppendFp8H128Keys1 => "emit_kv_append_fp8_h128_keys1",
+            Self::KvAppendFp8H128Keys2 => "emit_kv_append_fp8_h128_keys2",
+            Self::KvAppendFp8H128Keys3 => "emit_kv_append_fp8_h128_keys3",
+            Self::KvAppendFp8H128Keys4 => "emit_kv_append_fp8_h128_keys4",
+            Self::KvAppendFp8R1024 => "emit_kv_append_fp8_r1024",
+            Self::KvAppendFp8R512 => "emit_kv_append_fp8_r512",
+            Self::KvAppendFp8R256 => "emit_kv_append_fp8_r256",
+            Self::EmbedGatherQ4 => "emit_embed_gather_q4",
+            Self::EmbedGatherQ5 => "emit_embed_gather_q5",
+            Self::EmbedGatherQ6 => "emit_embed_gather_q6",
+            Self::MlxAffineQ2GemmF16 => "emit_mlx_affine_q2_gemm_f16",
+            Self::MlxAffineQ2GemmF16T32 => "emit_mlx_affine_q2_gemm_f16_t32",
+            Self::MlxAffineQ2GemmF16T16 => "emit_mlx_affine_q2_gemm_f16_t16",
+            Self::MlxAffineQ2GemmF16T1 => "emit_mlx_affine_q2_gemm_f16_t1",
+            Self::MlxAffineQ3GemmF16 => "emit_mlx_affine_q3_gemm_f16",
+            Self::MlxAffineQ3GemmF16T32 => "emit_mlx_affine_q3_gemm_f16_t32",
+            Self::MlxAffineQ3GemmF16T16 => "emit_mlx_affine_q3_gemm_f16_t16",
+            Self::MlxAffineQ3GemmF16T1 => "emit_mlx_affine_q3_gemm_f16_t1",
+            Self::MlxAffineQ4GemmF16 => "emit_mlx_affine_q4_gemm_f16",
+            Self::MlxAffineQ4GemmF16T32 => "emit_mlx_affine_q4_gemm_f16_t32",
+            Self::MlxAffineQ4GemmF16T16 => "emit_mlx_affine_q4_gemm_f16_t16",
+            Self::MlxAffineQ4GemmF16T1 => "emit_mlx_affine_q4_gemm_f16_t1",
+            Self::MlxAffineQ5GemmF16 => "emit_mlx_affine_q5_gemm_f16",
+            Self::MlxAffineQ5GemmF16T32 => "emit_mlx_affine_q5_gemm_f16_t32",
+            Self::MlxAffineQ5GemmF16T16 => "emit_mlx_affine_q5_gemm_f16_t16",
+            Self::MlxAffineQ5GemmF16T1 => "emit_mlx_affine_q5_gemm_f16_t1",
+            Self::MlxAffineQ6GemmF16 => "emit_mlx_affine_q6_gemm_f16",
+            Self::MlxAffineQ6GemmF16T32 => "emit_mlx_affine_q6_gemm_f16_t32",
+            Self::MlxAffineQ6GemmF16T16 => "emit_mlx_affine_q6_gemm_f16_t16",
+            Self::MlxAffineQ6GemmF16T1 => "emit_mlx_affine_q6_gemm_f16_t1",
+            Self::MlxAffineQ8GemmF16 => "emit_mlx_affine_q8_gemm_f16",
+            Self::MlxAffineQ8GemmF16T32 => "emit_mlx_affine_q8_gemm_f16_t32",
+            Self::MlxAffineQ8GemmF16T16 => "emit_mlx_affine_q8_gemm_f16_t16",
+            Self::MlxAffineQ8GemmF16T1 => "emit_mlx_affine_q8_gemm_f16_t1",
+            Self::MlxAffineGather => "emit_mlx_affine_gather",
+        }
+    }
+
+    /// **Builds this program.**
+    ///
+    /// The match that turns a program into its bytes used to live in each engine's constructor, so
+    /// a program existed in as many places as there were engines that could dispatch it. It lives
+    /// beside the name and the geometry now, which is the whole of what this list is for.
+    pub fn build(self, emitter: Emitter) -> Result<NativeModule, EmitterError> {
+        match self {
+            Self::RmsBatched => emitter.emit_rms_batched(),
+            Self::RmsSum => emitter.emit_rms_sum(),
+            Self::Q8Quantize => emitter.emit_q8_quantize(),
+            Self::AttentionFlash => emitter.emit_attention_flash(),
+            Self::AttentionFlashInt4Keys => emitter.emit_attention_flash_int4_keys(),
+            Self::AttentionFlashInt4KeysFp8Values => {
+                emitter.emit_attention_flash_int4_keys_fp8_values()
+            }
+            Self::AttentionFlashFp8KeysFp8Values => {
+                emitter.emit_attention_flash_fp8_keys_fp8_values()
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH4 => {
+                emitter.emit_attention_flash_fp8_keys_fp8_values_h4()
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH8 => {
+                emitter.emit_attention_flash_fp8_keys_fp8_values_h8()
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH12 => {
+                emitter.emit_attention_flash_fp8_keys_fp8_values_h12()
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH16 => {
+                emitter.emit_attention_flash_fp8_keys_fp8_values_h16()
+            }
+            Self::AttentionDecode => emitter.emit_attention_decode(),
+            Self::AttentionDecodeFused => emitter.emit_attention_decode_fused(),
+            Self::AttentionDecodeFusedFp8 => emitter.emit_attention_decode_fused_fp8(),
+            Self::AttentionDecodeFusedFp8H4 => emitter.emit_attention_decode_fused_fp8_h4(),
+            Self::AttentionDecodeFusedFp8H8 => emitter.emit_attention_decode_fused_fp8_h8(),
+            Self::AttentionDecodeFusedFp8H12 => emitter.emit_attention_decode_fused_fp8_h12(),
+            Self::AttentionDecodeFusedFp8H16 => emitter.emit_attention_decode_fused_fp8_h16(),
+            Self::AttentionDecodeRows => emitter.emit_attention_decode_rows(),
+            Self::AttentionDecodeRowsFp8 => emitter.emit_attention_decode_rows_fp8(),
+            Self::AttentionDecodeRowsFp8H4 => emitter.emit_attention_decode_rows_fp8_h4(),
+            Self::AttentionDecodeRowsFp8H8 => emitter.emit_attention_decode_rows_fp8_h8(),
+            Self::AttentionDecodeRowsFp8H12 => emitter.emit_attention_decode_rows_fp8_h12(),
+            Self::AttentionDecodeRowsFp8H16 => emitter.emit_attention_decode_rows_fp8_h16(),
+            Self::AttentionWideRows => emitter.emit_attention_wide_rows(),
+            Self::AttentionDecodeInt4Keys => emitter.emit_attention_decode_int4_keys(),
+            Self::AttentionDecodeInt4KeysFp8Values => {
+                emitter.emit_attention_decode_int4_keys_fp8_values()
+            }
+            Self::PrefillHalf => emitter.emit_prefill_half(),
+            Self::Q4GemmF16 => emitter.emit_q4_gemm_f16(),
+            Self::Q6GemmF16 => emitter.emit_q6_gemm_f16(),
+            Self::Q4GemmF16T32 => emitter.emit_q4_gemm_f16_t32(),
+            Self::Q6GemmF16T32 => emitter.emit_q6_gemm_f16_t32(),
+            Self::Q4GemmF16T16 => emitter.emit_q4_gemm_f16_t16(),
+            Self::Q6GemmF16T16 => emitter.emit_q6_gemm_f16_t16(),
+            Self::RotaryBatched => emitter.emit_rotary_batched(),
+            Self::RotaryHalf => emitter.emit_rotary_half(),
+            Self::RotaryInt4 => emitter.emit_rotary_int4(),
+            Self::KvAppendBatched => emitter.emit_kv_append_batched(),
+            Self::KvAppendBatchedInt4Keys => emitter.emit_kv_append_batched_int4_keys(),
+            Self::KvAppendBatchedInt4KeysFp8Values => {
+                emitter.emit_kv_append_batched_int4_keys_fp8_values()
+            }
+            Self::GatedSiluQ8 => emitter.emit_gated_silu_q8(),
+            Self::F32Add => emitter.emit_f32_add(),
+            Self::EmbedGather => emitter.emit_embed_gather(),
+            Self::F32Argmax => emitter.emit_f32_argmax(),
+            Self::F32ArgmaxPick => emitter.emit_f32_argmax_pick(),
+            Self::F32SampledPick => emitter.emit_f32_sampled_pick(),
+            Self::F32SpeculativePick => emitter.emit_f32_speculative_pick(),
+            Self::ChainIds => emitter.emit_chain_ids(),
+            Self::Q4GemvWave32 => emitter.emit_q4_gemv_wave32(),
+            Self::Q6Gemv => emitter.emit_q6_gemv(),
+            Self::SiluHalf => emitter.emit_silu_half(),
+            Self::HeadNormRotary => emitter.emit_head_norm_rotary(),
+            Self::HeadNormRotaryRows => emitter.emit_head_norm_rotary_rows(),
+            Self::RotaryPairsTable => emitter.emit_rotary_pairs_table(),
+            Self::RowMean => emitter.emit_row_mean(),
+            Self::KvAppendBatched512 => emitter.emit_kv_append_batched512(),
+            Self::KvAppendBatched256 => emitter.emit_kv_append_batched256(),
+            Self::AttentionFlashH64x32Bidirectional => {
+                emitter.emit_attention_flash_h64x32_bidirectional()
+            }
+            Self::AttentionFlashDflash => emitter.emit_attention_flash_dflash(),
+            Self::DflashConv => emitter.emit_dflash_conv(),
+            Self::AttentionFlashDspine => emitter.emit_attention_flash_dspine(),
+            Self::AttentionFlashDspineSeats => emitter.emit_attention_flash_dspine_seats(),
+            Self::AttentionFlashDspineSeatsH16 => emitter.emit_attention_flash_dspine_seats_h16(),
+            Self::AttentionFlashDspineSeatsH8 => emitter.emit_attention_flash_dspine_seats_h8(),
+            Self::DspineRowScale => emitter.emit_dspine_row_scale(),
+            Self::DspineMessage => emitter.emit_dspine_message(),
+            Self::DspineFinish => emitter.emit_dspine_finish(),
+            Self::DspineRankSum => emitter.emit_dspine_rank_sum(),
+            Self::DspineResolve => emitter.emit_dspine_resolve(),
+            Self::F32Top16 => emitter.emit_f32_top16(),
+            Self::CopyFlat => emitter.emit_copy_flat(),
+            Self::Q4GemvC2 => emitter.emit_q4_gemv_c2(),
+            Self::AttentionFlashGemmaSliding => emitter.emit_attention_flash_gemma_sliding(),
+            Self::AttentionFlashGemmaFull => emitter.emit_attention_flash_gemma_full(),
+            Self::GeluTanhHalf => emitter.emit_gelu_tanh_half(),
+            Self::Stamp => emitter.emit_stamp(),
+            Self::PrefillHalfMx => emitter.emit_prefill_half_mx(),
+            Self::SiluHalfMx => emitter.emit_silu_half_mx(),
+            Self::RmsRow => emitter.emit_rms_row(),
+            Self::RmsRows => emitter.emit_rms_rows(),
+            Self::RmsRowWide => emitter.emit_rms_row_wide(),
+            Self::L2Row => emitter.emit_l2_row(),
+            Self::Elementwise => emitter.emit_elementwise(),
+            Self::RotaryPartial => emitter.emit_rotary_partial(),
+            Self::RotaryImrope => emitter.emit_rotary_imrope(),
+            Self::ConvCausal => emitter.emit_conv_causal(),
+            Self::DeltaRule => emitter.emit_delta_rule(),
+            Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
+            Self::DeltaChunked => emitter.emit_delta_chunked(),
+            Self::DeltaWmma => emitter.emit_delta_wmma(),
+            Self::AttentionWide => emitter.emit_attention_wide(),
+            Self::AttentionWideInt4KeysFp8Values => {
+                emitter.emit_attention_wide_int4_keys_fp8_values()
+            }
+            Self::AttentionWideTiled => emitter.emit_attention_wide_tiled(),
+            Self::AttentionFlashWide => emitter.emit_attention_flash_wide(),
+            Self::AttentionFlashWideInt4KeysFp8Values => {
+                emitter.emit_attention_flash_wide_int4_keys_fp8_values()
+            }
+            Self::Q8GemmF16 => emitter.emit_q8_gemm_f16(),
+            Self::Q4GemmF16T1 => emitter.emit_q4_gemm_f16_t1(),
+            Self::Q4GemmF16T1c => emitter.emit_q4_gemm_f16_t1c(),
+            Self::Q6GemmF16T1 => emitter.emit_q6_gemm_f16_t1(),
+            Self::Q6GemmF16T1c => emitter.emit_q6_gemm_f16_t1c(),
+            Self::Q8GemmF16T1 => emitter.emit_q8_gemm_f16_t1(),
+            Self::Q8GemmF16T16 => emitter.emit_q8_gemm_f16_t16(),
+            Self::Q8GemmF16T32 => emitter.emit_q8_gemm_f16_t32(),
+            Self::HalfFlat => emitter.emit_half_flat(),
+            Self::SiluHalfFlat => emitter.emit_silu_half_flat(),
+            Self::SiluHalfFlatMx => emitter.emit_silu_half_flat_mx(),
+            Self::HalfFlatMx => emitter.emit_half_flat_mx(),
+            Self::HeadNormRotaryFp8 => emitter.emit_head_norm_rotary_fp8(),
+            Self::SigmoidGateHalfMx => emitter.emit_sigmoid_gate_half_mx(),
+            Self::Q8GemvF16 => emitter.emit_q8_gemv_f16(),
+            Self::Q4GemvF16 => emitter.emit_q4_gemv_f16(),
+            Self::Q4GemvF16C2 => emitter.emit_q4_gemv_f16_c2(),
+            Self::NucleusSampling => emitter.emit_nucleus_sampling(),
+            Self::Nvfp4GemmF16 => emitter.emit_nvfp4_gemm_f16(),
+            Self::Nvfp4GemmF16T1 => emitter.emit_nvfp4_gemm_f16_t1(),
+            Self::Nvfp4GemmF16T16 => emitter.emit_nvfp4_gemm_f16_t16(),
+            Self::Nvfp4GemmF16T32 => emitter.emit_nvfp4_gemm_f16_t32(),
+            Self::Mxfp4GemmF16 => emitter.emit_mxfp4_gemm_f16(),
+            Self::Mxfp4GemmF16T48 => emitter.emit_mxfp4_gemm_f16_t48(),
+            Self::Mxfp4GemmF16T1 => emitter.emit_mxfp4_gemm_f16_t1(),
+            Self::Mxfp4GemmF16T16 => emitter.emit_mxfp4_gemm_f16_t16(),
+            Self::Mxfp4GemmF16T16Glu => emitter.emit_mxfp4_gemm_f16_t16_glu(),
+            Self::Mxfp4GemmF16T64Glu => emitter.emit_mxfp4_gemm_f16_t64_glu(),
+            Self::Bf16Rerank => emitter.emit_bf16_rerank(),
+            Self::Q6Rerank => emitter.emit_q6_rerank(),
+            Self::Mxfp4GemmF16T32 => emitter.emit_mxfp4_gemm_f16_t32(),
+            Self::Mxfp4GemmF16T256 => emitter.emit_mxfp4_gemm_f16_t256(),
+            Self::Mxfp4GemmF16T64 => emitter.emit_mxfp4_gemm_f16_t64(),
+            Self::Mxfp4GemmF16T256Glu => emitter.emit_mxfp4_gemm_f16_t256_glu(),
+            Self::MxQuantizeHalf => emitter.emit_mx_quantize_half(),
+            Self::Fp8QuantizeHalf => emitter.emit_fp8_quantize_half(),
+            Self::SiluHalfFlatFp8 => emitter.emit_silu_half_flat_fp8(),
+            Self::Bf16GemmF16 => emitter.emit_bf16_gemm_f16(),
+            Self::Bf16GemmF16T1 => emitter.emit_bf16_gemm_f16_t1(),
+            Self::Bf16GemmF16T16 => emitter.emit_bf16_gemm_f16_t16(),
+            Self::Bf16GemmF16T32 => emitter.emit_bf16_gemm_f16_t32(),
+            Self::EmbedGatherBf16 => emitter.emit_embed_gather_bf16(),
+            Self::Mxfp4Fp8CostProbe => emitter.emit_mxfp4_fp8_cost_probe(),
+            Self::EmbedGatherQ8 => emitter.emit_embed_gather_q8(),
+            Self::Q5GemmF16 => emitter.emit_q5_gemm_f16(),
+            Self::Q5GemmF16T32 => emitter.emit_q5_gemm_f16_t32(),
+            Self::Q5GemmF16T16 => emitter.emit_q5_gemm_f16_t16(),
+            Self::Q5GemmF16T1 => emitter.emit_q5_gemm_f16_t1(),
+            Self::AttentionFlashH128 => emitter.emit_attention_flash_h128(),
+            Self::AttentionFlashH128x32 => emitter.emit_attention_flash_h128x32(),
+            Self::AttentionFlashMha128 => emitter.emit_attention_flash_mha128(),
+            Self::KvAppendBatched2048 => emitter.emit_kv_append_batched2048(),
+            Self::AttentionDecodeMha128 => emitter.emit_attention_decode_mha128(),
+            Self::AttentionDecodeRowsMha128 => emitter.emit_attention_decode_rows_mha128(),
+            Self::MoeRoute => emitter.emit_moe_route(),
+            Self::MoeGroup => emitter.emit_moe_group(),
+            Self::MoeGatherHalf => emitter.emit_moe_gather_half(),
+            Self::Q4GemmF16Experts => emitter.emit_q4_gemm_f16_experts(),
+            Self::Q6GemmF16Experts => emitter.emit_q6_gemm_f16_experts(),
+            Self::MoeCombine => emitter.emit_moe_combine(),
+            Self::AttentionFlashWideH12 => emitter.emit_attention_flash_wide_h12(),
+            Self::AttentionFlashWideQ8 => emitter.emit_attention_flash_wide_q8(),
+            Self::AttentionFlashWideQ16 => emitter.emit_attention_flash_wide_q16(),
+            Self::AttentionFlashWideH6 => emitter.emit_attention_flash_wide_h6(),
+            Self::AttentionWideGrid => emitter.emit_attention_wide_grid(),
+            Self::AttentionFlashWideGrid => emitter.emit_attention_flash_wide_grid(),
+            Self::AttentionFlashWideGridH12 => emitter.emit_attention_flash_wide_grid_h12(),
+            Self::AttentionFlashWideGridH6 => emitter.emit_attention_flash_wide_grid_h6(),
+            Self::AttentionGridMerge => emitter.emit_attention_grid_merge(),
+            Self::CopyList => emitter.emit_copy_list(),
+            Self::AttentionFlashH4 => emitter.emit_attention_flash_h4(),
+            Self::AttentionFlashH8 => emitter.emit_attention_flash_h8(),
+            Self::AttentionFlashH12 => emitter.emit_attention_flash_h12(),
+            Self::AttentionFlashH16 => emitter.emit_attention_flash_h16(),
+            Self::AttentionDecodeFusedH4 => emitter.emit_attention_decode_fused_h4(),
+            Self::AttentionDecodeFusedH8 => emitter.emit_attention_decode_fused_h8(),
+            Self::AttentionDecodeFusedH12 => emitter.emit_attention_decode_fused_h12(),
+            Self::AttentionDecodeFusedH16 => emitter.emit_attention_decode_fused_h16(),
+            Self::AttentionDecodeRowsH4 => emitter.emit_attention_decode_rows_h4(),
+            Self::AttentionDecodeRowsH8 => emitter.emit_attention_decode_rows_h8(),
+            Self::AttentionDecodeRowsH12 => emitter.emit_attention_decode_rows_h12(),
+            Self::AttentionDecodeRowsH16 => emitter.emit_attention_decode_rows_h16(),
+            Self::KvAppendBatched128 => emitter.emit_kv_append_batched128(),
+            Self::KvAppendBatched384 => emitter.emit_kv_append_batched384(),
+            Self::RotaryBatchedHeads => emitter.emit_rotary_batched_heads(),
+            Self::AttentionFlashFp8 => emitter.emit_attention_flash_fp8(),
+            Self::AttentionFlashFp8H12 => emitter.emit_attention_flash_fp8_h12(),
+            Self::AttentionFlashFp8H6 => emitter.emit_attention_flash_fp8_h6(),
+            Self::AttentionFlashFp8Cache => emitter.emit_attention_flash_fp8_cache(),
+            Self::AttentionFlashFp8CacheH12 => emitter.emit_attention_flash_fp8_cache_h12(),
+            Self::AttentionFlashFp8CacheH6 => emitter.emit_attention_flash_fp8_cache_h6(),
+            Self::MxActivationFp8Maximum => emitter.emit_mx_activation_fp8_maximum(),
+            Self::MxActivationFp8 => emitter.emit_mx_activation_fp8(),
+            Self::RmsFp8 => emitter.emit_rms_fp8(),
+            Self::HalfFp8 => emitter.emit_half_fp8(),
+            Self::Mxfp4W4a8T256 => emitter.emit_mxfp4_w4a8_t256(),
+            Self::Mxfp4W4a8R32T16 => emitter.emit_mxfp4_w4a8_r32_t16(),
+            Self::Mxfp4W4a8R64T16 => emitter.emit_mxfp4_w4a8_r64_t16(),
+            Self::Mxfp4W4a8R64T64 => emitter.emit_mxfp4_w4a8_r64_t64(),
+            Self::Fp8ChannelActivation => emitter.emit_fp8_channel_activation(),
+            Self::Fp8ChannelMaximum => emitter.emit_fp8_channel_maximum(),
+            Self::Fp8ChannelT256 => emitter.emit_fp8_channel_t256(),
+            Self::Fp8ChannelR32T16 => emitter.emit_fp8_channel_r32_t16(),
+            Self::Fp8ChannelR64T16 => emitter.emit_fp8_channel_r64_t16(),
+            Self::Fp8ChannelR64T64 => emitter.emit_fp8_channel_r64_t64(),
+            Self::Nvfp4GemmF16T256 => emitter.emit_nvfp4_gemm_f16_t256(),
+            Self::AttentionFp8Fold => emitter.emit_attention_fp8_fold(),
+            Self::AttentionFp8 => emitter.emit_attention_fp8(),
+            Self::AttentionFp8Shared3 => emitter.emit_attention_fp8_shared3(),
+            Self::AttentionFp8Shared4 => emitter.emit_attention_fp8_shared4(),
+            Self::AttentionFp8Shared5 => emitter.emit_attention_fp8_shared5(),
+            Self::AttentionFp8Shared6 => emitter.emit_attention_fp8_shared6(),
+            Self::KvAppendFp8H128 => emitter.emit_kv_append_fp8_h128(),
+            Self::KvAppendFp8H128Keys1 => emitter.emit_kv_append_fp8_h128_keys1(),
+            Self::KvAppendFp8H128Keys2 => emitter.emit_kv_append_fp8_h128_keys2(),
+            Self::KvAppendFp8H128Keys3 => emitter.emit_kv_append_fp8_h128_keys3(),
+            Self::KvAppendFp8H128Keys4 => emitter.emit_kv_append_fp8_h128_keys4(),
+            Self::KvAppendFp8R1024 => emitter.emit_kv_append_fp8_r1024(),
+            Self::KvAppendFp8R512 => emitter.emit_kv_append_fp8_r512(),
+            Self::KvAppendFp8R256 => emitter.emit_kv_append_fp8_r256(),
+            Self::EmbedGatherQ4 => emitter.emit_embed_gather_q4(),
+            Self::EmbedGatherQ5 => emitter.emit_embed_gather_q5(),
+            Self::EmbedGatherQ6 => emitter.emit_embed_gather_q6(),
+            Self::MlxAffineQ2GemmF16 => emitter.emit_mlx_affine_q2_gemm_f16(),
+            Self::MlxAffineQ2GemmF16T32 => emitter.emit_mlx_affine_q2_gemm_f16_t32(),
+            Self::MlxAffineQ2GemmF16T16 => emitter.emit_mlx_affine_q2_gemm_f16_t16(),
+            Self::MlxAffineQ2GemmF16T1 => emitter.emit_mlx_affine_q2_gemm_f16_t1(),
+            Self::MlxAffineQ3GemmF16 => emitter.emit_mlx_affine_q3_gemm_f16(),
+            Self::MlxAffineQ3GemmF16T32 => emitter.emit_mlx_affine_q3_gemm_f16_t32(),
+            Self::MlxAffineQ3GemmF16T16 => emitter.emit_mlx_affine_q3_gemm_f16_t16(),
+            Self::MlxAffineQ3GemmF16T1 => emitter.emit_mlx_affine_q3_gemm_f16_t1(),
+            Self::MlxAffineQ4GemmF16 => emitter.emit_mlx_affine_q4_gemm_f16(),
+            Self::MlxAffineQ4GemmF16T32 => emitter.emit_mlx_affine_q4_gemm_f16_t32(),
+            Self::MlxAffineQ4GemmF16T16 => emitter.emit_mlx_affine_q4_gemm_f16_t16(),
+            Self::MlxAffineQ4GemmF16T1 => emitter.emit_mlx_affine_q4_gemm_f16_t1(),
+            Self::MlxAffineQ5GemmF16 => emitter.emit_mlx_affine_q5_gemm_f16(),
+            Self::MlxAffineQ5GemmF16T32 => emitter.emit_mlx_affine_q5_gemm_f16_t32(),
+            Self::MlxAffineQ5GemmF16T16 => emitter.emit_mlx_affine_q5_gemm_f16_t16(),
+            Self::MlxAffineQ5GemmF16T1 => emitter.emit_mlx_affine_q5_gemm_f16_t1(),
+            Self::MlxAffineQ6GemmF16 => emitter.emit_mlx_affine_q6_gemm_f16(),
+            Self::MlxAffineQ6GemmF16T32 => emitter.emit_mlx_affine_q6_gemm_f16_t32(),
+            Self::MlxAffineQ6GemmF16T16 => emitter.emit_mlx_affine_q6_gemm_f16_t16(),
+            Self::MlxAffineQ6GemmF16T1 => emitter.emit_mlx_affine_q6_gemm_f16_t1(),
+            Self::MlxAffineQ8GemmF16 => emitter.emit_mlx_affine_q8_gemm_f16(),
+            Self::MlxAffineQ8GemmF16T32 => emitter.emit_mlx_affine_q8_gemm_f16_t32(),
+            Self::MlxAffineQ8GemmF16T16 => emitter.emit_mlx_affine_q8_gemm_f16_t16(),
+            Self::MlxAffineQ8GemmF16T1 => emitter.emit_mlx_affine_q8_gemm_f16_t1(),
+            Self::MlxAffineGather => emitter.emit_mlx_affine_gather(),
+        }
+    }
+
+    /// **The assembly this program's bytes came from**, or `None` where there is no such file.
+    ///
+    /// `F32Add` is built from a typed kernel IR rather than from a source of record, which is a
+    /// real difference and not a gap: its argument width is declared by the IR. Every other program
+    /// names the file `kernel-forge` reproduces and the emitter was adopted from, and
+    /// `every_source_this_list_names_exists` keeps the name from outliving the file — one of these
+    /// already had: the `q6_gemv` emitter said `v3` while the tree carried `v4`, and the bytes were
+    /// `v4`'s.
+    #[must_use]
+    pub const fn source(self) -> Option<&'static str> {
+        match self {
+            Self::RmsBatched => Some("rms_batched_gfx1201_v1.s"),
+            Self::RmsSum => Some("rms_q8_fused_gfx1201_v7.s"),
+            Self::Q8Quantize => Some("q8_quantize_gfx1201_v1.s"),
+            Self::AttentionFlash => Some("attention_flash_gfx1201_v1.s"),
+            Self::AttentionFlashInt4Keys => Some("attention_flash_int4k_gfx1201_v1.s"),
+            Self::AttentionFlashInt4KeysFp8Values => {
+                Some("attention_flash_int4k_fp8v_gfx1201_v1.s")
+            }
+            Self::AttentionFlashFp8KeysFp8Values => Some("attention_flash_fp8k_fp8v_gfx1201_v1.s"),
+            Self::AttentionFlashFp8KeysFp8ValuesH4 => {
+                Some("attention_flash_fp8k_fp8v_h4_gfx1201_v1.s")
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH8 => {
+                Some("attention_flash_fp8k_fp8v_h8_gfx1201_v1.s")
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH12 => {
+                Some("attention_flash_fp8k_fp8v_h12_gfx1201_v1.s")
+            }
+            Self::AttentionFlashFp8KeysFp8ValuesH16 => {
+                Some("attention_flash_fp8k_fp8v_h16_gfx1201_v1.s")
+            }
+            Self::AttentionDecode => Some("attention_decode_gfx1201_v3.s"),
+            Self::AttentionDecodeFused => Some("attention_decode_fused_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedFp8 => Some("attention_decode_fused_fp8_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedFp8H4 => Some("attention_decode_fused_fp8_h4_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedFp8H8 => Some("attention_decode_fused_fp8_h8_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedFp8H12 => Some("attention_decode_fused_fp8_h12_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedFp8H16 => Some("attention_decode_fused_fp8_h16_gfx1201_v1.s"),
+            Self::AttentionDecodeRows => Some("attention_decode_rows_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsFp8 => Some("attention_decode_rows_fp8_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsFp8H4 => Some("attention_decode_rows_fp8_h4_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsFp8H8 => Some("attention_decode_rows_fp8_h8_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsFp8H12 => Some("attention_decode_rows_fp8_h12_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsFp8H16 => Some("attention_decode_rows_fp8_h16_gfx1201_v1.s"),
+            Self::AttentionWideRows => Some("attention_wide_rows_gfx1201_v1.s"),
+            Self::AttentionDecodeInt4Keys => Some("attention_decode_int4k_gfx1201_v1.s"),
+            Self::AttentionDecodeInt4KeysFp8Values => {
+                Some("attention_decode_int4k_fp8v_gfx1201_v1.s")
+            }
+            Self::PrefillHalf => Some("prefill_half_gfx1201_v1.s"),
+            Self::Q4GemmF16 => Some("q4_gemm_f16_gfx1201_v1.s"),
+            Self::Q6GemmF16 => Some("q6_gemm_f16_gfx1201_v1.s"),
+            Self::Q4GemmF16T32 => Some("q4_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Q6GemmF16T32 => Some("q6_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Q4GemmF16T16 => Some("q4_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Q6GemmF16T16 => Some("q6_gemm_f16_t16_gfx1201_v1.s"),
+            Self::RotaryBatched => Some("rotary_batched_gfx1201_v1.s"),
+            Self::RotaryHalf => Some("rotary_half_gfx1201_v1.s"),
+            Self::RotaryInt4 => Some("rotary_int4_gfx1201_v1.s"),
+            Self::KvAppendBatched => Some("kv_append_batched_gfx1201_v1.s"),
+            Self::KvAppendBatchedInt4Keys => Some("kv_append_batched_int4_gfx1201_v1.s"),
+            Self::KvAppendBatchedInt4KeysFp8Values => {
+                Some("kv_append_batched_int4k_fp8v_gfx1201_v1.s")
+            }
+            Self::GatedSiluQ8 => Some("gated_silu_q8_gfx1201_v1.s"),
+            Self::F32Add => None,
+            Self::EmbedGather => Some("embed_gather_gfx1201_v1.s"),
+            Self::F32Argmax => Some("f32_argmax_gfx1201_v1.s"),
+            Self::F32ArgmaxPick => Some("f32_argmax_pick_gfx1201_v1.s"),
+            Self::F32SampledPick => Some("f32_sampled_pick_gfx1201_v1.s"),
+            Self::F32SpeculativePick => Some("f32_speculative_pick_gfx1201_v1.s"),
+            Self::ChainIds => Some("chain_ids_gfx1201_v1.s"),
+            Self::Q4GemvWave32 => Some("q4_gemv_gfx1201_v13.s"),
+            Self::Q6Gemv => Some("q6_gemv_gfx1201_v4.s"),
+            Self::SiluHalf => Some("silu_half_gfx1201_v1.s"),
+            Self::HeadNormRotary => Some("head_norm_rotary_gfx1201_v1.s"),
+            Self::HeadNormRotaryRows => Some("head_norm_rotary_rows_gfx1201_v1.s"),
+            Self::RotaryPairsTable => Some("rotary_pairs_table_gfx1201_v1.s"),
+            Self::RowMean => Some("row_mean_gfx1201_v1.s"),
+            Self::KvAppendBatched512 => Some("kv_append_batched_512_gfx1201_v1.s"),
+            Self::KvAppendBatched256 => Some("kv_append_batched_256_gfx1201_v1.s"),
+            Self::AttentionFlashH64x32Bidirectional => {
+                Some("attention_flash_h64x32_bidirectional_gfx1201_v1.s")
+            }
+            Self::AttentionFlashDflash => Some("attention_flash_dflash_gfx1201_v1.s"),
+            Self::DflashConv => Some("dflash_conv_gfx1201_v1.s"),
+            Self::AttentionFlashDspine => Some("attention_flash_dspine_gfx1201_v1.s"),
+            Self::AttentionFlashDspineSeats => Some("attention_flash_dspine_seats_gfx1201_v1.s"),
+            Self::AttentionFlashDspineSeatsH16 => {
+                Some("attention_flash_dspine_seats_h16_gfx1201_v1.s")
+            }
+            Self::AttentionFlashDspineSeatsH8 => {
+                Some("attention_flash_dspine_seats_h8_gfx1201_v1.s")
+            }
+            Self::DspineRowScale => Some("dspine_row_scale_gfx1201_v1.s"),
+            Self::DspineMessage => Some("dspine_message_gfx1201_v1.s"),
+            Self::DspineFinish => Some("dspine_finish_gfx1201_v1.s"),
+            Self::DspineRankSum => Some("dspine_rank_sum_gfx1201_v1.s"),
+            Self::DspineResolve => Some("dspine_resolve_gfx1201_v1.s"),
+            Self::F32Top16 => Some("f32_top16_gfx1201_v1.s"),
+            Self::CopyFlat => Some("copy_flat_gfx1201_v1.s"),
+            Self::Q4GemvC2 => Some("q4_gemv_c2_gfx1201_v1.s"),
+            Self::AttentionFlashGemmaSliding => Some("attention_flash_gemma_sliding_gfx1201_v1.s"),
+            Self::AttentionFlashGemmaFull => Some("attention_flash_gemma_full_gfx1201_v1.s"),
+            Self::GeluTanhHalf => Some("gelu_tanh_half_gfx1201_v1.s"),
+            Self::Stamp => Some("stamp_gfx1201_v1.s"),
+            Self::PrefillHalfMx => Some("prefill_half_mx_gfx1201_v1.s"),
+            Self::SiluHalfMx => Some("silu_half_mx_gfx1201_v1.s"),
+            Self::RmsRow => Some("rms_row_gfx1201_v1.s"),
+            Self::RmsRows => Some("rms_rows_gfx1201_v1.s"),
+            Self::RmsRowWide => Some("rms_row_wide_gfx1201_v1.s"),
+            Self::L2Row => Some("l2_row_gfx1201_v1.s"),
+            Self::Elementwise => Some("elementwise_gfx1201_v1.s"),
+            Self::RotaryPartial => Some("rotary_partial_gfx1201_v1.s"),
+            Self::RotaryImrope => Some("rotary_imrope_gfx1201_v1.s"),
+            Self::ConvCausal => Some("conv_causal_gfx1201_v1.s"),
+            Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
+            Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
+            Self::DeltaChunked => Some("delta_chunked_gfx1201_v1.s"),
+            Self::DeltaWmma => Some("delta_wmma_gfx1201_v1.s"),
+            Self::AttentionWide => Some("attention_wide_gfx1201_v1.s"),
+            Self::AttentionWideInt4KeysFp8Values => Some("attention_wide_int4k_fp8v_gfx1201_v1.s"),
+            Self::AttentionWideTiled => Some("attention_wide_tiled_gfx1201_v1.s"),
+            Self::AttentionFlashWide => Some("attention_flash_wide_gfx1201_v1.s"),
+            Self::AttentionFlashWideInt4KeysFp8Values => {
+                Some("attention_flash_wide_int4k_fp8v_gfx1201_v1.s")
+            }
+            Self::Q8GemmF16 => Some("q8_gemm_f16_gfx1201_v1.s"),
+            Self::Q4GemmF16T1 => Some("q4_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Q4GemmF16T1c => Some("q4_gemm_f16_t1c_gfx1201_v1.s"),
+            Self::Q6GemmF16T1 => Some("q6_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Q6GemmF16T1c => Some("q6_gemm_f16_t1c_gfx1201_v1.s"),
+            Self::Q8GemmF16T1 => Some("q8_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Q8GemmF16T16 => Some("q8_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Q8GemmF16T32 => Some("q8_gemm_f16_t32_gfx1201_v1.s"),
+            Self::HalfFlat => Some("half_flat_gfx1201_v1.s"),
+            Self::SiluHalfFlat => Some("silu_half_flat_gfx1201_v1.s"),
+            Self::SiluHalfFlatMx => Some("silu_half_flat_mx_gfx1201_v1.s"),
+            Self::HalfFlatMx => Some("half_flat_mx_gfx1201_v1.s"),
+            Self::HeadNormRotaryFp8 => Some("head_norm_rotary_fp8_gfx1201_v1.s"),
+            Self::SigmoidGateHalfMx => Some("sigmoid_gate_half_mx_gfx1201_v1.s"),
+            Self::Q8GemvF16 => Some("q8_gemv_f16_gfx1201_v1.s"),
+            Self::Q4GemvF16 => Some("q4_gemv_f16_gfx1201_v1.s"),
+            Self::Q4GemvF16C2 => Some("q4_gemv_f16_c2_gfx1201_v1.s"),
+            Self::NucleusSampling => Some("nucleus_sampling_gfx1201_v1.s"),
+            Self::Nvfp4GemmF16 => Some("nvfp4_gemm_f16_gfx1201_v1.s"),
+            Self::Nvfp4GemmF16T1 => Some("nvfp4_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Nvfp4GemmF16T16 => Some("nvfp4_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Nvfp4GemmF16T32 => Some("nvfp4_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16 => Some("mxfp4_gemm_f16_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T48 => Some("mxfp4_gemm_f16_t48_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T1 => Some("mxfp4_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T16 => Some("mxfp4_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T16Glu => Some("mxfp4_gemm_f16_t16_glu_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T64Glu => Some("mxfp4_gemm_f16_t64_glu_gfx1201_v1.s"),
+            Self::Bf16Rerank => Some("bf16_rerank_gfx1201_v1.s"),
+            Self::Q6Rerank => Some("q6_rerank_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T32 => Some("mxfp4_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T256 => Some("mxfp4_gemm_f16_t256_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T64 => Some("mxfp4_gemm_f16_t64_gfx1201_v1.s"),
+            Self::Mxfp4GemmF16T256Glu => Some("mxfp4_gemm_f16_t256_glu_gfx1201_v1.s"),
+            Self::MxQuantizeHalf => Some("mx_quantize_half_gfx1201_v1.s"),
+            Self::Fp8QuantizeHalf => Some("fp8_quantize_half_gfx1201_v1.s"),
+            Self::SiluHalfFlatFp8 => Some("silu_half_flat_fp8_gfx1201_v1.s"),
+            Self::Bf16GemmF16 => Some("bf16_gemm_f16_gfx1201_v1.s"),
+            Self::Bf16GemmF16T1 => Some("bf16_gemm_f16_t1_gfx1201_v1.s"),
+            Self::Bf16GemmF16T16 => Some("bf16_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Bf16GemmF16T32 => Some("bf16_gemm_f16_t32_gfx1201_v1.s"),
+            Self::EmbedGatherBf16 => Some("embed_gather_bf16_gfx1201_v1.s"),
+            Self::Mxfp4Fp8CostProbe => Some("mxfp4_fp8_cost_probe_gfx1201_v1.s"),
+            Self::EmbedGatherQ8 => Some("embed_gather_q8_gfx1201_v1.s"),
+            Self::Q5GemmF16 => Some("q5_gemm_f16_gfx1201_v1.s"),
+            Self::Q5GemmF16T32 => Some("q5_gemm_f16_t32_gfx1201_v1.s"),
+            Self::Q5GemmF16T16 => Some("q5_gemm_f16_t16_gfx1201_v1.s"),
+            Self::Q5GemmF16T1 => Some("q5_gemm_f16_t1_gfx1201_v1.s"),
+            Self::AttentionFlashH128 => Some("attention_flash_h128_gfx1201_v1.s"),
+            Self::AttentionFlashH128x32 => Some("attention_flash_h128x32_gfx1201_v1.s"),
+            Self::AttentionFlashMha128 => Some("attention_flash_mha128_gfx1201_v1.s"),
+            Self::KvAppendBatched2048 => Some("kv_append_batched_2048_gfx1201_v1.s"),
+            Self::AttentionDecodeMha128 => Some("attention_decode_mha128_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsMha128 => Some("attention_decode_rows_mha128_gfx1201_v1.s"),
+            Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
+            Self::MoeGroup => Some("moe_group_gfx1201_v1.s"),
+            Self::MoeGatherHalf => Some("moe_gather_half_gfx1201_v1.s"),
+            Self::Q4GemmF16Experts => Some("q4_gemm_f16_experts_gfx1201_v1.s"),
+            Self::Q6GemmF16Experts => Some("q6_gemm_f16_experts_gfx1201_v1.s"),
+            Self::MoeCombine => Some("moe_combine_gfx1201_v1.s"),
+            Self::AttentionFlashWideH12 => Some("attention_flash_wide_h12_gfx1201_v1.s"),
+            Self::AttentionFlashWideQ8 => Some("attention_flash_wide_q8_gfx1201_v1.s"),
+            Self::AttentionFlashWideQ16 => Some("attention_flash_wide_q16_gfx1201_v1.s"),
+            Self::AttentionFlashWideH6 => Some("attention_flash_wide_h6_gfx1201_v1.s"),
+            Self::AttentionWideGrid => Some("attention_wide_grid_gfx1201_v1.s"),
+            Self::AttentionFlashWideGrid => Some("attention_flash_wide_grid_gfx1201_v1.s"),
+            Self::AttentionFlashWideGridH12 => Some("attention_flash_wide_grid_h12_gfx1201_v1.s"),
+            Self::AttentionFlashWideGridH6 => Some("attention_flash_wide_grid_h6_gfx1201_v1.s"),
+            Self::AttentionGridMerge => Some("attention_grid_merge_gfx1201_v1.s"),
+            Self::CopyList => Some("copy_list_gfx1201_v1.s"),
+            Self::AttentionFlashH4 => Some("attention_flash_h4_gfx1201_v1.s"),
+            Self::AttentionFlashH8 => Some("attention_flash_h8_gfx1201_v1.s"),
+            Self::AttentionFlashH12 => Some("attention_flash_h12_gfx1201_v1.s"),
+            Self::AttentionFlashH16 => Some("attention_flash_h16_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedH4 => Some("attention_decode_fused_h4_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedH8 => Some("attention_decode_fused_h8_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedH12 => Some("attention_decode_fused_h12_gfx1201_v1.s"),
+            Self::AttentionDecodeFusedH16 => Some("attention_decode_fused_h16_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsH4 => Some("attention_decode_rows_h4_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsH8 => Some("attention_decode_rows_h8_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsH12 => Some("attention_decode_rows_h12_gfx1201_v1.s"),
+            Self::AttentionDecodeRowsH16 => Some("attention_decode_rows_h16_gfx1201_v1.s"),
+            Self::KvAppendBatched128 => Some("kv_append_batched_128_gfx1201_v1.s"),
+            Self::KvAppendBatched384 => Some("kv_append_batched_384_gfx1201_v1.s"),
+            Self::RotaryBatchedHeads => Some("rotary_batched_heads_gfx1201_v1.s"),
+            Self::AttentionFlashFp8 => Some("attention_flash_fp8_gfx1201_v1.s"),
+            Self::AttentionFlashFp8H12 => Some("attention_flash_fp8_h12_gfx1201_v1.s"),
+            Self::AttentionFlashFp8H6 => Some("attention_flash_fp8_h6_gfx1201_v1.s"),
+            Self::AttentionFlashFp8Cache => Some("attention_flash_fp8_cache_gfx1201_v1.s"),
+            Self::AttentionFlashFp8CacheH12 => Some("attention_flash_fp8_cache_h12_gfx1201_v1.s"),
+            Self::AttentionFlashFp8CacheH6 => Some("attention_flash_fp8_cache_h6_gfx1201_v1.s"),
+            Self::MxActivationFp8Maximum => Some("mx_activation_fp8_maximum_gfx1201_v1.s"),
+            Self::MxActivationFp8 => Some("mx_activation_fp8_gfx1201_v1.s"),
+            Self::RmsFp8 => Some("rms_fp8_gfx1201_v1.s"),
+            Self::HalfFp8 => Some("half_fp8_gfx1201_v1.s"),
+            Self::Mxfp4W4a8T256 => Some("mxfp4_w4a8_t256_gfx1201_v1.s"),
+            Self::Mxfp4W4a8R32T16 => Some("mxfp4_w4a8_r32_t16_gfx1201_v1.s"),
+            Self::Mxfp4W4a8R64T16 => Some("mxfp4_w4a8_r64_t16_gfx1201_v1.s"),
+            Self::Mxfp4W4a8R64T64 => Some("mxfp4_w4a8_r64_t64_gfx1201_v1.s"),
+            Self::Fp8ChannelActivation => Some("fp8_channel_activation_gfx1201_v1.s"),
+            Self::Fp8ChannelMaximum => Some("fp8_channel_maximum_gfx1201_v1.s"),
+            Self::Fp8ChannelT256 => Some("fp8_channel_t256_gfx1201_v1.s"),
+            Self::Fp8ChannelR32T16 => Some("fp8_channel_r32_t16_gfx1201_v1.s"),
+            Self::Fp8ChannelR64T16 => Some("fp8_channel_r64_t16_gfx1201_v1.s"),
+            Self::Fp8ChannelR64T64 => Some("fp8_channel_r64_t64_gfx1201_v1.s"),
+            Self::Nvfp4GemmF16T256 => Some("nvfp4_gemm_f16_t256_gfx1201_v1.s"),
+            Self::AttentionFp8Fold => Some("attention_fp8_fold_gfx1201_v1.s"),
+            Self::AttentionFp8 => Some("attention_fp8_gfx1201_v1.s"),
+            Self::AttentionFp8Shared3 => Some("attention_fp8_shared3_gfx1201_v1.s"),
+            Self::AttentionFp8Shared4 => Some("attention_fp8_shared4_gfx1201_v1.s"),
+            Self::AttentionFp8Shared5 => Some("attention_fp8_shared5_gfx1201_v1.s"),
+            Self::AttentionFp8Shared6 => Some("attention_fp8_shared6_gfx1201_v1.s"),
+            Self::KvAppendFp8H128 => Some("kv_append_fp8_h128_gfx1201_v1.s"),
+            Self::KvAppendFp8H128Keys1 => Some("kv_append_fp8_h128_keys1_gfx1201_v1.s"),
+            Self::KvAppendFp8H128Keys2 => Some("kv_append_fp8_h128_keys2_gfx1201_v1.s"),
+            Self::KvAppendFp8H128Keys3 => Some("kv_append_fp8_h128_keys3_gfx1201_v1.s"),
+            Self::KvAppendFp8H128Keys4 => Some("kv_append_fp8_h128_keys4_gfx1201_v1.s"),
+            Self::KvAppendFp8R1024 => Some("kv_append_fp8_r1024_gfx1201_v1.s"),
+            Self::KvAppendFp8R512 => Some("kv_append_fp8_r512_gfx1201_v1.s"),
+            Self::KvAppendFp8R256 => Some("kv_append_fp8_r256_gfx1201_v1.s"),
+            Self::EmbedGatherQ4 => Some("embed_gather_q4_gfx1201_v1.s"),
+            Self::EmbedGatherQ5 => Some("embed_gather_q5_gfx1201_v1.s"),
+            Self::EmbedGatherQ6 => Some("embed_gather_q6_gfx1201_v1.s"),
+            Self::MlxAffineQ2GemmF16 => Some("mlx_affine_q2_gemm_f16_gfx1201_v1.s"),
+            Self::MlxAffineQ2GemmF16T32 => Some("mlx_affine_q2_gemm_f16_t32_gfx1201_v1.s"),
+            Self::MlxAffineQ2GemmF16T16 => Some("mlx_affine_q2_gemm_f16_t16_gfx1201_v1.s"),
+            Self::MlxAffineQ2GemmF16T1 => Some("mlx_affine_q2_gemm_f16_t1_gfx1201_v1.s"),
+            Self::MlxAffineQ3GemmF16 => Some("mlx_affine_q3_gemm_f16_gfx1201_v1.s"),
+            Self::MlxAffineQ3GemmF16T32 => Some("mlx_affine_q3_gemm_f16_t32_gfx1201_v1.s"),
+            Self::MlxAffineQ3GemmF16T16 => Some("mlx_affine_q3_gemm_f16_t16_gfx1201_v1.s"),
+            Self::MlxAffineQ3GemmF16T1 => Some("mlx_affine_q3_gemm_f16_t1_gfx1201_v1.s"),
+            Self::MlxAffineQ4GemmF16 => Some("mlx_affine_q4_gemm_f16_gfx1201_v1.s"),
+            Self::MlxAffineQ4GemmF16T32 => Some("mlx_affine_q4_gemm_f16_t32_gfx1201_v1.s"),
+            Self::MlxAffineQ4GemmF16T16 => Some("mlx_affine_q4_gemm_f16_t16_gfx1201_v1.s"),
+            Self::MlxAffineQ4GemmF16T1 => Some("mlx_affine_q4_gemm_f16_t1_gfx1201_v1.s"),
+            Self::MlxAffineQ5GemmF16 => Some("mlx_affine_q5_gemm_f16_gfx1201_v1.s"),
+            Self::MlxAffineQ5GemmF16T32 => Some("mlx_affine_q5_gemm_f16_t32_gfx1201_v1.s"),
+            Self::MlxAffineQ5GemmF16T16 => Some("mlx_affine_q5_gemm_f16_t16_gfx1201_v1.s"),
+            Self::MlxAffineQ5GemmF16T1 => Some("mlx_affine_q5_gemm_f16_t1_gfx1201_v1.s"),
+            Self::MlxAffineQ6GemmF16 => Some("mlx_affine_q6_gemm_f16_gfx1201_v1.s"),
+            Self::MlxAffineQ6GemmF16T32 => Some("mlx_affine_q6_gemm_f16_t32_gfx1201_v1.s"),
+            Self::MlxAffineQ6GemmF16T16 => Some("mlx_affine_q6_gemm_f16_t16_gfx1201_v1.s"),
+            Self::MlxAffineQ6GemmF16T1 => Some("mlx_affine_q6_gemm_f16_t1_gfx1201_v1.s"),
+            Self::MlxAffineQ8GemmF16 => Some("mlx_affine_q8_gemm_f16_gfx1201_v1.s"),
+            Self::MlxAffineQ8GemmF16T32 => Some("mlx_affine_q8_gemm_f16_t32_gfx1201_v1.s"),
+            Self::MlxAffineQ8GemmF16T16 => Some("mlx_affine_q8_gemm_f16_t16_gfx1201_v1.s"),
+            Self::MlxAffineQ8GemmF16T1 => Some("mlx_affine_q8_gemm_f16_t1_gfx1201_v1.s"),
+            Self::MlxAffineGather => Some("mlx_affine_gather_gfx1201_v1.s"),
+        }
+    }
+
+    /// Threads in one workgroup of this program.
+    ///
+    /// Exhaustive, with no wildcard arm: a program added without a decision here would be
+    /// dispatched with somebody else's shape and say nothing about it.
+    #[must_use]
+    /// **Query heads one workgroup of a prompt attention program covers** (TF-P02-095 S17): the
+    /// grouped `qwen35` programs run the six query heads of one key head together, one wave a
+    /// head, over one tile of sixteen queries; every other program is one head a workgroup.
+    pub const fn heads_per_workgroup(self) -> usize {
+        match self {
+            Self::AttentionFlashWide
+            | Self::AttentionFlashWideH6
+            | Self::AttentionFlashWideGrid
+            | Self::AttentionFlashWideGridH12
+            | Self::AttentionFlashWideGridH6
+            | Self::AttentionFlashWideH12
+            | Self::AttentionFlashFp8
+            | Self::AttentionFlashFp8H6
+            | Self::AttentionFlashFp8H12
+            | Self::AttentionFlashFp8Cache
+            | Self::AttentionFlashFp8CacheH6
+            | Self::AttentionFlashFp8CacheH12 => 6,
+            // Qwen3.5's small hybrids: four query heads to a key head
+            Self::AttentionFlashWideQ8 | Self::AttentionFlashWideQ16 => 4,
+            _ => 1,
+        }
+    }
+
+    /// **Query tokens one workgroup of a prompt attention program covers** (TF-P02-095 S18): the
+    /// E4M3 programs run two tiles of sixteen under one staged key tile, every other one tile.
+    pub const fn query_tile(self) -> usize {
+        match self {
+            Self::AttentionFlashFp8
+            | Self::AttentionFlashFp8H6
+            | Self::AttentionFlashFp8H12
+            | Self::AttentionFlashFp8Cache
+            | Self::AttentionFlashFp8CacheH6
+            | Self::AttentionFlashFp8CacheH12 => 32,
+            _ => 16,
+        }
+    }
+
+    pub const fn threads(self) -> u16 {
+        match self {
+            Self::RmsBatched => 512,
+            Self::RmsSum => 512,
+            Self::Q8Quantize => 32,
+            Self::AttentionFlash => 32,
+            Self::AttentionFlashInt4Keys => 32,
+            Self::AttentionFlashInt4KeysFp8Values => 32,
+            Self::AttentionFlashFp8KeysFp8Values => 32,
+            Self::AttentionFlashFp8KeysFp8ValuesH4 => 32,
+            Self::AttentionFlashFp8KeysFp8ValuesH8 => 32,
+            Self::AttentionFlashFp8KeysFp8ValuesH12 => 32,
+            Self::AttentionFlashFp8KeysFp8ValuesH16 => 32,
+            Self::AttentionDecode => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFused => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedFp8 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedFp8H4 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedFp8H8 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedFp8H12 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedFp8H16 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRows => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsFp8 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsFp8H4 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsFp8H8 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsFp8H12 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsFp8H16 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionWideRows => 256,
+            Self::AttentionDecodeInt4Keys => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeInt4KeysFp8Values => ATTENTION_DECODE_WAVES * 32,
+            Self::PrefillHalf => 256,
+            Self::Q4GemmF16 => GEMM_Q4_WIDE_WORKGROUP_THREADS,
+            Self::Q6GemmF16 => 256,
+            Self::Q4GemmF16T32 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q6GemmF16T32 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
+            Self::Q4GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q6GemmF16T16 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
+            Self::RotaryBatched => 256,
+            Self::RotaryHalf => 256,
+            Self::RotaryInt4 => 256,
+            Self::KvAppendBatched => 256,
+            Self::KvAppendBatchedInt4Keys => 256,
+            Self::KvAppendBatchedInt4KeysFp8Values => 256,
+            Self::GatedSiluQ8 => 256,
+            Self::F32Add => 256,
+            Self::EmbedGather => 256,
+            Self::F32Argmax => 256,
+            Self::F32ArgmaxPick => 256,
+            Self::F32SampledPick => 256,
+            Self::F32SpeculativePick => 256,
+            Self::ChainIds => super::schedule::CHAIN_ROWS as u16,
+            Self::Q4GemvWave32 => 256,
+            Self::Q6Gemv => 256,
+            Self::SiluHalf => 256,
+            Self::HeadNormRotary => 32,
+            Self::HeadNormRotaryRows => 32,
+            Self::RotaryPairsTable => 32,
+            Self::RowMean => 256,
+            Self::KvAppendBatched512 => 256,
+            Self::KvAppendBatched256 => 256,
+            Self::AttentionFlashH64x32Bidirectional => 32,
+            Self::AttentionFlashDflash => 32,
+            Self::DflashConv => 256,
+            Self::AttentionFlashDspine => 32,
+            Self::AttentionFlashDspineSeats => 32,
+            Self::AttentionFlashDspineSeatsH16 => 32,
+            Self::AttentionFlashDspineSeatsH8 => 32,
+            Self::DspineRowScale => 256,
+            Self::DspineMessage => 256,
+            Self::DspineFinish => 256,
+            Self::DspineRankSum => 256,
+            Self::DspineResolve => 32,
+            Self::F32Top16 => 256,
+            Self::CopyFlat => COPY_THREADS as u16,
+            Self::Q4GemvC2 => 256,
+            Self::AttentionFlashGemmaSliding => 32,
+            Self::AttentionFlashGemmaFull => 64,
+            Self::GeluTanhHalf => 256,
+            Self::Stamp => 32,
+            Self::PrefillHalfMx => 256,
+            Self::SiluHalfMx => 256,
+            Self::RmsRow => 256,
+            Self::RmsRows => 256,
+            Self::RmsRowWide => 256,
+            Self::L2Row => 256,
+            Self::Elementwise => 256,
+            Self::RotaryPartial => 256,
+            Self::RotaryImrope => 256,
+            Self::ConvCausal => 128,
+            Self::DeltaRule => 128,
+            Self::DeltaRuleF16 => 128,
+            Self::DeltaChunked => 128,
+            Self::DeltaWmma => 128,
+            Self::AttentionWide => 256,
+            Self::AttentionWideInt4KeysFp8Values => 256,
+            Self::AttentionWideTiled => 256,
+            // kernel-forge's attention_flash_wide grouped geometry: the six heads of a key head
+            Self::AttentionFlashWide => 192,
+            Self::AttentionFlashWideInt4KeysFp8Values => 32,
+            Self::Q8GemmF16 => GEMM_Q8_WIDE_WORKGROUP_THREADS,
+            Self::Q4GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4GemmF16T1c => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q6GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q6GemmF16T1c => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q8GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q8GemmF16T16 => 256,
+            Self::Q8GemmF16T32 => 256,
+            Self::HalfFlat => 256,
+            Self::SiluHalfFlat => 256,
+            Self::SiluHalfFlatMx => 256,
+            Self::HalfFlatMx => 256,
+            Self::HeadNormRotaryFp8 => 64,
+            Self::SigmoidGateHalfMx => 256,
+            Self::Q8GemvF16 => 512,
+            Self::Q4GemvF16 => 512,
+            Self::Q4GemvF16C2 => 512,
+            Self::NucleusSampling => SAMPLING_THREADS,
+            Self::Nvfp4GemmF16 => 256,
+            Self::Nvfp4GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Nvfp4GemmF16T16 => 256,
+            Self::Nvfp4GemmF16T32 => 256,
+            // four waves of two row tiles each (TF-P02-095 S11)
+            Self::Mxfp4GemmF16 => 128,
+            Self::Mxfp4GemmF16T48 => 128,
+            Self::Mxfp4GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Mxfp4GemmF16T16 => (GEMM_MXFP4_MICRO_ROWS_PER_GROUP / 16 * 32) as u16,
+            Self::Mxfp4GemmF16T16Glu => 128,
+            Self::Mxfp4GemmF16T64Glu => 128,
+            Self::Bf16Rerank => 128,
+            Self::Q6Rerank => 128,
+            Self::Mxfp4GemmF16T32 => (GEMM_MXFP4_STREAMED_ROWS_PER_GROUP / 16 * 32) as u16,
+            Self::Mxfp4GemmF16T256 => 128,
+            // two waves of sixteen rows by sixty-four tokens (TF-P02-131)
+            Self::Mxfp4GemmF16T64 => (GEMM_MXFP4_STREAMED_ROWS_PER_GROUP / 16 * 32) as u16,
+            Self::Mxfp4GemmF16T256Glu => 128,
+            Self::MxQuantizeHalf => 256,
+            Self::Fp8QuantizeHalf => 256,
+            Self::SiluHalfFlatFp8 => 256,
+            Self::Bf16GemmF16 => 256,
+            Self::Bf16GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Bf16GemmF16T16 => 256,
+            Self::Bf16GemmF16T32 => 256,
+            Self::EmbedGatherBf16 => 256,
+            Self::Mxfp4Fp8CostProbe => 256,
+            Self::EmbedGatherQ8 => 256,
+            Self::Q5GemmF16 => 256,
+            Self::Q5GemmF16T32 => 256,
+            Self::Q5GemmF16T16 => 256,
+            Self::Q5GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::AttentionFlashH128 => 32,
+            Self::AttentionFlashH128x32 => 32,
+            Self::AttentionFlashMha128 => 32,
+            Self::KvAppendBatched2048 => 256,
+            Self::AttentionDecodeMha128 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_WAVES * 32,
+            Self::MoeRoute => MOE_ROUTE_THREADS,
+            Self::MoeGroup => MOE_GROUP_THREADS,
+            Self::MoeGatherHalf => MOE_GATHER_THREADS,
+            Self::Q4GemmF16Experts => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q6GemmF16Experts => GEMM_Q6_NARROW_WORKGROUP_THREADS,
+            Self::MoeCombine => MOE_COMBINE_THREADS,
+            Self::AttentionFlashWideH12 => 192,
+            Self::AttentionFlashWideQ8 => 128,
+            Self::AttentionFlashWideQ16 => 128,
+            Self::AttentionFlashWideH6 => 192,
+            Self::AttentionWideGrid => 256,
+            Self::AttentionFlashWideGrid => 192,
+            Self::AttentionFlashWideGridH12 => 192,
+            Self::AttentionFlashWideGridH6 => 192,
+            Self::AttentionGridMerge => 32,
+            Self::CopyList => COPY_THREADS as u16,
+            Self::AttentionFlashH4 => 32,
+            Self::AttentionFlashH8 => 32,
+            Self::AttentionFlashH12 => 32,
+            Self::AttentionFlashH16 => 32,
+            Self::AttentionDecodeFusedH4 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedH8 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedH12 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeFusedH16 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsH4 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsH8 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsH12 => ATTENTION_DECODE_WAVES * 32,
+            Self::AttentionDecodeRowsH16 => ATTENTION_DECODE_WAVES * 32,
+            Self::KvAppendBatched128 => 128,
+            Self::KvAppendBatched384 => 128,
+            Self::RotaryBatchedHeads => 256,
+            // kernel-forge's attention_flash_fp8::WAVES: six heads over two tiles of queries
+            Self::AttentionFlashFp8 => 384,
+            Self::AttentionFlashFp8H12 => 384,
+            Self::AttentionFlashFp8H6 => 384,
+            Self::AttentionFlashFp8Cache => 384,
+            Self::AttentionFlashFp8CacheH12 => 384,
+            Self::AttentionFlashFp8CacheH6 => 384,
+            Self::MxActivationFp8Maximum => 256,
+            Self::MxActivationFp8 => 256,
+            Self::RmsFp8 => 256,
+            Self::HalfFp8 => 256,
+            Self::Mxfp4W4a8T256 => 256,
+            Self::Mxfp4W4a8R32T16 => 64,
+            Self::Mxfp4W4a8R64T16 => 128,
+            Self::Mxfp4W4a8R64T64 => 128,
+            Self::Fp8ChannelActivation => 256,
+            Self::Fp8ChannelMaximum => 256,
+            Self::Fp8ChannelT256 => 256,
+            Self::Fp8ChannelR32T16 => 64,
+            Self::Fp8ChannelR64T16 => 128,
+            Self::Fp8ChannelR64T64 => 128,
+            Self::Nvfp4GemmF16T256 => 128,
+            Self::AttentionFp8Fold => 256,
+            Self::AttentionFp8 => 32,
+            Self::AttentionFp8Shared3 => 96,
+            Self::AttentionFp8Shared4 => 128,
+            Self::AttentionFp8Shared5 => 160,
+            Self::AttentionFp8Shared6 => 192,
+            Self::KvAppendFp8H128 => 32,
+            Self::KvAppendFp8H128Keys1 => 32,
+            Self::KvAppendFp8H128Keys2 => 32,
+            Self::KvAppendFp8H128Keys3 => 32,
+            Self::KvAppendFp8H128Keys4 => 32,
+            Self::KvAppendFp8R1024 => 32,
+            Self::KvAppendFp8R512 => 32,
+            Self::KvAppendFp8R256 => 32,
+            Self::EmbedGatherQ4 => 256,
+            Self::EmbedGatherQ5 => 256,
+            Self::EmbedGatherQ6 => 256,
+            Self::MlxAffineQ2GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ2GemmF16T32 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ2GemmF16T16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ2GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::MlxAffineQ3GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ3GemmF16T32 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ3GemmF16T16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ3GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::MlxAffineQ4GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ4GemmF16T32 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ4GemmF16T16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ4GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::MlxAffineQ5GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ5GemmF16T32 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ5GemmF16T16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ5GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::MlxAffineQ6GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ6GemmF16T32 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ6GemmF16T16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ6GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::MlxAffineQ8GemmF16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ8GemmF16T32 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ8GemmF16T16 => GEMM_TILED_WORKGROUP_THREADS,
+            Self::MlxAffineQ8GemmF16T1 => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::MlxAffineGather => AFFINE_GATHER_THREADS,
+        }
+    }
+
+    /// Bytes of workgroup-local memory this program declares. Exhaustive for the same reason.
+    #[must_use]
+    pub const fn group_segment(self) -> u32 {
+        match self {
+            Self::RmsBatched => 64,
+            Self::RmsSum => 2_048,
+            Self::Q8Quantize => 0,
+            Self::AttentionFlash => 0,
+            Self::AttentionFlashInt4Keys => 0,
+            Self::AttentionFlashInt4KeysFp8Values => 0,
+            Self::AttentionFlashFp8KeysFp8Values => 0,
+            Self::AttentionFlashFp8KeysFp8ValuesH4 => 0,
+            Self::AttentionFlashFp8KeysFp8ValuesH8 => 0,
+            Self::AttentionFlashFp8KeysFp8ValuesH12 => 0,
+            Self::AttentionFlashFp8KeysFp8ValuesH16 => 0,
+            Self::AttentionFlashWideInt4KeysFp8Values => 0,
+            Self::AttentionDecode => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFused => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedFp8 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedFp8H4 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedFp8H8 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedFp8H12 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedFp8H16 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeRows => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsFp8 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsFp8H4 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsFp8H8 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsFp8H12 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsFp8H16 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionWideRows => super::schedule::ATTENTION_WIDE_ROWS_SEGMENT,
+            Self::AttentionDecodeInt4Keys => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeInt4KeysFp8Values => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::PrefillHalf => 0,
+            Self::Q4GemmF16 => 0,
+            Self::Q6GemmF16 => 0,
+            Self::Q4GemmF16T32 => 0,
+            Self::Q6GemmF16T32 => 0,
+            Self::Q4GemmF16T16 => 0,
+            Self::Q6GemmF16T16 => 0,
+            Self::RotaryBatched => 0,
+            Self::RotaryHalf => 0,
+            Self::RotaryInt4 => 0,
+            Self::KvAppendBatched => 0,
+            Self::KvAppendBatchedInt4Keys => 0,
+            Self::KvAppendBatchedInt4KeysFp8Values => 0,
+            Self::GatedSiluQ8 => 0,
+            Self::F32Add => 0,
+            Self::EmbedGather => 0,
+            Self::F32Argmax => 64,
+            // the eight waves' pairs, then their eight counts
+            Self::F32ArgmaxPick => 96,
+            // the scan's 256 partials, the draw's words and the eight waves' peaks
+            Self::F32SampledPick => 2152,
+            // the scans' 256 three-word partials, the buckets, the draws' words, the peaks and
+            // the proposal's ids, weights and corrections
+            Self::F32SpeculativePick => 9712,
+            Self::ChainIds => 0,
+            Self::Q4GemvWave32 => 0,
+            Self::Q6Gemv => 0,
+            Self::SiluHalf => 0,
+            Self::HeadNormRotary => 0,
+            Self::HeadNormRotaryRows => 0,
+            Self::RotaryPairsTable => 0,
+            Self::RowMean => 0,
+            Self::KvAppendBatched512 => 0,
+            Self::KvAppendBatched256 => 0,
+            Self::AttentionFlashH64x32Bidirectional => 0,
+            Self::AttentionFlashDflash => 0,
+            Self::DflashConv => 0,
+            Self::AttentionFlashDspine => 0,
+            Self::AttentionFlashDspineSeats => 0,
+            Self::AttentionFlashDspineSeatsH16 => 0,
+            Self::AttentionFlashDspineSeatsH8 => 0,
+            // the workgroup's 256 partial sums
+            Self::DspineRowScale => 1024,
+            Self::DspineMessage => 0,
+            Self::DspineFinish => 0,
+            Self::DspineRankSum => 0,
+            Self::DspineResolve => 0,
+            Self::F32Top16 => 64,
+            Self::CopyFlat => 0,
+            Self::Q4GemvC2 => 0,
+            Self::AttentionFlashGemmaSliding => 0,
+            Self::AttentionFlashGemmaFull => 2048,
+            Self::GeluTanhHalf => 0,
+            Self::Stamp => 0,
+            Self::PrefillHalfMx => 0,
+            Self::SiluHalfMx => 0,
+            Self::RmsRow => 64,
+            // the eight waves' sums
+            Self::RmsRows => 32,
+            Self::RmsRowWide => 64,
+            Self::L2Row => 64,
+            Self::Elementwise => 0,
+            Self::RotaryPartial => 0,
+            Self::RotaryImrope => 0,
+            Self::ConvCausal => 32,
+            Self::DeltaRule => DELTA_RULE_SEGMENT,
+            Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,
+            Self::DeltaChunked => 18_560,
+            // kernel-forge's delta_wmma::GROUP_SEGMENT
+            Self::DeltaWmma => 50_432,
+            Self::AttentionWide => 8_320,
+            Self::AttentionWideInt4KeysFp8Values => 8_320,
+            Self::AttentionWideTiled => 8_320,
+            // two buffers of a key tile's sixteen key and sixteen value operands
+            Self::AttentionFlashWide => 32_768,
+            Self::Q8GemmF16 => 0,
+            Self::Q4GemmF16T1 => 0,
+            Self::Q4GemmF16T1c => 0,
+            Self::Q6GemmF16T1 => 0,
+            Self::Q6GemmF16T1c => 0,
+            Self::Q8GemmF16T1 => 0,
+            Self::Q8GemmF16T16 => 0,
+            Self::Q8GemmF16T32 => 0,
+            Self::HalfFlat => 0,
+            Self::SiluHalfFlat => 0,
+            Self::SiluHalfFlatMx => 0,
+            Self::HalfFlatMx => 0,
+            Self::HeadNormRotaryFp8 => 32,
+            Self::SigmoidGateHalfMx => 0,
+            Self::Q8GemvF16 => GEMV_GROUP_SEGMENT_BYTES,
+            Self::Q4GemvF16 => GEMV_GROUP_SEGMENT_BYTES,
+            Self::Q4GemvF16C2 => 0,
+            Self::NucleusSampling => 0,
+            Self::Nvfp4GemmF16 => 0,
+            Self::Nvfp4GemmF16T1 => 0,
+            Self::Nvfp4GemmF16T16 => 0,
+            Self::Nvfp4GemmF16T32 => 0,
+            Self::Mxfp4GemmF16 => 0,
+            Self::Mxfp4GemmF16T48 => 0,
+            // levels one and two of a cut sum (ADR-0049 slice S24-3)
+            Self::Mxfp4GemmF16T1 => super::qwen::GEMM_MXFP4_T1_CUT_SEGMENT,
+            Self::Mxfp4GemmF16T16 => super::qwen::GEMM_MXFP4_T16_CUT_SEGMENT,
+            Self::Mxfp4GemmF16T16Glu => 4_096,
+            // the four waves' accumulators of each token tile (TF-P02-131)
+            Self::Mxfp4GemmF16T64Glu => 16384,
+            Self::Bf16Rerank => 0,
+            Self::Q6Rerank => 0,
+            Self::Mxfp4GemmF16T32 => 0,
+            // two exchanges of four groups by two row tiles of 512-byte operands
+            Self::Mxfp4GemmF16T256 => 8_192,
+            // the streamed product keeps its cut sum's levels in registers and in rows of the
+            // output's shape (TF-P02-131)
+            Self::Mxfp4GemmF16T64 => 0,
+            // two exchanges of four groups by four row tiles of 512-byte operands
+            Self::Mxfp4GemmF16T256Glu => 16_384,
+            Self::MxQuantizeHalf => 0,
+            Self::Fp8QuantizeHalf => crate::kernels::qwen::FP8_QUANTIZE_GROUP_SEGMENT as u32,
+            Self::SiluHalfFlatFp8 => crate::kernels::qwen::SILU_FP8_GROUP_SEGMENT as u32,
+            Self::Bf16GemmF16 => 0,
+            Self::Bf16GemmF16T1 => 0,
+            Self::Bf16GemmF16T16 => 0,
+            Self::Bf16GemmF16T32 => 0,
+            Self::EmbedGatherBf16 => 0,
+            Self::Mxfp4Fp8CostProbe => 0,
+            Self::EmbedGatherQ8 => 0,
+            Self::Q5GemmF16 => 0,
+            Self::Q5GemmF16T32 => 0,
+            Self::Q5GemmF16T16 => 0,
+            Self::Q5GemmF16T1 => 0,
+            Self::AttentionFlashH128 => 0,
+            Self::AttentionFlashH128x32 => 0,
+            Self::AttentionFlashMha128 => 0,
+            Self::KvAppendBatched2048 => 0,
+            Self::AttentionDecodeMha128 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::MoeRoute => MOE_ROUTE_GROUP_SEGMENT,
+            Self::MoeGroup => MOE_GROUP_GROUP_SEGMENT,
+            Self::MoeGatherHalf => 0,
+            Self::Q4GemmF16Experts => 0,
+            Self::Q6GemmF16Experts => 0,
+            Self::MoeCombine => 0,
+            Self::AttentionFlashWideH12 => 32_768,
+            Self::AttentionFlashWideQ8 => 32_768,
+            Self::AttentionFlashWideQ16 => 32_768,
+            Self::AttentionFlashWideH6 => 32_768,
+            Self::AttentionWideGrid => 8_320,
+            Self::AttentionFlashWideGrid => 32_768,
+            Self::AttentionFlashWideGridH12 => 32_768,
+            Self::AttentionFlashWideGridH6 => 32_768,
+            Self::AttentionGridMerge => 0,
+            Self::CopyList => 0,
+            Self::AttentionFlashH4 => 0,
+            Self::AttentionFlashH8 => 0,
+            Self::AttentionFlashH12 => 0,
+            Self::AttentionFlashH16 => 0,
+            Self::AttentionDecodeFusedH4 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedH8 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedH12 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeFusedH16 => ATTENTION_DECODE_GROUP_SEGMENT,
+            Self::AttentionDecodeRowsH4 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsH8 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsH12 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::AttentionDecodeRowsH16 => ATTENTION_DECODE_ROWS_SEGMENT,
+            Self::KvAppendBatched128 => 0,
+            Self::KvAppendBatched384 => 0,
+            Self::RotaryBatchedHeads => 0,
+            // kernel-forge's attention_flash_fp8: two buffers of a tile's E4M3 operands
+            Self::AttentionFlashFp8 => 16_384,
+            Self::AttentionFlashFp8H12 => 16_384,
+            Self::AttentionFlashFp8H6 => 16_384,
+            // kernel-forge's attention_flash_fp8_cache: two buffers of a tile's codes
+            Self::AttentionFlashFp8Cache => 16_384,
+            Self::AttentionFlashFp8CacheH12 => 16_384,
+            Self::AttentionFlashFp8CacheH6 => 16_384,
+            Self::MxActivationFp8Maximum => 1_024,
+            Self::MxActivationFp8 => 0,
+            // the eight waves' sums and maxima
+            Self::RmsFp8 => 64,
+            Self::HalfFp8 => 0,
+            // two 64-value slab buffers of 128 rows in fragment order, and the fold's table
+            Self::Mxfp4W4a8T256 => 16_640,
+            // two slab buffers of the rows' and the tokens' sixteen-value groups, and the fold's table
+            Self::Mxfp4W4a8R32T16 => 6400,
+            Self::Mxfp4W4a8R64T16 => 10496,
+            Self::Mxfp4W4a8R64T64 => 16640,
+            // the token's maximum and its tree through the group segment
+            Self::Fp8ChannelActivation => {
+                crate::kernels::fp8_channel::ACTIVATION_GROUP_SEGMENT as u32
+            }
+            Self::Fp8ChannelMaximum => crate::kernels::fp8_channel::ACTIVATION_GROUP_SEGMENT as u32,
+            // two 64-value slab buffers of 128 rows in fragment order
+            Self::Fp8ChannelT256 => crate::kernels::fp8_channel::PROMPT_SEGMENT_BYTES as u32,
+            // two slab buffers of the rows' and the tokens' sixteen-value groups
+            Self::Fp8ChannelR32T16 => crate::kernels::fp8_channel::R32_T16_SEGMENT_BYTES as u32,
+            // the same at sixty-four rows
+            Self::Fp8ChannelR64T16 => crate::kernels::fp8_channel::R64_T16_SEGMENT_BYTES as u32,
+            // the same at sixty-four rows by sixty-four tokens
+            Self::Fp8ChannelR64T64 => crate::kernels::fp8_channel::R64_T64_SEGMENT_BYTES as u32,
+            // the MXFP4 prompt product's two exchanges of four groups by two row tiles
+            Self::Nvfp4GemmF16T256 => 8_192,
+            Self::AttentionFp8Fold => 0,
+            Self::AttentionFp8 => 0,
+            // one key tile's half-precision image (kernel-forge `SHARED_IMAGE_BYTES`)
+            Self::AttentionFp8Shared3 => super::schedule::FP8_SHARED_IMAGE_BYTES,
+            Self::AttentionFp8Shared4 => super::schedule::FP8_SHARED_IMAGE_BYTES,
+            Self::AttentionFp8Shared5 => super::schedule::FP8_SHARED_IMAGE_BYTES,
+            Self::AttentionFp8Shared6 => super::schedule::FP8_SHARED_IMAGE_BYTES,
+            Self::KvAppendFp8H128 => 0,
+            Self::KvAppendFp8H128Keys1 => 0,
+            Self::KvAppendFp8H128Keys2 => 0,
+            Self::KvAppendFp8H128Keys3 => 0,
+            Self::KvAppendFp8H128Keys4 => 0,
+            Self::KvAppendFp8R1024 => 0,
+            Self::KvAppendFp8R512 => 0,
+            Self::KvAppendFp8R256 => 0,
+            Self::EmbedGatherQ4 => 0,
+            Self::EmbedGatherQ5 => 0,
+            Self::EmbedGatherQ6 => 0,
+            Self::MlxAffineQ2GemmF16 => 0,
+            Self::MlxAffineQ2GemmF16T32 => 0,
+            Self::MlxAffineQ2GemmF16T16 => 0,
+            Self::MlxAffineQ2GemmF16T1 => 0,
+            Self::MlxAffineQ3GemmF16 => 0,
+            Self::MlxAffineQ3GemmF16T32 => 0,
+            Self::MlxAffineQ3GemmF16T16 => 0,
+            Self::MlxAffineQ3GemmF16T1 => 0,
+            Self::MlxAffineQ4GemmF16 => 0,
+            Self::MlxAffineQ4GemmF16T32 => 0,
+            Self::MlxAffineQ4GemmF16T16 => 0,
+            Self::MlxAffineQ4GemmF16T1 => 0,
+            Self::MlxAffineQ5GemmF16 => 0,
+            Self::MlxAffineQ5GemmF16T32 => 0,
+            Self::MlxAffineQ5GemmF16T16 => 0,
+            Self::MlxAffineQ5GemmF16T1 => 0,
+            Self::MlxAffineQ6GemmF16 => 0,
+            Self::MlxAffineQ6GemmF16T32 => 0,
+            Self::MlxAffineQ6GemmF16T16 => 0,
+            Self::MlxAffineQ6GemmF16T1 => 0,
+            Self::MlxAffineQ8GemmF16 => 0,
+            Self::MlxAffineQ8GemmF16T32 => 0,
+            Self::MlxAffineQ8GemmF16T16 => 0,
+            Self::MlxAffineQ8GemmF16T1 => 0,
+            Self::MlxAffineGather => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A variant is named after the program it builds.**
+    ///
+    /// The rule that keeps one name from meaning two programs, which is what the two lists this
+    /// replaced had let happen twice. Checked rather than asserted in prose: the variant's name in
+    /// snake case has to be the emitter's name without its prefix.
+    #[test]
+    fn every_variant_is_named_after_its_program() {
+        for program in Program::ALL {
+            let mut snake = String::new();
+            for (index, character) in format!("{program:?}").chars().enumerate() {
+                if character.is_ascii_uppercase() {
+                    if index != 0 {
+                        snake.push('_');
+                    }
+                    snake.push(character.to_ascii_lowercase());
+                } else {
+                    snake.push(character);
+                }
+            }
+            assert_eq!(
+                program.emitter(),
+                format!("emit_{snake}"),
+                "{program:?} does not name the program it builds"
+            );
+        }
+    }
+
+    /// **[`Program::ALL`] is a hand-kept copy of the enum**, and this is what keeps it honest.
+    ///
+    /// It sets the order the code objects sit in the shared buffer, so a variant declared and not
+    /// listed would have no descriptor and would dispatch whatever sits at index zero. The check
+    /// came from the dense engine's own list, which carried it for the same reason; it moved here
+    /// with the list it was about.
+    #[test]
+    fn every_declared_variant_is_listed_in_all() {
+        let text = include_str!("program.rs");
+        let body = text
+            .split_once("pub enum Program {")
+            .expect("the enum is declared here")
+            .1;
+        let body = body.split_once("\n}\n").expect("the enum ends").0;
+        let declared: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.ends_with(',') && !line.starts_with("//") && !line.starts_with("///")
+            })
+            .map(|line| line.trim_end_matches(','))
+            .collect();
+        assert_eq!(
+            declared.len(),
+            Program::COUNT,
+            "the enum declares {} programs and ALL lists {}",
+            declared.len(),
+            Program::COUNT
+        );
+        for variant in declared {
+            assert!(
+                Program::ALL
+                    .iter()
+                    .any(|program| format!("{program:?}") == variant),
+                "{variant} is declared and is not in ALL"
+            );
+        }
+    }
+
+    /// **The argument block is as wide as the widest program reads, derived from the assembly.**
+    ///
+    /// A program reads every field of its own block whether or not the caller wrote it, so the
+    /// block has to be wide enough for the reads and the caller has to clear it. Both halves of
+    /// that had drifted: the dense engine's block was a hundred and twenty-eight, sized for the
+    /// widest program *it* dispatched, while `delta_rule` takes a `dwordx4` at offset a hundred and
+    /// twenty and needs a hundred and thirty-six. One plan builder emitting that program into a
+    /// hundred-and-twenty-eight-byte block would have it reading over its neighbour's.
+    ///
+    /// The number comes out of the sources rather than out of anyone's memory of them, which is the
+    /// same reason `kernel-forge` reproduces every source rather than trusting the emitter.
+    /// **What the two builders share, and what each one has of its own, with a reason for each.**
+    ///
+    /// A plan builder for both families can only exist if every program one of them emits is either
+    /// emitted by the other or has a stated reason it is not. This is that statement, checked
+    /// against the tree.
+    ///
+    /// **This test replaced one that claimed containment, and the claim was wrong.** It read every
+    /// `Program::` in each builder, and `weight_bytes` — a match that classifies *every* program by
+    /// how much weight it streams — made the dense engine's set look like a subset of the mixed
+    /// one's. Naming a program in a weight-accounting arm is not dispatching it. Measured by what
+    /// is dispatched, neither set contains the other: five programs are dispatched from both
+    /// builders, twelve more moved to `kernels::product`, and each builder has eleven of its own.
+    ///
+    /// The eleven are not duplicates of the other eleven. They are different programs for different
+    /// model geometry: a rotary that turns part of a head against one that turns all of it, an
+    /// attention cut for one head width against one cut for another, a gated activation over
+    /// quantized rows against one over half-precision rows.
+    #[test]
+    fn the_two_builders_share_what_they_share_and_the_rest_is_declared() {
+        /// Dispatched from both plan builders, each from its own file.
+        const SHARED: [&str; 9] = [
+            // **Both engines now move a batched step's rows with it.** It was the dense builder's
+            // own until `TF-P02-058`, whose batched head writes a tile of logits into VRAM and has
+            // the card copy out the rows the host asked for.
+            "CopyFlat",
+            "EmbedGather",
+            "F32Argmax",
+            "KvAppendBatched",
+            // **The appends of a row of 256 and 512 elements**: the mixed engine's for a key head of
+            // 256 and the Llama encoders' row, the dense engine's for two and four of its key heads
+            // of 128 on a tensor-parallel group's card (ADR-0049 S24-7b). A row is a row whoever
+            // reads it back.
+            "KvAppendBatched256",
+            "KvAppendBatched512",
+            // **Both engines write the narrow cache with the same program.** A packed row is the
+            // same row whichever attention reads it back, and this is what says so. Only the pair's
+            // append is shared: the recurrent engine has no reader for four-bit keys beside
+            // half-precision values, so it never writes that cache either.
+            "KvAppendBatchedInt4KeysFp8Values",
+            "PrefillHalf",
+            "SiluHalf",
+        ];
+        /// The dense builder's own, and why the other has no arm for it.
+        const DENSE_ONLY: [(&str, &str); 52] = [
+            (
+                "KvAppendFp8H128",
+                "the batched append of the dense engine's FP8 cache: scaled key codes by heads of 128 beside plain value codes (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "KvAppendFp8H128Keys1",
+                "the same over 1 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "KvAppendFp8H128Keys2",
+                "the same over 2 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "KvAppendFp8H128Keys3",
+                "the same over 3 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "KvAppendFp8H128Keys4",
+                "the same over 4 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionFlashFp8KeysFp8Values",
+                "the prompt attention over that cache",
+            ),
+            (
+                "AttentionFlashFp8KeysFp8ValuesH4",
+                "the same over 1 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionFlashFp8KeysFp8ValuesH8",
+                "the same over 2 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionFlashFp8KeysFp8ValuesH12",
+                "the same over 3 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionFlashFp8KeysFp8ValuesH16",
+                "the same over 4 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeFusedFp8",
+                "the fused decode step over that cache, which appends the step's own position by the batched append's rule",
+            ),
+            (
+                "AttentionDecodeFusedFp8H4",
+                "the same over 1 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeFusedFp8H8",
+                "the same over 2 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeFusedFp8H12",
+                "the same over 3 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeFusedFp8H16",
+                "the same over 4 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeRowsFp8",
+                "the verify pass's rows reader over that cache",
+            ),
+            (
+                "AttentionDecodeRowsFp8H4",
+                "the same over 1 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeRowsFp8H8",
+                "the same over 2 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeRowsFp8H12",
+                "the same over 3 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionDecodeRowsFp8H16",
+                "the same over 4 of a tensor group's key heads of 128, the share of one card (ADR-0050 amendment of 2026-11-27)",
+            ),
+            (
+                "AttentionFlashH4",
+                "the prompt attention over one key head of 128 and its four query heads on a dense tensor-parallel group's card (S24-7b)",
+            ),
+            (
+                "AttentionFlashH8",
+                "the same over two key heads of 128, a dense pair's half on four cards or more (S24-7b)",
+            ),
+            (
+                "AttentionFlashH12",
+                "the same over three key heads of 128, the busiest card of a dense group of three (S24-7b)",
+            ),
+            (
+                "AttentionFlashH16",
+                "the same over four key heads of 128, one card of a dense pair (S24-7b)",
+            ),
+            (
+                "AttentionDecodeFusedH4",
+                "the fused decode attention over one key head of 128 on a dense tensor-parallel group's card (S24-7b)",
+            ),
+            (
+                "AttentionDecodeFusedH8",
+                "the same over two key heads of 128 (S24-7b)",
+            ),
+            (
+                "AttentionDecodeFusedH12",
+                "the same over three key heads of 128, its six groups padded to eight (S24-7b)",
+            ),
+            (
+                "AttentionDecodeFusedH16",
+                "the same over four key heads of 128, one card of a dense pair (S24-7b)",
+            ),
+            (
+                "AttentionDecodeRowsH4",
+                "the verify pass's multi-row attention over one key head of 128 on a dense group's card (S24-7b)",
+            ),
+            (
+                "AttentionDecodeRowsH8",
+                "the same over two key heads of 128 (S24-7b)",
+            ),
+            (
+                "AttentionDecodeRowsH12",
+                "the same over three key heads of 128, its six groups padded to eight (S24-7b)",
+            ),
+            (
+                "AttentionDecodeRowsH16",
+                "the same over four key heads of 128, one card of a dense pair (S24-7b)",
+            ),
+            (
+                "KvAppendBatched128",
+                "the cache append over one key head of 128 on a dense tensor-parallel group's card (S24-7b)",
+            ),
+            (
+                "KvAppendBatched384",
+                "the cache append over three key heads of 128 on a dense tensor-parallel group's card (S24-7b)",
+            ),
+            (
+                "RotaryBatchedHeads",
+                "turns a token of twelve query heads or three key heads, no power of two, on a dense group's card (S24-7b)",
+            ),
+            (
+                "AttentionDecodeRows",
+                "the verify pass's attention over a seat's run of rows, cut for the fused \
+                 program's head of a hundred and twenty-eight (TF-P02-021)",
+            ),
+            (
+                "KvAppendBatchedInt4Keys",
+                "four-bit keys beside half-precision values, a pair only the dense engine reads",
+            ),
+            (
+                "AttentionDecodeFused",
+                "one dispatch over several seats, which the mixed engine has no batched step to use",
+            ),
+            // The three the four-bit key cache adds, each beside the one it is a variant of. They
+            // are the dense builder's own for the same reason those are: `TF-P02-067` wrote the
+            // dense engine's pair of readers and its pair of writers, and the recurrent engine's
+            // two readers are a step of their own.
+            (
+                "AttentionDecodeInt4Keys",
+                "the same batched decode step over a four-bit key cache",
+            ),
+            (
+                "AttentionDecodeInt4KeysFp8Values",
+                "the same again with the value stream in eight-bit floats",
+            ),
+            (
+                "AttentionFlashInt4KeysFp8Values",
+                "the prompt attention over that same pair of narrow streams",
+            ),
+            (
+                "AttentionFlashInt4Keys",
+                "the same prompt attention over a four-bit key cache",
+            ),
+            (
+                "AttentionFlash",
+                "cut for this family's head width, which the emitter carries as an immediate",
+            ),
+            (
+                "F32Add",
+                "a residual add of its own, which the mixed engine folds into the product before it",
+            ),
+            (
+                "Q4GemvC2",
+                "a two-column matrix-vector probe of this engine's own",
+            ),
+            (
+                "Q4GemvWave32",
+                "named by that probe as well as by `kernels::product`, which is where the dispatch lives",
+            ),
+            (
+                "RmsBatched",
+                "normalizes a tile of tokens; the mixed engine normalizes a row at a time",
+            ),
+            (
+                "Q4GemmF16T1c",
+                "a single row's product over token zero of a batched step's tile (speculation phase 2)",
+            ),
+            (
+                "Q6GemmF16T1c",
+                "the same single-row product over `Q6_K` planes",
+            ),
+            (
+                "RotaryBatched",
+                "turns a whole head; the mixed engine's model turns part of one",
+            ),
+            ("RotaryHalf", "the same, over half-precision rows"),
+            (
+                "RotaryInt4",
+                "the same over a four-bit row, which the mixed engine grafts no span into",
+            ),
+        ];
+        /// The mixed builder's own, and why.
+        const MIXED_ONLY: [(&str, &str); 87] = [
+            (
+                "F32SampledPick",
+                "the sampled pick of ABI 45 group 42, which only the mixed engine makes on the card",
+            ),
+            (
+                "F32SpeculativePick",
+                "the speculative pick of ABI 46 group 42, which only the mixed engine makes on the card",
+            ),
+            (
+                "ChainIds",
+                "the chained greedy step's prologue of ABI 44 group 41, which only the mixed engine chains",
+            ),
+            (
+                "Q4GemmF16",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q4GemmF16T32",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q5GemmF16",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q5GemmF16T32",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q6GemmF16",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q6GemmF16T32",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q8GemmF16T32",
+                "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Q8GemmF16",
+                "the wide Q8_0 product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the dense engine's encoder names it through its product table",
+            ),
+            (
+                "F32ArgmaxPick",
+                "the greedy pick of ABI 32 group 33 (ADR-0063), which only the mixed engine makes on the card; the dense engine's picks are its rows' scans on the host",
+            ),
+            (
+                "Mxfp4GemmF16",
+                "the wide MXFP4 product a pass of 33 to 48 real rows narrows to 48 tokens (TF-P02-101)",
+            ),
+            (
+                "Mxfp4GemmF16T48",
+                "the wide MXFP4 product over the 48 tokens of a pass of 33 to 48 real rows (TF-P02-101)",
+            ),
+            (
+                "Mxfp4GemmF16T256Glu",
+                "a prompt's gate and up products with the gated activation as the epilogue (TF-P02-095 S16)",
+            ),
+            (
+                "Mxfp4GemmF16T16Glu",
+                "a verify pass's gate and up products with the gated activation as the epilogue (TF-P02-095 S18)",
+            ),
+            (
+                "PrefillHalfMx",
+                "a prompt tile's conversion with the MXFP4 activation quantization folded in (TF-P02-095 S16)",
+            ),
+            (
+                "SiluHalfMx",
+                "a prompt tile's gated activation with the MXFP4 activation quantization folded in (TF-P02-095 S16)",
+            ),
+            (
+                "SiluHalfFlatMx",
+                "a single token's gated activation with the MXFP4 activation quantization folded in (TF-P02-104)",
+            ),
+            (
+                "HalfFlatMx",
+                "a batched step's flat rows converted with the MXFP4 activation quantization folded in (TF-P02-104)",
+            ),
+            (
+                "SigmoidGateHalfMx",
+                "the attention output gate with its MXFP4 half form stored on both cards of a pair, one token's row or a batched step's tile (TF-P02-104)",
+            ),
+            (
+                "HeadNormRotaryFp8",
+                "a gated attention head's norm, partial rotary and FP8 append in one pass (TF-P02-104)",
+            ),
+            (
+                "AttentionWideRows",
+                "the verify pass's attention over a seat's run of rows, cut for the wide \
+                 attention's head of two hundred and fifty-six (TF-P02-021)",
+            ),
+            (
+                "RotaryPairsTable",
+                "the Llama bidirectional encoders' rotary over adjacent pairs (TF-P02-079)",
+            ),
+            (
+                "RowMean",
+                "the mean-pooling output of the encode word (TF-P02-079)",
+            ),
+            (
+                "AttentionFlashH64x32Bidirectional",
+                "the Llama bidirectional encoders' attention, 32 heads of 64 (TF-P02-079)",
+            ),
+            (
+                "HeadNormRotary",
+                "a plain query's head norm and rotary in one pass, heads of 128 (TF-P02-079)",
+            ),
+            ("AttentionFlashWide", "cut for this family's head width"),
+            (
+                "AttentionFlashH128",
+                "dense `qwen3`'s prompt attention, at sixteen heads of 128 (TF-P02-079)",
+            ),
+            (
+                "AttentionFlashH128x32",
+                "Qwen3-Reranker 4B's prompt attention, at thirty-two heads of 128 (TF-P02-079)",
+            ),
+            (
+                "AttentionFlashMha128",
+                "the routed engine's prompt attention, sixteen heads of 128 over sixteen key heads (ADR-0066)",
+            ),
+            (
+                "KvAppendBatched2048",
+                "the routed engine's cache append at a row of 2,048 (ADR-0066)",
+            ),
+            (
+                "AttentionFlashFp8",
+                "the lossy W4A8 mode's E4M3 prompt attention (TF-P02-095 S18, default off)",
+            ),
+            (
+                "AttentionFlashFp8Cache",
+                "the default FP8 mode's prompt attention over the FP8 cache (TF-P02-095 S23)",
+            ),
+            (
+                "AttentionFlashFp8CacheH12",
+                "the default FP8 mode's prompt attention over the FP8 cache on a pair (TF-P02-095 S23)",
+            ),
+            (
+                "AttentionFlashFp8CacheH6",
+                "the default FP8 mode's prompt attention over one key head of a group's card (S24-7)",
+            ),
+            (
+                "AttentionFlashFp8H12",
+                "the lossy W4A8 mode's E4M3 prompt attention on a tensor-parallel pair (TF-P02-095 S18)",
+            ),
+            (
+                "AttentionFlashFp8H6",
+                "the lossy W4A8 mode's E4M3 prompt attention over one key head of a group's card (S24-7)",
+            ),
+            (
+                "AttentionFlashWideH12",
+                "one card's half of a tensor-parallel pair's prompt attention (TF-P02-095 S13)",
+            ),
+            (
+                "AttentionFlashWideQ8",
+                "Qwen3.5 0.8B's prompt attention, 8 heads of 256 over 2 key heads (TF-P02-104)",
+            ),
+            (
+                "AttentionFlashWideQ16",
+                "Qwen3.5 4B's prompt attention, 16 heads of 256 over 4 key heads (TF-P02-104)",
+            ),
+            (
+                "AttentionFlashWideH6",
+                "one card's key head of a tensor-parallel group's prompt attention (S24-7)",
+            ),
+            (
+                "AttentionWideGrid",
+                "the decode and verify attention of one sequence slice of a tensor-parallel grid (S24-8)",
+            ),
+            (
+                "AttentionFlashWideGrid",
+                "the prompt attention of one sequence slice of a grid over every key head (S24-8)",
+            ),
+            (
+                "AttentionFlashWideGridH12",
+                "the prompt attention of one sequence slice of a grid over two key heads (S24-8)",
+            ),
+            (
+                "AttentionFlashWideGridH6",
+                "the prompt attention of one sequence slice of a grid over one key head (S24-8)",
+            ),
+            (
+                "MxActivationFp8Maximum",
+                "the lossy W4A8 prompt product prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "MxActivationFp8",
+                "the lossy W4A8 prompt product prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "HalfFp8",
+                "the lossy W4A8 prototype's gated activation into E4M3 (TF-P02-095 S17, default off)",
+            ),
+            (
+                "RmsFp8",
+                "the lossy W4A8 prototype's fused normalization into E4M3 (TF-P02-095 S17, default off)",
+            ),
+            (
+                "Mxfp4W4a8T256",
+                "the lossy W4A8 prompt product prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "AttentionFp8Fold",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "AttentionFp8",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "AttentionFp8Shared3",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "AttentionFp8Shared4",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "AttentionFp8Shared5",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "AttentionFp8Shared6",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "KvAppendFp8R1024",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "KvAppendFp8R512",
+                "the lossy FP8 cache prototype (TF-P02-095 S14, default off)",
+            ),
+            (
+                "KvAppendFp8R256",
+                "the FP8 cache over one key head of a tensor-parallel group's card (S24-7)",
+            ),
+            (
+                "MxQuantizeHalf",
+                "the W4A4 activation quantization before every MXFP4 product (TF-P02-095)",
+            ),
+            (
+                "SiluHalfFlatFp8",
+                "a single token's gated activation with the decode-activation FP8 option's per-token \
+                 quantization folded in (TF-P02-104, S2-2)",
+            ),
+            (
+                "Fp8QuantizeHalf",
+                "the per-token E4M3 activation quantization of the decode-activation FP8 option, \
+                 put in place of MxQuantizeHalf in a step or verify pass (TF-P02-104)",
+            ),
+            (
+                "EmbedGatherBf16",
+                "the interleaved BF16 embedding of the Quark W4A4 MXFP4 file (TF-P02-095)",
+            ),
+            (
+                "EmbedGatherQ4",
+                "the interleaved `Q4_K` embedding of the stock Qwen 3.8 27B `Q4_K_M` file (code 7)",
+            ),
+            (
+                "EmbedGatherQ5",
+                "the interleaved `Q5_K` embedding of the `UD-Q5_K_XL` EmbeddingGemma file (TF-P02-089)",
+            ),
+            (
+                "EmbedGatherQ6",
+                "the interleaved `Q6_K` embedding dense `qwen3` ties its head to (TF-P02-079)",
+            ),
+            (
+                "MlxAffineGather",
+                "the MLX affine embedding dense `qwen3` ties its head to (ADR-0016 v3, TF-P02-079)",
+            ),
+            (
+                "EmbedGatherQ8",
+                "the interleaved `Q8_0` embedding only the NVFP4 profile's file stores",
+            ),
+            (
+                "AttentionFlashWideInt4KeysFp8Values",
+                "the same prompt attention over a four-bit key cache and eight-bit float values",
+            ),
+            (
+                "AttentionWideInt4KeysFp8Values",
+                "the same continuation attention over that same pair of narrow streams",
+            ),
+            (
+                "AttentionWide",
+                "the sliced single-token attention of this family",
+            ),
+            ("AttentionWideTiled", "its tiled prompt attention"),
+            (
+                "ConvCausal",
+                "the recurrence's causal convolution, which a dense model has none of",
+            ),
+            ("DeltaChunked", "the chunked delta rule"),
+            (
+                "DeltaWmma",
+                "the lossy W4A8 mode's delta rule on the matrix unit (TF-P02-095 S17, default off)",
+            ),
+            ("DeltaRule", "the single-step delta rule"),
+            (
+                "Elementwise",
+                "the gates the recurrence and the attention output pass through",
+            ),
+            (
+                "HalfFlat",
+                "a flat conversion this engine needs and the other does its own way",
+            ),
+            (
+                "RmsRow",
+                "normalizes one row, which is what a schedule of one token at a time asks for",
+            ),
+            (
+                "RmsRows",
+                "a prompt's per-head norms, several narrow rows a workgroup (TF-P02-095 S18)",
+            ),
+            (
+                "RotaryPartial",
+                "turns part of a head, which is what this family declares",
+            ),
+            (
+                "RotaryImrope",
+                "turns an image pass's rows at their three position ids (ADR-0065 S4a-2)",
+            ),
+            ("SiluHalfFlat", "the flat gated activation"),
+            (
+                "GeluTanhHalf",
+                "Gemma's tanh GELU times its feed or per-layer input",
+            ),
+            (
+                "AttentionFlashGemmaSliding",
+                "Gemma's inclusive bidirectional local window at head 256",
+            ),
+            (
+                "AttentionFlashGemmaFull",
+                "Gemma's full bidirectional attention at head 512",
+            ),
+        ];
+
+        fn dispatched(files: &[&str], classifiers: &[&str]) -> std::collections::BTreeSet<String> {
+            let text = files
+                .iter()
+                .map(|file| {
+                    let path = format!("{}/src/kernels/{file}", env!("CARGO_MANIFEST_DIR"));
+                    std::fs::read_to_string(&path).expect("a builder this backend ships")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut body = text
+                .split("\n#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or(&text)
+                .to_owned();
+            // **A match that classifies every program is not a dispatch of every program.** Cutting
+            // these out is the whole difference between this test and the one it replaced.
+            for name in classifiers {
+                let Some(at) = body.find(&format!("fn {name}")) else {
+                    panic!(
+                        "{files:?} no longer hold {name}, so this test is reading the wrong thing"
+                    );
+                };
+                let open = body[at..].find('{').expect("a body") + at;
+                let mut depth = 0usize;
+                let mut end = open;
+                for (offset, character) in body[open..].char_indices() {
+                    match character {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = open + offset + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                body.replace_range(open..end, "{}");
+            }
+            let mut found = std::collections::BTreeSet::new();
+            for line in body.lines() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let mut rest = line;
+                while let Some(at) = rest.find("Program::") {
+                    rest = &rest[at + "Program::".len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() && name != "ALL" && name != "COUNT" {
+                        found.insert(name);
+                    }
+                }
+            }
+            found
+        }
+
+        // **The cache trio is chosen in `catalogue.rs` and dispatched from `chunk.rs`.** It moved
+        // there because choosing the writer and the reader in three separate places is how the
+        // recurrent engine came to write halves and read codes; the builder is still the caller, so
+        // the file the choice lives in belongs to its surface.
+        let dense = dispatched(&["chunk.rs", "catalogue.rs"], &[]);
+        // `flat_row_products` names the sixteen-token and single-token products it turns one into the
+        // other; the product module chooses them (`matrix_program`), as it does for every product
+        let mixed = dispatched(
+            &["schedule.rs"],
+            &["weight_bytes", "residual_product", "flat_row_products"],
+        );
+        let declared_shared: std::collections::BTreeSet<String> =
+            SHARED.iter().map(|name| (*name).to_owned()).collect();
+        let declared_dense: std::collections::BTreeSet<String> = DENSE_ONLY
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        let declared_mixed: std::collections::BTreeSet<String> = MIXED_ONLY
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+
+        assert_eq!(
+            dense
+                .intersection(&mixed)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            declared_shared,
+            "the programs both builders dispatch are not the ones declared here"
+        );
+        assert_eq!(
+            dense
+                .difference(&mixed)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            declared_dense,
+            "the dense builder's own programs are not the ones declared here"
+        );
+        assert_eq!(
+            mixed
+                .difference(&dense)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            declared_mixed,
+            "the mixed builder's own programs are not the ones declared here"
+        );
+        for (name, reason) in DENSE_ONLY.iter().chain(MIXED_ONLY.iter()) {
+            assert!(
+                reason.len() > 20,
+                "{name} is one builder's own and the reason given for it says nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn the_argument_block_covers_every_program() {
+        let widths = [
+            ("dword", 4usize),
+            ("dwordx2", 8),
+            ("dwordx4", 16),
+            ("dwordx8", 32),
+            ("dwordx16", 64),
+        ];
+        let mut widest = 0usize;
+        let mut widest_by = "";
+        for program in Program::ALL {
+            let Some(name) = program.source() else {
+                continue;
+            };
+            let path = format!("{}/asm/{name}", env!("CARGO_MANIFEST_DIR"));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{name} is this program's source: {error}"));
+            for line in text.lines().map(str::trim) {
+                let Some(rest) = line.strip_prefix("s_load_") else {
+                    continue;
+                };
+                let Some((form, rest)) = rest.split_once(' ') else {
+                    continue;
+                };
+                let Some(bytes) = widths
+                    .iter()
+                    .find(|(shape, _)| *shape == form)
+                    .map(|(_, bytes)| *bytes)
+                else {
+                    continue;
+                };
+                // Only the loads addressed off the kernarg pointer describe the block.
+                let Some(after) = rest.split("s[0:1],").nth(1) else {
+                    continue;
+                };
+                let word = after.split_whitespace().next().unwrap_or("");
+                let offset = word
+                    .strip_prefix("0x")
+                    .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+                    .or_else(|| word.parse::<usize>().ok());
+                let Some(offset) = offset else {
+                    continue;
+                };
+                if offset + bytes > widest {
+                    widest = offset + bytes;
+                    widest_by = name;
+                }
+            }
+        }
+        assert!(
+            widest > 0,
+            "no source named a kernarg read, so this proves nothing"
+        );
+        assert!(
+            KERNARG_BLOCK >= widest,
+            "{widest_by} reads {widest} bytes of its argument block and the arena gives each \
+             dispatch {}",
+            KERNARG_BLOCK
+        );
+    }
+
+    /// **Every program of the list builds and validates off the card**, through the calls
+    /// `load_every_program` makes before it writes a byte to the card, and its image fits a slot:
+    /// a program that outgrew its module's code (window a49-attention8: `AttentionWideRows` at
+    /// 77,752 bytes against 32,768) or broke its descriptor fails the gate here, not a card's load.
+    #[test]
+    fn every_program_builds_and_validates_off_the_card() {
+        for program in Program::ALL {
+            let module = program
+                .build(Emitter::gfx1201())
+                .unwrap_or_else(|error| panic!("{program:?} emission failed: {error:?}"));
+            module
+                .validate()
+                .unwrap_or_else(|error| panic!("{program:?} validation failed: {error:?}"));
+            assert!(
+                module.image.len() as u64 <= MODULE_BYTES,
+                "{program:?} is a {}-byte image and a slot holds {MODULE_BYTES}",
+                module.image.len()
+            );
+        }
+    }
+
+    /// A source this list names has to be a file the tree carries.
+    #[test]
+    fn every_source_this_list_names_exists() {
+        for program in Program::ALL {
+            let Some(name) = program.source() else {
+                continue;
+            };
+            let path = format!("{}/asm/{name}", env!("CARGO_MANIFEST_DIR"));
+            assert!(
+                std::path::Path::new(&path).is_file(),
+                "{program:?} names {name} and the tree does not carry it"
+            );
+        }
+    }
+
+    /// No two variants build the same program, and none is listed twice.
+    #[test]
+    fn every_program_is_listed_once() {
+        let mut seen: Vec<&'static str> = Program::ALL.iter().map(|p| p.emitter()).collect();
+        let listed = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(
+            listed,
+            Program::COUNT,
+            "ALL does not list every program once"
+        );
+        assert_eq!(seen.len(), listed, "two variants build the same program");
+    }
+}

@@ -1,0 +1,43 @@
+[package]
+name = "tenta-speculative"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+# `TokenId`, the canonical encoder and the `CheckpointKind::Speculation` slot this crate fills.
+# `TF-P02-016`/`TF-P02-019` own them; this crate does not define a second speculation checkpoint.
+tenta-request-runtime = { path = "../request-runtime" }
+# The three capability types `FlowBackend` names in its own signatures. Direct edges rather than a
+# re-export through `tenta-request-runtime`, because adding a re-export there would be a change to
+# a crate this card does not own; both are already in this crate's transitive graph through the
+# request runtime, so nothing new enters the build.
+tenta-device = { path = "../device" }
+tenta-executor = { path = "../executor" }
+# The token mask, the constraint contract and the grammar limits. Chapter 25 requires the mask in
+# `verify` to be the mask of the path without speculation, so there is one producer of masks and
+# this crate is not it.
+tenta-structured-output = { path = "../structured-output" }
+# The sampling pipeline, the counter-based generator and the logit vector. Verification *is* the
+# non-speculative selection run against the target's logits, so it calls this pipeline rather than
+# reimplementing a selection.
+tenta-processors = { path = "../processors" }
+# The metric inventory the three speculation quantities already have names in, and `ADR-0003`'s
+# trial set, mean, sample deviation and Student interval.
+tenta-telemetry = { path = "../telemetry" }
+# The SHA-256 every pinned drafter file is verified against before it takes its final name.
+sha2.workspace = true
+
+[dev-dependencies]
+tenta-memory = { path = "../memory" }
+tenta-security = { path = "../security" }
+tenta-state = { path = "../state" }
+# The exact CPU reference. The target model the equivalence and exactness tests run against is
+# built out of its operators, so "what the target would have produced on its own" is decided by an
+# independent CPU computation and not by a second copy of this crate's own selection.
+tenta-reference = { path = "../reference" }

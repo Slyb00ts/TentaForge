@@ -1,0 +1,28 @@
+[package]
+name = "tenta-tensor-parallel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The group runtime's membership, epochs, fencing and canonical reduction schedule (ADR-0049
+# decision 9): a tensor group is a `Communicator` over a rank-tree `Topology`, and every sum it
+# answers is that schedule executed by the crate's own `execute_schedule`. Nothing here re-derives
+# a fold order, a membership hash or "is this epoch fenced".
+tenta-collectives = { path = "../collectives" }
+# The node identity, control epoch and control gate the collectives crate speaks in.
+tenta-transport = { path = "../transport" }
+# `CommunicatorId`, the identity a communicator is named by.
+tenta-ir = { path = "../ir" }
+# The tenant and security context a group's endpoints carry.
+tenta-core-types = { path = "../core-types" }
+# The ABI 22 compute-precision plan's role row and its `tensor-parallel-exchange` constants
+# (ADR-0050): the exchange's precision is read from that row, never from a second spelling of it.
+tenta-device = { path = "../device" }
+# The execution manifest a rank's shards are read off (ADR-0049 decision 6, slice S24-4): the host's
+# span ledger and the backend's arena window are one function of the same tensors.
+tenta-execution-artifact = { path = "../execution-artifact" }

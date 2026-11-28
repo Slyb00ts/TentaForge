@@ -1,0 +1,69 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenta_ir::{ElementType, HighNode, StateKind, TensorSpec, WeightEncoding, state_effect};
+
+    #[test]
+    fn deltanet_lowers_to_ordered_convolution_and_recurrence() {
+        let tokens = HighNode {
+            id: NodeId(0),
+            operation: HighOperation::TokenInput,
+            inputs: Vec::new(),
+            output: TensorSpec::new(ElementType::U32, vec![1, 1]).expect("tokens"),
+            state_effects: Vec::new(),
+        };
+        let embedding = HighNode {
+            id: NodeId(1),
+            operation: HighOperation::TokenEmbedding {
+                weights: WeightEncoding::Q8_0,
+            },
+            inputs: vec![NodeId(0)],
+            output: TensorSpec::new(ElementType::F32, vec![1, 1, 16]).expect("embedding"),
+            state_effects: Vec::new(),
+        };
+        let delta = HighNode {
+            id: NodeId(2),
+            operation: HighOperation::GatedDeltaNet {
+                qkv: WeightEncoding::Nvfp4,
+                alpha: WeightEncoding::Q8_0,
+                beta: WeightEncoding::Q8_0,
+                output: WeightEncoding::Q8_0,
+            },
+            inputs: vec![NodeId(1)],
+            output: embedding.output.clone(),
+            state_effects: vec![
+                state_effect(StateKind::Convolution),
+                state_effect(StateKind::Recurrent),
+            ],
+        };
+        let high = ValidatedHighGraph::new(vec![tokens, embedding, delta]).expect("high graph");
+        let lowered = lower_to_core(&high).expect("lowered graph");
+        let operations: Vec<_> = lowered
+            .graph
+            .nodes()
+            .iter()
+            .map(|node| node.operation)
+            .collect();
+        assert_eq!(
+            operations,
+            vec![
+                CoreOperation::TokenInput,
+                CoreOperation::EmbeddingGather {
+                    weights: WeightEncoding::Q8_0
+                },
+                CoreOperation::DeltaConvolution,
+                CoreOperation::DeltaRecurrentUpdate {
+                    qkv: WeightEncoding::Nvfp4,
+                    alpha: WeightEncoding::Q8_0,
+                    beta: WeightEncoding::Q8_0,
+                    output: WeightEncoding::Q8_0,
+                },
+            ]
+        );
+        assert!(
+            lowered
+                .required_capabilities
+                .contains(&Capability::DeltaRecurrence)
+        );
+    }
+}

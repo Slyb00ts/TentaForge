@@ -1,0 +1,9 @@
+# The smallest healthy High graph; also the worked charge trace in charge-table.md.
+phase high
+node 0 TokenInput - U32 1,4 -
+node 1 TokenEmbedding:Q4K 0 F32 1,4,16 -
+expect-validation Ok
+core 0 TokenInput - U32 1,4 -
+core 1 EmbeddingGather:Q4K 0 F32 1,4,16 -
+expect-lowering Ok
+expect-capabilities QuantizedProjection

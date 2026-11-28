@@ -1,0 +1,4798 @@
+// =============================================================================
+// File: graph.rs
+// Description: The NVIDIA backend's tensor-graph loads (TF-P02-080 NV-2, ADR-0045): group 13 for an onnx-graph v1
+//              head and group 21's begin_graph_load and run_graph on a CUDA card: the shared admission and (unfused)
+//              program, the weights span, one device buffer a seat, the graph kernels of
+//              `emitter::kernels::graph_program` launched in program order on the card's default stream.
+// Example: let answer = graph::begin(&device, &context, &hash, bytes, &load, &inputs, &outputs)?;
+// =============================================================================
+
+//! **What runs is the shared program** ([`tenta_schedule::graph`]): a head is admitted with
+//! [`GPU_F32_REALIZATIONS`], the unfused [`fuse`] gives the dispatches in order and the arena plan of exactly those
+//! dispatches, and every value's place (an input, a weight of the span, a slot of the seat's arena or an output
+//! port) is read from that plan. The kernels are the NV-1 ones, bit for bit the CPU backend's (Sigmoid within the
+//! `ulp4-or-flush` class).
+//!
+//! **A seat is one device buffer**: its arena, then the request inputs at the staging layout's offsets, then the
+//! output ports. A request writes its inputs into the buffer, launches every dispatch on the default stream (so
+//! they run in order with no barrier), waits once and reads each output port back into the caller's buffer.
+//!
+//! **A run holds its seat, not the lock** (as the AMD backend's does): `run_graph` takes the load's run state out
+//! of the record under the lock and gives it back afterwards, so a release while a run is in flight answers `BUSY`,
+//! as does a second run of the same load. A request whose completion is not proven fences the load.
+//!
+//! **`UNSUPPORTED` only at load**: admission's refusals and a graph this backend's kernels do not take (a value of
+//! more than four axes). A run answers `INVALID`, `BUSY`, `DEVICE_LOST` or `PANIC`.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use crate::driver::ffi::CapturedGraph;
+use crate::driver::{Arg, Card, DeviceBuffer, DriverError, Function, Stream};
+use crate::emitter::kernels::graph_conv_mma as conv_mma;
+use crate::emitter::kernels::graph_program as kernels;
+use crate::kernel::Target;
+use crate::plugin::executor::ModelDevice;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_device::plugin::graph::{
+    GRAPH_MAX_REQUESTS, GRAPH_MAX_SEATS, graph_signature_hash, graph_snapshot_hash,
+};
+use tenta_device::plugin::groups::GroupFunction;
+use tenta_device::plugin::refusal::{BackendRefusal, RefusalClass};
+use tenta_device::plugin::repr::{
+    ContentHashRepr, GraphLoadAnswerRepr, GraphLoadRepr, GraphOutputRepr, GraphPortRepr,
+    GraphTensorRepr, ModelArtifactLoadCapabilityRepr, ModelHandle, ModelLoadContextRepr,
+    ModelLoadHandle, ProfileRefRepr, SeatContextRepr, SecurityEnvelope, WorkspaceHandle,
+};
+use tenta_device::plugin::status::Status;
+use tenta_execution_artifact::{
+    ExecutionManifest, LeafLedger, LeafRefusal, OnnxGraphHead, OnnxGraphParseLimits,
+    OnnxGraphPortRow, ProfileDescriptor, decode_onnx_graph_head, onnx_graph_body_hash,
+    onnx_graph_dtype_width, onnx_graph_identity,
+};
+use tenta_schedule::graph::{
+    FusedProgram, FusedStep, GPU_F32_REALIZATIONS, GraphOp, GraphProgram, GraphRefusal,
+    StagingLayout, ValueLocation, admit, fuse_views,
+};
+
+/// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
+const HANDLE_TAG: u64 = 1 << 62;
+
+/// **The graph class cap** (S6 packet §8 rule 1): the device bytes of every live graph load on one card together (the
+/// card's `Graph { cap }` account), a cap and not a reservation, the figure the host's `graph_class_quota` answers for a
+/// GPU backend's device.
+pub(crate) const NVIDIA_GRAPH_CLASS_CAP: u64 = 2 << 30;
+
+/// The graph class cap, for the host to compare its own quota with (ADR-0045 amendment of 2026-11-01).
+#[must_use]
+pub const fn graph_class_cap() -> u64 {
+    NVIDIA_GRAPH_CLASS_CAP
+}
+
+/// The unit a seat's answered arena is rounded to (the card's allocation granule).
+const GRANULE: u64 = 2 << 20;
+
+/// Whether a Conv multiplies `f16` operand pairs where the plan names none (the `NATIVE` choice of the activation roles): it
+/// does not, the half format is asked for by name, so that what a model's pins record is what it runs.
+pub(crate) const DEFAULT_CONV_HALF: bool = false;
+
+/// Whether `raw` is the raw value of a graph handle.
+#[must_use]
+pub(crate) const fn is_graph_handle(raw: u64) -> bool {
+    raw & HANDLE_TAG != 0
+}
+
+/// Why a graph call is refused, and the status it crosses as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NvidiaGraphError {
+    /// A malformed call or artifact.
+    Invalid(&'static str),
+    /// Something this backend does not run: only ever at load.
+    Unsupported(&'static str),
+    /// Ordinary and retryable: a busy load, a full graph class, an allocation the card could not make.
+    Busy(&'static str),
+    /// A handle of another context or incarnation.
+    Denied,
+    /// A handle released twice.
+    AlreadyReleased,
+    /// The head's admission or plan refusal.
+    Admission(GraphRefusal),
+    /// A weights write the leaf ledger refused.
+    Leaf(LeafRefusal),
+    /// A refusal of the backend's own state (draining, a stale generation), with the class it crosses as (its record
+    /// was left where it crossed).
+    Backend(RefusalClass),
+    /// The card did not complete a request, or the load is fenced.
+    Device(String),
+}
+
+impl NvidiaGraphError {
+    /// The status this refusal crosses as: its class's ([`BackendRefusal::class`]).
+    #[must_use]
+    pub(crate) fn status(&self) -> Status {
+        self.class().status()
+    }
+
+    /// The status this refusal crosses the boundary as, leaving the reason on the device the word resolved
+    /// (`get_refusal_reason`).
+    pub(crate) fn cross(&self) -> Status {
+        crate::plugin::reason::note(self);
+        self.status()
+    }
+
+    pub(crate) fn backend(refusal: &crate::plugin::error::NvidiaRefusal) -> Self {
+        refusal.cross();
+        Self::Backend(refusal.class())
+    }
+
+    fn device(error: &DriverError) -> Self {
+        Self::Device(format!("{error:?}"))
+    }
+}
+
+impl From<kernels::GraphKernelError> for NvidiaGraphError {
+    fn from(_: kernels::GraphKernelError) -> Self {
+        Self::Unsupported("a dispatch past the graph kernels' limits")
+    }
+}
+
+type Symbols = BTreeMap<u32, (u64, u64)>;
+
+// ---- the profile and its capability row -------------------------------------------------------
+
+fn hash_repr(hash: &ContentHash) -> Result<ContentHashRepr, NvidiaGraphError> {
+    ContentHashRepr::of(hash).map_err(|_| NvidiaGraphError::Invalid("content hash"))
+}
+
+/// The profile of `version` this backend loads graphs under: `onnx-graph` with the S2 grammar and the schema table of
+/// version 1, or of version 2 (Concat, Mul and Slice added; ADR-0045 amendment of 2026-11-01).
+fn profile_of(version: u32) -> Result<(ProfileDescriptor, ProfileRefRepr), NvidiaGraphError> {
+    let digest = tenta_device::plugin::conformance::onnx_graph_schema_table_digest(version)
+        .ok_or(NvidiaGraphError::Unsupported("profile version"))?;
+    let descriptor = ProfileDescriptor {
+        name: "onnx-graph".into(),
+        version,
+        body_hash: onnx_graph_body_hash().map_err(|_| NvidiaGraphError::Invalid("body hash"))?,
+        schema_ref: ContentHash::new(
+            SchemaId::new("onnx-schema-table", version)
+                .map_err(|_| NvidiaGraphError::Invalid("schema"))?,
+            digest,
+        ),
+    };
+    let repr = ProfileRefRepr::new(
+        &descriptor.name,
+        descriptor.version,
+        hash_repr(&descriptor.body_hash)?,
+        hash_repr(&descriptor.schema_ref)?,
+    )
+    .map_err(|_| NvidiaGraphError::Invalid("profile"))?;
+    Ok((descriptor, repr))
+}
+
+/// The profile version (1 or 2) `requested` names, if it names one this backend loads.
+fn graph_profile_version(requested: &ProfileRefRepr) -> Option<u32> {
+    [1, 2, 3, 4, 5, 6, 7]
+        .into_iter()
+        .find(|version| profile_of(*version).is_ok_and(|(_, own)| own == *requested))
+}
+
+/// Whether `requested` names an `onnx-graph` profile this backend loads (version 1 or 2).
+#[must_use]
+pub(crate) fn is_graph_profile(requested: &ProfileRefRepr) -> bool {
+    graph_profile_version(requested).is_some()
+}
+
+/// **The `onnx-graph` capability row of the requested profile** (version 1 or 2): fixed code 0 (`f32`) only, no registry
+/// code, schedule class 1.
+///
+/// # Errors
+/// A profile this backend does not load.
+pub(crate) fn capability(
+    requested: &ProfileRefRepr,
+) -> Result<ModelArtifactLoadCapabilityRepr, NvidiaGraphError> {
+    let version =
+        graph_profile_version(requested).ok_or(NvidiaGraphError::Unsupported("profile"))?;
+    let (_, own) = profile_of(version)?;
+    Ok(ModelArtifactLoadCapabilityRepr {
+        struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
+        profile: own,
+        manifest_version: ModelArtifactLoadCapabilityRepr::MANIFEST_VERSION,
+        supported_encodings: 1,
+        supported_schedule_classes: 1,
+        max_chunk_bytes: ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES,
+        supported_registry_encodings: [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS],
+
+        max_in_flight: 1,
+        max_in_flight_per_seat: 1,
+    })
+}
+
+// ---- the plan ---------------------------------------------------------------------------------
+
+/// Where a value lives on the card, as an offset in one of the load's buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Weights(u64),
+    /// An offset in the seat's buffer (arena, input or output part).
+    Seat(u64),
+}
+
+/// **Everything a load computes once, at `begin_graph_load`.**
+#[derive(Debug)]
+struct Plan {
+    fused: FusedProgram,
+    layout: StagingLayout,
+    /// Per weight value, its byte offset in the span.
+    weight_offsets: Vec<u64>,
+    /// Where the inputs, then the outputs, start in a seat's buffer.
+    input_at: u64,
+    output_at: u64,
+    seat_bytes: u64,
+}
+
+const fn round_up(bytes: u64, unit: u64) -> Option<u64> {
+    match bytes.checked_add(unit - 1) {
+        Some(value) => Some(value / unit * unit),
+        None => None,
+    }
+}
+
+fn plan_of(program: &GraphProgram, weight_offsets: Vec<u64>) -> Result<Plan, NvidiaGraphError> {
+    let fused = fuse_views(program).map_err(NvidiaGraphError::Admission)?;
+    let layout = StagingLayout::of(program).ok_or(NvidiaGraphError::Unsupported("staging size"))?;
+    // the kernels take values of at most four axes that are not units: a unit axis is dropped from a copy, a transposition, a
+    // slice or an elementwise operation (the batch axis of the recognizer's rank-five attention tensors)
+    for value in 0..program.dims.len() {
+        let wide = program.dims.get(value).map_or(0, |d| {
+            d.iter()
+                .filter(|x| **x != tenta_schedule::graph::Dim::Static(1))
+                .count()
+        });
+        if wide > 4 {
+            return Err(NvidiaGraphError::Unsupported(
+                "a value of more than four axes",
+            ));
+        }
+    }
+    // the staging layout packs the ports back to back: a port must start at a multiple of its element width, or a kernel's store or load of
+    // that width at its start would fault
+    let aligned = |offsets: &[u64], values: &mut dyn Iterator<Item = u32>| {
+        offsets.iter().zip(values).all(|(offset, value)| {
+            program
+                .dtypes
+                .get(value as usize)
+                .and_then(|dtype| onnx_graph_dtype_width(*dtype))
+                .is_some_and(|width| offset % width == 0)
+        })
+    };
+    if !aligned(&layout.inputs, &mut (0..program.input_count))
+        || !aligned(&layout.outputs, &mut program.outputs.iter().copied())
+    {
+        return Err(NvidiaGraphError::Unsupported(
+            "a port that does not start at a multiple of its element width",
+        ));
+    }
+    let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
+    let input_at = size(round_up(fused.arena.arena_bytes_per_seat, 256))?;
+    let output_at = size(round_up(input_at.saturating_add(layout.input_bytes), 256))?;
+    let seat_bytes = size(round_up(output_at.saturating_add(layout.output_bytes), 256))?;
+    Ok(Plan {
+        fused,
+        layout,
+        weight_offsets,
+        input_at,
+        output_at,
+        seat_bytes: seat_bytes.max(256),
+    })
+}
+
+fn chain_op_of(op: &GraphOp) -> kernels::ChainOp {
+    match op {
+        GraphOp::Mul => kernels::ChainOp::Mul,
+        GraphOp::Sub => kernels::ChainOp::Sub,
+        GraphOp::Div => kernels::ChainOp::Div,
+        _ => kernels::ChainOp::Add,
+    }
+}
+
+fn place(plan: &Plan, value: u32) -> Result<Place, NvidiaGraphError> {
+    let located = plan
+        .fused
+        .arena
+        .locations
+        .get(value as usize)
+        .copied()
+        .ok_or(NvidiaGraphError::Invalid("a value has no location"))?;
+    let index = |slot: Option<&u64>| {
+        slot.copied()
+            .ok_or(NvidiaGraphError::Invalid("a value has no location"))
+    };
+    Ok(match located {
+        ValueLocation::Input(port) => {
+            Place::Seat(plan.input_at + index(plan.layout.inputs.get(port))?)
+        }
+        ValueLocation::Weight(k) => Place::Weights(index(plan.weight_offsets.get(k))?),
+        ValueLocation::Output(port) => {
+            Place::Seat(plan.output_at + index(plan.layout.outputs.get(port))?)
+        }
+        ValueLocation::Arena(offset) => Place::Seat(offset),
+        ValueLocation::Unused | ValueLocation::Absorbed => {
+            return Err(NvidiaGraphError::Invalid("a value has no location"));
+        }
+    })
+}
+
+/// One dispatch, prepared for a binding: the kernel, its words and the tables it reads.
+struct Launch {
+    kernel: Which,
+    /// The words after the pointers, in the kernel's order.
+    words: Vec<u32>,
+    /// The value read, in operand order, and the value written (with the byte length each is checked against).
+    reads: Vec<(Place, u64)>,
+    write: (Place, u64),
+    /// The index tables of a gather (one set) or an Add (two sets), already on the card.
+    tables: Vec<DeviceBuffer>,
+    total: u64,
+    /// The dynamic shared memory the kernel is launched with.
+    shared: u32,
+    /// What a fused chain may take of this dispatch: its operation and the three words of each operand (`chain_operand_words`), when it is
+    /// one the chain kernel runs bit for bit.
+    ew: Option<Ew>,
+    /// Threads a block of this dispatch has (zero: the graph kernels' 256).
+    block: u32,
+    /// The kernel of a fused chain (`Which::Chain`), built for the load's binding.
+    function: Option<Arc<Function>>,
+    /// The steps of a fused chain (`Which::Chain`), which a matrix-unit Conv before it may take into its epilogue.
+    steps: Vec<kernels::ChainStep>,
+}
+
+/// An elementwise dispatch a chain can absorb.
+#[derive(Clone, Debug)]
+struct Ew {
+    op: kernels::ChainOp,
+    operands: Vec<[u32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Which {
+    Conv,
+    ConvDense,
+    ConvDirect3,
+    /// The implicit GEMM on the matrix unit over 16-bit operands (`graph_conv_mma`), for a one-group Conv when the load's plan asks for 16-bit operands.
+    ConvMma,
+    Mul,
+    ConcatCopy,
+    ConvPointwise,
+    /// The pointwise kernel with a thread one pixel by four filters (twice the blocks), for a Conv whose wide tiles leave multiprocessors idle.
+    ConvPointwiseNarrow,
+    /// The pointwise kernel with blocks of 128 threads (32 filters by 32 pixels).
+    ConvPointwiseHalf,
+    /// The tiled kernel for a one-group Conv over a one-row input with a one-row kernel (the vocoder's `[2048, 512, 1, 3]`).
+    ConvRow,
+    ConvDepthwise3,
+    Pool,
+    Relu,
+    Sigmoid,
+    Gather,
+    Add,
+    HardSigmoid,
+    BatchNorm,
+    GlobalAvgPool,
+    ConvTranspose,
+    Sub,
+    Div,
+    Sqrt,
+    Square,
+    ReduceMean,
+    ArgMax,
+    ReduceMax,
+    Softmax,
+    MatMul,
+    /// MatMul tiled as the pointwise Conv is, a block a tile of one batch.
+    MatMulTiled,
+    AveragePool,
+    Erf,
+    Tanh,
+    Sin,
+    Cos,
+    Exp,
+    Reciprocal,
+    Softplus,
+    Clip,
+    PRelu,
+    Equal,
+    Where,
+    /// A Cast between f32 (66) and the bool byte (100): float to float, float to bool, bool to float, bool to bool.
+    CastFF,
+    CastFU,
+    CastUF,
+    CastUU,
+    /// Pad-19, `constant`: the source offset and the window mask through eight tables.
+    Pad,
+    /// ConstantOfShape-9, float: every element the value.
+    Fill,
+    /// Constant-11, the list node: a copy of a table the load uploaded.
+    ConstList,
+    /// Add, Mul, Sub and Div of operands the result is a periodic broadcast of (no index tables).
+    AddPeriodic,
+    MulPeriodic,
+    SubPeriodic,
+    DivPeriodic,
+    /// Gather-11 on axis 0: the embedding lookup by `int64` indices.
+    Embedding,
+    /// ReduceSum-13 over the last axis.
+    ReduceSum,
+    /// LayerNormalization-17 over the last axis, a thread a row.
+    LayerNorm,
+    /// LayerNormalization-17, a block a row (the same arithmetic out of shared memory).
+    LayerNormRows,
+    /// Softmax over the last axis, a block a row.
+    SoftmaxRows,
+    /// A Transpose that swaps the last two axes, through a shared-memory tile.
+    TransposeSwap,
+    /// A fused elementwise chain: the launch carries its own kernel.
+    Chain,
+}
+
+/// The kernels of a load, on its card.
+struct Kernels {
+    mul: Function,
+    concat_copy: Function,
+    conv: Function,
+    conv_pointwise: Function,
+    conv_pointwise_narrow: Function,
+    conv_pointwise_half: Function,
+    conv_row: Function,
+    conv_depthwise3: Function,
+    conv_dense: Function,
+    conv_direct3: Function,
+    /// The matrix-unit Conv; none when the plan asks for `f32`.
+    conv_mma: Option<Arc<Function>>,
+    pool: Function,
+    relu: Function,
+    sigmoid: Function,
+    gather: Function,
+    add: Function,
+    hardsigmoid: Function,
+    batchnorm: Function,
+    globalavgpool: Function,
+    convtranspose: Function,
+    sub: Function,
+    div: Function,
+    sqrt: Function,
+    square: Function,
+    reducemean: Function,
+    argmax: Function,
+    reducemax: Function,
+    softmax: Function,
+    matmul: Function,
+    matmul_tiled: Function,
+    averagepool: Function,
+    erf: Function,
+    tanh: Function,
+    sin: Function,
+    cos: Function,
+    exp: Function,
+    reciprocal: Function,
+    softplus: Function,
+    clip: Function,
+    prelu: Function,
+    equal: Function,
+    where_: Function,
+    pad: Function,
+    fill: Function,
+    constlist: Function,
+    add_periodic: Function,
+    mul_periodic: Function,
+    sub_periodic: Function,
+    div_periodic: Function,
+    embedding: Function,
+    reducesum: Function,
+    layernorm: Function,
+    layernorm_rows: Function,
+    softmax_rows: Function,
+    transpose_swap: Function,
+    cast_ff: Function,
+    cast_fu: Function,
+    cast_uf: Function,
+    cast_uu: Function,
+}
+
+impl Kernels {
+    fn build(
+        card: &Arc<Card>,
+        target: Target,
+        matrix_unit_conv: bool,
+    ) -> Result<Self, NvidiaGraphError> {
+        let load = |kernel: Result<crate::emitter::PtxKernel, crate::emitter::EmitError>| {
+            let kernel = kernel.map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
+            let module = card
+                .load_ptx(kernel.image.text())
+                .map_err(|error| NvidiaGraphError::device(&error))?;
+            module
+                .function(&kernel.descriptor.name)
+                .map_err(|error| NvidiaGraphError::device(&error))
+        };
+        Ok(Self {
+            mul: load(kernels::mul_f32(target))?,
+            concat_copy: load(kernels::concat_copy_f32(target))?,
+            conv: load(kernels::conv_f32(target))?,
+            conv_pointwise: load(kernels::conv_pointwise_f32(target))?,
+            conv_pointwise_narrow: load(kernels::conv_pointwise_narrow_f32(target))?,
+            conv_pointwise_half: load(kernels::conv_pointwise_half_f32(target))?,
+            conv_row: load(kernels::conv_row_f32(target))?,
+            conv_depthwise3: load(kernels::conv_depthwise3_f32(target, None))?,
+            conv_dense: load(kernels::conv_dense_f32(target))?,
+            conv_direct3: load(kernels::conv_direct3_f32(target))?,
+            conv_mma: matrix_unit_conv
+                .then(|| load(conv_mma::conv_mma(target, None)).map(Arc::new))
+                .transpose()?,
+            pool: load(kernels::maxpool_f32(target))?,
+            relu: load(kernels::relu_f32(target))?,
+            sigmoid: load(kernels::sigmoid_f32(target))?,
+            gather: load(kernels::gather_f32(target))?,
+            add: load(kernels::add_f32(target))?,
+            hardsigmoid: load(kernels::hardsigmoid_f32(target))?,
+            batchnorm: load(kernels::batchnorm_f32(target))?,
+            globalavgpool: load(kernels::globalavgpool_f32(target))?,
+            convtranspose: load(kernels::convtranspose_f32(target, None))?,
+            sub: load(kernels::sub_f32(target))?,
+            div: load(kernels::div_f32(target))?,
+            sqrt: load(kernels::sqrt_f32(target))?,
+            square: load(kernels::square_f32(target))?,
+            reducemean: load(kernels::reducemean_f32(target))?,
+            argmax: load(kernels::argmax_f32(target))?,
+            reducemax: load(kernels::reducemax_f32(target))?,
+            softmax: load(kernels::softmax_f32(target))?,
+            matmul: load(kernels::matmul_f32(target))?,
+            matmul_tiled: load(kernels::matmul_tiled_f32(target))?,
+            averagepool: load(kernels::averagepool_f32(target))?,
+            erf: load(kernels::erf_f32(target))?,
+            tanh: load(kernels::tanh_f32(target))?,
+            sin: load(kernels::sin_f32(target))?,
+            cos: load(kernels::cos_f32(target))?,
+            exp: load(kernels::exp_f32(target))?,
+            reciprocal: load(kernels::reciprocal_f32(target))?,
+            softplus: load(kernels::softplus_f32(target))?,
+            clip: load(kernels::clip_f32(target))?,
+            prelu: load(kernels::prelu_f32(target))?,
+            equal: load(kernels::equal_f32(target))?,
+            where_: load(kernels::where_f32(target))?,
+            pad: load(kernels::pad_f32(target))?,
+            fill: load(kernels::fill_f32(target))?,
+            constlist: load(kernels::constlist_f32(target))?,
+            add_periodic: load(kernels::add_periodic_f32(target))?,
+            mul_periodic: load(kernels::mul_periodic_f32(target))?,
+            sub_periodic: load(kernels::sub_periodic_f32(target))?,
+            div_periodic: load(kernels::div_periodic_f32(target))?,
+            embedding: load(kernels::embedding_f32(target))?,
+            reducesum: load(kernels::reducesum_f32(target))?,
+            layernorm: load(kernels::layernorm_f32(target))?,
+            layernorm_rows: load(kernels::layernorm_rows_f32(target))?,
+            softmax_rows: load(kernels::softmax_rows_f32(target))?,
+            transpose_swap: load(kernels::transpose_swap_f32(target))?,
+            cast_ff: load(kernels::cast_f32(target, 66, 66))?,
+            cast_fu: load(kernels::cast_f32(target, 66, 100))?,
+            cast_uf: load(kernels::cast_f32(target, 100, 66))?,
+            cast_uu: load(kernels::cast_f32(target, 100, 100))?,
+        })
+    }
+
+    fn of(&self, which: Which) -> &Function {
+        match which {
+            Which::Mul => &self.mul,
+            Which::ConcatCopy => &self.concat_copy,
+            Which::Conv => &self.conv,
+            Which::ConvPointwise => &self.conv_pointwise,
+            Which::ConvPointwiseNarrow => &self.conv_pointwise_narrow,
+            Which::ConvPointwiseHalf => &self.conv_pointwise_half,
+            Which::ConvRow => &self.conv_row,
+            Which::ConvDepthwise3 => &self.conv_depthwise3,
+            Which::ConvDense => &self.conv_dense,
+            Which::ConvDirect3 => &self.conv_direct3,
+            // a matrix-unit Conv carries its own function (`Launch::function`); never asked here
+            Which::ConvMma => &self.conv_direct3,
+            Which::Pool => &self.pool,
+            Which::Relu => &self.relu,
+            Which::Sigmoid => &self.sigmoid,
+            Which::Gather => &self.gather,
+            Which::Add => &self.add,
+            Which::HardSigmoid => &self.hardsigmoid,
+            Which::BatchNorm => &self.batchnorm,
+            Which::GlobalAvgPool => &self.globalavgpool,
+            Which::ConvTranspose => &self.convtranspose,
+            Which::Sub => &self.sub,
+            Which::Div => &self.div,
+            Which::Sqrt => &self.sqrt,
+            Which::Square => &self.square,
+            Which::ReduceMean => &self.reducemean,
+            Which::ArgMax => &self.argmax,
+            Which::ReduceMax => &self.reducemax,
+            Which::Softmax => &self.softmax,
+            Which::MatMul => &self.matmul,
+            Which::MatMulTiled => &self.matmul_tiled,
+            Which::AveragePool => &self.averagepool,
+            Which::Erf => &self.erf,
+            Which::Tanh => &self.tanh,
+            Which::Sin => &self.sin,
+            Which::Cos => &self.cos,
+            Which::Exp => &self.exp,
+            Which::Reciprocal => &self.reciprocal,
+            Which::Softplus => &self.softplus,
+            Which::Clip => &self.clip,
+            Which::PRelu => &self.prelu,
+            Which::Equal => &self.equal,
+            Which::Where => &self.where_,
+            Which::Pad => &self.pad,
+            Which::Fill => &self.fill,
+            Which::ConstList => &self.constlist,
+            Which::AddPeriodic => &self.add_periodic,
+            Which::MulPeriodic => &self.mul_periodic,
+            Which::SubPeriodic => &self.sub_periodic,
+            Which::DivPeriodic => &self.div_periodic,
+            Which::Embedding => &self.embedding,
+            Which::ReduceSum => &self.reducesum,
+            Which::LayerNorm => &self.layernorm,
+            Which::LayerNormRows => &self.layernorm_rows,
+            Which::SoftmaxRows => &self.softmax_rows,
+            Which::TransposeSwap => &self.transpose_swap,
+            Which::CastFF => &self.cast_ff,
+            Which::CastFU => &self.cast_fu,
+            Which::CastUF => &self.cast_uf,
+            Which::CastUU => &self.cast_uu,
+            // a chain carries its own function (`Launch::function`); never asked here
+            Which::Chain => &self.mul,
+        }
+    }
+}
+
+/// The run state, allocated at the seal: the kernels, one buffer a seat, and the dispatches prepared for the last
+/// binding.
+struct Run {
+    kernels: Kernels,
+    seats: Vec<DeviceBuffer>,
+    /// One stream a seat: the seat's dispatches are captured on it and its captured graph replayed on it, so seats own no state in common.
+    streams: Vec<Stream>,
+    prepared: Option<Prepared>,
+}
+
+/// The dispatches of one binding, and (a seat a graph) the captured replay of them: a request launches one CUDA graph
+/// instead of one kernel a dispatch.
+struct Prepared {
+    symbols: Symbols,
+    launches: Vec<Launch>,
+    graphs: Vec<Option<CapturedGraph>>,
+}
+
+/// Whether a request replays a captured graph: always, but under the kernel profile (`--diagnostics
+/// nvidia-kernel-profile`), which times the kernels one by one. (The developer switch `TENTA_NVIDIA_GRAPH_RUN=0` is
+/// deleted by the no-environment rule.)
+fn replay_enabled() -> bool {
+    !crate::diagnostics::kernel_profile_on()
+}
+
+/// Whether two byte ranges of the load's buffers overlap.
+fn overlaps(a: (Place, u64), b: (Place, u64)) -> bool {
+    match (a.0, b.0) {
+        (Place::Seat(x), Place::Seat(y)) | (Place::Weights(x), Place::Weights(y)) => {
+            x < y.saturating_add(b.1.max(1)) && y < x.saturating_add(a.1.max(1))
+        }
+        _ => false,
+    }
+}
+
+/// ... and at most this many input channels (a long sum a thread favours the wide tile's reuse).
+const POINTWISE_NARROW_MAX_CHANNELS: u64 = 512;
+
+/// A MatMul with at least this long a sum runs the tiled kernel.
+const MATMUL_TILED_MIN_K: u64 = 32;
+/// ... and at least this many multiply-adds (the small graphs' matmuls stay on the thread-an-output kernel, which a tile of one batch does not beat).
+const MATMUL_TILED_MIN_MACS: u64 = 2_000_000;
+
+/// The most operations and the most distinct inputs of one fused chain.
+const CHAIN_MAX_STEPS: usize = 12;
+const CHAIN_MAX_INPUTS: usize = 8;
+
+type ChainInput = ((Place, u64), [u32; 3]);
+
+/// The chain input `read` with `words` names: its index in `inputs`, appended when new.
+fn chain_source(
+    inputs: &mut Vec<ChainInput>,
+    read: (Place, u64),
+    words: [u32; 3],
+) -> kernels::ChainSrc {
+    if let Some(at) = inputs.iter().position(|(r, w)| *r == read && *w == words) {
+        kernels::ChainSrc::In(at)
+    } else {
+        inputs.push((read, words));
+        kernels::ChainSrc::In(inputs.len() - 1)
+    }
+}
+
+/// **Fuses runs of adjacent elementwise dispatches into one kernel.** A dispatch that reads the previous one's result, over as many elements, joins its
+/// chain when nothing else reads that intermediate (the later dispatches are scanned up to the next write of its bytes), the intermediate is not a graph
+/// output, and the chain's final result does not overlap a byte any member reads (so no thread overwrites what another still needs). The fused kernel
+/// runs each member's own rounded operation in order, so the result is the chain's, bit for bit.
+fn fuse_chains(
+    card: &Arc<Card>,
+    target: Target,
+    launches: Vec<Launch>,
+    arena_end: u64,
+) -> Result<Vec<Launch>, NvidiaGraphError> {
+    let mut launches: Vec<Option<Launch>> = launches.into_iter().map(Some).collect();
+    let mut built: BTreeMap<String, Arc<Function>> = BTreeMap::new();
+    let mut out: Vec<Launch> = Vec::with_capacity(launches.len());
+    let mut i = 0;
+    while i < launches.len() {
+        let Some(chain) = grow_chain(&launches, i, arena_end) else {
+            if let Some(launch) = launches[i].take() {
+                out.push(launch);
+            }
+            i += 1;
+            continue;
+        };
+        // one kernel a distinct chain
+        let signature = format!("{}:{:?}", chain.inputs.len(), chain.steps);
+        let function = if let Some(function) = built.get(&signature) {
+            Arc::clone(function)
+        } else {
+            let name = format!("graph_chain_{}", built.len());
+            let kernel = kernels::chain_f32(target, &name, chain.inputs.len(), &chain.steps)
+                .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
+            let module = card
+                .load_ptx(kernel.image.text())
+                .map_err(|error| NvidiaGraphError::device(&error))?;
+            let function = Arc::new(
+                module
+                    .function(&kernel.descriptor.name)
+                    .map_err(|error| NvidiaGraphError::device(&error))?,
+            );
+            built.insert(signature, Arc::clone(&function));
+            function
+        };
+        let mut words: Vec<u32> = chain.inputs.iter().flat_map(|(_, w)| *w).collect();
+        words.push(word(chain.total)?);
+        for slot in launches.iter_mut().take(chain.last + 1).skip(i) {
+            *slot = None;
+        }
+        out.push(Launch {
+            kernel: Which::Chain,
+            words,
+            reads: chain.inputs.iter().map(|(r, _)| *r).collect(),
+            write: chain.write,
+            tables: Vec::new(),
+            total: chain.total,
+            shared: 0,
+            ew: None,
+            block: 0,
+            function: Some(function),
+            steps: chain.steps.clone(),
+        });
+        i = chain.last + 1;
+    }
+    Ok(out)
+}
+
+/// What a Conv absorbs of the chain dispatch after it: the tail kernel's description and the chain's inputs other than the Conv's result, in the order the
+/// tail kernel takes them.
+struct ConvTailPlan {
+    tail: conv_mma::ConvTail,
+    inputs: Vec<(Place, u64)>,
+}
+
+/// The tail class of one chain input of a Conv with `filters` filters and `hw` pixels an image producing `total` elements, or none when the tail
+/// kernel cannot index it.
+fn tail_class(words: [u32; 3], total: u64, filters: u64, hw: u64) -> Option<conv_mma::TailInput> {
+    let [inner, period, outer] = words;
+    if outer != u32::MAX {
+        return None;
+    }
+    let (inner, period) = (u64::from(inner), u64::from(period));
+    if inner == 1 && period == total {
+        Some(conv_mma::TailInput::Element)
+    } else if inner == 1 && period == 1 {
+        Some(conv_mma::TailInput::Scalar)
+    } else if inner == hw && period == filters {
+        Some(conv_mma::TailInput::Channel)
+    } else {
+        None
+    }
+}
+
+/// The filters, the pixels an image and the outputs of `conv` when it is a kernel that runs a tail: the matrix-unit Conv, the depthwise Conv and the
+/// ConvTranspose.
+fn tail_geometry(conv: &Launch) -> Option<(u64, u64, u64)> {
+    let word = |at: usize| conv.words.get(at).copied().map(u64::from);
+    match conv.kernel {
+        Which::ConvMma | Which::ConvDepthwise3 if conv.words.len() == 18 => {
+            Some((word(3)?, word(8)? * word(9)?, word(15)?))
+        }
+        Which::ConvTranspose if conv.words.len() == 10 => {
+            Some((word(3)?, word(6)? * word(7)?, word(9)?))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the chain dispatch `chain`, which follows the matrix-unit Conv `conv`, can run in the Conv's epilogue (`later` are the dispatches after the
+/// chain): it reads the Conv's result whole and in order and nothing else does before its bytes are written again (the result is never written); its other
+/// inputs are of a shape the tail kernel indexes (the output's own, one a filter, or one value); it has no `erf` (its long body would be repeated for each of the 32 elements a thread holds).
+fn plan_conv_tail(
+    conv: &Launch,
+    chain: &Launch,
+    later: &[Launch],
+    arena_end: u64,
+) -> Option<ConvTailPlan> {
+    if !matches!(chain.kernel, Which::Chain)
+        || conv.reads.len() != 3
+        || chain.words.len() != 3 * chain.reads.len() + 1
+        || chain.steps.is_empty()
+    {
+        return None;
+    }
+    let (filters, hw, total) = tail_geometry(conv)?;
+    let conv_out = conv.write;
+    if chain.total != total
+        || !matches!(conv_out.0, Place::Seat(o) if o.saturating_add(conv_out.1) <= arena_end)
+        || chain
+            .steps
+            .iter()
+            .any(|step| step.op == kernels::ChainOp::Erf)
+    {
+        return None;
+    }
+    let mut classes = Vec::with_capacity(chain.reads.len());
+    let mut inputs = Vec::new();
+    for (read, words) in chain.reads.iter().zip(chain.words.as_chunks::<3>().0) {
+        let words = *words;
+        let class = tail_class(words, total, filters, hw);
+        if *read == conv_out {
+            if class != Some(conv_mma::TailInput::Element) {
+                return None;
+            }
+            classes.push(conv_mma::TailInput::Conv);
+        } else if overlaps(*read, conv_out) {
+            return None;
+        } else {
+            classes.push(class?);
+            inputs.push(*read);
+        }
+    }
+    if classes
+        .iter()
+        .filter(|class| **class == conv_mma::TailInput::Conv)
+        .count()
+        != 1
+    {
+        return None;
+    }
+    for next in later {
+        if next.reads.iter().any(|r| overlaps(*r, conv_out)) {
+            return None;
+        }
+        if overlaps(next.write, conv_out) {
+            break;
+        }
+    }
+    Some(ConvTailPlan {
+        tail: conv_mma::ConvTail {
+            name: String::new(),
+            inputs: classes,
+            steps: chain.steps.clone(),
+        },
+        inputs,
+    })
+}
+
+/// The reads and the write of one dispatch, the part of it the arena plan moves.
+type Accesses = (Vec<(Place, u64)>, (Place, u64));
+
+/// Why the arena could not be planned again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplanRefusal {
+    /// An arena read is not exactly the bytes of one live value.
+    PartialRead,
+    /// A write overlaps a value no one has read in some way but exactly its bytes (a partial or accumulating write).
+    PartialWrite,
+    /// A value does not fit below the arena bound the host charged.
+    Unfit,
+}
+
+/// **Plans the arena again over `dispatches`**, which no longer write the values a fusion absorbed: each write defines a value that lives until its last
+/// reader, a result is placed (the planner's first fit, aligned like its slots) while the dispatch's own reads are still held, so no dispatch reads what it
+/// writes, and the places below `arena_end` are rewritten. Refuses (the places are then unchanged) when an arena read is not exactly the bytes of one live
+/// value, or when a value does not fit below `arena_end`.
+fn replan_arena(dispatches: &mut [Accesses], arena_end: u64) -> Result<(), ReplanRefusal> {
+    struct Def {
+        len: u64,
+        offset: u64,
+        last_use: Option<usize>,
+    }
+    let in_arena = |place: (Place, u64)| match place.0 {
+        Place::Seat(o) => o < arena_end,
+        Place::Weights(_) => false,
+    };
+    let mut defs: Vec<Def> = Vec::new();
+    let mut live: Vec<usize> = Vec::new();
+    let mut read_defs: Vec<Vec<Option<usize>>> = Vec::with_capacity(dispatches.len());
+    let mut write_defs: Vec<Option<usize>> = Vec::with_capacity(dispatches.len());
+    for (at, (reads, write)) in dispatches.iter().enumerate() {
+        let mut found = Vec::with_capacity(reads.len());
+        for read in reads {
+            if !in_arena(*read) {
+                found.push(None);
+                continue;
+            }
+            let Place::Seat(o) = read.0 else {
+                return Err(ReplanRefusal::PartialRead);
+            };
+            let mut covering = live.iter().copied().filter(|d| {
+                let def = &defs[*d];
+                def.offset < o + read.1 && o < def.offset + def.len
+            });
+            let (Some(d), None) = (covering.next(), covering.next()) else {
+                return Err(ReplanRefusal::PartialRead);
+            };
+            if (defs[d].offset, defs[d].len) != (o, read.1) {
+                return Err(ReplanRefusal::PartialRead);
+            }
+            defs[d].last_use = Some(at);
+            found.push(Some(d));
+        }
+        read_defs.push(found);
+        if in_arena(*write) {
+            let Place::Seat(o) = write.0 else {
+                return Err(ReplanRefusal::PartialRead);
+            };
+            // the bytes of a value no one has read yet written again are one value built by several dispatches (a Concat copies each operand into the
+            // destination); a write that overlaps such a value any other way is a partial or accumulating write, which is refused
+            let unread: Vec<usize> = live
+                .iter()
+                .copied()
+                .filter(|d| {
+                    let def = &defs[*d];
+                    def.last_use.is_none() && def.offset < o + write.1 && o < def.offset + def.len
+                })
+                .collect();
+            match unread.as_slice() {
+                [] => {}
+                [d] if (defs[*d].offset, defs[*d].len) == (o, write.1) => {
+                    write_defs.push(Some(*d));
+                    continue;
+                }
+                _ => return Err(ReplanRefusal::PartialWrite),
+            }
+            live.retain(|d| {
+                let def = &defs[*d];
+                !(def.offset < o + write.1 && o < def.offset + def.len)
+            });
+            defs.push(Def {
+                len: write.1,
+                offset: o,
+                last_use: None,
+            });
+            live.push(defs.len() - 1);
+            write_defs.push(Some(defs.len() - 1));
+        } else {
+            write_defs.push(None);
+        }
+    }
+    // each value lives from the dispatch that writes it to its last reader; values are placed largest first, each at the lowest offset where no value
+    // of an overlapping life holds bytes (the greedy-by-size offline plan, which packs better than placing as the dispatches come)
+    let align = tenta_schedule::graph::GRAPH_ARENA_ALIGN;
+    let life: Vec<(usize, usize)> = (0..defs.len())
+        .map(|d| {
+            let born = write_defs.iter().position(|w| *w == Some(d)).unwrap_or(0);
+            (born, defs[d].last_use.unwrap_or(born).max(born))
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..defs.len()).collect();
+    order.sort_by_key(|d| (std::cmp::Reverse(defs[*d].len), life[*d].0, *d));
+    let mut placed: Vec<Option<u64>> = vec![None; defs.len()];
+    for d in order {
+        let size = defs[d].len.div_ceil(align) * align;
+        let mut busy: Vec<(u64, u64)> = (0..defs.len())
+            .filter_map(|other| {
+                let offset = placed[other]?;
+                let overlap = life[other].0 <= life[d].1 && life[d].0 <= life[other].1;
+                overlap.then(|| (offset, offset + defs[other].len.div_ceil(align) * align))
+            })
+            .collect();
+        busy.sort_unstable();
+        let mut offset = 0_u64;
+        for (start, end) in busy {
+            if offset + size <= start {
+                break;
+            }
+            offset = offset.max(end);
+        }
+        if offset + size > arena_end {
+            return Err(ReplanRefusal::Unfit);
+        }
+        placed[d] = Some(offset);
+    }
+    for (at, (reads, write)) in dispatches.iter_mut().enumerate() {
+        for (read, def) in reads.iter_mut().zip(&read_defs[at]) {
+            if let Some(d) = def {
+                read.0 = Place::Seat(placed[*d].ok_or(ReplanRefusal::Unfit)?);
+            }
+        }
+        if let Some(d) = write_defs[at] {
+            write.0 = Place::Seat(placed[d].ok_or(ReplanRefusal::Unfit)?);
+        }
+    }
+    Ok(())
+}
+
+/// The Conv tails a list of dispatches can take, and the fused dispatches' accesses once the arena is planned again over them (`None` when no Conv has a
+/// tail).
+///
+/// # Errors
+/// The reason the arena could not be planned again (nothing is then fused).
+fn plan_conv_tails(
+    launches: &[Launch],
+    arena_end: u64,
+) -> Result<Option<TailPlans>, ReplanRefusal> {
+    let mut plans: BTreeMap<usize, ConvTailPlan> = BTreeMap::new();
+    let mut i = 0;
+    while i + 1 < launches.len() {
+        if let Some(plan) = plan_conv_tail(
+            &launches[i],
+            &launches[i + 1],
+            &launches[i + 2..],
+            arena_end,
+        ) {
+            plans.insert(i, plan);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let mut after = fused_accesses(launches, &plans);
+    replan_arena(&mut after, arena_end)?;
+    Ok(Some(TailPlans { plans, after }))
+}
+
+/// The accesses of `launches` as they are once the Conv tails of `plans` are fused: a fused Conv reads the tail's other inputs and writes the chain's result,
+/// and the chain dispatch after it is gone. The places are those of the host's plan.
+fn fused_accesses(launches: &[Launch], plans: &BTreeMap<usize, ConvTailPlan>) -> Vec<Accesses> {
+    let mut accesses: Vec<Accesses> = Vec::with_capacity(launches.len());
+    let mut at = 0;
+    while at < launches.len() {
+        if let Some(plan) = plans.get(&at) {
+            let mut reads = launches[at].reads.clone();
+            reads.extend(plan.inputs.iter().copied());
+            accesses.push((reads, launches[at + 1].write));
+            at += 2;
+        } else {
+            accesses.push((launches[at].reads.clone(), launches[at].write));
+            at += 1;
+        }
+    }
+    accesses
+}
+
+/// What [`plan_conv_tails`] found.
+struct TailPlans {
+    plans: BTreeMap<usize, ConvTailPlan>,
+    /// The fused dispatches' accesses with the arena planned again.
+    after: Vec<Accesses>,
+}
+
+/// **Runs the chain dispatches that follow a matrix-unit Conv in the Conv's epilogue** ([`plan_conv_tail`]), so the Conv's result is never written nor
+/// read back. A value no dispatch writes any more frees its bytes, and the result of the fused dispatch may land on bytes the Conv itself reads, so the
+/// arena is planned again over the dispatches ([`replan_arena`]); when it cannot be, nothing is fused and the dispatches are returned as they came.
+fn fuse_conv_tails(
+    card: &Arc<Card>,
+    target: Target,
+    launches: Vec<Launch>,
+    arena_end: u64,
+) -> Result<Vec<Launch>, NvidiaGraphError> {
+    let Ok(Some(TailPlans {
+        mut plans,
+        after: projected,
+        ..
+    })) = plan_conv_tails(&launches, arena_end)
+    else {
+        return Ok(launches);
+    };
+    let mut built: BTreeMap<String, Arc<Function>> = BTreeMap::new();
+    let mut out = Vec::with_capacity(projected.len());
+    let mut projected = projected.into_iter();
+    let mut iterator = launches.into_iter().enumerate();
+    while let Some((at, mut launch)) = iterator.next() {
+        let (reads, write) = projected.next().ok_or(NvidiaGraphError::Invalid("plan"))?;
+        if let Some(plan) = plans.get_mut(&at) {
+            iterator.next();
+            let signature = format!(
+                "{:?}:{:?}:{:?}",
+                launch.kernel, plan.tail.inputs, plan.tail.steps
+            );
+            let function = if let Some(function) = built.get(&signature) {
+                Arc::clone(function)
+            } else {
+                let kernel = match launch.kernel {
+                    Which::ConvDepthwise3 => {
+                        plan.tail.name = format!("graph_conv_depthwise3_f32_tail_{}", built.len());
+                        kernels::conv_depthwise3_f32(target, Some(&plan.tail))
+                    }
+                    Which::ConvTranspose => {
+                        plan.tail.name = format!("graph_convtranspose_f32_tail_{}", built.len());
+                        kernels::convtranspose_f32(target, Some(&plan.tail))
+                    }
+                    _ => {
+                        plan.tail.name = format!("graph_conv_mma_f16x3_tail_{}", built.len());
+                        conv_mma::conv_mma(target, Some(&plan.tail))
+                    }
+                }
+                .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
+                let module = card
+                    .load_ptx(kernel.image.text())
+                    .map_err(|error| NvidiaGraphError::device(&error))?;
+                let function = Arc::new(
+                    module
+                        .function(&kernel.descriptor.name)
+                        .map_err(|error| NvidiaGraphError::device(&error))?,
+                );
+                built.insert(signature, Arc::clone(&function));
+                function
+            };
+            launch.function = Some(function);
+        }
+        launch.reads = reads;
+        launch.write = write;
+        out.push(launch);
+    }
+    Ok(out)
+}
+
+/// A chain found by [`grow_chain`].
+struct Chain {
+    inputs: Vec<ChainInput>,
+    steps: Vec<kernels::ChainStep>,
+    write: (Place, u64),
+    total: u64,
+    /// The index of the last dispatch it absorbs.
+    last: usize,
+}
+
+/// The chain that starts at dispatch `start`, when at least two dispatches join it (or one table-driven binary dispatch).
+///
+/// The chain grows as far as dispatches keep joining it ([`grow_chain_to`]) and is then cut back to the longest prefix that leaves no intermediate
+/// result read by a dispatch outside it ([`chain_is_closed`]): an intermediate lives in a register and is never written.
+fn grow_chain(launches: &[Option<Launch>], start: usize, arena_end: u64) -> Option<Chain> {
+    let widest = grow_chain_to(launches, start, usize::MAX)?;
+    let mut end = widest.last;
+    let mut chain = Some(widest);
+    loop {
+        let candidate = match chain.take() {
+            Some(chain) => chain,
+            None => grow_chain_to(launches, start, end)?,
+        };
+        if chain_is_closed(launches, start, candidate.last, arena_end) {
+            // a lone table-driven Add, Mul, Sub or Div is a one-step chain too: two index-table reads an element become a few integer operations
+            let first_kernel = launches.get(start)?.as_ref()?.kernel;
+            return (candidate.steps.len() >= 2
+                || matches!(
+                    first_kernel,
+                    Which::Add | Which::Mul | Which::Sub | Which::Div
+                ))
+            .then_some(candidate);
+        }
+        if end == start {
+            return None;
+        }
+        end -= 1;
+    }
+}
+
+/// Whether the dispatches `start..=last` can be one chain as far as their intermediate results go: each lies inside the arena (not a graph output) and no
+/// dispatch after `last` reads its bytes before they are written again.
+fn chain_is_closed(launches: &[Option<Launch>], start: usize, last: usize, arena_end: u64) -> bool {
+    for member in launches[start..last].iter().flatten() {
+        let intermediate = member.write;
+        if !matches!(intermediate.0, Place::Seat(o) if o < arena_end) {
+            return false;
+        }
+        for later in launches[last + 1..].iter().flatten() {
+            if later.reads.iter().any(|r| overlaps(*r, intermediate)) {
+                return false;
+            }
+            if overlaps(later.write, intermediate) {
+                break;
+            }
+        }
+    }
+    true
+}
+
+/// The chain that starts at dispatch `start` and takes no dispatch after `max_last`. A dispatch joins it when one of its operands is the running result
+/// read whole and in order; its other operands may be the result of any earlier step whose bytes are not yet written again (read from a register, a
+/// [`kernels::ChainSrc::Step`]) or a chain input. Joined dispatches write nothing but the last one's result.
+fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> Option<Chain> {
+    let first = launches.get(start)?.as_ref()?;
+    let head = first.ew.as_ref()?;
+    let total = first.total;
+    // an operand read whole and in order
+    let identity = [1, u32::try_from(total).ok()?, u32::MAX];
+    let whole = |words: Option<&[u32; 3]>| {
+        words.is_none_or(|w| w[0] == 1 && u64::from(w[1]) == total && w[2] == u32::MAX)
+    };
+    let mut inputs: Vec<ChainInput> = Vec::new();
+    let mut sources = Vec::new();
+    for (n, read) in first.reads.iter().enumerate() {
+        let words = head.operands.get(n).copied().unwrap_or(identity);
+        sources.push(chain_source(&mut inputs, *read, words));
+    }
+    let lhs = *sources.first()?;
+    let mut steps = vec![kernels::ChainStep {
+        op: head.op,
+        lhs,
+        rhs: *sources.get(1).unwrap_or(&lhs),
+    }];
+    let mut current = first.write;
+    // the bytes each earlier step's result would hold, with its step: a read of exactly these bytes is that register while no later step writes over them
+    let mut held: Vec<((Place, u64), usize)> = vec![(first.write, 0)];
+    let mut written: Vec<(Place, u64)> = vec![first.write];
+    let mut last = start;
+    let mut j = start + 1;
+    while j < launches.len() && j <= max_last && steps.len() < CHAIN_MAX_STEPS {
+        let Some(next) = launches[j].as_ref() else {
+            break;
+        };
+        let Some(ew) = next.ew.as_ref() else {
+            break;
+        };
+        let joins =
+            |read: &(Place, u64), words: Option<&[u32; 3]>| *read == current && whole(words);
+        if next.total != total
+            || !next
+                .reads
+                .iter()
+                .enumerate()
+                .any(|(n, r)| joins(r, ew.operands.get(n)))
+        {
+            break;
+        }
+        let mut extra = inputs.clone();
+        let mut operands = Vec::new();
+        let mut stale = false;
+        for (n, read) in next.reads.iter().enumerate() {
+            let words = ew.operands.get(n);
+            if joins(read, words) {
+                operands.push(kernels::ChainSrc::Acc);
+            } else if let Some((_, at)) =
+                held.iter().find(|(place, _)| place == read && whole(words))
+            {
+                operands.push(kernels::ChainSrc::Step(*at));
+            } else {
+                // a memory read of bytes an earlier step was to write would see stale bytes: the intermediates are never written
+                if written.iter().any(|w| overlaps(*w, *read)) {
+                    stale = true;
+                }
+                let words = words.copied().unwrap_or(identity);
+                operands.push(chain_source(&mut extra, *read, words));
+            }
+        }
+        if stale || extra.len() > CHAIN_MAX_INPUTS {
+            break;
+        }
+        // the result must not overlap what a member reads from memory (the running result is a register), except an operand read whole and in
+        // order at exactly the result's bytes: each thread reads its element before it writes it, and no other thread reads that element
+        let in_place = |(read, words): &ChainInput| {
+            *read == next.write
+                && words[0] == 1
+                && u64::from(words[1]) == total
+                && words[2] == u32::MAX
+        };
+        if extra
+            .iter()
+            .any(|input| overlaps(input.0, next.write) && !in_place(input))
+        {
+            break;
+        }
+        inputs = extra;
+        let lhs = *operands.first()?;
+        steps.push(kernels::ChainStep {
+            op: ew.op,
+            lhs,
+            rhs: *operands.get(1).unwrap_or(&lhs),
+        });
+        held.retain(|(place, _)| !overlaps(*place, next.write));
+        held.push((next.write, steps.len() - 1));
+        written.push(next.write);
+        current = next.write;
+        last = j;
+        j += 1;
+    }
+    Some(Chain {
+        inputs,
+        steps,
+        write: current,
+        total,
+        last,
+    })
+}
+
+/// Launches every dispatch of `launches` over one seat's buffer and the weights, on `stream` (or the default stream).
+fn launch_all(
+    kernels: &Kernels,
+    launches: &[Launch],
+    seat: &DeviceBuffer,
+    weights: Option<&DeviceBuffer>,
+    stream: Option<&Stream>,
+) -> Result<(), NvidiaGraphError> {
+    // `--diagnostics nvidia-skip-kernels=Name+Name` (diagnostic, wrong answers): dispatches of these kinds are not
+    // launched, to read what the rest costs
+    let skip = crate::diagnostics::skipped_kernels();
+    for launch in launches {
+        if !skip.is_empty() && skip.contains(&format!("{:?}", launch.kernel)) {
+            continue;
+        }
+        let view_of = |(place, length): (Place, u64)| -> Result<crate::driver::DeviceView<'_>, NvidiaGraphError> {
+            let (buffer, offset) = match place {
+                Place::Seat(offset) => (seat, offset),
+                Place::Weights(offset) => (
+                    weights.ok_or(NvidiaGraphError::Invalid("weights"))?,
+                    offset,
+                ),
+            };
+            buffer
+                .view(
+                    usize::try_from(offset).map_err(|_| NvidiaGraphError::Invalid("offset"))?,
+                    usize::try_from(length.max(4)).map_err(|_| NvidiaGraphError::Invalid("length"))?,
+                )
+                .map_err(|e| NvidiaGraphError::device(&e))
+        };
+        let reads: Vec<_> = launch
+            .reads
+            .iter()
+            .map(|r| view_of(*r))
+            .collect::<Result<_, _>>()?;
+        let write = view_of(launch.write)?;
+        let mut args: Vec<Arg<'_>> = Vec::new();
+        if matches!(launch.kernel, Which::ConvMma) && launch.function.is_none() {
+            return Err(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"));
+        }
+        let function = launch
+            .function
+            .as_deref()
+            .unwrap_or_else(|| kernels.of(launch.kernel));
+        match launch.kernel {
+            Which::Conv
+            | Which::ConvPointwise
+            | Which::ConvPointwiseNarrow
+            | Which::ConvPointwiseHalf
+            | Which::ConvRow
+            | Which::ConvDepthwise3
+            | Which::ConvDense
+            | Which::ConvDirect3
+            | Which::ConvMma => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&reads[2]),
+                    Arg::View(&write),
+                ]);
+                // the inputs of the elementwise tail a Conv absorbed, after the result
+                args.extend(reads[3..].iter().map(Arg::View));
+            }
+            Which::Pool
+            | Which::Relu
+            | Which::Sigmoid
+            | Which::ConcatCopy
+            | Which::HardSigmoid
+            | Which::GlobalAvgPool
+            | Which::Sqrt
+            | Which::Square
+            | Which::ReduceMean
+            | Which::ArgMax
+            | Which::ReduceMax
+            | Which::ReduceSum
+            | Which::Softmax
+            | Which::SoftmaxRows
+            | Which::TransposeSwap
+            | Which::AveragePool
+            | Which::Erf
+            | Which::Tanh
+            | Which::Sin
+            | Which::Cos
+            | Which::Exp
+            | Which::Reciprocal
+            | Which::Softplus
+            | Which::Clip
+            | Which::CastFF
+            | Which::CastFU
+            | Which::CastUF
+            | Which::CastUU => {
+                args.extend([Arg::View(&reads[0]), Arg::View(&write)]);
+            }
+            Which::Where => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&reads[2]),
+                    Arg::View(&write),
+                ]);
+                args.extend(launch.tables.iter().map(Arg::Ptr));
+            }
+            Which::MatMul => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&write),
+                ]);
+            }
+            // the tiled kernel names the right operand first (the input tile), then the left (the weight tile)
+            Which::MatMulTiled => {
+                args.extend([
+                    Arg::View(&reads[1]),
+                    Arg::View(&reads[0]),
+                    Arg::View(&write),
+                ]);
+            }
+            Which::BatchNorm => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&reads[2]),
+                    Arg::View(&reads[3]),
+                    Arg::View(&reads[4]),
+                    Arg::View(&write),
+                ]);
+            }
+            Which::ConvTranspose => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&reads[2]),
+                    Arg::View(&write),
+                ]);
+                // the inputs of the elementwise tail the ConvTranspose absorbed, after the result
+                args.extend(reads[3..].iter().map(Arg::View));
+            }
+            Which::Gather | Which::Pad => {
+                args.extend([Arg::View(&reads[0]), Arg::View(&write)]);
+                args.extend(launch.tables.iter().map(Arg::Ptr));
+            }
+            Which::Fill => {
+                args.push(Arg::View(&write));
+            }
+            Which::ConstList => {
+                args.push(Arg::View(&write));
+                args.extend(launch.tables.iter().map(Arg::Ptr));
+            }
+            Which::Embedding => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&write),
+                ]);
+            }
+            Which::LayerNorm | Which::LayerNormRows => {
+                // without a bias the scale stands in: the kernel reads the bias only when told
+                let bias = reads.get(2).unwrap_or(&reads[1]);
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(bias),
+                    Arg::View(&write),
+                ]);
+            }
+            Which::Chain => {
+                args.extend(reads.iter().map(Arg::View));
+                args.push(Arg::View(&write));
+            }
+            Which::AddPeriodic | Which::MulPeriodic | Which::SubPeriodic | Which::DivPeriodic => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&write),
+                ]);
+            }
+            Which::Add | Which::Mul | Which::Sub | Which::Div | Which::PRelu | Which::Equal => {
+                args.extend([
+                    Arg::View(&reads[0]),
+                    Arg::View(&reads[1]),
+                    Arg::View(&write),
+                ]);
+                args.extend(launch.tables.iter().map(Arg::Ptr));
+            }
+        }
+        args.extend(launch.words.iter().map(|w| Arg::U32(*w)));
+        let mut config = kernels::launch_config(launch.total)?;
+        if launch.block != 0 && launch.block != kernels::GRAPH_KERNEL_BLOCK {
+            config.grid[0] = u32::try_from(launch.total / u64::from(launch.block))
+                .map_err(|_| NvidiaGraphError::Invalid("grid"))?;
+            config.block = [launch.block, 1, 1];
+        }
+        function
+            .launch(config.grid, config.block, launch.shared, &args, stream)
+            .map_err(|e| NvidiaGraphError::device(&e))?;
+    }
+    Ok(())
+}
+
+struct Load {
+    dev: ModelDevice,
+    security: SecurityEnvelope,
+    incarnation: u64,
+    workspace: u64,
+    model: Option<u64>,
+    program: Arc<GraphProgram>,
+    plan: Arc<Plan>,
+    seats: u32,
+    max_requests: u32,
+    /// Whether a one-group Conv multiplies `f16` operands on the matrix unit rather than in the exact `f32` kernels (the
+    /// plan's activation role, set between the begin and the first chunk).
+    conv_half: bool,
+    /// The device bytes charged against the class cap for this load's own seats' buffers; the weights span is
+    /// charged once, in [`Span`], to the load that allocated it.
+    charge: u64,
+    ledger: LeafLedger,
+    /// The weights span this load holds a reference on, in [`Graphs::spans`] (none for a graph with no weights).
+    span: Option<u64>,
+    /// The manifest's span root hash: what `share_graph_weights` compares (ABI 39).
+    root: Option<ContentHash>,
+    /// Whether a chunk was written (ABI 39: a load that wrote cannot share).
+    written: bool,
+    /// Whether the load took a reference on another load's span (ABI 39): its leaves count as verified.
+    shared: bool,
+    sealed: bool,
+    run: Option<Run>,
+    running: Option<u32>,
+    fenced: bool,
+    model_released: bool,
+    workspace_released: bool,
+}
+
+/// One weights span on the card, held by one or more loads of one graph file (ABI 39).
+struct Span {
+    buffer: DeviceBuffer,
+    /// The device bytes charged against the class cap for it, at the card's granule; refunded with the last holder.
+    charge: u64,
+    holders: u32,
+}
+
+#[derive(Default)]
+struct Graphs {
+    next: u64,
+    loads: BTreeMap<u64, Load>,
+    workspaces: BTreeMap<u64, u64>,
+    models: BTreeMap<u64, u64>,
+    spans: BTreeMap<u64, Span>,
+}
+
+impl Graphs {
+    fn raw(&mut self) -> u64 {
+        self.next += 1;
+        HANDLE_TAG | self.next
+    }
+
+    /// Gives one reference on a span back. The span is freed and its charge refunded with the last holder, in any
+    /// order. A fenced holder (a request of it did not complete, so a kernel may still read the span) keeps its
+    /// reference for good: the memory stays held and charged, as it did before sharing.
+    fn release_span(&mut self, id: u64, fenced: bool) {
+        if fenced {
+            return;
+        }
+        if let Some(span) = self.spans.get_mut(&id) {
+            span.holders = span.holders.saturating_sub(1);
+            if span.holders == 0
+                && let Some(span) = self.spans.remove(&id)
+            {
+                refund(span.buffer.card(), span.charge);
+            }
+        }
+    }
+}
+
+/// **The card's graph class account** (ADR-0069 step 2a): every graph load on the card charges its weights span and its
+/// seats' buffers to it, under [`NVIDIA_GRAPH_CLASS_CAP`].
+fn class_account(
+    card: &Arc<Card>,
+) -> Result<&tenta_cache::device_ledger::Account, NvidiaGraphError> {
+    card.graph_account(NVIDIA_GRAPH_CLASS_CAP)
+        .ok_or(NvidiaGraphError::Busy(
+            "the card's graph class account could not be opened",
+        ))
+}
+
+/// Gives `charge` bytes of the card's graph class account back.
+fn refund(card: &Arc<Card>, charge: u64) {
+    if charge > 0
+        && let Ok(account) = class_account(card)
+    {
+        account.unmapped(charge);
+    }
+}
+
+fn state() -> &'static Mutex<Graphs> {
+    static STATE: OnceLock<Mutex<Graphs>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(Graphs::default()))
+}
+
+fn graphs() -> MutexGuard<'static, Graphs> {
+    state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forgets every record of the graph group; the records are dropped after the lock is given back.
+#[cfg(test)]
+pub(crate) fn reset() {
+    let held = std::mem::take(&mut *graphs());
+    drop(held);
+}
+
+// ---- the words --------------------------------------------------------------------------------
+
+fn port_repr(row: &OnnxGraphPortRow) -> GraphPortRepr {
+    GraphPortRepr {
+        struct_size: std::mem::size_of::<GraphPortRepr>(),
+        role: row.role,
+        pair: row.pair,
+        dtype: row.dtype,
+        rank: row.rank,
+        min: row.min,
+        max: row.max,
+        symbol: row.symbol,
+        value_dependent: row.value_dependent,
+        reserved: 0,
+    }
+}
+
+/// Per weight value, its byte offset in the span, from the manifest tensor its binding names.
+fn weight_offsets(
+    head: &OnnxGraphHead,
+    manifest: &ExecutionManifest,
+) -> Result<Vec<u64>, NvidiaGraphError> {
+    let mut offsets = vec![0_u64; usize::try_from(head.weight_count).unwrap_or(0)];
+    for binding in &head.bindings {
+        let weight = binding
+            .value
+            .checked_sub(head.input_count)
+            .and_then(|w| usize::try_from(w).ok())
+            .ok_or(NvidiaGraphError::Invalid("binding"))?;
+        let tensor = usize::try_from(binding.tensor)
+            .ok()
+            .and_then(|t| manifest.tensors.get(t))
+            .ok_or(NvidiaGraphError::Invalid("binding"))?;
+        *offsets
+            .get_mut(weight)
+            .ok_or(NvidiaGraphError::Invalid("binding"))? = tensor.offset;
+    }
+    Ok(offsets)
+}
+
+fn admit_context(
+    dev: &ModelDevice,
+    context: &ModelLoadContextRepr,
+    function: GroupFunction,
+) -> Result<(), NvidiaGraphError> {
+    super::model_tables::admitted(function)
+        .map_err(|refusal| NvidiaGraphError::backend(&refusal))?;
+    crate::plugin::reason::set_current(dev.raw);
+    context
+        .admit(function)
+        .map_err(|_| NvidiaGraphError::Invalid("ModelLoadContextRepr"))?;
+    if context.security != dev.security || context.device_incarnation != dev.generation {
+        return Err(NvidiaGraphError::Denied);
+    }
+    Ok(())
+}
+
+/// `begin_graph_load`: the head admitted, the plan made and the weights span allocated.
+///
+/// # Errors
+/// A malformed call, a profile or graph this backend does not run, a class or card that cannot hold the load.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn begin(
+    dev: &ModelDevice,
+    context: &ModelLoadContextRepr,
+    artifact_hash: &ContentHashRepr,
+    artifact_bytes: &[u8],
+    load: &GraphLoadRepr,
+    inputs: &[GraphPortRepr],
+    outputs: &[GraphPortRepr],
+) -> Result<GraphLoadAnswerRepr, NvidiaGraphError> {
+    admit_context(dev, context, GroupFunction::BeginGraphLoad)?;
+    if load.struct_size != std::mem::size_of::<GraphLoadRepr>()
+        || load.reserved != 0
+        || !(1..=GRAPH_MAX_SEATS).contains(&load.seats)
+        || !(1..=GRAPH_MAX_REQUESTS).contains(&load.max_requests)
+        || inputs.iter().chain(outputs).any(|port| {
+            port.struct_size != std::mem::size_of::<GraphPortRepr>() || port.reserved != 0
+        })
+    {
+        return Err(NvidiaGraphError::Invalid("graph load"));
+    }
+    let version =
+        graph_profile_version(&load.profile).ok_or(NvidiaGraphError::Unsupported("profile"))?;
+    let (descriptor, own) = profile_of(version)?;
+    if load.profile != own {
+        return Err(NvidiaGraphError::Unsupported("profile"));
+    }
+    let identity = hash_repr(
+        &onnx_graph_identity(artifact_bytes).map_err(|_| NvidiaGraphError::Invalid("identity"))?,
+    )?;
+    if *artifact_hash != identity
+        || load.source_artifact_hash != identity
+        || load.source_artifact_length != artifact_bytes.len() as u64
+    {
+        return Err(NvidiaGraphError::Invalid("artifact identity"));
+    }
+    let signature = graph_signature_hash(inputs, outputs);
+    if signature != load.signature_hash
+        || graph_snapshot_hash(&identity, load.source_artifact_length, &own, &signature)
+            != load.snapshot_hash
+    {
+        return Err(NvidiaGraphError::Invalid("snapshot"));
+    }
+    let (head, _) =
+        decode_onnx_graph_head(artifact_bytes, &descriptor, &OnnxGraphParseLimits::FIXED)
+            .map_err(|_| NvidiaGraphError::Invalid("parse"))?;
+    let head_inputs: Vec<GraphPortRepr> = head.inputs.iter().map(port_repr).collect();
+    let head_outputs: Vec<GraphPortRepr> =
+        head.outputs.iter().map(|(row, _)| port_repr(row)).collect();
+    if hash_repr(&head.signature)? != signature
+        || graph_signature_hash(&head_inputs, &head_outputs) != signature
+    {
+        return Err(NvidiaGraphError::Invalid("signature"));
+    }
+    let program = admit(version, &head, &GPU_F32_REALIZATIONS, load.max_requests)
+        .map_err(NvidiaGraphError::Admission)?;
+    let manifest = ExecutionManifest::decode(&head.manifest)
+        .map_err(|_| NvidiaGraphError::Invalid("manifest"))?;
+    let ledger =
+        LeafLedger::of_span(&manifest, 0).map_err(|_| NvidiaGraphError::Invalid("manifest"))?;
+    let root = manifest
+        .spans
+        .iter()
+        .find(|span| span.ordinal == 0)
+        .map(|span| span.hash.clone());
+    let offsets = weight_offsets(&head, &manifest)?;
+    let plan = plan_of(&program, offsets)?;
+    // memory, charged before it is taken: the span and one buffer a seat, each at the card's granule
+    let span = ledger.span_length();
+    let span_charge = if span == 0 {
+        0
+    } else {
+        round_up(span, GRANULE).unwrap_or(u64::MAX)
+    };
+    let seat_charge = round_up(plan.seat_bytes, GRANULE).unwrap_or(u64::MAX);
+    let demand = seat_charge
+        .checked_mul(u64::from(load.seats))
+        .and_then(|seats| seats.checked_add(span_charge))
+        .filter(|demand| *demand <= NVIDIA_GRAPH_CLASS_CAP)
+        .ok_or(NvidiaGraphError::Unsupported(
+            "the graph class cap can never hold this load",
+        ))?;
+    let mut state = graphs();
+    let account = class_account(&dev.card)?;
+    let grant = account
+        .request(demand)
+        .map_err(|_| NvidiaGraphError::Busy("the graph class is held by other loads"))?;
+    let weights = if span == 0 {
+        None
+    } else {
+        let allocated = usize::try_from(span)
+            .map_err(|_| NvidiaGraphError::Invalid("span"))
+            .and_then(|span| {
+                dev.card
+                    .alloc(span)
+                    .map_err(|_| NvidiaGraphError::Busy("the weights span could not be allocated"))
+            });
+        match allocated {
+            Ok(buffer) => Some(buffer),
+            Err(error) => {
+                account.cancelled(grant);
+                return Err(error);
+            }
+        }
+    };
+    account.mapped(grant);
+    let raw = state.raw();
+    let workspace = state.raw();
+    state.workspaces.insert(workspace, raw);
+    let span_id = match weights {
+        Some(buffer) => {
+            let id = state.raw();
+            state.spans.insert(
+                id,
+                Span {
+                    buffer,
+                    charge: span_charge,
+                    holders: 1,
+                },
+            );
+            Some(id)
+        }
+        None => None,
+    };
+    state.loads.insert(
+        raw,
+        Load {
+            dev: dev.clone(),
+            security: context.security,
+            incarnation: context.device_incarnation,
+            workspace,
+            model: None,
+            program: Arc::new(program),
+            plan: Arc::new(plan),
+            seats: load.seats,
+            max_requests: load.max_requests,
+            conv_half: DEFAULT_CONV_HALF,
+            charge: demand - span_charge,
+            ledger,
+            span: span_id,
+            root,
+            written: false,
+            shared: false,
+            sealed: false,
+            run: None,
+            running: None,
+            fenced: false,
+            model_released: false,
+            workspace_released: false,
+        },
+    );
+    Ok(GraphLoadAnswerRepr {
+        struct_size: std::mem::size_of::<GraphLoadAnswerRepr>(),
+        load: ModelLoadHandle::new(raw, dev.generation),
+        workspace: WorkspaceHandle::new(workspace, dev.generation),
+        arena_bytes_per_seat: seat_charge,
+        reserved: 0,
+    })
+}
+
+fn chunk_hash_of(repr: &ContentHashRepr) -> Result<ContentHash, NvidiaGraphError> {
+    let name = repr
+        .schema_name
+        .get(..repr.schema_name_len as usize)
+        .and_then(|n| std::str::from_utf8(n).ok())
+        .ok_or(NvidiaGraphError::Invalid("chunk hash"))?;
+    Ok(ContentHash::new(
+        SchemaId::new(name, repr.schema_version)
+            .map_err(|_| NvidiaGraphError::Invalid("chunk hash"))?,
+        repr.digest,
+    ))
+}
+
+fn load_of<'a>(
+    state: &'a mut Graphs,
+    raw: u64,
+    context: &ModelLoadContextRepr,
+    generation: u64,
+    handle_generation: u64,
+    function: GroupFunction,
+) -> Result<&'a mut Load, NvidiaGraphError> {
+    super::model_tables::admitted(function)
+        .map_err(|refusal| NvidiaGraphError::backend(&refusal))?;
+    context
+        .admit(function)
+        .map_err(|_| NvidiaGraphError::Invalid("ModelLoadContextRepr"))?;
+    let record = state
+        .loads
+        .get_mut(&raw)
+        .ok_or(NvidiaGraphError::Invalid("handle"))?;
+    crate::plugin::reason::set_current(record.dev.raw);
+    if handle_generation != generation
+        || record.dev.generation != generation
+        || record.security != context.security
+        || record.incarnation != context.device_incarnation
+    {
+        return Err(NvidiaGraphError::Denied);
+    }
+    Ok(record)
+}
+
+/// `write_model_chunk` for a graph load: component 0 only, at most 16 MiB, verified leaf by leaf before a byte
+/// reaches the card.
+///
+/// # Errors
+/// A component past 0, a range off the leaves, a rewrite, a bad hash; a sealed load.
+pub(crate) fn write_chunk(
+    load: ModelLoadHandle,
+    context: &ModelLoadContextRepr,
+    component: u32,
+    offset: u64,
+    bytes: &[u8],
+    hash: &ContentHashRepr,
+) -> Result<(), NvidiaGraphError> {
+    let mut state = graphs();
+    let generation = load.generation();
+    let record = load_of(
+        &mut state,
+        load.0.raw,
+        context,
+        generation,
+        generation,
+        GroupFunction::WriteModelChunk,
+    )?;
+    if record.sealed {
+        return Err(NvidiaGraphError::Invalid("the load is sealed"));
+    }
+    if component != 0 {
+        return Err(NvidiaGraphError::Invalid(
+            "an onnx-graph load has only component 0",
+        ));
+    }
+    if bytes.len() as u64 > ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES {
+        return Err(NvidiaGraphError::Invalid("chunk past 16 MiB"));
+    }
+    let range = record
+        .ledger
+        .locate(offset, bytes.len() as u64)
+        .map_err(NvidiaGraphError::Leaf)?;
+    let chunk_hash = chunk_hash_of(hash)?;
+    record
+        .ledger
+        .verify(range, bytes, &chunk_hash)
+        .map_err(NvidiaGraphError::Leaf)?;
+    let start = usize::try_from(offset).map_err(|_| NvidiaGraphError::Invalid("offset"))?;
+    let (span, shared) = (record.span, record.shared);
+    let span = span.ok_or(NvidiaGraphError::Invalid(
+        "a write to a load with no weights",
+    ))?;
+    // A load that shares another's span has its chunk verified above and not written: a running kernel never sees
+    // the bytes of a span it reads rewritten.
+    if !shared {
+        let weights = &state
+            .spans
+            .get(&span)
+            .ok_or(NvidiaGraphError::Invalid(
+                "a write to a load with no weights",
+            ))?
+            .buffer;
+        weights
+            .view(start, bytes.len())
+            .and_then(|view| view.write(bytes))
+            .map_err(|_| NvidiaGraphError::Invalid("range"))?;
+    }
+    if let Some(record) = state.loads.get_mut(&load.0.raw) {
+        record.ledger.mark(range);
+        record.written = true;
+    }
+    Ok(())
+}
+
+/// `set_precision_plan` for a graph load (ABI 22, group 24): the activation roles name the format a one-group Conv multiplies
+/// its operands in (`f16` on the matrix unit, or `f32` for the exact kernels), as a whole-input encoder's name its products' format.
+/// Between the begin and the first chunk. `Ok(Err(why))` is a required entry not computed, with nothing changed.
+///
+/// # Errors
+/// A foreign handle or context; a load that has written, or is sealed.
+pub(crate) fn set_precision_plan(
+    load: ModelLoadHandle,
+    context: &ModelLoadContextRepr,
+    plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+) -> Result<Result<Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, String>, NvidiaGraphError> {
+    let mut state = graphs();
+    let generation = load.generation();
+    let record = load_of(
+        &mut state,
+        load.0.raw,
+        context,
+        generation,
+        generation,
+        GroupFunction::SetPrecisionPlan,
+    )?;
+    if record.sealed || record.written {
+        return Err(NvidiaGraphError::Invalid("precision plan after write"));
+    }
+    match super::precision::resolve_graph(plan) {
+        Ok((half, answers)) => {
+            record.conv_half = half;
+            Ok(Ok(answers))
+        }
+        Err(why) => Ok(Err(why)),
+    }
+}
+
+/// `share_graph_weights` (ABI 39): the load, which has written nothing, takes a reference on the weights span of a
+/// sealed graph model of the same card and drops the span it allocated at its begin. The span root hashes of the
+/// two manifests must be equal; every leaf then counts as verified, and a chunk written anyway is verified and not
+/// written.
+///
+/// # Errors
+/// `weights-not-graph` (a model that is no graph's, or one released or unsealed), `weights-other-device` (another
+/// card or envelope), `weights-empty` (a span of no bytes), `weights-differ` (another span root hash),
+/// `weights-after-write` (a chunk was written, or the load already shares): all `INVALID`, with no effect.
+pub(crate) fn share_weights(
+    load: ModelLoadHandle,
+    from: ModelHandle,
+    context: &ModelLoadContextRepr,
+) -> Result<(), NvidiaGraphError> {
+    let mut state = graphs();
+    let generation = load.generation();
+    if from.generation() != generation {
+        return Err(NvidiaGraphError::Denied);
+    }
+    // The source first, by value: the target is borrowed mutably next.
+    let source_raw = *state
+        .models
+        .get(&from.0.raw)
+        .ok_or(NvidiaGraphError::Invalid("weights-not-graph"))?;
+    let (source_span, source_root, source_card) = {
+        let source = state
+            .loads
+            .get(&source_raw)
+            .ok_or(NvidiaGraphError::Invalid("weights-not-graph"))?;
+        if source.dev.generation != generation
+            || source.security != context.security
+            || source.incarnation != context.device_incarnation
+        {
+            return Err(NvidiaGraphError::Invalid("weights-other-device"));
+        }
+        if !source.sealed || source.model_released || source.fenced {
+            return Err(NvidiaGraphError::Invalid("weights-not-graph"));
+        }
+        (
+            source
+                .span
+                .ok_or(NvidiaGraphError::Invalid("weights-empty"))?,
+            source.root.clone(),
+            Arc::clone(&source.dev.card),
+        )
+    };
+    let record = load_of(
+        &mut state,
+        load.0.raw,
+        context,
+        generation,
+        generation,
+        GroupFunction::ShareGraphWeights,
+    )?;
+    if record.sealed || record.written || record.shared {
+        return Err(NvidiaGraphError::Invalid("weights-after-write"));
+    }
+    if !Arc::ptr_eq(&record.dev.card, &source_card) {
+        return Err(NvidiaGraphError::Invalid("weights-other-device"));
+    }
+    let own = record
+        .span
+        .ok_or(NvidiaGraphError::Invalid("weights-empty"))?;
+    if source_root.is_none() || record.root != source_root {
+        return Err(NvidiaGraphError::Invalid("weights-differ"));
+    }
+    if own == source_span {
+        return Err(NvidiaGraphError::Invalid("weights-after-write"));
+    }
+    record.span = Some(source_span);
+    record.shared = true;
+    if let Some(span) = state.spans.get_mut(&source_span) {
+        span.holders = span.holders.saturating_add(1);
+    }
+    // The allocation this load made at its begin goes back: it was never written.
+    state.release_span(own, false);
+    Ok(())
+}
+
+/// `seal_model` for a graph load: every leaf verified, then the run state (fallible: `BUSY`).
+///
+/// # Errors
+/// An unverified leaf; `BUSY` when the card cannot give the run state.
+pub(crate) fn seal(
+    load: ModelLoadHandle,
+    workspace: WorkspaceHandle,
+    context: &ModelLoadContextRepr,
+) -> Result<ModelHandle, NvidiaGraphError> {
+    let generation = load.generation();
+    let (card, seats, seat_bytes, matrix_unit_conv) = {
+        let mut state = graphs();
+        let record = load_of(
+            &mut state,
+            load.0.raw,
+            context,
+            generation,
+            generation,
+            GroupFunction::SealModel,
+        )?;
+        if record.workspace != workspace.0.raw || workspace.generation() != generation {
+            return Err(NvidiaGraphError::Denied);
+        }
+        if record.sealed {
+            return Err(NvidiaGraphError::Invalid("already sealed"));
+        }
+        if !record.shared && !record.ledger.is_complete() {
+            return Err(NvidiaGraphError::Invalid("a weight leaf was not written"));
+        }
+        (
+            Arc::clone(&record.dev.card),
+            record.seats,
+            record.plan.seat_bytes,
+            record.conv_half,
+        )
+    };
+    let target = if card.info().compute_capability.0 >= 12 {
+        Target::Sm121a
+    } else {
+        Target::Sm86
+    };
+    let run = Run {
+        kernels: Kernels::build(&card, target, matrix_unit_conv)?,
+        seats: (0..seats)
+            .map(|_| {
+                let bytes =
+                    usize::try_from(seat_bytes).map_err(|_| NvidiaGraphError::Invalid("seat"))?;
+                card.alloc(bytes).map_err(|_| {
+                    NvidiaGraphError::Busy("the card could not give the load its seats")
+                })
+            })
+            .collect::<Result<_, _>>()?,
+        streams: (0..seats)
+            .map(|_| {
+                card.create_stream(crate::driver::StreamKind::blocking())
+                    .map_err(|e| NvidiaGraphError::device(&e))
+            })
+            .collect::<Result<_, _>>()?,
+        prepared: None,
+    };
+    let mut state = graphs();
+    let model = state.raw();
+    let record = state
+        .loads
+        .get_mut(&load.0.raw)
+        .ok_or(NvidiaGraphError::Invalid("handle"))?;
+    record.run = Some(run);
+    record.sealed = true;
+    record.model = Some(model);
+    state.models.insert(model, load.0.raw);
+    Ok(ModelHandle::new(model, generation))
+}
+
+/// `abort_model_load` for a graph load: the weights span released and the charge refunded.
+///
+/// # Errors
+/// A foreign or sealed load.
+pub(crate) fn abort(
+    load: ModelLoadHandle,
+    workspace: WorkspaceHandle,
+    context: &ModelLoadContextRepr,
+) -> Result<(), NvidiaGraphError> {
+    let mut state = graphs();
+    let generation = load.generation();
+    let record = load_of(
+        &mut state,
+        load.0.raw,
+        context,
+        generation,
+        generation,
+        GroupFunction::AbortModelLoad,
+    )?;
+    if record.workspace != workspace.0.raw {
+        return Err(NvidiaGraphError::Denied);
+    }
+    if record.sealed {
+        return Err(NvidiaGraphError::Invalid(
+            "a sealed load is released, not aborted",
+        ));
+    }
+    if let Some(record) = state.loads.remove(&load.0.raw) {
+        refund(&record.dev.card, record.charge);
+        state.workspaces.remove(&record.workspace);
+        if let Some(span) = record.span {
+            state.release_span(span, false);
+        }
+    }
+    Ok(())
+}
+
+fn retire(state: &mut Graphs, raw: u64) {
+    let done = state
+        .loads
+        .get(&raw)
+        .is_some_and(|record| record.model_released && record.workspace_released);
+    if done && let Some(record) = state.loads.remove(&raw) {
+        state.workspaces.remove(&record.workspace);
+        if let Some(model) = record.model {
+            state.models.remove(&model);
+        }
+    }
+}
+
+/// `release_model` on a graph model: `BUSY` while a run holds the load; otherwise the weights span is released and
+/// its charge refunded, unless the load is fenced.
+///
+/// # Errors
+/// `BUSY`, a foreign handle, a second release.
+pub(crate) fn release_model(
+    model: ModelHandle,
+    context: &ModelLoadContextRepr,
+) -> Result<(), NvidiaGraphError> {
+    let mut state = graphs();
+    let raw = *state
+        .models
+        .get(&model.0.raw)
+        .ok_or(NvidiaGraphError::Invalid("model handle"))?;
+    let generation = model.generation();
+    let record = load_of(
+        &mut state,
+        raw,
+        context,
+        generation,
+        generation,
+        GroupFunction::ReleaseModel,
+    )?;
+    if record.model_released {
+        return Err(NvidiaGraphError::AlreadyReleased);
+    }
+    if record.running.is_some() {
+        return Err(NvidiaGraphError::Busy("a run holds the load"));
+    }
+    record.model_released = true;
+    let (span, fenced) = (record.span.take(), record.fenced);
+    if let Some(span) = span {
+        state.release_span(span, fenced);
+    }
+    retire(&mut state, raw);
+    Ok(())
+}
+
+/// `release_workspace` on a graph workspace: `BUSY` while a run holds the load; otherwise the seats are released and
+/// their charge refunded, unless the load is fenced.
+///
+/// # Errors
+/// `BUSY`, a foreign handle, a second release, an unsealed load (it is aborted instead).
+pub(crate) fn release_workspace(
+    workspace: WorkspaceHandle,
+    context: &ModelLoadContextRepr,
+) -> Result<(), NvidiaGraphError> {
+    let mut state = graphs();
+    let raw = *state
+        .workspaces
+        .get(&workspace.0.raw)
+        .ok_or(NvidiaGraphError::Invalid("workspace handle"))?;
+    let generation = workspace.generation();
+    let record = load_of(
+        &mut state,
+        raw,
+        context,
+        generation,
+        generation,
+        GroupFunction::ReleaseWorkspace,
+    )?;
+    if record.workspace_released {
+        return Err(NvidiaGraphError::AlreadyReleased);
+    }
+    if !record.sealed {
+        return Err(NvidiaGraphError::Invalid(
+            "an unsealed load is aborted, not released",
+        ));
+    }
+    if record.running.is_some() {
+        return Err(NvidiaGraphError::Busy("a run holds the load"));
+    }
+    record.workspace_released = true;
+    record.run = None;
+    let refund = if record.fenced {
+        0
+    } else {
+        round_up(record.plan.seat_bytes, GRANULE)
+            .unwrap_or(0)
+            .saturating_mul(u64::from(record.seats))
+    };
+    record.charge -= refund.min(record.charge);
+    let card = Arc::clone(&record.dev.card);
+    self::refund(&card, refund);
+    retire(&mut state, raw);
+    Ok(())
+}
+
+// ---- a run --------------------------------------------------------------------------------------
+
+/// A claimed seat: the load's run state, out of the record for the duration of the call.
+pub(crate) struct NvidiaGraphClaim {
+    load: u64,
+    slot: u32,
+    program: Arc<GraphProgram>,
+    plan: Arc<Plan>,
+    weights: Option<DeviceBuffer>,
+    max_requests: u32,
+    conv_half: bool,
+    run: Option<Run>,
+    in_flight: bool,
+}
+
+impl NvidiaGraphClaim {
+    /// The most requests one call carries.
+    #[must_use]
+    pub(crate) const fn max_requests(&self) -> u32 {
+        self.max_requests
+    }
+}
+
+/// Whether `workspace` is a graph workspace.
+#[must_use]
+pub(crate) fn is_workspace(workspace: WorkspaceHandle) -> bool {
+    is_graph_handle(workspace.0.raw)
+}
+
+/// Takes the seat a `run_graph` names.
+///
+/// # Errors
+/// A foreign seat, a load that is not runnable, a load another run holds.
+pub(crate) fn claim(seat: &SeatContextRepr) -> Result<NvidiaGraphClaim, NvidiaGraphError> {
+    super::model_tables::admitted(GroupFunction::RunGraph)
+        .map_err(|refusal| NvidiaGraphError::backend(&refusal))?;
+    let mut guard = graphs();
+    let state = &mut *guard;
+    let raw = *state
+        .workspaces
+        .get(&seat.workspace.0.raw)
+        .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+    let record = state
+        .loads
+        .get_mut(&raw)
+        .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+    crate::plugin::reason::set_current(record.dev.raw);
+    if seat.workspace.generation() != record.dev.generation
+        || seat.model.generation() != record.dev.generation
+        || record.model != Some(seat.model.0.raw)
+        || record.security != seat.security
+        || record.incarnation != seat.device_incarnation
+    {
+        return Err(NvidiaGraphError::Denied);
+    }
+    if !record.sealed || record.model_released || record.workspace_released {
+        return Err(NvidiaGraphError::Invalid("the load is not runnable"));
+    }
+    if record.fenced {
+        return Err(NvidiaGraphError::Device(
+            "a request of this load did not complete; the load is fenced".to_owned(),
+        ));
+    }
+    if seat.slot >= record.seats {
+        return Err(NvidiaGraphError::Invalid("slot past the seats"));
+    }
+    let run = record
+        .run
+        .take()
+        .ok_or(NvidiaGraphError::Busy("a run holds the load"))?;
+    record.running = Some(seat.slot);
+    Ok(NvidiaGraphClaim {
+        load: raw,
+        slot: seat.slot,
+        program: Arc::clone(&record.program),
+        plan: Arc::clone(&record.plan),
+        // the weights stay owned by the record; the run reads them through a one-byte-aliased handle of the same span
+        weights: record
+            .span
+            .and_then(|span| state.spans.get(&span))
+            .and_then(|span| span.buffer.alias(0, span.buffer.len()).ok()),
+        max_requests: record.max_requests,
+        conv_half: record.conv_half,
+        run: Some(run),
+        in_flight: false,
+    })
+}
+
+/// Gives a claimed seat back. A claim whose batch was committed and not proven complete fences the load.
+pub(crate) fn unclaim(mut claim: NvidiaGraphClaim) {
+    if let Some(record) = graphs().loads.get_mut(&claim.load) {
+        record.running = None;
+        if claim.in_flight || claim.run.is_none() {
+            record.fenced = true;
+        }
+        record.run = claim.run.take();
+    }
+}
+
+/// One request's borrowed tensors, as the FFI layer lends them.
+pub(crate) struct NvidiaRequestIo<'a> {
+    pub(crate) inputs: Vec<(GraphTensorRepr, &'a [u8])>,
+    pub(crate) outputs: Vec<(GraphOutputRepr, &'a mut [u8])>,
+}
+
+/// What a request answered per output: `(rank, shape, written)`.
+pub(crate) type NvidiaOutputAnswer = (u32, [u64; 8], u64);
+
+/// **Runs every request of a call on a claimed seat** (ADR-0045, contract 5.6): every request is checked before
+/// any is run, then each runs.
+///
+/// # Errors
+/// `INVALID` for a request that is refused; `DEVICE_LOST` for one that did not complete.
+pub(crate) fn run(
+    claim: &mut NvidiaGraphClaim,
+    requests: &mut [&mut NvidiaRequestIo<'_>],
+) -> Result<Vec<Vec<NvidiaOutputAnswer>>, NvidiaGraphError> {
+    if requests.is_empty() || requests.len() > claim.max_requests as usize {
+        return Err(NvidiaGraphError::Invalid("request count"));
+    }
+    let program = Arc::clone(&claim.program);
+    let mut symbols_of = Vec::with_capacity(requests.len());
+    for request in requests.iter() {
+        symbols_of.push(check_request(&program, request)?);
+    }
+    let seats = claim.run.as_ref().map_or(0, |run| run.seats.len());
+    if requests.len() > 1 {
+        let equal_bindings = symbols_of.windows(2).all(|pair| pair[0] == pair[1]);
+        match serial_reason(requests.len(), seats, equal_bindings, replay_enabled()) {
+            None => return execute_overlapped(claim, requests, &symbols_of[0]),
+            Some(reason) => note_serial(reason, requests.len()),
+        }
+    }
+    let mut answers = Vec::with_capacity(requests.len());
+    for (request, symbols) in requests.iter_mut().zip(&symbols_of) {
+        answers.push(execute(claim, request, symbols)?);
+    }
+    Ok(answers)
+}
+
+/// Why a call of several requests runs them one after another instead of overlapped on the load's seats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SerialReason {
+    /// The requests carry different symbol bindings, so one prepared state cannot serve them all.
+    UnequalBindings,
+    /// Graph replay is off: the kernel profile times every launch.
+    ReplayOff,
+    /// The call has more requests than the load has seats.
+    TooFewSeats,
+}
+
+impl SerialReason {
+    const ALL: [Self; 3] = [Self::UnequalBindings, Self::ReplayOff, Self::TooFewSeats];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::UnequalBindings => "unequal-bindings",
+            Self::ReplayOff => "replay-off",
+            Self::TooFewSeats => "more-requests-than-seats",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The reason a call of `requests` requests cannot overlap on `seats` seats, or `None` when it can.
+fn serial_reason(
+    requests: usize,
+    seats: usize,
+    equal_bindings: bool,
+    replay: bool,
+) -> Option<SerialReason> {
+    if requests > seats {
+        Some(SerialReason::TooFewSeats)
+    } else if !equal_bindings {
+        Some(SerialReason::UnequalBindings)
+    } else if !replay {
+        Some(SerialReason::ReplayOff)
+    } else {
+        None
+    }
+}
+
+static SERIAL_CALLS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static SERIAL_REQUESTS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Counts a call that ran its requests one after another and names the reason on stderr the first time it happens.
+fn note_serial(reason: SerialReason, requests: usize) {
+    let index = reason.index();
+    SERIAL_REQUESTS[index].fetch_add(requests as u64, Ordering::Relaxed);
+    if SERIAL_CALLS[index].fetch_add(1, Ordering::Relaxed) == 0 {
+        eprintln!(
+            "tenta-nvidia graph: a call of {requests} requests ran one after another ({}); counted in serial_fallbacks",
+            reason.name()
+        );
+    }
+}
+
+/// The calls and requests that ran serially since the process started, per reason, in the order
+/// `unequal-bindings`, `replay-off`, `more-requests-than-seats`.
+#[must_use]
+pub fn serial_fallbacks() -> [(&'static str, u64, u64); 3] {
+    SerialReason::ALL.map(|reason| {
+        (
+            reason.name(),
+            SERIAL_CALLS[reason.index()].load(Ordering::Relaxed),
+            SERIAL_REQUESTS[reason.index()].load(Ordering::Relaxed),
+        )
+    })
+}
+
+fn check_request(
+    program: &GraphProgram,
+    request: &NvidiaRequestIo<'_>,
+) -> Result<Symbols, NvidiaGraphError> {
+    let invalid = NvidiaGraphError::Invalid("request");
+    if request.inputs.len() != program.input_count as usize
+        || request.outputs.len() != program.outputs.len()
+    {
+        return Err(invalid);
+    }
+    let mut shapes: Vec<&[u64]> = Vec::with_capacity(request.inputs.len());
+    for (port, (tensor, bytes)) in request.inputs.iter().enumerate() {
+        let dtype = *program.dtypes.get(port).ok_or(invalid.clone())?;
+        let rank = program.dims.get(port).map_or(0, Vec::len);
+        if tensor.port as usize != port
+            || tensor.dtype != dtype
+            || tensor.rank as usize != rank
+            || tensor.reserved != 0
+        {
+            return Err(invalid);
+        }
+        let shape = tensor.shape.get(..rank).ok_or(invalid.clone())?;
+        shapes.push(shape);
+        let width = onnx_graph_dtype_width(dtype).ok_or(invalid.clone())?;
+        let expected = shape
+            .iter()
+            .try_fold(width, |a, d| a.checked_mul(*d))
+            .ok_or(invalid.clone())?;
+        if bytes.len() as u64 != expected {
+            return Err(invalid);
+        }
+    }
+    let symbols = program.bind(&shapes).ok_or(invalid.clone())?;
+    for (port, shape) in shapes.iter().enumerate() {
+        let dims = program
+            .dims_with(u32::try_from(port).map_err(|_| invalid.clone())?, &symbols)
+            .ok_or(invalid.clone())?;
+        if dims.as_slice() != *shape {
+            return Err(invalid);
+        }
+    }
+    for (port, (descriptor, bytes)) in request.outputs.iter().enumerate() {
+        let value = *program.outputs.get(port).ok_or(invalid.clone())?;
+        let dtype = *program.dtypes.get(value as usize).ok_or(invalid.clone())?;
+        let need = program.bytes_with(value, &symbols).ok_or(invalid.clone())?;
+        if descriptor.port as usize != port
+            || descriptor.dtype != dtype
+            || descriptor.reserved != 0
+            || (bytes.len() as u64) < need
+        {
+            return Err(invalid);
+        }
+    }
+    Ok(symbols)
+}
+
+fn word(value: u64) -> Result<u32, NvidiaGraphError> {
+    if value >= kernels::ELEMENT_LIMIT {
+        return Err(NvidiaGraphError::Unsupported(
+            "a dispatch past the graph kernels' limits",
+        ));
+    }
+    u32::try_from(value)
+        .map_err(|_| NvidiaGraphError::Unsupported("a dispatch past the graph kernels' limits"))
+}
+
+/// Builds every dispatch of the program for `symbols`: the words, the places read and written and the index tables
+/// on the card.
+#[allow(clippy::too_many_lines)]
+fn prepare(
+    card: &Arc<Card>,
+    program: &GraphProgram,
+    plan: &Plan,
+    symbols: &Symbols,
+    matrix_unit_conv: bool,
+) -> Result<Vec<Launch>, NvidiaGraphError> {
+    // the card's multiprocessors: a pointwise grid under half of them, or under a wave and a quarter with a short sum, gets a narrower tile
+    let sms = u64::from(card.info().multiprocessors.max(1));
+    let dims = |value: u32| {
+        program
+            .dims_with(value, symbols)
+            .ok_or(NvidiaGraphError::Invalid("a dimension cannot be evaluated"))
+    };
+    // the extents that are not one (a lone `[1]` when all are)
+    let drop_units = |d: &[u64]| -> Vec<u64> {
+        let kept: Vec<u64> = d.iter().copied().filter(|x| *x != 1).collect();
+        if kept.is_empty() { vec![1] } else { kept }
+    };
+    let bytes = |value: u32| {
+        program
+            .bytes_with(value, symbols)
+            .ok_or(NvidiaGraphError::Invalid("a size cannot be evaluated"))
+    };
+    let upload = |table: &[u32]| -> Result<DeviceBuffer, NvidiaGraphError> {
+        let host: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buffer = card
+            .alloc(host.len().max(16))
+            .map_err(|e| NvidiaGraphError::device(&e))?;
+        buffer
+            .write(&host)
+            .map_err(|e| NvidiaGraphError::device(&e))?;
+        Ok(buffer)
+    };
+    let upload_all = |tables: &[Vec<u32>; 4]| -> Result<Vec<DeviceBuffer>, NvidiaGraphError> {
+        tables.iter().map(|t| upload(t)).collect()
+    };
+    let at = |value: u32| -> Result<(Place, u64), NvidiaGraphError> {
+        Ok((place(plan, value)?, bytes(value)?))
+    };
+    let mut launches = Vec::with_capacity(plan.fused.steps.len());
+    for step in &plan.fused.steps {
+        match step {
+            FusedStep::PortCopy { port, value } => {
+                let out_value = *program
+                    .outputs
+                    .get(*port)
+                    .ok_or(NvidiaGraphError::Invalid("output port"))?;
+                let d = dims(*value)?;
+                let (words, total) = kernels::gather_words(&d)?;
+                let tables = upload_all(&kernels::identity_tables(&d)?)?;
+                launches.push(Launch {
+                    kernel: Which::Gather,
+                    words: vec![words[0], words[1], words[2], word(total.into())?],
+                    reads: vec![at(*value)?],
+                    write: at(out_value)?,
+                    tables,
+                    total: total.into(),
+                    shared: 0,
+                    ew: None,
+                    block: 0,
+                    function: None,
+                    steps: Vec::new(),
+                });
+            }
+            FusedStep::Node {
+                node, reads, write, ..
+            } => {
+                let node = program
+                    .nodes
+                    .get(*node)
+                    .ok_or(NvidiaGraphError::Invalid("node"))?;
+                let out_dims = dims(*write)?;
+                let total = out_dims
+                    .iter()
+                    .try_fold(1_u64, |a, d| a.checked_mul(*d))
+                    .ok_or(NvidiaGraphError::Unsupported("size"))?;
+                let write_at = at(*write)?;
+                let read_at = reads
+                    .iter()
+                    .map(|v| at(*v))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let GraphOp::Concat { axis } = &node.op {
+                    // one copy a operand into the output, at the elements the operands before it take
+                    let rank = i64::try_from(out_dims.len()).unwrap_or(0);
+                    if *axis < -rank || *axis >= rank {
+                        return Err(NvidiaGraphError::Invalid("concat axis"));
+                    }
+                    let axis = usize::try_from(if *axis < 0 { *axis + rank } else { *axis })
+                        .map_err(|_| NvidiaGraphError::Invalid("concat axis"))?;
+                    let mut before = 0_u64;
+                    for (value, read) in reads.iter().zip(&read_at) {
+                        let operand = dims(*value)?;
+                        let words = kernels::concat_words(&operand, &out_dims, axis, before)?;
+                        launches.push(Launch {
+                            kernel: Which::ConcatCopy,
+                            words: words.to_vec(),
+                            reads: vec![*read],
+                            write: write_at,
+                            tables: Vec::new(),
+                            total: u64::from(words[3]),
+                            shared: 0,
+                            ew: None,
+                            block: 0,
+                            function: None,
+                            steps: Vec::new(),
+                        });
+                        before += operand[axis];
+                    }
+                    continue;
+                }
+                // the data movers copy four-byte elements: a bool byte (100) goes only through the operators written for it
+                if node.dtype == 100
+                    && !matches!(
+                        node.op,
+                        GraphOp::Equal | GraphOp::Where | GraphOp::Cast { .. }
+                    )
+                {
+                    return Err(NvidiaGraphError::Unsupported(
+                        "a bool byte through an operator that moves four-byte elements",
+                    ));
+                }
+                let mut launch = Launch {
+                    kernel: Which::Relu,
+                    words: Vec::new(),
+                    reads: read_at,
+                    write: write_at,
+                    tables: Vec::new(),
+                    total,
+                    shared: 0,
+                    ew: None,
+                    block: 0,
+                    function: None,
+                    steps: Vec::new(),
+                };
+                match &node.op {
+                    GraphOp::Conv {
+                        group,
+                        kernel,
+                        pads,
+                        strides,
+                        dilations,
+                    } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let w = dims(*reads.get(1).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (&[_, c, h, wd], &[m, cg, _, _], &[_, _, ho, wo]) =
+                            (x.as_slice(), w.as_slice(), out_dims.as_slice())
+                        else {
+                            return Err(NvidiaGraphError::Unsupported(
+                                "a Conv that is not four-dimensional",
+                            ));
+                        };
+                        if *group == 0 || m % group != 0 {
+                            return Err(NvidiaGraphError::Invalid("conv group"));
+                        }
+                        let variant = kernels::conv_variant_dilated(
+                            *group, *kernel, *pads, *strides, *dilations, c, m,
+                        );
+                        launch.kernel = match variant {
+                            kernels::ConvVariant::General => Which::Conv,
+                            kernels::ConvVariant::Pointwise => Which::ConvPointwise,
+                            kernels::ConvVariant::Depthwise3 => Which::ConvDepthwise3,
+                            kernels::ConvVariant::Dense => Which::ConvDense,
+                            kernels::ConvVariant::Direct3 => Which::ConvDirect3,
+                        };
+                        launch.total = if variant == kernels::ConvVariant::Depthwise3 {
+                            kernels::conv_depthwise3_threads(
+                                x.first()
+                                    .copied()
+                                    .ok_or(NvidiaGraphError::Invalid("operand"))?
+                                    * c,
+                                ho,
+                                wo,
+                            )
+                        } else {
+                            kernels::conv_threads(variant, total, m)
+                        };
+                        // a one-group Conv over a one-row input with a one-row kernel that is too long a sum for the dense kernel runs tiled
+                        if variant == kernels::ConvVariant::General
+                            && *group == 1
+                            && kernel[0] == 1
+                            && kernel[1] >= 2
+                            && h == 1
+                            && ho == 1
+                            && *pads == [0; 4]
+                            && *strides == [1, 1]
+                            && c * kernel[1] > kernels::DENSE_MAX_TAPS
+                        {
+                            launch.kernel = Which::ConvRow;
+                            launch.total = kernels::pointwise_threads(total, m);
+                        }
+                        // a wide tile count that leaves multiprocessors idle gets the narrow tile
+                        if variant == kernels::ConvVariant::Pointwise {
+                            let wide_blocks = launch.total / 256;
+                            let narrow = wide_blocks < sms / 2
+                                || (wide_blocks < sms * 5 / 4
+                                    && c <= POINTWISE_NARROW_MAX_CHANNELS);
+                            let half = !narrow && wide_blocks < sms;
+                            if narrow {
+                                launch.kernel = Which::ConvPointwiseNarrow;
+                                launch.total = kernels::pointwise_narrow_threads(total, m);
+                            } else if half {
+                                launch.kernel = Which::ConvPointwiseHalf;
+                                launch.total = kernels::pointwise_half_threads(total, m);
+                                launch.block = kernels::pointwise_half_block();
+                            }
+                        }
+                        // a one-group Conv with a sum long enough to fill a 16-step runs on the matrix unit when the plan asks for operand
+                        // pairs; the choice follows the shape of one image, never the batch, so an image's bits do not depend on it
+                        if matrix_unit_conv
+                            && conv_mma::conv_mma_applies(
+                                *group,
+                                c,
+                                *kernel,
+                                m,
+                                ho * wo,
+                                conv_mma::conv_mma_min_tiles(card.info().compute_capability),
+                            )
+                            && kernels::launch_config(conv_mma::conv_mma_threads(total, m)).is_ok()
+                        {
+                            launch.kernel = Which::ConvMma;
+                            launch.total = conv_mma::conv_mma_threads(total, m);
+                            launch.block = conv_mma::CONV_MMA_BLOCK;
+                        }
+                        launch.words = [
+                            c,
+                            h,
+                            wd,
+                            m,
+                            cg,
+                            m / group,
+                            kernel[0],
+                            kernel[1],
+                            ho,
+                            wo,
+                            pads[0],
+                            pads[1],
+                            strides[0],
+                            strides[1],
+                            u64::from(reads.len() > 2),
+                            total,
+                            dilations[0],
+                            dilations[1],
+                        ]
+                        .into_iter()
+                        .map(word)
+                        .collect::<Result<_, _>>()?;
+                        if reads.len() < 3 {
+                            // the kernel reads `bias` only when told; point it at the weights (any live buffer)
+                            launch.reads.push(launch.reads[1]);
+                        }
+                    }
+                    GraphOp::MaxPool {
+                        kernel,
+                        pads,
+                        strides,
+                    } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (&[_, _, h, wd], &[n, c, ho, wo]) = (x.as_slice(), out_dims.as_slice())
+                        else {
+                            return Err(NvidiaGraphError::Unsupported(
+                                "a MaxPool that is not four-dimensional",
+                            ));
+                        };
+                        let _ = (n, c);
+                        launch.kernel = Which::Pool;
+                        launch.words = [
+                            h, wd, ho, wo, kernel[0], kernel[1], pads[0], pads[1], strides[0],
+                            strides[1], total,
+                        ]
+                        .into_iter()
+                        .map(word)
+                        .collect::<Result<_, _>>()?;
+                    }
+                    GraphOp::Relu => {
+                        launch.kernel = Which::Relu;
+                        launch.words = vec![word(total)?];
+                    }
+                    GraphOp::Sigmoid => {
+                        launch.kernel = Which::Sigmoid;
+                        launch.words = vec![word(total)?];
+                    }
+                    GraphOp::HardSigmoid { alpha, beta } => {
+                        launch.kernel = Which::HardSigmoid;
+                        launch.words = vec![*alpha, *beta, word(total)?];
+                        launch.ew = Some(Ew {
+                            op: kernels::ChainOp::HardSigmoid {
+                                alpha: *alpha,
+                                beta: *beta,
+                            },
+                            operands: Vec::new(),
+                        });
+                    }
+                    GraphOp::BatchNormalization { epsilon } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let channels = *x
+                            .get(1)
+                            .ok_or(NvidiaGraphError::Invalid("batchnorm rank"))?;
+                        let plane: u64 = x.get(2..).unwrap_or(&[]).iter().product();
+                        launch.kernel = Which::BatchNorm;
+                        launch.words = vec![word(plane)?, word(channels)?, *epsilon, word(total)?];
+                    }
+                    GraphOp::GlobalAveragePool => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let plane: u64 = x.get(2..).unwrap_or(&[]).iter().product();
+                        launch.kernel = Which::GlobalAvgPool;
+                        launch.total = total * u64::from(kernels::GLOBALAVGPOOL_THREADS);
+                        launch.block = kernels::GLOBALAVGPOOL_THREADS;
+                        launch.words = vec![word(plane)?, word(total)?];
+                    }
+                    GraphOp::ConvTranspose { kernel } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let w = dims(*reads.get(1).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (&[_, c, h, wd], &[_, m, _, _], &[_, _, ho, wo]) =
+                            (x.as_slice(), w.as_slice(), out_dims.as_slice())
+                        else {
+                            return Err(NvidiaGraphError::Unsupported(
+                                "a ConvTranspose that is not four-dimensional",
+                            ));
+                        };
+                        launch.kernel = Which::ConvTranspose;
+                        launch.total = kernels::convtranspose_threads(total, kernel[0] * kernel[1]);
+                        launch.words = [
+                            c,
+                            h,
+                            wd,
+                            m,
+                            kernel[0],
+                            kernel[1],
+                            ho,
+                            wo,
+                            u64::from(reads.len() > 2),
+                            total,
+                        ]
+                        .into_iter()
+                        .map(word)
+                        .collect::<Result<_, _>>()?;
+                        if reads.len() < 3 {
+                            launch.reads.push(launch.reads[1]);
+                        }
+                    }
+                    GraphOp::Resize { scales } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (d, t) = kernels::gather_words(&out_dims)?;
+                        launch.kernel = Which::Gather;
+                        launch.tables =
+                            upload_all(&kernels::resize_tables(&x, scales, &out_dims)?)?;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Transpose { perm } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        // the common case, a swap of the last two axes: a copy through a tile
+                        if let Some([n, rows, columns]) = kernels::swap_last_two(&x, perm)
+                            && rows > 1
+                            && columns > 1
+                        {
+                            launch.kernel = Which::TransposeSwap;
+                            launch.total = kernels::transpose_swap_threads(n, rows, columns);
+                            launch.words = vec![
+                                word(rows)?,
+                                word(columns)?,
+                                word(columns.div_ceil(32))?,
+                                word(rows.div_ceil(32))?,
+                            ];
+                            launches.push(launch);
+                            continue;
+                        }
+                        // unit axes drop out of both sides; the permutation is renumbered over the axes that stay
+                        let renumber: Vec<Option<usize>> = {
+                            let mut next = 0;
+                            x.iter()
+                                .map(|e| {
+                                    (*e != 1).then(|| {
+                                        next += 1;
+                                        next - 1
+                                    })
+                                })
+                                .collect()
+                        };
+                        let perm_kept: Vec<usize> = perm
+                            .iter()
+                            .filter_map(|axis| renumber.get(*axis).copied().flatten())
+                            .collect();
+                        let collapse = x.len() > 4;
+                        let (x, perm) = if collapse {
+                            if perm_kept.is_empty() {
+                                (vec![1], vec![0])
+                            } else {
+                                (drop_units(&x), perm_kept)
+                            }
+                        } else {
+                            (x, perm.clone())
+                        };
+                        let out_flat = if collapse {
+                            drop_units(&out_dims)
+                        } else {
+                            out_dims.clone()
+                        };
+                        let (tables, produced) = kernels::transpose_tables(&x, &perm)?;
+                        if produced != out_flat {
+                            return Err(NvidiaGraphError::Invalid("transpose shape"));
+                        }
+                        let (d, t) = kernels::gather_words(&out_flat)?;
+                        launch.kernel = Which::Gather;
+                        launch.tables = upload_all(&tables)?;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Expand { .. } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (d, t) = kernels::gather_words(&out_dims)?;
+                        launch.kernel = Which::Gather;
+                        launch.tables = upload_all(&kernels::broadcast_tables(&x, &out_dims)?)?;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Tile { .. } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (d, t) = kernels::gather_words(&out_dims)?;
+                        launch.kernel = Which::Gather;
+                        launch.tables = upload_all(&kernels::tile_tables(&x, &out_dims)?)?;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Pad { pads, edge, value } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let before = pads
+                            .get(..x.len())
+                            .ok_or(NvidiaGraphError::Invalid("pads"))?;
+                        let (d, t) = kernels::gather_words(&out_dims)?;
+                        if *edge {
+                            launch.kernel = Which::Gather;
+                            launch.tables =
+                                upload_all(&kernels::pad_edge_tables(&x, before, &out_dims)?)?;
+                            launch.words = vec![d[0], d[1], d[2], t];
+                        } else {
+                            let (offsets, masks) =
+                                kernels::pad_constant_tables(&x, before, &out_dims)?;
+                            launch.kernel = Which::Pad;
+                            let mut tables = upload_all(&offsets)?;
+                            tables.extend(upload_all(&masks)?);
+                            launch.tables = tables;
+                            launch.words = vec![d[0], d[1], d[2], t, *value];
+                        }
+                    }
+                    GraphOp::Fill { value, .. } => {
+                        launch.kernel = Which::Fill;
+                        launch.words = vec![*value, word(total)?];
+                    }
+                    GraphOp::Embedding => {
+                        let table =
+                            dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let [rows, row] = table.as_slice() else {
+                            return Err(NvidiaGraphError::Invalid("embedding table rank"));
+                        };
+                        // the offset into the table is a 32-bit word in the kernel
+                        if rows
+                            .checked_mul(*row)
+                            .is_none_or(|n| n > u64::from(u32::MAX))
+                        {
+                            return Err(NvidiaGraphError::Unsupported(
+                                "an embedding table of 2^32 elements",
+                            ));
+                        }
+                        launch.kernel = Which::Embedding;
+                        launch.words = vec![word(*row)?, word(*rows)?, word(total)?];
+                    }
+                    GraphOp::ConstantList { values, .. } => {
+                        // the list is a table on the card; the kernel copies it
+                        launch.kernel = Which::ConstList;
+                        launch.tables = vec![upload(values)?];
+                        launch.words = vec![word(total)?];
+                    }
+                    GraphOp::Sqrt => {
+                        launch.kernel = Which::Sqrt;
+                        launch.words = vec![word(total)?];
+                    }
+                    GraphOp::Pow => {
+                        launch.kernel = Which::Square;
+                        launch.words = vec![word(total)?];
+                    }
+                    GraphOp::ReduceMean => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let n = *x.last().ok_or(NvidiaGraphError::Invalid("reduce rank"))?;
+                        launch.kernel = Which::ReduceMean;
+                        launch.words = vec![word(n)?, word(total)?];
+                    }
+                    GraphOp::ArgMax | GraphOp::ReduceMax => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let n = *x.last().ok_or(NvidiaGraphError::Invalid("pick rank"))?;
+                        launch.kernel = if matches!(node.op, GraphOp::ArgMax) {
+                            Which::ArgMax
+                        } else {
+                            Which::ReduceMax
+                        };
+                        // a block a row: the grid is the rows, one result a row
+                        launch.total = total * u64::from(kernels::GRAPH_KERNEL_BLOCK);
+                        launch.words = vec![word(n)?, word(total)?];
+                    }
+                    GraphOp::ReduceSum => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let n = *x.last().ok_or(NvidiaGraphError::Invalid("reduce rank"))?;
+                        launch.kernel = Which::ReduceSum;
+                        launch.words = vec![word(n)?, word(total)?];
+                    }
+                    GraphOp::LayerNorm { epsilon } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let n = *x
+                            .last()
+                            .ok_or(NvidiaGraphError::Invalid("layernorm rank"))?;
+                        let rows = total / n.max(1);
+                        if n <= kernels::LAYERNORM_ROWS_MAX_N {
+                            // a block a row: the grid is the rows, the shared memory the row and its two statistics
+                            launch.kernel = Which::LayerNormRows;
+                            launch.total = rows * u64::from(kernels::GRAPH_KERNEL_BLOCK);
+                            launch.shared = u32::try_from(kernels::layernorm_rows_shared_bytes(n))
+                                .map_err(|_| NvidiaGraphError::Unsupported("a layer-norm row"))?;
+                        } else {
+                            launch.kernel = Which::LayerNorm;
+                            launch.total = rows;
+                        }
+                        launch.words =
+                            vec![word(n)?, word(rows)?, *epsilon, u32::from(reads.len() == 3)];
+                    }
+                    GraphOp::Softmax => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let n = *x.last().ok_or(NvidiaGraphError::Invalid("softmax rank"))?;
+                        let rows = total / n.max(1);
+                        if n <= kernels::LAYERNORM_ROWS_MAX_N {
+                            // a block a row, as the layer norm: the grid is the rows, the shared memory the row and two words
+                            launch.kernel = Which::SoftmaxRows;
+                            launch.total = rows * u64::from(kernels::GRAPH_KERNEL_BLOCK);
+                            launch.shared = u32::try_from(kernels::layernorm_rows_shared_bytes(n))
+                                .map_err(|_| NvidiaGraphError::Unsupported("a softmax row"))?;
+                        } else {
+                            launch.kernel = Which::Softmax;
+                            launch.total = rows * u64::from(kernels::GRAPH_KERNEL_BLOCK);
+                        }
+                        launch.words = vec![word(n)?, word(rows)?];
+                    }
+                    GraphOp::AveragePool { kernel, strides } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let (&[_, _, h, wd], &[_, _, ho, wo]) = (x.as_slice(), out_dims.as_slice())
+                        else {
+                            return Err(NvidiaGraphError::Unsupported(
+                                "an AveragePool that is not four-dimensional",
+                            ));
+                        };
+                        launch.kernel = Which::AveragePool;
+                        launch.words = [
+                            h, wd, ho, wo, kernel[0], kernel[1], strides[0], strides[1], total,
+                        ]
+                        .into_iter()
+                        .map(word)
+                        .collect::<Result<_, _>>()?;
+                    }
+                    GraphOp::MatMul => {
+                        let a = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let b = dims(*reads.get(1).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        if !(2..=4).contains(&a.len())
+                            || !(2..=4).contains(&b.len())
+                            || out_dims.len() < 2
+                        {
+                            return Err(NvidiaGraphError::Unsupported("a MatMul past rank four"));
+                        }
+                        let (m, n) = (out_dims[out_dims.len() - 2], out_dims[out_dims.len() - 1]);
+                        let k = a[a.len() - 1];
+                        // the batch axes as two (the output's last two), a missing or unit axis with stride zero
+                        let batch = &out_dims[..out_dims.len() - 2];
+                        let at = |axis_from_end: usize| -> u64 {
+                            batch
+                                .len()
+                                .checked_sub(axis_from_end)
+                                .map_or(1, |i| batch[i])
+                        };
+                        let (bd1, bd0) = (at(2), at(1));
+                        let strides_of = |d: &[u64], rows: u64, cols: u64| -> [u64; 2] {
+                            let own = &d[..d.len() - 2];
+                            let mat = rows * cols;
+                            let axis = |from_end: usize| -> u64 {
+                                // the operand's batch axis aligned with the output's `from_end`-th batch axis from the end
+                                let Some(i) = own.len().checked_sub(from_end) else {
+                                    return 0;
+                                };
+                                if own[i] == 1 {
+                                    return 0;
+                                }
+                                mat * own[i + 1..].iter().product::<u64>()
+                            };
+                            [axis(2), axis(1)]
+                        };
+                        let [a1, a0] = strides_of(&a, m, k);
+                        let [b1, b0] = strides_of(&b, k, n);
+                        launch.kernel = Which::MatMul;
+                        launch.words = [m, n, k, bd0, a1, a0, b1, b0, total]
+                            .into_iter()
+                            .map(word)
+                            .collect::<Result<_, _>>()?;
+                        let _ = bd1;
+                        // a sum long enough to repay the tile runs tiled
+                        if k >= MATMUL_TILED_MIN_K
+                            && total.saturating_mul(k) >= MATMUL_TILED_MIN_MACS
+                        {
+                            let batches = total / (m * n).max(1);
+                            launch.kernel = Which::MatMulTiled;
+                            launch.block = kernels::pointwise_half_block();
+                            launch.total = kernels::matmul_tiled_blocks(m, n, batches)
+                                * u64::from(launch.block);
+                        }
+                    }
+                    GraphOp::Reshape
+                    | GraphOp::Identity
+                    | GraphOp::Squeeze { .. }
+                    | GraphOp::Unsqueeze { .. } => {
+                        let flat = if out_dims.len() > 4 {
+                            drop_units(&out_dims)
+                        } else {
+                            out_dims.clone()
+                        };
+                        let (d, t) = kernels::gather_words(&flat)?;
+                        launch.kernel = Which::Gather;
+                        launch.tables = upload_all(&kernels::identity_tables(&flat)?)?;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Slice {
+                        starts,
+                        ends,
+                        axes,
+                        steps,
+                    } => {
+                        let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let rank = i64::try_from(x.len()).unwrap_or(0);
+                        let collapse = x.len() > 4;
+                        let renumber: Vec<Option<usize>> = if collapse {
+                            let mut next = 0;
+                            x.iter()
+                                .map(|e| {
+                                    (*e != 1).then(|| {
+                                        next += 1;
+                                        next - 1
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            (0..x.len()).map(Some).collect()
+                        };
+                        // a selection on a unit axis keeps that axis whole (its result is the unit), so it drops with the axis
+                        let selection: Vec<(usize, i64, i64, i64)> = starts
+                            .iter()
+                            .zip(ends)
+                            .zip(axes)
+                            .zip(steps)
+                            .filter_map(|(((start, end), axis), step)| {
+                                if *axis < -rank || *axis >= rank {
+                                    return Some(Err(NvidiaGraphError::Invalid("slice axis")));
+                                }
+                                let Ok(axis) =
+                                    usize::try_from(if *axis < 0 { *axis + rank } else { *axis })
+                                else {
+                                    return Some(Err(NvidiaGraphError::Invalid("slice axis")));
+                                };
+                                renumber
+                                    .get(axis)
+                                    .copied()
+                                    .flatten()
+                                    .map(|axis| Ok((axis, *start, *end, *step)))
+                            })
+                            .collect::<Result<_, _>>()?;
+                        let x_flat = if collapse { drop_units(&x) } else { x.clone() };
+                        let out_flat = if collapse {
+                            drop_units(&out_dims)
+                        } else {
+                            out_dims.clone()
+                        };
+                        let (tables, produced) = kernels::slice_tables(&x_flat, &selection)?;
+                        // the tables index the sliced shape as it is (a unit result on a wide axis stays an axis of the tables)
+                        let same = if collapse {
+                            drop_units(&produced) == out_flat
+                        } else {
+                            produced == out_flat
+                        };
+                        if !same {
+                            return Err(NvidiaGraphError::Invalid("slice shape"));
+                        }
+                        let (d, t) = kernels::gather_words(&produced)?;
+                        launch.kernel = Which::Gather;
+                        launch.tables = upload_all(&tables)?;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Concat { .. } => {
+                        return Err(NvidiaGraphError::Invalid("concat"));
+                    }
+                    GraphOp::Erf
+                    | GraphOp::Tanh
+                    | GraphOp::Sin
+                    | GraphOp::Cos
+                    | GraphOp::Exp
+                    | GraphOp::Reciprocal
+                    | GraphOp::Softplus => {
+                        launch.kernel = match node.op {
+                            GraphOp::Erf => Which::Erf,
+                            GraphOp::Tanh => Which::Tanh,
+                            GraphOp::Sin => Which::Sin,
+                            GraphOp::Cos => Which::Cos,
+                            GraphOp::Exp => Which::Exp,
+                            GraphOp::Reciprocal => Which::Reciprocal,
+                            _ => Which::Softplus,
+                        };
+                        launch.words = vec![word(total)?];
+                        if matches!(node.op, GraphOp::Erf) {
+                            launch.ew = Some(Ew {
+                                op: kernels::ChainOp::Erf,
+                                operands: Vec::new(),
+                            });
+                        }
+                    }
+                    GraphOp::Clip { lo, hi } => {
+                        launch.kernel = Which::Clip;
+                        launch.words = vec![
+                            lo.unwrap_or(0),
+                            hi.unwrap_or(0),
+                            u32::from(lo.is_some()),
+                            u32::from(hi.is_some()),
+                            word(total)?,
+                        ];
+                    }
+                    GraphOp::Cast { from, to } => {
+                        launch.kernel = match (from, to) {
+                            (66, 66) => Which::CastFF,
+                            (66, 100) => Which::CastFU,
+                            (100, 66) => Which::CastUF,
+                            (100, 100) => Which::CastUU,
+                            _ => {
+                                return Err(NvidiaGraphError::Unsupported(
+                                    "a Cast between these types",
+                                ));
+                            }
+                        };
+                        launch.words = vec![word(total)?];
+                    }
+                    GraphOp::Where => {
+                        let c = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let x = dims(*reads.get(1).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let y = dims(*reads.get(2).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let aligned = |operand: &[u64]| -> Vec<u64> {
+                            let lead = out_dims.len().saturating_sub(operand.len());
+                            let padded: Vec<u64> = std::iter::repeat_n(1, lead)
+                                .chain(operand.iter().copied())
+                                .collect();
+                            let kept: Vec<u64> = padded
+                                .iter()
+                                .zip(&out_dims)
+                                .filter(|(_, o)| **o != 1)
+                                .map(|(e, _)| *e)
+                                .collect();
+                            if kept.is_empty() { vec![1] } else { kept }
+                        };
+                        let (c, x, y) = if out_dims.len() > 4 {
+                            (aligned(&c), aligned(&x), aligned(&y))
+                        } else {
+                            (c, x, y)
+                        };
+                        let out_dims = if out_dims.len() > 4 {
+                            drop_units(&out_dims)
+                        } else {
+                            out_dims.clone()
+                        };
+                        let (d, t) = kernels::gather_words(&out_dims)?;
+                        launch.kernel = Which::Where;
+                        let mut tables = upload_all(&kernels::broadcast_tables(&c, &out_dims)?)?;
+                        tables.extend(upload_all(&kernels::broadcast_tables(&x, &out_dims)?)?);
+                        tables.extend(upload_all(&kernels::broadcast_tables(&y, &out_dims)?)?);
+                        launch.tables = tables;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                    GraphOp::Add
+                    | GraphOp::Mul
+                    | GraphOp::Sub
+                    | GraphOp::Div
+                    | GraphOp::PRelu
+                    | GraphOp::Equal => {
+                        let a = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        let b = dims(*reads.get(1).ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                        // operands that are periodic broadcasts of the result need no index tables
+                        let periodic = (
+                            kernels::periodic_words(&a, &out_dims),
+                            kernels::periodic_words(&b, &out_dims),
+                        );
+                        if let (Some(pa), Some(pb)) = periodic
+                            && matches!(
+                                node.op,
+                                GraphOp::Add | GraphOp::Mul | GraphOp::Sub | GraphOp::Div
+                            )
+                        {
+                            launch.kernel = match node.op {
+                                GraphOp::Mul => Which::MulPeriodic,
+                                GraphOp::Sub => Which::SubPeriodic,
+                                GraphOp::Div => Which::DivPeriodic,
+                                _ => Which::AddPeriodic,
+                            };
+                            launch.words = vec![pa[0], pa[1], pb[0], pb[1], word(total)?];
+                            launch.ew = Some(Ew {
+                                op: chain_op_of(&node.op),
+                                operands: vec![[pa[0], pa[1], u32::MAX], [pb[0], pb[1], u32::MAX]],
+                            });
+                            launches.push(launch);
+                            continue;
+                        }
+                        // the other operands a chain still reads without tables: a mask against a batch of channels
+                        if let (Some(wa), Some(wb)) = (
+                            kernels::chain_operand_words(&a, &out_dims),
+                            kernels::chain_operand_words(&b, &out_dims),
+                        ) && matches!(
+                            node.op,
+                            GraphOp::Add | GraphOp::Mul | GraphOp::Sub | GraphOp::Div
+                        ) {
+                            launch.ew = Some(Ew {
+                                op: chain_op_of(&node.op),
+                                operands: vec![wa, wb],
+                            });
+                        }
+                        // unit axes of the result are units of both operands too: drop them from all three
+                        let aligned = |operand: &[u64]| -> Vec<u64> {
+                            let lead = out_dims.len().saturating_sub(operand.len());
+                            let padded: Vec<u64> = std::iter::repeat_n(1, lead)
+                                .chain(operand.iter().copied())
+                                .collect();
+                            let kept: Vec<u64> = padded
+                                .iter()
+                                .zip(&out_dims)
+                                .filter(|(_, o)| **o != 1)
+                                .map(|(e, _)| *e)
+                                .collect();
+                            if kept.is_empty() { vec![1] } else { kept }
+                        };
+                        let (a, b) = if out_dims.len() > 4 {
+                            (aligned(&a), aligned(&b))
+                        } else {
+                            (a, b)
+                        };
+                        let out_dims = if out_dims.len() > 4 {
+                            drop_units(&out_dims)
+                        } else {
+                            out_dims.clone()
+                        };
+                        let (d, t) = kernels::gather_words(&out_dims)?;
+                        launch.kernel = match node.op {
+                            GraphOp::Mul => Which::Mul,
+                            GraphOp::Sub => Which::Sub,
+                            GraphOp::Div => Which::Div,
+                            GraphOp::PRelu => Which::PRelu,
+                            GraphOp::Equal => Which::Equal,
+                            _ => Which::Add,
+                        };
+                        let mut tables = upload_all(&kernels::broadcast_tables(&a, &out_dims)?)?;
+                        tables.extend(upload_all(&kernels::broadcast_tables(&b, &out_dims)?)?);
+                        launch.tables = tables;
+                        launch.words = vec![d[0], d[1], d[2], t];
+                    }
+                }
+                launches.push(launch);
+            }
+        }
+    }
+    if crate::diagnostics::launch_trace_on() {
+        for (n, l) in launches.iter().enumerate() {
+            eprintln!(
+                "launch {n} {:?} total={} words={:?} reads={:?} write={:?} ew={:?}",
+                l.kernel, l.total, l.words, l.reads, l.write, l.ew
+            );
+        }
+    }
+    Ok(launches)
+}
+
+/// Writes a request's inputs into seat `slot`, at the staging layout's offsets.
+fn stage_inputs(
+    claim: &NvidiaGraphClaim,
+    slot: usize,
+    request: &NvidiaRequestIo<'_>,
+) -> Result<(), NvidiaGraphError> {
+    let seat = claim
+        .run
+        .as_ref()
+        .and_then(|run| run.seats.get(slot))
+        .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    for (port, (_, bytes)) in request.inputs.iter().enumerate() {
+        let at = claim.plan.input_at
+            + claim
+                .plan
+                .layout
+                .inputs
+                .get(port)
+                .copied()
+                .ok_or(NvidiaGraphError::Invalid("input"))?;
+        let at = usize::try_from(at).map_err(|_| NvidiaGraphError::Invalid("input"))?;
+        if !bytes.is_empty() {
+            seat.view(at, bytes.len())
+                .and_then(|view| view.write(bytes))
+                .map_err(|e| NvidiaGraphError::device(&e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Makes the dispatches of `symbols` ready; a new binding drops the captured graphs of every seat.
+fn ensure_prepared(
+    claim: &mut NvidiaGraphClaim,
+    symbols: &Symbols,
+) -> Result<(), NvidiaGraphError> {
+    let program = Arc::clone(&claim.program);
+    let plan = Arc::clone(&claim.plan);
+    let conv_half = claim.conv_half;
+    let run = claim
+        .run
+        .as_mut()
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    if run.prepared.as_ref().is_none_or(|p| &p.symbols != symbols) {
+        run.prepared = None;
+        let card = Arc::clone(
+            run.seats
+                .first()
+                .ok_or(NvidiaGraphError::Invalid("run state"))?
+                .card(),
+        );
+        let mut launches = prepare(&card, &program, &plan, symbols, conv_half)?;
+        for launch in &mut launches {
+            if matches!(launch.kernel, Which::ConvMma) {
+                launch.function =
+                    Some(Arc::clone(run.kernels.conv_mma.as_ref().ok_or(
+                        NvidiaGraphError::Invalid("the matrix-unit Conv kernel"),
+                    )?));
+            }
+        }
+        let target = if card.info().compute_capability.0 >= 12 {
+            Target::Sm121a
+        } else {
+            Target::Sm86
+        };
+        let launches = fuse_chains(&card, target, launches, plan.input_at)?;
+        let launches = fuse_conv_tails(&card, target, launches, plan.input_at)?;
+        run.prepared = Some(Prepared {
+            symbols: symbols.clone(),
+            launches,
+            graphs: (0..run.seats.len()).map(|_| None).collect(),
+        });
+    }
+    Ok(())
+}
+
+/// Queues seat `slot`'s dispatches on the seat's own stream without waiting: by the seat's captured graph where replay is on (captured
+/// once, a capture the driver refuses falls back to direct launches), else by direct launches on the default stream. Answers whether the
+/// seat's stream holds the work, so that is the stream to wait on.
+fn queue_seat(claim: &mut NvidiaGraphClaim, slot: usize) -> Result<bool, NvidiaGraphError> {
+    let weights = claim.weights.as_ref();
+    let run = claim
+        .run
+        .as_mut()
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    let seat = run
+        .seats
+        .get(slot)
+        .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    let stream = run
+        .streams
+        .get(slot)
+        .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    let prepared = run
+        .prepared
+        .as_mut()
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    if replay_enabled() {
+        if prepared.graphs[slot].is_none() {
+            // a capture that was skipped (`None`), refused, or whose launches failed records nothing: the run then
+            // falls to the plain launches below, which report a launch's error themselves. A graph is kept only
+            // of a capture every launch of which was recorded: an incomplete one would be replayed on every later
+            // run of the seat
+            let begun = stream.begin_capture().unwrap_or_else(|refused| {
+                // the plain launches below surface a real fault; the refused begin is said once
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!("tenta-backend-nvidia graph capture not begun: {refused}");
+                });
+                None
+            });
+            let captured = begun.and_then(|capture| {
+                let launched = launch_all(
+                    &run.kernels,
+                    &prepared.launches,
+                    seat,
+                    weights,
+                    Some(stream),
+                );
+                let ended = capture.end();
+                launched.ok().and(ended.ok())
+            });
+            if let Some(template) = captured
+                && let Ok(graph) = template.instantiate()
+            {
+                prepared.graphs[slot] = Some(graph);
+            }
+        }
+        if let Some(graph) = &prepared.graphs[slot] {
+            graph
+                .launch(stream)
+                .map_err(|e| NvidiaGraphError::device(&e))?;
+            return Ok(true);
+        }
+    }
+    launch_all(&run.kernels, &prepared.launches, seat, weights, None)?;
+    Ok(false)
+}
+
+/// Waits for what [`queue_seat`] queued.
+fn finish_seat(
+    claim: &NvidiaGraphClaim,
+    slot: usize,
+    on_stream: bool,
+) -> Result<(), NvidiaGraphError> {
+    let run = claim
+        .run
+        .as_ref()
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    let device = |e: DriverError| NvidiaGraphError::device(&e);
+    if on_stream {
+        run.streams
+            .get(slot)
+            .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?
+            .synchronize()
+            .map_err(device)?;
+    } else {
+        let card = run
+            .seats
+            .get(slot)
+            .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?
+            .card();
+        card.synchronize().map_err(device)?;
+        // `--diagnostics nvidia-kernel-profile` (no replay then): the time of each kernel of this run, by name (diagnostic,
+        // to stderr)
+        if crate::diagnostics::kernel_profile_on() {
+            if let Ok(rows) = crate::driver::profile::report() {
+                for (name, launches, ms) in rows.iter().take(24) {
+                    eprintln!("graph profile {name}: {launches} launches, {ms:.3} ms");
+                }
+            }
+            crate::driver::profile::reset();
+        }
+    }
+    Ok(())
+}
+
+/// Reads the request's outputs from seat `slot` into the caller's buffers.
+fn read_outputs(
+    claim: &NvidiaGraphClaim,
+    slot: usize,
+    request: &mut NvidiaRequestIo<'_>,
+    symbols: &Symbols,
+) -> Result<Vec<NvidiaOutputAnswer>, NvidiaGraphError> {
+    let seat = claim
+        .run
+        .as_ref()
+        .and_then(|run| run.seats.get(slot))
+        .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    let mut answers = Vec::with_capacity(request.outputs.len());
+    for (port, (_, out)) in request.outputs.iter_mut().enumerate() {
+        let value = *claim
+            .program
+            .outputs
+            .get(port)
+            .ok_or(NvidiaGraphError::Invalid("output"))?;
+        let need = claim
+            .program
+            .bytes_with(value, symbols)
+            .ok_or(NvidiaGraphError::Invalid("output"))?;
+        let at = claim.plan.output_at
+            + claim
+                .plan
+                .layout
+                .outputs
+                .get(port)
+                .copied()
+                .ok_or(NvidiaGraphError::Invalid("output"))?;
+        let (at, need_len) = (
+            usize::try_from(at).map_err(|_| NvidiaGraphError::Invalid("output"))?,
+            usize::try_from(need).map_err(|_| NvidiaGraphError::Invalid("output"))?,
+        );
+        if need_len > 0 {
+            let target = out
+                .get_mut(..need_len)
+                .ok_or(NvidiaGraphError::Invalid("output capacity"))?;
+            seat.view(at, need_len)
+                .and_then(|view| view.read(target))
+                .map_err(|e| NvidiaGraphError::device(&e))?;
+        }
+        let shape = claim
+            .program
+            .dims_with(value, symbols)
+            .ok_or(NvidiaGraphError::Invalid("output"))?;
+        let mut padded = [0_u64; 8];
+        for (slot, d) in padded.iter_mut().zip(&shape) {
+            *slot = *d;
+        }
+        answers.push((u32::try_from(shape.len()).unwrap_or(0), padded, need));
+    }
+    Ok(answers)
+}
+
+/// One request on the seat the call names.
+fn execute(
+    claim: &mut NvidiaGraphClaim,
+    request: &mut NvidiaRequestIo<'_>,
+    symbols: &Symbols,
+) -> Result<Vec<NvidiaOutputAnswer>, NvidiaGraphError> {
+    let slot = claim.slot as usize;
+    stage_inputs(claim, slot, request)?;
+    ensure_prepared(claim, symbols)?;
+    claim.in_flight = true;
+    let on_stream = queue_seat(claim, slot)?;
+    finish_seat(claim, slot, on_stream)?;
+    claim.in_flight = false;
+    read_outputs(claim, slot, request, symbols)
+}
+
+/// **Several requests of one call at once, a seat and a stream each** (request `i` on seat `i`; they share the load's weights and its
+/// prepared dispatches, which are read only, and no scratch): every input is written, every seat's graph is queued on its own stream, each
+/// stream is waited for, then every output is read. A request's bits are those of the same request alone on a seat.
+/// The requests of one call on their own seats and streams; the caller has checked that replay is on.
+fn execute_overlapped(
+    claim: &mut NvidiaGraphClaim,
+    requests: &mut [&mut NvidiaRequestIo<'_>],
+    symbols: &Symbols,
+) -> Result<Vec<Vec<NvidiaOutputAnswer>>, NvidiaGraphError> {
+    for (slot, request) in requests.iter().enumerate() {
+        stage_inputs(claim, slot, request)?;
+    }
+    ensure_prepared(claim, symbols)?;
+    claim.in_flight = true;
+    let mut queued = Vec::with_capacity(requests.len());
+    for slot in 0..requests.len() {
+        queued.push(queue_seat(claim, slot)?);
+    }
+    for (slot, on_stream) in queued.into_iter().enumerate() {
+        finish_seat(claim, slot, on_stream)?;
+    }
+    claim.in_flight = false;
+    let mut answers = Vec::with_capacity(requests.len());
+    for (slot, request) in requests.iter_mut().enumerate() {
+        answers.push(read_outputs(claim, slot, request, symbols)?);
+    }
+    Ok(answers)
+}
+
+#[cfg(test)]
+mod seat_tests;
+
+/// For each read of `dispatches` below `arena_end`, the index of the dispatch that wrote the value it reads, or none when the read is not exactly the
+/// bytes of one value still live at that dispatch (a write over a value's bytes ends it), and none for a read beyond the arena: the data flow of the
+/// dispatches, independent of where the arena puts the values.
+#[cfg(test)]
+fn data_flow(dispatches: &[Accesses], arena_end: u64) -> Option<Vec<Vec<Option<usize>>>> {
+    let mut live: Vec<(u64, u64, usize)> = Vec::new();
+    let mut flow = Vec::new();
+    for (at, (reads, write)) in dispatches.iter().enumerate() {
+        let mut found = Vec::new();
+        for read in reads {
+            let Place::Seat(o) = read.0 else {
+                found.push(None);
+                continue;
+            };
+            if o >= arena_end {
+                found.push(None);
+                continue;
+            }
+            let mut hit = live.iter().filter(|v| v.0 < o + read.1 && o < v.0 + v.1);
+            let (Some(v), None) = (hit.next(), hit.next()) else {
+                return None;
+            };
+            if (v.0, v.1) != (o, read.1) {
+                return None;
+            }
+            found.push(Some(v.2));
+        }
+        flow.push(found);
+        if let Place::Seat(o) = write.0
+            && o < arena_end
+        {
+            live.retain(|v| !(v.0 < o + write.1 && o < v.0 + v.1));
+            live.push((o, write.1, at));
+        }
+    }
+    Some(flow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dispatch the chain fuser may take: an elementwise `kernel` over `total` elements reading `reads` (with the words of each operand) and writing `write`.
+    fn ew_launch(
+        kernel: Which,
+        op: kernels::ChainOp,
+        total: u64,
+        reads: &[((Place, u64), [u32; 3])],
+        write: (Place, u64),
+    ) -> Launch {
+        Launch {
+            kernel,
+            words: Vec::new(),
+            reads: reads.iter().map(|(read, _)| *read).collect(),
+            write,
+            tables: Vec::new(),
+            total,
+            shared: 0,
+            ew: Some(Ew {
+                op,
+                operands: reads.iter().map(|(_, words)| *words).collect(),
+            }),
+            block: 0,
+            function: None,
+            steps: Vec::new(),
+        }
+    }
+
+    /// A matrix-unit Conv of `filters` filters over `ho * wo` pixels (one image) reading `x`, weights and bias and writing `write`.
+    fn conv_launch(filters: u32, ho: u32, wo: u32, x: (Place, u64), write: (Place, u64)) -> Launch {
+        let total = u64::from(filters) * u64::from(ho) * u64::from(wo);
+        Launch {
+            kernel: Which::ConvMma,
+            words: vec![
+                8,
+                ho,
+                wo,
+                filters,
+                8,
+                filters,
+                1,
+                1,
+                ho,
+                wo,
+                0,
+                0,
+                1,
+                1,
+                1,
+                u32::try_from(total).unwrap(),
+                1,
+                1,
+            ],
+            reads: vec![x, (Place::Weights(0), 4096), (Place::Weights(4096), 256)],
+            write,
+            tables: Vec::new(),
+            total,
+            shared: 0,
+            ew: None,
+            block: 0,
+            function: None,
+            steps: Vec::new(),
+        }
+    }
+
+    /// A fused chain dispatch (`Which::Chain`) over `total` elements: `inputs` are the chain's inputs with their three words, `steps` its steps.
+    fn chain_launch(
+        total: u64,
+        inputs: &[((Place, u64), [u32; 3])],
+        steps: Vec<kernels::ChainStep>,
+        write: (Place, u64),
+    ) -> Launch {
+        Launch {
+            kernel: Which::Chain,
+            words: inputs
+                .iter()
+                .flat_map(|(_, words)| *words)
+                .chain([u32::try_from(total).unwrap()])
+                .collect(),
+            reads: inputs.iter().map(|(read, _)| *read).collect(),
+            write,
+            tables: Vec::new(),
+            total,
+            shared: 0,
+            ew: None,
+            block: 0,
+            function: None,
+            steps,
+        }
+    }
+
+    /// **A result that two dispatches of a run read is a register of the chain**: the hard swish (`x * hardsigmoid(x)`) reads the sum twice and is one chain
+    /// with the sum before it; the chain is cut back to the dispatches that leave no intermediate to a reader outside it, and a result whose bytes were
+    /// written over is never read from a register.
+    ///
+    /// **Mutation.** Skip `chain_is_closed`, or read a held result after another step wrote over its bytes: an assertion below fails.
+    #[test]
+    fn a_result_two_dispatches_read_is_held_in_a_register_of_the_chain() {
+        let total = 100_u64;
+        let bytes = total * 4;
+        let identity = [1, u32::try_from(total).unwrap(), u32::MAX];
+        let place = |n: u64| (Place::Seat(n * bytes), bytes);
+        let bias = (Place::Weights(0), bytes);
+        let add = |reads: &[(Place, u64)], write| {
+            ew_launch(
+                Which::AddPeriodic,
+                kernels::ChainOp::Add,
+                total,
+                &[(reads[0], identity), (reads[1], identity)],
+                write,
+            )
+        };
+        let sigmoid = |read, write| {
+            ew_launch(
+                Which::HardSigmoid,
+                kernels::ChainOp::HardSigmoid { alpha: 1, beta: 2 },
+                total,
+                &[(read, identity)],
+                write,
+            )
+        };
+        let mul = |a, b, write| {
+            ew_launch(
+                Which::MulPeriodic,
+                kernels::ChainOp::Mul,
+                total,
+                &[(a, identity), (b, identity)],
+                write,
+            )
+        };
+        let arena_end = 16 * bytes;
+        // sum, hard sigmoid of the sum, product of the two
+        let swish = || {
+            vec![
+                Some(add(&[place(0), bias], place(1))),
+                Some(sigmoid(place(1), place(2))),
+                Some(mul(place(2), place(1), place(3))),
+                Some(add(&[place(3), bias], place(4))),
+            ]
+        };
+        let chain = grow_chain(&swish(), 0, arena_end).expect("one chain");
+        assert_eq!(chain.last, 3);
+        assert_eq!(chain.write, place(4));
+        assert_eq!(chain.inputs.len(), 2);
+        assert_eq!(chain.steps[1].lhs, kernels::ChainSrc::Acc);
+        assert_eq!(chain.steps[2].lhs, kernels::ChainSrc::Acc);
+        assert_eq!(chain.steps[2].rhs, kernels::ChainSrc::Step(0));
+        // a dispatch after the run reads the sum, which the chain would never write: no prefix of the run leaves it to the members alone
+        let mut shared = swish();
+        shared.push(Some(add(&[place(1), bias], place(5))));
+        assert!(grow_chain(&shared, 0, arena_end).is_none());
+        // a dispatch after the run reads the product: the run ends at the product, which is written
+        let mut shared = swish();
+        shared.push(Some(add(&[place(3), bias], place(5))));
+        let chain = grow_chain(&shared, 0, arena_end).expect("a chain");
+        assert_eq!(chain.last, 2);
+        assert_eq!(chain.write, place(3));
+        // an intermediate that is a graph output (outside the arena) is never skipped
+        assert!(grow_chain(&swish(), 0, 2 * bytes).is_none());
+        // the third step writes over the sum's bytes: the fourth reads those bytes from memory, where the sum was never written, so it does not join
+        let overwritten = vec![
+            Some(add(&[place(0), bias], place(1))),
+            Some(sigmoid(place(1), place(2))),
+            Some(mul(place(2), bias, (Place::Seat(bytes + bytes / 2), bytes))),
+            Some(mul(
+                (Place::Seat(bytes + bytes / 2), bytes),
+                place(1),
+                place(6),
+            )),
+        ];
+        let chain = grow_chain_to(&overwritten, 0, usize::MAX).expect("a chain");
+        assert_eq!(chain.last, 2);
+    }
+
+    /// **The bias, scale and offset after a matrix-unit Conv run in the Conv's epilogue**; a chain that reads the Conv's result any other way, that a later
+    /// dispatch still reads, whose operand the tail kernel cannot index, or that has an `erf`, does not.
+    ///
+    /// **Mutation.** Take any of those chains for a tail, or classify the per-filter operand as a tensor of the output's shape: an assertion below fails.
+    #[test]
+    fn a_chain_after_a_conv_joins_its_epilogue_only_when_the_tail_kernel_can_run_it() {
+        let (filters, ho, wo) = (64_u32, 10_u32, 10_u32);
+        let total = u64::from(filters * ho * wo);
+        let bytes = total * 4;
+        let identity = [1, u32::try_from(total).unwrap(), u32::MAX];
+        let channel = [ho * wo, filters, u32::MAX];
+        let scalar = [1, 1, u32::MAX];
+        let (zero, one, two) = (
+            (Place::Seat(0), bytes),
+            (Place::Seat(bytes), bytes),
+            (Place::Seat(2 * bytes), bytes),
+        );
+        let bias = (Place::Weights(8192), u64::from(filters) * 4);
+        let scale = (Place::Weights(8448), 4);
+        let step = |op, lhs, rhs| kernels::ChainStep { op, lhs, rhs };
+        let steps = vec![
+            step(
+                kernels::ChainOp::Add,
+                kernels::ChainSrc::In(0),
+                kernels::ChainSrc::In(1),
+            ),
+            step(
+                kernels::ChainOp::Mul,
+                kernels::ChainSrc::In(2),
+                kernels::ChainSrc::Acc,
+            ),
+        ];
+        let arena_end = 4 * bytes;
+        let conv = conv_launch(filters, ho, wo, one, zero);
+        let chain = |steps: Vec<kernels::ChainStep>, bias_words: [u32; 3]| {
+            chain_launch(
+                total,
+                &[(zero, identity), (bias, bias_words), (scale, scalar)],
+                steps,
+                two,
+            )
+        };
+        let plan = plan_conv_tail(&conv, &chain(steps.clone(), channel), &[], arena_end)
+            .expect("the tail fuses");
+        assert_eq!(
+            plan.tail.inputs,
+            [
+                conv_mma::TailInput::Conv,
+                conv_mma::TailInput::Channel,
+                conv_mma::TailInput::Scalar
+            ]
+        );
+        assert_eq!(plan.inputs, [bias, scale]);
+        // the depthwise tile kernel runs a tail too; the Convs that have no tail kernel do not
+        let mut depthwise = conv_launch(filters, ho, wo, one, zero);
+        depthwise.kernel = Which::ConvDepthwise3;
+        assert!(
+            plan_conv_tail(&depthwise, &chain(steps.clone(), channel), &[], arena_end).is_some()
+        );
+        // a ConvTranspose keeps its sizes in other words: 5x5 inputs of 8 channels into 64 filters of 10x10 pixels
+        let mut transposed = conv_launch(filters, ho, wo, one, zero);
+        transposed.kernel = Which::ConvTranspose;
+        transposed.words = vec![
+            8,
+            ho / 2,
+            wo / 2,
+            filters,
+            2,
+            2,
+            ho,
+            wo,
+            1,
+            u32::try_from(total).unwrap(),
+        ];
+        assert!(
+            plan_conv_tail(&transposed, &chain(steps.clone(), channel), &[], arena_end).is_some()
+        );
+        transposed.words[9] += 1;
+        assert!(
+            plan_conv_tail(&transposed, &chain(steps.clone(), channel), &[], arena_end).is_none()
+        );
+        let mut general = conv_launch(filters, ho, wo, one, zero);
+        general.kernel = Which::Conv;
+        assert!(plan_conv_tail(&general, &chain(steps.clone(), channel), &[], arena_end).is_none());
+        // an operand the tail kernel cannot index (a period that is no filter count)
+        assert!(
+            plan_conv_tail(
+                &conv,
+                &chain(steps.clone(), [3, 7, u32::MAX]),
+                &[],
+                arena_end
+            )
+            .is_none()
+        );
+        // a later dispatch that reads the Conv's result: it would never be written
+        let reader = conv_launch(filters, ho, wo, zero, one);
+        assert!(
+            plan_conv_tail(&conv, &chain(steps.clone(), channel), &[reader], arena_end).is_none()
+        );
+        // ... unless its bytes are written again first
+        let writer = conv_launch(filters, ho, wo, two, zero);
+        let reader = conv_launch(filters, ho, wo, zero, one);
+        assert!(
+            plan_conv_tail(
+                &conv,
+                &chain(steps.clone(), channel),
+                &[writer, reader],
+                arena_end
+            )
+            .is_some()
+        );
+        // the Conv's result read as a per-filter operand, a finite outer, an output-shaped operand read by period, a partial overlap of the Conv's result
+        let conv_as_channel = chain_launch(
+            total,
+            &[(zero, channel), (bias, channel), (scale, scalar)],
+            steps.clone(),
+            two,
+        );
+        assert!(plan_conv_tail(&conv, &conv_as_channel, &[], arena_end).is_none());
+        assert!(
+            plan_conv_tail(&conv, &chain(steps.clone(), [100, 64, 5]), &[], arena_end).is_none()
+        );
+        assert!(
+            plan_conv_tail(
+                &conv,
+                &chain(steps.clone(), [2, u32::try_from(total).unwrap(), u32::MAX]),
+                &[],
+                arena_end
+            )
+            .is_none()
+        );
+        let overlapping = chain_launch(
+            total,
+            &[
+                (zero, identity),
+                ((Place::Seat(bytes / 2), 256), identity),
+                (scale, scalar),
+            ],
+            steps.clone(),
+            two,
+        );
+        assert!(plan_conv_tail(&conv, &overlapping, &[], arena_end).is_none());
+        // a chain that does not read the Conv's result at all
+        let unrelated = chain_launch(
+            total,
+            &[(one, identity), (bias, channel), (scale, scalar)],
+            steps.clone(),
+            two,
+        );
+        assert!(plan_conv_tail(&conv, &unrelated, &[], arena_end).is_none());
+        // an erf is not run in the epilogue (its long body would be repeated for each element)
+        let mut erf = steps;
+        erf.push(step(
+            kernels::ChainOp::Erf,
+            kernels::ChainSrc::Acc,
+            kernels::ChainSrc::Acc,
+        ));
+        assert!(plan_conv_tail(&conv, &chain(erf, channel), &[], arena_end).is_none());
+    }
+
+    /// **Planning the arena again keeps the data flow of every value and uses no byte twice at one time**, on random programs: each read still names the
+    /// value the same dispatch wrote, whatever the places (no value is read after another overwrote it, and none is read in part), every value lies below
+    /// the bound, and the plan is the same on a second run.
+    ///
+    /// **Mutation.** End a value's life before its last reader, let a result share bytes with a read that is still held, or order the placement by anything but
+    /// the dispatches: a data flow differs or a read is no longer one live value.
+    #[test]
+    fn planning_the_arena_again_keeps_the_data_flow_of_random_programs() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..200 {
+            // a program the host's plan would make: first fit among the values alive, results placed while their reads are held
+            let dispatches_count = 12 + next(40) as usize;
+            let mut live: Vec<(u64, u64)> = Vec::new();
+            let mut program: Vec<Accesses> = Vec::new();
+            for _ in 0..dispatches_count {
+                let mut reads = Vec::new();
+                let mut read_values = Vec::new();
+                if !live.is_empty() {
+                    for _ in 0..1 + next(3) {
+                        let v = live[next(live.len() as u64) as usize];
+                        if !read_values.contains(&v) {
+                            read_values.push(v);
+                            reads.push((Place::Seat(v.0), v.1 - v.0));
+                        }
+                    }
+                }
+                reads.push((Place::Weights(next(4) * 256), 256));
+                reads.push((Place::Seat(1 << 40), 64));
+                let size = (1 + next(64)) * 64;
+                live.sort_unstable();
+                let mut offset = 0_u64;
+                for (start, end) in &live {
+                    if offset + size <= *start {
+                        break;
+                    }
+                    offset = offset.max(*end);
+                }
+                program.push((reads, (Place::Seat(offset), size)));
+                // each value read here dies with this dispatch on a coin
+                for value in read_values {
+                    if next(2) == 0 {
+                        live.retain(|v| *v != value);
+                    }
+                }
+                live.push((offset, offset + size));
+            }
+            let bound = 1 << 20;
+            let before = data_flow(&program, bound).expect("a program of exact reads");
+            let mut after = program.clone();
+            assert_eq!(replan_arena(&mut after, bound), Ok(()));
+            assert_eq!(data_flow(&after, bound), Some(before));
+            for (reads, write) in &after {
+                for place in reads.iter().chain([write]) {
+                    if let Place::Seat(o) = place.0
+                        && o < bound
+                    {
+                        assert!(o + place.1 <= bound);
+                    }
+                }
+            }
+            let mut again = program.clone();
+            assert_eq!(replan_arena(&mut again, bound), Ok(()));
+            assert_eq!(again, after, "the plan is a function of the dispatches");
+        }
+    }
+
+    /// **A value built by several dispatches (a Concat copies each operand into the destination, one launch an operand, each naming the whole destination) is
+    /// one value**: after planning again every one of those dispatches writes the same bytes and the reader of the whole destination reads them. A write that
+    /// overlaps a value no one has read in any other way than exactly is refused.
+    ///
+    /// **Mutation.** Take each of the writes for a value of its own: the pieces land on other bytes than the reader's and the data flow differs.
+    #[test]
+    fn a_value_written_by_several_dispatches_stays_one_value() {
+        let seat = |offset: u64, len: u64| (Place::Seat(offset), len);
+        let destination = seat(1024, 512);
+        let program: Vec<Accesses> = vec![
+            (Vec::new(), seat(0, 256)),
+            (Vec::new(), seat(256, 256)),
+            (vec![seat(0, 256)], destination),
+            (vec![seat(256, 256)], destination),
+            (vec![destination], seat(2048, 256)),
+        ];
+        let mut after = program.clone();
+        assert_eq!(replan_arena(&mut after, 1 << 16), Ok(()));
+        assert_eq!(
+            after[2].1, after[3].1,
+            "both operands are copied into the same destination"
+        );
+        assert_eq!(
+            after[4].0[0], after[2].1,
+            "the reader reads that destination"
+        );
+        assert_eq!(data_flow(&after, 1 << 16), data_flow(&program, 1 << 16));
+        // the destination is written in part by a second dispatch: refused
+        let mut partial = program;
+        partial[3].1 = seat(1024, 256);
+        assert_eq!(
+            replan_arena(&mut partial, 1 << 16),
+            Err(ReplanRefusal::PartialWrite)
+        );
+    }
+
+    /// **The arena planned again over the dispatches that remain after a fusion**: the values of the surviving dispatches keep the data flow, a result lands
+    /// on bytes none of its own reads holds, bytes of values no one reads any more are used again, and the plan refuses a read that is not exactly one live
+    /// value or a value that does not fit.
+    ///
+    /// **Mutation.** Place a result while its reads are already released, skip the release of a value after its last reader, or accept a partial read: an
+    /// assertion below fails.
+    #[test]
+    fn the_arena_is_planned_again_over_the_remaining_dispatches() {
+        let seat = |offset: u64, len: u64| (Place::Seat(offset), len);
+        // d0 writes A (0..256), d1 reads A writes B (256..512), d2 reads B writes C over A's old bytes (0..256) -- the old plan
+        let mut dispatches: Vec<Accesses> = vec![
+            (Vec::new(), seat(0, 256)),
+            (vec![seat(0, 256)], seat(256, 256)),
+            (vec![seat(256, 256)], seat(0, 256)),
+            (vec![seat(0, 256), seat(1 << 20, 64)], seat(2 << 20, 256)),
+        ];
+        // fuse d1 into d2 (the value B is gone): d2 now reads A and writes C, which must not land on A
+        let fused: Vec<Accesses> = vec![
+            dispatches[0].clone(),
+            (vec![seat(0, 256)], seat(0, 256)),
+            dispatches[3].clone(),
+        ];
+        let mut planned = fused;
+        assert_eq!(replan_arena(&mut planned, 1 << 19), Ok(()));
+        let (a, c) = (planned[0].1, planned[1].1);
+        assert_eq!(
+            planned[1].0[0], a,
+            "the reader names the same bytes as the writer"
+        );
+        assert!(
+            !overlaps(a, c),
+            "the result is placed while its read is held"
+        );
+        assert_eq!(planned[2].0[0], c, "the last reader names the fused result");
+        assert_eq!(
+            planned[2].0[1],
+            seat(1 << 20, 64),
+            "a place beyond the arena is not moved"
+        );
+        assert_eq!(planned[2].1, seat(2 << 20, 256));
+        // the bytes of A are free again after its last reader: a value written next may use them
+        let mut again = planned.clone();
+        again.push((vec![planned[2].1], seat(0, 256)));
+        assert_eq!(replan_arena(&mut again, 1 << 19), Ok(()));
+        // a read of half a value is refused, and so is a plan that does not fit
+        dispatches[1].0[0] = seat(0, 128);
+        assert_eq!(
+            replan_arena(&mut dispatches, 1 << 19),
+            Err(ReplanRefusal::PartialRead)
+        );
+        let mut tight: Vec<Accesses> = vec![
+            (Vec::new(), seat(0, 256)),
+            (vec![seat(0, 256)], seat(256, 256)),
+        ];
+        assert_eq!(replan_arena(&mut tight, 300), Err(ReplanRefusal::Unfit));
+    }
+
+    /// **A chain may write over its own first input when every thread reads that element, whole and in order, before it writes it** (the arena of a
+    /// graph ping-pongs between two buffers, so the bias, scale and offset after a convolution read buffer 0 and write buffer 1 and back): the three
+    /// periodic dispatches become one chain. An operand at the result's bytes that is read any other way (a periodic one, which another thread's
+    /// element may be the source of) still refuses the chain.
+    ///
+    /// **Mutation.** Refuse every overlap (the old rule) and the first assertion fails; allow every overlap and the second fails.
+    #[test]
+    fn a_chain_may_overwrite_an_input_it_reads_whole_and_in_order() {
+        let total = 64 * 100;
+        let bytes = total * 4;
+        let identity = [1, u32::try_from(total).unwrap(), u32::MAX];
+        let channel = [100, 64, u32::MAX];
+        let (zero, one) = ((Place::Seat(0), bytes), (Place::Seat(bytes), bytes));
+        let bias = (Place::Weights(0), 256);
+        let scale = (Place::Weights(256), 4);
+        let sum = |a, b| {
+            ew_launch(
+                Which::AddPeriodic,
+                kernels::ChainOp::Add,
+                total,
+                &[a, b],
+                one,
+            )
+        };
+        let product = |a, b| {
+            ew_launch(
+                Which::MulPeriodic,
+                kernels::ChainOp::Mul,
+                total,
+                &[a, b],
+                zero,
+            )
+        };
+        let arena_end = 4 * bytes;
+        // add (bias per channel) then mul (a scalar): buffer 0 in, buffer 1 in the middle, buffer 0 out
+        let launches = vec![
+            Some(sum((zero, identity), (bias, channel))),
+            Some(product((scale, [1, 1, u32::MAX]), (one, identity))),
+        ];
+        let chain = grow_chain(&launches, 0, arena_end).expect("the dispatches are one chain");
+        assert_eq!((chain.last, chain.steps.len()), (1, 2));
+        assert_eq!(chain.write, zero);
+        // the result's bytes are also read through a periodic operand: a thread would overwrite what another still reads
+        let launches = vec![
+            Some(sum((zero, identity), (bias, channel))),
+            Some(product((zero, channel), (one, identity))),
+        ];
+        assert!(grow_chain(&launches, 0, arena_end).is_none());
+    }
+
+    /// **A hard-swish (the hard sigmoid of `y`, then `y` times it) and the scalar scale after it are one chain with one input**: a unary head, the
+    /// input read again by the product, its result written over the buffer the input came from.
+    ///
+    /// **Mutation.** Take the hard sigmoid for a dispatch without an elementwise form and the chain is not found.
+    #[test]
+    fn a_hard_swish_and_the_scale_after_it_are_one_chain() {
+        let total = 64 * 100;
+        let bytes = total * 4;
+        let identity = [1, u32::try_from(total).unwrap(), u32::MAX];
+        let (zero, one, two) = (
+            (Place::Seat(0), bytes),
+            (Place::Seat(bytes), bytes),
+            (Place::Seat(2 * bytes), bytes),
+        );
+        let scale = (Place::Weights(0), 4);
+        let step = kernels::ChainOp::HardSigmoid {
+            alpha: 0x3E2A_AAAB,
+            beta: 0x3F00_0000,
+        };
+        let launches = vec![
+            Some(ew_launch(
+                Which::HardSigmoid,
+                step,
+                total,
+                &[(zero, identity)],
+                one,
+            )),
+            Some(ew_launch(
+                Which::MulPeriodic,
+                kernels::ChainOp::Mul,
+                total,
+                &[(zero, identity), (one, identity)],
+                two,
+            )),
+            Some(ew_launch(
+                Which::MulPeriodic,
+                kernels::ChainOp::Mul,
+                total,
+                &[(scale, [1, 1, u32::MAX]), (two, identity)],
+                zero,
+            )),
+        ];
+        let chain = grow_chain(&launches, 0, 4 * bytes).expect("one chain");
+        assert_eq!(
+            (chain.last, chain.steps.len(), chain.inputs.len()),
+            (2, 3, 2)
+        );
+        assert_eq!(chain.steps[0].op, step);
+        assert_eq!(chain.write, zero);
+    }
+
+    /// **A port that would start off its element width is refused at load**: a pick's `int64` result after an `f32` port of one element would start
+    /// at byte 4 of the output area, where the kernel's 8-byte store faults; the same two ports the other way round start at 0 and 8.
+    #[test]
+    fn a_port_off_its_element_width_is_refused_by_name() {
+        use tenta_schedule::graph::{Dim, GraphNode};
+        let program = |outputs: Vec<u32>| GraphProgram {
+            input_count: 1,
+            weight_count: 0,
+            dtypes: vec![66, 98, 66],
+            dims: vec![
+                vec![Dim::Static(1), Dim::Static(3)],
+                vec![Dim::Static(1), Dim::Static(1)],
+                vec![Dim::Static(1), Dim::Static(1)],
+            ],
+            expressions: Vec::new(),
+            nodes: vec![
+                GraphNode {
+                    op: GraphOp::ArgMax,
+                    dtype: 66,
+                    operands: vec![0],
+                    result: 1,
+                },
+                GraphNode {
+                    op: GraphOp::ReduceMax,
+                    dtype: 66,
+                    operands: vec![0],
+                    result: 2,
+                },
+            ],
+            outputs,
+            input_symbols: vec![vec![0; 2]],
+            symbol_bounds: BTreeMap::new(),
+            work_per_request: 0,
+        };
+        assert!(plan_of(&program(vec![1, 2]), Vec::new()).is_ok());
+        assert!(matches!(
+            plan_of(&program(vec![2, 1]), Vec::new()),
+            Err(NvidiaGraphError::Unsupported(
+                "a port that does not start at a multiple of its element width"
+            ))
+        ));
+    }
+
+    /// **ArgMax and ReduceMax run through the graph executor and answer `GreedyPickRepr::of_row` bit for bit** (a program of the two nodes over
+    /// `[rows, last]`: the index an `int64`, the value an `f32`): rows with NaN, both infinities, both zeros and ties, and the recognition head's
+    /// `[160, 18385]`; each of several rows alone is the same bits as among the others. Opens the card.
+    #[test]
+    #[ignore = "opens the card"]
+    fn the_picks_run_through_the_executor_and_follow_the_rule() {
+        use tenta_device::plugin::repr::{
+            GraphOutputRepr, GraphTensorRepr, GreedyPickRepr, MutSliceRepr, SliceRepr,
+        };
+        use tenta_schedule::graph::{Dim, GraphNode};
+        let card = crate::driver::Driver::load()
+            .expect("the driver")
+            .open(0)
+            .expect("a card");
+        let pick = |x: &[f32], rows: u64, last: u64| -> (Vec<u64>, Vec<u32>) {
+            let shape = |n| vec![Dim::Static(rows), Dim::Static(n)];
+            let program = Arc::new(GraphProgram {
+                input_count: 1,
+                weight_count: 0,
+                dtypes: vec![66, 98, 66],
+                dims: vec![shape(last), shape(1), shape(1)],
+                expressions: Vec::new(),
+                nodes: vec![
+                    GraphNode {
+                        op: GraphOp::ArgMax,
+                        dtype: 66,
+                        operands: vec![0],
+                        result: 1,
+                    },
+                    GraphNode {
+                        op: GraphOp::ReduceMax,
+                        dtype: 66,
+                        operands: vec![0],
+                        result: 2,
+                    },
+                ],
+                outputs: vec![1, 2],
+                input_symbols: vec![vec![0; 2]],
+                symbol_bounds: BTreeMap::new(),
+                work_per_request: 0,
+            });
+            let plan = Arc::new(plan_of(&program, Vec::new()).expect("a plan"));
+            let mut claim = NvidiaGraphClaim {
+                load: 0,
+                slot: 0,
+                program: Arc::clone(&program),
+                plan: Arc::clone(&plan),
+                weights: None,
+                max_requests: 1,
+                conv_half: false,
+                run: Some(Run {
+                    kernels: Kernels::build(&card, Target::Sm86, false).expect("kernels"),
+                    seats: vec![card.alloc(plan.seat_bytes as usize).expect("a seat")],
+                    streams: vec![
+                        card.create_stream(crate::driver::StreamKind::blocking())
+                            .expect("a stream"),
+                    ],
+                    prepared: None,
+                }),
+                in_flight: false,
+            };
+            let input: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut padded = [0_u64; 8];
+            padded[0] = rows;
+            padded[1] = last;
+            let tensor = GraphTensorRepr {
+                struct_size: std::mem::size_of::<GraphTensorRepr>(),
+                port: 0,
+                dtype: 66,
+                rank: 2,
+                reserved: 0,
+                shape: padded,
+                bytes: SliceRepr::empty(),
+            };
+            let output = |port: u32, dtype: u32| GraphOutputRepr {
+                struct_size: std::mem::size_of::<GraphOutputRepr>(),
+                port,
+                dtype,
+                rank: 0,
+                reserved: 0,
+                shape: [0; 8],
+                bytes: MutSliceRepr::empty(),
+                written: 0,
+            };
+            let (mut indices, mut values) =
+                (vec![0_u8; rows as usize * 8], vec![0_u8; rows as usize * 4]);
+            let mut io = NvidiaRequestIo {
+                inputs: vec![(tensor, input.as_slice())],
+                outputs: vec![
+                    (output(0, 98), indices.as_mut_slice()),
+                    (output(1, 66), values.as_mut_slice()),
+                ],
+            };
+            let answers = run(&mut claim, &mut [&mut io]).expect("a run");
+            assert_eq!(answers[0][0].1[..2], [rows, 1]);
+            assert_eq!(answers[0][0].2, rows * 8);
+            drop(io);
+            (
+                indices
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c))
+                    .collect(),
+                values
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect(),
+            )
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut cases: Vec<(Vec<f32>, u64, u64)> = Vec::new();
+        for last in [1_u64, 5, 33, 64, 255, 256, 257, 512] {
+            let rows = 9;
+            let x = (0..rows * last)
+                .map(|_| match next() % 9 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    3 => 0.0,
+                    4 => -0.0,
+                    5 => (next() % 3) as f32,
+                    _ => (next() >> 40) as f32 / (1_u64 << 24) as f32 - 0.5,
+                })
+                .collect();
+            cases.push((x, rows, last));
+        }
+        let (rows, last) = (160_u64, 18385_u64);
+        let mut head: Vec<f32> = (0..rows * last)
+            .map(|_| (next() >> 40) as f32 / (1_u64 << 24) as f32 * 1e-3)
+            .collect();
+        for r in 0..rows as usize {
+            head[r * last as usize + r * 97] = 0.5 + r as f32 * 1e-3;
+        }
+        head[last as usize + 5] = 0.9;
+        head[last as usize + 18000] = 0.9;
+        for v in &mut head[3 * last as usize..4 * last as usize] {
+            *v = f32::NAN;
+        }
+        cases.push((head, rows, last));
+        for (x, rows, last) in &cases {
+            let (indices, values) = pick(x, *rows, *last);
+            for (r, row) in x.chunks_exact(*last as usize).enumerate() {
+                let want = GreedyPickRepr::of_row(row);
+                assert_eq!(
+                    indices[r],
+                    u64::from(want.token),
+                    "index of row {r} of {rows}x{last}"
+                );
+                assert_eq!(values[r], want.value, "value of row {r} of {rows}x{last}");
+            }
+            for r in [0_usize, 3, *rows as usize - 1] {
+                let row = &x[r * *last as usize..(r + 1) * *last as usize];
+                let (alone_index, alone_value) = pick(row, 1, *last);
+                assert_eq!(
+                    (alone_index[0], alone_value[0]),
+                    (indices[r], values[r]),
+                    "row {r} alone"
+                );
+            }
+        }
+        assert!(cases.last().is_some_and(|(x, _, last)| {
+            let (indices, _) = pick(x, 160, *last);
+            indices[3] == u64::from(u32::MAX)
+        }));
+    }
+
+    /// **Several requests of one call, a seat and a stream each, answer the bits of the same requests one at a time** (YuNet's real head and
+    /// manifest, pseudo-random weights and four different frames, four seats): every output port of every request equal, the four seats'
+    /// graphs captured on their own streams, and the frames' answers different from one another. Opens the card.
+    #[test]
+    #[ignore = "opens the card"]
+    fn requests_on_several_seats_equal_the_same_requests_alone() {
+        use tenta_device::plugin::repr::{
+            GraphOutputRepr, GraphTensorRepr, MutSliceRepr, SliceRepr,
+        };
+        const SEATS: usize = 4;
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/reference/tests/fixtures/s3-onnx/heads/yunet.bin"
+        ))
+        .expect("the YuNet head");
+        let (descriptor, _) = profile_of(1).expect("profile");
+        let (head, _) = decode_onnx_graph_head(&bytes, &descriptor, &OnnxGraphParseLimits::FIXED)
+            .expect("a head");
+        let program = Arc::new(
+            admit(1, &head, &GPU_F32_REALIZATIONS, SEATS as u32).expect("an admitted program"),
+        );
+        let manifest = ExecutionManifest::decode(&head.manifest).expect("a manifest");
+        let span = LeafLedger::of_span(&manifest, 0)
+            .expect("a ledger")
+            .span_length() as usize;
+        let plan = Arc::new(
+            plan_of(&program, weight_offsets(&head, &manifest).expect("offsets")).expect("a plan"),
+        );
+        let card = crate::driver::Driver::load()
+            .expect("the driver")
+            .open(0)
+            .expect("a card");
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1_u64 << 24) as f32 - 0.5
+        };
+        let weights = card.alloc(span.max(16)).expect("weights");
+        weights
+            .write(
+                &(0..span / 4)
+                    .flat_map(|_| next().to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .expect("written");
+        let claim = || {
+            let seats = (0..SEATS)
+                .map(|_| card.alloc(plan.seat_bytes as usize).expect("a seat"))
+                .collect();
+            let streams = (0..SEATS)
+                .map(|_| {
+                    card.create_stream(crate::driver::StreamKind::blocking())
+                        .expect("a stream")
+                })
+                .collect();
+            NvidiaGraphClaim {
+                load: 0,
+                slot: 0,
+                program: Arc::clone(&program),
+                plan: Arc::clone(&plan),
+                weights: Some(weights.alias(0, weights.len()).expect("weights")),
+                max_requests: SEATS as u32,
+                conv_half: false,
+                run: Some(Run {
+                    kernels: Kernels::build(&card, Target::Sm86, false).expect("kernels"),
+                    seats,
+                    streams,
+                    prepared: None,
+                }),
+                in_flight: false,
+            }
+        };
+        let symbols = Symbols::new();
+        let shape_of = |value: u32| program.dims_with(value, &symbols).expect("dims");
+        let frames: Vec<Vec<u8>> = (0..SEATS)
+            .map(|_| {
+                let elements: u64 = shape_of(0).iter().product();
+                (0..elements)
+                    .flat_map(|_| (next() + 0.5).to_le_bytes())
+                    .collect()
+            })
+            .collect();
+        let input_shape = shape_of(0);
+        let mut padded = [0_u64; 8];
+        for (slot, d) in padded.iter_mut().zip(&input_shape) {
+            *slot = *d;
+        }
+        let tensor = GraphTensorRepr {
+            struct_size: std::mem::size_of::<GraphTensorRepr>(),
+            port: 0,
+            dtype: program.dtypes[0],
+            rank: input_shape.len() as u32,
+            reserved: 0,
+            shape: padded,
+            bytes: SliceRepr::empty(),
+        };
+        let outputs_of = |_: usize| -> Vec<(GraphOutputRepr, Vec<u8>)> {
+            program
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(port, value)| {
+                    (
+                        GraphOutputRepr {
+                            struct_size: std::mem::size_of::<GraphOutputRepr>(),
+                            port: port as u32,
+                            dtype: program.dtypes[*value as usize],
+                            rank: 0,
+                            reserved: 0,
+                            shape: [0; 8],
+                            bytes: MutSliceRepr::empty(),
+                            written: 0,
+                        },
+                        vec![0_u8; program.bytes_with(*value, &symbols).expect("size") as usize],
+                    )
+                })
+                .collect()
+        };
+        let call = |claim: &mut NvidiaGraphClaim, which: &[usize]| -> Vec<Vec<Vec<u8>>> {
+            let mut buffers: Vec<Vec<(GraphOutputRepr, Vec<u8>)>> =
+                which.iter().map(|k| outputs_of(*k)).collect();
+            let mut ios: Vec<NvidiaRequestIo<'_>> = which
+                .iter()
+                .zip(buffers.iter_mut())
+                .map(|(k, buffer)| NvidiaRequestIo {
+                    inputs: vec![(tensor, frames[*k].as_slice())],
+                    outputs: buffer
+                        .iter_mut()
+                        .map(|(repr, bytes)| (*repr, bytes.as_mut_slice()))
+                        .collect(),
+                })
+                .collect();
+            let mut refs: Vec<&mut NvidiaRequestIo<'_>> = ios.iter_mut().collect();
+            run(claim, &mut refs).expect("a run");
+            drop(ios);
+            buffers
+                .into_iter()
+                .map(|buffer| buffer.into_iter().map(|(_, bytes)| bytes).collect())
+                .collect()
+        };
+        let mut alone = claim();
+        let solo: Vec<Vec<Vec<u8>>> = (0..SEATS)
+            .map(|k| call(&mut alone, &[k]).remove(0))
+            .collect();
+        let mut together = claim();
+        let many = call(&mut together, &(0..SEATS).collect::<Vec<_>>());
+        assert_eq!(many.len(), SEATS);
+        for k in 0..SEATS {
+            assert!(
+                solo[k] == many[k],
+                "request {k} differs between alone and together"
+            );
+        }
+        assert!(
+            solo[0] != solo[1],
+            "different frames must answer different bits"
+        );
+        let graphs = &together
+            .run
+            .as_ref()
+            .and_then(|r| r.prepared.as_ref())
+            .expect("prepared")
+            .graphs;
+        assert!(
+            graphs.iter().all(Option::is_some),
+            "each seat replays a graph of its own stream"
+        );
+    }
+
+    /// **The capability row names the profile it loads and nothing else**: `f32` only, no registry code, schedule
+    /// class 1, and the profile `is_graph_profile` recognises.
+    #[test]
+    fn the_capability_row_is_the_onnx_graph_profile_in_f32() {
+        let row = capability(&profile_of(1).unwrap().1).unwrap();
+        assert!(is_graph_profile(&row.profile));
+        assert_eq!(
+            (row.supported_encodings, row.supported_schedule_classes),
+            (1, 1)
+        );
+        assert!(
+            row.supported_registry_encodings
+                .iter()
+                .all(|word| *word == 0)
+        );
+    }
+
+    /// **A graph handle never meets a handle of `models()`**: the tag is above any counter the model state reaches.
+    #[test]
+    fn graph_handles_carry_their_tag() {
+        let mut state = Graphs::default();
+        let (a, b) = (state.raw(), state.raw());
+        assert!(is_graph_handle(a) && is_graph_handle(b) && a != b);
+        assert!(!is_graph_handle(1) && !is_graph_handle(u64::from(u32::MAX)));
+    }
+
+    /// **Each refusal crosses as the status ADR-0045 gives it**: `UNSUPPORTED` only at load, `BUSY` for a held class,
+    /// `DEVICE_LOST` for a card that did not complete.
+    #[test]
+    fn refusals_cross_as_their_status() {
+        assert_eq!(
+            NvidiaGraphError::Unsupported("x").status(),
+            Status::UNSUPPORTED
+        );
+        assert_eq!(NvidiaGraphError::Busy("x").status(), Status::BUSY);
+        assert_eq!(NvidiaGraphError::Invalid("x").status(), Status::INVALID);
+        assert_eq!(NvidiaGraphError::Denied.status(), Status::DENIED);
+        assert_eq!(
+            NvidiaGraphError::Device(String::new()).status(),
+            Status::DEVICE_LOST
+        );
+    }
+
+    /// **The group is declared**, so the host serves graph models on this backend by the ABI's own rule.
+    #[test]
+    fn the_backend_declares_the_tensor_graph_group() {
+        assert!(crate::plugin::capability::serves_tensor_graphs());
+    }
+}

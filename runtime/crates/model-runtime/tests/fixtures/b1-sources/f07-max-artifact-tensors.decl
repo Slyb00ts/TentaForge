@@ -1,0 +1,7 @@
+# One tensor more than MAX_ARTIFACT_TENSORS: refused at RegistryStart before any tensor is visited.
+format gguf
+artifact primary 1024
+repeat 65537 tensor t{i} gguf:F32 1 inner 0:0:4
+mapping derive-gguf
+expect-registry LimitExceeded { name: "artifact tensors", value: 65537, limit: 65536 }
+expect-mapping -

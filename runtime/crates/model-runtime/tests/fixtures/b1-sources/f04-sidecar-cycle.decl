@@ -1,0 +1,8 @@
+# Two tensors name each other as sidecars: the release loop visits neither.
+format gguf
+artifact primary 1024
+tensor a.weight gguf:F32 4 inner 0:0:16 sidecar=Scale:b.weight
+tensor b.weight gguf:F32 4 inner 0:16:16 sidecar=Scale:a.weight
+mapping derive-gguf
+expect-registry SourceGeometryInvalid("sidecar source cycle")
+expect-mapping -

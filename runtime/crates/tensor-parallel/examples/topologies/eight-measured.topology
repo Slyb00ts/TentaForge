@@ -1,0 +1,8 @@
+# One machine of eight cards with passes measured at four degrees: the group widens while a pass is
+# faster (to four) and the other four cards are a second replica of four. The pass figures are an
+# example's, not a measurement of any machine.
+machine 0 cards=8 target=gfx1201 memory=32GiB links=peer
+pass degree=1 us=40000
+pass degree=2 us=30000
+pass degree=4 us=20000
+pass degree=8 us=22000

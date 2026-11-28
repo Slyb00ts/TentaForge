@@ -1,0 +1,2311 @@
+// =============================================================================
+// File: planner.rs
+// Description: The pass planner of ADR-0069 step 6: how long the device is held between two decode rounds, what
+//              the passes run so far say a prompt costs, and the words one call carries (a packed prefill call, a
+//              mixed round's first call, a batched step, a verify round's calls) over the work the host hands it
+//              ready, and whether the next prompt fits the hold by the backend's stated pass cost or, where it states
+//              none, by what ran. Moved out of the serving driver slice by slice (S6-0, S6-1a, S6-1b, S6-1c, S6-1d),
+//              behaviour-neutral, so every backend's host reads the same rules.
+// Example: let word = plan_prompt_call(&ready, &rules, Road::Packed, 64)?;
+// =============================================================================
+
+//! **What rides a pass, and for how long the device is held** (ADR-0069 step 6, the design note
+//! `evidence/TF-P02-104/adr0069-step6-pass-planner-design-20261121.md`). Slice S6-0 moves the host's decisions here one
+//! group at a time with no change of behaviour (the serving driver's pinned word sequence holds every step): this
+//! first part is the hold (row 1 of the host inventory) and the observed cost the slice prices its next prompt by
+//! (row 3). Slice S6-1b composes the words themselves: the host hands a [`Ready`] (the step-ready seats, the prompt-ready
+//! chunks in its own order, the seats it holds out) and [`plan_prompt_call`] and [`plan_steps`] answer one call's
+//! [`Word`]; the order, the promises, the room re-choice, the claims, the clocks and BUSY stay the host's. Slice S6-1c
+//! composes the verify round: the lanes ([`plan_verify_lanes`]) and the gate's inputs ([`verify_gate_inputs`]) over the
+//! draft-ready seats ([`DraftReady`]), each request's width ([`verify_width`]), and the runs cut into calls
+//! ([`plan_verify`], a [`Word::Verify`]); the acceptance statistics, the prices, the verify state, the drafts and the
+//! commit stay the executor's. Slice S6-1d gives [`BackendRules`] the backend's stated pass cost
+//! ([`BackendRules::pass_cost`]), which [`prompt_fits`] prices the next prompt by where a row is stated and
+//! [`ObservedCost`] where none is (every backend today, so nothing moves).
+
+use std::time::{Duration, Instant};
+
+use tenta_execution_artifact::pass_cost::{PassCost, PassCostRow};
+
+/// **The prefill budget of one round: the longest a prefill slice runs before the seats already
+/// decoding get a turn.**
+///
+/// Prompts are written in the plan's own chunks, and only by the driver: seating writes none of a
+/// prompt (TF-P02-026, dynamic pool phase 2). At a round boundary the serving driver's `ConcurrentServing::advance`
+/// takes one slice, never while a pass has unclaimed rows, and the slice is shared by the seats
+/// still prefilling: the shortest prompt first (with `PREFILL_STARVATION_SLICES`'s guard), and a
+/// prompt written with budget left hands the rest to the next whose whole remaining prompt fits it
+/// (`ConcurrentServing::prefill_turn`). After each chunk the slice stops once this much wall time
+/// has passed, and at least one chunk runs per slice (so one chunk longer than the slice is the
+/// real bound). Which chunks run is all a slice chooses; where a prompt is cut is its own.
+/// Prompts with as many tokens left go in the order they were seated, which is the order they
+/// arrived, and **every prompt a slice wrote commits its first token before the next slice** (in
+/// the round that follows it, TF-P02-116), so equal prompts answer their first tokens in arrival
+/// order, a slice's worth at a time, instead of together once every prompt is written.
+///
+/// So a decoding client's gap between two commits holds one slice and its round of prefill and
+/// decode, however many requests are seated meanwhile, **plus the seating work of the requests
+/// that arrive during it**: the server seats every waiting request in one pass, and seating still
+/// tokenises and templates the prompt, reserves (and may evict for) its blocks and, with prefix
+/// tiers on, parks, restores or grafts a warm prefix. That part is batched into one pass now and
+/// is not measured with tiers on (`evidence/TF-P02-026/phase2-chunked-prefill-20261024/`). Until phase 2 seating ran an admission slice, and a decode
+/// round whose `k` seats claim their rows over `k` turns met up to `min(k, S - k)` of them while a
+/// burst was seated (measured 2.5 s while seven 2k prompts were seated at once on the pair).
+/// **A backend that answers no batched pass** forms no rounds, so every turn is a boundary and a
+/// client waits for one slice before each of the other seats' turns. A short newcomer waits about
+/// one slice for its prefill to start rather than for the whole of a long prompt in front of it.
+///
+/// **Why half a second.** Every decode round taken between slices is a round at the width of the
+/// seats already decoding, so the shorter the slice, the more of a burst of prompts is spent
+/// decoding a few seats at a time. Measured on the real pair (Qwen 3.8 27B MXFP4 + DFlash 2,
+/// exact; one 256-token chunk is about 110 ms): eight simultaneous 2k clients gave 568.6 tok/s
+/// aggregate decode with 150 ms slices, 604.6 with 500 ms and 608.4 with 1 s, against 602.1 for
+/// the whole prefill inside admission; a short request behind a 64k prompt waited 0.4 s, 1.2 s and
+/// 1.5 s for its first token, against 29 s. See `evidence/TF-P02-026/prefill-scheduling-20261023/`.
+/// The budget is wall time, not a token count: the same 500 ms is about four 256-token exact
+/// chunks on the pair and one 2,048-token FP8 chunk on one card, and a token count fixed for one
+/// would be wrong for the other by that factor.
+pub const HOLD: Duration = Duration::from_millis(HOLD_MS);
+const HOLD_MS: u64 = 500;
+
+/// **One prefill slice's hold**: the hold it was given and when it began (row 2 of the host inventory, S6-0's second
+/// move). **A slice is whole chunks**: it is asked whether it is spent only after a chunk or a call, so it never runs
+/// less than one, and one chunk longer than the hold is the real bound (the gap G10 answers, ADR-0069 step 6's
+/// segmented prompt pass).
+#[derive(Clone, Copy, Debug)]
+pub struct Slice {
+    hold: Duration,
+    started: Instant,
+}
+
+impl Slice {
+    /// A slice of `hold` that began at `started`.
+    #[must_use]
+    pub const fn open(hold: Duration, started: Instant) -> Self {
+        Self { hold, started }
+    }
+
+    /// **Whether the slice is spent at `now`**: its hold has passed since it began; asked after a chunk or a call.
+    #[must_use]
+    pub fn spent(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= self.hold
+    }
+
+    /// **What is left of the hold at `now`**, which [`ObservedCost::fits`] prices the next prompt against.
+    #[must_use]
+    pub fn left(&self, now: Instant) -> Duration {
+        self.hold
+            .saturating_sub(now.saturating_duration_since(self.started))
+    }
+}
+
+/// **What the chunks a slice has run so far say a prompt costs** (moved from the serving driver's `SlicePrice`, ADR-0069
+/// step 6's slice S6-0, unchanged; the cost a backend states replaces it as the planner's first answer in S6-1 and it
+/// stays beside that as the check, the coordinator's D4): the longest chunk, and the
+/// fastest rate in time a prompt token.
+///
+/// Both, because neither alone prices the next prompt from short chunks: a short prompt's one
+/// chunk is short, so `chunks × longest` underprices a long prompt's full chunks (review L1),
+/// while a token of a short chunk carries the chunk's fixed cost, so the fastest rate seen is the
+/// one closest to a full chunk's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ObservedCost {
+    longest: Duration,
+    /// The fastest rate seen, as `(tokens, time)` of the chunk that ran it; `None` before one ran.
+    fastest: Option<(usize, Duration)>,
+}
+
+impl ObservedCost {
+    /// One chunk of `tokens` prompt tokens took `took`.
+    pub fn observe(&mut self, tokens: usize, took: Duration) {
+        self.longest = self.longest.max(took);
+        if tokens == 0 {
+            return;
+        }
+        let faster = self.fastest.is_none_or(|(seen, time)| {
+            // took / tokens < time / seen, without dividing
+            took.as_nanos().saturating_mul(seen as u128)
+                < time.as_nanos().saturating_mul(tokens as u128)
+        });
+        if faster {
+            self.fastest = Some((tokens, took));
+        }
+    }
+
+    /// **Whether a prompt with `chunks` chunks and `tokens` tokens left is written in the same
+    /// slice** as the one just finished: when the larger of `chunks × longest` and `tokens` at the
+    /// fastest rate seen fits the `left` of the budget. A prompt that would only be started is not,
+    /// so the seats already written are not held from their first token by chunks that finish
+    /// nothing; it takes the next slice. A zero `left` admits nothing, so a zero slice still runs
+    /// exactly one chunk.
+    pub fn fits(&self, chunks: usize, tokens: usize, left: Duration) -> bool {
+        if left.is_zero() || chunks == 0 {
+            return false;
+        }
+        let by_chunk = u32::try_from(chunks)
+            .ok()
+            .and_then(|chunks| self.longest.checked_mul(chunks))
+            .map(|cost| cost.as_nanos());
+        let by_token = self.fastest.map_or(Some(0), |(seen, time)| {
+            time.as_nanos()
+                .checked_mul(tokens as u128)
+                .map(|cost| cost / seen as u128)
+        });
+        matches!((by_chunk, by_token), (Some(a), Some(b)) if a.max(b) <= left.as_nanos())
+    }
+}
+
+/// **What is left of one prompt, as the hold prices it** (S6-1d): its pinned chunks and tokens still to write, its
+/// chunk grid (the plan's chunk, every remaining chunk that wide but the last) and the position one past its last token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptLeft {
+    pub chunks: usize,
+    pub tokens: usize,
+    pub grid: usize,
+    pub end: u64,
+}
+
+impl PromptLeft {
+    /// **The chunks still to write, each its rows and the position one past its last row**, in order: the remainder
+    /// starts at `end - tokens` and is cut at `grid` (zero: the tokens shared evenly), the last chunk taking the rest.
+    pub fn chunks(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let grid = if self.grid == 0 {
+            self.tokens.div_ceil(self.chunks.max(1))
+        } else {
+            self.grid
+        };
+        let start = self.end.saturating_sub(self.tokens as u64);
+        let mut written = 0_usize;
+        (0..self.chunks).map(move |index| {
+            let rest = self.tokens.saturating_sub(written);
+            let width = if index + 1 == self.chunks {
+                rest
+            } else {
+                grid.min(rest)
+            };
+            written += width;
+            (width, start.saturating_add(written as u64))
+        })
+    }
+}
+
+/// **What the backend's stated row says the rest of a prompt costs** (S6-1d): every remaining chunk a prompt call of
+/// its own ([`PassCostRow::prompt_call`]: the lone road's call a chunk, and on the packed road the most a chunk can cost,
+/// riding with others sharing a fixed part), summed. `None` where the row prices nothing.
+#[must_use]
+pub fn stated_prompt_cost(row: &PassCostRow, left: PromptLeft) -> Option<Duration> {
+    left.chunks().try_fold(Duration::ZERO, |sum, chunk| {
+        row.prompt_call([chunk])
+            .map(|cost| sum.saturating_add(cost))
+    })
+}
+
+/// **Whether a prompt with `left` to write is written in the same slice** (row 3; S6-1d): by the backend's stated row
+/// where it prices prompts ([`PassCostRow::prices_prompts`]: its prompt part and its call both stated;
+/// [`stated_prompt_cost`] at most `hold_left`), else by what the slice's chunks so far cost ([`ObservedCost::fits`],
+/// exactly as before S6-1d; a row stating only its verify part is that case). A zero `hold_left` or a written prompt
+/// admits nothing either way.
+#[must_use]
+pub fn prompt_fits(
+    stated: Option<&PassCostRow>,
+    observed: &ObservedCost,
+    left: PromptLeft,
+    hold_left: Duration,
+) -> bool {
+    match stated.filter(|row| row.prices_prompts()) {
+        None => observed.fits(left.chunks, left.tokens, hold_left),
+        Some(row) => {
+            !hold_left.is_zero()
+                && left.chunks > 0
+                && stated_prompt_cost(row, left).is_some_and(|cost| cost <= hold_left)
+        }
+    }
+}
+
+/// **The rows one packed prefill pass holds, and the width a chunk of `tokens` takes in it** (ADR-0058; moved from the
+/// serving executor's `packed_prefill_width`, S6-0's third move, row 7): a chunk as wide as `pass` or wider takes the
+/// whole pass, a narrower one the power of two of sixteen-row tiles that covers it, the width its own prefill pass is
+/// cut at. A call is filled up to one `pass` with this, so the backend packs it into one dispatch.
+#[must_use]
+pub fn packed_width(tokens: usize, pass: usize) -> usize {
+    if tokens >= pass {
+        pass
+    } else {
+        tokens.max(16).next_power_of_two().min(pass)
+    }
+}
+
+/// **One prompt chunk ready to ride a call**: its tokens and its prompt's pinned chunk grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkReady {
+    pub tokens: usize,
+    pub grid: usize,
+}
+
+/// **The chunks one packed prefill call carries** (rows 6 and 7, S6-0's third move, the serving driver's `packed_call`
+/// unchanged): over `ready`, the seats in the host's order (`None` a seat whose next chunk cannot be named), the first
+/// chunk heads the call and sets its pass (its grid) and its limit (the larger of the pass and `call_rows`, the backend's
+/// call rows); every later chunk of the same grid whose width ([`packed_width`]) still fits beside the ones taken rides;
+/// the call stops once it is full or holds `most` chunks (ABI 30's bound). Answers the positions in `ready` it took, in
+/// order; `ready` is read no further than the call needs.
+pub fn pack_prompts(
+    ready: impl IntoIterator<Item = Option<ChunkReady>>,
+    call_rows: usize,
+    most: usize,
+) -> Vec<usize> {
+    let mut call = Vec::new();
+    let (mut used, mut pass, mut limit) = (0usize, 0usize, 0usize);
+    for (at, chunk) in ready.into_iter().enumerate() {
+        let Some(chunk) = chunk else {
+            continue;
+        };
+        if call.is_empty() {
+            pass = chunk.grid.max(1);
+            limit = pass.max(call_rows);
+        }
+        let width = packed_width(chunk.tokens, pass);
+        if !call.is_empty() && (used + width > limit || chunk.grid != pass) {
+            continue;
+        }
+        used += width;
+        call.push(at);
+        if used >= limit || call.len() >= most {
+            break;
+        }
+    }
+    call
+}
+
+/// **The chunks a mixed round's call carries beside its riding rows** (row 8, S6-0's third move, the serving driver's
+/// `mixed_call` unchanged): over `ready` in the host's order, the first chunk heads the call (none at all, `Some` of no
+/// chunk, where it alone passes `room`, the pass's rows the riders leave) and sets its grid; every later chunk of that
+/// grid whose tokens still fit `room` rides; the call stops once it fills `room` or holds `most` chunks. Rows are counted
+/// in tokens, as the pass holds them. `None` where no seat's next chunk can be named.
+pub fn pack_mixed(
+    ready: impl IntoIterator<Item = Option<ChunkReady>>,
+    room: usize,
+    most: usize,
+) -> Option<Vec<usize>> {
+    let mut call = Vec::new();
+    let (mut used, mut pass) = (0usize, 0usize);
+    for (at, chunk) in ready.into_iter().enumerate() {
+        let Some(chunk) = chunk else {
+            continue;
+        };
+        if call.is_empty() {
+            if chunk.tokens > room {
+                return Some(Vec::new());
+            }
+            pass = chunk.grid.max(1);
+        } else if used + chunk.tokens > room || chunk.grid != pass {
+            continue;
+        }
+        used += chunk.tokens;
+        call.push(at);
+        if used >= room || call.len() >= most {
+            break;
+        }
+    }
+    (!call.is_empty()).then_some(call)
+}
+
+/// **The fewest rows a batched step carries** (row 9, S6-0's fourth move): one ready seat steps alone, through its own
+/// word; two or more are offered as one batch.
+pub const BATCH_LEAST_ROWS: usize = 2;
+
+/// **Whether a refused batched offer still stands against the one gathered now** (row 9, the serving driver's offer
+/// backoff unchanged): its retry time has not come and every seat it refused is offered again, so this one cannot fit
+/// either; an offer a refused seat has left is another offer and is sent at once.
+#[must_use]
+pub fn offer_stands<T: PartialEq>(
+    now: Instant,
+    retry_at: Instant,
+    refused: &[T],
+    offered: &[T],
+) -> bool {
+    now < retry_at && refused.iter().all(|slot| offered.contains(slot))
+}
+
+/// **What the chain's eligibility reads of a round** (row 15, ABI 44; the adapter's `chain_ready` unchanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainAsk {
+    /// The composition chains greedy steps at all.
+    pub chained: bool,
+    /// The round reads picks: a batch always does, a lone step only where its pick was asked for (row 16).
+    pub reads_picks: bool,
+    /// The seats rewind, or every seat of the round is one whose request does not draft (a seat that cannot rewind
+    /// keeps the chained step and its pick, so a verify run would start where the kept step already folded).
+    pub rewinds_or_plain: bool,
+    /// The backend has not refused the chained words, nor the greedy words.
+    pub chain_offered: bool,
+    pub greedy_offered: bool,
+    /// No async-ticket road is in the way.
+    pub async_steps: bool,
+    /// The model is bound.
+    pub bound: bool,
+    /// Every seat of the round is marked for the argmax.
+    pub all_argmax: bool,
+}
+
+/// **Whether every step of a round rides the chain** (row 15): every part of [`ChainAsk`] says yes, and no async ticket
+/// is in the way.
+#[must_use]
+pub const fn chain_rides(ask: ChainAsk) -> bool {
+    ask.chained
+        && ask.reads_picks
+        && ask.rewinds_or_plain
+        && ask.chain_offered
+        && ask.greedy_offered
+        && !ask.async_steps
+        && ask.bound
+        && ask.all_argmax
+}
+
+/// **Whether a round of `width` steps reads its picks on the device** (row 16): a batch always does; a lone step where
+/// its pick was asked for (`pick_wanted`, the one-seat device pick).
+#[must_use]
+pub const fn reads_picks(width: usize, pick_wanted: bool) -> bool {
+    width > 1 || pick_wanted
+}
+
+/// **The seats of a round that may draft when the backend holds `lanes` verify lanes**
+/// (ADR-0050 amendment of 2026-10-28; moved from the serving executor, S6-0's fifth move, row 12), or `None` when the round's `seats` do not outnumber them.
+///
+/// A seat that drafts makes a run of more than one token, which holds a lane until its commit;
+/// at most `lanes` of them per round. They are the seats whose drafts are worth most by the
+/// TF-P02-130 policy's own measure: a seat's `j`-th draft token is worth `aʲ` committed tokens
+/// (`a = rates[i]`, its expected acceptance) for one verify row, the same row price for every
+/// seat, so the seats of highest acceptance hold every best set of drafts the round gate can
+/// choose with at most `lanes` seats drafting. Among equal rates the seat measured least comes
+/// first (`trials[i]`, its own decayed verify count): an unmeasured seat is assumed to accept as
+/// every request is before its first verify, so seats whose drafts were rejected never keep the
+/// lanes from seats never tried (measured: twenty seats where the first eight's drafts were
+/// rejected and the pooled rate fell to zero verified once, then never again). Then the round's
+/// order. The others take their ordinary one-token step this round.
+#[must_use]
+pub fn lane_holders<T: Copy>(
+    seats: &[T],
+    rates: &[f64],
+    trials: &[f64],
+    lanes: usize,
+) -> Option<Vec<T>> {
+    if seats.len() <= lanes {
+        return None;
+    }
+    let finite = |value: Option<&f64>| value.copied().filter(|value| value.is_finite());
+    let mut ranked: Vec<(usize, f64, f64)> = (0..seats.len())
+        .map(|index| {
+            (
+                index,
+                finite(rates.get(index)).map_or(0.0, |rate| rate.clamp(0.0, 1.0)),
+                finite(trials.get(index)).map_or(0.0, |trials| trials.max(0.0)),
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.total_cmp(&b.2)));
+    Some(
+        ranked
+            .iter()
+            .take(lanes)
+            .filter_map(|(index, _, _)| seats.get(*index).copied())
+            .collect(),
+    )
+}
+
+/// **The verify rows a drafting request carries** (the shared rule, TF-P02-104, owner decision of
+/// 2026-11-12; moved from the serving executor, S6-0's fifth move, row 13): the width `w` in `2..=most` that maximises the expected tokens a round keeps over
+/// its cost, `(1 + a + a² + … + a^(w-1)) / (1 + base_per_k · k + w · (row + row_per_k · k))` at the
+/// request's own per-token acceptance `a` (the serving executor's `acceptance_rate` of its decayed walk
+/// trials: each verify adds its accepted tokens to the successes and one
+/// failure where it rejected one; 1.0 before its first verify) and `k = position / 1000`; the
+/// narrowest on a tie. The drafter still proposes its block; only the verified prefix is chosen, and
+/// every verified row is the ordinary step's, so a T=0 text does not change.
+#[must_use]
+pub fn adaptive_verify_rows(
+    most: usize,
+    acceptance: f64,
+    position: u64,
+    cost: tenta_execution_artifact::pass_cost::PassCost,
+) -> usize {
+    let most = most.max(2);
+    let k = position as f64 / 1000.0;
+    let fixed = 1.0 + cost.base_per_k.max(0.0) * k;
+    let row = (cost.row + cost.row_per_k * k).max(0.0);
+    let rate = acceptance.clamp(0.0, 1.0);
+    let (mut best, mut chosen) = (f64::MIN, 2_usize);
+    let (mut expected, mut chance) = (1.0_f64, 1.0_f64);
+    for width in 2..=most {
+        chance *= rate;
+        expected += chance;
+        let value = expected / (fixed + width as f64 * row);
+        if value > best {
+            best = value;
+            chosen = width;
+        }
+    }
+    chosen
+}
+
+/// **The runs of more than one token among runs of `lengths`** (row 12, S6-0's fifth move): each needs a verify lane until
+/// its commit (ADR-0050 amendment of 2026-10-28); a run of one token is a plain step and needs none.
+pub fn multi_token_runs(lengths: impl IntoIterator<Item = usize>) -> usize {
+    lengths.into_iter().filter(|length| *length > 1).count()
+}
+
+/// **How many runs of a round of `lengths` hold at most `lanes` runs of more than one token** (row 12): the longest
+/// prefix, in run order, that holds no more.
+pub fn lane_prefix(lengths: impl IntoIterator<Item = usize>, lanes: usize) -> usize {
+    let mut multi = 0;
+    let mut count = 0;
+    for length in lengths {
+        if length > 1 {
+            if multi == lanes {
+                return count;
+            }
+            multi += 1;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// **Runs of `lengths` cut, in order, into verify calls of at most `widest` rows each** (row 14, S6-0's fifth move): the
+/// half-open run ranges of each call. One call when they fit one; a run is never cut across two calls.
+pub fn verify_calls(
+    lengths: impl IntoIterator<Item = usize>,
+    widest: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut calls = Vec::new();
+    let (mut start, mut rows, mut count) = (0, 0, 0);
+    for (index, length) in lengths.into_iter().enumerate() {
+        if rows > 0 && rows + length > widest {
+            calls.push(start..index);
+            start = index;
+            rows = 0;
+        }
+        rows += length;
+        count = index + 1;
+    }
+    if start < count {
+        calls.push(start..count);
+    }
+    calls
+}
+
+/// **What a round over some seats is measured to cost, in seconds** (TF-P02-130): the plain
+/// batched step, and a verify round by the number of verify calls it makes, each as the decayed
+/// mean of its rows beyond one a seat and its seconds, with the slope of its seconds over those
+/// rows once their widths vary. Every figure is a round's whole time, from one dispatch to the
+/// next (the executor's `record_cost`): the drafter pass, the commits and the host's walk included.
+///
+/// The default — no plain price, no verify round — prices nothing: [`round_draft_lengths`] then
+/// answers a plain step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoundPrices {
+    /// Seconds of a plain batched step over the seats.
+    pub plain: f64,
+    /// Verify rounds, one entry per number of verify calls measured.
+    pub verify: Vec<VerifyRoundPrice>,
+}
+
+/// One kind of verify round in [`RoundPrices`]: those that made `calls` verify calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VerifyRoundPrice {
+    /// Verify calls the round made.
+    pub calls: usize,
+    /// The mean drafted rows of such a round: its rows less one a seat.
+    pub extra_rows: f64,
+    /// The mean seconds of such a round.
+    pub seconds: f64,
+    /// What one more drafted row adds, in seconds, once the rounds' widths varied.
+    pub slope: Option<f64>,
+}
+
+impl RoundPrices {
+    /// **What a verify round of `extra` drafted rows making `calls` calls is expected to cost**:
+    /// the rounds measured with as many calls, along their slope (flat before one is measured,
+    /// which overprices a round narrower than those measured and so never drafts on a guess);
+    /// otherwise the nearest number of calls measured, with a plain step's seconds for each call
+    /// more or less — a call is a pass over the weights, which is what a plain step is. Never
+    /// below a plain step. `None` before any verify round was measured.
+    #[must_use]
+    pub fn verify_seconds(&self, extra: usize, calls: usize) -> Option<f64> {
+        let nearest = self
+            .verify
+            .iter()
+            .min_by_key(|price| (price.calls.abs_diff(calls), price.calls))?;
+        // The slope is held to the measured rounds' premium a drafted row: a line fitted over a
+        // few rows' difference in width is noise (measured on the pair at sixteen seats, 1.6-19 ms
+        // a row against about 0.36), and no row costs more than the whole premium spread over all.
+        let premium = if nearest.extra_rows > 0.0 {
+            ((nearest.seconds - self.plain) / nearest.extra_rows).max(0.0)
+        } else {
+            0.0
+        };
+        // A measured round no dearer than a plain step leaves no premium: a wider one is then
+        // charged its whole seconds a row it adds (the review's L2), never nothing.
+        let most = if premium > 0.0 {
+            premium
+        } else {
+            nearest.seconds / nearest.extra_rows.max(1.0)
+        };
+        // Without a slope a round narrower than those measured is priced as they
+        // are and a wider one at the whole premium a row: both dearer than they are, never
+        // cheaper.
+        let slope = match nearest.slope {
+            Some(slope) => slope.clamp(0.0, most),
+            None if extra as f64 > nearest.extra_rows => most,
+            None => 0.0,
+        };
+        let along = nearest.seconds + slope * (extra as f64 - nearest.extra_rows);
+        let calls_apart = calls as f64 - nearest.calls as f64;
+        Some((along + calls_apart * self.plain).max(self.plain))
+    }
+}
+
+/// The verify calls a round of `rows` rows is counted as making: one per
+/// [`SPECULATION_PASS_MOST_ROWS`] rows (TF-P02-130). The executor keys its measured verify rounds
+/// by it and the round gate predicts with it, so the two always mean the same thing.
+#[must_use]
+pub const fn verify_round_calls_of(rows: usize) -> usize {
+    let calls = rows.div_ceil(SPECULATION_PASS_MOST_ROWS);
+    if calls == 0 { 1 } else { calls }
+}
+
+/// **How much better a verify round must be expected to serve before a gate that stands on plain
+/// steps drafts again** (TF-P02-130): 5%. A gate that drafts goes back to plain steps as soon as
+/// they are expected to serve more, so it never knowingly loses; the margin keeps a round near the
+/// crossover from changing side on every new estimate.
+pub const ROUND_GATE_MARGIN: f64 = 0.05;
+
+/// **Each seat's draft length for one round, or none at all: a plain batched step** (TF-P02-130; the round gate, row 11
+/// of the host inventory, moved from the serving executor unchanged in S6-0's sixth move).
+///
+/// The round's choice is made by what it serves: a plain step commits one token a seat in
+/// `prices.plain` seconds; a verify round in which seat `i` drafts `kᵢ` tokens commits
+/// `Σ (1 + aᵢ + aᵢ² + … + aᵢ^kᵢ)` (`aᵢ = rates[i]`, the walk stopping at the first rejected token)
+/// in [`RoundPrices::verify_seconds`] of its drafted rows. The `j`-th draft token of seat `i` is
+/// worth `aᵢʲ` tokens and costs one row, so the best round of `n` drafted rows drafts the `n`
+/// tokens worth most; the round takes the `n` (up to `limit` a seat, and no more rows than
+/// `most_rows`) that serves most tokens a second and drafts only if that beats the plain step —
+/// by [`ROUND_GATE_MARGIN`] when the last decision (`drafting`) was a plain step, the verify
+/// round's expected rate first scaled by `calibration`: what the verify rounds the gate chose
+/// served against what it expected of them (the serving executor's speculation tally). A seat whose
+/// drafts are never accepted therefore adds no rows, and a round where only some seats' drafts
+/// pay drafts for those seats alone.
+///
+/// It decides only what is **proposed**: the verify still decides what is committed, every row
+/// the ordinary step's, so no answer depends on it.
+///
+/// **Requests that wait for the round** (`waiting`: seated and still prefilling, TF-P02-104,
+/// 2026-11-14): a verify round lasts longer than the plain step it replaces, and each request still
+/// writing its prompt waits that much longer for its next slice. The extra time `v - p` of a verify
+/// round of `v` seconds over the plain step's `p` is charged once for each of them: a round drafts
+/// only where the tokens it serves over the plain step's pay for it, `E p - seats v > waiting (v - p)`,
+/// which is `(E + waiting) / v > (seats + waiting) / p`: each waiting request counts as one more seat
+/// that takes one token either way. The round chosen is the one of the most `(E + waiting) / v`, the
+/// margin is the plain side's, and with nothing waiting the rule is the one above, bit for bit. It
+/// moves only whether and how much a round drafts; every row is the ordinary step's.
+#[must_use]
+pub fn round_draft_lengths(
+    rates: &[f64],
+    limit: usize,
+    most_rows: usize,
+    prices: &RoundPrices,
+    (drafting, waiting): (bool, usize),
+    calibration: f64,
+) -> Vec<usize> {
+    round_draft_choice(
+        (rates, &[]),
+        limit,
+        most_rows,
+        prices,
+        (drafting, waiting),
+        calibration,
+    )
+    .0
+}
+
+/// [`round_draft_lengths`] (row 11, S6-0's sixth move, moved from the serving executor unchanged) with the tokens a second it expects of the best verify round and of
+/// the plain step, for the diagnostic trace, **and each seat's proposal yield** (`yields[i]`, one where the slice is
+/// shorter: the serving executor's `SpeculationTally::yield_of`): seat `i` proposes a draft with probability `yᵢ`, so its `j`-th draft
+/// token is worth `yᵢ aᵢʲ` and a seat that proposes nothing adds no row the round is expected to gain by. With every
+/// yield at one the choice is the rule above, bit for bit.
+pub fn round_draft_choice(
+    (rates, yields): (&[f64], &[f64]),
+    limit: usize,
+    most_rows: usize,
+    prices: &RoundPrices,
+    (drafting, waiting): (bool, usize),
+    calibration: f64,
+) -> (Vec<usize>, f64, f64) {
+    let seats = rates.len();
+    let lengths = vec![0; seats];
+    if seats == 0
+        || limit == 0
+        || prices.plain.is_nan()
+        || prices.plain <= 0.0
+        || prices.verify.is_empty()
+    {
+        return (lengths, 0.0, 0.0);
+    }
+    let mut lengths = lengths;
+    let mut tokens: Vec<(f64, usize)> = Vec::with_capacity(seats * limit);
+    for (seat, rate) in rates.iter().enumerate() {
+        let rate = if rate.is_finite() {
+            rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut worth = match yields.get(seat) {
+            Some(share) if share.is_finite() => share.clamp(0.0, 1.0),
+            Some(_) => 0.0,
+            None => 1.0,
+        };
+        for _ in 0..limit {
+            worth *= rate;
+            if worth <= 0.0 {
+                break;
+            }
+            tokens.push((worth, seat));
+        }
+    }
+    // The most valuable first; a seat's own tokens stay in order (each worth less than the one
+    // before it, ties kept in place by the stable sort).
+    tokens.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut expected = seats as f64;
+    // Each waiting request counts as one more seat that takes one token either way: the round that
+    // serves most is the one of the most `(E + waiting) / v`, which is the plain rule with none.
+    let waiting = waiting as f64;
+    let mut best = (0.0_f64, 0_usize);
+    let mut best_rate = 0.0_f64;
+    let mut best_seconds = 0.0_f64;
+    for (index, (worth, _)) in tokens.iter().enumerate() {
+        let drafted = index + 1;
+        let rows = seats + drafted;
+        if rows > most_rows {
+            break;
+        }
+        expected += worth;
+        let Some(seconds) = prices.verify_seconds(drafted, verify_round_calls_of(rows)) else {
+            return (lengths, 0.0, 0.0);
+        };
+        let rate = expected / seconds;
+        let served = rate + waiting / seconds;
+        if served > best.0 {
+            best = (served, drafted);
+            best_rate = rate;
+            best_seconds = seconds;
+        }
+    }
+    // What verify rounds really served against what was expected of them scales the best one's own
+    // tokens; the waiting requests' share is what the round's length makes it.
+    let calibration = if calibration.is_finite() && calibration > 0.0 {
+        calibration
+    } else {
+        1.0
+    };
+    if best.1 > 0 {
+        best.0 = best_rate * calibration + waiting / best_seconds;
+    }
+    let plain = seats as f64 / prices.plain + waiting / prices.plain;
+    let needed = if drafting {
+        plain
+    } else {
+        plain * (1.0 + ROUND_GATE_MARGIN)
+    };
+    if best.1 == 0 || best.0 <= needed {
+        return (lengths, best.0, plain);
+    }
+    for (_, seat) in tokens.iter().take(best.1) {
+        if let Some(length) = lengths.get_mut(*seat) {
+            *length += 1;
+        }
+    }
+    (lengths, best.0, plain)
+}
+
+/// **The widest verify pass serving shapes**: what the AMD engines cut a verify pass's buffers for
+/// (`VERIFY_PASS_ROWS`, `DENSE_VERIFY_ROWS`, both 64).
+pub const SPECULATION_PASS_MOST_ROWS: usize = 64;
+
+/// **Mixed rounds: every ready decode row rides the round's prefill call** (TF-P02-128, ADR-0062
+/// slice S2, option C1, no ABI change; moved here from the serving driver with [`BackendRules`], ADR-0069 step 6's
+/// slice S6-1a, unchanged).
+///
+/// On a backend declared for it, a round boundary with prompts still to write and seats decoding
+/// is a prefill slice whose **first** `prefill_rows` call carries the decode rows of every ready
+/// seat as one-token deciding chunks (each its seat's next step, whose row the step then takes)
+/// beside as many of the round's prompt chunks as fit one pass of the backend, and whose later
+/// calls carry prompt chunks alone, as an ordinary slice's do, until the slice's time is spent
+/// (TF-P02-128b). The decode seats advance in the prefill pass instead of in a round of their own;
+/// the round that follows claims the rows and dispatches nothing.
+///
+/// **Valid only where a one-token chunk of `prefill_rows` answers bit for bit what the ordinary
+/// decode step answers for that row, through the same head.** Nothing in the ABI says so; the
+/// composition root declares it per backend and per model (`tenta`'s `backend::pass_rules`), off
+/// for every backend until one proves the bits, and never under a plan that is not exact in every
+/// part. Without a declaration, or when a round cannot mix, the round is today's: one prefill
+/// slice, then the decode round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixedRounds {
+    /// **The rows one pass of the backend holds**: the decode rows and the prompt tokens of the
+    /// first call together must fit it, or the backend splits the call into passes of their own
+    /// (the NVIDIA plugin falls back to one pass a chunk length, and the decode rows then cost a
+    /// pass of their own: measured on the GB10, 220 ms against 132 ms). A round whose decode rows
+    /// leave the head of the order no room in one pass does not mix (counted `declined_narrow`).
+    pub pass_rows: usize,
+}
+
+/// **A backend's row of pass-composition facts for one served model and plan** (ADR-0069 step 6, the design note's
+/// `BackendRules`, slice S6-1a, behaviour-neutral): what the host states per backend and no ABI word carries, built in
+/// one place (`tenta`'s `backend::pass_rules`) and read by the serving driver (`ConcurrentServing::set_rules`) and the
+/// executor (`ModelStepExecutor::set_pass_rules`).
+///
+/// **What it does not carry, and why** (evidence `evidence/TF-P02-104/adr0069-step6-s6-1a-backend-rules-20261122.md`):
+/// the ABI's own bounds, the same on every backend (the most chunks a batched prefill call carries, ABI 30's 64; the
+/// verify word's 64 rows a call), stay the ABI's constants; and what a backend answers over the ABI once a model is
+/// sealed (its verify lanes and its widest verify pass in the effective plan, ABI 22; whether it chains greedy rounds,
+/// group 41's predicate; the prompt chunk, the plan's `prompt-pass` role) stays read from that answer, since a constant
+/// row beside it would be a second copy that can disagree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackendRules {
+    /// **The rows of the engine's prompt pass** (a chunk's 256 on every backend but NVIDIA, whose plugin states its own
+    /// rule, `plugin::packed_pass_rows`): what the mixed declaration's pass holds.
+    pub pass_rows: usize,
+    /// **The rows one batched prefill call may carry** (ABI 30 group 31, ADR-0058), or zero for one chunk's width (the
+    /// narrower chunks of other seats ride beside it).
+    pub prefill_call_rows: usize,
+    /// **Mixed rounds, where the backend declares them for this model and plan** ([`MixedRounds`]); `None` keeps
+    /// today's round exactly.
+    pub mixed: Option<MixedRounds>,
+    /// **Whether the backend's mixed pass extends an attached drafter's context** (the NVIDIA hybrid engine's
+    /// `step_runs` follows its runs), so a round with a drafter may still mix; read only where [`Self::mixed`] is
+    /// `Some`.
+    pub mixed_feeds_drafter: bool,
+    /// **The verify rows an attached drafter's run carries, by live requests** (entry `n - 1` for `n` live requests:
+    /// AMD's DSpine and DFlash 2 tables, the Apple GPU's DSpine table), `None` where the card measured none.
+    pub drafter_verify_rows: Option<[usize; DRAFTER_VERIFY_TABLE]>,
+    /// **What each kind of pass costs on the card, as the backend states it** (the design note's §2, slice S6-1d;
+    /// [`PassCostRow`]), `None` where the card states no part. Each part is read alone: where the row prices prompts
+    /// ([`PassCostRow::prices_prompts`], no card today) [`prompt_fits`] reads it first and the observed cost stays
+    /// computed beside it as the check (the coordinator's D4), else the hold prices the next prompt by what ran
+    /// ([`ObservedCost`]), exactly as before; its [`PassCostRow::verify`] part is what a verify round of the attached
+    /// drafter costs by width and context (the adaptive width, [`adaptive_verify_rows`]; AMD's pair and the Apple GPU,
+    /// beside a DSpine drafter), the one figure (its twin, a `drafter_verify_cost` field
+    /// of this row, is deleted).
+    pub pass_cost: Option<PassCostRow>,
+}
+
+/// The entries of a drafter's verify width table: one a live request, one to eight
+/// ([`tenta_execution_artifact::DSPINE_VERIFY_SEATS`]).
+pub const DRAFTER_VERIFY_TABLE: usize = tenta_execution_artifact::DSPINE_VERIFY_SEATS;
+
+impl BackendRules {
+    /// **No batched prefill, no mixed rounds, no drafter table**: the row of a backend that states nothing, and of a
+    /// test composition over a scripted executor.
+    pub const UNBATCHED: Self = Self {
+        pass_rows: PROMPT_PASS_ROWS,
+        prefill_call_rows: 0,
+        mixed: None,
+        mixed_feeds_drafter: false,
+        drafter_verify_rows: None,
+        pass_cost: None,
+    };
+}
+
+/// **The rows of a prompt pass where the backend states no rule of its own**: one exact chunk's 256.
+pub const PROMPT_PASS_ROWS: usize = 256;
+
+/// **One seat whose next token one plain step decides** (the design note's `StepReady`, S6-1b): its seat, the token
+/// the step reads and the position it writes, and whether its request drafts this round (a round in which any seat
+/// drafts keeps the verify road, so it does not mix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepReady<S> {
+    pub seat: S,
+    pub token: u32,
+    pub position: u64,
+    pub drafts: bool,
+}
+
+/// **One seat still writing its prompt, in the host's order** (S6-1b): its next chunk, `None` where the seat's flow
+/// cannot name one (such a seat is never in a call; the host's lone road answers for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptReady<S> {
+    pub seat: S,
+    pub chunk: Option<ChunkReady>,
+}
+
+/// **The work that is ready at a round boundary, as the host hands it** (the design note's `Ready`, S6-1b): the
+/// step-ready seats and the prompt-ready seats, each in the host's own order (the fairness order of
+/// `prefill_order` and its starvation guard stay the host's), and the seats the host holds out (a chunk the card's
+/// room holds, road B), which are never in a word wherever they stand in the lists.
+#[derive(Clone, Copy, Debug)]
+pub struct Ready<'a, S> {
+    pub steps: &'a [StepReady<S>],
+    pub prompts: &'a [PromptReady<S>],
+    pub held: &'a [S],
+}
+
+impl<S: Copy + PartialEq> Ready<'_, S> {
+    fn holds(&self, seat: S) -> bool {
+        self.held.contains(&seat)
+    }
+
+    /// The prompts' chunks as the packers read them: a held seat's is `None`, as a seat with no chunk to name is.
+    fn chunks(&self) -> impl Iterator<Item = Option<ChunkReady>> + '_ {
+        self.prompts
+            .iter()
+            .map(|prompt| prompt.chunk.filter(|_| !self.holds(prompt.seat)))
+    }
+
+    /// The step-ready seats not held out, in the host's order.
+    fn stepping(&self) -> impl Iterator<Item = &StepReady<S>> + '_ {
+        self.steps.iter().filter(|step| !self.holds(step.seat))
+    }
+
+    fn chunks_at(&self, taken: &[usize]) -> Vec<Chunk<S>> {
+        taken
+            .iter()
+            .filter_map(|at| {
+                self.prompts.get(*at).map(|prompt| Chunk {
+                    seat: prompt.seat,
+                    at: *at,
+                })
+            })
+            .collect()
+    }
+}
+
+/// **One prompt chunk a word carries**: its seat and its place in [`Ready::prompts`]. The chunk is the seat's own next
+/// pinned chunk, whole: the host takes it from the seat's flow, so the planner never names a part of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chunk<S> {
+    pub seat: S,
+    pub at: usize,
+}
+
+/// **One decode row a mixed word carries** (ABI 65): the step's seat, token and position, and the mark the call
+/// crosses with. `decode_row` is set by the planner, never by the executor's convention: a one-token deciding chunk
+/// unmarked is its prompt's last token (a recurrent layer computes it by the prompt's group form), a marked one is a
+/// decode step's row. Every step a [`Word::Mixed`] carries is such a row, so every one is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RidingRow<S> {
+    pub seat: S,
+    pub token: u32,
+    pub position: u64,
+    pub decode_row: bool,
+}
+
+/// **One device word the planner composes** (the design note's `Word`, the parts S6-1b and S6-1c compose): the segment
+/// word comes with its slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Word<S> {
+    /// A batched step (`step_rows`/`step_greedy`/`step_sampled`, the host choosing the form): these seats, one row each.
+    Steps { seats: Vec<S> },
+    /// A batched prefill call (`prefill_rows`/`prefill_greedy`): these chunks packed into one pass (rows 6 and 7).
+    Prompts { chunks: Vec<Chunk<S>> },
+    /// A mixed round's first call (row 8): these chunks, then every step riding as a marked one-token deciding chunk.
+    Mixed {
+        chunks: Vec<Chunk<S>>,
+        steps: Vec<RidingRow<S>>,
+    },
+    /// A verify round (`verify_rows`/`verify_greedy`/`verify_sampled`/`verify_speculative`, the host choosing the form,
+    /// rows 12 and 14): its runs in order, cut into calls, each call one word.
+    Verify { calls: Vec<Vec<VerifyCallRun<S>>> },
+}
+
+/// **Which prompt call the host asks for**: a packed prefill call, or a mixed round's first call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Road {
+    Packed,
+    Mixed,
+}
+
+/// **Why a mixed round does not mix** (the driver's `MixedRoundCounts` count each): a seat drafts (the verify road
+/// keeps the round), the decode rows leave the call no chunk under the ABI's bound, or the head of the order does not
+/// fit the pass beside the decode rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declined {
+    Drafts,
+    Rows,
+    Narrow,
+}
+
+/// **One prompt call's word** (S6-1b: the packed and the mixed roads' composition, the serving driver's `packed_call`
+/// and `mixed_call` unchanged), over `ready` in the host's order, under `rules` and the ABI's bound `most_chunks` (ABI
+/// 30's 64 chunks a call, which no backend's row states).
+///
+/// - [`Road::Packed`]: [`pack_prompts`] over the prompts at the row's `prefill_call_rows`; `Ok(None)` where no chunk is
+///   taken.
+/// - [`Road::Mixed`]: only where the row declares mixed rounds and a step is ready; every ready step rides, each marked
+///   a decode row, beside [`pack_mixed`]'s chunks in the pass's rows the steps leave. `Ok(None)` where the row declares
+///   none, no step is ready or no chunk can be named; [`Declined`] where the round does not mix for a counted reason.
+///
+/// A held seat is in no word. Every chunk is its seat's next pinned chunk, whole, so a call never cuts a prompt off its
+/// grid; a later chunk rides only on the head's grid.
+///
+/// # Errors
+///
+/// [`Declined`], on the mixed road only.
+pub fn plan_prompt_call<S: Copy + PartialEq>(
+    ready: &Ready<'_, S>,
+    rules: &BackendRules,
+    road: Road,
+    most_chunks: usize,
+) -> Result<Option<Word<S>>, Declined> {
+    match road {
+        Road::Packed => {
+            let taken = pack_prompts(ready.chunks(), rules.prefill_call_rows, most_chunks);
+            Ok((!taken.is_empty()).then(|| Word::Prompts {
+                chunks: ready.chunks_at(&taken),
+            }))
+        }
+        Road::Mixed => {
+            let Some(mixed) = rules.mixed else {
+                return Ok(None);
+            };
+            let steps: Vec<RidingRow<S>> = ready
+                .stepping()
+                .map(|step| RidingRow {
+                    seat: step.seat,
+                    token: step.token,
+                    position: step.position,
+                    // every riding step is one token, deciding, its seat's next decode step
+                    decode_row: true,
+                })
+                .collect();
+            if steps.is_empty() {
+                return Ok(None);
+            }
+            if ready.stepping().any(|step| step.drafts) {
+                return Err(Declined::Drafts);
+            }
+            let most = most_chunks.saturating_sub(steps.len());
+            if most == 0 {
+                return Err(Declined::Rows);
+            }
+            let room = mixed.pass_rows.saturating_sub(steps.len());
+            match pack_mixed(ready.chunks(), room, most.min(most_chunks)) {
+                None => Ok(None),
+                Some(taken) if taken.is_empty() => Err(Declined::Narrow),
+                Some(taken) => Ok(Some(Word::Mixed {
+                    chunks: ready.chunks_at(&taken),
+                    steps,
+                })),
+            }
+        }
+    }
+}
+
+/// **A batched step's refused offer the next one is held against** (row 9's backoff): when it may be sent again and
+/// the seats it carried.
+#[derive(Clone, Copy, Debug)]
+pub struct RefusedOffer<'a, S> {
+    pub retry_at: Instant,
+    pub seats: &'a [S],
+}
+
+/// **The decode round's batch** (row 9, S6-1b, the serving driver's `offer_batched_decode` unchanged, as far as it is a
+/// pure rule): the step-ready seats not held out, in the host's order, as one [`Word::Steps`]; `None` where fewer than
+/// [`BATCH_LEAST_ROWS`] step (each seat steps through its own word) or a refused offer still stands against this one
+/// ([`offer_stands`] at `now`). The verify road, the gather and the device's answer stay the host's.
+#[must_use]
+pub fn plan_steps<S: Copy + PartialEq>(
+    ready: &Ready<'_, S>,
+    refused: Option<RefusedOffer<'_, S>>,
+    now: Instant,
+) -> Option<Word<S>> {
+    let seats: Vec<S> = ready.stepping().map(|step| step.seat).collect();
+    if seats.len() < BATCH_LEAST_ROWS {
+        return None;
+    }
+    if refused.is_some_and(|offer| offer_stands(now, offer.retry_at, offer.seats, &seats)) {
+        return None;
+    }
+    Some(Word::Steps { seats })
+}
+
+/// **One seat of a round whose request may draft, as the verify road reads it** (S6-1c, the design note's
+/// `DraftReady`): its seat; whether its request speculates at all (a constrained answer does not, and holds no lane);
+/// its expected per-token acceptance (the executor's blend of its own decayed counts and the pooled ones); how many
+/// verifies its own counts weigh, decayed; and how often it proposes a draft when allowed one (its yield, one where
+/// none was measured). The statistics are the executor's; the planner only reads them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftReady<S> {
+    pub seat: S,
+    pub speculates: bool,
+    pub rate: f64,
+    pub trials: f64,
+    pub proposes: f64,
+}
+
+/// **The seats of a round that hold a verify lane** (row 12, S6-1c, the executor's `gate_round` unchanged): where the
+/// backend answered `lanes` and more than `lanes` of the round's speculating seats compete, the [`lane_holders`] among
+/// them by `rate` and `trials`; `None` (every seat may draft) where it answered none, zero, or the seats do not
+/// outnumber it. A seat whose request does not speculate never competes.
+#[must_use]
+pub fn plan_verify_lanes<S: Copy>(ready: &[DraftReady<S>], lanes: Option<usize>) -> Option<Vec<S>> {
+    let lanes = lanes.filter(|lanes| *lanes > 0)?;
+    let competing: Vec<&DraftReady<S>> = ready.iter().filter(|seat| seat.speculates).collect();
+    let seats: Vec<S> = competing.iter().map(|seat| seat.seat).collect();
+    let rates: Vec<f64> = competing.iter().map(|seat| seat.rate).collect();
+    let trials: Vec<f64> = competing.iter().map(|seat| seat.trials).collect();
+    lane_holders(&seats, &rates, &trials, lanes)
+}
+
+/// **What the round gate prices each seat by** (row 11's inputs, S6-1c, the executor's `round_gate` unchanged): its
+/// expected acceptance where it holds a lane this round (every seat holds one where `holders` is `None`), zero where it
+/// holds none (it drafts nothing in the round), and its yield. The two slices [`round_draft_choice`] reads, in the
+/// round's order.
+#[must_use]
+pub fn verify_gate_inputs<S: Copy + PartialEq>(
+    ready: &[DraftReady<S>],
+    holders: Option<&[S]>,
+) -> (Vec<f64>, Vec<f64>) {
+    let rates = ready
+        .iter()
+        .map(|seat| {
+            if holders.is_none_or(|holders| holders.contains(&seat.seat)) {
+                seat.rate
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let yields = ready.iter().map(|seat| seat.proposes).collect();
+    (rates, yields)
+}
+
+/// **An attached drafter's verify width table and its cost on the card** ([`BackendRules::drafter_verify_rows`] and
+/// the verify part of [`BackendRules::pass_cost`] as the executor answers them while a drafter is attached; empty and
+/// `None` otherwise).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VerifyTable<'a> {
+    pub rows: &'a [usize],
+    pub cost: Option<PassCost>,
+}
+
+impl VerifyTable<'_> {
+    /// **The verify rows the table gives a run beside `live` requests** (entry `live - 1`, a lone request's entry for
+    /// none), or `None` past the table, with none, or for an entry under two rows.
+    #[must_use]
+    pub fn rows_beside(&self, live: usize) -> Option<usize> {
+        self.rows
+            .get(live.max(1) - 1)
+            .copied()
+            .filter(|rows| *rows >= 2)
+    }
+}
+
+/// **The verify rows one drafting request's run carries** (row 13, S6-1c, the executor's `request_draft_length` without
+/// its sweep instrument, unchanged): where the card states a cost, the prefix [`adaptive_verify_rows`] prices best for
+/// the request's own per-token `acceptance` at its whole `context` (prompt and generation), at most the table's entry
+/// beside `live` requests; else the table's entry; `None` where the table gives none. The request proposes one token
+/// fewer than its rows (the first row is its next token).
+#[must_use]
+pub fn verify_width(
+    table: &VerifyTable<'_>,
+    live: usize,
+    context: u64,
+    acceptance: f64,
+) -> Option<usize> {
+    let most = table.rows_beside(live)?;
+    Some(match table.cost {
+        Some(cost) => adaptive_verify_rows(most, acceptance, context, cost),
+        None => most,
+    })
+}
+
+/// **One run whose draft is in hand** (S6-1c): its seat and its rows (its next token and its drafted tokens), in the
+/// round's run order. The drafts themselves stay the executor's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftedRun<S> {
+    pub seat: S,
+    pub rows: usize,
+}
+
+/// **One run a verify call carries**: its seat, its place in the round's runs, and its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyCallRun<S> {
+    pub seat: S,
+    pub at: usize,
+    pub rows: usize,
+}
+
+/// **The bounds a verify round is composed under**: the verify word's rows a call (`most_rows`, ABI 20's 64, or a
+/// narrower pass a composition shapes), the calls one round may make, the runs one commit call carries (ABI 20's
+/// `SPECULATIVE_VERIFY_MAX_ROWS`), and the verify lanes the backend answered (`None` limits nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyBounds {
+    pub most_rows: usize,
+    pub most_calls: usize,
+    pub most_runs: usize,
+    pub lanes: Option<usize>,
+}
+
+/// **Why a verify round is not composed**: it needs more calls than a round makes or more runs than a commit carries
+/// (`rows` the round's rows, `calls` the calls it would need: the round is offered nothing and each step verifies
+/// alone), or it holds more runs of more than one token than the backend has `lanes` (handed back before any seat
+/// moved, to be offered again with fewer runs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyDeclined {
+    Wide { rows: usize, calls: usize },
+    Lanes { lanes: usize },
+}
+
+/// **A verify round's word** (rows 12 and 14, S6-1c, the adapter executor's `prepare_verify_batch` composition
+/// unchanged): the runs in their order cut into calls of at most `most_rows` rows ([`verify_calls`], a run never across
+/// two calls), as one [`Word::Verify`].
+///
+/// # Errors
+///
+/// [`VerifyDeclined::Wide`] first, where the cut needs more than `most_calls` calls or the round has more than
+/// `most_runs` runs; then [`VerifyDeclined::Lanes`], where more of its runs hold more than one token
+/// ([`multi_token_runs`]) than the backend's lanes.
+pub fn plan_verify<S: Copy>(
+    runs: &[DraftedRun<S>],
+    bounds: VerifyBounds,
+) -> Result<Word<S>, VerifyDeclined> {
+    let cut = verify_calls(runs.iter().map(|run| run.rows), bounds.most_rows);
+    if cut.len() > bounds.most_calls || runs.len() > bounds.most_runs {
+        return Err(VerifyDeclined::Wide {
+            rows: runs.iter().map(|run| run.rows).sum(),
+            calls: cut.len(),
+        });
+    }
+    if let Some(lanes) = bounds.lanes
+        && multi_token_runs(runs.iter().map(|run| run.rows)) > lanes
+    {
+        return Err(VerifyDeclined::Lanes { lanes });
+    }
+    let calls = cut
+        .into_iter()
+        .map(|call| {
+            call.filter_map(|at| {
+                runs.get(at).map(|run| VerifyCallRun {
+                    seat: run.seat,
+                    at,
+                    rows: run.rows,
+                })
+            })
+            .collect()
+        })
+        .collect();
+    Ok(Word::Verify { calls })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BackendRules, ChainAsk, Chunk, ChunkReady, Declined, DraftReady, DraftedRun, HOLD,
+        MixedRounds, ObservedCost, PROMPT_PASS_ROWS, PassCost, PassCostRow, PromptLeft,
+        PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice, StepReady, VerifyBounds,
+        VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides, lane_prefix,
+        multi_token_runs, offer_stands, pack_mixed, pack_prompts, packed_width, plan_prompt_call,
+        plan_steps, plan_verify, plan_verify_lanes, prompt_fits, reads_picks, stated_prompt_cost,
+        verify_calls, verify_gate_inputs, verify_width,
+    };
+    use std::time::{Duration, Instant};
+
+    /// **The row of a backend that states nothing is today's driver with nothing set** (S6-1a): a chunk's 256-row
+    /// pass, one chunk a call, no mixed rounds, no mixed pass feeding a drafter, no drafter table or cost.
+    #[test]
+    fn the_unbatched_row_states_nothing() {
+        let rules = BackendRules::UNBATCHED;
+        assert_eq!(rules.pass_rows, PROMPT_PASS_ROWS);
+        assert_eq!(PROMPT_PASS_ROWS, 256);
+        assert_eq!(rules.prefill_call_rows, 0);
+        assert_eq!(rules.mixed, None);
+        assert!(!rules.mixed_feeds_drafter);
+        assert_eq!(rules.drafter_verify_rows, None);
+        assert_eq!(rules.pass_cost, None);
+        assert_eq!(super::DRAFTER_VERIFY_TABLE, 8);
+    }
+
+    /// **A prompt's remainder is its own chunks** (S6-1d): cut at its grid from where it stands, the last chunk the
+    /// rest, each ending one past its last row; an unknown grid shares the tokens evenly.
+    #[test]
+    fn a_prompts_remainder_is_cut_at_its_grid() {
+        let left = PromptLeft {
+            chunks: 3,
+            tokens: 5_000,
+            grid: 2_048,
+            end: 10_000,
+        };
+        assert_eq!(
+            left.chunks().collect::<Vec<_>>(),
+            [(2_048, 7_048), (2_048, 9_096), (904, 10_000)]
+        );
+        let even = PromptLeft { grid: 0, ..left };
+        assert_eq!(
+            even.chunks().collect::<Vec<_>>(),
+            [(1_667, 6_667), (1_667, 8_334), (1_666, 10_000)]
+        );
+        let written = PromptLeft {
+            chunks: 0,
+            tokens: 0,
+            ..left
+        };
+        assert_eq!(written.chunks().count(), 0);
+    }
+
+    /// **With no stated row the observed cost decides exactly as before S6-1d** (every backend today): over 20,000
+    /// random slices (chunks observed of 0 to 4,096 tokens in 0 to 3 s, remainders of 0 to 40 chunks, holds of 0 to
+    /// 1.5 s) [`prompt_fits`] with `None` answers [`ObservedCost::fits`], and both answers occur.
+    ///
+    /// **Mutation (run).** Price a `None` row's prompt by its tokens alone (`observed.fits(1, ..)`): this fails.
+    #[test]
+    fn with_no_stated_row_the_observed_cost_decides_as_before() {
+        let mut draw = Draw(0x5d1d_0c05_7000_0001);
+        let (mut fit, mut unfit) = (0, 0);
+        for _ in 0..20_000 {
+            let mut observed = ObservedCost::default();
+            for _ in 0..draw.below(4) {
+                observed.observe(
+                    draw.below(4_097) as usize,
+                    Duration::from_micros(draw.below(3_000_000)),
+                );
+            }
+            let chunks = draw.below(41) as usize;
+            let grid = [0, 256, 512, 2_048][draw.below(4) as usize];
+            let tokens = if chunks == 0 {
+                0
+            } else {
+                (chunks - 1) * grid.max(1) + 1 + draw.below(grid.max(1) as u64) as usize
+            };
+            let left = PromptLeft {
+                chunks,
+                tokens,
+                grid,
+                end: tokens as u64 + draw.below(200_000),
+            };
+            let hold = Duration::from_micros(draw.below(1_500_001));
+            let answer = prompt_fits(None, &observed, left, hold);
+            assert_eq!(
+                answer,
+                observed.fits(chunks, tokens, hold),
+                "{left:?} {hold:?}"
+            );
+            if answer {
+                fit += 1;
+            } else {
+                unfit += 1;
+            }
+        }
+        assert!(fit > 1_000 && unfit > 1_000, "{fit} fit, {unfit} did not");
+    }
+
+    /// **A row that does not price prompts leaves the hold on the observed cost** (the coordinator's ruling after
+    /// S6-1d: an absent part claims nothing): over 20,000 random slices a row stating only its verify part (AMD's pair,
+    /// the Apple GPU), a row with a prompt part and no `call`, and a row with a `call` and no prompt part each answer
+    /// [`ObservedCost::fits`], and both answers occur.
+    ///
+    /// **Mutation (run).** Drop the `prices_prompts` filter in [`prompt_fits`]: a verify-only row prices no prompt and
+    /// refuses every one, and this fails.
+    #[test]
+    fn a_row_without_a_prompt_part_leaves_the_observed_cost_deciding() {
+        let cost = PassCost {
+            base_per_k: 0.0011,
+            row: 0.0,
+            row_per_k: 0.0002,
+        };
+        let rows = [
+            PassCostRow {
+                verify: Some(cost),
+                ..PassCostRow::NOTHING
+            },
+            PassCostRow {
+                prompt: Some(cost),
+                verify: Some(cost),
+                ..PassCostRow::NOTHING
+            },
+            PassCostRow {
+                step: Some(cost),
+                verify: Some(cost),
+                call: Some(21.04),
+                ..PassCostRow::NOTHING
+            },
+        ];
+        let mut draw = Draw(0x5d1d_0c05_7000_0002);
+        let (mut fit, mut unfit) = (0, 0);
+        for _ in 0..20_000 {
+            let mut observed = ObservedCost::default();
+            for _ in 0..draw.below(4) {
+                observed.observe(
+                    draw.below(4_097) as usize,
+                    Duration::from_micros(draw.below(3_000_000)),
+                );
+            }
+            let chunks = draw.below(41) as usize;
+            let grid = [0, 256, 512, 2_048][draw.below(4) as usize];
+            let tokens = if chunks == 0 {
+                0
+            } else {
+                (chunks - 1) * grid.max(1) + 1 + draw.below(grid.max(1) as u64) as usize
+            };
+            let left = PromptLeft {
+                chunks,
+                tokens,
+                grid,
+                end: tokens as u64 + draw.below(200_000),
+            };
+            let hold = Duration::from_micros(draw.below(1_500_001));
+            let expected = observed.fits(chunks, tokens, hold);
+            for row in &rows {
+                assert_eq!(
+                    prompt_fits(Some(row), &observed, left, hold),
+                    expected,
+                    "{row:?} {left:?} {hold:?}"
+                );
+            }
+            if expected {
+                fit += 1;
+            } else {
+                unfit += 1;
+            }
+        }
+        assert!(fit > 1_000 && unfit > 1_000, "{fit} fit, {unfit} did not");
+    }
+
+    /// **A stated row decides where it is present** (S6-1d), whatever the observed cost says: a prompt the slice's
+    /// chunks say fits is refused when the stated row prices it past the hold, one they say does not fit is taken when
+    /// the row prices it within, and the row's own figure is the bound to the nanosecond (at it: taken; under it:
+    /// refused). A zero hold or a written prompt admits nothing.
+    ///
+    /// **Mutation (run).** Ignore the stated row (`match None`): the first two cases fail.
+    #[test]
+    fn a_stated_row_decides_the_hold_where_present() {
+        let flat = PassCost {
+            base_per_k: 0.0,
+            row: 0.0,
+            row_per_k: 0.0,
+        };
+        // a chunk of `w` rows at `k` thousand positions costs 10 ms · (1 + 0.01 w + 0.0001 w k)
+        let row = PassCostRow {
+            prompt: Some(PassCost {
+                base_per_k: 0.0,
+                row: 0.01,
+                row_per_k: 0.0001,
+            }),
+            step: Some(flat),
+            verify: Some(flat),
+            call: Some(10.0),
+        };
+        let left = PromptLeft {
+            chunks: 2,
+            tokens: 512,
+            grid: 256,
+            end: 2_256,
+        };
+        // 10 · (1 + 2.56 + 0.0256 · 2) + 10 · (1 + 2.56 + 0.0256 · 2.256) = 36.112 + 36.17536 ms
+        let stated = stated_prompt_cost(&row, left).expect("priced");
+        let expected = 10.0 * (1.0 + 2.56 + 0.0256 * 2.0) + 10.0 * (1.0 + 2.56 + 0.0256 * 2.256);
+        assert!(
+            (stated.as_secs_f64() * 1000.0 - expected).abs() < 1e-6,
+            "{stated:?}"
+        );
+        // the slice saw a 256-token chunk in 1 ms: by it the prompt fits 50 ms, by the row it does not
+        let mut fast = ObservedCost::default();
+        fast.observe(256, Duration::from_millis(1));
+        let hold = Duration::from_millis(50);
+        assert!(prompt_fits(None, &fast, left, hold));
+        assert!(!prompt_fits(Some(&row), &fast, left, hold));
+        // the slice saw a 256-token chunk in 1 s: by it the prompt does not fit 200 ms, by the row it does
+        let mut slow = ObservedCost::default();
+        slow.observe(256, Duration::from_secs(1));
+        let hold = Duration::from_millis(200);
+        assert!(!prompt_fits(None, &slow, left, hold));
+        assert!(prompt_fits(Some(&row), &slow, left, hold));
+        // the row's figure is the bound
+        assert!(prompt_fits(Some(&row), &slow, left, stated));
+        assert!(!prompt_fits(
+            Some(&row),
+            &slow,
+            left,
+            stated - Duration::from_nanos(1)
+        ));
+        assert!(!prompt_fits(Some(&row), &slow, left, Duration::ZERO));
+        let written = PromptLeft {
+            chunks: 0,
+            tokens: 0,
+            ..left
+        };
+        assert!(!prompt_fits(Some(&row), &slow, written, hold));
+    }
+
+    /// **A slice is spent once its hold has passed, and prices the next prompt against what is left** (S6-0's second
+    /// move): at the start nothing is spent and the whole hold is left; at the hold it is spent and nothing is left; a
+    /// clock behind the start reads as the start.
+    ///
+    /// **Mutation (run).** Spend a slice only past its hold (`>`): the slice at exactly its hold still runs and this fails.
+    #[test]
+    fn a_slice_is_spent_at_its_hold_and_prices_what_is_left() {
+        let started = Instant::now();
+        let slice = Slice::open(HOLD, started);
+        assert!(!slice.spent(started));
+        assert_eq!(slice.left(started), HOLD);
+        assert!(slice.spent(started + HOLD));
+        assert_eq!(slice.left(started + HOLD), Duration::ZERO);
+        assert_eq!(slice.left(started + HOLD / 4), HOLD - HOLD / 4);
+        let earlier = started
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or(started);
+        assert_eq!(
+            slice.left(earlier),
+            HOLD,
+            "a clock behind the start reads as the start"
+        );
+    }
+
+    /// **A packed call takes the head's grid and widths that fit, and a mixed call the tokens that fit its room** (S6-0's
+    /// third move): a 256-row pass of a 256-token chunk then a 100 (128 wide) and a 64 (64 wide) under call rows of 512;
+    /// a chunk of another grid is passed over; the call stops at its bound; a mixed call's head past its room takes none.
+    ///
+    /// **Mutation (run).** Let a chunk of another grid ride: the 300-grid seat is taken and this fails.
+    #[test]
+    fn a_packed_call_rides_its_heads_grid_and_widths() {
+        let chunk = |tokens, grid| Some(ChunkReady { tokens, grid });
+        assert_eq!(packed_width(100, 256), 128);
+        assert_eq!(packed_width(400, 256), 256);
+        assert_eq!(packed_width(3, 256), 16);
+        let ready = [
+            chunk(256, 256),
+            chunk(100, 256),
+            None,
+            chunk(50, 300),
+            chunk(64, 256),
+        ];
+        assert_eq!(pack_prompts(ready, 512, 64), vec![0, 1, 4]);
+        assert_eq!(pack_prompts(ready, 512, 2), vec![0, 1], "the call's bound");
+        assert_eq!(pack_prompts([None, None], 512, 64), Vec::<usize>::new());
+        assert_eq!(pack_mixed(ready, 400, 64), Some(vec![0, 1]));
+        assert_eq!(
+            pack_mixed([chunk(600, 256)], 400, 64),
+            Some(vec![]),
+            "a head past its room"
+        );
+        assert_eq!(pack_mixed([None], 400, 64), None);
+    }
+
+    /// **The step round's rules** (S6-0's fourth move): an offer refused for seats all offered again stands until its
+    /// retry; one a refused seat left does not; the chain rides only where every part says yes; a lone step reads its
+    /// pick only where it was asked.
+    ///
+    /// **Mutation (run).** Let an offer stand once its retry has come: the second assertion fails.
+    #[test]
+    fn the_step_rounds_rules() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(10);
+        assert!(offer_stands(now, later, &[1, 2], &[1, 2, 3]));
+        assert!(!offer_stands(later, later, &[1, 2], &[1, 2, 3]));
+        assert!(!offer_stands(now, later, &[1, 4], &[1, 2, 3]));
+        let yes = ChainAsk {
+            chained: true,
+            reads_picks: true,
+            rewinds_or_plain: true,
+            chain_offered: true,
+            greedy_offered: true,
+            async_steps: false,
+            bound: true,
+            all_argmax: true,
+        };
+        assert!(chain_rides(yes));
+        assert!(!chain_rides(ChainAsk {
+            async_steps: true,
+            ..yes
+        }));
+        assert!(!chain_rides(ChainAsk {
+            all_argmax: false,
+            ..yes
+        }));
+        assert!(reads_picks(2, false) && reads_picks(1, true) && !reads_picks(1, false));
+    }
+
+    /// **The lanes and the cut over run lengths** (S6-0's fifth move): a prefix holds no more drafted runs than lanes; calls
+    /// cut in run order never split a run.
+    ///
+    /// **Mutation (run).** Cut a call already at `widest` (`>=` for `>`): the 64-row call splits and this fails.
+    #[test]
+    fn the_lanes_and_the_calls_over_run_lengths() {
+        let runs = [1, 3, 1, 4, 2, 1];
+        assert_eq!(multi_token_runs(runs), 3);
+        assert_eq!(lane_prefix(runs, 3), 6);
+        assert_eq!(lane_prefix(runs, 2), 4);
+        assert_eq!(lane_prefix(runs, 0), 1);
+        assert_eq!(verify_calls([1; 64], 64), vec![0..64]);
+        assert_eq!(verify_calls([4, 4, 60, 2], 64), vec![0..2, 2..4]);
+        assert_eq!(
+            verify_calls(std::iter::empty(), 64),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+    }
+
+    /// A small deterministic generator for the random ready sets below (no dependency).
+    struct Draw(u64);
+
+    impl Draw {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound.max(1)
+        }
+    }
+
+    /// One random round boundary: up to 12 prompts (some with no chunk to name, grids of 128 or 256 and one odd 300,
+    /// chunks of 1 to the grid), up to 70 steps (some drafting), some of both held, and a row that mixes or not.
+    struct World {
+        steps: Vec<StepReady<u32>>,
+        prompts: Vec<PromptReady<u32>>,
+        held: Vec<u32>,
+        rules: BackendRules,
+    }
+
+    fn world(draw: &mut Draw) -> World {
+        let grids = [128, 256, 256, 300];
+        let prompts = (0..draw.below(13))
+            .map(|seat| {
+                let grid = grids[draw.below(4) as usize];
+                let chunk = (draw.below(8) != 0).then(|| ChunkReady {
+                    tokens: 1 + draw.below(grid as u64) as usize,
+                    grid,
+                });
+                PromptReady {
+                    seat: seat as u32,
+                    chunk,
+                }
+            })
+            .collect::<Vec<_>>();
+        let drafting = draw.below(5) == 0;
+        let steps = (0..draw.below(71))
+            .map(|seat| StepReady {
+                seat: 100 + seat as u32,
+                token: draw.below(1000) as u32,
+                position: draw.below(10_000),
+                drafts: drafting && draw.below(3) == 0,
+            })
+            .collect::<Vec<_>>();
+        let held = prompts
+            .iter()
+            .map(|prompt| prompt.seat)
+            .chain(steps.iter().map(|step| step.seat))
+            .filter(|_| draw.below(6) == 0)
+            .collect();
+        let mixed = (draw.below(4) != 0).then(|| MixedRounds {
+            pass_rows: [256, 512, 1024][draw.below(3) as usize],
+        });
+        let rules = BackendRules {
+            prefill_call_rows: [0, 256, 512, 1024][draw.below(4) as usize],
+            mixed,
+            ..BackendRules::UNBATCHED
+        };
+        World {
+            steps,
+            prompts,
+            held,
+            rules,
+        }
+    }
+
+    impl World {
+        fn ready(&self) -> Ready<'_, u32> {
+            Ready {
+                steps: &self.steps,
+                prompts: &self.prompts,
+                held: &self.held,
+            }
+        }
+    }
+
+    /// **The serving driver's composition before S6-1b, transcribed** (`packed_call` and `mixed_turn`/`mixed_call` at
+    /// 11eb000bb): its order left out the seats the card's room held (`prefill_order` filtered `room_wait`), and the mixed
+    /// round's steps were the ready seats (which leave out a held seat); then the same packers and the same checks, in
+    /// the same order. Answers the seats of the word, or the decline.
+    fn old_packed(world: &World, most: usize) -> Vec<u32> {
+        let order: Vec<&PromptReady<u32>> = world
+            .prompts
+            .iter()
+            .filter(|prompt| !world.held.contains(&prompt.seat))
+            .collect();
+        pack_prompts(
+            order.iter().map(|prompt| prompt.chunk),
+            world.rules.prefill_call_rows,
+            most,
+        )
+        .iter()
+        .map(|at| order[*at].seat)
+        .collect()
+    }
+
+    /// A mixed word's seats: its chunks', then its steps'.
+    type MixedSeats = (Vec<u32>, Vec<u32>);
+
+    fn old_mixed(world: &World, most_chunks: usize) -> Result<Option<MixedSeats>, Declined> {
+        let Some(mixed) = world.rules.mixed else {
+            return Ok(None);
+        };
+        let steps: Vec<&StepReady<u32>> = world
+            .steps
+            .iter()
+            .filter(|step| !world.held.contains(&step.seat))
+            .collect();
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        if steps.iter().any(|step| step.drafts) {
+            return Err(Declined::Drafts);
+        }
+        let most = most_chunks.saturating_sub(steps.len());
+        if most == 0 {
+            return Err(Declined::Rows);
+        }
+        let room = mixed.pass_rows.saturating_sub(steps.len());
+        let order: Vec<&PromptReady<u32>> = world
+            .prompts
+            .iter()
+            .filter(|prompt| !world.held.contains(&prompt.seat))
+            .collect();
+        let Some(taken) = pack_mixed(
+            order.iter().map(|prompt| prompt.chunk),
+            room,
+            most.min(most_chunks),
+        ) else {
+            return Ok(None);
+        };
+        if taken.is_empty() {
+            return Err(Declined::Narrow);
+        }
+        Ok(Some((
+            taken.iter().map(|at| order[*at].seat).collect(),
+            steps.iter().map(|step| step.seat).collect(),
+        )))
+    }
+
+    /// **The planner's words are the old inline composition's** (S6-1b's proof beside the driver's pinned digests): over
+    /// 20,000 random ready sets, the packed road takes the same seats in the same order, and the mixed road the same
+    /// chunks and steps, or the same decline; a word's chunks name their seats' places in `prompts`.
+    ///
+    /// **Mutation (run).** Let a held seat ride (drop the `held` filter in `Ready::chunks`): the words differ and this fails.
+    #[test]
+    fn planner_words_equal_the_old_inline_composition() {
+        let mut draw = Draw(0x9e37_79b9_7f4a_7c15);
+        let (mut packed, mut mixed, mut declined) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let world = world(&mut draw);
+            let ready = world.ready();
+            let most = [64, 64, 3][draw.below(3) as usize];
+            let word = plan_prompt_call(&ready, &world.rules, Road::Packed, most);
+            let seats: Vec<u32> = match word {
+                Ok(Some(Word::Prompts { ref chunks })) => {
+                    packed += 1;
+                    for chunk in chunks {
+                        assert_eq!(world.prompts[chunk.at].seat, chunk.seat);
+                    }
+                    chunks.iter().map(|chunk| chunk.seat).collect()
+                }
+                Ok(None) => Vec::new(),
+                other => panic!("the packed road answered {other:?}"),
+            };
+            assert_eq!(seats, old_packed(&world, most));
+            let word = plan_prompt_call(&ready, &world.rules, Road::Mixed, most);
+            let answer = match word {
+                Ok(Some(Word::Mixed { chunks, steps })) => {
+                    mixed += 1;
+                    Ok(Some((
+                        chunks.iter().map(|chunk| chunk.seat).collect(),
+                        steps.iter().map(|step| step.seat).collect(),
+                    )))
+                }
+                Ok(None) => Ok(None),
+                Err(reason) => {
+                    declined += 1;
+                    Err(reason)
+                }
+                Ok(Some(other)) => panic!("the mixed road answered {other:?}"),
+            };
+            assert_eq!(answer, old_mixed(&world, most));
+        }
+        assert!(
+            packed > 1_000 && mixed > 1_000 && declined > 1_000,
+            "{packed} {mixed} {declined}"
+        );
+    }
+
+    /// **The planner never cuts a chunk off its grid** (the design note's first bits rule): a word names whole chunks of
+    /// `prompts` (each a place holding a chunk, at most once), every one on the head's grid; a packed call's widths fit
+    /// its limit and a mixed call's tokens and steps fit its pass.
+    ///
+    /// **Mutation (run).** Let a chunk of another grid ride in `pack_prompts`: a call holds two grids and this fails.
+    #[test]
+    fn the_planner_never_cuts_a_chunk_off_its_grid() {
+        let mut draw = Draw(0x2545_f491_4f6c_dd1d);
+        for _ in 0..20_000 {
+            let world = world(&mut draw);
+            let ready = world.ready();
+            for road in [Road::Packed, Road::Mixed] {
+                let (chunks, steps) = match plan_prompt_call(&ready, &world.rules, road, 64) {
+                    Ok(Some(Word::Prompts { chunks })) => (chunks, 0),
+                    Ok(Some(Word::Mixed { chunks, steps })) => (chunks, steps.len()),
+                    _ => continue,
+                };
+                let whole: Vec<ChunkReady> = chunks
+                    .iter()
+                    .map(|chunk| world.prompts[chunk.at].chunk.expect("a named chunk"))
+                    .collect();
+                let mut places: Vec<usize> = chunks.iter().map(|chunk| chunk.at).collect();
+                places.dedup();
+                assert_eq!(places.len(), chunks.len(), "a chunk taken twice");
+                let head = whole[0].grid;
+                assert!(
+                    whole.iter().all(|chunk| chunk.grid == head),
+                    "a call off its head's grid"
+                );
+                if road == Road::Packed {
+                    let limit = head.max(world.rules.prefill_call_rows);
+                    let widths: usize = whole
+                        .iter()
+                        .map(|chunk| packed_width(chunk.tokens, head))
+                        .sum();
+                    assert!(chunks.len() == 1 || widths <= limit);
+                } else {
+                    let pass = world.rules.mixed.expect("a mixed row").pass_rows;
+                    let tokens: usize = whole.iter().map(|chunk| chunk.tokens).sum();
+                    assert!(tokens + steps <= pass, "{tokens} + {steps} past {pass}");
+                }
+            }
+        }
+    }
+
+    /// **The planner never mixes where the rules refuse** (the design note's second bits rule): a row that declares no
+    /// mixed rounds answers no mixed word whatever is ready, and a drafting seat keeps the round off the mixed road.
+    ///
+    /// **Mutation (run).** Mix whatever the row says (drop the `rules.mixed` test): a word comes back and this fails.
+    #[test]
+    fn the_planner_never_mixes_where_the_rules_refuse() {
+        let mut draw = Draw(0x1234_5678_9abc_def1);
+        for _ in 0..5_000 {
+            let mut world = world(&mut draw);
+            world.rules.mixed = None;
+            assert_eq!(
+                plan_prompt_call(&world.ready(), &world.rules, Road::Mixed, 64),
+                Ok(None)
+            );
+        }
+        let prompts = [PromptReady {
+            seat: 0,
+            chunk: Some(ChunkReady {
+                tokens: 64,
+                grid: 256,
+            }),
+        }];
+        let mut steps = [StepReady {
+            seat: 1,
+            token: 7,
+            position: 9,
+            drafts: true,
+        }];
+        let rules = BackendRules {
+            mixed: Some(MixedRounds { pass_rows: 512 }),
+            ..BackendRules::UNBATCHED
+        };
+        let ready = Ready {
+            steps: &steps,
+            prompts: &prompts,
+            held: &[],
+        };
+        assert_eq!(
+            plan_prompt_call(&ready, &rules, Road::Mixed, 64),
+            Err(Declined::Drafts)
+        );
+        steps[0].drafts = false;
+        let ready = Ready {
+            steps: &steps,
+            prompts: &prompts,
+            held: &[1],
+        };
+        assert_eq!(
+            plan_prompt_call(&ready, &rules, Road::Mixed, 64),
+            Ok(None),
+            "a held step is no rider"
+        );
+    }
+
+    /// **The decode-row mark is on the one-token deciding step rows of a mixed word, and nowhere else** (ABI 65): a
+    /// mixed word marks every step it carries, each a single token at its seat's position; its chunks, a prompt's
+    /// one-token last chunk among them, cross unmarked (they are no [`RidingRow`]); a packed word carries no step.
+    ///
+    /// **Mutation (run).** Mark no riding step (`decode_row: false`): the first assertion fails.
+    #[test]
+    fn the_decode_row_mark_is_only_on_a_mixed_words_step_rows() {
+        let prompts = [
+            PromptReady {
+                seat: 0,
+                chunk: Some(ChunkReady {
+                    tokens: 1,
+                    grid: 256,
+                }),
+            },
+            PromptReady {
+                seat: 2,
+                chunk: Some(ChunkReady {
+                    tokens: 100,
+                    grid: 256,
+                }),
+            },
+        ];
+        let steps = [
+            StepReady {
+                seat: 1,
+                token: 7,
+                position: 9,
+                drafts: false,
+            },
+            StepReady {
+                seat: 3,
+                token: 8,
+                position: 40,
+                drafts: false,
+            },
+        ];
+        let rules = BackendRules {
+            prefill_call_rows: 512,
+            mixed: Some(MixedRounds { pass_rows: 512 }),
+            ..BackendRules::UNBATCHED
+        };
+        let ready = Ready {
+            steps: &steps,
+            prompts: &prompts,
+            held: &[],
+        };
+        let Ok(Some(Word::Mixed {
+            chunks,
+            steps: rows,
+        })) = plan_prompt_call(&ready, &rules, Road::Mixed, 64)
+        else {
+            panic!("a mixed word");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                RidingRow {
+                    seat: 1,
+                    token: 7,
+                    position: 9,
+                    decode_row: true
+                },
+                RidingRow {
+                    seat: 3,
+                    token: 8,
+                    position: 40,
+                    decode_row: true
+                },
+            ]
+        );
+        assert_eq!(
+            chunks,
+            vec![Chunk { seat: 0, at: 0 }, Chunk { seat: 2, at: 1 }],
+            "the prompt's one-token last chunk rides as a chunk, unmarked"
+        );
+        assert!(matches!(
+            plan_prompt_call(&ready, &rules, Road::Packed, 64),
+            Ok(Some(Word::Prompts { .. }))
+        ));
+    }
+
+    /// **The decode round's batch is the old offer's** (row 9): fewer than two steps is no batch; a refused offer still
+    /// standing holds the batch back, one a refused seat left does not; a held seat is in no batch.
+    ///
+    /// **Mutation (run).** Drop the offer's test: the standing offer batches and the second assertion fails.
+    #[test]
+    fn the_decode_rounds_batch_is_the_old_offer() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(5);
+        let step = |seat| StepReady {
+            seat,
+            token: 1,
+            position: 2,
+            drafts: false,
+        };
+        let steps = [step(1), step(2), step(3)];
+        let ready = Ready {
+            steps: &steps,
+            prompts: &[],
+            held: &[],
+        };
+        assert_eq!(
+            plan_steps(&ready, None, now),
+            Some(Word::Steps {
+                seats: vec![1, 2, 3]
+            })
+        );
+        let refused = |seats| {
+            Some(RefusedOffer {
+                retry_at: later,
+                seats,
+            })
+        };
+        assert_eq!(plan_steps(&ready, refused(&[1, 2]), now), None);
+        assert!(plan_steps(&ready, refused(&[1, 4]), now).is_some());
+        assert!(plan_steps(&ready, refused(&[1, 2]), later).is_some());
+        let one = Ready {
+            steps: &steps[..1],
+            prompts: &[],
+            held: &[],
+        };
+        assert_eq!(plan_steps(&one, None, now), None);
+        let held = Ready {
+            steps: &steps,
+            prompts: &[],
+            held: &[2],
+        };
+        assert_eq!(
+            plan_steps(&held, None, now),
+            Some(Word::Steps { seats: vec![1, 3] })
+        );
+    }
+
+    /// The adapter executor's verify composition before S6-1c, transcribed as the oracle: the runs cut in order into
+    /// calls of at most `most_rows` rows (a run never across two), refused wide past the calls a round makes or the runs
+    /// a commit carries, then handed back where more runs of several tokens than the lanes ask.
+    fn old_verify_cut(
+        lengths: &[usize],
+        bounds: VerifyBounds,
+    ) -> Result<Vec<std::ops::Range<usize>>, VerifyDeclined> {
+        let mut calls = Vec::new();
+        let (mut start, mut rows) = (0, 0);
+        for (index, length) in lengths.iter().enumerate() {
+            if rows > 0 && rows + length > bounds.most_rows {
+                calls.push(start..index);
+                start = index;
+                rows = 0;
+            }
+            rows += length;
+        }
+        if start < lengths.len() {
+            calls.push(start..lengths.len());
+        }
+        if calls.len() > bounds.most_calls || lengths.len() > bounds.most_runs {
+            return Err(VerifyDeclined::Wide {
+                rows: lengths.iter().sum(),
+                calls: calls.len(),
+            });
+        }
+        if let Some(lanes) = bounds.lanes
+            && lengths.iter().filter(|length| **length > 1).count() > lanes
+        {
+            return Err(VerifyDeclined::Lanes { lanes });
+        }
+        Ok(calls)
+    }
+
+    /// One random verify round: up to 80 runs of 1 to 17 rows (a few of 70, past a call), calls of 64 or 32 rows, one
+    /// to three calls a round, a commit's 63 or 64 runs, and lanes of none, zero or up to 20.
+    fn verify_round(draw: &mut Draw) -> (Vec<DraftedRun<u32>>, VerifyBounds) {
+        let runs = (0..draw.below(81))
+            .map(|seat| DraftedRun {
+                seat: seat as u32 * 7 + 1,
+                rows: match draw.below(40) {
+                    0 => 70,
+                    1..=15 => 1,
+                    _ => 1 + draw.below(17) as usize,
+                },
+            })
+            .collect();
+        let bounds = VerifyBounds {
+            most_rows: [64, 32][draw.below(2) as usize],
+            most_calls: 1 + draw.below(3) as usize,
+            most_runs: 63 + draw.below(2) as usize,
+            lanes: match draw.below(4) {
+                0 => None,
+                1 => Some(0),
+                _ => Some(draw.below(21) as usize),
+            },
+        };
+        (runs, bounds)
+    }
+
+    /// **The verify word is the old composition** (S6-1c): over 20,000 random rounds, [`plan_verify`] answers the old
+    /// adapter executor's calls run for run (each run its seat, its place and its rows), or the same refusal.
+    ///
+    /// **Mutation (run).** Check the lanes before the wide refusal in `plan_verify`: a round both too wide and past its
+    /// lanes answers `Lanes` and this fails.
+    #[test]
+    fn the_verify_word_is_the_old_composition() {
+        let mut draw = Draw(0x5eed_1c0d_e5ca_1e01);
+        let mut composed = 0;
+        for _ in 0..20_000 {
+            let (runs, bounds) = verify_round(&mut draw);
+            let lengths: Vec<usize> = runs.iter().map(|run| run.rows).collect();
+            let old = old_verify_cut(&lengths, bounds);
+            match plan_verify(&runs, bounds) {
+                Ok(Word::Verify { calls }) => {
+                    composed += 1;
+                    let ranges =
+                        old.expect("the old composition refused a round the planner composed");
+                    assert_eq!(calls.len(), ranges.len());
+                    for (call, range) in calls.iter().zip(&ranges) {
+                        let want: Vec<VerifyCallRun<u32>> = range
+                            .clone()
+                            .map(|at| VerifyCallRun {
+                                seat: runs[at].seat,
+                                at,
+                                rows: runs[at].rows,
+                            })
+                            .collect();
+                        assert_eq!(*call, want);
+                    }
+                }
+                Ok(other) => panic!("a verify round answered {other:?}"),
+                Err(declined) => assert_eq!(old, Err(declined)),
+            }
+        }
+        assert!(
+            composed > 1_000,
+            "the rounds composed only {composed} words"
+        );
+    }
+
+    /// **A verify call never passes its rows** (S6-1c): every call of a composed round holds at most `most_rows` rows,
+    /// or one run alone wider than a call (never cut); every run is in exactly one call, in order.
+    ///
+    /// **Mutation (run).** Cut a call only past `most_rows + 1` rows in `verify_calls`: a call of 65 rows is composed
+    /// and this fails.
+    #[test]
+    fn a_verify_call_never_passes_its_rows() {
+        let mut draw = Draw(0x00c0_ffee_0bad_f00d);
+        for _ in 0..20_000 {
+            let (runs, mut bounds) = verify_round(&mut draw);
+            bounds.most_calls = usize::MAX;
+            bounds.most_runs = usize::MAX;
+            bounds.lanes = None;
+            let Ok(Word::Verify { calls }) = plan_verify(&runs, bounds) else {
+                panic!("an unbounded round was refused");
+            };
+            let mut next = 0;
+            for call in &calls {
+                assert!(!call.is_empty(), "an empty call");
+                let rows: usize = call.iter().map(|run| run.rows).sum();
+                assert!(
+                    rows <= bounds.most_rows || call.len() == 1,
+                    "a call of {rows} rows over {} runs passes {}",
+                    call.len(),
+                    bounds.most_rows
+                );
+                for run in call {
+                    assert_eq!(run.at, next, "a run out of order or taken twice");
+                    next += 1;
+                }
+            }
+            assert_eq!(next, runs.len(), "a run left out of every call");
+        }
+        let full = [
+            DraftedRun {
+                seat: 1_u32,
+                rows: 64,
+            },
+            DraftedRun { seat: 2, rows: 1 },
+        ];
+        let bounds = VerifyBounds {
+            most_rows: 64,
+            most_calls: 2,
+            most_runs: 64,
+            lanes: None,
+        };
+        let Ok(Word::Verify { calls }) = plan_verify(&full, bounds) else {
+            panic!("two calls were refused");
+        };
+        assert_eq!(calls.len(), 2, "64 rows and one more are two calls");
+    }
+
+    /// The executor's `gate_round` and `round_gate` before S6-1c, transcribed as the oracle: the speculating seats
+    /// compete for the lanes ([`lane_holders`]), and the gate prices a seat holding none at zero.
+    fn old_lanes_and_gate(
+        ready: &[DraftReady<u32>],
+        lanes: Option<usize>,
+    ) -> (Option<Vec<u32>>, Vec<f64>, Vec<f64>) {
+        let holders = lanes.filter(|lanes| *lanes > 0).and_then(|lanes| {
+            let candidates: Vec<u32> = ready
+                .iter()
+                .filter(|seat| seat.speculates)
+                .map(|seat| seat.seat)
+                .collect();
+            let rate_of = |slot: u32| {
+                ready
+                    .iter()
+                    .find(|seat| seat.seat == slot)
+                    .map_or(0.0, |seat| seat.rate)
+            };
+            let trials_of = |slot: u32| {
+                ready
+                    .iter()
+                    .find(|seat| seat.seat == slot)
+                    .map_or(0.0, |seat| seat.trials)
+            };
+            let rates: Vec<f64> = candidates.iter().map(|slot| rate_of(*slot)).collect();
+            let trials: Vec<f64> = candidates.iter().map(|slot| trials_of(*slot)).collect();
+            super::lane_holders(&candidates, &rates, &trials, lanes)
+        });
+        let holds = |slot: u32| {
+            holders
+                .as_ref()
+                .is_none_or(|holders| holders.contains(&slot))
+        };
+        let rates = ready
+            .iter()
+            .map(|seat| if holds(seat.seat) { seat.rate } else { 0.0 })
+            .collect();
+        let yields = ready.iter().map(|seat| seat.proposes).collect();
+        (holders, rates, yields)
+    }
+
+    /// **A lane-held seat's runs are as before** (S6-1c): over 20,000 random rounds the lane holders
+    /// ([`plan_verify_lanes`]) and the gate's rates and yields ([`verify_gate_inputs`]) are the old executor's; a seat
+    /// that does not speculate never holds a lane, and one holding none is priced at zero; no lanes, zero lanes or no
+    /// more seats than lanes limit nothing.
+    ///
+    /// **Mutation (run).** Let every seat compete in `plan_verify_lanes` (drop the `speculates` filter): a seat that
+    /// does not speculate takes a lane and this fails.
+    #[test]
+    fn a_lane_held_seats_runs_are_as_before() {
+        let mut draw = Draw(0x1a9e_5ea7_0000_0001);
+        let mut limited = 0;
+        for _ in 0..20_000 {
+            let ready: Vec<DraftReady<u32>> = (0..draw.below(40))
+                .map(|seat| DraftReady {
+                    seat: seat as u32 + 100,
+                    speculates: draw.below(5) > 0,
+                    rate: draw.below(11) as f64 / 10.0,
+                    trials: draw.below(4) as f64,
+                    proposes: draw.below(101) as f64 / 100.0,
+                })
+                .collect();
+            let lanes = match draw.below(4) {
+                0 => None,
+                1 => Some(0),
+                _ => Some(draw.below(24) as usize),
+            };
+            let (old_holders, old_rates, old_yields) = old_lanes_and_gate(&ready, lanes);
+            let holders = plan_verify_lanes(&ready, lanes);
+            assert_eq!(holders, old_holders);
+            let (rates, yields) = verify_gate_inputs(&ready, holders.as_deref());
+            assert_eq!(rates, old_rates);
+            assert_eq!(yields, old_yields);
+            if let Some(holders) = &holders {
+                limited += 1;
+                assert_eq!(Some(holders.len()), lanes);
+                for slot in holders {
+                    let seat = ready
+                        .iter()
+                        .find(|seat| seat.seat == *slot)
+                        .expect("a holder of the round");
+                    assert!(
+                        seat.speculates,
+                        "a seat that does not speculate holds a lane"
+                    );
+                }
+            }
+        }
+        assert!(limited > 1_000, "the lanes limited only {limited} rounds");
+        let two = [
+            DraftReady {
+                seat: 1_u32,
+                speculates: true,
+                rate: 0.9,
+                trials: 1.0,
+                proposes: 1.0,
+            },
+            DraftReady {
+                seat: 2,
+                speculates: true,
+                rate: 0.2,
+                trials: 1.0,
+                proposes: 0.5,
+            },
+        ];
+        assert_eq!(plan_verify_lanes(&two, Some(1)), Some(vec![1]));
+        assert_eq!(plan_verify_lanes(&two, Some(2)), None);
+        assert_eq!(plan_verify_lanes(&two, Some(0)), None);
+        assert_eq!(
+            verify_gate_inputs(&two, Some(&[1])),
+            (vec![0.9, 0.0], vec![1.0, 0.5])
+        );
+    }
+
+    /// The executor's `request_draft_length` before S6-1c (its sweep instrument aside), transcribed as the oracle: the
+    /// table's entry beside `live` requests, cut by the card's cost to the prefix the request's acceptance prices best.
+    fn old_draft_length(
+        table: &[usize],
+        cost: Option<PassCost>,
+        live: usize,
+        context: u64,
+        acceptance: f64,
+    ) -> Option<usize> {
+        let most = table
+            .get(live.max(1) - 1)
+            .copied()
+            .filter(|rows| *rows >= 2)?;
+        Some(match cost {
+            Some(cost) => super::adaptive_verify_rows(most, acceptance, context, cost) - 1,
+            None => most - 1,
+        })
+    }
+
+    /// **Each seat's adaptive width is as before** (S6-1c): over 20,000 random requests (tables of up to eight entries,
+    /// some under two rows, a cost or none, contexts to 160K, acceptance 0 to 1, live 0 to 10) [`verify_width`] less its
+    /// first row is the old draft length; and on the sweep's fitted cost (the executor's
+    /// `the_adaptive_verify_width_follows_the_requests_acceptance_and_length`) a 0.49 request at 32,647 positions
+    /// verifies 4 of 12 rows, a 0.8 one at 8,192 all 12.
+    ///
+    /// **Mutation (run).** Price the width at the generation position instead of the whole context (pass `0` for
+    /// `context` in `verify_width`): the 0.49 request at 32K verifies wider and this fails.
+    #[test]
+    fn each_seats_adaptive_width_is_as_before() {
+        let mut draw = Draw(0x00ad_a971_7e00_0002);
+        for _ in 0..20_000 {
+            let rows: Vec<usize> = (0..draw.below(9))
+                .map(|_| draw.below(17) as usize)
+                .collect();
+            let cost = (draw.below(3) > 0).then(|| PassCost {
+                base_per_k: draw.below(30) as f64 / 10_000.0,
+                row: draw.below(3) as f64 / 100.0,
+                row_per_k: draw.below(10) as f64 / 10_000.0,
+            });
+            let live = draw.below(11) as usize;
+            let context = draw.below(160_001);
+            let acceptance = draw.below(1_001) as f64 / 1_000.0;
+            let table = VerifyTable { rows: &rows, cost };
+            assert_eq!(
+                verify_width(&table, live, context, acceptance).map(|rows| rows - 1),
+                old_draft_length(&rows, cost, live, context, acceptance)
+            );
+        }
+        let pair = PassCost {
+            base_per_k: 0.0013,
+            row: 0.0066,
+            row_per_k: 0.00139,
+        };
+        let table = VerifyTable {
+            rows: &[12; 8],
+            cost: Some(pair),
+        };
+        assert_eq!(verify_width(&table, 1, 32_647, 0.49), Some(4));
+        assert_eq!(verify_width(&table, 1, 8_192, 0.8), Some(12));
+        assert_eq!(
+            verify_width(
+                &VerifyTable {
+                    rows: &[],
+                    cost: Some(pair)
+                },
+                1,
+                0,
+                1.0
+            ),
+            None
+        );
+    }
+}

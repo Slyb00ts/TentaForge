@@ -1,0 +1,8 @@
+# Highest id is MAX - 2: next_id is MAX - 1, the convolution (id 4294967294) is pushed, then the recurrence takes id MAX and its increment overflows.
+phase high
+node 0 TokenInput - U32 1,1 -
+node 1 TokenEmbedding:Q8_0 0 F32 1,1,16 -
+node 4294967293 GatedDeltaNet:Nvfp4,Q8_0,Q8_0,Q8_0 1 F32 1,1,16 Convolution,Recurrent
+expect-validation Ok
+expect-lowering NodeIdOverflow
+expect-emitted-before-refusal 0,1,4294967294

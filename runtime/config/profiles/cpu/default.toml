@@ -1,0 +1,3 @@
+# Documentation-only profile without declared capabilities.
+kind = "cpu"
+capabilities = "none"

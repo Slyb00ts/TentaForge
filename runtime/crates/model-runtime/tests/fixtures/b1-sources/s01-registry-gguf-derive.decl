@@ -1,0 +1,10 @@
+# Healthy GGUF-named source: registry and GgufBlockNames derivation golden.
+format gguf
+artifact primary 2048
+metadata general.architecture llama
+tensor token_embd.weight gguf:F32 8,16 inner 0:0:512
+tensor blk.0.attn_q.weight gguf:Q8_0 32,4 inner 0:512:136
+tensor output.weight gguf:F16 16,8 inner 0:648:256
+mapping derive-gguf
+expect-registry Ok(3)
+expect-mapping Ok(3)

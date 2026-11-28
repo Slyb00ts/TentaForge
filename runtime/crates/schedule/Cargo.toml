@@ -1,0 +1,30 @@
+[package]
+name = "tenta-schedule"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# **Leaf dependencies only: the cache's capacity descriptor, the manifest codec and the core types
+# it is written in.** This crate holds the backend-neutral half of a model engine's schedule —
+# the seat ledger and its folds, the pass geometry, the model plan — moved out of
+# `backends/amd/src/kernels` one slice at a time (TF-P02-077, B1; the move list is
+# `evidence/TF-P02-077/b1-extraction-move-list-20261005.md`). It may come to depend on
+# `tenta-core-types`, `tenta-cache` and `tenta-execution-artifact`, and on no backend: a second
+# backend (the Metal engine) reads the same plan and bookkeeping AMD does, without a copy.
+[dependencies]
+# The capacity descriptor only (`CacheGeometry`, `BlockTable`): `default-features = false` leaves the
+# cache runtime out, as `backends/amd` takes it.
+tenta-cache = { path = "../cache", default-features = false }
+# The resident manifest and metadata codec (ADR-0016): a leaf of `tenta-core-types` and `sha2`.
+tenta-execution-artifact = { path = "../execution-artifact" }
+# The registry's encoding codes a plane's kind is read from (already a dependency of the codec).
+tenta-core-types = { path = "../core-types" }
+
+[dev-dependencies]
+# Control C2 of TF-P02-080 S3: the schema digest constants equal the IR's schema table.
+tenta-ir = { path = "../ir" }
+sha2 = { workspace = true }

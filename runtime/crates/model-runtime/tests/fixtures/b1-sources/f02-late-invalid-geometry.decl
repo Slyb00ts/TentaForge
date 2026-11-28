@@ -1,0 +1,9 @@
+# The third tensor ends past the artifact: refused inside validate_source at declared index 2.
+format gguf
+artifact primary 2048
+tensor a.weight gguf:F32 4 inner 0:0:16
+tensor b.weight gguf:F32 4 inner 0:16:16
+tensor c.weight gguf:F32 128 inner 0:2000:512
+mapping derive-gguf
+expect-registry TensorOutOfArtifact { name: "c.weight" }
+expect-mapping -

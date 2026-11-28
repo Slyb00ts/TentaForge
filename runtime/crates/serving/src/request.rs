@@ -1,0 +1,637 @@
+// =============================================================================
+// File: request.rs
+// Description: The one request type the entry takes, whatever the transport was, and the trace of
+//              chapter 38.1 steps it went through.
+// Example: let request = ServingRequest::generation(credential, "bielik-11b", turns);
+// =============================================================================
+
+//! `ADR-0004` point 1 makes the measured path "one public entry of `tenta-serving` called by the
+//! same code whether the request arrived over HTTP or through `runtime/tools/tenta`". That sentence
+//! is only true if there is one request type. Two — one parsed from a socket and one built by a
+//! CLI — would be two paths that happen to run the same function, and the first divergence between
+//! them would be invisible.
+//!
+//! So [`ServingRequest`] is what the entry takes, and the HTTP reader's whole job is to produce one.
+//! The CLI builds the same value directly. `http_and_cli_share_one_path` compares the traces of
+//! both and the answers of both.
+//!
+//! ## The trace
+//!
+//! [`ServingTrace`] holds `tenta_request_runtime::FlowStep` values and defines no step vocabulary of
+//! its own — chapter 38.1's list already lives in exactly one place, and a second twenty-six-name
+//! enum here would be that list held in agreement by hand. What this crate adds is the two steps
+//! the flow's own recorder refuses to record: the chat template and the tokenizer are marked
+//! `FlowScope::CallerSupplied` there precisely because that crate does not perform them, and this
+//! crate is the caller that does.
+
+use crate::auth::PresentedCredential;
+use crate::config::ConfigKey;
+use crate::error::{ServingRefusal, ServingResult};
+use crate::graph_charges::TransientCharge;
+use crate::ports::PromptTurn;
+use crate::tensor_frame::TensorFrame;
+use std::fmt;
+use tenta_request_runtime::intake::{PromptWindowPolicy, ResponseFormat};
+use tenta_request_runtime::step::FlowStep;
+
+/// Which of chapter 38's flows a request is.
+///
+/// Closed, and a name this build does not know is a refusal. 38.3's iterative non-token flow is
+/// deliberately absent: this card does not implement it, and a variant with no implementation
+/// behind it would be a promise the entry cannot keep. [`Self::TensorGraph`] is ADR-0047's one
+/// graph class: its request carries one canonical tensor frame, and the entry refuses it with
+/// `PortNotInstalled` until a graph port is installed (TF-P02-080 S4c2c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ServiceClass {
+    /// Chapter 38.1: autoregressive generation, with a decode loop.
+    Generation,
+    /// Chapter 38.2: an encoder producing an embedding.
+    Embedding,
+    /// Chapter 38.2: an encoder producing a score for a query and a document.
+    Reranking,
+    /// ADR-0047: one pure tensor-graph run over a canonical `TFTRFRM1` frame.
+    TensorGraph,
+}
+
+impl ServiceClass {
+    pub const ALL: &'static [Self] = &[
+        Self::Generation,
+        Self::Embedding,
+        Self::Reranking,
+        Self::TensorGraph,
+    ];
+    pub const NAMES: &'static [&'static str] =
+        &["generation", "embedding", "reranking", "tensor-graph"];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generation => "generation",
+            Self::Embedding => "embedding",
+            Self::Reranking => "reranking",
+            Self::TensorGraph => "tensor-graph",
+        }
+    }
+
+    /// Parses a name, refusing one this build does not know.
+    ///
+    /// A refusal rather than a default. "Unknown service class" and "generation" are different
+    /// answers, and answering the second to the first is how a typo becomes a bill.
+    pub fn parse(name: &str) -> ServingResult<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|class| class.as_str() == name)
+            .ok_or_else(|| ServingRefusal::UnknownServiceClass {
+                named: name.to_owned(),
+            })
+    }
+
+    /// Whether this class runs the decode loop, and therefore holds a logical state.
+    #[must_use]
+    pub const fn is_autoregressive(self) -> bool {
+        match self {
+            Self::Generation => true,
+            Self::Embedding | Self::Reranking | Self::TensorGraph => false,
+        }
+    }
+}
+
+impl fmt::Display for ServiceClass {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One request, whatever transport it arrived on.
+///
+/// `Clone` stays because the chat-completions intake and existing tests copy text requests. For a
+/// graph request a clone copies the whole owned frame body (up to the 64 MiB + 4096 B transport
+/// bound) and that copy is not funded by any account: no serving path clones a graph request, and
+/// S4d's funding must not add one. `PartialEq` is gone: no caller compares requests.
+#[derive(Clone, Debug)]
+pub struct ServingRequest {
+    credential: PresentedCredential,
+    service: ServiceClass,
+    model: String,
+    turns: Vec<PromptTurn>,
+    inputs: Vec<String>,
+    overrides: Vec<(ConfigKey, u64)>,
+    window_policy: PromptWindowPolicy,
+    stop: Vec<String>,
+    seed: u64,
+    /// The shape this request asked its answer to take, as the client declared it.
+    ///
+    /// Untrusted text and a form name, carried across unparsed. It is compiled into a running
+    /// constraint at step 19's factory, where the admitted model's vocabulary is — a schema that
+    /// nothing satisfies is refused there, before a token exists, rather than here.
+    response_format: ResponseFormat,
+    /// **How many leading dimensions of each pooled vector the answer keeps** (Matryoshka
+    /// truncation, TF-P02-079), or `None` for the whole vector. The kept part is L2-normalized
+    /// again. Meaningful for an embedding request only.
+    dimensions: Option<u32>,
+    /// **The one canonical ADR-0047 tensor frame a graph request owns**, moved in whole and
+    /// admitted by [`TensorFrame::decode`] before the request exists. Empty, and never allocated,
+    /// for every text request. The model name above is the frame's own name, so the two cannot
+    /// disagree.
+    frame: Vec<u8>,
+    /// **The reservation that funds `frame`'s allocation**, when the frame was received into a
+    /// funded body (S4d E4: reserved at `Content-Length` before any body byte was read). Given back
+    /// when the last request holding it is dropped, which is where the body is freed. The run
+    /// grows it rather than reserving beside it. `None` for every text request and for a frame
+    /// a caller built itself. Shared by a clone, which copies the body unfunded (see above).
+    frame_funding: Option<std::sync::Arc<TransientCharge>>,
+    /// **A task route's image request** (S4d step 4): where the uploaded file lies in the funded
+    /// body, and the request's threshold overrides. `None` for every other request; when set,
+    /// `frame` holds the received `multipart/form-data` body, not a tensor frame.
+    detection: Option<DetectionTask>,
+    /// The functions this request declares (`{"type":"function","function":{…}}` each), rendered
+    /// into the prompt by the model's chat template and the reason the answer is searched for
+    /// calls. Empty for every request that declares none.
+    tools: Vec<tenta_templates::TemplateData>,
+    /// Extra values for the chat template (`reasoning_effort`, `enable_thinking`, …).
+    template_variables: Vec<(String, tenta_templates::TemplateData)>,
+    /// The prompt this request was rendered and tokenized into, once it was ([`KeptPrompt`]).
+    kept_prompt: KeptPromptCell,
+}
+
+/// **A generation request's prompt after the chat template and the tokenizer, kept with the request** (the review of
+/// 6c96e1b6e: a request put back to its queue was authenticated, rendered and tokenized again at every ask, every 10 to
+/// 500 ms for a seating waiting on the device's room, and a prompt may be hundreds of thousands of tokens). Only the
+/// part that is a function of the request, of the two preprocessing versions and of the reasoning span it was made
+/// under: the credential, the catalogue, the configuration, the live re-check and the quota are asked again at every
+/// preparation. **The tokens alone, never the decoded images** (the review of 5524a8b44: an image is up to about
+/// 50 MB of patch rows, sixteen a request, and a waiting request's kept prompt is charged to no budget, where its
+/// body was at most the gathered bytes): a request with images decodes them again at every ask, a transient as
+/// before, and its kept tokens already carry each image's pads.
+#[derive(Debug)]
+pub(crate) struct KeptPrompt {
+    /// The template and tokenizer that made it; a preparation under any other makes its own.
+    pub(crate) preprocessing: crate::encode::PreprocessingVersions,
+    /// The reasoning span the entry declared; `reasoning_open` was read under it.
+    pub(crate) reasoning: crate::reasoning::ReasoningSpan,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) reasoning_open: bool,
+    /// The prompt's stable prefix as it was measured then (`None`: not measured, or no generation prompt).
+    pub(crate) stable_prefix_tokens: Option<usize>,
+    /// The wall clock of the encode, when it happened.
+    pub(crate) tokenize_wall: std::time::Duration,
+}
+
+/// Where a request keeps its [`KeptPrompt`]. **A clone keeps none**: a copy may be given other tools or template
+/// values, and it renders its own prompt.
+#[derive(Default)]
+struct KeptPromptCell(std::sync::OnceLock<std::sync::Arc<KeptPrompt>>);
+
+impl Clone for KeptPromptCell {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl fmt::Debug for KeptPromptCell {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(if self.0.get().is_some() {
+            "KeptPrompt(kept)"
+        } else {
+            "KeptPrompt(none)"
+        })
+    }
+}
+
+/// **What `/v1/vision/detect` asks of a profiled graph** (S4d step 4): the uploaded file's span in
+/// the received body and the request's own thresholds, each a decimal in `[0, 1]` that the
+/// profile admits once (processors.md §4.3, §5.5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectionTask {
+    /// The file's first byte in the body.
+    pub start: usize,
+    /// One past its last byte.
+    pub end: usize,
+    /// The score threshold override, if any.
+    pub score_threshold: Option<f64>,
+    /// The IoU threshold override, if any.
+    pub iou_threshold: Option<f64>,
+}
+
+impl ServingRequest {
+    /// A generation request: a conversation, and the model to answer it with.
+    #[must_use]
+    pub fn generation(
+        credential: PresentedCredential,
+        model: &str,
+        turns: Vec<PromptTurn>,
+    ) -> Self {
+        Self {
+            credential,
+            service: ServiceClass::Generation,
+            model: model.to_owned(),
+            turns,
+            inputs: Vec::new(),
+            overrides: Vec::new(),
+            window_policy: PromptWindowPolicy::Full,
+            stop: Vec::new(),
+            seed: 0,
+            response_format: ResponseFormat::Text,
+            dimensions: None,
+            frame: Vec::new(),
+            frame_funding: None,
+            detection: None,
+            tools: Vec::new(),
+            template_variables: Vec::new(),
+            kept_prompt: KeptPromptCell::default(),
+        }
+    }
+
+    /// An encoder request: inputs to embed or to score, and the model to do it with.
+    #[must_use]
+    pub fn encoder(
+        credential: PresentedCredential,
+        service: ServiceClass,
+        model: &str,
+        inputs: Vec<String>,
+    ) -> Self {
+        Self {
+            credential,
+            service,
+            model: model.to_owned(),
+            turns: Vec::new(),
+            inputs,
+            overrides: Vec::new(),
+            window_policy: PromptWindowPolicy::Full,
+            stop: Vec::new(),
+            seed: 0,
+            response_format: ResponseFormat::Text,
+            dimensions: None,
+            frame: Vec::new(),
+            frame_funding: None,
+            detection: None,
+            tools: Vec::new(),
+            template_variables: Vec::new(),
+            kept_prompt: KeptPromptCell::default(),
+        }
+    }
+
+    /// **A tensor-graph request: one canonical `TFTRFRM1` body, moved in** (ADR-0047 §3).
+    ///
+    /// The whole body is admitted by the allocation-free borrowed reader before anything is
+    /// owned; malformed or non-canonical content is the typed [`ServingRefusal::TensorFrame`] and
+    /// allocates nothing. The model is the frame's own name, copied once after admission (at most
+    /// 256 bytes). Structural validity grants no model, port or backend authority: the catalog,
+    /// the owner, the version branch and the loaded ports are checked by the entry.
+    pub fn tensor_graph(credential: PresentedCredential, frame: Vec<u8>) -> ServingResult<Self> {
+        let model = TensorFrame::decode(&frame)
+            .map_err(|_| ServingRefusal::TensorFrame)?
+            .model()
+            .to_owned();
+        Ok(Self {
+            credential,
+            service: ServiceClass::TensorGraph,
+            model,
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            overrides: Vec::new(),
+            window_policy: PromptWindowPolicy::Full,
+            stop: Vec::new(),
+            seed: 0,
+            response_format: ResponseFormat::Text,
+            dimensions: None,
+            frame,
+            frame_funding: None,
+            detection: None,
+            tools: Vec::new(),
+            template_variables: Vec::new(),
+            kept_prompt: KeptPromptCell::default(),
+        })
+    }
+
+    /// **A tensor-graph request over a received, funded body** (S4d E4): as
+    /// [`Self::tensor_graph`], with the reservation that funded the body's allocation moved in
+    /// beside it, so the body and its funding are owned and given back together.
+    ///
+    /// # Errors
+    /// [`ServingRefusal::TensorFrame`] for a malformed body; [`ServingRefusal::GraphRunFault`]
+    /// when the reservation is smaller than the body's allocation (a transport defect, never the
+    /// client's).
+    pub fn received_tensor_graph(
+        credential: PresentedCredential,
+        frame: Vec<u8>,
+        funding: TransientCharge,
+    ) -> ServingResult<Self> {
+        if funding.bytes() < frame.capacity() as u64 {
+            return Err(ServingRefusal::GraphRunFault {
+                subject: "a received body larger than its reservation",
+            });
+        }
+        let mut request = Self::tensor_graph(credential, frame)?;
+        request.frame_funding = Some(std::sync::Arc::new(funding));
+        Ok(request)
+    }
+
+    /// **A detection request over a received, funded `multipart/form-data` body** (S4d step 4):
+    /// the body and the reservation that funded its allocation move in together; `task` names the
+    /// uploaded file's span in it. The entry decodes the file only after admission.
+    ///
+    /// # Errors
+    /// [`ServingRefusal::GraphRunFault`] when the reservation is smaller than the body's
+    /// allocation, or the span is not inside the body (a transport defect, never the client's).
+    pub fn received_detection(
+        credential: PresentedCredential,
+        model: &str,
+        body: Vec<u8>,
+        funding: TransientCharge,
+        task: DetectionTask,
+    ) -> ServingResult<Self> {
+        if funding.bytes() < body.capacity() as u64 {
+            return Err(ServingRefusal::GraphRunFault {
+                subject: "a received body larger than its reservation",
+            });
+        }
+        if task.start > task.end || task.end > body.len() {
+            return Err(ServingRefusal::GraphRunFault {
+                subject: "an image span outside its body",
+            });
+        }
+        Ok(Self {
+            credential,
+            service: ServiceClass::TensorGraph,
+            model: model.to_owned(),
+            turns: Vec::new(),
+            inputs: Vec::new(),
+            overrides: Vec::new(),
+            window_policy: PromptWindowPolicy::Full,
+            stop: Vec::new(),
+            seed: 0,
+            response_format: ResponseFormat::Text,
+            dimensions: None,
+            frame: body,
+            frame_funding: Some(std::sync::Arc::new(funding)),
+            detection: Some(task),
+            tools: Vec::new(),
+            template_variables: Vec::new(),
+            kept_prompt: KeptPromptCell::default(),
+        })
+    }
+
+    /// The uploaded file and the task of a detection request; `None` for every other request.
+    #[must_use]
+    pub fn detection(&self) -> Option<(&[u8], DetectionTask)> {
+        let task = self.detection?;
+        Some((self.frame.get(task.start..task.end)?, task))
+    }
+
+    /// The reservation that funds this request's received frame body, if it has one.
+    #[must_use]
+    pub fn frame_funding(&self) -> Option<&TransientCharge> {
+        self.frame_funding.as_deref()
+    }
+
+    /// The admitted canonical frame of a tensor-graph request, borrowed from the request.
+    ///
+    /// Decoded again on each call, which allocates nothing. A request that carries no frame — a
+    /// text request, or a `TensorGraph` class built through [`Self::encoder`] — refuses with
+    /// [`ServingRefusal::TensorFrame`] rather than offering an empty frame.
+    pub fn tensor_frame(&self) -> ServingResult<TensorFrame<'_>> {
+        TensorFrame::decode(&self.frame).map_err(|_| ServingRefusal::TensorFrame)
+    }
+
+    /// Keeps the first `dimensions` dimensions of every pooled vector, normalized again
+    /// (Matryoshka truncation). The encoder flow refuses a count of zero or one past the vector.
+    #[must_use]
+    pub const fn with_dimensions(mut self, dimensions: u32) -> Self {
+        self.dimensions = Some(dimensions);
+        self
+    }
+
+    /// The Matryoshka truncation this request asked for, if any.
+    #[must_use]
+    pub const fn dimensions(&self) -> Option<u32> {
+        self.dimensions
+    }
+
+    /// Adds a request-level configuration override. It is the strongest level of the model
+    /// hierarchy and still cannot cross a capability or a hard limit.
+    #[must_use]
+    pub fn overriding(mut self, key: ConfigKey, value: u64) -> Self {
+        self.overrides.push((key, value));
+        self
+    }
+
+    #[must_use]
+    pub fn with_stop(mut self, stop: Vec<String>) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_window_policy(mut self, policy: PromptWindowPolicy) -> Self {
+        self.window_policy = policy;
+        self
+    }
+
+    /// The shape this request requires of its answer.
+    #[must_use]
+    pub fn with_response_format(mut self, format: ResponseFormat) -> Self {
+        self.response_format = format;
+        self
+    }
+
+    #[must_use]
+    pub const fn credential(&self) -> &PresentedCredential {
+        &self.credential
+    }
+
+    #[must_use]
+    pub const fn service(&self) -> ServiceClass {
+        self.service
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn turns(&self) -> &[PromptTurn] {
+        &self.turns
+    }
+
+    /// The same request declaring functions to the model.
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<tenta_templates::TemplateData>) -> Self {
+        self.tools = tools;
+        self.kept_prompt = KeptPromptCell::default();
+        self
+    }
+
+    /// The same request setting values the chat template reads.
+    #[must_use]
+    pub fn with_template_variables(
+        mut self,
+        variables: Vec<(String, tenta_templates::TemplateData)>,
+    ) -> Self {
+        self.template_variables = variables;
+        self.kept_prompt = KeptPromptCell::default();
+        self
+    }
+
+    /// The prompt this request was already rendered and tokenized into under `preprocessing`, if it was.
+    pub(crate) fn kept_prompt(
+        &self,
+        preprocessing: &crate::encode::PreprocessingVersions,
+        reasoning: &crate::reasoning::ReasoningSpan,
+    ) -> Option<&KeptPrompt> {
+        self.kept_prompt
+            .0
+            .get()
+            .map(std::sync::Arc::as_ref)
+            .filter(|kept| kept.preprocessing == *preprocessing && kept.reasoning == *reasoning)
+    }
+
+    /// The bytes this request's kept prompt holds: four a token, nothing else.
+    #[cfg(test)]
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept_prompt
+            .0
+            .get()
+            .map_or(0, |kept| kept.tokens.len() * std::mem::size_of::<u32>())
+    }
+
+    /// Keeps the prompt this request was rendered and tokenized into; the first kept stands.
+    pub(crate) fn keep_prompt(&self, kept: KeptPrompt) {
+        let _first_stands = self.kept_prompt.0.set(std::sync::Arc::new(kept));
+    }
+
+    /// The functions this request declares.
+    #[must_use]
+    pub fn tools(&self) -> &[tenta_templates::TemplateData] {
+        &self.tools
+    }
+
+    /// What this request asks of the chat template beyond its conversation.
+    #[must_use]
+    pub fn render_context(&self) -> crate::ports::RenderContext<'_> {
+        crate::ports::RenderContext {
+            tools: &self.tools,
+            variables: &self.template_variables,
+        }
+    }
+
+    #[must_use]
+    pub fn inputs(&self) -> &[String] {
+        &self.inputs
+    }
+
+    #[must_use]
+    pub fn overrides(&self) -> &[(ConfigKey, u64)] {
+        &self.overrides
+    }
+
+    #[must_use]
+    pub const fn window_policy(&self) -> PromptWindowPolicy {
+        self.window_policy
+    }
+
+    #[must_use]
+    pub fn stop(&self) -> &[String] {
+        &self.stop
+    }
+
+    #[must_use]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    #[must_use]
+    pub const fn response_format(&self) -> &ResponseFormat {
+        &self.response_format
+    }
+}
+
+/// The steps of chapter 38.1 one request went through, in the order it went through them.
+///
+/// The vocabulary is `tenta-request-runtime`'s [`FlowStep`]. This crate adds no names of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServingTrace {
+    entered: Vec<FlowStep>,
+}
+
+impl ServingTrace {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a step this crate performed.
+    ///
+    /// Only the two the flow's own recorder refuses — the template and the tokenizer — plus the
+    /// encoder flow's steps, which have no `RequestFlow` behind them at all. Everything else is
+    /// merged from the flow's recorder rather than asserted here, so this crate cannot claim a step
+    /// the flow did not take.
+    pub fn entered(&mut self, step: FlowStep) {
+        self.entered.push(step);
+    }
+
+    /// Merges the flow's own trace, keeping the order the flow entered its steps in.
+    pub fn merge(&mut self, flow: &[FlowStep]) {
+        self.entered.extend_from_slice(flow);
+    }
+
+    /// Every step entered, in order, including repeats from the two loops.
+    #[must_use]
+    pub fn steps(&self) -> &[FlowStep] {
+        &self.entered
+    }
+
+    /// The distinct steps, in the chapter's order.
+    #[must_use]
+    pub fn distinct(&self) -> Vec<FlowStep> {
+        FlowStep::SEQUENCE
+            .iter()
+            .copied()
+            .filter(|step| self.entered.contains(step))
+            .collect()
+    }
+
+    /// Whether one step was entered.
+    #[must_use]
+    pub fn holds(&self, step: FlowStep) -> bool {
+        self.entered.contains(&step)
+    }
+
+    /// The steps of the chapter that were **not** entered.
+    ///
+    /// Present so a report can say what a run did not do without a reader having to subtract two
+    /// lists by eye.
+    #[must_use]
+    pub fn absent(&self) -> Vec<FlowStep> {
+        FlowStep::SEQUENCE
+            .iter()
+            .copied()
+            .filter(|step| !self.entered.contains(step))
+            .collect()
+    }
+
+    /// The one-line rendering both the evidence and the CLI print.
+    #[must_use]
+    pub fn render(&self) -> String {
+        self.distinct()
+            .iter()
+            .map(|step| {
+                format!(
+                    "{}:{}",
+                    step.position().unwrap_or_default(),
+                    step.as_str().replace(' ', "-")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}

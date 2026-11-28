@@ -1,0 +1,458 @@
+// =============================================================================
+// File: synthetic.rs
+// Description: Hand-built vocabularies small enough that the right answer is worked out on paper.
+// Example: cargo test -p tenta-tokenizer synthetic
+// =============================================================================
+
+//! Everything here is checked against an expectation derived by hand, not against a recorded run.
+//! A test whose expectation came out of the implementation proves the implementation has not
+//! changed, which is a different and much weaker claim than the one these make.
+
+use super::{Builder, CONTROL, USER_DEFINED};
+use crate::bpe::{alphabet_to_byte, byte_to_alphabet};
+use crate::decode::DecodeOptions;
+use crate::tokenizer::{AddedTokens, EncodeOptions, PromptText, SpecialTokenParsing};
+use crate::unicode_class::{UnicodeClass, class_of, is_pre_tokenizer_whitespace};
+use std::collections::HashSet;
+
+#[test]
+fn sentence_piece_merges_by_score_and_not_by_length() {
+    // `ab` and `bc` both exist. Greedy-longest-first from the left would take `ab` and leave `c`;
+    // SentencePiece takes the higher-scoring pair, which here is `bc`.
+    let tokenizer_original = Builder::sentence_piece()
+        .text("a", -9.0)
+        .text("b", -9.0)
+        .text("c", -9.0)
+        .text("ab", -5.0)
+        .text("bc", -1.0)
+        .build();
+    let tokenizer = tokenizer_original
+        .tokenizer()
+        .expect("a five-token vocabulary");
+    assert_eq!(
+        tokenizer
+            .encode(b"abc", EncodeOptions::without_framing())
+            .expect("an encode"),
+        vec![0, 4],
+        "a + bc, because bc scores higher than ab"
+    );
+
+    // Flip the two scores and the split flips with them. Nothing else changes, which is what makes
+    // this a test of the score and not of the vocabulary's order.
+    let flipped_original = Builder::sentence_piece()
+        .text("a", -9.0)
+        .text("b", -9.0)
+        .text("c", -9.0)
+        .text("ab", -1.0)
+        .text("bc", -5.0)
+        .build();
+    let flipped = flipped_original
+        .tokenizer()
+        .expect("a five-token vocabulary");
+    assert_eq!(
+        flipped
+            .encode(b"abc", EncodeOptions::without_framing())
+            .expect("an encode"),
+        vec![3, 2],
+        "ab + c, because now ab scores higher"
+    );
+}
+
+#[test]
+fn sentence_piece_falls_back_to_bytes_only_for_what_it_cannot_spell() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("ok", -1.0)
+        .byte_fallback()
+        .build();
+    let tokenizer = tokenizer_original.tokenizer().expect("a vocabulary");
+    let tokens = tokenizer
+        .encode("ok\u{1F600}".as_bytes(), EncodeOptions::without_framing())
+        .expect("an encode");
+    let emoji: Vec<u32> = "\u{1F600}"
+        .bytes()
+        .map(|byte| 1 + u32::from(byte))
+        .collect();
+    let mut expected = vec![0];
+    expected.extend(emoji);
+    assert_eq!(tokens, expected, "the piece it knows, then four raw bytes");
+}
+
+#[test]
+fn the_byte_level_alphabet_is_a_bijection_over_all_256_bytes() {
+    let mut seen = HashSet::new();
+    for byte in 0u16..256 {
+        let byte = byte as u8;
+        let character = byte_to_alphabet(byte);
+        assert!(
+            seen.insert(character),
+            "{character:?} spells two different bytes"
+        );
+        assert_eq!(
+            alphabet_to_byte(character),
+            Some(byte),
+            "{character:?} does not read back as {byte:#04x}"
+        );
+        assert!(
+            !character.is_whitespace() && !character.is_control(),
+            "{character:?} must not be whitespace or a control character"
+        );
+    }
+    assert_eq!(seen.len(), 256);
+    // Characters outside the alphabet stand for no byte at all.
+    for outside in ['\u{0144}', '\u{4E00}', '\u{1F600}', ' ', '\u{0000}'] {
+        assert_eq!(alphabet_to_byte(outside), None, "{outside:?}");
+    }
+}
+
+#[test]
+fn the_qwen_pre_tokenizer_splits_digits_one_at_a_time_and_keeps_letter_runs_whole() {
+    let tokenizer_original = Builder::byte_level().byte_alphabet().build();
+    let tokenizer = tokenizer_original
+        .tokenizer()
+        .expect("a byte-level vocabulary with no merges");
+    // With no merge rules at all, every piece stays one alphabet character, so the token count is
+    // the byte count and the split itself is what the next test measures.
+    let tokens = tokenizer
+        .encode(b"a1", EncodeOptions::without_framing())
+        .expect("an encode");
+    assert_eq!(tokens.len(), 2);
+
+    // One merge rule that would join two digits. The pre-tokenizer splits every digit into its own
+    // piece first, so the rule can never apply — the behaviour both Qwen pre-tokenizers share, and
+    // that a Llama 3 pre-tokenizer would get wrong by merging up to three digits.
+    let with_merge_original = Builder::byte_level()
+        .byte_alphabet()
+        .merge("1", "2")
+        .merge("a", "b")
+        .build();
+    let with_merge = with_merge_original
+        .tokenizer()
+        .expect("a byte-level vocabulary with two merges");
+    let digits = with_merge
+        .encode(b"12", EncodeOptions::without_framing())
+        .expect("an encode");
+    assert_eq!(digits.len(), 2, "digits never merge across the split");
+    let letters = with_merge
+        .encode(b"ab", EncodeOptions::without_framing())
+        .expect("an encode");
+    assert_eq!(
+        letters.len(),
+        2,
+        "and `ab` is one piece, but its merged text has no token so it falls to two"
+    );
+}
+
+#[test]
+fn the_qwen_pre_tokenizer_keeps_a_letter_run_and_its_combining_marks_together() {
+    let tokenizer_original = Builder::byte_level().byte_alphabet().build();
+    let tokenizer = tokenizer_original
+        .tokenizer()
+        .expect("a byte-level vocabulary");
+    // `e` + U+0301 is a letter followed by a mark, and this pre-tokenizer keeps them in one piece;
+    // the earlier Qwen 2 pattern would have cut between them.
+    let text = "e\u{0301}";
+    let tokens = tokenizer
+        .encode(text.as_bytes(), EncodeOptions::without_framing())
+        .expect("an encode");
+    assert_eq!(tokens.len(), text.len(), "one alphabet character per byte");
+    let back = tokenizer
+        .decode(&tokens, DecodeOptions::verbatim())
+        .expect("a decode");
+    assert_eq!(back, text.as_bytes(), "and the bytes survive the trip");
+}
+
+#[test]
+fn markers_are_split_longest_first_so_a_shorter_one_inside_a_longer_one_never_wins() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("x", -1.0)
+        .token(b"<|im|>", CONTROL, 0.0)
+        .token(b"<|im_start|>", CONTROL, 0.0)
+        .byte_fallback()
+        .build();
+    let tokenizer = tokenizer_original
+        .tokenizer()
+        .expect("a vocabulary with two nested markers");
+    assert_eq!(
+        tokenizer
+            .encode(b"<|im_start|>", EncodeOptions::without_framing())
+            .expect("an encode"),
+        vec![2],
+        "the twelve-character marker wins over the six-character one inside it"
+    );
+    assert_eq!(
+        tokenizer
+            .encode(b"<|im|>", EncodeOptions::without_framing())
+            .expect("an encode"),
+        vec![1]
+    );
+}
+
+#[test]
+fn treating_markers_as_text_still_splits_the_ones_the_model_defined_itself() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("\u{2581}", -9.0)
+        .token(b"<|im_end|>", CONTROL, 0.0)
+        .token(b"<tool_call>", USER_DEFINED, 0.0)
+        .byte_fallback()
+        .build();
+    let tokenizer = tokenizer_original
+        .tokenizer()
+        .expect("a vocabulary with one control and one user-defined marker");
+    let as_text = EncodeOptions {
+        special_tokens: SpecialTokenParsing::AsText,
+        added: AddedTokens::None,
+    };
+
+    let control = tokenizer.encode(b"<|im_end|>", as_text).expect("an encode");
+    assert!(
+        control.len() > 1 && !control.contains(&1),
+        "a control marker asked for as text must be spelled out, got {control:?}"
+    );
+
+    let user_defined = tokenizer
+        .encode(b"<tool_call>", as_text)
+        .expect("an encode");
+    assert_eq!(
+        user_defined,
+        vec![2],
+        "a marker the model's own tooling defined is split out whatever the caller asks"
+    );
+}
+
+/// **A control marker spelled in a client's part of a prompt is text; one in the deployment's part
+/// is the marker** (the special-token injection fix). Worked by hand: the vocabulary has `a`, the
+/// control marker `<|im_end|>` (id 2), the user-defined `<tool_call>` (id 3) and byte fallback
+/// (`<0xNN>` at 4 + byte). Markup `a<|im_end|>` then content `<|im_end|>a<tool_call>`.
+///
+/// Mutation caught: parsing gated markers everywhere (`MarkerGate::Everywhere` for a prompt), so
+/// the content's `<|im_end|>` becomes id 2; parsing them nowhere, so the markup's does not;
+/// treating a spelling that only *starts* in markup as markup; not splitting the user-defined
+/// marker out of content.
+#[test]
+fn a_control_marker_is_parsed_only_in_the_deployments_part_of_a_prompt() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("\u{2581}", -9.0)
+        .text("a", -9.0)
+        .token(b"<|im_end|>", CONTROL, 0.0)
+        .token(b"<tool_call>", USER_DEFINED, 0.0)
+        .byte_fallback()
+        .build();
+    let tokenizer = tokenizer_original.tokenizer().expect("a vocabulary");
+    let spelled =
+        |text: &str| -> Vec<u32> { text.bytes().map(|byte| 4 + u32::from(byte)).collect() };
+
+    let mut prompt = PromptText::markup("a<|im_end|>");
+    prompt.push_content("<|im_end|>a<tool_call>");
+    let tokens = tokenizer
+        .encode_prompt(&prompt, AddedTokens::None)
+        .expect("an encode");
+    let mut expected = vec![1, 2];
+    expected.extend(spelled("<|im_end|>"));
+    expected.extend([1, 3]);
+    assert_eq!(tokens, expected);
+
+    // A spelling that straddles the boundary touches a client's byte, so it is text.
+    let mut straddling = PromptText::markup("<|im_");
+    straddling.push_content("end|>");
+    let tokens = tokenizer
+        .encode_prompt(&straddling, AddedTokens::None)
+        .expect("an encode");
+    assert_eq!(tokens, spelled("<|im_end|>"));
+    assert!(!tokens.contains(&2));
+
+    // Whole markup is `AsMarkers`, whole content is `AsText`, id for id.
+    for text in ["a<|im_end|>a", "<|im_end|><tool_call>a<|im_end|>"] {
+        assert_eq!(
+            tokenizer
+                .encode_prompt(&PromptText::markup(text), AddedTokens::None)
+                .expect("an encode"),
+            tokenizer
+                .encode(text.as_bytes(), EncodeOptions::without_framing())
+                .expect("an encode"),
+        );
+        assert_eq!(
+            tokenizer
+                .encode_prompt(&PromptText::content(text), AddedTokens::None)
+                .expect("an encode"),
+            tokenizer
+                .encode(
+                    text.as_bytes(),
+                    EncodeOptions {
+                        special_tokens: SpecialTokenParsing::AsText,
+                        added: AddedTokens::None,
+                    },
+                )
+                .expect("an encode"),
+        );
+    }
+}
+
+/// **The boundary between markup and content is not a token boundary.** A SentencePiece vocabulary
+/// that merges `ab` reads markup `a` then content `b` as the one token `ab`, exactly as the concatenation
+/// — so a conversation with no marker in its content tokenizes as it did before the split.
+///
+/// Mutation caught: encoding each part on its own (the answer becomes `a`, `b`).
+/// **Many parts, many markers: each spelling is judged by its own part.** Three hundred
+/// alternating parts — markup `a<|im_end|>`, content `<|im_end|>a` — and a straddling spelling at
+/// every markup-to-content edge's neighbour: every markup marker is id 2, no content one is, and
+/// the ids are exactly the parts' worked-out ids. This drives the binary search over a long range
+/// list at every position.
+///
+/// Mutation caught: an off-by-one in `MarkerGate::admits` (`<` for `<=` in the search, or `>` for
+/// `>=` in the overlap), which admits the content marker that starts where a markup part ends or
+/// refuses the markup marker that ends where a content part starts.
+#[test]
+fn many_markers_over_many_parts_are_each_judged_by_their_own_part() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("\u{2581}", -9.0)
+        .text("a", -9.0)
+        .token(b"<|im_end|>", CONTROL, 0.0)
+        .byte_fallback()
+        .build();
+    let tokenizer = tokenizer_original.tokenizer().expect("a vocabulary");
+    let spelled: Vec<u32> = "<|im_end|>"
+        .bytes()
+        .map(|byte| 3 + u32::from(byte))
+        .collect();
+    let mut prompt = PromptText::new();
+    let mut expected = Vec::new();
+    for _ in 0..150 {
+        prompt.push_markup("a<|im_end|>");
+        expected.extend([1, 2]);
+        prompt.push_content("<|im_end|>a");
+        expected.extend(&spelled);
+        expected.push(1);
+    }
+    // One spelling split across a markup and a content part, at the end.
+    prompt.push_markup("<|im_");
+    prompt.push_content("end|>");
+    expected.extend(&spelled);
+    assert_eq!(prompt.content_ranges().len(), 151);
+    assert_eq!(
+        tokenizer
+            .encode_prompt(&prompt, AddedTokens::None)
+            .expect("an encode"),
+        expected
+    );
+}
+
+#[test]
+fn a_prompt_is_tokenized_in_one_pass_across_its_parts() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("a", -9.0)
+        .text("b", -9.0)
+        .text("ab", -1.0)
+        .build();
+    let tokenizer = tokenizer_original.tokenizer().expect("a vocabulary");
+    let mut prompt = PromptText::markup("a");
+    prompt.push_content("b");
+    assert_eq!(
+        tokenizer
+            .encode_prompt(&prompt, AddedTokens::None)
+            .expect("an encode"),
+        vec![2]
+    );
+}
+
+#[test]
+fn the_space_prefix_is_added_after_a_marker_and_not_in_the_middle_of_text() {
+    let tokenizer_original = Builder::sentence_piece()
+        .text("\u{2581}", -9.0)
+        .text("a", -9.0)
+        .token(b"<|im_end|>", CONTROL, 0.0)
+        .space_prefix(Some(true))
+        .byte_fallback()
+        .build();
+    let tokenizer = tokenizer_original.tokenizer().expect("a vocabulary");
+    assert_eq!(
+        tokenizer
+            .encode(b"a<|im_end|>a", EncodeOptions::without_framing())
+            .expect("an encode"),
+        vec![0, 1, 2, 0, 1],
+        "a space before the first piece and before the piece after the marker, and nowhere else"
+    );
+}
+
+#[test]
+fn the_unicode_classes_are_the_categories_they_claim_to_be() {
+    for letter in ['a', 'Z', 'ż', 'Ω', 'д', '中', 'ᄀ', '\u{20000}', 'ʰ', 'ﬁ'] {
+        assert_eq!(class_of(letter), Some(UnicodeClass::Letter), "{letter:?}");
+    }
+    for number in ['0', '9', '٣', '½', '\u{2160}', '\u{3007}', '\u{1D7CE}'] {
+        assert_eq!(class_of(number), Some(UnicodeClass::Number), "{number:?}");
+    }
+    for mark in [
+        '\u{0301}',
+        '\u{0327}',
+        '\u{064B}',
+        '\u{093C}',
+        '\u{20D0}',
+        '\u{E0100}',
+    ] {
+        assert_eq!(class_of(mark), Some(UnicodeClass::Mark), "{mark:?}");
+    }
+    for neither in [
+        ' ',
+        '\n',
+        '.',
+        '$',
+        '\u{1F600}',
+        '\u{3000}',
+        '\u{00A0}',
+        '\u{0000}',
+    ] {
+        assert_eq!(class_of(neither), None, "{neither:?}");
+    }
+}
+
+#[test]
+fn pre_tokenizer_whitespace_is_the_unicode_white_space_property_and_nothing_else() {
+    let expected: Vec<char> = "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{0085}\u{00A0}\
+        \u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\
+        \u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}"
+        .chars()
+        .collect();
+    for codepoint in &expected {
+        assert!(
+            is_pre_tokenizer_whitespace(*codepoint),
+            "{:?} is White_Space",
+            *codepoint as u32
+        );
+    }
+    // U+200B ZERO WIDTH SPACE and U+180E MONGOLIAN VOWEL SEPARATOR look like whitespace and are
+    // not; treating them as whitespace would move a split boundary.
+    for not_whitespace in ['\u{200B}', '\u{180E}', '\u{FEFF}', 'a', '\u{0000}'] {
+        assert!(!is_pre_tokenizer_whitespace(not_whitespace));
+    }
+    let counted = (0u32..0x11000)
+        .filter_map(char::from_u32)
+        .filter(|codepoint| is_pre_tokenizer_whitespace(*codepoint))
+        .count();
+    assert_eq!(counted, expected.len(), "no extra codepoint sneaks in");
+}
+
+#[test]
+fn a_byte_level_round_trip_carries_every_byte_a_utf8_text_is_made_of() {
+    let tokenizer_original = Builder::byte_level().byte_alphabet().build();
+    let tokenizer = tokenizer_original
+        .tokenizer()
+        .expect("a byte-level vocabulary");
+    for text in [
+        "Zażółć gęślą jaźń",
+        "Съешь же ещё",
+        "今日はいい天気",
+        "\u{1F600}\u{1F1F5}\u{1F1F1}",
+        "e\u{0301}a\u{0300}\u{0327}",
+        "  \t\n\r\n   ",
+        "1234567890",
+        "It's a test.",
+    ] {
+        let tokens = tokenizer
+            .encode(text.as_bytes(), EncodeOptions::without_framing())
+            .expect("an encode");
+        let back = tokenizer
+            .decode(&tokens, DecodeOptions::verbatim())
+            .expect("a decode");
+        assert_eq!(back, text.as_bytes(), "{text:?} lost a byte");
+    }
+}

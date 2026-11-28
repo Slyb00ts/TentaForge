@@ -1,0 +1,20 @@
+[package]
+name = "tenta-whisper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-audio = { path = "../audio" }
+# The Unicode classes the prompt's pre-split pattern reads (`\p{L}`, `\p{N}`, `\s`): the
+# workspace's one table of them, so no regex or Unicode crate is added (TF-P02-118).
+tenta-tokenizer = { path = "../tokenizer" }
+
+# One dependency, the audio front end whose spectrogram the window loop cuts. Nothing else: the token layout and the decision rules are pure functions of integers and
+# logits rows, defined by `evidence/TF-P02-081/backend-neutral-contract-20261027.md` §3.3. The
+# compression ratio the fallback rule needs is taken as a number, so the zlib choice stays the
+# owner's call (slice 4).

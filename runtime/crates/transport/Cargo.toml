@@ -1,0 +1,24 @@
+[package]
+name = "tenta-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Block checksums, the idempotency key and the HMAC-SHA256 the peer handshake is built on. The
+# workspace has two external crates; this is one of them, and nothing here reaches for a third.
+sha2.workspace = true
+# Identities, epochs and the refusal vocabulary the rest of the tree already agrees about. A
+# transfer carries `TenantId` and `SecurityContextId`; it does not mint its own spelling of them.
+tenta-core-types = { path = "../core-types" }
+# `GOLDEN_GAMMA`, and nothing else. This crate's own `xorshift64*` stays here — it is transport's
+# algorithm and no other crate draws from it — but the zero-seed substitute is `SplitMix64`'s
+# published increment, which used to be declared here and again in `tenta-processors`. The
+# duplicate-constant allowlist said the answer was a shared generator crate; this is the edge to it,
+# and it is an edge to a leaf rather than to the sampling crate the allowlist refused to route it
+# through.
+tenta-rng = { path = "../rng" }

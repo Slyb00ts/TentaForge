@@ -1,0 +1,1161 @@
+{
+  "method": "Independent Python struct packing from ADR-0016 grammar; no Rust producer/codec called. This is a contract golden, not model/GPU evidence.",
+  "adr": "decisions/ADR-0016-amd-resident-model-profiles.md",
+  "adr_note": "The ADR is amended in place as profiles are added, so a hash of it goes stale with each amendment; the body bytes and their SHA-256 below are what the goldens pin.",
+  "profiles": [
+    {
+      "name": "amd-dense-native",
+      "name_len": 16,
+      "version": 1,
+      "body_bytes": 168,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "body_sha256": "33d6105860bd6bd45d7abd495661181ce08e901dd6d6d9261fa7a7c018eb32b0",
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          3,
+          3,
+          256,
+          144,
+          1,
+          1,
+          0,
+          144,
+          0,
+          0
+        ],
+        [
+          4,
+          4,
+          256,
+          210,
+          1,
+          1,
+          0,
+          210,
+          0,
+          0
+        ]
+      ],
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000000000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c650100000001000000000000000200000003000000030000000001000090000000010000000100000000000000900000000000000000040000000400000000010000d2000000010000000100000000000000d2000000000000000000000000"
+    },
+    {
+      "name": "amd-qwen38-mixed",
+      "name_len": 16,
+      "version": 1,
+      "body_bytes": 205,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "body_sha256": "42a8782e9ee13102139ca9f82e6d144a02178e24e6646d5c6e6dd75c423cff59",
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ],
+        [
+          3,
+          7,
+          256,
+          144,
+          32,
+          256,
+          0,
+          144,
+          0,
+          5
+        ],
+        [
+          4,
+          8,
+          256,
+          210,
+          32,
+          128,
+          0,
+          210,
+          0,
+          5
+        ]
+      ],
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000010000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c65010000000100000001000000030000000900000006000000000100001001000020000000800000001000000000010000800500000003000000070000000001000090000000200000000001000000000000900000000005000000040000000800000000010000d2000000200000008000000000000000d2000000000500000000000000"
+    },
+    {
+      "name": "amd-qwen36-nvfp4",
+      "name_len": 16,
+      "version": 1,
+      "body_bytes": 168,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "body_sha256": "70f98ee65a503944a20d1f494a90d09cc60bf5060d9ba5de833f31be89715fa1",
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          5,
+          5,
+          256,
+          144,
+          32,
+          128,
+          16,
+          128,
+          0,
+          5
+        ],
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ]
+      ],
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000020000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000200000002000000050000000500000000010000900000002000000080000000100000008000000000050000000900000006000000000100001001000020000000800000001000000000010000800500000000000000"
+    },
+    {
+      "name": "amd-qwen3-dense",
+      "version": 3,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "decision": "ADR-0016 amendments of 2026-10-04 (rows 4->8 and 120->121) and 2026-10-06 (row 9->6, version 2) (TF-P02-079); version 3 appends the eighteen MLX affine rows 184 -> 185, one per (bits, group), by bits then group (ADR-0016 amendment of 2026-10-07, MLX serving)",
+      "format_rows": [
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ],
+        [
+          4,
+          8,
+          256,
+          210,
+          32,
+          128,
+          0,
+          210,
+          0,
+          5
+        ],
+        [
+          120,
+          121,
+          256,
+          176,
+          32,
+          128,
+          0,
+          176,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          64,
+          32,
+          128,
+          32,
+          32,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          48,
+          32,
+          128,
+          16,
+          32,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          40,
+          32,
+          128,
+          8,
+          32,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          80,
+          32,
+          128,
+          32,
+          48,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          64,
+          32,
+          128,
+          16,
+          48,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          56,
+          32,
+          128,
+          8,
+          48,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          96,
+          32,
+          128,
+          32,
+          64,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          80,
+          32,
+          128,
+          16,
+          64,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          72,
+          32,
+          128,
+          8,
+          64,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          112,
+          32,
+          128,
+          32,
+          80,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          96,
+          32,
+          128,
+          16,
+          80,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          88,
+          32,
+          128,
+          8,
+          80,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          128,
+          32,
+          128,
+          32,
+          96,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          112,
+          32,
+          128,
+          16,
+          96,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          104,
+          32,
+          128,
+          8,
+          96,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          160,
+          32,
+          128,
+          32,
+          128,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          144,
+          32,
+          128,
+          16,
+          128,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          136,
+          32,
+          128,
+          8,
+          128,
+          0,
+          5
+        ]
+      ],
+      "name_len": 15,
+      "body_bytes": 871,
+      "body_sha256": "ee85847cc6cea99b4091dcd09af914679aee10408e1d2a1db26690e0f48e05f7",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000030000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c650100000001000000030000001500000009000000060000000001000010010000200000008000000010000000000100008005000000040000000800000000010000d2000000200000008000000000000000d20000000005000000780000007900000000010000b0000000200000008000000000000000b00000000005000000b8000000b90000008000000040000000200000008000000020000000200000000005000000b8000000b90000008000000030000000200000008000000010000000200000000005000000b8000000b90000008000000028000000200000008000000008000000200000000005000000b8000000b90000008000000050000000200000008000000020000000300000000005000000b8000000b90000008000000040000000200000008000000010000000300000000005000000b8000000b90000008000000038000000200000008000000008000000300000000005000000b8000000b90000008000000060000000200000008000000020000000400000000005000000b8000000b90000008000000050000000200000008000000010000000400000000005000000b8000000b90000008000000048000000200000008000000008000000400000000005000000b8000000b90000008000000070000000200000008000000020000000500000000005000000b8000000b90000008000000060000000200000008000000010000000500000000005000000b8000000b90000008000000058000000200000008000000008000000500000000005000000b8000000b90000008000000080000000200000008000000020000000600000000005000000b8000000b90000008000000070000000200000008000000010000000600000000005000000b8000000b90000008000000068000000200000008000000008000000600000000005000000b8000000b900000080000000a0000000200000008000000020000000800000000005000000b8000000b90000008000000090000000200000008000000010000000800000000005000000b8000000b9000000800000008800000020000000800000000800000080000000000500000000000000"
+    },
+    {
+      "name": "amd-llama-bidirectional",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "decision": "ADR-0016 amendment of 2026-10-07 (PM decision D): the Llama bidirectional encoders, one row 9->6 (TF-P02-079)",
+      "format_rows": [
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ]
+      ],
+      "name_len": 23,
+      "body_bytes": 131,
+      "body_sha256": "00189f82228c2f1a6d434a5e6cbf06dfc57adcc16998560db491788483d52665",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000040000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c65010000000100000004000000010000000900000006000000000100001001000020000000800000001000000000010000800500000000000000"
+    },
+    {
+      "name": "qwen35-hybrid",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "decision": "ADR-0016 amendment of 2026-10-06 (qwen35-hybrid: the mixed rows 9->6, 3->7, 4->8 and the Q5_K row 120->121) (TF-P02-077); renumbered to kind 5 when amd-llama-bidirectional took 4 on main (2026-10-07)",
+      "format_rows": [
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ],
+        [
+          3,
+          7,
+          256,
+          144,
+          32,
+          256,
+          0,
+          144,
+          0,
+          5
+        ],
+        [
+          4,
+          8,
+          256,
+          210,
+          32,
+          128,
+          0,
+          210,
+          0,
+          5
+        ],
+        [
+          120,
+          121,
+          256,
+          176,
+          32,
+          128,
+          0,
+          176,
+          0,
+          5
+        ]
+      ],
+      "name_len": 13,
+      "body_bytes": 242,
+      "body_sha256": "1587e91908677e8f8614316032037ba944b49a26849a962d461a12eda0844aa1",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000050000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c65010000000100000005000000040000000900000006000000000100001001000020000000800000001000000000010000800500000003000000070000000001000090000000200000000001000000000000900000000005000000040000000800000000010000d2000000200000008000000000000000d20000000005000000780000007900000000010000b0000000200000008000000000000000b0000000000500000000000000"
+    },
+    {
+      "name": "amd-gemma-embedding2",
+      "version": 3,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "decision": "ADR-0016 amendment of 2026-10-07, version 3 as implemented 2026-10-15: EmbeddingGemma 2 text encoder, kind and recipe 6, the Q8_0 row, the three K-quant rows and the four MLX affine rows at group 64 (bits 4, 5, 6 and 8), ordered by destination code (TF-P02-089)",
+      "format_rows": [
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ],
+        [
+          3,
+          7,
+          256,
+          144,
+          32,
+          256,
+          0,
+          144,
+          0,
+          5
+        ],
+        [
+          4,
+          8,
+          256,
+          210,
+          32,
+          128,
+          0,
+          210,
+          0,
+          5
+        ],
+        [
+          120,
+          121,
+          256,
+          176,
+          32,
+          128,
+          0,
+          176,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          80,
+          32,
+          128,
+          16,
+          64,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          96,
+          32,
+          128,
+          16,
+          80,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          112,
+          32,
+          128,
+          16,
+          96,
+          0,
+          5
+        ],
+        [
+          184,
+          185,
+          128,
+          144,
+          32,
+          128,
+          16,
+          128,
+          0,
+          5
+        ]
+      ],
+      "name_len": 20,
+      "body_bytes": 390,
+      "body_sha256": "6b7e9c2c3e4f5e3129c13950abfa5b348ff3e8c9e52fbe75d43022c0eab051ab",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000060000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c65010000000100000006000000080000000900000006000000000100001001000020000000800000001000000000010000800500000003000000070000000001000090000000200000000001000000000000900000000005000000040000000800000000010000d2000000200000008000000000000000d20000000005000000780000007900000000010000b0000000200000008000000000000000b00000000005000000b8000000b90000008000000050000000200000008000000010000000400000000005000000b8000000b90000008000000060000000200000008000000010000000500000000005000000b8000000b90000008000000070000000200000008000000010000000600000000005000000b8000000b9000000800000009000000020000000800000001000000080000000000500000000000000"
+    },
+    {
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "name": "amd-qwen38-mxfp4",
+      "version": 1,
+      "format_rows": [
+        [
+          1,
+          71,
+          256,
+          512,
+          32,
+          128,
+          0,
+          512,
+          0,
+          5
+        ],
+        [
+          180,
+          95,
+          256,
+          136,
+          32,
+          128,
+          8,
+          128,
+          0,
+          5
+        ]
+      ],
+      "name_len": 16,
+      "body_bytes": 168,
+      "body_sha256": "778b84439d9420aed61ad03a161e6ee1a3f26610acd4502d7fe3661bf7728b4a",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000070000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c650100000001000000070000000200000001000000470000000001000000020000200000008000000000000000000200000005000000b40000005f000000000100008800000020000000800000000800000080000000000500000000000000"
+    },
+    {
+      "name": "whisper-encoder-decoder",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          2,
+          2,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ]
+      ],
+      "name_len": 23,
+      "body_bytes": 131,
+      "body_sha256": "870234427df5a6198fc4886f4d5cfb5513ee5d6f6b4d1ab8e962e2e63c84963a",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000080000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c65010000000100000008000000010000000200000002000000010000000200000001000000010000000000000002000000000000000000000000"
+    },
+    {
+      "name": "piper-vits",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          0,
+          0,
+          1,
+          4,
+          1,
+          1,
+          0,
+          4,
+          0,
+          0
+        ]
+      ],
+      "name_len": 10,
+      "body_bytes": 131,
+      "body_sha256": "71fd565602ba62f02c5a7652cc9b38a8de4f7a3f0b2c2c9128a8e84ac9f67e17",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f3101000000090000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c65010000000100000009000000010000000000000000000000010000000400000001000000010000000000000004000000000000000000000000"
+    },
+    {
+      "name": "qwen3vl-vision-tower",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          1,
+          1,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ]
+      ],
+      "name_len": 20,
+      "body_bytes": 131,
+      "body_sha256": "5e5a825801100febf9f415a6e9a2b42cdaeb5295797fedb096f14dda8f588a2b",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000a0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000a000000010000000100000001000000010000000200000001000000010000000000000002000000000000000000000000"
+    },
+    {
+      "name": "qwen3vl-vision-tower",
+      "version": 2,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          1,
+          1,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ],
+        [
+          2,
+          2,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ],
+        [
+          9,
+          2,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ]
+      ],
+      "name_len": 20,
+      "body_bytes": 205,
+      "body_sha256": "fdace6ff28e5e7d161c05bc3b5a22335c24cfd7b8a0f366aac79dfac95b59039",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000a0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000a0000000300000001000000010000000100000002000000010000000100000000000000020000000000000000020000000200000001000000020000000100000001000000000000000200000000000000000900000002000000010000000200000001000000010000000000000002000000000000000000000000"
+    },
+    {
+      "name": "routed-experts",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          3,
+          7,
+          256,
+          144,
+          32,
+          256,
+          0,
+          144,
+          0,
+          5
+        ],
+        [
+          4,
+          8,
+          256,
+          210,
+          32,
+          128,
+          0,
+          210,
+          0,
+          5
+        ]
+      ],
+      "name_len": 14,
+      "body_bytes": 168,
+      "body_sha256": "6c47534da14acfd87c7ebb09653389099ff25ae1dee1e7845af6102a17d32bfe",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000b0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000b0000000200000003000000070000000001000090000000200000000001000000000000900000000005000000040000000800000000010000d2000000200000008000000000000000d2000000000500000000000000"
+    },
+    {
+      "name": "qwen3-asr",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          9,
+          6,
+          256,
+          272,
+          32,
+          128,
+          16,
+          256,
+          128,
+          5
+        ],
+        [
+          1,
+          1,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ]
+      ],
+      "name_len": 9,
+      "body_bytes": 168,
+      "body_sha256": "ce8cfb5f50a453bdbf7304dcad1862a5206396c83194c1cd3a1af965e7a0b050",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000c0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000c00000002000000090000000600000000010000100100002000000080000000100000000001000080050000000100000001000000010000000200000001000000010000000000000002000000000000000000000000"
+    },
+    {
+      "name": "qwen4-exp",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "decision": "ADR-0016 amendment of 2026-11-12 (ADR-0068): Qwen3.8-Flash-Next, kind and recipe 14; BF16 kept row-major as stored (1->1), the expert unit quark-unit/1 re-laid into mxfp4-unit-r16 (94->95), ggml MXFP4 re-laid into the same tile (180->95), ordered by destination then source code (TF-P02-138)",
+      "format_rows": [
+        [
+          1,
+          1,
+          1,
+          2,
+          1,
+          1,
+          0,
+          2,
+          0,
+          0
+        ],
+        [
+          94,
+          95,
+          32,
+          17,
+          16,
+          16,
+          0,
+          16,
+          0,
+          4
+        ],
+        [
+          180,
+          95,
+          32,
+          17,
+          16,
+          16,
+          0,
+          16,
+          0,
+          4
+        ]
+      ],
+      "name_len": 9,
+      "body_bytes": 205,
+      "body_sha256": "69e5c66060f66dc6757bb175adde2d28ed2eea696e6e6724a8d2eebd0dcdee75",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000e0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000e00000003000000010000000100000001000000020000000100000001000000000000000200000000000000005e0000005f0000002000000011000000100000001000000000000000100000000004000000b40000005f000000200000001100000010000000100000000000000010000000000400000000000000"
+    }
+  ],
+  "gemma_attention_v2": {
+    "attention_kinds": [
+      [
+        2,
+        4,
+        1,
+        512,
+        512,
+        1232348160,
+        0,
+        1065353216,
+        1
+      ],
+      [
+        3,
+        4,
+        2,
+        256,
+        256,
+        1176256512,
+        512,
+        1065353216,
+        1
+      ]
+    ],
+    "embedding_scale_bits": 1102382323,
+    "per_layer_input": 512,
+    "body_bytes": 84,
+    "body_sha256": "b984bf401695d9c935593d5f934e708a23d035f10ec66400323c322ad80652e2"
+  },
+  "whisper_speech_v3": {
+    "note": "ADR-0016 amendment of 2026-10-27: the speech block of metadata version 3 for Whisper base's geometry and a three-entry vocabulary",
+    "fields": [
+      80,
+      1500,
+      512,
+      8,
+      6,
+      448,
+      512,
+      8,
+      6,
+      51865
+    ],
+    "weight_form": 0,
+    "vocabulary_hex": [
+      "21",
+      "20746865",
+      ""
+    ],
+    "body_bytes": 56,
+    "body_sha256": "56f65ec651735ae349ea903c848a69d6f4e41ecacdd36387625b5dd152d44496"
+  },
+  "piper_voice_v4": {
+    "note": "ADR-0016 amendment of 2026-11-01: the voice block of metadata version 4 for a fixture voice of three phonemes and two convolutions",
+    "fields": [
+      22050,
+      256,
+      64,
+      5,
+      1
+    ],
+    "scales": [
+      0.5,
+      1.0,
+      0.75
+    ],
+    "language": "en",
+    "license": "CC0-1.0",
+    "phonemes": [
+      [
+        94,
+        [
+          1
+        ]
+      ],
+      [
+        95,
+        [
+          2,
+          3
+        ]
+      ],
+      [
+        601,
+        [
+          4
+        ]
+      ]
+    ],
+    "convs": [
+      [
+        "/dec/conv_pre",
+        "onnx::Conv_1",
+        "dec.conv_pre.bias",
+        1,
+        3,
+        1,
+        1,
+        0
+      ],
+      [
+        "/dec/ups.0",
+        "onnx::ConvTranspose_2",
+        "",
+        1,
+        0,
+        8,
+        1,
+        1
+      ]
+    ],
+    "body_bytes": 201,
+    "body_sha256": "c3f3c8ba5d782dca63562583d2d66058b632057bd0399ad31d7891a564da81dd"
+  },
+  "qwen_vision_v5": {
+    "note": "the vision block of metadata version 5 for the Qwen 3.8 mmproj's geometry: hidden, heads, feed_forward, blocks, channels, patch_size, position_side, spatial_merge, projection, min_rows, max_rows, then the f32 bits of the LayerNorm epsilon, the rotary base, the three means and the three standard deviations",
+    "fields": [
+      1152,
+      16,
+      4304,
+      27,
+      3,
+      16,
+      48,
+      2,
+      5120,
+      8,
+      4096
+    ],
+    "floats": [
+      9.999999974752427e-07,
+      10000.0,
+      0.5,
+      0.5,
+      0.5,
+      0.5,
+      0.5,
+      0.5
+    ],
+    "body_bytes": 76,
+    "body_sha256": "f93ded736e1d2dd71b4559056776d780c0843171bc267d780217008a859b19a4"
+  },
+  "routed_moe_v6": {
+    "note": "the routed block of metadata version 6 for OLMoE-1B-7B (ADR-0016 amendment of 2026-11-05): expert_count, top_k, expert_width, shared_experts, shared_width, shared_gate, moe_layers, leading_dense_layers, scoring, softmax_scope, normalise_topk, then the f32 bits of routed_scale, then selection_bias, expert_groups, kept_groups, group_score, expert_form, qk_norm, rotary_form, tie_break",
+    "words_before_scale": [
+      64,
+      8,
+      1024,
+      0,
+      0,
+      0,
+      16,
+      0,
+      0,
+      0,
+      0
+    ],
+    "routed_scale": 1.0,
+    "words_after_scale": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0
+    ],
+    "body_bytes": 80,
+    "body_sha256": "7075e89a374e06fa99d87e97aca702620a986345145aeb17175383770887a667"
+  },
+  "qwen3_asr_v7": {
+    "fields": [
+      128,
+      24,
+      1024,
+      16,
+      4096,
+      480,
+      100,
+      8,
+      2048,
+      151669,
+      151670,
+      151676,
+      3000
+    ],
+    "floats": [
+      1e-05
+    ],
+    "body_bytes": 56,
+    "body_sha256": "07a01e0ee382fc4dc6bb778fc2c32af72cca7edb1886d1c248477c35f48ccbc4"
+  },
+  "qwen4_exp_stream_v8": {
+    "note": "the fixed part of the stream block of metadata version 8 for Qwen3.8-Flash-Next (ADR-0016 amendment of 2026-11-12): the router record (twenty u32 words as version 6 lays them, the f32 bits of routed_scale at index 11), the stream shape (fourteen u64: branches, branch_rank, index_heads, index_kv_heads, index_head_dim, index_budget, index_block, table_layer, table_rows, table_width, table_heads, table_conv_kernel, table_conv_dilation, draft_layers), the unit layout (six u32: unit_bytes, payload_bytes, tile_rows, tile_bytes, gate_up_bytes, down_bytes), then the table: order u32, heads_per_order u32, base u64, divisor u32, seed u64, parts u32, eos u32, then sizes, offsets and multipliers as u64. The packer derives the unit layout from the widths, and the sizes (the primes above base - 1), the offsets and the multipliers (splitmix64 of the seed) from the table's own rule, so none of them is copied from the codec.",
+    "router_before_scale": [
+      512,
+      10,
+      640,
+      1,
+      640,
+      1,
+      48,
+      0,
+      0,
+      0,
+      1
+    ],
+    "routed_scale": 1.0,
+    "router_after_scale": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      0,
+      0
+    ],
+    "stream": [
+      4,
+      320,
+      4,
+      1,
+      128,
+      2048,
+      4,
+      1,
+      320001536,
+      160,
+      16,
+      4,
+      3,
+      1
+    ],
+    "hidden": 2560,
+    "expert_width": 640,
+    "vocabulary": 248320,
+    "table": {
+      "order": 3,
+      "heads_per_order": 8,
+      "base": 20000000,
+      "divisor": 128,
+      "seed": 1234,
+      "parts": 128,
+      "eos": 248044,
+      "heads": 16
+    },
+    "body_bytes": 532,
+    "body_sha256": "80de9ce487c8768280b85b33f3319e1747678eaad02f282ea7afb01398a444e6"
+  }
+}

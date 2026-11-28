@@ -1,0 +1,26 @@
+[package]
+name = "tenta-request-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sha2.workspace = true
+tenta-core-types = { path = "../core-types" }
+# What an adapter declares about isolation, batch mutation and the layout a transition names. The
+# flow reads declarations; it never assumes a capability.
+tenta-device = { path = "../device" }
+tenta-executor = { path = "../executor" }
+tenta-memory = { path = "../memory" }
+# The admission token. `TF-P02-016` carried a placeholder and said `TF-P02-018` owned what one is;
+# it does now, so this crate names that one rather than keeping a second.
+tenta-security = { path = "../security" }
+tenta-state = { path = "../state" }
+
+[dev-dependencies]
+tenta-processors = { path = "../processors" }
+tenta-structured-output = { path = "../structured-output" }

@@ -1,0 +1,3612 @@
+// =============================================================================
+// File: platform.rs
+// Description: The device the plugin layer runs on: the Metal device on an Apple target with the
+//              `apple-gpu` feature, and an uninhabited type everywhere else.
+// Example: let device = platform::PlatformDevice::open_default()?;
+// =============================================================================
+
+//! The plugin layer (`executor`, `plugin`, `hosting`) compiles on every target, so its tables,
+//! its declaration and its refusals are tested by the Linux workspace gate. What it needs from the
+//! device is this module's handful of methods. Off Apple, [`PlatformDevice`] and
+//! [`PlatformBuffer`] have no values: [`PlatformDevice::open_default`] refuses with
+//! [`crate::error::MetalError::NoDevice`], and every method after it is unreachable by
+//! construction rather than by a runtime check.
+
+pub(crate) use imp::{
+    PlatformBuffer, PlatformDevice, PlatformEngine, PlatformPromise, device_allocated_bytes,
+    kernel_release, kernel_reserve_bytes, os_page_counts, page_bytes, process_footprint_bytes,
+    prompt_int8_planes_priced,
+};
+
+/// **What a prompt call takes of its paired tower seat** (ABI 38): the call's plan against the
+/// tower seat's windows, and the half rows of the tower seat from the plan's first row on.
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct ImageCall<'t> {
+    pub(crate) plan: &'t tenta_schedule::image_rows::CallPlan,
+    pub(crate) rows: &'t [u8],
+}
+
+/// **What a pass answers for one of its rows**: its logits, its greedy pick
+/// (`GreedyPickRepr::of_row`) or its sampled pick (`SampledPickRepr::of_row` under the given
+/// parameters, the generator counter being the row's own), the last two computed on the device;
+/// or nothing at all.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub(crate) enum Pick {
+    #[default]
+    Logits,
+    Greedy,
+    Sampled(tenta_device::plugin::repr::SamplingParamsRepr),
+    /// **The row answers nothing** (ABI 65: a prompt chunk without `PREFILL_CHUNK_DECIDES`, and every
+    /// pass of a prompt before its last): a pass whose every answered row is so runs no output norm,
+    /// no head and no pick, and answers no row. Every other row's bits are the same (no kernel of the
+    /// layers reads what the head writes).
+    Nothing,
+}
+
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+impl Pick {
+    /// Whether the row's logits are answered rather than picked.
+    pub(crate) const fn answers_logits(self) -> bool {
+        matches!(self, Self::Logits)
+    }
+
+    /// Whether the row is greedy-picked.
+    pub(crate) const fn is_greedy(self) -> bool {
+        matches!(self, Self::Greedy)
+    }
+
+    /// **Whether a pass that answers `picked` (one entry an answered row) runs no head**: it answers
+    /// at least one row and every one is [`Self::Nothing`].
+    pub(crate) fn none_answered(picked: &[Self]) -> bool {
+        #[cfg(test)]
+        if HEAD_ON_EVERY_PASS.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        !picked.is_empty() && picked.iter().all(|pick| matches!(pick, Self::Nothing))
+    }
+}
+
+/// Tests: **the walk before [`Pick::Nothing`]**, every pass running its head and its answer thrown away: the reference
+/// a pass that answers nothing is held to, bit for bit.
+#[cfg(test)]
+pub(crate) static HEAD_ON_EVERY_PASS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: **the passes that ran no head** since the process started (the dense and the hybrid engine).
+#[cfg(test)]
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) static HEADLESS_PASSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Tests: counts a pass that runs no head.
+#[cfg_attr(not(test), allow(unused_variables))]
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn count_headless(headless: bool) {
+    #[cfg(test)]
+    if headless {
+        HEADLESS_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// **What a pass answers** (ABI group 33), in answered-row order: an unflagged row's logits (one
+/// vocabulary wide), a flagged row's greedy pick (`GreedyPickRepr::of_row` of the row), computed on
+/// the device by `pick_rows_f32` (`crate::engine::read_answers`) so its logits never reach the host.
+#[derive(Debug, Default)]
+pub(crate) struct PassAnswers {
+    /// One flag an answered row (shorter, or empty: the rows past it are not picked).
+    pub(crate) picked: Vec<bool>,
+    /// The unflagged rows' logits, one after another.
+    pub(crate) rows: Vec<f32>,
+    /// The greedy-picked rows' picks, one after another.
+    pub(crate) picks: Vec<tenta_device::plugin::repr::GreedyPickRepr>,
+    /// The sampled rows' picks (ABI 45), one after another. A row answered so is in neither of the
+    /// lists above and its flag in `picked` is false.
+    pub(crate) samples: Vec<tenta_device::plugin::repr::SampledPickRepr>,
+    pub(crate) vocabulary: usize,
+    /// The bytes the host copied out of the device's buffers for these answers (read by the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) read_bytes: usize,
+}
+
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+impl PassAnswers {
+    /// **Answers of an engine with no device pick** (the speech decoder): every answered row's
+    /// logits are `rows`, and the flagged ones are picked on the host by the same rule.
+    pub(crate) fn picked_on_the_host(rows: &[f32], vocabulary: usize, picked: &[Pick]) -> Self {
+        let mut answers = Self {
+            picked: picked.iter().map(|pick| pick.is_greedy()).collect(),
+            vocabulary,
+            read_bytes: rows.len() * 4,
+            ..Self::default()
+        };
+        if vocabulary == 0 {
+            return answers;
+        }
+        for (row, values) in rows.chunks_exact(vocabulary).enumerate() {
+            match picked.get(row).copied().unwrap_or_default() {
+                Pick::Greedy => answers
+                    .picks
+                    .push(tenta_device::plugin::repr::GreedyPickRepr::of_row(values)),
+                Pick::Sampled(params) => {
+                    answers
+                        .samples
+                        .push(tenta_device::plugin::repr::SampledPickRepr::of_row(
+                            values, &params,
+                        ))
+                }
+                Pick::Logits => answers.rows.extend_from_slice(values),
+                Pick::Nothing => {}
+            }
+        }
+        answers
+    }
+
+    /// The answers of the rows after these: one pass after another.
+    pub(crate) fn extend(&mut self, next: Self) {
+        let answered = self.answered();
+        if !next.picked.is_empty() {
+            self.picked.resize(answered, false);
+            self.picked.extend(next.picked);
+        }
+        self.rows.extend(next.rows);
+        self.picks.extend(next.picks);
+        self.samples.extend(next.samples);
+        self.vocabulary = next.vocabulary;
+        self.read_bytes += next.read_bytes;
+    }
+
+    /// How many rows these answer.
+    pub(crate) fn answered(&self) -> usize {
+        self.picks.len()
+            + self.samples.len()
+            + self.rows.len().checked_div(self.vocabulary).unwrap_or(0)
+    }
+
+    /// The unflagged rows' logits, then the greedy picks, then the sampled ones.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<f32>,
+        Vec<tenta_device::plugin::repr::GreedyPickRepr>,
+        Vec<tenta_device::plugin::repr::SampledPickRepr>,
+    ) {
+        (self.rows, self.picks, self.samples)
+    }
+
+    /// The logits of a pass that picked nothing.
+    pub(crate) fn into_rows(self) -> Vec<f32> {
+        self.rows
+    }
+
+    /// **The greedy token of answered row `row`**: its pick's, or `GreedyPickRepr::of_row`'s of its
+    /// logits; `None` for a row that held no number, or past the answers.
+    pub(crate) fn token(&self, row: usize) -> Option<u32> {
+        let before = self.picked.iter().take(row).filter(|flag| **flag).count();
+        let token = if self.picked.get(row).copied().unwrap_or(false) {
+            self.picks.get(before)?.token
+        } else {
+            let at = (row - before) * self.vocabulary;
+            tenta_device::plugin::repr::GreedyPickRepr::of_row(
+                self.rows.get(at..at + self.vocabulary)?,
+            )
+            .token
+        };
+        (token != tenta_device::plugin::repr::GreedyPickRepr::NONE_TOKEN).then_some(token)
+    }
+}
+
+#[cfg(test)]
+mod pass_answers_tests {
+    use super::{PassAnswers, Pick};
+    use tenta_device::plugin::repr::GreedyPickRepr;
+
+    /// **A pass's greedy token of a row is `GreedyPickRepr::of_row`'s, and a row that names no token
+    /// has none** (what a drafter's record of the target's choices reads, `note_selected`): a flagged
+    /// row's pick, an unflagged row's logits through the rule, an all-NaN row through either road
+    /// answering `None` (never token 0), and a row past the answers `None`.
+    ///
+    /// **Mutation.** Answer 0 for a no-token row, scan an unflagged row by another rule than
+    /// `of_row` (an index-0-on-NaN rule), or count a flagged row among the rows: this fails.
+    #[test]
+    fn a_pass_answers_the_rules_token_and_none_for_a_row_of_nothing_but_nan() {
+        let nan = f32::NAN;
+        let vocabulary = 3;
+        // Rows: 0 picked (a number), 1 logits [NaN, 2, 2], 2 picked all-NaN, 3 logits all NaN,
+        // 4 logits [1, NaN, 4].
+        let picked = vec![true, false, true, false, false];
+        let rows = [[nan, 2.0, 2.0], [nan, nan, nan], [1.0, nan, 4.0]].concat();
+        let picks = vec![
+            GreedyPickRepr::of_row(&[0.5, 7.0, 7.0]),
+            GreedyPickRepr::of_row(&[nan, nan, nan]),
+        ];
+        let answers = PassAnswers {
+            picked,
+            rows,
+            picks,
+            samples: Vec::new(),
+            vocabulary,
+            read_bytes: 0,
+        };
+        assert_eq!(answers.answered(), 5);
+        assert_eq!(
+            (0..6).map(|row| answers.token(row)).collect::<Vec<_>>(),
+            vec![Some(1), Some(1), None, None, Some(2), None]
+        );
+    }
+
+    /// **A row picked on the host is picked by the same rule** (the Whisper decoder's road), a
+    /// no-token row answering the no-token record.
+    #[test]
+    fn rows_picked_on_the_host_are_the_rules_picks() {
+        let nan = f32::NAN;
+        let rows = [[nan, nan], [3.0, 3.0], [nan, -1.0]].concat();
+        let answers =
+            PassAnswers::picked_on_the_host(&rows, 2, &[Pick::Greedy, Pick::Logits, Pick::Greedy]);
+        let (kept, picks, _) = answers.into_parts();
+        assert_eq!(
+            kept.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            [3.0_f32.to_bits(), 3.0_f32.to_bits()]
+        );
+        assert_eq!(
+            picks,
+            vec![
+                GreedyPickRepr::of_row(&[nan, nan]),
+                GreedyPickRepr::of_row(&[nan, -1.0])
+            ]
+        );
+        assert_eq!(picks[0].token, GreedyPickRepr::NONE_TOKEN);
+    }
+}
+
+/// The bytes the host copied out of the device for the answers the greedy and rows words delivered
+/// since the last [`take_read_bytes`] (tests only).
+#[cfg(test)]
+static READ_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts the bytes copied out of the device for answers a word delivers (tests only).
+#[cfg(test)]
+pub(crate) fn note_read_bytes(bytes: usize) {
+    READ_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The bytes counted since the last call, and the count started again (tests only; the real-model
+/// tests read it, which a build without the Metal device does not compile).
+#[cfg(test)]
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn take_read_bytes() -> usize {
+    READ_BYTES.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The facts of the system default device, or `None` where there is no device this backend serves.
+#[must_use]
+pub fn default_device_facts() -> Option<crate::capability::DeviceFacts> {
+    PlatformDevice::open_default()
+        .ok()
+        .map(|device| device.facts())
+}
+
+/// The tokens the MTP head drafts in one chain.
+// read only by the Metal platform module, which a non-Apple build does not compile
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+pub(crate) const MTP_DRAFT_DEPTH: usize = 4;
+
+/// **What a buffer of the device is held as** (ADR-0069 step 2a): the class of the device's one ledger its bytes are an
+/// account of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// named only by the Metal modules, which a non-Apple build does not compile
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub enum HeldAs {
+    /// A model's weights: its arena, a drafter's own copy of its image, a second layout of a plane.
+    Weights,
+    /// A model's fixed part and everything no other class names: an engine's buffers, the pass scratch, a graph run's
+    /// transient buffers, and under a pool of seats the caches and seat states cut at the seal.
+    Fixed,
+    /// A graph load's weights span and its seats' arenas, the class under its cap.
+    Graph,
+    /// The plugin memory API's allocations, an executor's ABI buffers among them.
+    Ordinary,
+    /// A buffer whose bytes a `Pool` account of the ledger already holds (a cache or a record under one byte budget,
+    /// charged where the pool granted it): nothing more is charged here.
+    Pooled,
+}
+
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod imp {
+    use crate::capability::DeviceFacts;
+    use crate::device::{MetalBuffer, MetalDevice};
+    use crate::error::MetalError;
+    use crate::ffi;
+    use crate::hybrid::DflashDrive;
+
+    /// A promise of the device's fixed class, given back when it is dropped.
+    pub(crate) struct PlatformPromise(crate::device::ClassPromise);
+
+    /// One opened Metal device and its command queue.
+    pub(crate) struct PlatformDevice(
+        MetalDevice,
+        std::sync::OnceLock<crate::graph_engine::GraphEngine>,
+    );
+
+    impl PlatformDevice {
+        pub(crate) fn open_default() -> Result<Self, MetalError> {
+            MetalDevice::open_default().map(|device| Self(device, std::sync::OnceLock::new()))
+        }
+
+        /// **What the device can still give, read now** ([`crate::seats::device_can_give`]): the
+        /// placement report's `card_free` (S3's warm-up reads it before and after its passes).
+        pub(crate) fn can_give(&self) -> u64 {
+            crate::seats::device_can_give(&self.0)
+        }
+
+        /// **Runs one request of a tensor graph** (ADR-0045) on this device: the kernels are
+        /// compiled on the first run, then kept. Answers the device time.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn run_graph(
+            &self,
+            program: &tenta_schedule::graph::GraphProgram,
+            fused: &tenta_schedule::graph::FusedProgram,
+            symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
+            weight_offsets: &[u64],
+            arena: &mut PlatformBuffer,
+            weights: &mut PlatformBuffer,
+            inputs: &[&[u8]],
+            outputs: &mut [&mut [u8]],
+        ) -> Result<f64, MetalError> {
+            if self.1.get().is_none() {
+                let engine = crate::graph_engine::GraphEngine::new(&self.0)?;
+                let _ = self.1.set(engine);
+            }
+            let engine = self.1.get().ok_or(MetalError::NoDevice)?;
+            let job = crate::graph_engine::GraphJob {
+                program,
+                fused,
+                symbols,
+                weight_offsets,
+            };
+            engine.run(&self.0, &job, &mut arena.0, &mut weights.0, inputs, outputs)
+        }
+
+        pub(crate) fn facts(&self) -> DeviceFacts {
+            let identity = self.0.identity();
+            DeviceFacts {
+                registry_id: identity.registry_id,
+                // `open_default` refuses a device without an Apple family of at least 7.
+                apple_family: identity.apple_family.unwrap_or(0),
+                unified_memory: identity.unified_memory,
+                recommended_working_set_bytes: identity.recommended_working_set_bytes,
+                max_buffer_bytes: identity.max_buffer_bytes as u64,
+            }
+        }
+
+        /// `currentAllocatedSize`: the device's own count of what is allocated on it.
+        #[cfg(test)]
+        pub(crate) fn allocated_bytes(&self) -> u64 {
+            self.0.device_allocated_bytes() as u64
+        }
+
+        /// Actual allocated sizes of this process's owned Metal buffers across device fronts.
+        pub(crate) fn owned_allocated_bytes(&self) -> u64 {
+            self.0.ledger().allocated_bytes as u64
+        }
+
+        /// What the device's ledger holds promised and not backed now ([`MetalDevice::promised`]).
+        pub(crate) fn promised(&self) -> u64 {
+            self.0.promised()
+        }
+
+        /// The baseline of the device's reported free figure ([`MetalDevice::report_baseline`]).
+        pub(crate) fn report_baseline(&self, headroom: u64, total: u64) -> u64 {
+            self.0.report_baseline(headroom, total)
+        }
+
+        /// What the device's ledger has backed now ([`MetalDevice::backed`]).
+        pub(crate) fn backed(&self) -> u64 {
+            self.0.backed()
+        }
+
+        /// What the device's ledger admits now ([`MetalDevice::room_now`]).
+        pub(crate) fn room_now(&self) -> u64 {
+            self.0.room_now()
+        }
+
+        /// **`refusal` naming the figure it was short of**: a room refusal is the report's
+        /// ([`crate::refusal::AppleRefusal::PastReportedFree`]) where the report leaves less than the live room
+        /// ([`MetalDevice::short_of`]); every other refusal as it is.
+        pub(crate) fn named(
+            &self,
+            refusal: crate::refusal::AppleRefusal,
+        ) -> crate::refusal::AppleRefusal {
+            self.0.named(refusal)
+        }
+
+        /// A promise of the device's fixed class no buffer backs ([`MetalDevice::promise_fixed`]): `Err` of the room
+        /// the ledger has, with nothing taken, when it does not hold `bytes`.
+        pub(crate) fn promise_fixed(&self, bytes: u64) -> Result<PlatformPromise, u64> {
+            self.0
+                .promise_fixed(bytes)
+                .map(PlatformPromise)
+                .map_err(|shortfall| shortfall.free)
+        }
+
+        /// A promise of `bytes` of the graph class ([`MetalDevice::promise`]): `Err` of the ledger's shortfall, with
+        /// nothing taken.
+        pub(crate) fn promise_graph(
+            &self,
+            bytes: u64,
+        ) -> Result<PlatformPromise, tenta_cache::one_budget::Shortfall> {
+            self.0
+                .promise(super::HeldAs::Graph, bytes)
+                .map(PlatformPromise)
+        }
+
+        /// Promises `bytes` more on `promise` ([`crate::device::ClassPromise::top_up`]).
+        pub(crate) fn top_up(&self, promise: &mut PlatformPromise, bytes: u64) -> bool {
+            promise.0.top_up(bytes)
+        }
+
+        /// A buffer of `bytes` taken off `promise` ([`MetalDevice::allocate_promised`]).
+        pub(crate) fn allocate_promised(
+            &self,
+            promise: &mut PlatformPromise,
+            bytes: usize,
+        ) -> Result<PlatformBuffer, MetalError> {
+            self.0
+                .allocate_promised(&mut promise.0, bytes)
+                .map(PlatformBuffer)
+        }
+
+        /// A buffer of `bytes` held as `holding` of the device's ledger ([`MetalDevice::allocate_as`]).
+        pub(crate) fn allocate_as(
+            &self,
+            holding: super::HeldAs,
+            bytes: usize,
+        ) -> Result<PlatformBuffer, MetalError> {
+            self.0.allocate_as(holding, bytes).map(PlatformBuffer)
+        }
+
+        /// **Makes the process's Metal library and pipelines, once a process** (the memory contract's C1.6): the first
+        /// `KernelSet::compile` grows `currentAllocatedSize` by what Metal keeps of them (5,505,024 B on an M5 Max), a later
+        /// one by nothing and a drop gives nothing back, so it is the driver's part, paid once whatever the models. Made at
+        /// the process's first allocation, as a CUDA context is, it is what the host's device probe reads past the bytes
+        /// it holds. A device the known-answer self-test refuses is refused by name at the engine's cut, not here.
+        pub(crate) fn make_library(&self) {
+            static LIBRARY: std::sync::Once = std::sync::Once::new();
+            LIBRARY.call_once(|| {
+                let before = self.0.device_allocated_bytes();
+                let _ = crate::kernels::KernelSet::compile(&self.0);
+                // what the device counts for them is a holding of its fixed class, kept for the process's life
+                self.0
+                    .hold_library(self.0.device_allocated_bytes().saturating_sub(before) as u64);
+            });
+        }
+
+        /// Commits one command buffer with no work to the device's queue and waits for it: the
+        /// device's own completion, not an answer made up on this side.
+        pub(crate) fn submit_empty(&self) -> Result<(), MetalError> {
+            self.0.run(&[]).map(|_| ())
+        }
+
+        /// The Metal device itself, for the engine that runs on it.
+        pub(crate) fn metal(&self) -> &MetalDevice {
+            &self.0
+        }
+    }
+
+    /// One shared-storage buffer, charged to its device's ledger until dropped, and zeroed when
+    /// dropped: whichever path releases it, nothing that later reuses the memory reads what it
+    /// held. The page padding past the requested length is never written, so it is still Metal's
+    /// zero fill.
+    pub(crate) struct PlatformBuffer(MetalBuffer);
+
+    impl Drop for PlatformBuffer {
+        fn drop(&mut self) {
+            self.0.as_bytes_mut().fill(0);
+        }
+    }
+
+    impl PlatformBuffer {
+        pub(crate) fn len(&self) -> usize {
+            self.0.byte_len()
+        }
+
+        pub(crate) fn allocated_bytes(&self) -> u64 {
+            self.0.allocated_bytes() as u64
+        }
+
+        pub(crate) fn bytes(&self) -> &[u8] {
+            self.0.as_bytes()
+        }
+
+        pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+            self.0.as_bytes_mut()
+        }
+
+        /// The Metal buffer itself, for the engine that reads it in place.
+        pub(crate) fn metal(&self) -> &MetalBuffer {
+            &self.0
+        }
+    }
+
+    /// **The model engine cut for one sealed model**, behind the plugin layer's platform seam: the
+    /// dense engine (`crate::engine`) for the dense schedule class, the hybrid one
+    /// (`crate::hybrid`) for the mixed class ADR-0016 gives the recurrence-and-attention models.
+    ///
+    /// Each engine is boxed: the plugin keeps a fixed table of these records (page-charged at its
+    /// full size), and an engine carries the state of every drafter it may be lent.
+    pub(crate) enum PlatformEngine {
+        Dense(Box<crate::engine::DenseEngine>),
+        Hybrid(Box<crate::hybrid::HybridEngine>),
+        Encoder(Box<crate::encoder::EncoderEngine>),
+        Speech(Box<crate::whisper::WhisperEngine>),
+        /// A Piper voice (ADR-0016 amendment of 2026-11-01): no seat, no window; it answers group 34.
+        Voice(Box<crate::vits::VoiceEngine>),
+        /// A Qwen3-VL vision tower (ADR-0016 amendment of 2026-11-01, kind 10): image windows in
+        /// through group 32, image rows out in the seat's region.
+        Vision(Box<crate::vision::VisionTowerModel>),
+    }
+
+    impl PlatformEngine {
+        #[cfg(test)]
+        pub(crate) fn report_host_backings(&self) {
+            match self {
+                Self::Dense(engine) => engine.report_host_backings(),
+                Self::Hybrid(engine) => engine.report_host_backings(),
+                Self::Encoder(engine) => engine.report_host_backings(),
+                Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {}
+            }
+        }
+
+        /// **Cuts the engine of a resident voice** (ADR-0016 amendment of 2026-11-01): no seat, window
+        /// or pool, so no workspace figure takes part; the tensors are read from `constants`.
+        pub(crate) fn cut_voice(
+            device: &PlatformDevice,
+            metadata: &tenta_execution_artifact::ResidentMetadata,
+            constants: &[u8],
+        ) -> crate::refusal::AppleResult<Self> {
+            crate::vits::VoiceEngine::from_resident(device.metal(), metadata, constants)
+                .map(|engine| Self::Voice(Box::new(engine)))
+                .map_err(Into::into)
+        }
+
+        /// **Cuts the engine of a resident vision tower** (ADR-0016 amendment of 2026-11-01): the
+        /// planes are read from the weights span and the vectors from the constants.
+        pub(crate) fn cut_vision(
+            device: &PlatformDevice,
+            metadata: &tenta_execution_artifact::ResidentMetadata,
+            weights: &[u8],
+            constants: &[u8],
+            seats: usize,
+            budget: Option<u64>,
+            account: (u64, u64),
+        ) -> crate::refusal::AppleResult<Self> {
+            crate::vision::VisionTowerModel::from_resident(
+                device.metal(),
+                metadata,
+                weights,
+                constants,
+                seats,
+                budget,
+                account,
+            )
+            .map(|engine| Self::Vision(Box::new(engine)))
+        }
+
+        /// Cuts the engine for the model `metadata` describes, by its schedule class, over an arena
+        /// whose weights span starts at `weights_base` and whose constants are `constants`: the
+        /// seats, window and pool `seats` names.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn cut(
+            device: &PlatformDevice,
+            metadata: &tenta_execution_artifact::ResidentMetadata,
+            constants: &[u8],
+            weights_base: usize,
+            constants_base: usize,
+            seats: crate::placement::SeatPlan,
+            streaming: Option<&tenta_pool_runtime::weights::WeightPlan>,
+        ) -> crate::refusal::AppleResult<Self> {
+            match metadata.schedule_class {
+                crate::model_load::SPEECH_SCHEDULE_CLASS => {
+                    if streaming.is_some_and(tenta_pool_runtime::weights::WeightPlan::streams) {
+                        return Err(crate::refusal::AppleRefusal::StreamedEngine(
+                            crate::refusal::STREAMED_SPEECH,
+                        ));
+                    }
+                    crate::whisper::WhisperEngine::from_resident(
+                        device.metal(),
+                        metadata,
+                        weights_base,
+                        constants_base,
+                        seats,
+                    )
+                    .map(|engine| Self::Speech(Box::new(engine)))
+                    .map_err(Into::into)
+                }
+                DENSE_SCHEDULE_CLASS => crate::engine::DenseEngine::new(
+                    device.metal(),
+                    metadata,
+                    constants,
+                    weights_base,
+                    seats,
+                    streaming,
+                )
+                .map(|engine| Self::Dense(Box::new(engine))),
+                tenta_schedule::mixed::SCHEDULE_MIXED
+                    if crate::encoder_layout::EncoderFamily::of(&crate::placement::shape_repr(
+                        &metadata.shape,
+                    ))
+                    .is_some() =>
+                {
+                    crate::encoder::EncoderEngine::new(
+                        device.metal(),
+                        metadata,
+                        constants,
+                        weights_base,
+                        seats,
+                        streaming,
+                    )
+                    .map(|engine| Self::Encoder(Box::new(engine)))
+                }
+                tenta_schedule::mixed::SCHEDULE_MIXED => crate::hybrid::HybridEngine::new(
+                    device.metal(),
+                    metadata,
+                    constants,
+                    weights_base,
+                    seats,
+                    streaming,
+                )
+                .map(|engine| Self::Hybrid(Box::new(engine))),
+                other => Err(crate::refusal::AppleRefusal::NotComputed(format!(
+                    "no Metal engine runs schedule class {other}"
+                ))),
+            }
+        }
+
+        /// **Turns the W8A8 prompt product on or off** (the plan's required `int8` prompt activation,
+        /// `--prompt-precision w8a8`), right after the cut: the dense and the hybrid engine compute
+        /// it where their planes and the device allow; every other engine computes no prompt product
+        /// to narrow, so an `on` is refused by name.
+        ///
+        /// **Makes the W8A8 plan's int8 copies now** (the dense and hybrid engines, where the plan is on): the seal
+        /// holds them, so the load is what the plan priced ([`prompt_int8_planes_priced`]) and a device that cannot
+        /// hold them refuses the start. A dense run that streams layers from disk has none (the plan is refused
+        /// for it when the engine is cut).
+        ///
+        /// # Errors
+        ///
+        /// The device's refusal of a copy's buffer, or a kernel's.
+        pub(crate) fn make_prompt_int8(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.ensure_i8(device.metal(), &view_of(arena)?),
+                Self::Hybrid(engine) => engine.ensure_i8(device.metal(), &view_of(arena)?),
+                _ => Ok(()),
+            }
+        }
+
+        /// # Errors
+        ///
+        /// [`crate::refusal::AppleRefusal::PrecisionRefused`] naming why.
+        pub(crate) fn set_prompt_int8(&mut self, on: bool) -> crate::refusal::AppleResult<()> {
+            let other = match self {
+                Self::Dense(engine) => return engine.set_prompt_int8(on),
+                Self::Hybrid(engine) => return engine.set_prompt_int8(on),
+                Self::Encoder(_) => "encoder",
+                Self::Speech(_) => "speech",
+                Self::Voice(_) => "voice",
+                Self::Vision(_) => "vision tower",
+            };
+            if on {
+                return Err(crate::refusal::AppleRefusal::PrecisionRefused(format!(
+                    "the W8A8 prompt product (--prompt-precision w8a8) is the dense and hybrid \
+                     decoders' prompt pass; the Metal {other} engine computes none"
+                )));
+            }
+            Ok(())
+        }
+
+        /// One step of `seat` from position `first`: its last position's logits, its greedy pick
+        /// computed on the device by the dense and the hybrid engine, or (`Pick::Nothing`) no answer.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_from(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            first: usize,
+            tokens: &[u32],
+            chunk: usize,
+            pick: super::Pick,
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Dense(engine) => {
+                    engine.step_from(device.metal(), &view, seat, first, tokens, chunk, pick)
+                }
+                Self::Hybrid(engine) => {
+                    engine.step_from(device.metal(), &view, seat, first, tokens, chunk, pick)
+                }
+                Self::Speech(engine) => engine
+                    .step_from(device.metal(), view.resident, seat, first, tokens)
+                    .map(|row| {
+                        let vocabulary = row.len();
+                        super::PassAnswers::picked_on_the_host(&row, vocabulary, &[pick])
+                    }),
+                Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "the Metal encoder does not compute generation",
+                )),
+                Self::Voice(_) | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// One step of `seat` from position `first`, its last position's logits written into
+        /// `into` as little-endian `f32`s, exactly one vocabulary wide.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_into(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            first: usize,
+            tokens: &[u32],
+            chunk: usize,
+            into: &mut [u8],
+        ) -> crate::refusal::AppleResult<()> {
+            let logits = self
+                .step_from(
+                    device,
+                    arena,
+                    seat,
+                    first,
+                    tokens,
+                    chunk,
+                    super::Pick::Logits,
+                )?
+                .into_rows();
+            if logits.len() * 4 != into.len() {
+                return Err(crate::refusal::AppleRefusal::MalformedStepPayload(
+                    "output row width",
+                ));
+            }
+            for (word, value) in into.as_chunks_mut::<4>().0.iter_mut().zip(logits) {
+                *word = value.to_le_bytes();
+            }
+            Ok(())
+        }
+
+        pub(crate) fn admit_generation(&self) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Encoder(engine) if !engine.has_vocabulary_head() => {
+                    Err(crate::refusal::AppleRefusal::NoEngine(
+                        "this embedding schedule has no vocabulary head",
+                    ))
+                }
+                Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "the Metal encoder does not compute generation",
+                )),
+                _ => Ok(()),
+            }
+        }
+
+        pub(crate) fn encode_window(&self) -> usize {
+            match self {
+                Self::Encoder(engine) => engine
+                    .seat_pool()
+                    .window()
+                    .min(crate::encoder_layout::MAX_ENCODER_POSITIONS),
+                _ => 0,
+            }
+        }
+
+        pub(crate) fn hidden(&self) -> crate::refusal::AppleResult<usize> {
+            match self {
+                Self::Encoder(engine) => Ok(engine.hidden()),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this Metal decoder has no encode path",
+                )),
+            }
+        }
+
+        pub(crate) fn check_encode(
+            &self,
+            seat: usize,
+            tokens: &[u32],
+            output: u32,
+            selected: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Encoder(engine) => engine.check_encode(seat, tokens, output, selected),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this Metal decoder has no encode path",
+                )),
+            }
+        }
+
+        pub(crate) fn encode(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            tokens: &[u32],
+            output: u32,
+            selected: &[u32],
+        ) -> crate::refusal::AppleResult<Vec<f32>> {
+            match self {
+                Self::Encoder(engine) => engine.encode(
+                    device.metal(),
+                    &view_of(arena)?,
+                    seat,
+                    tokens,
+                    output,
+                    selected,
+                ),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this Metal decoder has no encode path",
+                )),
+            }
+        }
+
+        /// Whether an input of `length` tokens may share a packed pass on this engine.
+        pub(crate) fn packs(&self, length: usize) -> bool {
+            match self {
+                Self::Encoder(engine) => engine.can_pack() && engine.packs(length),
+                _ => false,
+            }
+        }
+
+        pub(crate) fn encode_packed(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            inputs: &[&[u32]],
+            output: u32,
+            selected: &[&[u32]],
+        ) -> crate::refusal::AppleResult<Vec<Vec<f32>>> {
+            match self {
+                Self::Encoder(engine) => engine.encode_packed(
+                    device.metal(),
+                    &view_of(arena)?,
+                    seat,
+                    inputs,
+                    (output, selected),
+                ),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this Metal decoder has no encode path",
+                )),
+            }
+        }
+
+        /// The vocabulary one logits row covers.
+        pub(crate) fn vocabulary(&self) -> usize {
+            match self {
+                Self::Dense(engine) => engine.vocabulary(),
+                Self::Hybrid(engine) => engine.vocabulary(),
+                Self::Encoder(engine) => engine.vocabulary(),
+                Self::Speech(engine) => engine.vocabulary(),
+                Self::Voice(_) | Self::Vision(_) => 0,
+            }
+        }
+
+        /// **What the resident voice is** (group 34); a model that is no voice answers a refusal.
+        pub(crate) fn voice_facts(
+            &self,
+        ) -> crate::refusal::AppleResult<crate::model_load::VoiceFacts> {
+            match self {
+                Self::Voice(engine) => Ok(*engine.facts()),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this model is not a voice",
+                )),
+            }
+        }
+
+        /// **Synthesises one request** (group 34) into `out`: the samples written.
+        pub(crate) fn synthesize_voice(
+            &mut self,
+            device: &PlatformDevice,
+            ids: &[u32],
+            scales: [f32; 3],
+            seed: u64,
+            out: &mut [f32],
+        ) -> crate::refusal::AppleResult<usize> {
+            match self {
+                Self::Voice(engine) => engine
+                    .synthesize(device.metal(), ids, scales, seed, out)
+                    .map_err(Into::into),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this model is not a voice",
+                )),
+            }
+        }
+
+        /// **The card's one job table and its copy queue** (the engine's seat pool's, `crate::pool_copies`); `None` for
+        /// an engine with no paged seat pool.
+        pub(crate) fn pool_jobs_mut(&mut self) -> Option<&mut crate::pool_copies::PoolJobs> {
+            use crate::pool_view::ArenaHost;
+            match self {
+                Self::Dense(engine) => Some(engine.pool_mut().jobs_mut()),
+                Self::Hybrid(engine) => Some(engine.pool_mut().jobs_mut()),
+                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => None,
+            }
+        }
+
+        /// **Every spill job that landed committed** (`crate::pool_spill::settle`, what every word of the model runs on a
+        /// pool with a disk store); nothing for an engine with no paged seat pool.
+        pub(crate) fn settle_spill_jobs(
+            &mut self,
+            device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => crate::pool_spill::settle(&mut **engine, device.metal()),
+                Self::Hybrid(engine) => crate::pool_spill::settle(&mut **engine, device.metal()),
+                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => Ok(()),
+            }
+        }
+
+        /// **The pool's key/value disk store for the placement report** (`store_blocks`, `store_free`, `leaving`): zeros
+        /// for an engine with no store.
+        pub(crate) fn store_figures(&self) -> (u64, u64, u64) {
+            match self {
+                Self::Dense(engine) => engine.seats().store_figures(),
+                Self::Hybrid(engine) => engine.seat_pool().store_figures(),
+                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => (0, 0, 0),
+            }
+        }
+
+        /// **The refusal of a seat with a block on the key/value disk tier** (such a seat moves as no image:
+        /// [`crate::seats::on_disk`], `INVALID` by name); `None` for a seat all on the device and an engine with no
+        /// store.
+        pub(crate) fn seat_on_disk(&self, seat: usize) -> Option<crate::refusal::AppleRefusal> {
+            let pool = match self {
+                Self::Dense(engine) => engine.seats(),
+                Self::Hybrid(engine) => engine.seat_pool(),
+                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => {
+                    return None;
+                }
+            };
+            pool.body_on_disk(seat).then(|| crate::seats::on_disk(seat))
+        }
+
+        /// **Gives the engine's pool the key/value disk tier** (role 21, ADR-0069 B3: `crate::pool_spill::attach_disk_store`
+        /// at pool set-up, before any seat maps a block), `rows` the widest step's positions. Refused by name for an
+        /// engine with no paged seat pool.
+        pub(crate) fn attach_disk_store(
+            &mut self,
+            device: &PlatformDevice,
+            directory: &std::path::Path,
+            disk_bytes: u64,
+            sealed: bool,
+            rows: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                // a pool whose seats rewind holds the tier too (ADR-0069's amendment of 2026-11-25): its steps ask the
+                // shared write word before each pass (`crate::pool_spill::write_ready`)
+                Self::Dense(engine) => {
+                    crate::pool_spill::attach_disk_store(
+                        &mut **engine,
+                        directory,
+                        disk_bytes,
+                        sealed,
+                        rows,
+                    )?;
+                    engine.cut_stream_window(device.metal(), rows)
+                }
+                Self::Hybrid(engine) => {
+                    crate::pool_spill::attach_disk_store(
+                        &mut **engine,
+                        directory,
+                        disk_bytes,
+                        sealed,
+                        rows,
+                    )?;
+                    engine.cut_stream_window(device.metal(), rows)
+                }
+                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => {
+                    Err(crate::refusal::AppleRefusal::PrecisionRefused(
+                        "the key/value disk tier is a paged seat pool's: this engine holds none"
+                            .to_owned(),
+                    ))
+                }
+            }
+        }
+
+        /// The seats the engine was cut for.
+        pub(crate) fn seat_count(&self) -> usize {
+            match self {
+                Self::Dense(engine) => engine.seats().seats(),
+                Self::Hybrid(engine) => engine.seat_pool().seats(),
+                Self::Encoder(engine) => engine.seat_pool().seats(),
+                Self::Speech(engine) => engine.seat_count(),
+                Self::Vision(engine) => engine.seat_count(),
+                Self::Voice(_) => 0,
+            }
+        }
+
+        /// **One seat's figures and its pool's** (groups 15 and 16).
+        /// **Refits a text engine's block limit to its account's reach now** (`OneBudget(P)`); nothing for any other engine.
+        pub(crate) fn refit_budget(&mut self) {
+            match self {
+                Self::Dense(engine) => engine.refit_budget(),
+                Self::Hybrid(engine) => engine.refit_budget(),
+                _ => {}
+            }
+        }
+
+        /// **Cuts a text engine's caches down past its live blocks** where another workspace of the device can use the
+        /// bytes (the memory plan's A12); nothing for any other engine.
+        /// Answers the blocks it moved below the cut, `(from, to)`: every prefix handle naming one is renumbered by the
+        /// caller.
+        pub(crate) fn trim_released(
+            &mut self,
+            device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<Vec<(u32, u32)>> {
+            match self {
+                Self::Dense(engine) => engine.trim_released(device.metal()),
+                Self::Hybrid(engine) => engine.trim_released(device.metal()),
+                _ => Ok(Vec::new()),
+            }
+        }
+
+        pub(crate) fn seat_figures(
+            &self,
+            seat: usize,
+        ) -> crate::refusal::AppleResult<crate::placement::SeatFigures> {
+            match self {
+                Self::Dense(engine) => engine.seat_figures(seat),
+                Self::Hybrid(engine) => engine.seat_figures(seat),
+                Self::Encoder(engine) => engine.seat_figures(seat),
+                Self::Speech(engine) => engine.seat_figures(seat),
+                Self::Vision(engine) => engine.seat_figures(seat),
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// What a seat of this engine's model holds for a cross region (ABI 31 group 32); a model
+        /// that needs none answers zeros.
+        pub(crate) fn cross_region(&self) -> tenta_device::plugin::repr::CrossRegionRepr {
+            match self {
+                Self::Speech(engine) => engine.cross_region(),
+                Self::Vision(engine) => engine.cross_region(),
+                Self::Dense(_) | Self::Hybrid(_) | Self::Encoder(_) | Self::Voice(_) => {
+                    tenta_device::plugin::repr::CrossRegionRepr::NONE
+                }
+            }
+        }
+
+        /// Runs the encoder on one window into `seat`'s cross region: a mel window through the
+        /// speech encoder, an image window through the vision tower.
+        pub(crate) fn encode_features(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            window: &tenta_device::plugin::repr::FeatureWindowInput<'_>,
+        ) -> crate::refusal::AppleResult<usize> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Speech(engine) => {
+                    if window.flags != 0 {
+                        return Err(crate::refusal::AppleRefusal::NotComputed(
+                            "the speech encoder takes mel windows only: an image window is refused"
+                                .to_owned(),
+                        ));
+                    }
+                    engine.encode_features(
+                        device.metal(),
+                        view.resident,
+                        seat,
+                        window.bins as usize,
+                        window.frames as usize,
+                        window.values,
+                    )
+                }
+                Self::Vision(engine) => engine.encode_features(device.metal(), seat, window),
+                Self::Dense(_) | Self::Hybrid(_) | Self::Encoder(_) | Self::Voice(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("this model has no speech encoder"),
+                ),
+            }
+        }
+
+        /// The half rows a tower seat holds, as bytes (a test reads what the words left).
+        #[cfg(all(
+            test,
+            feature = "apple-gpu",
+            any(target_os = "macos", target_os = "ios"),
+            target_arch = "aarch64"
+        ))]
+        pub(crate) fn tower_rows(&self, seat: usize) -> Option<Vec<u8>> {
+            match self {
+                Self::Vision(engine) => engine.held_rows(seat).map(|(region, rows)| {
+                    let width = engine.cross_region().row_width as usize * 2;
+                    region
+                        .as_bytes()
+                        .get(..rows * width)
+                        .unwrap_or_default()
+                        .to_vec()
+                }),
+                _ => None,
+            }
+        }
+
+        /// **The image side of a text model** (ABI 38): what a prompt call takes of its tower seat.
+        /// The hidden width of a hybrid model whose vocabulary holds the image placeholder.
+        pub(crate) fn image_width(&self) -> Option<usize> {
+            match self {
+                Self::Hybrid(engine)
+                    if (tenta_schedule::image_rows::QWEN35_IMAGE_PAD_TOKEN as usize)
+                        < engine.vocabulary() =>
+                {
+                    Some(engine.hidden_width())
+                }
+                _ => None,
+            }
+        }
+
+        /// What `seat`'s prompt has taken of its tower seat's rows.
+        pub(crate) fn image_cursor(&self, seat: usize) -> tenta_schedule::image_rows::ImageCursor {
+            match self {
+                Self::Hybrid(engine) => engine.image_cursor(seat),
+                _ => tenta_schedule::image_rows::ImageCursor::default(),
+            }
+        }
+
+        /// A tower's row width and seats, `None` for a model that is not a vision tower.
+        pub(crate) fn tower_facts(&self) -> Option<(usize, usize)> {
+            match self {
+                Self::Vision(engine) => Some((engine.row_width(), engine.seat_count())),
+                _ => None,
+            }
+        }
+
+        /// The rows `seat` of a tower holds and the grid of each window (merged), `None` for a
+        /// model that is not a tower.
+        pub(crate) fn tower_windows(
+            &self,
+            seat: usize,
+        ) -> Option<(usize, Vec<tenta_schedule::image_rows::WindowGrid>)> {
+            match self {
+                Self::Vision(engine) => Some((
+                    engine.rows_held(seat),
+                    engine
+                        .windows(seat)
+                        .iter()
+                        .map(|(w, h)| tenta_schedule::image_rows::WindowGrid::of_patches(*w, *h))
+                        .collect(),
+                )),
+                _ => None,
+            }
+        }
+
+        /// A copy of the half rows `start..start + count` of a tower seat.
+        pub(crate) fn tower_row_bytes(
+            &self,
+            seat: usize,
+            start: usize,
+            count: usize,
+        ) -> Option<Vec<u8>> {
+            match self {
+                Self::Vision(engine) => engine.row_bytes(seat, start, count).map(<[u8]>::to_vec),
+                _ => None,
+            }
+        }
+
+        /// Whether any seat of a tower holds rows.
+        pub(crate) fn tower_busy(&self) -> bool {
+            match self {
+                Self::Vision(engine) => {
+                    (0..engine.seat_count()).any(|seat| engine.rows_held(seat) > 0)
+                }
+                _ => false,
+            }
+        }
+
+        /// [`Self::step_into`] with the image rows of a prompt call.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_into_images(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            first: usize,
+            tokens: &[u32],
+            chunk: usize,
+            into: &mut [u8],
+            images: &super::ImageCall<'_>,
+        ) -> crate::refusal::AppleResult<()> {
+            let logits = self
+                .step_from_images(
+                    device,
+                    arena,
+                    seat,
+                    first,
+                    tokens,
+                    chunk,
+                    images,
+                    super::Pick::Logits,
+                )?
+                .into_rows();
+            if logits.len() * 4 != into.len() {
+                return Err(crate::refusal::AppleRefusal::MalformedStepPayload(
+                    "output row width",
+                ));
+            }
+            for (word, value) in into.as_chunks_mut::<4>().0.iter_mut().zip(logits) {
+                *word = value.to_le_bytes();
+            }
+            Ok(())
+        }
+
+        /// [`Self::step_from`] with the image rows of a prompt call (a hybrid model only).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_from_images(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            first: usize,
+            tokens: &[u32],
+            chunk: usize,
+            images: &super::ImageCall<'_>,
+            pick: super::Pick,
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Hybrid(engine) => engine.step_from_images(
+                    device.metal(),
+                    &view,
+                    seat,
+                    first,
+                    tokens,
+                    chunk,
+                    Some(images),
+                    pick,
+                ),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this model takes no image rows",
+                )),
+            }
+        }
+
+        /// Releases `seat`'s cross region; a seat of a model with none is untouched.
+        pub(crate) fn drop_cross(&mut self, seat: usize) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Speech(engine) => {
+                    engine.pool().admit(seat)?;
+                    engine.drop_cross(seat);
+                    engine.pool_mut().truncate(seat, 0).map(|_| ())
+                }
+                Self::Vision(engine) => engine.drop_cross(seat),
+                Self::Dense(_) | Self::Hybrid(_) | Self::Encoder(_) | Self::Voice(_) => Ok(()),
+            }
+        }
+
+        /// **Prefix blocks shared between seats** (ABI 26 group 28, ADR-0052): the dense engine's
+        /// pool shares, and so does the hybrid engine's with a snapshot page beside the blocks
+        /// (ADR-0053); the encoder's empty seats do not.
+        pub(crate) fn shares_prefixes(&self) -> bool {
+            matches!(self, Self::Dense(_) | Self::Hybrid(_))
+        }
+
+        /// Whether the seats fold a recurrence, so a shared prefix needs a snapshot page.
+        pub(crate) fn folds_recurrence(&self) -> bool {
+            matches!(self, Self::Hybrid(_))
+        }
+
+        /// Whether this load promises that a prompt cut at any multiple of the snapshot grid answers
+        /// the uncut prompt's bits (ABI 63, `crate::hybrid::promises_standing_cuts`).
+        pub(crate) fn standing_cut_exact(&self, pass: usize) -> bool {
+            match self {
+                Self::Hybrid(engine) => engine.standing_cut_exact(pass),
+                _ => false,
+            }
+        }
+
+        /// The bytes of one snapshot page: zero where the seats rewind.
+        pub(crate) fn snapshot_page_bytes(&self) -> usize {
+            match self {
+                Self::Hybrid(engine) => engine.snapshot_page_bytes(),
+                Self::Dense(_)
+                | Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_) => 0,
+            }
+        }
+
+        /// **The bytes a snapshot page is charged as a record of the pool's budget**
+        /// (`OneBudget(P)`, the memory plan's S5: on unified memory the records are the only snapshot
+        /// store), or `None` where the pool has no budget and the host's store holds the pages.
+        pub(crate) fn snapshot_record_bytes(&self) -> Option<u64> {
+            match self {
+                Self::Hybrid(engine) => engine.snapshot_record_bytes(),
+                _ => None,
+            }
+        }
+
+        /// **Charges a snapshot page of `bytes` to the pool's budget**, making room first (spares,
+        /// then a cut of the caches past their live blocks); refused when it does not fit.
+        pub(crate) fn hold_snapshot_record(
+            &mut self,
+            device: &PlatformDevice,
+            bytes: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.hold_snapshot_record(device.metal(), bytes),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// Gives a snapshot page's charge back to the pool's budget.
+        pub(crate) fn release_snapshot_record(
+            &mut self,
+            bytes: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.release_snapshot_record(bytes),
+                _ => Ok(()),
+            }
+        }
+
+        /// The bytes the pool's budget has free now, under `OneBudget(P)`.
+        pub(crate) fn budget_free_bytes(&self) -> Option<u64> {
+            match self {
+                Self::Hybrid(engine) => engine
+                    .seat_pool()
+                    .budget()
+                    .map(crate::seats::PoolBudget::free),
+                Self::Dense(engine) => engine.seats().budget().map(crate::seats::PoolBudget::free),
+                _ => None,
+            }
+        }
+
+        /// Copies `seat`'s recurrent state and windows into a page.
+        pub(crate) fn snapshot_state(
+            &mut self,
+            seat: usize,
+        ) -> crate::refusal::AppleResult<Vec<u8>> {
+            match self {
+                Self::Hybrid(engine) => engine.snapshot_state(seat),
+                Self::Dense(_)
+                | Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine's seats hold no recurrent state",
+                )),
+            }
+        }
+
+        /// Maps a handle's blocks into the empty `seat` and puts the page into its state.
+        pub(crate) fn attach_state(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            blocks: &[u32],
+            page: &[u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.attach_state(device.metal(), seat, blocks, page),
+                Self::Dense(_)
+                | Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine's seats hold no recurrent state",
+                )),
+            }
+        }
+
+        /// Takes a prefix handle's reference on `seat`'s first `positions` positions.
+        pub(crate) fn share_prefix(
+            &mut self,
+            seat: usize,
+            positions: usize,
+        ) -> crate::refusal::AppleResult<Vec<u32>> {
+            match self {
+                Self::Dense(engine) => engine.seats_mut().share(seat, positions),
+                Self::Hybrid(engine) => engine.share(seat, positions),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("this engine shares no prefix blocks"),
+                ),
+            }
+        }
+
+        /// Maps a handle's blocks as the beginning of the empty `seat`.
+        pub(crate) fn adopt_prefix(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            blocks: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => {
+                    engine.seats_mut().adopt(seat, blocks)?;
+                    // The drafter never saw the adopted positions: its context starts after them.
+                    let held = engine.seats().held(seat);
+                    engine.dflash_make_rings_for(device.metal(), &[seat]);
+                    engine.dflash_start_at(seat, held);
+                    Ok(())
+                }
+                Self::Hybrid(_)
+                | Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine shares no prefix blocks",
+                )),
+            }
+        }
+
+        /// Gives a handle's references back.
+        pub(crate) fn unshare_prefix(
+            &mut self,
+            blocks: &[u32],
+        ) -> crate::refusal::AppleResult<usize> {
+            match self {
+                Self::Dense(engine) => engine.seats_mut().unshare(blocks),
+                Self::Hybrid(engine) => engine.unshare(blocks),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(0),
+            }
+        }
+
+        /// The blocks a handle and a seat are each the last holder of.
+        pub(crate) fn prefix_holding(&self, blocks: &[u32], seat: usize) -> (usize, usize) {
+            match self {
+                Self::Dense(engine) => engine.seats().prefix_holding(blocks, seat),
+                Self::Hybrid(engine) => engine.prefix_holding(blocks, seat),
+                Self::Encoder(engine) => (0, engine.seat_pool().held_blocks(seat)),
+                Self::Speech(engine) => (0, engine.pool().held_blocks(seat)),
+                Self::Voice(_) | Self::Vision(_) => (0, 0),
+            }
+        }
+
+        /// **What a pool's blocks are, as a transfer image states it** (ABI 28 group 30).
+        pub(crate) fn transfer_shape(
+            &self,
+        ) -> crate::refusal::AppleResult<crate::transfer_image::TransferShape> {
+            match self {
+                Self::Dense(engine) => engine.transfer_shape(),
+                Self::Hybrid(engine) => engine.transfer_shape(),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("this engine holds no prefix blocks"),
+                ),
+            }
+        }
+
+        /// Reads the window at `offset` of the key/value part of a handle's image of `blocks`.
+        pub(crate) fn read_prefix_kv(
+            &self,
+            blocks: &[u32],
+            offset: usize,
+            destination: &mut [u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.read_prefix_kv(blocks, offset, destination),
+                Self::Hybrid(engine) => engine.read_prefix_kv(blocks, offset, destination),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("this engine holds no prefix blocks"),
+                ),
+            }
+        }
+
+        /// **A copy of a seat for a swap-out** (ADR-0055): a seat that rewinds is copied through
+        /// `positions` (whole blocks) as key and value bytes; a seat that cannot rewind is copied
+        /// whole with its snapshot page, only while it stands exactly at `positions`. `None` is a
+        /// miss.
+        pub(crate) fn park_seat(
+            &mut self,
+            seat: usize,
+            positions: usize,
+        ) -> crate::refusal::AppleResult<
+            Option<(
+                crate::transfer_image::ImageBytes,
+                Option<crate::transfer_image::ImageBytes>,
+            )>,
+        > {
+            match self {
+                Self::Dense(engine) => Ok(engine.park_kv(seat, positions)?.map(|kv| (kv, None))),
+                Self::Hybrid(engine) => Ok(engine
+                    .park_state(seat, positions)?
+                    .map(|(kv, page)| (kv, Some(page)))),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(None),
+            }
+        }
+
+        /// **Writes a transfer image into the empty `seat`**: fresh blocks of its own for `kv` and,
+        /// for a seat that folds a recurrence, the snapshot `page` in its recurrent buffers.
+        pub(crate) fn import_image(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            positions: usize,
+            kv: &[u8],
+            page: Option<&[u8]>,
+        ) -> crate::refusal::AppleResult<()> {
+            match (self, page) {
+                (Self::Dense(engine), None) => {
+                    engine.import_kv(device.metal(), seat, positions, kv)
+                }
+                (Self::Hybrid(engine), Some(page)) => {
+                    engine.import_state(device.metal(), seat, positions, kv, page)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine's image is not the one offered",
+                )),
+            }
+        }
+
+        // ---- seat images (ABI 49 group 43) ----------------------------------------------------
+
+        /// Whether `seat` was taken (acquired, or used by a word that took it).
+        pub(crate) fn seat_acquired(&self, seat: usize) -> bool {
+            match self {
+                Self::Dense(engine) => engine.seats().is_live(seat),
+                Self::Hybrid(engine) => engine.seat_pool().is_live(seat),
+                Self::Encoder(engine) => engine.seat_pool().is_live(seat),
+                Self::Speech(engine) => engine.pool().is_live(seat),
+                Self::Vision(engine) => engine.pool().is_live(seat),
+                Self::Voice(_) => false,
+            }
+        }
+
+        /// Whether an import's `blocks` are still `seat`'s, mapped after its start and written by
+        /// no pass: what each window of the import is written into.
+        pub(crate) fn seat_import_holds(
+            &self,
+            seat: usize,
+            (start, end): (usize, usize),
+            blocks: &[u32],
+        ) -> crate::refusal::AppleResult<bool> {
+            match self {
+                Self::Dense(engine) => engine.seat_import_holds(seat, start, end, blocks),
+                Self::Hybrid(engine) => engine.seat_import_holds(seat, end, blocks),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(false),
+            }
+        }
+
+        /// **The physical blocks that hold `[start, end)` of `seat`**, or `None` where the engine
+        /// gives no image of that range: a dense seat moves by block-aligned ranges, a hybrid seat
+        /// only whole, and no other engine holds an image.
+        pub(crate) fn seat_range_blocks(
+            &self,
+            seat: usize,
+            start: usize,
+            end: usize,
+        ) -> crate::refusal::AppleResult<Option<Vec<u32>>> {
+            match self {
+                Self::Dense(engine) => engine.seat_range_blocks(seat, start, end),
+                Self::Hybrid(engine) => engine.seat_range_blocks(seat, start, end),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(None),
+            }
+        }
+
+        /// Reads the window at `offset` of the body of `seat`'s image of `blocks`.
+        pub(crate) fn read_seat_body(
+            &mut self,
+            seat: usize,
+            blocks: &[u32],
+            offset: usize,
+            destination: &mut [u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.read_seat_body(blocks, offset, destination),
+                Self::Hybrid(engine) => engine.read_seat_body(seat, blocks, offset, destination),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("this engine holds no seat image"),
+                ),
+            }
+        }
+
+        /// Writes `source` at `offset` of the body of `seat`'s image of `blocks`.
+        pub(crate) fn write_seat_body(
+            &mut self,
+            seat: usize,
+            blocks: &[u32],
+            offset: usize,
+            source: &[u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.write_seat_body(blocks, offset, source),
+                Self::Hybrid(engine) => engine.write_seat_body(seat, blocks, offset, source),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("this engine holds no seat image"),
+                ),
+            }
+        }
+
+        /// Whether `seat` stands at exactly `start`, with nothing to commit, as an import needs.
+        pub(crate) fn seat_stands_at(&self, seat: usize, start: usize) -> bool {
+            match self {
+                Self::Dense(engine) => engine.seat_stands_at(seat, start),
+                Self::Hybrid(engine) => engine.seat_stands_at(seat, start),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => false,
+            }
+        }
+
+        /// **Maps fresh blocks for `[start, end)` into `seat`**, standing at `start`: the blocks in
+        /// order, or the pool's code with the seat as it was.
+        pub(crate) fn begin_seat_import(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            (start, end): (usize, usize),
+        ) -> crate::refusal::AppleResult<Result<Vec<u32>, u32>> {
+            match self {
+                Self::Dense(engine) => engine.begin_seat_import(device.metal(), seat, start, end),
+                Self::Hybrid(engine) if start == 0 => {
+                    engine.begin_seat_import(device.metal(), seat, end)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine imports no seat image of this range",
+                )),
+            }
+        }
+
+        /// **The seat stands at `end`** when an import's blocks are still its own; `false` with
+        /// nothing changed otherwise.
+        pub(crate) fn finish_seat_import(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            range: (usize, usize),
+            blocks: &[u32],
+        ) -> crate::refusal::AppleResult<bool> {
+            match self {
+                Self::Dense(engine) => {
+                    engine.finish_seat_import(device.metal(), seat, range, blocks)
+                }
+                Self::Hybrid(engine) => {
+                    engine.finish_seat_import(device.metal(), seat, range.1, blocks)
+                }
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(false),
+            }
+        }
+
+        /// Gives back what an import that will not complete mapped, where it is still the seat's.
+        pub(crate) fn abandon_seat_import(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            range: (usize, usize),
+            blocks: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.abandon_seat_import(seat, range, blocks),
+                Self::Hybrid(engine) => {
+                    engine.abandon_seat_import(device.metal(), seat, range.1, blocks)
+                }
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(()),
+            }
+        }
+
+        /// [`Self::admit_batch`] for an import's reach: the hybrid engine first gives back what it holds for nobody
+        /// (retired seats' spare states, checkpoints and replay rows) where the pool is short beside it.
+        ///
+        /// The caches are cut for the reach first (ADR-0069 A2-3: the table hands out only the blocks they hold), so
+        /// an import the budget can back reads as one that fits. **Answers whether it fits**: `false` is the import's
+        /// room miss (a backing short of room, a pool that cannot hold the reach now); an error is the word's own (a
+        /// refused copy of the growth, a torn pool: never a miss).
+        pub(crate) fn admit_import(
+            &mut self,
+            device: &PlatformDevice,
+            reaches: &[(usize, usize)],
+        ) -> crate::refusal::AppleResult<bool> {
+            // a backing short of room is the import's room miss; any other refusal (a torn pool, a lost device) is the
+            // word's own
+            let room_miss = |backed: crate::refusal::AppleResult<()>| match backed {
+                Err(error)
+                    if error.refusal_class()
+                        != tenta_device::plugin::refusal::RefusalClass::Busy =>
+                {
+                    Err(error)
+                }
+                _ => Ok(()),
+            };
+            // an import lands in a seat that holds nothing: its step writes from position 0
+            let writes: Vec<(usize, usize, usize)> = reaches
+                .iter()
+                .map(|&(seat, reach)| (seat, 0, reach))
+                .collect();
+            let admitted = match self {
+                Self::Hybrid(engine) => {
+                    room_miss(engine.back_import(device.metal(), &writes))?;
+                    engine.admit_import(reaches)
+                }
+                Self::Dense(engine) => {
+                    room_miss(crate::pool_view::back_for(
+                        &mut **engine,
+                        device.metal(),
+                        &writes,
+                    ))?;
+                    engine.seats().admit_batch(reaches)
+                }
+                _ => self.admit_batch(reaches),
+            };
+            Ok(admitted.is_ok())
+        }
+
+        /// **Cuts the caches for every block `writes` (`(seat, first, reach)`) maps past what they hold** (ADR-0069
+        /// A2-3, before [`Self::admit_batch`]), each step writing from its `first` position: nothing on an engine whose
+        /// pool is cut at its size.
+        pub(crate) fn back_batch(
+            &mut self,
+            device: &PlatformDevice,
+            writes: &[(usize, usize, usize)],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.back_seats(device.metal(), writes),
+                Self::Dense(engine) => {
+                    crate::pool_view::back_for(&mut **engine, device.metal(), writes)
+                }
+                _ => Ok(()),
+            }
+        }
+
+        /// Admits the shared pool's capacity for every step before any seat moves.
+        pub(crate) fn admit_batch(
+            &self,
+            reaches: &[(usize, usize)],
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.seats().admit_batch(reaches),
+                Self::Hybrid(engine) => engine.seat_pool().admit_batch(reaches),
+                Self::Encoder(engine) => engine.seat_pool().admit_batch(reaches),
+                Self::Speech(engine) => engine.pool().admit_batch(reaches),
+                Self::Vision(engine) => engine.pool().admit_batch(reaches),
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// Whether `reaches` fit the seats' pool now, wait for room, or can never fit: what an import's miss is
+        /// named by. An engine with no seats can never take one.
+        pub(crate) fn batch_room(&self, reaches: &[(usize, usize)]) -> crate::placement::BatchRoom {
+            match self {
+                Self::Dense(engine) => engine.seats().batch_room(reaches),
+                Self::Hybrid(engine) => engine.seat_pool().batch_room(reaches),
+                Self::Encoder(engine) => engine.seat_pool().batch_room(reaches),
+                Self::Speech(engine) => engine.pool().batch_room(reaches),
+                Self::Vision(engine) => engine.pool().batch_room(reaches),
+                Self::Voice(_) => crate::placement::BatchRoom::Never,
+            }
+        }
+
+        /// **The figures an image of `image_blocks` blocks is judged by where it can never land**
+        /// ([`crate::seats::SeatPool::import_fit`]): what a release does not return of the pool's budget is one ring
+        /// of an attached drafter and, on the hybrid engine, one set of recurrent buffers. An engine that takes no
+        /// image holds none.
+        pub(crate) fn import_fit(&self, image_blocks: u64) -> tenta_pool_runtime::ImportFit {
+            let blocks = usize::try_from(image_blocks).unwrap_or(usize::MAX);
+            match self {
+                Self::Dense(engine) => engine
+                    .seats()
+                    .import_fit(blocks, engine.import_fixed_bytes()),
+                Self::Hybrid(engine) => engine
+                    .seat_pool()
+                    .import_fit(blocks, engine.import_fixed_bytes()),
+                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => {
+                    tenta_pool_runtime::ImportFit {
+                        image_blocks: blocks,
+                        card_blocks: 0,
+                        store_blocks: 0,
+                        keep_blocks: 0,
+                        budget: None,
+                        fixed: 0,
+                        block_bytes: 1,
+                    }
+                }
+            }
+        }
+
+        /// Promises `seat` room for `positions`, or answers the shortfall.
+        pub(crate) fn reserve_seat(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            positions: usize,
+        ) -> crate::refusal::AppleResult<Option<(usize, usize)>> {
+            match self {
+                Self::Dense(engine) => engine.reserve(device.metal(), seat, positions),
+                Self::Hybrid(engine) => engine.reserve(device.metal(), seat, positions),
+                Self::Encoder(engine) => engine.seat_pool_mut().reserve(seat, positions),
+                Self::Speech(engine) => engine.pool_mut().reserve(seat, positions),
+                Self::Vision(engine) => engine.pool_mut().reserve(seat, positions),
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// Gives back what `seat` holds above `positions`, answering the blocks returned. A
+        /// recurrent seat is cut to zero or to what it holds, and to nothing between.
+        pub(crate) fn truncate_seat(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            positions: usize,
+        ) -> crate::refusal::AppleResult<usize> {
+            // A seat with a verify pass to commit takes no other word but its commit and its
+            // release (ABI 20: BUSY).
+            if self.verify_pending(seat) {
+                return Err(crate::refusal::AppleRefusal::StillHeld(
+                    crate::refusal::AppleHandleKind::Model,
+                ));
+            }
+            match self {
+                Self::Dense(engine) => engine.seats_mut().truncate(seat, positions),
+                Self::Hybrid(engine) => engine.truncate(device.metal(), seat, positions),
+                Self::Encoder(engine) => engine.seat_pool_mut().truncate(seat, positions),
+                Self::Speech(engine) => {
+                    let returned = engine.pool_mut().truncate(seat, positions)?;
+                    engine.truncate(seat, positions);
+                    Ok(returned)
+                }
+                Self::Vision(engine) => engine.pool_mut().truncate(seat, positions),
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// Gives `seat` back whole: its blocks, its promise and, on the hybrid engine, its state.
+        pub(crate) fn release_seat(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => {
+                    engine.clear_pending(seat);
+                    engine.dflash_reset(seat);
+                    engine.seats_mut().release(seat)
+                }
+                Self::Hybrid(engine) => engine.release(device.metal(), seat),
+                Self::Encoder(engine) => engine.seat_pool_mut().release(seat),
+                Self::Speech(engine) => engine.release(seat),
+                Self::Vision(engine) => {
+                    engine.drop_cross(seat)?;
+                    engine.pool_mut().release(seat)
+                }
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// **`acquire_seat`**: the lowest seat id nobody took and what it needs (a hybrid's
+        /// recurrent buffers), or the code of the pool that could not give, with nothing taken.
+        pub(crate) fn acquire_seat(
+            &mut self,
+            device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<Result<usize, u32>> {
+            let ids = |pool: &mut crate::seats::SeatPool| {
+                Ok(match pool.first_free() {
+                    Some(seat) => {
+                        pool.mark_live(seat);
+                        Ok(seat)
+                    }
+                    None => Err(tenta_device::plugin::repr::SeatAcquireRepr::EXHAUSTED_SEAT_IDS),
+                })
+            };
+            match self {
+                Self::Dense(engine) => ids(engine.seats_mut()),
+                Self::Hybrid(engine) => engine.acquire(device.metal()),
+                Self::Encoder(engine) => ids(engine.seat_pool_mut()),
+                Self::Speech(engine) => Ok(engine.acquire(device.metal())),
+                Self::Vision(engine) => Ok(engine.acquire(device.metal())),
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// **`retire_seat`**: the seat's id and what it holds go back; `INVALID` for one nobody
+        /// took, `BUSY` with no effect while it holds blocks or has a verify to commit.
+        pub(crate) fn retire_seat(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            if self.verify_pending(seat) {
+                return Err(crate::refusal::AppleRefusal::StillHeld(
+                    crate::refusal::AppleHandleKind::Model,
+                ));
+            }
+            match self {
+                Self::Dense(engine) => {
+                    engine.seats_mut().retire(seat)?;
+                    engine.clear_pending(seat);
+                    engine.dflash_reset(seat);
+                    Ok(())
+                }
+                Self::Hybrid(engine) => engine.retire(device.metal(), seat),
+                Self::Encoder(engine) => engine.seat_pool_mut().retire(seat),
+                Self::Speech(engine) => {
+                    engine.pool_mut().retire(seat)?;
+                    engine.drop_cross(seat);
+                    engine.release_seat_buffers(seat)
+                }
+                Self::Vision(engine) => {
+                    engine.pool_mut().retire(seat)?;
+                    engine.drop_cross(seat)?;
+                    engine.release_record(seat)
+                }
+                Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// The seat ids nobody took and the bytes `acquire_seat` takes for one more (a hybrid's
+        /// recurrent buffers, read from the buffers; every other seat is an id and a table row).
+        pub(crate) fn seat_supply(&self) -> (u64, u64) {
+            match self {
+                Self::Dense(engine) => (engine.seats().free_ids() as u64, 0),
+                Self::Hybrid(engine) => (
+                    engine.seat_pool().free_ids() as u64,
+                    engine.seat_state_bytes(),
+                ),
+                Self::Encoder(engine) => (engine.seat_pool().free_ids() as u64, 0),
+                // under the pool's budget a seat's record is what `acquire_seat` takes
+                Self::Speech(engine) => (
+                    engine.pool().free_ids() as u64,
+                    if engine.pool().budget().is_some() {
+                        engine.seat_record_bytes()
+                    } else {
+                        0
+                    },
+                ),
+                Self::Vision(engine) => (
+                    engine.pool().free_ids() as u64,
+                    if engine.pool().budget().is_some() {
+                        engine.seat_record_bytes()
+                    } else {
+                        0
+                    },
+                ),
+                Self::Voice(_) => (0, 0),
+            }
+        }
+
+        /// **The bytes of the record an exhausted `acquire_seat` could not have**: a hybrid seat's state as it is
+        /// charged (page-rounded, so a give of this many bytes backs it), any other engine's seat record.
+        pub(crate) fn acquire_record_bytes(&self) -> u64 {
+            match self {
+                Self::Hybrid(engine) => engine.seat_state_charge(),
+                _ => self.seat_supply().1,
+            }
+        }
+
+        /// Whether `seat` has a verify pass nobody has committed (ABI 20 group 22).
+        pub(crate) fn verify_pending(&self, seat: usize) -> bool {
+            match self {
+                Self::Dense(engine) => engine.verify_pending(seat),
+                Self::Hybrid(engine) => engine.verify_pending(seat),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => false,
+            }
+        }
+
+        /// The rows of the verify pass `seat` has not committed, if it has one.
+        pub(crate) fn pending_rows(&self, seat: usize) -> Option<usize> {
+            match self {
+                Self::Dense(engine) => engine.pending_rows(seat),
+                Self::Hybrid(engine) => engine.pending_rows(seat),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => None,
+            }
+        }
+
+        /// **A decode step for each of several seats in one pass**: `(seat, position, token)` per
+        /// step, every seat's logits row after row. Both engines read the weights once for all
+        /// of them (the dense one a streamed layer too, staged once for the pass).
+        pub(crate) fn step_batch(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            steps: &[(usize, usize, u32)],
+            chunk: usize,
+            picked: &[super::Pick],
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Dense(engine) => {
+                    engine.step_batch(device.metal(), &view, steps, chunk, picked)
+                }
+                Self::Hybrid(engine) => engine.step_batch(device.metal(), &view, steps, picked),
+                Self::Speech(engine) => {
+                    let vocabulary = engine.vocabulary();
+                    engine
+                        .step_batch(device.metal(), view.resident, steps)
+                        .map(|rows| {
+                            super::PassAnswers::picked_on_the_host(&rows, vocabulary, picked)
+                        })
+                }
+                Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "the Metal encoder does not compute generation",
+                )),
+                Self::Voice(_) | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "a voice has no seat",
+                )),
+            }
+        }
+
+        /// **A verify pass over several seats**: `(seat, position, tokens)` per run, every row's
+        /// logits in run then token order, a row `picked` flags answered by its device pick.
+        pub(crate) fn verify_batch(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            runs: &[(usize, usize, &[u32])],
+            picked: &[super::Pick],
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Dense(engine) => engine.verify_batch(device.metal(), &view, runs, picked),
+                Self::Hybrid(engine) => engine.verify_batch(device.metal(), &view, runs, picked),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {
+                    Err(crate::refusal::AppleRefusal::NoEngine(
+                        "the Metal encoder does not compute generation",
+                    ))
+                }
+            }
+        }
+
+        /// **Lends the model's own MTP head to this engine** from a drafter image's bytes; only the
+        /// hybrid engine has one to lend it to.
+        pub(crate) fn attach_drafter_image(
+            &mut self,
+            device: &PlatformDevice,
+            image: &[u8],
+            declared: &crate::model_load::DrafterShape,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => match declared {
+                    crate::model_load::DrafterShape::Mtp(shape) => engine.attach_mtp_image(
+                        device.metal(),
+                        crate::hybrid::DflashImage::Bytes(image),
+                        shape,
+                    ),
+                    crate::model_load::DrafterShape::DFlash(shape) => engine.attach_dflash_image(
+                        device.metal(),
+                        crate::hybrid::DflashImage::Bytes(image),
+                        shape,
+                    ),
+                    // its walk tables are built beside the target's head, which only the shared
+                    // attach is handed
+                    crate::model_load::DrafterShape::DSpine(_) => {
+                        Err(crate::refusal::AppleRefusal::NotComputed(
+                            "a DSpine drafter attaches from its sealed arena beside the target's"
+                                .to_owned(),
+                        ))
+                    }
+                },
+                Self::Dense(engine) => match declared {
+                    crate::model_load::DrafterShape::DFlash(shape) => engine.attach_dflash_image(
+                        device.metal(),
+                        crate::hybrid::DflashImage::Bytes(image),
+                        shape,
+                    ),
+                    _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                        "a dense Metal engine has no MTP head or DSpine bridge; it lends only a DFlash drafter",
+                    )),
+                },
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {
+                    Err(crate::refusal::AppleRefusal::NoEngine(
+                        "this Metal engine has no MTP head to lend a drafter to",
+                    ))
+                }
+            }
+        }
+
+        /// The head's shape this engine's model would carry, when it is a hybrid one.
+        #[cfg(test)]
+        pub(crate) fn mtp_shape(&self) -> Option<tenta_execution_artifact::MtpShape> {
+            match self {
+                Self::Hybrid(engine) => Some(engine.mtp_shape()),
+                _ => None,
+            }
+        }
+
+        /// [`Self::attach_drafter_image`] for a drafter whose image lies in a sealed model's arena:
+        /// a DFlash or a DSpine drafter reads its card part there in place (the card holds it once,
+        /// the arena kept alive by the reference), a DSpine drafter building its walk tables beside
+        /// the target's head in `target` (this engine's own sealed arena); an MTP head is built from
+        /// the bytes as before.
+        pub(crate) fn attach_drafter_shared(
+            &mut self,
+            device: &PlatformDevice,
+            target: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            arena: &std::sync::Arc<tenta_pool_runtime::weights::StreamArena<PlatformBuffer>>,
+            image: (usize, usize),
+            declared: &crate::model_load::DrafterShape,
+        ) -> crate::refusal::AppleResult<()> {
+            match (&mut *self, declared) {
+                (Self::Hybrid(engine), crate::model_load::DrafterShape::DSpine(shape)) => {
+                    let view = view_of(target)?;
+                    engine.attach_dspine_image(
+                        device.metal(),
+                        &view,
+                        crate::hybrid::DflashImage::Shared(arena, image),
+                        shape,
+                    )
+                }
+                (Self::Hybrid(engine), crate::model_load::DrafterShape::DFlash(shape)) => engine
+                    .attach_dflash_image(
+                        device.metal(),
+                        crate::hybrid::DflashImage::Shared(arena, image),
+                        shape,
+                    ),
+                (Self::Dense(engine), crate::model_load::DrafterShape::DFlash(shape)) => engine
+                    .attach_dflash_image(
+                        device.metal(),
+                        crate::hybrid::DflashImage::Shared(arena, image),
+                        shape,
+                    ),
+                // the head's matrices are read in place from the drafter's arena, not copied a second time
+                (Self::Hybrid(engine), crate::model_load::DrafterShape::Mtp(shape)) => engine
+                    .attach_mtp_image(
+                        device.metal(),
+                        crate::hybrid::DflashImage::Shared(arena, image),
+                        shape,
+                    ),
+                _ => {
+                    let bytes = arena
+                        .bytes(image.0 as u64, image.1 as u64)
+                        .ok_or(crate::refusal::AppleRefusal::OutOfRange)?;
+                    self.attach_drafter_image(device, bytes, declared)
+                }
+            }
+        }
+
+        /// The attached DSpine drafter's walk tables, for a test.
+        #[cfg(test)]
+        pub(crate) fn dspine_walk_tables(
+            &self,
+        ) -> Option<&tenta_execution_artifact::dspine_walk::WalkTables> {
+            match self {
+                Self::Hybrid(engine) => engine.dspine_walk_tables(),
+                _ => None,
+            }
+        }
+
+        /// One product of the attached DSpine drafter's matrix rows over `inputs`, for a test.
+        #[cfg(test)]
+        pub(crate) fn dspine_product(
+            &mut self,
+            device: &PlatformDevice,
+            rows: (tenta_execution_artifact::DSpineMatrix, usize, usize, usize),
+            inputs: &[f32],
+        ) -> crate::refusal::AppleResult<Vec<f32>> {
+            match self {
+                Self::Hybrid(engine) => engine.dspine_product(device.metal(), rows, inputs),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// **`body` over the hybrid engine itself**, the device and a view of this engine's sealed
+        /// arena, for a test that drives the DSpine drafter's append and draft pass.
+        #[cfg(test)]
+        pub(crate) fn with_hybrid<R>(
+            &mut self,
+            device: &PlatformDevice,
+            target: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            body: impl FnOnce(
+                &mut crate::hybrid::HybridEngine,
+                &crate::device::MetalDevice,
+                &crate::engine::ArenaView<'_>,
+            ) -> crate::refusal::AppleResult<R>,
+        ) -> crate::refusal::AppleResult<R> {
+            let view = view_of(target)?;
+            match self {
+                Self::Hybrid(engine) => body(engine, device.metal(), &view),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// **Cuts the dense or the hybrid engine's kept pass scratch for passes of at most `chunk` rows** at what the working
+        /// set prices it (the memory contract's C1.3 and C6); every other engine cuts its buffers with itself.
+        pub(crate) fn cut_pass_scratch(
+            &mut self,
+            device: &PlatformDevice,
+            shape: &tenta_device::plugin::repr::ModelShapeRepr,
+            chunk: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.cut_pass_scratch(device.metal(), shape, chunk),
+                Self::Hybrid(engine) => engine.cut_pass_scratch(device.metal(), chunk),
+                _ => Ok(()),
+            }
+        }
+
+        /// Tests: poison every kept pass working buffer before each pass takes it, on the dense or the hybrid engine.
+        #[cfg(test)]
+        pub(crate) fn poison_pass_scratch(
+            &mut self,
+            poison: bool,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.poison_pass_scratch(poison),
+                Self::Hybrid(engine) => engine.poison_pass_scratch(poison),
+                _ => return Err(crate::refusal::AppleRefusal::NoEngine("no text engine")),
+            }
+            Ok(())
+        }
+
+        /// Tests: the bytes the dense or the hybrid engine's kept pass working buffers hold.
+        #[cfg(test)]
+        pub(crate) fn pass_scratch_bytes(&self) -> crate::refusal::AppleResult<usize> {
+            match self {
+                Self::Dense(engine) => Ok(engine.pass_scratch_bytes()),
+                Self::Hybrid(engine) => Ok(engine.pass_scratch_bytes()),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no text engine")),
+            }
+        }
+
+        /// The vocabulary the engine's head covers, for a test that builds a drafter image.
+        #[cfg(test)]
+        pub(crate) fn dflash_vocabulary(&self) -> usize {
+            self.vocabulary()
+        }
+
+        /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a
+        /// hybrid engine's drafter passes over the passes its window will not hold by then.
+        pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
+            if let Self::Hybrid(engine) = self {
+                engine.note_prompt_end(seat, prompt_end);
+            }
+        }
+
+        /// Tests: the prompt passes the attached drafter passed over (ABI 48).
+        #[cfg(test)]
+        pub(crate) fn drafter_passed_over(&self) -> u64 {
+            match self {
+                Self::Hybrid(engine) => engine.drafter_passed_over(),
+                _ => 0,
+            }
+        }
+
+        /// Tests: the rows the attached drafter's planned follows hold, not yet run.
+        #[cfg(test)]
+        pub(crate) fn drafter_planned_rows(&self) -> usize {
+            match self {
+                Self::Hybrid(engine) => engine.drafter_planned_rows(),
+                _ => 0,
+            }
+        }
+
+        /// Tests: every drafter context follow runs at once, as before the stash.
+        #[cfg(test)]
+        pub(crate) fn drafter_stash_off(&mut self, off: bool) {
+            if let Self::Hybrid(engine) = self {
+                engine.drafter_stash_off(off);
+            }
+        }
+
+        /// What the attached DFlash drafter's last follow and last draft made, its stash and its stage (tests).
+        #[cfg(test)]
+        pub(crate) fn dflash_made(&self) -> Option<(Vec<u64>, Vec<u64>, u64, u64)> {
+            use crate::hybrid::DrafterHost as _;
+            match self {
+                Self::Hybrid(engine) => engine.dflash_slot().as_ref(),
+                Self::Dense(engine) => engine.dflash_slot().as_ref(),
+                _ => None,
+            }
+            .map(|state| state.made_figures())
+        }
+
+        /// Attaches a DFlash image with a seat's ring cut to `ring` positions.
+        #[cfg(test)]
+        pub(crate) fn attach_dflash_ring(
+            &mut self,
+            device: &PlatformDevice,
+            image: &[u8],
+            shape: &tenta_execution_artifact::DFlashShape,
+            ring: usize,
+            kept: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => {
+                    engine.detach_mtp();
+                    engine.attach_dflash_ring(device.metal(), image, shape, ring, kept)
+                }
+                Self::Dense(engine) => {
+                    use crate::hybrid::DflashDrive as _;
+                    engine.attach_dflash_ring(device.metal(), image, shape, ring, kept)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no text engine")),
+            }
+        }
+
+        /// Attaches a DFlash image with a seat's ring cut to `ring` positions in a pool of `rings`.
+        #[cfg(test)]
+        pub(crate) fn attach_dflash_pool(
+            &mut self,
+            device: &PlatformDevice,
+            image: &[u8],
+            shape: &tenta_execution_artifact::DFlashShape,
+            ring: (usize, usize),
+            rings: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => {
+                    engine.detach_mtp();
+                    engine.attach_dflash_pool(device.metal(), image, shape, ring, rings)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// Tests: puts an empty text engine's pool under `OneBudget(P)` of `bytes`.
+        #[cfg(test)]
+        pub(crate) fn hold_under_budget(
+            &mut self,
+            device: &PlatformDevice,
+            bytes: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.hold_under_budget(device.metal(), bytes),
+                Self::Dense(engine) => engine.hold_under_budget(device.metal(), bytes),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no text engine")),
+            }
+        }
+
+        /// Tests: takes a hybrid engine's pool off its budget, its device account given back.
+        #[cfg(test)]
+        pub(crate) fn leave_budget(&mut self) {
+            if let Self::Hybrid(engine) = self {
+                engine.leave_budget();
+            }
+        }
+
+        /// Tests: what the hybrid engine allocated for everything its pool's budget charges.
+        #[cfg(test)]
+        pub(crate) fn allocated_request_bytes(&self) -> u64 {
+            match self {
+                Self::Hybrid(engine) => engine.allocated_request_bytes(),
+                Self::Dense(engine) => engine.allocated_request_bytes(),
+                Self::Speech(engine) => engine.allocated_seat_bytes(),
+                Self::Vision(engine) => engine.allocated_seat_bytes(),
+                _ => 0,
+            }
+        }
+
+        /// Tests: gives a hybrid engine's spare states back to its budget.
+        #[cfg(test)]
+        pub(crate) fn release_budget_spares(&mut self) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.release_budget_spares(),
+                _ => Ok(()),
+            }
+        }
+
+        /// Tests: cuts a hybrid engine's caches past their live blocks, answering the seconds.
+        #[cfg(test)]
+        pub(crate) fn cut_budget_caches(
+            &mut self,
+            device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<f64> {
+            match self {
+                Self::Hybrid(engine) => engine.cut_budget_caches(device.metal()),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// Tests: the bytes of the smallest of a hybrid seat's recurrent buffers.
+        #[cfg(test)]
+        pub(crate) fn smallest_state_buffer(&self) -> usize {
+            match self {
+                Self::Hybrid(engine) => engine.smallest_state_buffer(),
+                _ => usize::MAX,
+            }
+        }
+
+        /// **The bytes the pool has mapped now** under `OneBudget(P)` ([`crate::seats::SeatPool::budget_mapped`]):
+        /// the placement report's `cache_bytes` under `POOL_ONE_BUDGET`.
+        pub(crate) fn budget_mapped(&self) -> Option<u64> {
+            match self {
+                Self::Hybrid(engine) => engine.seat_pool().budget_mapped(),
+                Self::Dense(engine) => engine.seats().budget_mapped(),
+                Self::Speech(engine) => engine.pool().budget_mapped(),
+                Self::Vision(engine) => engine.pool().budget_mapped(),
+                Self::Encoder(_) | Self::Voice(_) => None,
+            }
+        }
+
+        /// Tests: the hybrid engine's budget figures under `OneBudget(P)`.
+        #[cfg(test)]
+        pub(crate) fn budget_figures(&self) -> Option<crate::seats::BudgetFigures> {
+            match self {
+                Self::Hybrid(engine) => engine.budget_figures(),
+                Self::Dense(engine) => engine.budget_figures(),
+                Self::Speech(engine) => engine.budget_figures(),
+                Self::Vision(engine) => engine.budget_figures(),
+                _ => None,
+            }
+        }
+
+        /// Tests: the DFlash pool's ring `seat` holds, the pool's rings and the context it holds.
+        #[cfg(test)]
+        pub(crate) fn dflash_ring_of(&self, seat: usize) -> (Option<usize>, usize, Option<usize>) {
+            match self {
+                Self::Hybrid(engine) => engine.dflash_ring_of(seat),
+                _ => (None, 0, None),
+            }
+        }
+
+        /// One draft pass over `(seat, anchor)` requests, bypassing the ahead-of-time draft.
+        #[cfg(test)]
+        pub(crate) fn dflash_batch(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            requests: &[(usize, u32)],
+            want: usize,
+        ) -> crate::refusal::AppleResult<Vec<Vec<u32>>> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Hybrid(engine) => {
+                    let requests: Vec<_> = requests
+                        .iter()
+                        .map(|&(seat, anchor)| crate::hybrid::DflashRequest { seat, anchor })
+                        .collect();
+                    engine.dflash_draft(device.metal(), &view, &requests, want)
+                }
+                Self::Dense(engine) => {
+                    use crate::hybrid::DflashDrive as _;
+                    let requests: Vec<_> = requests
+                        .iter()
+                        .map(|&(seat, anchor)| crate::hybrid::DflashRequest { seat, anchor })
+                        .collect();
+                    engine.dflash_draft(device.metal(), &view, &requests, want)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no text engine")),
+            }
+        }
+
+        /// One DSpine draft over `(seat, anchor)` requests, bypassing the draft made ahead.
+        #[cfg(test)]
+        pub(crate) fn dspine_batch(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            requests: &[(usize, u32)],
+            want: usize,
+        ) -> crate::refusal::AppleResult<Vec<Vec<u32>>> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Hybrid(engine) => engine.dspine_draft(device.metal(), &view, requests, want),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// One MTP draft pass over `(seat, token)` requests, bypassing the ahead-of-time draft.
+        #[cfg(test)]
+        pub(crate) fn mtp_batch(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            requests: &[(usize, u32)],
+            depth: usize,
+        ) -> crate::refusal::AppleResult<Vec<Vec<u32>>> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Hybrid(engine) => {
+                    engine.mtp_draft_rows(device.metal(), &view, requests, depth)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine("no hybrid engine")),
+            }
+        }
+
+        /// Takes the drafter away.
+        pub(crate) fn detach_drafter(&mut self) {
+            match self {
+                Self::Hybrid(engine) => {
+                    engine.detach_mtp();
+                    engine.detach_dflash();
+                    engine.detach_dspine();
+                }
+                Self::Dense(engine) => engine.detach_dflash(),
+                _ => {}
+            }
+        }
+
+        /// Whether the attached head can draft for `seat` now.
+        pub(crate) fn can_draft(&self, seat: usize) -> bool {
+            match self {
+                Self::Hybrid(engine) => {
+                    engine.mtp_can_draft(seat)
+                        || engine.dflash_can_draft(seat)
+                        || engine.dspine_can_draft(seat)
+                }
+                Self::Dense(engine) => engine.dflash_can_draft(seat),
+                _ => false,
+            }
+        }
+
+        /// Starts the MTP head at `position` for `seat`, as an attach does.
+        #[cfg(test)]
+        pub(crate) fn start_head_at(&mut self, seat: usize, position: usize) {
+            if let Self::Hybrid(engine) = self {
+                engine.mtp_start_at(seat, position);
+            }
+        }
+
+        /// The MTP head's cache of `seat` (see `HybridEngine::mtp_rows`).
+        #[cfg(test)]
+        pub(crate) fn head_rows(&self, seat: usize) -> Option<(usize, usize, Vec<f32>, Vec<f32>)> {
+            match self {
+                Self::Hybrid(engine) => engine.mtp_rows(seat),
+                _ => None,
+            }
+        }
+
+        /// Poisons the MTP head's cache of `seat` from physical row `row` on.
+        #[cfg(test)]
+        pub(crate) fn poison_head_from(&mut self, seat: usize, row: usize) {
+            if let Self::Hybrid(engine) = self {
+                engine.mtp_poison_from(seat, row);
+            }
+        }
+
+        /// The most tokens one draft proposes: the DFlash or DSpine block less its anchor, or the
+        /// MTP head's chain.
+        pub(crate) fn draft_limit(&self) -> usize {
+            match self {
+                Self::Hybrid(engine) if engine.dspine_block() > 0 => engine.dspine_block(),
+                Self::Hybrid(engine) if engine.dflash_block() > 0 => engine.dflash_block(),
+                Self::Dense(engine) if engine.dflash_block() > 0 => engine.dflash_block(),
+                _ => super::MTP_DRAFT_DEPTH,
+            }
+        }
+
+        /// **Up to `depth` tokens the head drafts for `seat`** after `last_token`.
+        pub(crate) fn draft_tokens(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            last_token: u32,
+            depth: usize,
+        ) -> crate::refusal::AppleResult<Vec<u32>> {
+            let view = view_of(arena)?;
+            match self {
+                // a seat whose verify could not back its checkpoint drafts nothing (no room asked, nothing held)
+                Self::Hybrid(engine) if !engine.can_back_a_shadow(seat) => Ok(Vec::new()),
+                Self::Hybrid(engine) if engine.dspine_block() > 0 => {
+                    engine.dspine_draft_one(device.metal(), &view, seat, last_token, depth)
+                }
+                Self::Hybrid(engine) if engine.dflash_block() > 0 => {
+                    engine.dflash_draft_one(device.metal(), &view, seat, last_token, depth)
+                }
+                Self::Hybrid(engine) => {
+                    engine.mtp_draft(device.metal(), &view, seat, last_token, depth)
+                }
+                Self::Dense(engine) if engine.dflash_block() > 0 => {
+                    engine.dflash_draft_one(device.metal(), &view, seat, last_token, depth)
+                }
+                Self::Dense(_)
+                | Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this Metal engine has no MTP head",
+                )),
+            }
+        }
+
+        /// Ends `seat`'s verify keeping its first `kept` rows.
+        pub(crate) fn commit_verified(
+            &mut self,
+            device: &PlatformDevice,
+            seat: usize,
+            kept: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.commit_verified(seat, kept),
+                Self::Hybrid(engine) => engine.commit_verified(device.metal(), seat, kept),
+                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {
+                    Err(crate::refusal::AppleRefusal::NoEngine(
+                        "the Metal encoder does not compute generation",
+                    ))
+                }
+            }
+        }
+
+        /// Positions the first seat holds (tests only).
+        #[cfg(test)]
+        pub(crate) fn held(&self) -> usize {
+            match self {
+                Self::Dense(engine) => engine.seats().held(0),
+                Self::Hybrid(engine) => engine.held(),
+                Self::Encoder(engine) => engine.seat_pool().held(0),
+                Self::Speech(engine) => engine.pool().held(0),
+                Self::Voice(_) | Self::Vision(_) => 0,
+            }
+        }
+
+        /// Whether each staging slot of a streamed dense engine holds nothing but zeros (tests only).
+        #[cfg(test)]
+        pub(crate) fn staging_slots_zeroed(&self) -> Vec<bool> {
+            match self {
+                Self::Dense(engine) => engine.staging_slots_zeroed(),
+                Self::Hybrid(engine) => engine.staging_slots_zeroed(),
+                _ => Vec::new(),
+            }
+        }
+
+        /// One engine step on the first seat with any pass length, as the tests drive the engine's
+        /// own refusals (the ABI's window check stands in front of some of them).
+        #[cfg(test)]
+        pub(crate) fn step_directly(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            first: usize,
+            tokens: &[u32],
+            chunk: usize,
+        ) -> crate::refusal::AppleResult<Vec<f32>> {
+            self.step_from(device, arena, 0, first, tokens, chunk, super::Pick::Logits)
+                .map(super::PassAnswers::into_rows)
+        }
+    }
+
+    /// **The int8 copies a model holds under the W8A8 plan, priced from its metadata**: the mixed schedule's
+    /// ([`crate::hybrid::i8::hybrid_planes_priced`], the hybrid engine) and the dense schedule's
+    /// ([`crate::engine::dense_i8_planes_priced`]). `None` for a model no engine makes copies for (an encoder, a
+    /// speech or voice model, a vision tower: the plan is refused for them when the engine is cut).
+    pub(crate) fn prompt_int8_planes_priced(
+        metadata: &tenta_execution_artifact::ResidentMetadata,
+        page: u64,
+    ) -> crate::refusal::AppleResult<Option<u64>> {
+        if metadata.vision.is_some()
+            || crate::encoder_layout::EncoderFamily::of(&crate::placement::shape_repr(
+                &metadata.shape,
+            ))
+            .is_some()
+        {
+            return Ok(None);
+        }
+        match metadata.schedule_class {
+            tenta_schedule::mixed::SCHEDULE_MIXED => {
+                crate::hybrid::i8::hybrid_planes_priced(metadata, page).map(Some)
+            }
+            DENSE_SCHEDULE_CLASS => crate::engine::dense_i8_planes_priced(metadata, page).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The schedule class ADR-0016 gives a dense transformer.
+    const DENSE_SCHEDULE_CLASS: u32 = 0;
+
+    /// The engine's view of a sealed arena: its buffers, and the spill file and plan of a run.
+    fn view_of(
+        arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+    ) -> crate::refusal::AppleResult<crate::engine::ArenaView<'_>> {
+        let stream = arena.stream();
+        Ok(crate::engine::ArenaView {
+            resident: arena.resident().metal(),
+            tail: match stream {
+                Some(stream) => Some((
+                    stream.tail.metal(),
+                    usize::try_from(stream.plan.tail_start())
+                        .map_err(|_| crate::refusal::AppleRefusal::OutOfRange)?,
+                )),
+                None => None,
+            },
+            stream: stream.map(|stream| (&stream.spill, &stream.plan)),
+        })
+    }
+
+    /// The page the kernel maps memory in.
+    pub(crate) fn page_bytes() -> Option<u64> {
+        Some(ffi::page_bytes() as u64).filter(|page| page.is_power_of_two())
+    }
+
+    /// `vm.vm_page_free_target` pages, in bytes: the free memory the kernel keeps for itself.
+    pub(crate) fn kernel_reserve_bytes() -> Option<u64> {
+        let pages = ffi::sysctl_unsigned(c"vm.vm_page_free_target")?;
+        pages.checked_mul(page_bytes()?)
+    }
+
+    /// This process's physical footprint, or `None` where the kernel does not answer it.
+    pub(crate) fn process_footprint_bytes() -> Option<u64> {
+        ffi::task_phys_footprint().filter(|bytes| *bytes > 0)
+    }
+
+    /// What this process has allocated through the system's default Metal device now
+    /// (`MTLDevice.currentAllocatedSize`, without the files mapped into it: `crate::device::device_count`), or `None`
+    /// where there is no device.
+    pub(crate) fn device_allocated_bytes() -> Option<u64> {
+        ffi::MtlDevice::system_default()
+            .map(|device| crate::device::device_count(device.current_allocated_bytes()))
+    }
+
+    /// The kernel's page counters [`crate::placement::reclaimable_room`] is made of, or `None`
+    /// where the kernel does not publish one of them.
+    pub(crate) fn os_page_counts() -> Option<crate::placement::OsPageCounts> {
+        // the counters' numeric names are looked up once; each value is read live at every call
+        static NAMES: std::sync::OnceLock<Option<[ffi::SysctlName; 5]>> =
+            std::sync::OnceLock::new();
+        let names = NAMES
+            .get_or_init(|| {
+                Some([
+                    ffi::SysctlName::of(c"vm.page_free_count")?,
+                    ffi::SysctlName::of(c"vm.page_pageable_external_count")?,
+                    ffi::SysctlName::of(c"vm.page_purgeable_count")?,
+                    ffi::SysctlName::of(c"vm.page_purgeable_wired_count")?,
+                    ffi::SysctlName::of(c"vm.vm_page_free_target")?,
+                ])
+            })
+            .as_ref()?;
+        Some(crate::placement::OsPageCounts {
+            free: names[0].unsigned()?,
+            pageable_external: names[1].unsigned()?,
+            purgeable: names[2].unsigned()?,
+            purgeable_wired: names[3].unsigned()?,
+            free_target: names[4].unsigned()?,
+        })
+    }
+
+    /// `kern.osrelease`: the Darwin kernel release this process runs on.
+    pub(crate) fn kernel_release() -> Option<String> {
+        ffi::sysctl_string(c"kern.osrelease")
+    }
+}
+
+#[cfg(not(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+)))]
+mod imp {
+    use crate::capability::DeviceFacts;
+    use crate::error::MetalError;
+
+    /// No Metal device exists in this build.
+    pub(crate) enum PlatformDevice {}
+
+    /// No promise exists in this build.
+    pub(crate) enum PlatformPromise {}
+
+    impl PlatformDevice {
+        pub(crate) fn open_default() -> Result<Self, MetalError> {
+            Err(MetalError::NoDevice)
+        }
+
+        pub(crate) fn can_give(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn facts(&self) -> DeviceFacts {
+            match *self {}
+        }
+
+        pub(crate) fn owned_allocated_bytes(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn allocate_as(
+            &self,
+            _holding: super::HeldAs,
+            _bytes: usize,
+        ) -> Result<PlatformBuffer, MetalError> {
+            match *self {}
+        }
+
+        pub(crate) fn room_now(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn named(
+            &self,
+            _refusal: crate::refusal::AppleRefusal,
+        ) -> crate::refusal::AppleRefusal {
+            match *self {}
+        }
+
+        pub(crate) fn promised(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn backed(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn report_baseline(&self, _headroom: u64, _total: u64) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn promise_fixed(&self, _bytes: u64) -> Result<PlatformPromise, u64> {
+            match *self {}
+        }
+
+        pub(crate) fn promise_graph(
+            &self,
+            _bytes: u64,
+        ) -> Result<PlatformPromise, tenta_cache::one_budget::Shortfall> {
+            match *self {}
+        }
+
+        pub(crate) fn allocate_promised(
+            &self,
+            _promise: &mut PlatformPromise,
+            _bytes: usize,
+        ) -> Result<PlatformBuffer, MetalError> {
+            match *self {}
+        }
+
+        pub(crate) fn top_up(&self, _promise: &mut PlatformPromise, _bytes: u64) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn make_library(&self) {
+            match *self {}
+        }
+
+        pub(crate) fn submit_empty(&self) -> Result<(), MetalError> {
+            match *self {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn run_graph(
+            &self,
+            _program: &tenta_schedule::graph::GraphProgram,
+            _fused: &tenta_schedule::graph::FusedProgram,
+            _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
+            _weight_offsets: &[u64],
+            _arena: &mut PlatformBuffer,
+            _weights: &mut PlatformBuffer,
+            _inputs: &[&[u8]],
+            _outputs: &mut [&mut [u8]],
+        ) -> Result<f64, MetalError> {
+            match *self {}
+        }
+    }
+
+    /// No Metal buffer exists in this build.
+    pub(crate) enum PlatformBuffer {}
+
+    impl PlatformBuffer {
+        pub(crate) fn len(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn allocated_bytes(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn bytes(&self) -> &[u8] {
+            match *self {}
+        }
+
+        pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+            match *self {}
+        }
+    }
+
+    /// No engine exists in this build.
+    /// No Metal engine off macOS: nothing to price.
+    pub(crate) fn prompt_int8_planes_priced(
+        _metadata: &tenta_execution_artifact::ResidentMetadata,
+        _page: u64,
+    ) -> crate::refusal::AppleResult<Option<u64>> {
+        Ok(None)
+    }
+
+    pub(crate) enum PlatformEngine {}
+
+    impl PlatformEngine {
+        pub(crate) fn set_prompt_int8(&mut self, _on: bool) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn make_prompt_int8(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn cut_voice(
+            device: &PlatformDevice,
+            _metadata: &tenta_execution_artifact::ResidentMetadata,
+            _constants: &[u8],
+        ) -> crate::refusal::AppleResult<Self> {
+            match *device {}
+        }
+
+        pub(crate) fn cut_vision(
+            device: &PlatformDevice,
+            _metadata: &tenta_execution_artifact::ResidentMetadata,
+            _weights: &[u8],
+            _constants: &[u8],
+            _seats: usize,
+            _budget: Option<u64>,
+            _account: (u64, u64),
+        ) -> crate::refusal::AppleResult<Self> {
+            match *device {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn cut(
+            device: &PlatformDevice,
+            _metadata: &tenta_execution_artifact::ResidentMetadata,
+            _constants: &[u8],
+            _weights_base: usize,
+            _constants_base: usize,
+            _seats: crate::placement::SeatPlan,
+            _streaming: Option<&tenta_pool_runtime::weights::WeightPlan>,
+        ) -> crate::refusal::AppleResult<Self> {
+            match *device {}
+        }
+
+        pub(crate) fn cut_pass_scratch(
+            &mut self,
+            device: &PlatformDevice,
+            _shape: &tenta_device::plugin::repr::ModelShapeRepr,
+            _chunk: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match *device {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_from(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _first: usize,
+            _tokens: &[u32],
+            _chunk: usize,
+            _pick: super::Pick,
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            match *self {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_into(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _first: usize,
+            _tokens: &[u32],
+            _chunk: usize,
+            _into: &mut [u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn image_width(&self) -> Option<usize> {
+            match *self {}
+        }
+        pub(crate) fn image_cursor(&self, _seat: usize) -> tenta_schedule::image_rows::ImageCursor {
+            match *self {}
+        }
+        pub(crate) fn tower_facts(&self) -> Option<(usize, usize)> {
+            match *self {}
+        }
+        pub(crate) fn tower_windows(
+            &self,
+            _seat: usize,
+        ) -> Option<(usize, Vec<tenta_schedule::image_rows::WindowGrid>)> {
+            match *self {}
+        }
+        pub(crate) fn tower_row_bytes(
+            &self,
+            _seat: usize,
+            _start: usize,
+            _count: usize,
+        ) -> Option<Vec<u8>> {
+            match *self {}
+        }
+        pub(crate) fn tower_busy(&self) -> bool {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_into_images(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _first: usize,
+            _tokens: &[u32],
+            _chunk: usize,
+            _into: &mut [u8],
+            _images: &super::ImageCall<'_>,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_from_images(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _first: usize,
+            _tokens: &[u32],
+            _chunk: usize,
+            _images: &super::ImageCall<'_>,
+            _pick: super::Pick,
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            match *self {}
+        }
+        pub(crate) fn cross_region(&self) -> tenta_device::plugin::repr::CrossRegionRepr {
+            match *self {}
+        }
+        pub(crate) fn encode_features(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _window: &tenta_device::plugin::repr::FeatureWindowInput<'_>,
+        ) -> crate::refusal::AppleResult<usize> {
+            match *self {}
+        }
+        pub(crate) fn drop_cross(&mut self, _seat: usize) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+        pub(crate) fn budget_mapped(&self) -> Option<u64> {
+            match *self {}
+        }
+        pub(crate) fn admit_generation(&self) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+        pub(crate) fn encode_window(&self) -> usize {
+            match *self {}
+        }
+        pub(crate) fn hidden(&self) -> crate::refusal::AppleResult<usize> {
+            match *self {}
+        }
+        pub(crate) fn check_encode(
+            &self,
+            _seat: usize,
+            _tokens: &[u32],
+            _output: u32,
+            _selected: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+        pub(crate) fn encode(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _tokens: &[u32],
+            _output: u32,
+            _selected: &[u32],
+        ) -> crate::refusal::AppleResult<Vec<f32>> {
+            match *self {}
+        }
+
+        pub(crate) fn packs(&self, _length: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn encode_packed(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _inputs: &[&[u32]],
+            _output: u32,
+            _selected: &[&[u32]],
+        ) -> crate::refusal::AppleResult<Vec<Vec<f32>>> {
+            match *self {}
+        }
+
+        pub(crate) fn vocabulary(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn voice_facts(
+            &self,
+        ) -> crate::refusal::AppleResult<crate::model_load::VoiceFacts> {
+            match *self {}
+        }
+
+        pub(crate) fn synthesize_voice(
+            &mut self,
+            _device: &PlatformDevice,
+            _ids: &[u32],
+            _scales: [f32; 3],
+            _seed: u64,
+            _out: &mut [f32],
+        ) -> crate::refusal::AppleResult<usize> {
+            match *self {}
+        }
+
+        pub(crate) fn trim_released(
+            &mut self,
+            _device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<Vec<(u32, u32)>> {
+            match *self {}
+        }
+
+        pub(crate) fn refit_budget(&mut self) {
+            match *self {}
+        }
+
+        pub(crate) fn seat_figures(
+            &self,
+            _seat: usize,
+        ) -> crate::refusal::AppleResult<crate::placement::SeatFigures> {
+            match *self {}
+        }
+
+        pub(crate) fn seat_count(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn pool_jobs_mut(&mut self) -> Option<&mut crate::pool_copies::PoolJobs> {
+            match *self {}
+        }
+
+        pub(crate) fn store_figures(&self) -> (u64, u64, u64) {
+            match *self {}
+        }
+
+        pub(crate) fn seat_on_disk(&self, _seat: usize) -> Option<crate::refusal::AppleRefusal> {
+            match *self {}
+        }
+
+        pub(crate) fn settle_spill_jobs(
+            &mut self,
+            _device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn attach_disk_store(
+            &mut self,
+            _device: &PlatformDevice,
+            _directory: &std::path::Path,
+            _disk_bytes: u64,
+            _sealed: bool,
+            _rows: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn shares_prefixes(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn folds_recurrence(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn standing_cut_exact(&self, _pass: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn snapshot_page_bytes(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn snapshot_state(
+            &mut self,
+            _seat: usize,
+        ) -> crate::refusal::AppleResult<Vec<u8>> {
+            match *self {}
+        }
+
+        pub(crate) fn snapshot_record_bytes(&self) -> Option<u64> {
+            match *self {}
+        }
+
+        pub(crate) fn hold_snapshot_record(
+            &mut self,
+            _device: &PlatformDevice,
+            _bytes: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn release_snapshot_record(
+            &mut self,
+            _bytes: u64,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn budget_free_bytes(&self) -> Option<u64> {
+            match *self {}
+        }
+
+        pub(crate) fn attach_state(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _blocks: &[u32],
+            _page: &[u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn share_prefix(
+            &mut self,
+            _seat: usize,
+            _positions: usize,
+        ) -> crate::refusal::AppleResult<Vec<u32>> {
+            match *self {}
+        }
+
+        pub(crate) fn adopt_prefix(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _blocks: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn unshare_prefix(
+            &mut self,
+            _blocks: &[u32],
+        ) -> crate::refusal::AppleResult<usize> {
+            match *self {}
+        }
+
+        pub(crate) fn prefix_holding(&self, _blocks: &[u32], _seat: usize) -> (usize, usize) {
+            match *self {}
+        }
+
+        pub(crate) fn transfer_shape(
+            &self,
+        ) -> crate::refusal::AppleResult<crate::transfer_image::TransferShape> {
+            match *self {}
+        }
+
+        pub(crate) fn read_prefix_kv(
+            &self,
+            _blocks: &[u32],
+            _offset: usize,
+            _destination: &mut [u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn park_seat(
+            &mut self,
+            _seat: usize,
+            _positions: usize,
+        ) -> crate::refusal::AppleResult<
+            Option<(
+                crate::transfer_image::ImageBytes,
+                Option<crate::transfer_image::ImageBytes>,
+            )>,
+        > {
+            match *self {}
+        }
+
+        pub(crate) fn import_image(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _positions: usize,
+            _kv: &[u8],
+            _page: Option<&[u8]>,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn seat_acquired(&self, _seat: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn seat_import_holds(
+            &self,
+            _seat: usize,
+            _range: (usize, usize),
+            _blocks: &[u32],
+        ) -> crate::refusal::AppleResult<bool> {
+            match *self {}
+        }
+
+        pub(crate) fn seat_range_blocks(
+            &self,
+            _seat: usize,
+            _start: usize,
+            _end: usize,
+        ) -> crate::refusal::AppleResult<Option<Vec<u32>>> {
+            match *self {}
+        }
+
+        pub(crate) fn read_seat_body(
+            &mut self,
+            _seat: usize,
+            _blocks: &[u32],
+            _offset: usize,
+            _destination: &mut [u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn write_seat_body(
+            &mut self,
+            _seat: usize,
+            _blocks: &[u32],
+            _offset: usize,
+            _source: &[u8],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn seat_stands_at(&self, _seat: usize, _start: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn begin_seat_import(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _range: (usize, usize),
+        ) -> crate::refusal::AppleResult<Result<Vec<u32>, u32>> {
+            match *self {}
+        }
+
+        pub(crate) fn finish_seat_import(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _range: (usize, usize),
+            _blocks: &[u32],
+        ) -> crate::refusal::AppleResult<bool> {
+            match *self {}
+        }
+
+        pub(crate) fn abandon_seat_import(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _range: (usize, usize),
+            _blocks: &[u32],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn back_batch(
+            &mut self,
+            _device: &PlatformDevice,
+            _writes: &[(usize, usize, usize)],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn admit_batch(
+            &self,
+            _reaches: &[(usize, usize)],
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn admit_import(
+            &mut self,
+            _device: &PlatformDevice,
+            _reaches: &[(usize, usize)],
+        ) -> crate::refusal::AppleResult<bool> {
+            match *self {}
+        }
+
+        pub(crate) fn batch_room(
+            &self,
+            _reaches: &[(usize, usize)],
+        ) -> crate::placement::BatchRoom {
+            match *self {}
+        }
+
+        pub(crate) fn import_fit(&self, _image_blocks: u64) -> tenta_pool_runtime::ImportFit {
+            match *self {}
+        }
+
+        pub(crate) fn reserve_seat(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _positions: usize,
+        ) -> crate::refusal::AppleResult<Option<(usize, usize)>> {
+            match *self {}
+        }
+
+        pub(crate) fn truncate_seat(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _positions: usize,
+        ) -> crate::refusal::AppleResult<usize> {
+            match *self {}
+        }
+
+        pub(crate) fn release_seat(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn acquire_seat(
+            &mut self,
+            _device: &PlatformDevice,
+        ) -> crate::refusal::AppleResult<Result<usize, u32>> {
+            match *self {}
+        }
+
+        pub(crate) fn retire_seat(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn seat_supply(&self) -> (u64, u64) {
+            match *self {}
+        }
+
+        pub(crate) fn acquire_record_bytes(&self) -> u64 {
+            match *self {}
+        }
+
+        pub(crate) fn verify_pending(&self, _seat: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn pending_rows(&self, _seat: usize) -> Option<usize> {
+            match *self {}
+        }
+
+        pub(crate) fn attach_drafter_shared(
+            &mut self,
+            _device: &PlatformDevice,
+            _target: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _arena: &std::sync::Arc<tenta_pool_runtime::weights::StreamArena<PlatformBuffer>>,
+            _image: (usize, usize),
+            _declared: &crate::model_load::DrafterShape,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn detach_drafter(&mut self) {
+            match *self {}
+        }
+
+        pub(crate) fn can_draft(&self, _seat: usize) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn note_prompt_end(&mut self, _seat: usize, _prompt_end: Option<usize>) {
+            match *self {}
+        }
+
+        pub(crate) fn draft_limit(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn draft_tokens(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _last_token: u32,
+            _depth: usize,
+        ) -> crate::refusal::AppleResult<Vec<u32>> {
+            match *self {}
+        }
+
+        pub(crate) fn step_batch(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _steps: &[(usize, usize, u32)],
+            _chunk: usize,
+            _picked: &[super::Pick],
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            match *self {}
+        }
+
+        pub(crate) fn verify_batch(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _runs: &[(usize, usize, &[u32])],
+            _picked: &[super::Pick],
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            match *self {}
+        }
+
+        pub(crate) fn commit_verified(
+            &mut self,
+            _device: &PlatformDevice,
+            _seat: usize,
+            _kept: usize,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+    }
+
+    pub(crate) fn page_bytes() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn kernel_reserve_bytes() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn process_footprint_bytes() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn device_allocated_bytes() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn os_page_counts() -> Option<crate::placement::OsPageCounts> {
+        None
+    }
+
+    pub(crate) fn kernel_release() -> Option<String> {
+        None
+    }
+}

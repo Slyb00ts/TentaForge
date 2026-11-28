@@ -1,0 +1,37 @@
+[package]
+name = "tenta-pool-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The device's one ledger and its accounts (ADR-0069 step 2a): a pool device answers the account its
+# extents draw on. The capacity descriptor only, as every backend takes it: `default-features =
+# false` leaves the cache runtime (classes, keys, the radix tree) out.
+tenta-cache = { path = "../cache", default-features = false }
+# Weight streaming (ADR-0040 under ADR-0069, `weights`): the three-tier decision every backend makes, and the
+# spill file, the staging slots' ledger, the stream's fault and the per-leaf check the driver runs.
+tenta-placement-host = { path = "../placement-host" }
+tenta-spill = { path = "../spill" }
+# The asynchronous step's ticket book (ADR-0069 step 5, `tickets`): the status a poll answers and the greedy pick
+# record a chained round's collect answers, the ABI's own types; and the transfer engine's book (step 3, slice 3a-2):
+# group 44's representations and their rules (`TransferSegmentRepr`, `TransferStateRepr`, `TransferAsyncLimitsRepr`,
+# `TRANSFER_MAX_SEGMENTS`), the same ones the in-process adapter holds the host to, so the two sides cannot drift.
+tenta-device = { path = "../device" }
+
+# The drafter ring's reclaim bound (`RING_RECLAIM_PASSES`, ADR-0069 step 4a's records): one constant, defined where
+# the drafters' artifact is (sha2 and core-types only).
+tenta-execution-artifact = { path = "../execution-artifact" }
+
+# The key/value disk tier's seal (ADR-0069 B2, `kv_disk`, `--nvme-seal on`): AES-256-GCM under a key held only in this
+# process, in `ring`'s assembly (pinned exactly in the workspace; the owner's approval of 2026-11-23).
+ring.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# the codec's frozen image digests
+sha2 = { workspace = true }

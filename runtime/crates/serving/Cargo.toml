@@ -1,0 +1,195 @@
+[package]
+name = "tenta-serving"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+original-static-entry = ["tenta-device/original-static-entry"]
+# The deterministic ports the crate's own tests run against, exported so a measurement harness can
+# use exactly the same wiring the tests do rather than a second copy of it. Off by default: a
+# shipped library must not carry a credential verifier that accepts a constant. It also opens the
+# conforming plugin fixture of `tenta-device` to a composition root's tests (`plugin::fixture`),
+# which is how `runtime/tools/tenta` loads a model through the ABI without a card; and the served
+# window a test names (`placement::ServedWindow::for_a_test`), for that root's tests of the lines it
+# prints (TF-P02-068 phase C, slice S4).
+fixture = ["tenta-device/fixture", "tenta-placement-host/fixture", "tenta-tokenizer/fixture"]
+
+[[example]]
+name = "host-overhead"
+required-features = ["fixture"]
+
+[[example]]
+name = "http-round-trip"
+required-features = ["fixture"]
+
+[dependencies]
+sha2.workspace = true
+# **The AEAD the prefix file tiers seal with** (TF-P02-068 slice N4, accepted as decision 5 of
+# `evidence/TF-P02-068/nvme-tier-disposition-2026-09-26.md`): RustCrypto AES-256-GCM, pure Rust,
+# pinned exactly in the workspace with `default-features = false` and `aes` + `zeroize`, so no
+# `getrandom`/`rand_core` edge comes with it and the key schedule is overwritten on drop. The
+# dependency tree it adds and each crate's license are recorded in
+# `evidence/TF-P02-068/n4-prefix-disk-encryption-2026-09-26.md`.
+aes-gcm.workspace = true
+# The buffer the raw key lives in for as long as the cipher's constructor needs it.
+zeroize.workspace = true
+# The exclusive lock on a prefix tier's directory, the same crate `tenta-security` locks its journal
+# with.
+fs2.workspace = true
+# **The persistent disk tier's manifest** (ADR-0056,
+# `--prefix-cache-disk-persist`): every entry's row and its per-entry key wrapped under the operator's
+# master key, in one SQLite database in WAL mode, so a restart finds what the disk holds and a
+# killed process leaves a manifest that recovers. The UI's crate and version, SQLite bundled.
+rusqlite.workspace = true
+tenta-execution-artifact = { path = "../execution-artifact" }
+# **The `mxfp4-unit-r16` tile** (ADR-0068 §4.1): the one definition of the resident layout the W4A8
+# product reads, which the routed-stream producer re-lays the converted file's expert units and dense
+# MXFP4 matrices into at load (ADR-0016 amendment of 2026-11-12). A leaf crate of `tenta-cpu-simd`.
+tenta-w4a8 = { path = "../w4a8" }
+# The identities, the secure clock and the content hash. One vocabulary, not a second one.
+tenta-core-types = { path = "../core-types" }
+# Chapter 38.1 itself: the twenty-six steps, the recorder that refuses one out of order, the commit,
+# the outbox and the streaming detokenizer. This crate drives that flow; it does not restate it.
+tenta-request-runtime = { path = "../request-runtime" }
+# Prompt-lookup drafting and the greedy acceptance walk the executor backend speculates with
+# (TF-P02-021). Every crate it depends on is already in this graph.
+tenta-speculative = { path = "../speculative" }
+# The `SecurityContext`, the live authorization state machine and the audit sink. Authentication and
+# quota are this crate's, because `tenta-security` names them as explicitly not its own.
+tenta-security = { path = "../security" }
+# The bounded, hand-written JSON reader for untrusted request bodies. A second JSON parser in this
+# workspace would be a second set of limits to keep in agreement by hand.
+tenta-structured-output = { path = "../structured-output" }
+# Chapter 21's ordered output transforms: the sampling pipeline, the logit processors and the
+# counter-based generator that `TF-P02-022` built and nothing on the serving path called. The core
+# takes the edge rather than `runtime/tools/tenta`, because `E139` refuses a direct edge from the
+# entry binary to any crate this core reaches — so a step-19 program in the binary could not reach a
+# real sampler at all, and would have had to write a second one.
+tenta-processors = { path = "../processors" }
+# The capacity descriptor, re-exported so `runtime/tools/tenta` reaches it through the core. Already
+# inside this crate's closure through `tenta-processors`, which binds a processor version into a
+# cache key, so naming it here changes no reachability the measured-path rule reads. The binary's
+# own direct edge went with the same ruling the lead made for `tenta-model-formats` on 2026-08-21:
+# when a crate becomes reachable from the core, the edge goes, not the rule.
+tenta-cache = { path = "../cache" }
+# The measurement record, the ADR-0003 protocol and the host-overhead decomposition. This crate is
+# also the only one that may mint a production measured path.
+tenta-telemetry = { path = "../telemetry" }
+# The frozen model file itself. Opening one is admission — steps 1 to 3 of `ARCH-REQUEST-FLOW` —
+# and `ADR-0004` gives the measured path one entry, so the core opens the file and
+# `runtime/tools/tenta` reaches the format crate through here. The lead's ruling of 2026-08-21 chose
+# this direction over the alternative, which was to stop the core reaching the tokenizer; tokenization
+# is step 5 and has to live inside the core.
+tenta-model-formats = { path = "../model-formats" }
+# Speech recognition (TF-P02-081): the audio front end and the decision loops the speech route drives, both
+# pure functions of samples and logits rows.
+tenta-audio = { path = "../audio" }
+# The zlib size of a text, which the reference measures repetition with (compression ratio).
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+tenta-whisper = { path = "../whisper" }
+tenta-tts = { path = "../tts" }
+# Step 5 itself. Already inside this crate's closure through `tenta-structured-output`, so naming it
+# here changes no reachability the measured-path rule reads — it only lets the core install the real
+# encoder behind its own `PromptEncoder` port instead of driving a step with nothing behind it.
+tenta-tokenizer = { path = "../tokenizer" }
+# Step 4 itself, for the same reason and by the same ruling. Rendering a chat template is a step of
+# `ARCH-REQUEST-FLOW` — `data/measured-path.md` names it in the sentence that argues the conduit
+# list — so it belongs inside the core rather than beside the entry, exactly as step 5 does. This
+# crate's `template.rs` is the consumer. The reach is free: `tenta-templates` depends on
+# `tenta-core-types`, `tenta-processors` and `tenta-request-runtime`, all three already inside this
+# closure, so the measured-path reachability walk reads no new crate at all.
+tenta-templates = { path = "../templates" }
+# The isolation and batch-mutation declarations a backend makes about itself. Already inside this
+# crate's closure through `tenta-request-runtime`, so naming it here changes no reachability the
+# measured-path rule reads — it only lets `execute.rs` carry a backend's own declaration to the flow
+# instead of the core inventing one on the backend's behalf.
+tenta-device = { path = "../device" }
+# **The member mesh of a tensor group across plugin instances** (ABI 25 group 27, ADR-0049 slice
+# S24-13a, `member`): the portable connection whose handshake proves the group's secret both ways,
+# its frames and its control gate. Already in this graph through `tenta-collectives`; the edge is
+# direct because `member` names its types.
+tenta-transport = { path = "../transport" }
+# The slot registry the flow takes its `RequestSlotLease` from at step 9. Only the fixture wiring
+# names one — the library hands the whole setup to the `FlowRuntime` port and never sees a slot —
+# and it is already inside this crate's closure through `tenta-request-runtime`, so it changes no
+# reachability the measured-path rule reads.
+tenta-executor = { path = "../executor" }
+# The online scheduler of chapter 23: `WorkItem`, the objective, the fairness ledger and the one
+# `grant` that picks which of several in-flight requests takes the next step. The edge is declared
+# here and **not** in `runtime/tools/tenta`, which is the whole of the `E139` answer: every crate
+# `tenta-scheduler` reaches is already inside this core's closure, so the binary gains exactly one
+# crate and reaches it through the entry rather than round it. A direct edge from the binary would
+# have been the bypass the measured-path rule names — the same ruling the lead made for
+# `tenta-model-formats` on 2026-08-21 and for `tenta-cache` on 2026-08-26: the edge goes to the
+# core, not to the entry.
+tenta-scheduler = { path = "../scheduler" }
+# The five vocabularies `tenta-scheduler` speaks, named here so the core can build a `WorkItem` and
+# a `GroupingKey` without a second definition of either. Every one of them is already inside this
+# crate's closure through `tenta-request-runtime` and `tenta-scheduler`, so naming them changes no
+# reachability the measured-path rule reads — and none of them may be a direct edge of
+# `runtime/tools/tenta`, which is why the grouping key is assembled here and not in the binary.
+# The region a work item names.
+tenta-ir = { path = "../ir" }
+# The event a work item depends on.
+tenta-memory = { path = "../memory" }
+# The structural cost unit a scheduling candidate is scored in.
+tenta-plan = { path = "../plan" }
+# The element type two grouped requests have to agree on.
+tenta-quant = { path = "../quant" }
+# The state kind, phase and layout a grouping key compares.
+tenta-state = { path = "../state" }
+# **The host half of placement** (TF-P02-068 phase C, slice S4): the pool and weight asks, the
+# served-window rule and the per-model division of one device, which this core re-exports in
+# `placement` and the binary reaches only there — `E139` refuses the binary a direct edge to a crate
+# this core reaches. **Not `tenta-placement`**, the device-side half: its two public traits cannot
+# be sealed while a backend implements them, and a normal edge to it would let this crate write a
+# device reading or an arena placer of its own and, through them, mint a baseline, a plan, a device
+# share or a decision. `the_reports_are_minted_by_this_backend_alone` in `backends/amd` refuses that
+# edge from any member but the backend; the host half depends on nothing, and cannot depend on the
+# device-side half, which depends on it.
+tenta-placement-host = { path = "../placement-host" }
+# The host processors around a graph run (TF-P02-080 S4a/S4b), and `image-decode` v1 (S4d step 4):
+# `/v1/vision/detect` decodes the uploaded file, runs the profile's input half, the graph and its
+# output half through the one entry.
+tenta-tensor-processors = { path = "../tensor-processors" }
+# **The partition core of universal tensor parallelism** (ADR-0049, slice S24-1's host half): the
+# bytes a rank's contraction shards take beside the whole model, by the floor rule the backend cuts
+# them with, so a span's pool is sized for the busiest card of any group size and not for a pair's
+# `length / 2`; and since slice S24-11 the planner, which plans a span's declared composition over
+# the probed cards and the operator's topology description. The group runtime is not called yet.
+tenta-tensor-parallel = { path = "../tensor-parallel" }
+# The process-wide CPU worker pool the JPEG decoder and the CPU graph executor lease from: a graph
+# server starts it and charges its held bytes once to its graph account (TF-P02-080 slice C,
+# PM decision 2026-10-13).
+tenta-cpu-simd = { path = "../cpu-simd" }
+# B1-B3 of an ONNX graph for `GraphSession` (TF-P02-080 S3, decision S3-5).
+tenta-model-runtime = { path = "../model-runtime" }
+# The construction budget's `GraphLoad` events `GraphSession` charges (TF-P02-080 S3, charge
+# table §2); already in the graph through `tenta-model-runtime`.
+tenta-graph = { path = "../graph" }
+# The shared graph admission, plan and fused rewrite (TF-P02-080 S6 decision S6-6): the host
+# computes a two-tier load's pinned staging from them, by the same function the backend allocates
+# it with (S6 packet §8 rule 3). A leaf of crates already in this closure.
+tenta-schedule = { path = "../schedule" }
+
+[dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../test-models" }
+# The row oracle the pick decode is compared with in the tests.
+tenta-tensor-processors = { path = "../tensor-processors", features = ["row-oracle"] }
+tenta-device = { path = "../device", features = ["fixture"] }
+# The CPU backend `GraphSession` drives end to end in the S3 controls (TF-P02-080), in process and
+# in a worker process.
+tenta-backend-cpu = { path = "../../backends/cpu", features = ["fault-injection", "matrix"] }
+tenta-model-formats = { path = "../model-formats", features = ["fixture"] }
+# `tenta-exp` v1 for S4-C9's restated task metric, which decodes the captures with the S4
+# arithmetic.
+tenta-numerics = { path = "../numerics" }
+# The independent CPU reference's Quark MXFP4 rounding, which the DSpine converter's MXFP4 blocks are
+# held to (TF-P02-104 S3): the arithmetic S2's acceptance was measured with.
+tenta-reference = { path = "../reference" }

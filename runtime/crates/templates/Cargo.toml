@@ -1,0 +1,17 @@
+[package]
+name = "tenta-templates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+tenta-core-types = { path = "../core-types" }
+# The sandbox an untrusted template is evaluated in, and the verified bundle coverage a template
+# has to be named by before it is read. Both are `TF-P02-022`'s and neither is restated here.
+tenta-processors = { path = "../processors" }
+# The canonical encoder every digest in this tree goes through. One encoder, not a fourth one.
+tenta-request-runtime = { path = "../request-runtime" }

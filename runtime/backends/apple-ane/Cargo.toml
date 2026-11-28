@@ -1,0 +1,24 @@
+[package]
+name = "tenta-backend-apple-ane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+apple-ane = []
+
+[dependencies]
+tenta-core-types = { path = "../../crates/core-types" }
+
+[lib]
+path = "src/lib.rs"
+
+[[example]]
+name = "core-ml-probe"
+required-features = ["apple-ane"]
+
+[package.metadata.tentaforge]
+target_gating = "target_os = macos or ios"
+capabilities = "none"

@@ -1,0 +1,36 @@
+[package]
+name = "tenta-kernel-forge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kernel-forge"
+path = "src/main.rs"
+
+[package.metadata.tentaforge]
+target_gating = "build-time tool, no runtime dependency"
+capabilities = "none"
+
+# The NVFP4 transcoder, for the one test that holds the product's weight path to the resident step
+# that transcoder writes rather than to a second description of it. A development dependency: the
+# tool itself links nothing but its own sources.
+[dev-dependencies]
+tenta-execution-artifact = { path = "../../crates/execution-artifact" }
+tenta-core-types = { path = "../../crates/core-types" }
+# The registry decode the lane interpreter's decode tests hold the K-quant layouts to (TF-P02-079).
+tenta-quant = { path = "../../crates/quant" }
+# The independent MLX dequantization the affine products' decode and the affine gather are held to
+# (TF-P02-079, ADR-0002): the reference shares no code with the engine.
+tenta-reference = { path = "../../crates/reference" }
+# The contract-fixed transcendental definitions the graph transcendental program transcribes (TF-P02-082): a test holds
+# the transcribed constants to the crate bit for bit.
+tenta-numerics = { path = "../../crates/numerics" }
+# The one definition of the sampled and the speculative pick (ABI 45/46 group 42,
+# `SampledPickRepr::of_row`, `SpeculativePickRepr::of_row`) the pick programs are held to on the wave
+# interpreter.
+tenta-device = { path = "../../crates/device" }
+# The W4A8 expert product's definition and its golden fixtures (TF-P02-138 F3a): the gfx1201
+# programs are held to them bit for bit on the wave interpreter.
+tenta-w4a8 = { path = "../../crates/w4a8" }

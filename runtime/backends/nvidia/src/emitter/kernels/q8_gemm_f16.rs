@@ -1,0 +1,895 @@
+// =============================================================================
+// File: q8_gemm_f16.rs
+// Description: The Q8_0 product for prompt-sized batches with the activations kept at half precision: tile-major `s8`
+//              weights against `f16` activations (the `f32` values rounded once by `f32_to_f16_rows`), so an input's
+//              activations lose 11 bits a value, not the 7 of a per-32-block `s8` quantisation. Used by the encoders.
+// Example: q8_gemm_f16_tiled(Target::Sm121a)?
+// =============================================================================
+
+//! **Arithmetic.** A weight code (`-128..=127`) is exact in `f16`, so a Q8_0 block's dot product is one pair of
+//! `mma.m16n8k16.f16` over the block's 32 elements, accumulated in `f32`, and the block's `f32` scale is applied
+//! after it: `out = sum over blocks, ascending, of fma(block_dot, scale, running)`. The activations are `f16` values (`f32`
+//! values rounded to nearest-even once, by the caller: the only rounding in the product besides the `f32` accumulation). A weight word's
+//! four codes are turned into two `f16x2` by the magic constant `1024 + (code + 128)`: no multiplication, the result
+//! exact. The `k` order inside a block is permuted (lane `t` holds elements `4t..4t+3` of each half), which a dot
+//! product does not see.
+//!
+//! **Tiling** as [`super::q8_gemm::q8_gemm_s8_tiled`]: a block is 128 weight rows by 64 tokens (eight warps of 16
+//! rows), two `cp.async` stages of one block of 32 elements of `k` (the affine product's stage holds two blocks); for few
+//! tokens ([`f16_small`]) the same kernel is built on blocks of 64 rows by 16 tokens with three stages. Parameters `w_codes` (tile-major as
+//! [`super::q8_gemm::q8_tile_major_repack`]), `w_scale` (`f32`, `K / 32` a row), `x` (`f16`, `[M][K]`), `out`
+//! (`f32`, `[M][N]`), `k`, `n`, `m`. `K` a multiple of 32, `N` of 16.
+
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::kernel::{ArgKind, LaunchConfig, Target};
+
+/// Weight rows a block covers.
+pub const F16_TILE_ROWS: u32 = 128;
+/// Tokens a block covers.
+pub const F16_TILE_TOKENS: u32 = 64;
+/// Warps (of 16 weight rows each) and tokens of a block of the small-token kernels. A product of few tokens is a serial
+/// chain of `k / 64` stage iterations that costs the same whatever its tokens (15 ms of a 5-token jina encode on the
+/// large tile), and the token tiles of eight a block walks are most of an iteration: the small kernels run blocks of 64
+/// rows and 16 tokens, so a product of up to [`F16_SMALL_LIMIT`] tokens is more blocks of fewer tiles. The accumulation of
+/// every output element is the large kernel's, block after block in ascending order, so the two kernels answer the same
+/// bits (`examples/f16_small_product_check.rs`); above the limit the large tile's reuse of a weight tile across 64 tokens wins.
+pub const F16_SMALL_WARPS: u32 = 4;
+pub const F16_SMALL_TOKENS: u32 = 16;
+/// The most tokens a product runs on the small-token kernels (measured on an RTX 3090: jina 5 tokens 15 -> 5 ms of product
+/// time, 70 tokens 15 -> 5.4, 200 tokens 16.2 -> 10.2, 330 tokens 15.4 against about 17; at 565 tokens the large tile is 17.7 against 27.5).
+pub const F16_SMALL_LIMIT: u32 = 320;
+/// Whether a product of `m` tokens is within the small-token kernels' limit (it also needs a `k` of whole stages:
+/// [`f16_small_launch_config`] answers `Some` for both).
+#[must_use]
+pub const fn f16_small(m: u32) -> bool {
+    m <= F16_SMALL_LIMIT
+}
+
+/// The block geometry of a kernel: `warps` of 16 weight rows, `tokens` a block (a multiple of 8), the `stages` of its
+/// `cp.async` ring and whether it is the small-token kernel (which names it).
+#[derive(Clone, Copy)]
+struct Geometry {
+    warps: u32,
+    tokens: u32,
+    stages: u32,
+    small: bool,
+    /// Blocks of 32 elements of `k` one stage of the Q8 and of the affine product holds.
+    q8_blocks: u32,
+    affine_blocks: u32,
+}
+
+impl Geometry {
+    const LARGE: Self = Self {
+        warps: F16_TILE_ROWS / 16,
+        tokens: F16_TILE_TOKENS,
+        stages: 2,
+        small: false,
+        q8_blocks: 1,
+        affine_blocks: 2,
+    };
+    // three stages: 4.5 ms of product time on a 5-token jina encode against 5.4 with two
+    const SMALL: Self = Self {
+        warps: F16_SMALL_WARPS,
+        tokens: F16_SMALL_TOKENS,
+        stages: 3,
+        small: true,
+        q8_blocks: 4,
+        affine_blocks: 4,
+    };
+    const fn threads(self) -> u32 {
+        32 * self.warps
+    }
+    const fn rows(self) -> u32 {
+        16 * self.warps
+    }
+    /// Bytes of one 32-element block of the stage's weights.
+    const fn a_block(self) -> u32 {
+        512 * self.warps
+    }
+}
+
+/// Token tiles a group of CTAs walks together (see the grid decode).
+const TOKEN_GROUP: u32 = 16;
+/// The layout of one stage: `bps` Q8_0 blocks of 32 elements of `k` (the geometry's `q8_blocks` or `affine_blocks`; the
+/// affine product reads its tokens' block sums in groups of two blocks at least), the weights, the activations (rows padded by 16 bytes against bank conflicts),
+/// the block scales and, for the affine product, the block biases and the tokens' block sums.
+struct StageLayout {
+    bps: u32,
+    b_row_bytes: u32,
+    b_off: u32,
+    sa_off: u32,
+    sb_off: u32,
+    sx_off: u32,
+    bytes: u32,
+}
+
+impl StageLayout {
+    const fn of(affine: bool, shape: Geometry) -> Self {
+        let bps = if affine {
+            shape.affine_blocks
+        } else {
+            shape.q8_blocks
+        };
+        let b_row_bytes = bps * 64 + 16;
+        let a_bytes = shape.a_block() * bps;
+        let b_bytes = shape.tokens * b_row_bytes;
+        let sa_bytes = shape.rows() * 4 * bps;
+        let sa_off = a_bytes + b_bytes;
+        let sb_off = sa_off + sa_bytes;
+        let sx_off = sb_off + sa_bytes;
+        Self {
+            bps,
+            b_row_bytes,
+            b_off: a_bytes,
+            sa_off,
+            sb_off,
+            sx_off,
+            bytes: if affine {
+                sx_off + shape.tokens * bps * 4
+            } else {
+                sb_off
+            },
+        }
+    }
+}
+
+/// Builds `q8_gemm_f16_tiled`.
+///
+/// # Errors
+/// Only a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn q8_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, false, Geometry::LARGE)
+}
+
+/// Builds `q8_gemm_f16_small`: [`q8_gemm_f16_tiled`] on blocks of [`F16_SMALL_WARPS`] warps and [`F16_SMALL_TOKENS`]
+/// tokens, for the products of [`f16_small`] tokens (launch [`f16_small_launch_config`]); the same bits.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, false, Geometry::SMALL)
+}
+
+/// Builds `affine_gemm_f16_small`: [`affine_gemm_f16_tiled`] on the small-token blocks.
+///
+/// # Errors
+/// Only a builder error.
+pub fn affine_gemm_f16_small(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, true, Geometry::SMALL)
+}
+
+/// Builds `affine_gemm_f16_tiled`: the same product over MLX affine weights. A weight is `scale * q + bias` with
+/// the code `q` unsigned (`0..=255`, exact in `f16`), so a block's contribution is
+/// `scale * (sum q x) + bias * (sum x)`: the code dot product on the matrix unit as above, and the bias applied
+/// to the block's sum of activations (`x_sum`, [`block_sums_f16`], `f32`, `[M][K / 32]`). Parameters as the Q8
+/// kernel's with `w_bias` (as `w_scale`, `f32`, `K / 32` a row, a group's value repeated for each of its blocks)
+/// after `w_scale` and `x_sum` after `x`. `out = sum over blocks, ascending, of fma(bias, x_sum, fma(dot, scale,
+/// running))`.
+///
+/// # Errors
+/// Only a builder error.
+pub fn affine_gemm_f16_tiled(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, true, Geometry::LARGE)
+}
+
+/// Builds `block_sums_f16`: `out[row][block] = sum of the 32 f16 values x[row][32 block ..]` as `f32` (added in
+/// ascending order, from zero). One thread a block; parameters `x, out, blocks_total`; block 256.
+///
+/// # Errors
+/// Only a builder error.
+pub fn block_sums_f16(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "block_sums_f16")?;
+    k.exact_block([256, 1, 1])?;
+    for name in ["x", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("total", ArgKind::U32)?;
+    let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
+    let (tid, idx) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+    let (past, a) = (k.reg(RegClass::Pred), k.reg(RegClass::B64));
+    let (acc, v) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+    let (pair, lo, hi) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B16),
+        k.reg(RegClass::B16),
+    );
+    let (flo, fhi) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+    let _ = v;
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("mov.u32 {idx}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {idx}, {idx}, 256, {tid};"));
+    k.line(format!("setp.ge.u32 {past}, {idx}, {total};"));
+    k.line(format!("@{past} ret;"));
+    k.line(format!("mad.wide.u32 {a}, {idx}, 64, {x};"));
+    k.line(format!("mov.b32 {acc}, 0f00000000;"));
+    for i in 0..16 {
+        k.line(format!("ld.global.b32 {pair}, [{a}+{}];", 4 * i));
+        k.line(format!("mov.b32 {{{lo}, {hi}}}, {pair};"));
+        k.line(format!("cvt.f32.f16 {flo}, {lo};"));
+        k.line(format!("cvt.f32.f16 {fhi}, {hi};"));
+        k.line(format!("add.rn.f32 {acc}, {acc}, {flo};"));
+        k.line(format!("add.rn.f32 {acc}, {acc}, {fhi};"));
+    }
+    k.line(format!("mad.wide.u32 {a}, {idx}, 4, {out};"));
+    k.line(format!("st.global.f32 [{a}], {acc};"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// The launch of `block_sums_f16` for `total` blocks.
+#[must_use]
+pub fn block_sums_launch_config(total: u32) -> Option<LaunchConfig> {
+    (total > 0).then(|| LaunchConfig {
+        grid: [total.div_ceil(256), 1, 1],
+        block: [256, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn build(target: Target, affine: bool, shape: Geometry) -> Result<PtxKernel, EmitError> {
+    let StageLayout {
+        bps,
+        b_row_bytes,
+        b_off,
+        sa_off,
+        sb_off,
+        sx_off,
+        bytes: stage_bytes,
+    } = StageLayout::of(affine, shape);
+    let (threads, tile_rows, tile_tokens, a_block) =
+        (shape.threads(), shape.rows(), shape.tokens, shape.a_block());
+    let (small, stages) = (shape.small, shape.stages);
+    let name = match (affine, small) {
+        (true, false) => "affine_gemm_f16_tiled",
+        (false, false) => "q8_gemm_f16_tiled",
+        (true, true) => "affine_gemm_f16_small",
+        (false, true) => "q8_gemm_f16_small",
+    };
+    let mut k = KernelBuilder::new(target, name)?;
+    k.exact_block([threads, 1, 1])?;
+    k.shared(stages * stage_bytes, 0);
+    let pointers: &[&str] = if affine {
+        &["w_codes", "w_scale", "w_bias", "x", "x_sum", "out"]
+    } else {
+        &["w_codes", "w_scale", "x", "out"]
+    };
+    for name in pointers {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "n", "m"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (w_codes, w_scale, x, out) = (
+        k.ld_param("w_codes")?,
+        k.ld_param("w_scale")?,
+        k.ld_param("x")?,
+        k.ld_param("out")?,
+    );
+    let (w_bias, x_sum) = if affine {
+        (Some(k.ld_param("w_bias")?), Some(k.ld_param("x_sum")?))
+    } else {
+        (None, None)
+    };
+    let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+
+    let empty = pr(&mut k);
+    k.line(format!("setp.eq.u32 {empty}, {m}, 0;"));
+    k.line(format!("@{empty} ret;"));
+    let (blocks, chunks, n_less, m_less, tiles_less, row_bytes) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    k.line(format!("shr.u32 {blocks}, {kk}, 5;"));
+    k.line(format!(
+        "shr.u32 {chunks}, {blocks}, {};",
+        bps.trailing_zeros()
+    ));
+    k.line(format!("setp.eq.u32 {empty}, {chunks}, 0;"));
+    k.line(format!("@{empty} ret;"));
+    k.line(format!("sub.u32 {n_less}, {n}, 1;"));
+    k.line(format!("sub.u32 {m_less}, {m}, 1;"));
+    k.line(format!("shr.u32 {tiles_less}, {n}, 4;"));
+    k.line(format!("sub.u32 {tiles_less}, {tiles_less}, 1;"));
+    k.line(format!("shl.b32 {row_bytes}, {kk}, 1;"));
+    let (tid, wid, lane, g, t, row_base, tok_base) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {g}, {lane}, 2;"));
+    k.line(format!("and.b32 {t}, {lane}, 3;"));
+    // Tiles are visited in groups of `TOKEN_GROUP` token tiles: inside a group the row tiles go one after another,
+    // so the CTAs in flight share a few token tiles' activations (and a few row tiles' weights) in the L2 instead of
+    // every wave streaming all the activations past one row tile.
+    {
+        let (tx, ry, id, gsz, grp, first, width, rem, rt, tt) = (
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+            r(&mut k),
+        );
+        k.line(format!("mov.u32 {tx}, %nctaid.x;"));
+        k.line(format!("mov.u32 {ry}, %nctaid.y;"));
+        k.line(format!("mov.u32 {id}, %ctaid.y;"));
+        k.line(format!("mad.lo.u32 {id}, {id}, {tx}, 0;"));
+        k.line(format!("mov.u32 {rem}, %ctaid.x;"));
+        k.line(format!("add.u32 {id}, {id}, {rem};"));
+        k.line(format!("mul.lo.u32 {gsz}, {ry}, {TOKEN_GROUP};"));
+        k.line(format!("div.u32 {grp}, {id}, {gsz};"));
+        k.line(format!("mul.lo.u32 {first}, {grp}, {TOKEN_GROUP};"));
+        k.line(format!("sub.u32 {width}, {tx}, {first};"));
+        k.line(format!("min.u32 {width}, {width}, {TOKEN_GROUP};"));
+        k.line(format!("mul.lo.u32 {rem}, {grp}, {gsz};"));
+        k.line(format!("sub.u32 {rem}, {id}, {rem};"));
+        k.line(format!("div.u32 {rt}, {rem}, {width};"));
+        k.line(format!("rem.u32 {tt}, {rem}, {width};"));
+        k.line(format!("add.u32 {tt}, {tt}, {first};"));
+        k.line(format!("mul.lo.u32 {row_base}, {rt}, {tile_rows};"));
+        k.line(format!("mul.lo.u32 {tok_base}, {tt}, {tile_tokens};"));
+    }
+    let sbase = r(&mut k);
+    k.line(format!("mov.u32 {sbase}, smem;"));
+
+    // ---- the copies of a stage ----
+    let tmp = r(&mut k);
+    // weights: bps blocks of one 16-row tile a warp: piece `tid` of each, tile `tid / 32`, lane `tid % 32`
+    let (ga, da) = (rd(&mut k), r(&mut k));
+    {
+        let (tile, lane_p, wide) = (r(&mut k), r(&mut k), rd(&mut k));
+        k.line(format!("shr.u32 {tile}, {tid}, 5;"));
+        k.line(format!("and.b32 {lane_p}, {tid}, 31;"));
+        k.line(format!("shr.u32 {tmp}, {row_base}, 4;"));
+        k.line(format!("add.u32 {tile}, {tile}, {tmp};"));
+        k.line(format!("min.u32 {tile}, {tile}, {tiles_less};"));
+        k.line(format!("mul.lo.u32 {tile}, {tile}, {blocks};"));
+        k.line(format!("mad.wide.u32 {ga}, {tile}, 512, {w_codes};"));
+        k.line(format!("mul.wide.u32 {wide}, {lane_p}, 16;"));
+        k.line(format!("add.u64 {ga}, {ga}, {wide};"));
+        k.line(format!("shl.b32 {da}, {tid}, 4;"));
+    }
+    // activations: the stage's tokens of bps * 64 bytes, 16-byte pieces `tid + threads * j`
+    let piece_total = tile_tokens * bps * 4;
+    let pieces_b = piece_total.div_ceil(threads) as usize;
+    let (token_shift, part_mask) = ((bps * 4).trailing_zeros(), bps * 4 - 1);
+    let gbs: Vec<Reg> = (0..pieces_b).map(|_| rd(&mut k)).collect();
+    let dbs: Vec<Reg> = (0..pieces_b).map(|_| r(&mut k)).collect();
+    // a thread past the stage's pieces (the small blocks have more threads than a Q8 stage has pieces) copies none
+    let guarded = piece_total % threads != 0;
+    let duty_b: Vec<Reg> = (0..pieces_b).map(|_| pr(&mut k)).collect();
+    {
+        let (token, part, row, wide) = (r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
+        for j in 0..pieces_b {
+            let (gb, db) = (gbs[j], dbs[j]);
+            k.line(format!("add.u32 {token}, {tid}, {};", threads * j as u32));
+            if guarded {
+                k.line(format!(
+                    "setp.lt.u32 {}, {token}, {piece_total};",
+                    duty_b[j]
+                ));
+            }
+            k.line(format!("and.b32 {part}, {token}, {part_mask};"));
+            k.line(format!("shr.u32 {token}, {token}, {token_shift};"));
+            k.line(format!("add.u32 {row}, {tok_base}, {token};"));
+            k.line(format!("min.u32 {row}, {row}, {m_less};"));
+            k.line(format!("mul.wide.u32 {gb}, {row}, {row_bytes};"));
+            k.line(format!("add.u64 {gb}, {gb}, {x};"));
+            k.line(format!("mul.wide.u32 {wide}, {part}, 16;"));
+            k.line(format!("add.u64 {gb}, {gb}, {wide};"));
+            k.line(format!("mad.lo.u32 {db}, {token}, {b_row_bytes}, {b_off};"));
+            k.line(format!("mad.lo.u32 {db}, {part}, 16, {db};"));
+        }
+    }
+    // the block scales of the stage's rows: one thread a row, bps words each
+    let (gs, ds, scale_duty) = (rd(&mut k), r(&mut k), pr(&mut k));
+    {
+        let row = r(&mut k);
+        k.line(format!("setp.lt.u32 {scale_duty}, {tid}, {tile_rows};"));
+        k.line(format!("add.u32 {row}, {row_base}, {tid};"));
+        k.line(format!("min.u32 {row}, {row}, {n_less};"));
+        k.line(format!("mul.lo.u32 {row}, {row}, {blocks};"));
+        k.line(format!("mad.wide.u32 {gs}, {row}, 4, {w_scale};"));
+        k.line(format!("mul.lo.u32 {ds}, {tid}, {};", 4 * bps));
+        k.line(format!("add.u32 {ds}, {ds}, {sa_off};"));
+    }
+    // affine: the rows' block biases the same way, and the tokens' block sums (one thread a token, bps words each)
+    let (gbi, dbi, gxs, dxs, sum_duty) = (rd(&mut k), r(&mut k), rd(&mut k), r(&mut k), pr(&mut k));
+    if let (Some(w_bias), Some(x_sum)) = (w_bias, x_sum) {
+        let row = r(&mut k);
+        k.line(format!("add.u32 {row}, {row_base}, {tid};"));
+        k.line(format!("min.u32 {row}, {row}, {n_less};"));
+        k.line(format!("mul.lo.u32 {row}, {row}, {blocks};"));
+        k.line(format!("mad.wide.u32 {gbi}, {row}, 4, {w_bias};"));
+        k.line(format!("mul.lo.u32 {dbi}, {tid}, {};", 4 * bps));
+        k.line(format!("add.u32 {dbi}, {dbi}, {sb_off};"));
+        k.line(format!("setp.lt.u32 {sum_duty}, {tid}, {tile_tokens};"));
+        k.line(format!("add.u32 {row}, {tok_base}, {tid};"));
+        k.line(format!("min.u32 {row}, {row}, {m_less};"));
+        k.line(format!("mul.lo.u32 {row}, {row}, {blocks};"));
+        k.line(format!("mad.wide.u32 {gxs}, {row}, 4, {x_sum};"));
+        k.line(format!("mul.lo.u32 {dxs}, {tid}, {};", 4 * bps));
+        k.line(format!("add.u32 {dxs}, {dxs}, {sx_off};"));
+    }
+    let issue = |k: &mut KernelBuilder, stage: Reg, dst: Reg| {
+        for block in 0..bps {
+            k.line(format!("add.u32 {dst}, {da}, {stage};"));
+            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+            k.line(format!("add.u32 {dst}, {dst}, {};", a_block * block));
+            k.line(format!(
+                "cp.async.cg.shared.global [{dst}], [{ga}+{}], 16;",
+                512 * block
+            ));
+        }
+        k.line(format!("add.u64 {ga}, {ga}, {};", 512 * bps));
+        for j in 0..pieces_b {
+            k.line(format!("add.u32 {dst}, {}, {stage};", dbs[j]));
+            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+            let guard = if guarded {
+                format!("@{} ", duty_b[j])
+            } else {
+                String::new()
+            };
+            k.line(format!(
+                "{guard}cp.async.cg.shared.global [{dst}], [{}], 16;",
+                gbs[j]
+            ));
+        }
+        for gb in &gbs {
+            k.line(format!("add.u64 {gb}, {gb}, {};", 64 * bps));
+        }
+        for block in 0..bps {
+            k.line(format!("add.u32 {dst}, {ds}, {stage};"));
+            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+            k.line(format!(
+                "@{scale_duty} cp.async.ca.shared.global [{dst}+{}], [{gs}+{}], 4;",
+                4 * block,
+                4 * block
+            ));
+        }
+        k.line(format!("add.u64 {gs}, {gs}, {};", 4 * bps));
+        if affine {
+            for block in 0..bps {
+                k.line(format!("add.u32 {dst}, {dbi}, {stage};"));
+                k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+                k.line(format!(
+                    "@{scale_duty} cp.async.ca.shared.global [{dst}+{}], [{gbi}+{}], 4;",
+                    4 * block,
+                    4 * block
+                ));
+            }
+            k.line(format!("add.u64 {gbi}, {gbi}, {};", 4 * bps));
+            k.line(format!("add.u32 {dst}, {dxs}, {stage};"));
+            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+            k.line(format!(
+                "@{sum_duty} cp.async.ca.shared.global [{dst}], [{gxs}], {};",
+                4 * bps
+            ));
+            k.line(format!("add.u64 {gxs}, {gxs}, {};", 4 * bps));
+        }
+        k.line("cp.async.commit_group;");
+    };
+    let (stage_reg, dst, more, issued) = (r(&mut k), r(&mut k), pr(&mut k), r(&mut k));
+    k.line(format!("mov.u32 {issued}, 0;"));
+    for s in 0..stages - 1 {
+        k.line(format!("setp.lt.u32 {more}, {issued}, {chunks};"));
+        k.line(format!("@!{more} bra SKIP{s};"));
+        k.line(format!("mov.u32 {stage_reg}, {};", s * stage_bytes));
+        issue(&mut k, stage_reg, dst);
+        k.line(format!("bra DONE{s};"));
+        k.label(&format!("SKIP{s}"))?;
+        k.line("cp.async.commit_group;");
+        k.label(&format!("DONE{s}"))?;
+        k.line(format!("add.u32 {issued}, {issued}, 1;"));
+    }
+
+    // ---- accumulators and constants ----
+    let tiles = (tile_tokens / 8) as usize;
+    let acc: Vec<[Reg; 4]> = (0..tiles)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    for c in &acc {
+        for reg in c {
+            k.line(format!("mov.b32 {reg}, 0f00000000;"));
+        }
+    }
+    let zero = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
+    for reg in zero {
+        k.line(format!("mov.b32 {reg}, 0f00000000;"));
+    }
+    let (magic, c1152) = (r(&mut k), r(&mut k));
+    k.line(format!("mov.b32 {magic}, 0x64646464;"));
+    // signed codes are biased by 128 (xor 0x80) and read as 1024 + (code + 128); unsigned ones as 1024 + q
+    k.line(format!(
+        "mov.b32 {c1152}, {};",
+        if affine { "0x64006400" } else { "0x64806480" }
+    ));
+    // this thread's addresses inside a stage
+    let (fa, fsa, fb) = (r(&mut k), r(&mut k), r(&mut k));
+    k.line(format!("mad.lo.u32 {fa}, {wid}, 512, {sbase};"));
+    k.line(format!("mad.lo.u32 {tmp}, {lane}, 16, 0;"));
+    k.line(format!("add.u32 {fa}, {fa}, {tmp};"));
+    k.line(format!(
+        "mad.lo.u32 {fsa}, {wid}, {}, {sbase};",
+        16 * 4 * bps
+    ));
+    k.line(format!("mad.lo.u32 {fsa}, {g}, {}, {fsa};", 4 * bps));
+    k.line(format!("add.u32 {fsa}, {fsa}, {sa_off};"));
+    k.line(format!("mad.lo.u32 {fb}, {g}, {b_row_bytes}, {sbase};"));
+    k.line(format!("mad.lo.u32 {fb}, {t}, 8, {fb};"));
+    k.line(format!("add.u32 {fb}, {fb}, {b_off};"));
+    let (read_off, write_off, cnt) = (r(&mut k), r(&mut k), r(&mut k));
+    let ring = stages * stage_bytes;
+    k.line(format!("mov.u32 {read_off}, 0;"));
+    k.line(format!(
+        "mov.u32 {write_off}, {};",
+        (stages - 1) * stage_bytes
+    ));
+    k.line(format!("mov.u32 {cnt}, 0;"));
+    let (wrap, again) = (pr(&mut k), pr(&mut k));
+    // fragment registers
+    let words = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
+    let afr: [[Reg; 4]; 2] = [
+        [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+        [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
+    ];
+    let (s_lo, s_hi) = (fr(&mut k), fr(&mut k));
+    let (b_lo, b_hi, fba, fx) = (fr(&mut k), fr(&mut k), r(&mut k), r(&mut k));
+    let sx = [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)];
+    if affine {
+        // this thread's bias addresses inside a stage (as the scales') and its sums': token `2t` of an 8-token tile
+        k.line(format!("sub.u32 {fba}, {fsa}, {sa_off};"));
+        k.line(format!("add.u32 {fba}, {fba}, {sb_off};"));
+        k.line(format!("mad.lo.u32 {fx}, {t}, {}, {sbase};", 8 * bps));
+        k.line(format!("add.u32 {fx}, {fx}, {sx_off};"));
+    }
+    let bf = [[r(&mut k), r(&mut k)], [r(&mut k), r(&mut k)]];
+    let dd: Vec<[Reg; 4]> = (0..tiles)
+        .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+        .collect();
+    let pair = r(&mut k);
+
+    k.label("LOOP")?;
+    k.line(format!("cp.async.wait_group {};", stages - 2));
+    k.line("bar.sync 0;");
+    k.line(format!("setp.lt.u32 {more}, {issued}, {chunks};"));
+    k.line(format!("@!{more} bra SKIPL;"));
+    issue(&mut k, write_off, dst);
+    k.line("bra DONEL;");
+    k.label("SKIPL")?;
+    k.line("cp.async.commit_group;");
+    k.label("DONEL")?;
+    k.line(format!("add.u32 {issued}, {issued}, 1;"));
+    for block in 0..bps {
+        // the warp's weight fragment: four words, turned into the f16x2 pairs of two mma
+        k.line(format!("add.u32 {tmp}, {fa}, {read_off};"));
+        k.line(format!(
+            "ld.shared.v4.u32 {{{},{},{},{}}}, [{tmp}+{}];",
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+            a_block * block
+        ));
+        if !affine {
+            for word in words {
+                k.line(format!("xor.b32 {word}, {word}, 0x80808080;"));
+            }
+        }
+        for half in 0..2usize {
+            let (w_row_g, w_row_g8) = (words[2 * half], words[2 * half + 1]);
+            // a0 = low pair of the row g word, a1 = low pair of the row g + 8 word, a2/a3 the high pairs
+            for (slot, (word, selector)) in [
+                (w_row_g, 0x5140u32),
+                (w_row_g8, 0x5140),
+                (w_row_g, 0x5342),
+                (w_row_g8, 0x5342),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                k.line(format!("prmt.b32 {pair}, {word}, {magic}, 0x{selector:x};"));
+                k.line(format!(
+                    "sub.rn.f16x2 {}, {pair}, {c1152};",
+                    afr[half][slot]
+                ));
+            }
+        }
+        k.line(format!("add.u32 {tmp}, {fsa}, {read_off};"));
+        k.line(format!("ld.shared.f32 {s_lo}, [{tmp}+{}];", 4 * block));
+        k.line(format!(
+            "ld.shared.f32 {s_hi}, [{tmp}+{}];",
+            8 * 4 * bps + 4 * block
+        ));
+        if affine {
+            k.line(format!("add.u32 {tmp}, {fba}, {read_off};"));
+            k.line(format!("ld.shared.f32 {b_lo}, [{tmp}+{}];", 4 * block));
+            k.line(format!(
+                "ld.shared.f32 {b_hi}, [{tmp}+{}];",
+                8 * 4 * bps + 4 * block
+            ));
+        }
+        k.line(format!("add.u32 {tmp}, {fb}, {read_off};"));
+        // all token tiles' first mma, then all second ones, then the scaled sums: independent mma in flight
+        for half in 0..2usize {
+            for j in 0..tiles {
+                k.line(format!(
+                    "ld.shared.v2.b32 {{{},{}}}, [{tmp}+{}];",
+                    bf[j % 2][0],
+                    bf[j % 2][1],
+                    j as u32 * 8 * b_row_bytes + 64 * block + 32 * half as u32
+                ));
+                if half == 0 {
+                    k.mma_f16_m16n8k16_to(dd[j], afr[0], bf[j % 2], zero)?;
+                } else {
+                    k.mma_f16_m16n8k16_to(dd[j], afr[1], bf[j % 2], dd[j])?;
+                }
+            }
+        }
+        if affine {
+            k.line(format!("add.u32 {tmp}, {fx}, {read_off};"));
+        }
+        for (j, c) in acc.iter().enumerate() {
+            // the block's dot products scaled by the rows' block scales and added to the running sums, in block order
+            for (i, scale) in [s_lo, s_lo, s_hi, s_hi].into_iter().enumerate() {
+                k.line(format!(
+                    "fma.rn.f32 {}, {}, {scale}, {};",
+                    c[i], dd[j][i], c[i]
+                ));
+            }
+            if affine {
+                // then the rows' block biases times the tokens' sums of the block's activations
+                let (tok_a, tok_b) = if bps == 2 {
+                    k.line(format!(
+                        "ld.shared.v4.f32 {{{},{},{},{}}}, [{tmp}+{}];",
+                        sx[0],
+                        sx[1],
+                        sx[2],
+                        sx[3],
+                        j as u32 * 8 * 4 * bps
+                    ));
+                    (sx[block as usize], sx[2 + block as usize])
+                } else {
+                    // the lane's two tokens' sums of this block, `bps` floats apart
+                    for (reg, at) in [(sx[0], 4 * block), (sx[1], 4 * bps + 4 * block)] {
+                        k.line(format!(
+                            "ld.shared.f32 {reg}, [{tmp}+{}];",
+                            j as u32 * 8 * 4 * bps + at
+                        ));
+                    }
+                    (sx[0], sx[1])
+                };
+                for (i, (bias, sum)) in [(b_lo, tok_a), (b_lo, tok_b), (b_hi, tok_a), (b_hi, tok_b)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    k.line(format!("fma.rn.f32 {}, {bias}, {sum}, {};", c[i], c[i]));
+                }
+            }
+        }
+    }
+    k.line(format!("add.u32 {read_off}, {read_off}, {stage_bytes};"));
+    k.line(format!("setp.eq.u32 {wrap}, {read_off}, {ring};"));
+    k.line(format!("@{wrap} mov.u32 {read_off}, 0;"));
+    k.line(format!("add.u32 {write_off}, {write_off}, {stage_bytes};"));
+    k.line(format!("setp.eq.u32 {wrap}, {write_off}, {ring};"));
+    k.line(format!("@{wrap} mov.u32 {write_off}, 0;"));
+    k.line(format!("add.u32 {cnt}, {cnt}, 1;"));
+    k.line(format!("setp.lt.u32 {again}, {cnt}, {chunks};"));
+    k.line(format!("@{again} bra LOOP;"));
+    let _ = row_bytes;
+
+    // ---- out[token][row] ----
+    let (row0, row1, tok0, tok1, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (okr0, okr1, okt0, okt1, ok) = (pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k), pr(&mut k));
+    let addr = rd(&mut k);
+    k.line(format!("mad.lo.u32 {row0}, {wid}, 16, {row_base};"));
+    k.line(format!("add.u32 {row0}, {row0}, {g};"));
+    k.line(format!("add.u32 {row1}, {row0}, 8;"));
+    k.line(format!("setp.lt.u32 {okr0}, {row0}, {n};"));
+    k.line(format!("setp.lt.u32 {okr1}, {row1}, {n};"));
+    k.line(format!("add.u32 {tmp}, {t}, {t};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {tok_base};"));
+    for (j, c) in acc.iter().enumerate() {
+        k.line(format!("add.u32 {tok0}, {tmp}, {};", 8 * j));
+        k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
+        k.line(format!("setp.lt.u32 {okt0}, {tok0}, {m};"));
+        k.line(format!("setp.lt.u32 {okt1}, {tok1}, {m};"));
+        for (value, token, row, okr, okt) in [
+            (c[0], tok0, row0, okr0, okt0),
+            (c[1], tok1, row0, okr0, okt1),
+            (c[2], tok0, row1, okr1, okt0),
+            (c[3], tok1, row1, okr1, okt1),
+        ] {
+            k.line(format!("and.pred {ok}, {okr}, {okt};"));
+            k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
+            k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+            k.line(format!("@{ok} st.global.f32 [{addr}], {value};"));
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The launch of `q8_gemm_f16_tiled` / `affine_gemm_f16_tiled` for `m` tokens against `n` rows of `k` elements.
+#[must_use]
+pub fn f16_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    launch_config(Geometry::LARGE, k, n, m)
+}
+
+/// The launch of `q8_gemm_f16_small` / `affine_gemm_f16_small` for `m` tokens (at most [`F16_SMALL_LIMIT`]) against `n` rows
+/// of `k` elements; `None` for a `k` that is not a whole number of their stages (the caller takes the large tile).
+#[must_use]
+pub fn f16_small_launch_config(k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    f16_small(m)
+        .then(|| launch_config(Geometry::SMALL, k, n, m))
+        .flatten()
+}
+
+fn launch_config(shape: Geometry, k: u32, n: u32, m: u32) -> Option<LaunchConfig> {
+    // a stage holds `q8_blocks` (Q8) or `affine_blocks` blocks of 32 elements of `k`: `k` is a whole number of stages of either
+    (k > 0
+        && k.is_multiple_of(32 * shape.q8_blocks.max(shape.affine_blocks))
+        && n > 0
+        && n.is_multiple_of(16)
+        && m > 0)
+        .then(|| LaunchConfig {
+            grid: [m.div_ceil(shape.tokens), n.div_ceil(shape.rows()), 1],
+            block: [shape.threads(), 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
+/// The CPU definition of one output: `weights` the `s8` codes of a row (`k` of them), `scales` its block scales,
+/// `x` the `f32` activations of a token. Each activation is rounded to `f16`, each block's dot is accumulated in `f32`
+/// in the order of the pairs of `mma` (any order: the codes are exact and the products of an `f16` pair exact in
+/// `f32`, so the sum differs from this one only in the last bits of the `f32` additions), and the blocks are
+/// added by `fma` with their scales.
+#[must_use]
+pub fn q8_f16_reference(weights: &[i8], scales: &[f32], x: &[f32]) -> f32 {
+    let half = |v: f32| half_round(v);
+    let mut total = 0f32;
+    for (b, scale) in scales.iter().enumerate() {
+        let mut dot = 0f32;
+        for i in 0..32 {
+            dot += f32::from(weights[b * 32 + i]) * half(x[b * 32 + i]);
+        }
+        total = dot.mul_add(*scale, total);
+    }
+    total
+}
+
+/// `v` rounded to nearest-even `f16` and back.
+fn half_round(v: f32) -> f32 {
+    let bits = v.to_bits();
+    let sign = bits & 0x8000_0000;
+    let magnitude = bits & 0x7fff_ffff;
+    if magnitude >= 0x477f_f000 {
+        // past the largest half (65504 rounds up to infinity at 65520)
+        return if magnitude > 0x7f80_0000 {
+            v
+        } else {
+            f32::from_bits(sign | 0x7f80_0000)
+        };
+    }
+    let exponent = (magnitude >> 23) as i32 - 127;
+    // the unit in the last place of a half: 2^(exponent - 10) for normals, 2^-24 under 2^-14
+    let ulp_exponent = exponent.max(-14) - 10;
+    let ulp = f64::from(2f32.powi(ulp_exponent));
+    let scaled = f64::from(f32::from_bits(magnitude)) / ulp;
+    let rounded = scaled.round_ties_even() * ulp;
+    let rounded = rounded as f32;
+    if sign == 0 { rounded } else { -rounded }
+}
+
+/// The CPU definition of one output of [`affine_gemm_f16_tiled`] in `f64`: the dequantised weights
+/// `scale * q + bias` against the activations rounded to half. The kernel's `f32` block arithmetic agrees with it
+/// to a few `2^-24` of the block terms.
+#[must_use]
+pub fn affine_f16_reference(codes: &[u8], scales: &[f32], biases: &[f32], x: &[f32]) -> f64 {
+    let mut total = 0f64;
+    for b in 0..scales.len() {
+        for i in 0..32 {
+            let w = f64::from(scales[b]) * f64::from(codes[b * 32 + i]) + f64::from(biases[b]);
+            total += w * f64::from(half_round(x[b * 32 + i]));
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_half_rounding_is_nearest_even_with_the_halfs_range() {
+        assert_eq!(half_round(1.0), 1.0);
+        assert_eq!(half_round(0.1), 0.099_975_586);
+        assert_eq!(half_round(-300.123), -300.0);
+        assert_eq!(half_round(65504.0), 65504.0);
+        assert!(half_round(65520.0).is_infinite());
+        // 2049 is halfway between the halves 2048 and 2050: the even mantissa, 2048
+        assert_eq!(half_round(2049.0), 2048.0);
+        assert_eq!(half_round(2051.0), 2052.0);
+        // the smallest subnormal half, and half of it (ties to even: zero)
+        assert_eq!(half_round(2f32.powi(-24)), 2f32.powi(-24));
+        assert_eq!(half_round(2f32.powi(-25)), 0.0);
+    }
+
+    #[test]
+    fn the_kernel_builds_and_its_launch_covers_every_row_and_token() {
+        let kernel = q8_gemm_f16_tiled(Target::Sm121a).expect("the product builds");
+        assert_eq!(kernel.descriptor.bounds.exact_block, Some([256, 1, 1]));
+        let launch = f16_launch_config(1024, 304, 65).expect("a launch");
+        assert_eq!(launch.grid, [2, 3, 1]);
+        assert!(f16_launch_config(100, 16, 1).is_none());
+        assert!(f16_launch_config(64, 17, 1).is_none());
+        assert!(f16_launch_config(64, 16, 0).is_none());
+    }
+
+    #[test]
+    fn the_reference_is_the_block_scaled_sum_of_codes_by_rounded_activations() {
+        let weights: Vec<i8> = (0..64).map(|i| i as i8 - 32).collect();
+        let x: Vec<f32> = (0..64).map(|i| i as f32 * 0.5).collect();
+        let want: f32 = (0..2)
+            .map(|b| {
+                let dot: f32 = (0..32)
+                    .map(|i| f32::from(weights[b * 32 + i]) * x[b * 32 + i])
+                    .sum();
+                dot * [0.5f32, 0.25][b]
+            })
+            .sum();
+        let got = q8_f16_reference(&weights, &[0.5, 0.25], &x);
+        assert!((got - want).abs() < 1e-3, "{got} against {want}");
+    }
+
+    #[test]
+    fn the_affine_kernels_build_with_the_stage_the_q8_kernel_does_not_have() {
+        let q8 = q8_gemm_f16_tiled(Target::Sm121a).expect("builds");
+        let affine = affine_gemm_f16_tiled(Target::Sm121a).expect("builds");
+        assert_eq!(affine.descriptor.name, "affine_gemm_f16_tiled");
+        assert_ne!(q8.image.text(), affine.image.text());
+        assert!(affine.image.text().contains("0x64006400"));
+        assert!(q8.image.text().contains("0x64806480"));
+        assert!(block_sums_f16(Target::Sm121a).is_ok());
+        assert_eq!(
+            block_sums_launch_config(513).expect("a launch").grid,
+            [3, 1, 1]
+        );
+        assert!(block_sums_launch_config(0).is_none());
+    }
+
+    #[test]
+    fn the_affine_reference_is_the_dequantised_dot_product() {
+        let codes: Vec<u8> = (0..32).collect();
+        let x = vec![1.0_f32; 32];
+        // sum of (0.5 q - 7.75) over q = 0..31 = 0.5 * 496 - 7.75 * 32 = 0
+        let want = affine_f16_reference(&codes, &[0.5], &[-7.75], &x);
+        assert_eq!(want, 0.0);
+        assert_eq!(
+            affine_f16_reference(&codes, &[2.0], &[1.0], &x),
+            2.0 * 496.0 + 32.0
+        );
+    }
+}

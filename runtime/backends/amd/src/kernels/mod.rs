@@ -1,0 +1,114 @@
+// =============================================================================
+// File: mod.rs
+// Description: Exact native kernel families implemented by the AMD backend.
+// Example: chunk::NativePrefillEngine::new(weights, layers, epsilon, feed_forward, shape)
+// =============================================================================
+
+pub mod affine;
+pub mod append_room;
+#[cfg(test)]
+mod append_room_device_tests;
+pub mod catalogue;
+pub mod chunk;
+/// The dense engine's share programs against the whole model's on the card (ADR-0049 S24-7b): a
+/// harness `examples/qwen38-ops.rs` runs under the `conformance` feature and the FP8 cache's card
+/// test runs over that cache.
+#[cfg(any(test, feature = "conformance"))]
+pub mod dense_shares;
+pub mod dflash;
+pub mod draft_head;
+pub mod drafter;
+pub mod dspine;
+pub mod fp8_channel;
+#[cfg(test)]
+mod fp8_channel_device_tests;
+pub mod gemm;
+pub mod group;
+pub mod int4_attention;
+pub mod kv_ring;
+pub mod pass_hist;
+pub(crate) mod piper;
+#[cfg(test)]
+mod piper_device_tests;
+#[cfg(test)]
+pub(crate) mod piper_reference;
+pub mod plan;
+pub mod precision;
+pub mod prefill;
+pub mod product;
+pub mod program;
+#[cfg(test)]
+mod q4_residual_device_tests;
+pub mod qwen;
+pub(crate) mod remote;
+pub mod rerank;
+pub mod resident;
+pub mod ring_cache;
+pub mod ring_copy;
+pub mod ring_queue;
+#[cfg(test)]
+mod ring_records_device_tests;
+pub(crate) mod round_clock;
+pub mod sampling;
+pub mod schedule;
+pub mod selection;
+pub mod split;
+pub mod stage;
+pub(crate) mod stamp;
+pub mod stream;
+/// The W4A8 int8 expert product's programs on their own runner (TF-P02-138 F3a; not serving yet).
+pub mod w4a8;
+/// The diagnostic stamps' restart (TF-P02-127): see [`stamp::restart`].
+pub use stamp::restart as restart_gpu_stamps;
+#[cfg(test)]
+mod argmax_pick_device_tests;
+#[cfg(test)]
+mod attention_spread_device_tests;
+pub(crate) mod deep_store;
+#[cfg(test)]
+mod delta_state_f16_device_tests;
+#[cfg(test)]
+mod dense_fp8_device_tests;
+#[cfg(test)]
+mod dspine_device_tests;
+#[cfg(test)]
+mod dspine_draft_device_tests;
+#[cfg(test)]
+mod embed_gather_q4_device_tests;
+#[cfg(test)]
+mod exchange_bf16_device_tests;
+#[cfg(test)]
+mod fp8_quantize_device_tests;
+#[cfg(test)]
+mod rotary_imrope_device_tests;
+#[cfg(test)]
+mod routed_attention_device_tests;
+#[cfg(test)]
+mod routed_decode_device_tests;
+#[cfg(test)]
+mod routed_experts_device_tests;
+#[cfg(test)]
+mod sampled_pick_device_tests;
+#[cfg(test)]
+mod slot_arena_device_tests;
+#[cfg(test)]
+mod speculative_pick_device_tests;
+#[cfg(test)]
+mod split_arena_device_tests;
+pub mod tiers;
+pub(crate) mod transfer;
+pub mod verify_attention;
+pub mod vision_model;
+pub(crate) mod vision_tower;
+#[cfg(test)]
+mod vision_tower_device_tests;
+#[cfg(test)]
+mod w4a8_decode_device_tests;
+#[cfg(test)]
+mod w4a8_device_tests;
+pub mod whisper;
+#[cfg(test)]
+mod whisper_device_tests;
+pub(crate) mod whisper_runner;
+pub mod wmma;
+pub mod working;

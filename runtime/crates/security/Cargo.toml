@@ -1,0 +1,20 @@
+[package]
+name = "tenta-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+sha2.workspace = true
+fs2.workspace = true
+tenta-core-types = { path = "../core-types" }
+# The isolation mode and capabilities an adapter declares. This crate decides with them rather than
+# holding a second copy of the vocabulary.
+tenta-device = { path = "../device" }
+# The slot identity and generation an admission for a slot operation names, and the attempt
+# vocabulary a retry rebuilds its key from. `TF-P02-017` owns both.
+tenta-executor = { path = "../executor" }

@@ -1,0 +1,1547 @@
+// =============================================================================
+// File: device.rs
+// Description: The Metal device, its identity, the one allocation path, run-time libraries and the queue.
+// Example: let device = MetalDevice::open_default()?; let buffer = device.allocate(4096)?
+// =============================================================================
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::error::MetalError;
+use crate::ffi;
+pub use crate::platform::HeldAs;
+
+/// Buffer slots of a compute encoder (`setBuffer:offset:atIndex:` accepts 0 to 30).
+const MAX_ARGUMENTS: usize = 31;
+/// The `setBytes:length:atIndex:` limit.
+const MAX_INLINE_BYTES: usize = 4096;
+/// `MTLGPUFamilyApple1`; family N is this plus N minus one.
+const GPU_FAMILY_APPLE1: isize = 1001;
+/// The oldest GPU this backend serves: Apple7 is the M1 and the A14, so the A16 of the iPhone 14 Pro
+/// (Apple8) and every later Mac and iPhone are inside it. Every kernel must therefore run without
+/// bfloat arithmetic and without the matrix units of Apple10; faster paths for newer families are
+/// additions chosen by family, never the only path.
+pub const MINIMUM_APPLE_FAMILY: u32 = 7;
+/// The highest Apple family probed. A device newer than this reports this, which is a floor.
+const HIGHEST_PROBED_APPLE_FAMILY: u32 = 12;
+
+/// What the device says about itself, read once when it is opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetalIdentity {
+    pub name: String,
+    /// `registryID`: stable for the device across processes until reboot.
+    pub registry_id: u64,
+    /// The highest `MTLGPUFamilyAppleN` the device supports, or `None` for a non-Apple GPU.
+    pub apple_family: Option<u32>,
+    pub unified_memory: bool,
+    pub recommended_working_set_bytes: u64,
+    pub max_buffer_bytes: usize,
+    pub max_threadgroup_memory_bytes: usize,
+    /// The GPU cores the registry publishes for the device, or `None` where it publishes none.
+    pub gpu_cores: Option<u32>,
+}
+
+/// Every buffer made on one device and not yet dropped, read and changed as one value.
+#[derive(Default)]
+struct Ledger(Mutex<LedgerTotals>, std::sync::atomic::AtomicU64);
+
+impl Ledger {
+    fn totals(&self) -> LedgerTotals {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The buffers ever made on the device in this process (a dropped one stays counted).
+    fn made(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut LedgerTotals)) {
+        change(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// One ledger per device for the whole process, keyed by `registryID`. Metal answers the same
+/// device to every opener, and its allocation counter is the device's, so a ledger per opener
+/// would not be comparable with it.
+static LEDGERS: Mutex<Vec<(u64, Arc<Ledger>)>> = Mutex::new(Vec::new());
+
+fn ledger_of(registry_id: u64) -> Arc<Ledger> {
+    let mut ledgers = LEDGERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, ledger)) = ledgers.iter().find(|(id, _)| *id == registry_id) {
+        return Arc::clone(ledger);
+    }
+    let ledger = Arc::new(Ledger::default());
+    ledgers.push((registry_id, Arc::clone(&ledger)));
+    ledger
+}
+
+/// **One byte budget per device for the whole process**, keyed by `registryID` as [`LEDGERS`] is: the host opens the device
+/// once a model it loads (each source row its own backend and opening), and every workspace under `OneBudget(P)` on the device
+/// must draw from one `P` (the memory plan's A12). The handle holds no budget while no account is alive, so a device whose
+/// workspaces are all gone starts clean.
+static BUDGET_LEDGERS: Mutex<Vec<(u64, Arc<DeviceAccounts>)>> = Mutex::new(Vec::new());
+
+fn accounts_of(identity: &MetalIdentity, device: ffi::MtlDevice) -> Arc<DeviceAccounts> {
+    let registry_id = identity.registry_id;
+    let mut ledgers = BUDGET_LEDGERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, accounts)) = ledgers.iter().find(|(id, _)| *id == registry_id) {
+        return Arc::clone(accounts);
+    }
+    let accounts = Arc::new(DeviceAccounts::new(identity, device));
+    ledgers.push((registry_id, Arc::clone(&accounts)));
+    accounts
+}
+
+/// **The device's one ledger and its class accounts** (ADR-0069 step 2a): one a registry id for the whole process. The
+/// class accounts are the device's own (its records name the models), every one-budget workspace opens its `Pool`
+/// account of the same ledger, and a buffer is charged where it is allocated ([`MetalDevice::allocate_as`]), in the
+/// whole pages it is allocated in (the accounts' granule is one byte).
+pub(crate) struct DeviceAccounts {
+    ledger: tenta_cache::device_ledger::DeviceLedger,
+    weights: tenta_cache::device_ledger::Account,
+    fixed: tenta_cache::device_ledger::Account,
+    graph: tenta_cache::device_ledger::Account,
+    ordinary: tenta_cache::device_ledger::Account,
+    room: Arc<MetalRoom>,
+    /// The baseline of the device's reported free figure ([`MetalDevice::report_baseline`]), taken once.
+    report_baseline: std::sync::OnceLock<u64>,
+}
+
+/// A promise of a class of the device's ledger ([`MetalDevice::promise`]): what is left of it is given back when
+/// it is dropped.
+pub struct ClassPromise {
+    holding: HeldAs,
+    /// What the ledger still holds for it: the grant it was made with, less what buffers took, and any top-up.
+    grants: Vec<tenta_cache::one_budget::Grant>,
+    accounts: Arc<DeviceAccounts>,
+}
+
+impl ClassPromise {
+    /// `pages` taken off the promise for a buffer, or `None` where no grant of it holds that many.
+    fn take(&mut self, pages: u64) -> Option<tenta_cache::one_budget::Grant> {
+        let at = self
+            .grants
+            .iter()
+            .position(|grant| grant.bytes() >= pages)?;
+        if self.grants.get(at)?.bytes() == pages {
+            return Some(self.grants.swap_remove(at));
+        }
+        self.grants.get_mut(at)?.split(pages)
+    }
+
+    /// **Promises `bytes` more** (buffers taken off the promise and then dropped went back to the class, not to the
+    /// promise): answers whether the ledger gave them; nothing is taken when it does not.
+    pub fn top_up(&mut self, bytes: u64) -> bool {
+        let Some(account) = self.accounts.account(self.holding) else {
+            return true;
+        };
+        match account.request(bytes) {
+            Ok(grant) => {
+                self.grants.push(grant);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+impl Drop for ClassPromise {
+    fn drop(&mut self) {
+        if let Some(account) = self.accounts.account(self.holding) {
+            for grant in self.grants.drain(..) {
+                account.cancelled(grant);
+            }
+        }
+    }
+}
+
+/// **The baseline of the device's reported free figure** ([`MetalDevice::report_baseline`]): what the device can
+/// give, what its ledger has backed put back, and the reserve the report names, never past the device's total.
+pub(crate) const fn baseline_of(can_give: u64, backed: u64, headroom: u64, total: u64) -> u64 {
+    let baseline = can_give.saturating_add(backed).saturating_add(headroom);
+    if baseline > total { total } else { baseline }
+}
+
+/// The owner the device's class accounts name: the device itself.
+const DEVICE_OWNER: tenta_cache::device_ledger::OwnerKey = tenta_cache::device_ledger::OwnerKey(0);
+
+/// **The device's live room** ([`tenta_cache::device_ledger::RoomSource`], ADR-0069 step 2a): what it can still
+/// give now, read at every decision of its ledger. The device's own figure (its recommended working set less what is
+/// allocated through it) and, on the one unified memory, never more than the operating system's room for a new
+/// allocation ([`crate::placement::reclaimable_room`]), which is where another process's memory shows. macOS does not
+/// refuse a shared buffer past either, it compresses or swaps, so a buffer that was made proves nothing: the ledger
+/// holds every request to this figure before the buffer is made (`RoomRule::BeforeMap`).
+struct MetalRoom {
+    device: ffi::MtlDevice,
+    working_set: u64,
+    /// The operating system's room as last read and when ([`Self::system`]).
+    system: Mutex<Option<(std::time::Instant, Option<u64>)>>,
+    /// **The room the device's report leaves** ([`MetalDevice::report_baseline`]), once a report was asked: the
+    /// baseline less the reserve the report names beside it, and the ledger whose backing comes off it.
+    reported: std::sync::OnceLock<(u64, tenta_cache::device_ledger::DeviceLedger)>,
+}
+
+/// **Which figure an admission of the device was short of** ([`MetalDevice::short_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomArm {
+    /// What the device and the operating system can give now.
+    Live,
+    /// What the device's report says is free (the figure the host planned from), which the live room passes.
+    Reported,
+}
+
+/// **How long one reading of the operating system's page counters stands** ([`MetalRoom::system`]). The device's own
+/// counter is read at every decision (22 ns); the kernel's five counters cost 2.6 µs a reading, and a pass makes its
+/// transient buffers in one burst (seven a decode step of the Qwen 3.5 0.8B, 0.5 % of the step at a reading each).
+/// Within this window a burst shares one reading: the counters are not one snapshot of the kernel's in any case, and
+/// a buffer just made has touched no page, so they do not show it yet either way.
+const SYSTEM_ROOM_STANDS: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// **The bytes of files mapped into this process as no-copy Metal buffers now** (the key/value disk tier read in place,
+/// `crate::kv_stream::MappedTier`): `currentAllocatedSize` counts a no-copy buffer's whole length, but its pages are the
+/// file's, in the system's file cache, never the device's. Every read of the device's own count here is taken without
+/// them ([`device_count`]).
+pub(crate) static MAPPED_FILE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// **The device's own count of what is allocated through it, without the files mapped into it** (`currentAllocatedSize`
+/// less [`MAPPED_FILE_BYTES`]): what the room, the ledger's checks and the host's post-load holding read.
+pub(crate) fn device_count(current_allocated: usize) -> u64 {
+    (current_allocated as u64)
+        .saturating_sub(MAPPED_FILE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+impl MetalRoom {
+    /// The device's own figure: its working set less what is allocated through it (the files mapped into it aside).
+    fn own(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(free) = refusals::reported_free() {
+            return free;
+        }
+        self.working_set
+            .saturating_sub(device_count(self.device.current_allocated_bytes()))
+    }
+}
+
+impl MetalRoom {
+    /// The operating system's room for a new allocation ([`crate::placement::reclaimable_room`]), read from the
+    /// kernel's counters unless a reading of the last [`SYSTEM_ROOM_STANDS`] stands; `None` where the kernel does not
+    /// publish them.
+    fn system(&self) -> Option<u64> {
+        let now = std::time::Instant::now();
+        let mut last = self.system.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, room)) = *last
+            && now.saturating_duration_since(at) < SYSTEM_ROOM_STANDS
+        {
+            return room;
+        }
+        let room = crate::platform::os_page_counts()
+            .zip(crate::platform::page_bytes())
+            .and_then(|(counts, page)| crate::placement::reclaimable_room(&counts, page).ok());
+        *last = Some((now, room));
+        room
+    }
+}
+
+impl MetalRoom {
+    /// What the device and the operating system can give now.
+    fn live(&self) -> u64 {
+        let own = self.own();
+        self.system().map_or(own, |room| own.min(room))
+    }
+
+    /// **What the device's report leaves**: its baseline less the reserve it names, less what the ledger has backed
+    /// (the promises come off in the ledger, as off the live room); `None` until a report was asked.
+    fn reported(&self) -> Option<u64> {
+        self.reported
+            .get()
+            .map(|(limit, ledger)| limit.saturating_sub(ledger.backed()))
+    }
+}
+
+/// **An admission is held to the smaller of the live room and the report** (the AMD coordinator's decision of
+/// 2026-11-19, after the streamed fit that passed the host's carve): the report is what the host plans from, and a
+/// device that takes more than it told the host was free breaks the host's ledger. The two part where the ledger backs
+/// a buffer no page was touched in (the kernel's counters do not show it) and where another process gives memory back
+/// after the baseline, which is then not usable: the report did not offer it either.
+impl tenta_cache::device_ledger::RoomSource for MetalRoom {
+    fn free_now(&self) -> u64 {
+        let live = self.live();
+        self.reported().map_or(live, |reported| live.min(reported))
+    }
+}
+
+impl DeviceAccounts {
+    fn new(identity: &MetalIdentity, device: ffi::MtlDevice) -> Self {
+        use tenta_cache::device_ledger::{AccountClass, DeviceLedger, RoomRule};
+        let max_buffer_bytes = identity.max_buffer_bytes as u64;
+        let room = Arc::new(MetalRoom {
+            device,
+            working_set: identity.recommended_working_set_bytes,
+            system: Mutex::new(None),
+            reported: std::sync::OnceLock::new(),
+        });
+        let ledger = DeviceLedger::with_room(RoomRule::BeforeMap, Arc::clone(&room) as _);
+        let open = |class| {
+            ledger
+                .open(DEVICE_OWNER, class, 1)
+                .unwrap_or_else(|_| unreachable!("a class account never mismatches"))
+        };
+        Self {
+            weights: open(AccountClass::Weights),
+            fixed: open(AccountClass::Fixed),
+            // one cap a device: every backend of the process loads its graphs under it
+            graph: open(AccountClass::Graph {
+                cap: crate::graph_host::APPLE_GRAPH_CLASS_CAP,
+            }),
+            // no bound of rows and the device's own largest buffer: what the memory API admitted before the ledger
+            ordinary: open(AccountClass::Ordinary {
+                rows: u32::MAX,
+                most: max_buffer_bytes,
+            }),
+            ledger,
+            room,
+            report_baseline: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The account of a class, or `None` for a buffer a `Pool` account holds.
+    const fn account(&self, holding: HeldAs) -> Option<&tenta_cache::device_ledger::Account> {
+        match holding {
+            HeldAs::Weights => Some(&self.weights),
+            HeldAs::Fixed => Some(&self.fixed),
+            HeldAs::Graph => Some(&self.graph),
+            HeldAs::Ordinary => Some(&self.ordinary),
+            HeldAs::Pooled => None,
+        }
+    }
+}
+
+/// The ledger's totals at one instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LedgerTotals {
+    pub buffers: usize,
+    /// Bytes asked for.
+    pub requested_bytes: usize,
+    /// Bytes Metal reports it took (`allocatedSize`), page-rounded.
+    pub allocated_bytes: usize,
+    /// Of them, the bytes of buffers a `Pool` account of the device's ledger holds ([`HeldAs::Pooled`]).
+    pub pooled_bytes: usize,
+}
+
+/// One opened Metal device and its command queue.
+pub struct MetalDevice {
+    device: ffi::MtlDevice,
+    queue: ffi::MtlQueue,
+    identity: MetalIdentity,
+    ledger: Arc<Ledger>,
+    /// **The one byte budget every workspace on this device draws from** (the memory plan's A12,
+    /// `evidence/TF-P02-104/shared-device-ledger-design-20261115.md`): each pool under `OneBudget(P)` is an account of it,
+    /// so the bytes an idle model has not mapped are a busy one's to take. Every opening of the device in the process holds
+    /// the same one ([`accounts_of`]).
+    accounts: Arc<DeviceAccounts>,
+}
+
+impl MetalDevice {
+    /// Opens the system default device, refusing a GPU older than [`MINIMUM_APPLE_FAMILY`].
+    pub fn open_default() -> Result<Self, MetalError> {
+        let device = ffi::MtlDevice::system_default().ok_or(MetalError::NoDevice)?;
+        let queue = device.new_queue().ok_or(MetalError::NoQueue)?;
+        let apple_family = (1..=HIGHEST_PROBED_APPLE_FAMILY)
+            .rev()
+            .find(|family| device.supports_family(GPU_FAMILY_APPLE1 + *family as isize - 1));
+        match apple_family {
+            Some(family) if family >= MINIMUM_APPLE_FAMILY => {}
+            found => {
+                return Err(MetalError::UnsupportedFamily {
+                    found,
+                    minimum: MINIMUM_APPLE_FAMILY,
+                });
+            }
+        }
+        let identity = MetalIdentity {
+            name: device.name(),
+            registry_id: device.registry_id(),
+            apple_family,
+            unified_memory: device.has_unified_memory(),
+            recommended_working_set_bytes: device.recommended_working_set_bytes(),
+            max_buffer_bytes: device.max_buffer_bytes(),
+            max_threadgroup_memory_bytes: device.max_threadgroup_memory_bytes(),
+            gpu_cores: crate::ffi::gpu_core_count(),
+        };
+        let ledger = ledger_of(identity.registry_id);
+        let room_device = ffi::MtlDevice::system_default().ok_or(MetalError::NoDevice)?;
+        let accounts = accounts_of(&identity, room_device);
+        Ok(Self {
+            device,
+            queue,
+            identity,
+            ledger,
+            accounts,
+        })
+    }
+
+    /// Tests: this opening with a ledger and totals of its own, so what the test allocates is all they hold (the
+    /// process's other tests allocate on the device's shared ones at the same time).
+    #[cfg(test)]
+    pub(crate) fn alone(mut self) -> Self {
+        self.ledger = Arc::new(Ledger::default());
+        if let Some(device) = ffi::MtlDevice::system_default() {
+            self.accounts = Arc::new(DeviceAccounts::new(&self.identity, device));
+        }
+        self
+    }
+
+    /// **This device's one byte budget** (the memory plan's A12): every workspace under `OneBudget(P)` takes an account of it.
+    pub fn budget_ledger(&self) -> &tenta_cache::device_ledger::DeviceLedger {
+        &self.accounts.ledger
+    }
+
+    /// **What the device's ledger admits now**: what the device can still give ([`Self::can_give`]) less every
+    /// promise of the ledger nothing backs yet (a pool's hold ahead, a pending grant, the control tables' charge). One
+    /// figure for every admission of the device.
+    pub fn room_now(&self) -> u64 {
+        self.accounts
+            .ledger
+            .room_now()
+            .unwrap_or_else(|| self.can_give())
+    }
+
+    /// **The baseline of the free figure the device reports** (ADR-0069 step 2a, slice (d)), taken once for the
+    /// device's ledger, at the first asking in the process: what the device can give then ([`Self::can_give`]), with
+    /// what the ledger had backed put back and `headroom` (the reserve the report names beside it) added, never past
+    /// `total` (the working set the report answers as the device's total: a baseline past it would leave the first
+    /// holdings unseen under the report's own bound). Every backend of the process reads one baseline, so the report
+    /// moves between any two readings by exactly what the ledger's holdings moved, whichever backend asks.
+    pub fn report_baseline(&self, headroom: u64, total: u64) -> u64 {
+        let baseline = *self
+            .accounts
+            .report_baseline
+            .get_or_init(|| baseline_of(self.can_give(), self.backed(), headroom, total));
+        // from the first report on every admission is held to it too ([`MetalRoom`]'s rule)
+        self.accounts.room.reported.get_or_init(|| {
+            (
+                baseline.saturating_sub(headroom),
+                self.accounts.ledger.clone(),
+            )
+        });
+        baseline
+    }
+
+    /// **`refusal` naming the figure it was short of**: a room refusal is the report's
+    /// ([`crate::refusal::AppleRefusal::PastReportedFree`]) where the report leaves less than the live room
+    /// ([`Self::short_of`]); every other refusal as it is.
+    pub(crate) fn named(
+        &self,
+        refusal: crate::refusal::AppleRefusal,
+    ) -> crate::refusal::AppleRefusal {
+        match refusal {
+            crate::refusal::AppleRefusal::OutOfDeviceMemory { charged, free }
+                if self.short_of() == RoomArm::Reported =>
+            {
+                crate::refusal::AppleRefusal::PastReportedFree { charged, free }
+            }
+            other => other,
+        }
+    }
+
+    /// Tests: what the device and the operating system can give now, whatever the report leaves.
+    #[cfg(test)]
+    pub(crate) fn live_room(&self) -> u64 {
+        self.accounts.room.live()
+    }
+
+    /// **Which figure a request the device's room refused was short of**: the report where it leaves less than the
+    /// live room, else the live room.
+    pub(crate) fn short_of(&self) -> RoomArm {
+        match self.accounts.room.reported() {
+            Some(reported) if reported < self.accounts.room.live() => RoomArm::Reported,
+            _ => RoomArm::Live,
+        }
+    }
+
+    /// What the device's ledger has backed now, every class and every pool account.
+    pub fn backed(&self) -> u64 {
+        self.accounts.ledger.backed()
+    }
+
+    /// What the device's ledger holds promised and not backed now.
+    pub fn promised(&self) -> u64 {
+        self.accounts.ledger.promised()
+    }
+
+    /// **A promise of the device's fixed class that no buffer of the device backs** (host memory the device's own
+    /// counter never shows, on the one unified memory): held to the device's room when it is made, it comes off the
+    /// room every later request is held to, and goes back when it is dropped.
+    ///
+    /// # Errors
+    /// The ledger's shortfall, with nothing taken, when the room does not hold it.
+    pub fn promise_fixed(
+        &self,
+        bytes: u64,
+    ) -> Result<ClassPromise, tenta_cache::one_budget::Shortfall> {
+        self.promise(HeldAs::Fixed, bytes)
+    }
+
+    /// **A promise of `bytes` of a class**, held to the class's cap and the device's room when it is made, taken by
+    /// the buffers made for it ([`Self::allocate_promised`]) and given back, what is left of it, when it is dropped.
+    /// A promise of `Pooled` holds nothing: a `Pool` account promises its own.
+    ///
+    /// # Errors
+    /// The ledger's shortfall, with nothing taken.
+    pub fn promise(
+        &self,
+        holding: HeldAs,
+        bytes: u64,
+    ) -> Result<ClassPromise, tenta_cache::one_budget::Shortfall> {
+        let grants = match self.accounts.account(holding) {
+            Some(account) => vec![account.request(bytes)?],
+            None => Vec::new(),
+        };
+        Ok(ClassPromise {
+            holding,
+            grants,
+            accounts: Arc::clone(&self.accounts),
+        })
+    }
+
+    /// **The process-once Metal library and pipelines are a holding of the device's fixed class** (`bytes`, what the
+    /// device's own counter moved by when they were made): mapped and never given back, as the device never gives
+    /// them back. The class asks the room as for any holding (the bytes are in the device's counter already, so a
+    /// device with less than them still free leaves them unheld: the counter shows them either way).
+    pub fn hold_library(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Ok(grant) = self.accounts.fixed.request(bytes) {
+            self.accounts.fixed.mapped(grant);
+        }
+    }
+
+    /// **What each class of the device's ledger has backed now**, `(weights, fixed, graph, ordinary)`: with what the
+    /// `Pool` accounts mapped, every buffer of the device in this process.
+    pub fn class_backed(&self) -> (u64, u64, u64, u64) {
+        let accounts = &self.accounts;
+        (
+            accounts.weights.own_mapped(),
+            accounts.fixed.own_mapped(),
+            accounts.graph.own_mapped(),
+            accounts.ordinary.own_mapped(),
+        )
+    }
+
+    pub fn identity(&self) -> &MetalIdentity {
+        &self.identity
+    }
+
+    /// The device's own count of bytes allocated through it (`currentAllocatedSize`), which also
+    /// covers what Metal allocates for queues, libraries and pipelines, without the files mapped into it
+    /// ([`device_count`]).
+    pub fn device_allocated_bytes(&self) -> usize {
+        usize::try_from(device_count(self.device.current_allocated_bytes())).unwrap_or(usize::MAX)
+    }
+
+    /// **The bytes the device can still give**: its recommended working set less what is allocated
+    /// through it (`recommendedMaxWorkingSetSize` less `currentAllocatedSize`), the free-memory read
+    /// a refused map lowers the pool's one budget to (the memory plan's 3.5).
+    pub fn free_bytes(&self) -> u64 {
+        self.accounts.room.own()
+    }
+
+    /// **What the device can still give now** (the room source of its ledger, [`MetalRoom`]): the stricter of
+    /// [`Self::free_bytes`] and the operating system's room for a new allocation.
+    pub fn can_give(&self) -> u64 {
+        use tenta_cache::device_ledger::RoomSource as _;
+        self.accounts.room.free_now()
+    }
+
+    /// **The buffers ever made on this device in this process**, a dropped one still counted: what a test reads before
+    /// and after a stretch of work to hold it to no allocation (a decode step's working buffers are kept from pass to
+    /// pass).
+    pub fn buffers_made(&self) -> u64 {
+        self.ledger.made()
+    }
+
+    /// The totals of every buffer of this device in this process, whoever opened it.
+    pub fn ledger(&self) -> LedgerTotals {
+        self.ledger.totals()
+    }
+
+    /// A zero-filled buffer of `bytes` in shared storage: one memory, visible to the CPU and the
+    /// GPU. The only allocation path of this backend.
+    ///
+    /// The length is rounded up to whole pages. Metal places a buffer smaller than a page inside a
+    /// pool it already counted, so its `allocatedSize` would be charged to the ledger without the
+    /// device counter moving; whole pages make every buffer its own allocation, and the ledger and
+    /// the device counter agree to the byte.
+    pub fn allocate(&self, bytes: usize) -> Result<MetalBuffer, MetalError> {
+        self.allocate_as(HeldAs::Fixed, bytes)
+    }
+
+    /// **A shared-storage buffer over `length` bytes of a file mapped at `at`** (page-aligned, no copy; the key/value
+    /// disk tier read in place): counted in the ledger as a buffer of its requested bytes and no allocated byte, since
+    /// its pages are the file's. The caller adds `length` to [`MAPPED_FILE_BYTES`] before and takes it out after the
+    /// buffer drops, and unmaps the file after that.
+    pub(crate) fn wrap_mapped(&self, at: usize, length: usize) -> Result<MetalBuffer, MetalError> {
+        let buffer = self
+            .device
+            .new_no_copy_buffer(at, length)
+            .ok_or(MetalError::AllocationFailed { bytes: length })?;
+        self.ledger.change(|totals| {
+            totals.buffers += 1;
+            totals.requested_bytes += length;
+        });
+        Ok(MetalBuffer {
+            buffer,
+            charge: LedgerCharge {
+                requested: length,
+                allocated: 0,
+                pooled: 0,
+                classed: (HeldAs::Fixed, 0),
+                ledger: Arc::clone(&self.ledger),
+                accounts: Arc::clone(&self.accounts),
+            },
+        })
+    }
+
+    /// [`Self::allocate`], the buffer held as `holding`: its pages are requested of that class's account of the device's
+    /// ledger before the buffer is made, mapped when it is, given back if the device refuses it, and unmapped when the
+    /// buffer drops. A class the ledger cannot give (the graph class past its cap) is a refused allocation.
+    pub fn allocate_as(&self, holding: HeldAs, bytes: usize) -> Result<MetalBuffer, MetalError> {
+        self.allocate_with(holding, None, bytes)
+    }
+
+    /// [`Self::allocate_as`] for a buffer a promise of its class was made for ([`Self::promise`]): its pages are
+    /// taken off the promise, which the ledger already holds, so nothing more is asked of the class or the room; a
+    /// buffer past what the promise still holds is asked as any other.
+    pub fn allocate_promised(
+        &self,
+        promise: &mut ClassPromise,
+        bytes: usize,
+    ) -> Result<MetalBuffer, MetalError> {
+        self.allocate_with(promise.holding, Some(promise), bytes)
+    }
+
+    fn allocate_with(
+        &self,
+        holding: HeldAs,
+        promise: Option<&mut ClassPromise>,
+        bytes: usize,
+    ) -> Result<MetalBuffer, MetalError> {
+        if bytes == 0 {
+            return Err(MetalError::EmptyBuffer);
+        }
+        let maximum = self.identity.max_buffer_bytes;
+        if bytes > maximum {
+            return Err(MetalError::BufferTooLarge {
+                requested: bytes,
+                maximum,
+            });
+        }
+        #[cfg(test)]
+        if refusals::refuses(bytes) {
+            return Err(MetalError::AllocationFailed { bytes });
+        }
+        let pages = bytes.next_multiple_of(ffi::page_bytes()).min(maximum);
+        let account = self.accounts.account(holding);
+        let promised = promise.and_then(|promise| promise.take(pages as u64));
+        let grant = match (account, promised) {
+            (Some(_), Some(part)) => Some(part),
+            (Some(account), None) => Some(
+                account
+                    .request(pages as u64)
+                    .map_err(|_| MetalError::AllocationFailed { bytes })?,
+            ),
+            (None, _) => None,
+        };
+        let Some(buffer) = self.device.new_shared_buffer(pages) else {
+            if let (Some(account), Some(grant)) = (account, grant) {
+                account.cancelled(grant);
+            }
+            return Err(MetalError::AllocationFailed { bytes });
+        };
+        let allocated = buffer.allocated_bytes();
+        let classed = grant
+            .as_ref()
+            .map_or(0, tenta_cache::one_budget::Grant::bytes);
+        if let (Some(account), Some(grant)) = (account, grant) {
+            account.mapped(grant);
+        }
+        let pooled = if holding == HeldAs::Pooled {
+            allocated
+        } else {
+            0
+        };
+        self.ledger
+            .1
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ledger.change(|totals| {
+            totals.buffers += 1;
+            totals.requested_bytes += bytes;
+            totals.allocated_bytes += allocated;
+            totals.pooled_bytes += pooled;
+        });
+        Ok(MetalBuffer {
+            buffer,
+            charge: LedgerCharge {
+                requested: bytes,
+                allocated,
+                pooled,
+                classed: (holding, classed),
+                ledger: Arc::clone(&self.ledger),
+                accounts: Arc::clone(&self.accounts),
+            },
+        })
+    }
+
+    /// Compiles Metal Shading Language source at run time with the system compiler, in safe math
+    /// mode with precise library functions. This is how the backend obtains a program it was not
+    /// built with.
+    pub fn compile(&self, source: &str) -> Result<MetalLibrary, MetalError> {
+        self.device
+            .new_library(source)
+            .map(|library| MetalLibrary { library })
+            .map_err(MetalError::Compile)
+    }
+
+    /// A compute pipeline for `function` of `library`. The kernels of this backend assume 32-lane
+    /// SIMD groups, so a pipeline of any other width is refused.
+    pub fn pipeline(
+        &self,
+        library: &MetalLibrary,
+        function: &str,
+    ) -> Result<MetalPipeline, MetalError> {
+        let compiled = library
+            .library
+            .function(function)
+            .ok_or_else(|| MetalError::MissingFunction(function.to_owned()))?;
+        let (pipeline, buffer_sizes) =
+            self.device
+                .new_pipeline(&compiled)
+                .map_err(|reason| MetalError::Pipeline {
+                    function: function.to_owned(),
+                    reason,
+                })?;
+        let width = pipeline.thread_execution_width();
+        if width != SIMD_WIDTH {
+            return Err(MetalError::UnsupportedSimdWidth {
+                function: function.to_owned(),
+                width,
+            });
+        }
+        Ok(MetalPipeline {
+            max_threads: pipeline.max_threads_per_threadgroup(),
+            buffer_sizes,
+            pipeline,
+            function: function.to_owned(),
+        })
+    }
+
+    /// Runs `dispatches` in order as one command buffer and waits for it. Every dispatch is
+    /// validated before anything is encoded, so a refusal submits nothing.
+    pub fn run(&self, dispatches: &[MetalDispatch<'_>]) -> Result<RunReport, MetalError> {
+        let mut encoded = Vec::with_capacity(dispatches.len());
+        for dispatch in dispatches {
+            encoded.push(dispatch.encode()?);
+        }
+        self.queue
+            .run(&encoded)
+            .map(|completion| RunReport {
+                gpu_seconds: completion.gpu_seconds,
+            })
+            .map_err(MetalError::Execution)
+    }
+}
+
+/// **Many dispatches in one command buffer, over a set of buffers the batch holds exclusively.**
+///
+/// [`MetalDevice::run`] takes every dispatch at once, so Rust's borrows forbid a sequence in which
+/// one dispatch writes a buffer and a later one reads it — which is every layer of a model. A batch
+/// encodes each dispatch as it is built instead: the builder borrows the set only for the call, the
+/// dispatch is encoded into the open command buffer, and Metal's hazard tracking orders it after the
+/// earlier dispatches it depends on. Nothing outside the GPU can touch the set until the batch is
+/// finished or dropped — the batch holds it by `&mut` for its whole life — and everything else a
+/// builder captures lives at least as long as the batch (`F: 's`), so the unretained command buffer
+/// never outlives a resource it was handed. Dropping an unfinished batch commits it and waits.
+pub struct MetalBatch<'s> {
+    set: &'s mut [MetalBuffer],
+    batch: ffi::MtlBatch,
+    dispatches: usize,
+    /// `--diagnostics apple-profile` (diagnostic): the kernel of each dispatch, one command buffer each.
+    profiled: Option<Vec<(String, usize)>>,
+    /// This batch among every batch of the process ([`MetalBatch::serial`]).
+    serial: u64,
+}
+
+/// The next batch's [`MetalBatch::serial`].
+static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// **`--diagnostics apple-profile` (diagnostic, never on in serving)**: every dispatch of a batch is committed in a
+/// command buffer of its own and the device span of each is summed by kernel name, so the table says where a pass spends
+/// its device time. The sum of isolated spans is not the pass's wall time: dispatches that ran beside each other
+/// (`encode_unordered`) and the gaps between command buffers are not in it.
+fn profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::diagnostics::get().profile.is_some();
+        if on {
+            eprintln!(
+                "tenta apple profile=on (--diagnostics apple-profile, diagnostic): every dispatch is its own command buffer; timings are not serving timings"
+            );
+        }
+        on
+    })
+}
+
+/// The profile table: kernel name to (dispatches, device seconds).
+static PROFILE: std::sync::Mutex<Vec<(String, usize, f64, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Prints the table `--diagnostics apple-profile` gathered since the last print, slowest kernel first, and clears it;
+/// a no-op when the diagnostic is off.
+pub fn profile_report(title: &str) {
+    if !profiling() {
+        return;
+    }
+    // `--diagnostics apple-profile=<GB/s>` names the device's read peak: the table then ranks by the milliseconds a
+    // kernel spends above what its largest read buffer would take at that rate (`lost`).
+    let peak: Option<f64> = crate::diagnostics::get().profile.flatten();
+    let mut table = PROFILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let lost = |entry: &(String, usize, f64, usize)| {
+        peak.map_or(0.0, |peak| entry.2 - entry.3 as f64 / (peak * 1e9))
+    };
+    let total: f64 = table.iter().map(|entry| entry.2).sum();
+    let dispatches: usize = table.iter().map(|entry| entry.1).sum();
+    if peak.is_some() {
+        table.sort_by(|a, b| lost(b).total_cmp(&lost(a)));
+    } else {
+        table.sort_by(|a, b| b.2.total_cmp(&a.2));
+    }
+    eprintln!(
+        "tenta apple profile {title}: {dispatches} dispatches, {:.3} ms of isolated device time",
+        total * 1e3
+    );
+    for entry in table.iter() {
+        let (name, count, seconds, bytes) = entry;
+        eprintln!(
+            "tenta apple profile   {name:<44} x{count:<5} {:>9.3} ms {:>5.1} %  read {:>8.1} MB  {:>6.1} GB/s  lost {:>8.3} ms",
+            seconds * 1e3,
+            100.0 * seconds / total.max(f64::MIN_POSITIVE),
+            *bytes as f64 / 1e6,
+            *bytes as f64 / seconds.max(f64::MIN_POSITIVE) / 1e9,
+            lost(entry) * 1e3,
+        );
+    }
+    table.clear();
+}
+
+/// The bytes of the largest buffer or view a dispatch only reads: the weights of a product, the table of a gather.
+fn largest_read(dispatch: &MetalDispatch<'_>) -> usize {
+    dispatch
+        .bindings
+        .iter()
+        .map(|binding| match binding {
+            MetalBinding::Read(buffer) => buffer.byte_len(),
+            MetalBinding::ReadAt(view) => view.byte_len(),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+impl MetalDevice {
+    /// A batch over `set`. See [`MetalBatch`].
+    pub fn batch<'s>(&'s self, set: &'s mut [MetalBuffer]) -> Result<MetalBatch<'s>, MetalError> {
+        self.batch_with(set, false)
+    }
+
+    /// [`Self::batch`] over a concurrent encoder, when the batch has independent dispatches to
+    /// run side by side ([`MetalBatch::encode_unordered`]); a serial one otherwise.
+    pub fn batch_with<'s>(
+        &'s self,
+        set: &'s mut [MetalBuffer],
+        concurrent: bool,
+    ) -> Result<MetalBatch<'s>, MetalError> {
+        Ok(MetalBatch {
+            set,
+            batch: self
+                .queue
+                .begin(concurrent)
+                .map_err(MetalError::Execution)?,
+            dispatches: 0,
+            profiled: profiling().then(Vec::new),
+            serial: NEXT_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+}
+
+impl<'s> MetalBatch<'s> {
+    /// Builds one dispatch over the batch's set and encodes it. A refused dispatch encodes nothing;
+    /// the batch stays usable.
+    pub fn encode<F>(&mut self, build: F) -> Result<(), MetalError>
+    where
+        F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
+    {
+        let dispatch = build(BatchSet {
+            buffers: self.set,
+            _scope: std::marker::PhantomData,
+        })?;
+        let name = self.profiled.is_some().then(|| {
+            (
+                dispatch.pipeline.function().to_string(),
+                largest_read(&dispatch),
+            )
+        });
+        let encoded = dispatch.encode()?;
+        self.batch.encode(&encoded, true);
+        self.dispatches += 1;
+        if let (Some(names), Some(name)) = (self.profiled.as_mut(), name) {
+            names.push(name);
+            self.batch.flush().map_err(MetalError::Execution)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::encode`] for a dispatch that **reads and writes nothing an earlier unordered
+    /// dispatch since the last ordered one writes**: it is not held behind a barrier, so it may run
+    /// beside them. The first dispatch of a group of independent ones is encoded ordered.
+    pub fn encode_unordered<F>(&mut self, build: F) -> Result<(), MetalError>
+    where
+        F: for<'c> FnOnce(BatchSet<'c, 's>) -> Result<MetalDispatch<'c>, MetalError> + 's,
+    {
+        let dispatch = build(BatchSet {
+            buffers: self.set,
+            _scope: std::marker::PhantomData,
+        })?;
+        let name = self.profiled.is_some().then(|| {
+            (
+                dispatch.pipeline.function().to_string(),
+                largest_read(&dispatch),
+            )
+        });
+        let encoded = dispatch.encode()?;
+        self.batch.encode(&encoded, false);
+        self.dispatches += 1;
+        if let (Some(names), Some(name)) = (self.profiled.as_mut(), name) {
+            names.push(name);
+            self.batch.flush().map_err(MetalError::Execution)?;
+        }
+        Ok(())
+    }
+
+    /// **Commits what is encoded so far without waiting**: the GPU starts on it while the CPU goes
+    /// on encoding the rest into a next command buffer of the same queue, which runs after it (the
+    /// buffers' hazard tracking orders what depends on what).
+    pub fn flush(&mut self) -> Result<(), MetalError> {
+        self.batch.flush().map_err(MetalError::Execution)
+    }
+
+    /// **This batch among every batch of the process**: a command buffer index ([`Self::committed`]) is this batch's
+    /// only; a batch finished before this one waited for all of its own.
+    pub const fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// **The command buffers this batch committed so far** ([`Self::flush`]): what is encoded now goes into the one of
+    /// this index.
+    pub fn committed(&self) -> usize {
+        self.batch.committed()
+    }
+
+    /// **Waits for the batch's `index`-th committed command buffer** (ADR-0069 B3's read-ahead: a stream window is
+    /// staged again once the buffer that last read it has completed, while the buffers after it run).
+    pub fn wait_committed(&self, index: usize) -> Result<(), MetalError> {
+        self.batch
+            .wait_committed(index)
+            .map_err(MetalError::Execution)
+    }
+
+    /// **Commits what is encoded so far and waits for it**, then goes on encoding into a next command buffer (ADR-0069
+    /// B3: the host stages a stream window only once the work that wrote the pool and read the window before is done).
+    pub fn flush_and_wait(&mut self) -> Result<(), MetalError> {
+        self.batch.flush_wait().map_err(MetalError::Execution)
+    }
+
+    /// Dispatches encoded so far.
+    pub const fn dispatches(&self) -> usize {
+        self.dispatches
+    }
+
+    /// Commits, waits, and reports the GPU span.
+    pub fn finish(self) -> Result<RunReport, MetalError> {
+        self.finish_spans().map(|(report, _)| report)
+    }
+
+    /// [`Self::finish`] with the device's own span of each command buffer the batch was cut into
+    /// by [`Self::flush`], in commit order (the last is the open one).
+    pub fn finish_spans(self) -> Result<(RunReport, Vec<f64>), MetalError> {
+        let names = self.profiled;
+        let completion = self.batch.finish().map_err(MetalError::Execution)?;
+        if let Some(names) = names {
+            let mut table = PROFILE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for ((name, bytes), seconds) in names.into_iter().zip(completion.spans.iter()) {
+                match table.iter_mut().find(|entry| entry.0 == name) {
+                    Some(entry) => {
+                        entry.1 += 1;
+                        entry.2 += seconds;
+                        entry.3 += bytes;
+                    }
+                    None => table.push((name, 1, *seconds, bytes)),
+                }
+            }
+        }
+        Ok((
+            RunReport {
+                gpu_seconds: completion.gpu_seconds,
+            },
+            completion.spans,
+        ))
+    }
+}
+
+/// **The batch's set, lent to one dispatch builder.** The phantom `&'c &'s ()` says the loan is
+/// shorter than the batch, which is what lets a builder return a dispatch that also borrows what it
+/// captured for the batch's life.
+pub struct BatchSet<'c, 's> {
+    buffers: &'c mut [MetalBuffer],
+    _scope: std::marker::PhantomData<&'c &'s ()>,
+}
+
+impl<'c> BatchSet<'c, '_> {
+    /// `reads` shared and `writes` exclusively. See [`slots`].
+    pub fn slots<const R: usize, const W: usize>(
+        self,
+        reads: [usize; R],
+        writes: [usize; W],
+    ) -> Result<([&'c MetalBuffer; R], [&'c mut MetalBuffer; W]), MetalError> {
+        slots(self.buffers, reads, writes)
+    }
+}
+
+/// **Borrows `reads` of `set` shared and `writes` exclusively**, refusing an index outside the set
+/// or a write index that is also read or written twice.
+pub fn slots<const R: usize, const W: usize>(
+    set: &mut [MetalBuffer],
+    reads: [usize; R],
+    writes: [usize; W],
+) -> Result<([&MetalBuffer; R], [&mut MetalBuffer; W]), MetalError> {
+    let length = set.len();
+    let refuse = |reason: String| MetalError::InvalidShape {
+        kernel: "slots",
+        reason,
+    };
+    for (position, write) in writes.iter().enumerate() {
+        if *write >= length || reads.contains(write) || writes[..position].contains(write) {
+            return Err(refuse(format!(
+                "slot {write} of a {length}-buffer set is outside it, read or written twice"
+            )));
+        }
+    }
+    if let Some(read) = reads.iter().find(|read| **read >= length) {
+        return Err(refuse(format!(
+            "slot {read} is outside a {length}-buffer set"
+        )));
+    }
+    let mut shared: [Option<&MetalBuffer>; R] = [None; R];
+    let mut exclusive: [Option<&mut MetalBuffer>; W] = std::array::from_fn(|_| None);
+    for (index, buffer) in set.iter_mut().enumerate() {
+        if let Some(position) = writes.iter().position(|write| *write == index) {
+            exclusive[position] = Some(buffer);
+        } else if reads.contains(&index) {
+            let buffer: &MetalBuffer = buffer;
+            for (position, read) in reads.iter().enumerate() {
+                if *read == index {
+                    shared[position] = Some(buffer);
+                }
+            }
+        }
+    }
+    let missing = || refuse("a slot was not found".to_owned());
+    let shared = shared.map(|slot| slot.ok_or_else(missing));
+    let exclusive = exclusive.map(|slot| slot.ok_or_else(missing));
+    if shared.iter().any(Result::is_err) || exclusive.iter().any(Result::is_err) {
+        return Err(missing());
+    }
+    Ok((
+        shared.map(|slot| slot.unwrap_or_else(|_| unreachable!("checked above"))),
+        exclusive.map(|slot| slot.unwrap_or_else(|_| unreachable!("checked above"))),
+    ))
+}
+
+/// The SIMD width every kernel of this backend is written for.
+pub(crate) const SIMD_WIDTH: usize = 32;
+
+/// A shared-storage buffer, accounted in its device's ledger until dropped.
+///
+/// The fields drop in declaration order: the Metal buffer is released before its charge leaves the
+/// ledger, so the ledger never shows less than the device holds.
+pub struct MetalBuffer {
+    buffer: ffi::MtlBuffer,
+    charge: LedgerCharge,
+}
+
+/// One buffer's share of its device's ledger, returned when it drops.
+struct LedgerCharge {
+    requested: usize,
+    allocated: usize,
+    /// The allocated bytes where a `Pool` account holds the buffer, else zero.
+    pooled: usize,
+    /// The class the buffer is held as and the bytes its account mapped for it.
+    classed: (HeldAs, u64),
+    ledger: Arc<Ledger>,
+    accounts: Arc<DeviceAccounts>,
+}
+
+impl Drop for LedgerCharge {
+    fn drop(&mut self) {
+        let (requested, allocated, pooled) = (self.requested, self.allocated, self.pooled);
+        self.ledger.change(|totals| {
+            totals.buffers -= 1;
+            totals.requested_bytes -= requested;
+            totals.allocated_bytes -= allocated;
+            totals.pooled_bytes -= pooled;
+        });
+        let (holding, bytes) = self.classed;
+        if let Some(account) = self.accounts.account(holding) {
+            account.unmapped(bytes);
+        }
+    }
+}
+
+impl MetalBuffer {
+    /// The bytes asked for when the buffer was made.
+    pub fn byte_len(&self) -> usize {
+        self.charge.requested
+    }
+
+    /// The bytes Metal reports it took.
+    pub fn allocated_bytes(&self) -> usize {
+        self.charge.allocated
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buffer.contents()[..self.charge.requested]
+    }
+
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        let requested = self.charge.requested;
+        &mut self.buffer.contents_mut()[..requested]
+    }
+
+    /// **The buffer's requested bytes as the pool's host copy thread reaches them** (a retain of the buffer,
+    /// [`ffi::SharedMemory`]'s rule).
+    pub(crate) fn shared_memory(&self) -> ffi::SharedMemory {
+        self.buffer.shared_memory(self.charge.requested)
+    }
+
+    /// The page padding past the requested length, which no kernel of this backend may write.
+    #[cfg(test)]
+    pub(crate) fn padding(&self) -> &[u8] {
+        &self.buffer.contents()[self.charge.requested..]
+    }
+
+    /// Copies `bytes` over the whole buffer.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), MetalError> {
+        if bytes.len() != self.charge.requested {
+            return Err(MetalError::LengthMismatch {
+                expected: self.charge.requested,
+                actual: bytes.len(),
+            });
+        }
+        self.as_bytes_mut().copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// A library compiled from source.
+pub struct MetalLibrary {
+    library: ffi::MtlLibrary,
+}
+
+/// One kernel function ready to dispatch.
+pub struct MetalPipeline {
+    pipeline: ffi::MtlPipeline,
+    function: String,
+    max_threads: usize,
+    /// `(index, data size)` of every buffer argument the compiler reflected.
+    buffer_sizes: Vec<(usize, usize)>,
+}
+
+impl MetalPipeline {
+    pub fn function(&self) -> &str {
+        &self.function
+    }
+
+    pub fn max_threads_per_threadgroup(&self) -> usize {
+        self.max_threads
+    }
+
+    /// The data size the compiler reflected for the buffer argument at `index`, if it has one.
+    pub fn buffer_data_size(&self, index: usize) -> Option<usize> {
+        self.buffer_sizes
+            .iter()
+            .find(|(at, _)| *at == index)
+            .map(|(_, size)| *size)
+    }
+}
+
+/// One argument of a dispatch, bound at its position in the list.
+pub enum MetalBinding<'a> {
+    /// A buffer the kernel only reads.
+    Read(&'a MetalBuffer),
+    /// A buffer the kernel writes: held exclusively until the command buffer completes.
+    Write(&'a mut MetalBuffer),
+    /// A checked byte range of a buffer the kernel only reads, bound at its offset.
+    ReadAt(MetalView<'a>),
+    /// A checked byte range of a buffer the kernel writes, bound at its offset; the whole buffer
+    /// is held exclusively until the command buffer completes.
+    WriteAt(MetalViewMut<'a>),
+    /// Up to 4 KiB copied into the command stream.
+    Inline(Vec<u8>),
+}
+
+/// The alignment a view's offset keeps: every element a kernel of this backend reads — `f32`,
+/// `u32`, `half`, the halves and bytes of a GGUF block — sits at a multiple of four within a view
+/// that starts on one, and Metal requires a buffer offset aligned to what the function consumes.
+pub const VIEW_ALIGNMENT: usize = 4;
+
+/// **A byte range of a buffer**, checked when it is made: `offset + length` within the buffer's
+/// requested length, the offset a multiple of [`VIEW_ALIGNMENT`], the length nonzero. A kernel
+/// bound to a view sees its first byte at index zero, so a plane inside one arena buffer is
+/// addressed exactly as a buffer of its own.
+#[derive(Clone, Copy)]
+pub struct MetalView<'a> {
+    buffer: &'a MetalBuffer,
+    offset: usize,
+    length: usize,
+}
+
+/// A writable byte range of a buffer, checked as [`MetalView`] is; it borrows the whole buffer
+/// exclusively, so no other view of it can be bound in the same dispatch list.
+pub struct MetalViewMut<'a> {
+    buffer: &'a mut MetalBuffer,
+    offset: usize,
+    length: usize,
+}
+
+fn admit_view(buffer_len: usize, offset: usize, length: usize) -> Result<(), MetalError> {
+    let end = offset.checked_add(length);
+    if length == 0
+        || !offset.is_multiple_of(VIEW_ALIGNMENT)
+        || end.is_none_or(|end| end > buffer_len)
+    {
+        return Err(MetalError::InvalidView {
+            offset,
+            length,
+            buffer: buffer_len,
+        });
+    }
+    Ok(())
+}
+
+impl<'a> MetalView<'a> {
+    pub fn new(buffer: &'a MetalBuffer, offset: usize, length: usize) -> Result<Self, MetalError> {
+        admit_view(buffer.byte_len(), offset, length)?;
+        Ok(Self {
+            buffer,
+            offset,
+            length,
+        })
+    }
+
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub const fn byte_len(&self) -> usize {
+        self.length
+    }
+
+    /// The view's bytes, read on the host.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        let buffer: &'a MetalBuffer = self.buffer;
+        &buffer.as_bytes()[self.offset..self.offset + self.length]
+    }
+}
+
+impl<'a> MetalViewMut<'a> {
+    pub fn new(
+        buffer: &'a mut MetalBuffer,
+        offset: usize,
+        length: usize,
+    ) -> Result<Self, MetalError> {
+        admit_view(buffer.byte_len(), offset, length)?;
+        Ok(Self {
+            buffer,
+            offset,
+            length,
+        })
+    }
+
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub const fn byte_len(&self) -> usize {
+        self.length
+    }
+}
+
+/// **Something a kernel reads**: a whole buffer or a checked view of one. The kernel constructors
+/// of [`crate::kernels::KernelSet`] take either, check its length against the shape, and bind it.
+pub trait KernelInput<'a> {
+    /// The bytes the kernel may read.
+    fn byte_len(&self) -> usize;
+    /// The same bytes, on the host (shared storage).
+    fn host_bytes(&self) -> &[u8];
+    fn bind(self) -> MetalBinding<'a>;
+}
+
+/// **Something a kernel writes**: a whole buffer or a checked view of one.
+pub trait KernelOutput<'a> {
+    /// The bytes the kernel may write.
+    fn byte_len(&self) -> usize;
+    fn bind(self) -> MetalBinding<'a>;
+}
+
+impl<'a> KernelInput<'a> for &'a MetalBuffer {
+    fn byte_len(&self) -> usize {
+        MetalBuffer::byte_len(self)
+    }
+
+    fn host_bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    fn bind(self) -> MetalBinding<'a> {
+        MetalBinding::Read(self)
+    }
+}
+
+impl<'a> KernelInput<'a> for MetalView<'a> {
+    fn byte_len(&self) -> usize {
+        self.length
+    }
+
+    fn host_bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    fn bind(self) -> MetalBinding<'a> {
+        MetalBinding::ReadAt(self)
+    }
+}
+
+impl<'a> KernelOutput<'a> for &'a mut MetalBuffer {
+    fn byte_len(&self) -> usize {
+        MetalBuffer::byte_len(self)
+    }
+
+    fn bind(self) -> MetalBinding<'a> {
+        MetalBinding::Write(self)
+    }
+}
+
+impl<'a> KernelOutput<'a> for MetalViewMut<'a> {
+    fn byte_len(&self) -> usize {
+        self.length
+    }
+
+    fn bind(self) -> MetalBinding<'a> {
+        MetalBinding::WriteAt(self)
+    }
+}
+
+/// One kernel launch.
+///
+/// Its fields are private because what a kernel touches is a property of its source, which the
+/// encoder cannot see: a kernel can write a buffer bound as [`MetalBinding::Read`], or index past a
+/// buffer its parameters overstate. So a dispatch is made either by a constructor of
+/// [`crate::kernels::KernelSet`], which knows its own kernels and checks every buffer against the
+/// shape, or by [`MetalDispatch::unchecked`], whose caller takes that obligation over.
+pub struct MetalDispatch<'a> {
+    pipeline: &'a MetalPipeline,
+    bindings: Vec<MetalBinding<'a>>,
+    threadgroups: [usize; 3],
+    threads_per_threadgroup: [usize; 3],
+    /// Made by a `KernelSet` constructor: its inline parameter blocks are held to the sizes the
+    /// compiler reflected for them.
+    checked: bool,
+}
+
+impl<'a> MetalDispatch<'a> {
+    /// A dispatch of one of this crate's kernels, whose constructor has checked the bindings
+    /// against what the kernel reads and writes.
+    pub(crate) fn checked(
+        pipeline: &'a MetalPipeline,
+        bindings: Vec<MetalBinding<'a>>,
+        threadgroups: [usize; 3],
+        threads_per_threadgroup: [usize; 3],
+    ) -> Self {
+        Self {
+            pipeline,
+            bindings,
+            threadgroups,
+            threads_per_threadgroup,
+            checked: true,
+        }
+    }
+
+    /// A dispatch of any pipeline, for a program compiled at run time.
+    ///
+    /// The encoder still refuses what it can see — argument count, inline length, threadgroup
+    /// size, an empty grid — but not what only the kernel source knows.
+    ///
+    /// # Safety
+    ///
+    /// For the threadgroups and parameters of this dispatch, the kernel:
+    ///
+    /// - writes only buffers bound as [`MetalBinding::Write`];
+    /// - reads and writes only within the requested length of every buffer it is given;
+    /// - accesses no buffer index this dispatch does not bind, because every dispatch of one
+    ///   [`MetalDevice::run`] shares one encoder and an unbound index still holds the buffer an
+    ///   earlier dispatch bound there;
+    /// - reads no more inline bytes than the dispatch gives;
+    ///
+    /// and `pipeline` was made by the device that runs it.
+    #[allow(unsafe_code)]
+    pub unsafe fn unchecked(
+        pipeline: &'a MetalPipeline,
+        bindings: Vec<MetalBinding<'a>>,
+        threadgroups: [usize; 3],
+        threads_per_threadgroup: [usize; 3],
+    ) -> Self {
+        Self {
+            pipeline,
+            bindings,
+            threadgroups,
+            threads_per_threadgroup,
+            checked: false,
+        }
+    }
+}
+
+impl MetalDispatch<'_> {
+    fn encode(&self) -> Result<ffi::Encoded<'_>, MetalError> {
+        if self.bindings.len() > MAX_ARGUMENTS {
+            return Err(MetalError::TooManyArguments {
+                count: self.bindings.len(),
+                maximum: MAX_ARGUMENTS,
+            });
+        }
+        let threads = self
+            .threads_per_threadgroup
+            .iter()
+            .try_fold(1usize, |product, extent| product.checked_mul(*extent))
+            .unwrap_or(usize::MAX);
+        let maximum = self.pipeline.max_threads;
+        if threads == 0 || threads > maximum {
+            return Err(MetalError::InvalidThreadgroup {
+                requested: threads,
+                maximum,
+            });
+        }
+        if self.threadgroups.contains(&0) {
+            return Err(MetalError::EmptyGrid);
+        }
+        let mut arguments = Vec::with_capacity(self.bindings.len());
+        for (index, binding) in self.bindings.iter().enumerate() {
+            // **A parameter block is its kernel's struct exactly** (TF-P02-077, design §11): a
+            // shorter one leaves the kernel reading past the bytes it was given, a longer one says
+            // the host and the source disagree on the fields. Held to the size the compiler
+            // reflected, for this crate's own kernels.
+            // **Fail closed**: a checked dispatch whose parameter block the compiler reported no size
+            // for is refused too, rather than encoded unchecked (TF-P02-077 review).
+            if let (true, MetalBinding::Inline(bytes)) = (self.checked, binding) {
+                let Some(expected) = self.pipeline.buffer_data_size(index) else {
+                    return Err(MetalError::ParameterUnreflected {
+                        function: self.pipeline.function.clone(),
+                        index,
+                    });
+                };
+                if expected != bytes.len() {
+                    return Err(MetalError::ParameterSize {
+                        function: self.pipeline.function.clone(),
+                        index,
+                        given: bytes.len(),
+                        expected,
+                    });
+                }
+            }
+            arguments.push(match binding {
+                MetalBinding::Read(buffer) => ffi::Argument::Buffer(&buffer.buffer, 0),
+                MetalBinding::Write(buffer) => ffi::Argument::Buffer(&buffer.buffer, 0),
+                MetalBinding::ReadAt(view) => {
+                    ffi::Argument::Buffer(&view.buffer.buffer, view.offset)
+                }
+                MetalBinding::WriteAt(view) => {
+                    ffi::Argument::Buffer(&view.buffer.buffer, view.offset)
+                }
+                MetalBinding::Inline(bytes) => {
+                    if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
+                        return Err(MetalError::InvalidInlineBytes { bytes: bytes.len() });
+                    }
+                    ffi::Argument::Bytes(bytes)
+                }
+            });
+        }
+        let size = |[width, height, depth]: [usize; 3]| ffi::MtlSize {
+            width,
+            height,
+            depth,
+        };
+        Ok(ffi::Encoded {
+            pipeline: &self.pipeline.pipeline,
+            arguments,
+            threadgroups: size(self.threadgroups),
+            threads_per_threadgroup: size(self.threads_per_threadgroup),
+        })
+    }
+}
+
+/// What one completed command buffer reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunReport {
+    /// `GPUEndTime - GPUStartTime`: the device's own span for the command buffer.
+    pub gpu_seconds: f64,
+}
+
+/// **Tests: the device refusing maps** on this thread (another process taking the memory, the
+/// memory plan's 3.5): while a [`refusals::Refusing`] lives, every allocation of at least its
+/// `from` bytes fails `AllocationFailed`, and [`MetalDevice::free_bytes`] answers its `free`.
+#[cfg(test)]
+pub(crate) mod refusals {
+    use std::cell::Cell;
+
+    thread_local! {
+        static REFUSING: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+    }
+
+    /// Refusals on, until it is dropped.
+    pub(crate) struct Refusing;
+
+    impl Drop for Refusing {
+        fn drop(&mut self) {
+            REFUSING.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Every allocation of at least `from` bytes refused, and `free` the device's free read.
+    pub(crate) fn refuse_from(from: usize, free: u64) -> Refusing {
+        REFUSING.with(|cell| cell.set(Some((from, free))));
+        Refusing
+    }
+
+    pub(super) fn refuses(bytes: usize) -> bool {
+        REFUSING.with(|cell| cell.get().is_some_and(|(from, _)| bytes >= from))
+    }
+
+    pub(super) fn reported_free() -> Option<u64> {
+        REFUSING.with(|cell| cell.get().map(|(_, free)| free))
+    }
+}

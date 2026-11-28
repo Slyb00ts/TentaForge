@@ -1,0 +1,1556 @@
+[
+  {
+    "name": "generic-zero-shift",
+    "table_ref": {
+      "name": "generic-zero-shift-table",
+      "schema_domain": "numeric-literal-codebook-schema",
+      "schema_hash": "6e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc",
+      "body_hash": "ec363d752f67e692224917ab88d5d424c831a9620dd2752c119b056b42f47b9f",
+      "raw_body_hex": "050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000020001000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001867656e657269632d7a65726f2d73686966742d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000020001000000000000000101"
+    },
+    "block_ref": {
+      "name": "generic-zero-shift",
+      "schema_domain": "numeric-block-storage-schema",
+      "schema_hash": "3f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d177369",
+      "body_hash": "26f47240d7690e4c05a866583fbc2f8ebe39cbf316d1700c457f329137c85599",
+      "raw_body_hex": "04000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001867656e657269632d7a65726f2d73686966742d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e74696300000001ec363d752f67e692224917ab88d5d424c831a9620dd2752c119b056b42f47b9f01010000000000000000000100000000000000010000001100000000000000010000030100000000000000010000001200000000000000010000010000000000000001000000130000000000000001000001010101000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001267656e657269632d7a65726f2d736869667400000001000000000000001c6e756d657269632d626c6f636b2d73746f726167652d736368656d61000000013f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d17736904000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001867656e657269632d7a65726f2d73686966742d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e74696300000001ec363d752f67e692224917ab88d5d424c831a9620dd2752c119b056b42f47b9f01010000000000000000000100000000000000010000001100000000000000010000030100000000000000010000001200000000000000010000010000000000000001000000130000000000000001000001010101000000000000000101"
+    },
+    "whole_table_numerator_bound": 27,
+    "expected_admission": true,
+    "arithmetic_cases": [
+      {
+        "physical_hex": "000002",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "000006",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00000a",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00000e",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "000003",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "000007",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00000b",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00000f",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008002",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008006",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00800a",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00800e",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008003",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008007",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00800b",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00800f",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010002",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "31400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010006",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "b1400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01000a",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "b1400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01000e",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "31400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010003",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "32d80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010007",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "32a80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01000b",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "b2d80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01000f",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "b2a80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018002",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b1400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018006",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "31400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01800a",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "31400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01800e",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "b1400000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018003",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b2d80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018007",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "b2a80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01800b",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "32d80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01800f",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "32a80000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c02",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c06",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c0a",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c0e",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c03",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c07",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c0b",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c0f",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc02",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc06",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc0a",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc0e",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc03",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc07",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc0b",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc0f",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c02",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c06",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c0a",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c0e",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c03",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c07",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c0b",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c0f",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe02",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe06",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe0a",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe0e",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe03",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe07",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe0b",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe0f",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e02",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "3d900000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e06",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "bd900000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e0a",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "bd900000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e0e",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "3d900000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e03",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "3f220000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e07",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 1,
+        "expected_word": "3efc0000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e0b",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "bf220000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e0f",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 1,
+        "expected_word": "befc0000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010000",
+        "expected_word": "30800000",
+        "purpose": "minimum odd1; exact2^-30 or25/8*2^-24"
+      },
+      {
+        "physical_hex": "010004",
+        "expected_word": "b0800000",
+        "purpose": "minimum odd1; exact2^-30 or25/8*2^-24"
+      }
+    ]
+  },
+  {
+    "name": "generic-fraction",
+    "table_ref": {
+      "name": "generic-fraction-table",
+      "schema_domain": "numeric-literal-codebook-schema",
+      "schema_hash": "6e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc",
+      "body_hash": "b1c6d460beaefbccc40eeb02206437c08076a2c69d4401a311402b107ffa3ebb",
+      "raw_body_hex": "050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000020019000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001667656e657269632d6672616374696f6e2d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000020019000000000000000101"
+    },
+    "block_ref": {
+      "name": "generic-fraction",
+      "schema_domain": "numeric-block-storage-schema",
+      "schema_hash": "3f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d177369",
+      "body_hash": "cad0db82576abf86a9e135fa60cf3712c7d9d268e762d64326c9c3d45559a92d",
+      "raw_body_hex": "04000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001667656e657269632d6672616374696f6e2d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e74696300000001b1c6d460beaefbccc40eeb02206437c08076a2c69d4401a311402b107ffa3ebb010100000000000000000001000000000000000100000011000000000000000100000300010000000000000001000000120000000000000001000001010101000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001067656e657269632d6672616374696f6e00000001000000000000001c6e756d657269632d626c6f636b2d73746f726167652d736368656d61000000013f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d17736904000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001667656e657269632d6672616374696f6e2d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e74696300000001b1c6d460beaefbccc40eeb02206437c08076a2c69d4401a311402b107ffa3ebb010100000000000000000001000000000000000100000011000000000000000100000300010000000000000001000000120000000000000001000001010101000000000000000101"
+    },
+    "whole_table_numerator_bound": 75,
+    "expected_admission": true,
+    "arithmetic_cases": [
+      {
+        "physical_hex": "000002",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "000006",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "000003",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "000007",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008002",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008006",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008003",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "008007",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010002",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010006",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010003",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "35160000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010007",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "b5160000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018002",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018006",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018003",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b5160000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "018007",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "35160000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c02",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c06",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c03",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c07",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc02",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc06",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc03",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc07",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c02",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c06",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c03",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c07",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe02",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe06",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe03",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe07",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "ffc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e02",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e06",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e03",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "41610000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e07",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 1,
+        "shift_raw": 0,
+        "expected_word": "c1610000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "010001",
+        "expected_word": "34480000",
+        "purpose": "minimum odd1; exact2^-30 or25/8*2^-24"
+      }
+    ]
+  },
+  {
+    "name": "generic-near-admitted",
+    "table_ref": {
+      "name": "generic-near-admitted-table",
+      "schema_domain": "numeric-literal-codebook-schema",
+      "schema_hash": "6e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc",
+      "body_hash": "e6025ed62aa98705ba73060d99c1fbb938f730bad45833d887d51dbcf6f4622e",
+      "raw_body_hex": "050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000028484000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001b67656e657269632d6e6561722d61646d69747465642d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000028484000000000000000101"
+    },
+    "block_ref": {
+      "name": "generic-near-admitted",
+      "schema_domain": "numeric-block-storage-schema",
+      "schema_hash": "3f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d177369",
+      "body_hash": "c5927ae7e99fdf8e61a110c9a739168ebd35f4535fac5eb663075e7b65b3b80e",
+      "raw_body_hex": "04000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001b67656e657269632d6e6561722d61646d69747465642d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e74696300000001e6025ed62aa98705ba73060d99c1fbb938f730bad45833d887d51dbcf6f4622e0401000000000000000000010000000000000004000000110000001200000013000000140000000000000001000000000001010101000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001567656e657269632d6e6561722d61646d697474656400000001000000000000001c6e756d657269632d626c6f636b2d73746f726167652d736368656d61000000013f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d17736904000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001b67656e657269632d6e6561722d61646d69747465642d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e74696300000001e6025ed62aa98705ba73060d99c1fbb938f730bad45833d887d51dbcf6f4622e0401000000000000000000010000000000000004000000110000001200000013000000140000000000000001000000000001010101000000000000000101"
+    },
+    "whole_table_numerator_bound": 4092,
+    "expected_admission": true,
+    "arithmetic_cases": [
+      {
+        "physical_hex": "00001e",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00001f",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00801e",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00801f",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01001e",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "397fc000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01001f",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "397fc000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01801e",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b97fc000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01801f",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b97fc000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c1e",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "007c1f",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc1e",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "00fc1f",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c1e",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "017c1f",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe1e",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "01fe1f",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e1e",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "45bfd000",
+        "decode_admitted": true
+      },
+      {
+        "physical_hex": "003e1f",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "45bfd000",
+        "decode_admitted": true
+      }
+    ]
+  },
+  {
+    "name": "generic-near-refused",
+    "table_ref": {
+      "name": "generic-near-refused-table",
+      "schema_domain": "numeric-literal-codebook-schema",
+      "schema_hash": "6e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc",
+      "body_hash": "06913df19bf665e89397002dafe801e78c6fb05f42ed060d6a3754b4c1ce5a36",
+      "raw_body_hex": "050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000028585000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001a67656e657269632d6e6561722d726566757365642d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000028585000000000000000101"
+    },
+    "block_ref": {
+      "name": "generic-near-refused",
+      "schema_domain": "numeric-block-storage-schema",
+      "schema_hash": "3f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d177369",
+      "body_hash": "d74d08ad9959cc61f4f11075ff5a5f95845c6d49de744802c91e988b9768a5ed",
+      "raw_body_hex": "04000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001a67656e657269632d6e6561722d726566757365642d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e7469630000000106913df19bf665e89397002dafe801e78c6fb05f42ed060d6a3754b4c1ce5a360401000000000000000000010000000000000004000000110000001200000013000000140000000000000001000000000001010101000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001467656e657269632d6e6561722d7265667573656400000001000000000000001c6e756d657269632d626c6f636b2d73746f726167652d736368656d61000000013f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d17736904000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001a67656e657269632d6e6561722d726566757365642d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e7469630000000106913df19bf665e89397002dafe801e78c6fb05f42ed060d6a3754b4c1ce5a360401000000000000000000010000000000000004000000110000001200000013000000140000000000000001000000000001010101000000000000000101"
+    },
+    "whole_table_numerator_bound": 4123,
+    "expected_admission": false,
+    "arithmetic_cases": [
+      {
+        "physical_hex": "00001e",
+        "scale": "0000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "00001f",
+        "scale": "0000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "00000000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "00801e",
+        "scale": "8000",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "00801f",
+        "scale": "8000",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "80000000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "01001e",
+        "scale": "0001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "3980d800",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "01001f",
+        "scale": "0001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "3980d800",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "01801e",
+        "scale": "8001",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b980d800",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "01801f",
+        "scale": "8001",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "b980d800",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "007c1e",
+        "scale": "7c00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "007c1f",
+        "scale": "7c00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7f800000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "00fc1e",
+        "scale": "fc00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "00fc1f",
+        "scale": "fc00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "ff800000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "017c1e",
+        "scale": "7c01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "017c1f",
+        "scale": "7c01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "01fe1e",
+        "scale": "fe01",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "01fe1f",
+        "scale": "fe01",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "7fc00000",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "003e1e",
+        "scale": "3e00",
+        "index": 0,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "45c14400",
+        "decode_admitted": false
+      },
+      {
+        "physical_hex": "003e1f",
+        "scale": "3e00",
+        "index": 1,
+        "final_sign": 0,
+        "shift_raw": 0,
+        "expected_word": "45c14400",
+        "decode_admitted": false
+      }
+    ]
+  },
+  {
+    "name": "generic-unshifted-zero",
+    "table_ref": {
+      "name": "generic-unshifted-zero-table",
+      "schema_domain": "numeric-literal-codebook-schema",
+      "schema_hash": "6e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc",
+      "body_hash": "7ce51541cb8329e3fff6a09b7693bec9295fa8eaac3744654d0ea52fe3550243",
+      "raw_body_hex": "050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000020001000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001c67656e657269632d756e736869667465642d7a65726f2d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc050200000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690100000000000000076e756d65726963000000000000000575696e74380000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001e911b1f82b46c7c786c082d134af27caf7afff795f1f3b19e0899128ef646cad0000000000000002000000000000000100000000000000020001000000000000000101"
+    },
+    "block_ref": {
+      "name": "generic-unshifted-zero",
+      "schema_domain": "numeric-block-storage-schema",
+      "schema_hash": "3f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d177369",
+      "body_hash": "6a05478a55c817eb08a38f63ecdbf8068f89020bfcd87cef4b6667e7887de62f",
+      "raw_body_hex": "04000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001c67656e657269632d756e736869667465642d7a65726f2d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e746963000000017ce51541cb8329e3fff6a09b7693bec9295fa8eaac3744654d0ea52fe3550243010100000000000000000001000000000000000100000011000000000000000100000300010000000000000001000000120000000000000001000001010101000000000000000101",
+      "full_preimage_hex": "74656e7461666f7267652f726567697374657265642d73656d616e7469632f310000000000000000076e756d65726963000000000000001667656e657269632d756e736869667465642d7a65726f00000001000000000000001c6e756d657269632d626c6f636b2d73746f726167652d736368656d61000000013f7a5cd552011bbfa04138483a22cb9acab8db6851e586846aa13fa30d17736904000000000000000100000000000000030102010000000000000001000000000000000100000010000000000000000100000001000000000000000000000000000000076e756d657269630000000000000004667031360000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001ab489aa4d8f5d904902dca1c300dcdec8013e107b4b89aa50bce97b4a45756ef00000000000000076e756d657269630000000000000004667033320000000100000000000000156e756d657269632d666f726d61742d736368656d6100000001e9bebae21b8a91ccd5045b6ab89adab92886a8a7a1d3fa84e5ba9117624c02690000000000000013726567697374657265642d73656d616e74696300000001281c9c402c68f00793109321648c7b7fcb6c0cd6e8d59aea09f38fd01e733b2f0700000000000000076e756d65726963000000000000001c67656e657269632d756e736869667465642d7a65726f2d7461626c6500000001000000000000001f6e756d657269632d6c69746572616c2d636f6465626f6f6b2d736368656d61000000016e3c53227c9d2377909d0fcc969f58086e154927a650154775eef0b90d86addc0000000000000013726567697374657265642d73656d616e746963000000017ce51541cb8329e3fff6a09b7693bec9295fa8eaac3744654d0ea52fe3550243010100000000000000000001000000000000000100000011000000000000000100000300010000000000000001000000120000000000000001000001010101000000000000000101"
+    },
+    "whole_table_numerator_bound": 3,
+    "expected_admission": true,
+    "arithmetic_cases": [
+      {
+        "physical_hex": "000000",
+        "expected_word": "00000000"
+      },
+      {
+        "physical_hex": "000004",
+        "expected_word": "80000000"
+      },
+      {
+        "physical_hex": "000001",
+        "expected_word": "00000000"
+      },
+      {
+        "physical_hex": "000005",
+        "expected_word": "80000000"
+      },
+      {
+        "physical_hex": "008000",
+        "expected_word": "80000000"
+      },
+      {
+        "physical_hex": "008004",
+        "expected_word": "00000000"
+      },
+      {
+        "physical_hex": "008001",
+        "expected_word": "80000000"
+      },
+      {
+        "physical_hex": "008005",
+        "expected_word": "00000000"
+      },
+      {
+        "physical_hex": "010000",
+        "expected_word": "00000000"
+      },
+      {
+        "physical_hex": "010004",
+        "expected_word": "80000000"
+      },
+      {
+        "physical_hex": "010001",
+        "expected_word": "32000000"
+      },
+      {
+        "physical_hex": "010005",
+        "expected_word": "b2000000"
+      },
+      {
+        "physical_hex": "018000",
+        "expected_word": "80000000"
+      },
+      {
+        "physical_hex": "018004",
+        "expected_word": "00000000"
+      },
+      {
+        "physical_hex": "018001",
+        "expected_word": "b2000000"
+      },
+      {
+        "physical_hex": "018005",
+        "expected_word": "32000000"
+      },
+      {
+        "physical_hex": "007c00",
+        "expected_word": "7fc00000"
+      },
+      {
+        "physical_hex": "007c04",
+        "expected_word": "ffc00000"
+      },
+      {
+        "physical_hex": "007c01",
+        "expected_word": "7f800000"
+      },
+      {
+        "physical_hex": "007c05",
+        "expected_word": "ff800000"
+      },
+      {
+        "physical_hex": "00fc00",
+        "expected_word": "7fc00000"
+      },
+      {
+        "physical_hex": "00fc04",
+        "expected_word": "ffc00000"
+      },
+      {
+        "physical_hex": "00fc01",
+        "expected_word": "ff800000"
+      },
+      {
+        "physical_hex": "00fc05",
+        "expected_word": "7f800000"
+      },
+      {
+        "physical_hex": "017c00",
+        "expected_word": "7fc00000"
+      },
+      {
+        "physical_hex": "017c04",
+        "expected_word": "ffc00000"
+      },
+      {
+        "physical_hex": "017c01",
+        "expected_word": "7fc00000"
+      },
+      {
+        "physical_hex": "017c05",
+        "expected_word": "ffc00000"
+      },
+      {
+        "physical_hex": "01fe00",
+        "expected_word": "7fc00000"
+      },
+      {
+        "physical_hex": "01fe04",
+        "expected_word": "ffc00000"
+      },
+      {
+        "physical_hex": "01fe01",
+        "expected_word": "7fc00000"
+      },
+      {
+        "physical_hex": "01fe05",
+        "expected_word": "ffc00000"
+      }
+    ]
+  }
+]
