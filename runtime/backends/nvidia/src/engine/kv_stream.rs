@@ -3613,11 +3613,12 @@ mod tests {
             .into_iter()
             .filter(|(file, _)| !test_files.contains(file))
             .map(|(file, kept)| {
+                // a source is named the same on every system: `/` between a directory and a file
                 let name = file
                     .strip_prefix(&root)
                     .expect("under src")
                     .to_string_lossy()
-                    .into_owned();
+                    .replace(std::path::MAIN_SEPARATOR, "/");
                 (name, kept)
             })
             .collect();

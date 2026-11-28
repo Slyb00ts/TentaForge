@@ -930,6 +930,7 @@ mod tests {
     /// lands their bytes in device memory, bit for bit; the same tier sealed is refused its mapping by name.
     ///
     /// **Mutation.** Copy from the run's arena 0 (keys) in `copy_run`: the bytes differ.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "a GPU process: opens the GB10; writes a tier file under runtime/target/"]
     fn a_mapped_tiers_run_is_copied_by_the_card_and_a_sealed_tier_is_not_mapped() {
