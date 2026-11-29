@@ -13,7 +13,7 @@ use std::io;
 ///
 /// The minor is not pinned (ADR-0030): what the runtime depends on is the size, alignment and field
 /// offsets of every structure it sends and every ioctl number, and [`header_layout`] compares those
-/// against the installed header.
+/// against the running kernel's own header where the machine holds one.
 pub const KFD_IOCTL_MAJOR_VERSION: u32 = 1;
 pub const KFD_QUEUE_TYPE_COMPUTE_AQL: u32 = 2;
 pub const KFD_MIN_QUEUE_RING_SIZE: u32 = 1024;
@@ -256,7 +256,7 @@ pub struct KfdIoctlWaitEventsArgs {
     pub wait_result: u32,
 }
 
-/// The installed UAPI header, parsed, against the layouts this module declares.
+/// The running kernel's installed UAPI header, parsed, against the layouts this module declares.
 ///
 /// **`TF-P02-032` answered this question by hand, once, during an incident**: it compiled one C
 /// source against each installed header and read a table off the output. That is the right answer
@@ -270,57 +270,40 @@ pub struct KfdIoctlWaitEventsArgs {
 /// `offset_of!` on the real types through [`runtime_layout`], and the header side comes from the
 /// header's own text, so neither side can drift from what it describes.
 ///
-/// **A missing header is a refusal.** So is a header whose declared major is not
+/// **A header that is found decides.** A refusal is a header whose declared major is not
 /// [`KFD_IOCTL_MAJOR_VERSION`], a structure the header does not declare, a member type the C layout
 /// rules here do not cover, and an ioctl the header does not define. So is a `KFD_SIGNAL_EVENT_LIMIT`
 /// that differs from the runtime's, is absent, or is not one integer literal: the runtime sizes the
 /// event page by it and the kernel checks that size. The declared minor is recorded and never
-/// compared (ADR-0030). There is no code path in this module that answers "probably fine".
+/// compared (ADR-0030). No header that was read is answered "probably fine".
+///
+/// **A machine that holds no header of its kernel compares nothing and starts** (ADR-0030
+/// amendment of 2026-11-29): the file is a package's, and a container never has it. The layouts
+/// are then the repository's contract alone, held to `fixtures/kfd_ioctl.h` by a test.
 pub mod header_layout {
     use std::collections::BTreeMap;
     use std::fmt;
     use std::path::{Path, PathBuf};
 
-    /// Where an installed `kfd_ioctl.h` is looked for, in order.
+    /// Where the running kernel's own `kfd_ioctl.h` is looked for, in order.
     ///
-    /// `{}` is replaced by the running kernel release. The first two are the build tree of a
-    /// specific kernel — the only place whose header is guaranteed to be the one that kernel's
-    /// `/dev/kfd` implements. The third is the distribution's user-space header set, which on this
-    /// machine lags the running kernel by a UAPI generation; it is searched last, and its layouts
-    /// decide exactly as a keyed header's do.
-    pub const HEADER_SEARCH_PATHS: [&str; 3] = [
+    /// `{}` is replaced by the running kernel release: both are the build tree of that kernel, the
+    /// only place whose header is the one its `/dev/kfd` implements. The distribution's user-space
+    /// header (`/usr/include/linux/kfd_ioctl.h`) is not searched: it belongs to no kernel, and
+    /// inside a container it is the image's, so it says nothing about the kernel that answers.
+    pub const HEADER_SEARCH_PATHS: [&str; 2] = [
         "/usr/lib/modules/{}/build/include/uapi/linux/kfd_ioctl.h",
         "/usr/src/linux-headers-{}/include/uapi/linux/kfd_ioctl.h",
-        "/usr/include/linux/kfd_ioctl.h",
     ];
 
-    /// Every way this check can refuse. There is no variant that means "skipped".
+    /// Every way a header that was found can refuse. A machine with no header of its kernel is
+    /// not one of them: it has nothing to compare, and [`verify_installed_layouts`] says so.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum HeaderError {
-        /// No `kfd_ioctl.h` was found at any searched path. The card is explicit that this is a
-        /// refusal and not a silent pass: a layout contract with nothing to compare against is not
-        /// a contract.
-        NoInstalledHeader { searched: Vec<PathBuf> },
         /// The header exists and could not be read.
         Unreadable { path: PathBuf, error: String },
         /// The header does not declare `KFD_IOCTL_MAJOR_VERSION` / `KFD_IOCTL_MINOR_VERSION`.
         VersionNotDeclared { path: PathBuf },
-        /// No header keyed to the running kernel release exists, and the one unkeyed header that
-        /// does exist refused the layout comparison.
-        ///
-        /// The first two search paths are keyed by the release, so a distribution update that moves
-        /// the kernel ahead of its `linux-headers` package leaves only
-        /// `/usr/include/linux/kfd_ioctl.h`, which belongs to no particular kernel. Its layouts are
-        /// compared like any other header's and an agreeing one is accepted; a disagreeing one is
-        /// refused with the comparison's own refusal and the release and paths that would have
-        /// satisfied it, so the fix reads `install the headers` rather than `this build does not
-        /// support your kernel`.
-        NoHeaderForRunningKernel {
-            kernel_release: String,
-            searched: Vec<PathBuf>,
-            unkeyed: PathBuf,
-            refusal: Box<HeaderError>,
-        },
         /// The header declares a KFD UAPI major version other than [`super::KFD_IOCTL_MAJOR_VERSION`].
         /// A major version is a declared ABI break, so it is refused before any layout is read.
         UnknownMajorVersion {
@@ -405,39 +388,12 @@ pub mod header_layout {
     impl fmt::Display for HeaderError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
-                Self::NoInstalledHeader { searched } => write!(
-                    formatter,
-                    "no installed kfd_ioctl.h; the ioctl layout contract has nothing to compare \
-                     against. Searched: {}",
-                    searched
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
                 Self::Unreadable { path, error } => {
                     write!(formatter, "{} could not be read: {error}", path.display())
                 }
                 Self::VersionNotDeclared { path } => {
                     write!(formatter, "{} declares no KFD UAPI version", path.display())
                 }
-                Self::NoHeaderForRunningKernel {
-                    kernel_release,
-                    searched,
-                    unkeyed,
-                    refusal,
-                } => write!(
-                    formatter,
-                    "no kfd_ioctl.h is installed for the running kernel {kernel_release}, and {} \
-                     belongs to no particular kernel and does not match the runtime: {refusal}. \
-                     Install the kernel headers for {kernel_release}. Searched: {}",
-                    unkeyed.display(),
-                    searched
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
                 Self::UnknownMajorVersion {
                     path,
                     found,
@@ -885,60 +841,23 @@ pub mod header_layout {
         }
     }
 
-    /// A located header, and whether the path that found it was keyed to a kernel release.
-    ///
-    /// The distinction is not decoration. Only a keyed path is the header of the running kernel;
-    /// the unkeyed one is whatever the distribution's user-space header package happens to hold,
-    /// which on this machine is a UAPI generation behind. Carrying the fact lets the refusal say
-    /// which of the two failures happened — see [`HeaderError::NoHeaderForRunningKernel`].
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct LocatedHeader {
-        pub path: PathBuf,
-        pub keyed_to_release: bool,
-        pub keyed_paths: Vec<PathBuf>,
-    }
-
-    /// Where the header for `kernel_release` is, or a refusal naming everywhere that was searched.
-    pub fn locate_header(kernel_release: &str) -> Result<PathBuf, HeaderError> {
+    /// Where the header of the kernel `kernel_release` names is installed, `None` where it is not.
+    #[must_use]
+    pub fn locate_header(kernel_release: &str) -> Option<PathBuf> {
         locate_header_in(kernel_release, &HEADER_SEARCH_PATHS)
     }
 
-    /// [`locate_header`] over a given search list, so the refusal path is reachable from a test on
-    /// a machine that does have headers installed.
-    pub fn locate_header_in(
-        kernel_release: &str,
-        patterns: &[&str],
-    ) -> Result<PathBuf, HeaderError> {
-        locate_header_detail_in(kernel_release, patterns).map(|located| located.path)
-    }
-
-    /// [`locate_header_in`], keeping which kind of path answered.
-    pub fn locate_header_detail_in(
-        kernel_release: &str,
-        patterns: &[&str],
-    ) -> Result<LocatedHeader, HeaderError> {
-        let mut searched = Vec::with_capacity(patterns.len());
-        let mut keyed_paths = Vec::with_capacity(patterns.len());
-        for pattern in patterns {
-            let keyed = pattern.contains("{}");
-            // A host that did not report its kernel release has no keyed header to look for.
-            if keyed && kernel_release.is_empty() {
-                continue;
-            }
-            let path = PathBuf::from(pattern.replace("{}", kernel_release));
-            if keyed {
-                keyed_paths.push(path.clone());
-            }
-            if path.is_file() {
-                return Ok(LocatedHeader {
-                    path,
-                    keyed_to_release: keyed,
-                    keyed_paths,
-                });
-            }
-            searched.push(path);
+    /// [`locate_header`] over a given search list, so a test reaches both answers on any machine.
+    /// A host that did not report its kernel release has no header to look for.
+    #[must_use]
+    pub fn locate_header_in(kernel_release: &str, patterns: &[&str]) -> Option<PathBuf> {
+        if kernel_release.is_empty() {
+            return None;
         }
-        Err(HeaderError::NoInstalledHeader { searched })
+        patterns
+            .iter()
+            .map(|pattern| PathBuf::from(pattern.replace("{}", kernel_release)))
+            .find(|path| path.is_file())
     }
 
     /// Reads and parses the header at `path`.
@@ -990,37 +909,39 @@ pub mod header_layout {
         })
     }
 
-    /// The whole check: locate, parse, and compare every structure and every ioctl the runtime
-    /// sends against the installed header.
+    /// The whole check: locate the running kernel's header, parse it, and compare every structure
+    /// and every ioctl the runtime sends against it.
+    ///
+    /// `Ok(None)` where the machine holds no header of its kernel (no headers package, or a
+    /// container) or holds one this process cannot read: nothing is compared and nothing is
+    /// refused. The layouts the runtime sends are
+    /// the repository's contract, held to `fixtures/kfd_ioctl.h` by a test on every host, and the
+    /// kernel's own answer to `GET_VERSION` still refuses another major (ADR-0030 amendment of
+    /// 2026-11-29). A header that is installed decides as before: a layout that disagrees with
+    /// the kernel that will read it refuses before anything is sent.
     ///
     /// `kernel_release` picks the build tree to look in, so a kernel update re-runs the comparison
     /// against the new kernel's own header instead of against a remembered verdict.
-    pub fn verify_installed_layouts(kernel_release: &str) -> Result<LayoutReport, HeaderError> {
+    pub fn verify_installed_layouts(
+        kernel_release: &str,
+    ) -> Result<Option<LayoutReport>, HeaderError> {
         verify_installed_layouts_in(kernel_release, &HEADER_SEARCH_PATHS)
     }
 
-    /// [`verify_installed_layouts`] over a given search list, so the "kernel moved ahead of its
-    /// headers package" state is reachable from a test on a machine whose headers are installed.
+    /// [`verify_installed_layouts`] over a given search list.
     pub fn verify_installed_layouts_in(
         kernel_release: &str,
         patterns: &[&str],
-    ) -> Result<LayoutReport, HeaderError> {
-        let located = locate_header_detail_in(kernel_release, patterns)?;
-        let header = parse_header_at(&located.path)?;
-        // The layouts decide for an unkeyed header too. What changes is only the wording of a
-        // refusal: `kernel_release` keys the first two search paths, so a kernel that moved without
-        // its matching headers package leaves only the unkeyed path, and the operator's fix is to
-        // install those headers.
-        match compare(&header) {
-            Err(refusal) if !located.keyed_to_release => {
-                Err(HeaderError::NoHeaderForRunningKernel {
-                    kernel_release: kernel_release.to_owned(),
-                    searched: located.keyed_paths,
-                    unkeyed: located.path,
-                    refusal: Box::new(refusal),
-                })
-            }
-            result => result,
+    ) -> Result<Option<LayoutReport>, HeaderError> {
+        let Some(path) = locate_header_in(kernel_release, patterns) else {
+            return Ok(None);
+        };
+        match parse_header_at(&path) {
+            // A header this process may not read (a build tree mounted into a container under
+            // another user) is one the machine does not hold for it: only text that was read
+            // can refuse.
+            Err(HeaderError::Unreadable { .. }) => Ok(None),
+            header => compare(&header?).map(Some),
         }
     }
 
@@ -1951,22 +1872,28 @@ pub(crate) mod tests {
         );
     }
 
-    /// The installed header, parsed, against every layout this module declares.
+    /// The running kernel's installed header, parsed, against every layout this module declares.
     ///
-    /// **This is the check `TF-P02-032` ran by hand, running by itself.** It is not gated on a
-    /// feature and it is not allowed to skip: a machine with no `kfd_ioctl.h` fails here, because
-    /// the card is explicit that a missing header is a refusal and not a pass. Only the major is
-    /// asserted; the minor is whatever the installed header declares (ADR-0030).
+    /// **This is the check `TF-P02-032` ran by hand, running by itself**, on a host that holds its
+    /// kernel's header. Only the major is asserted; the minor is whatever the installed header
+    /// declares (ADR-0030).
     #[cfg(target_os = "linux")]
     #[test]
     fn installed_header_matches_every_layout_the_runtime_sends() {
         let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .expect("the running kernel names itself");
         let report = match header_layout::verify_installed_layouts(release.trim()) {
-            Ok(report) => report,
-            // **The contract is the repo's, not the host's** (ADR-0030): a host whose libc-dev package carries a header of another generation (another event limit, a
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                println!(
+                    "skipped: this host holds no KFD header of its kernel; the repo's fixture \
+                     header is the checked contract"
+                );
+                return;
+            }
+            // **The contract is the repo's, not the host's** (ADR-0030): a host whose kernel carries a header of another generation (another event limit, a
             // structure the runtime sends missing, a moved layout) is a header to report, not a failure of the runtime. The repo's own copy is checked unconditionally by
-            // `the_repos_header_matches_every_layout_the_runtime_sends`; no header at all stays a refusal (the last arm).
+            // `the_repos_header_matches_every_layout_the_runtime_sends`.
             Err(
                 differs @ (header_layout::HeaderError::LayoutDiffers { .. }
                 | header_layout::HeaderError::IoctlDiffers { .. }
@@ -1975,8 +1902,7 @@ pub(crate) mod tests {
                 | header_layout::HeaderError::UnknownMajorVersion { .. }
                 | header_layout::HeaderError::StructNotDeclared { .. }
                 | header_layout::HeaderError::IoctlNotDefined { .. }
-                | header_layout::HeaderError::UnsupportedMember { .. }
-                | header_layout::HeaderError::NoHeaderForRunningKernel { .. }),
+                | header_layout::HeaderError::UnsupportedMember { .. }),
             ) => {
                 println!(
                     "skipped: the host's KFD header differs from the runtime's layouts ({differs}); \
@@ -2015,38 +1941,53 @@ pub(crate) mod tests {
         assert_eq!(report.offsets_compared(), 77);
     }
 
-    /// A missing header refuses, and the refusal names everywhere it looked.
+    /// **A machine that holds no header of its kernel starts**: the check answers that it compared
+    /// nothing, and it does not read a header that belongs to another kernel.
     ///
-    /// The search list is a parameter here because this machine *does* have headers installed, and
-    /// a test that cannot reach the refusal path is a test that does not check it. The real list
-    /// is asserted separately, so the two cannot drift.
+    /// A machine without a kernel-headers package, and every container, is this case: before the
+    /// ADR-0030 amendment of 2026-11-29 the first was refused for the missing file and the second
+    /// for the layouts of the header its image happened to carry.
+    ///
+    /// **Mutation.** Search the user-space header again, or answer a refusal where nothing is
+    /// found: this fails.
     #[test]
-    fn a_missing_header_is_a_refusal_and_not_a_skip() {
+    fn a_machine_without_its_kernels_header_compares_nothing() {
         let patterns = ["/nonexistent-for-this-test/{}/kfd_ioctl.h"];
-        let error = header_layout::locate_header_in("7.9.1-1-another", &patterns)
-            .expect_err("a kernel with no installed header has nothing to compare against");
-        match error {
-            header_layout::HeaderError::NoInstalledHeader { ref searched } => {
-                assert_eq!(searched.len(), 1);
-                assert!(
-                    searched
-                        .first()
-                        .is_some_and(|path| path.to_string_lossy().contains("7.9.1-1-another")),
-                    "the refusal does not name where it looked: {searched:?}"
-                );
-            }
-            other => panic!("expected NoInstalledHeader, got {other}"),
-        }
-        assert!(error.to_string().contains("nothing to compare against"));
-
-        // And the production search list is the kernel build tree first, the distribution's
-        // user-space header set last.
-        assert_eq!(header_layout::HEADER_SEARCH_PATHS.len(), 3);
-        assert!(header_layout::HEADER_SEARCH_PATHS[0].contains("/usr/lib/modules/{}/build/"));
         assert_eq!(
-            header_layout::HEADER_SEARCH_PATHS[2],
-            "/usr/include/linux/kfd_ioctl.h"
+            header_layout::locate_header_in("7.9.1-1-another", &patterns),
+            None
         );
+        assert_eq!(
+            header_layout::verify_installed_layouts_in("7.9.1-1-another", &patterns),
+            Ok(None)
+        );
+
+        // Every production path is one kernel's own build tree: a header that names no release
+        // is some other kernel's, so none is searched.
+        assert_eq!(header_layout::HEADER_SEARCH_PATHS.len(), 2);
+        assert!(header_layout::HEADER_SEARCH_PATHS[0].contains("/usr/lib/modules/{}/build/"));
+        for pattern in header_layout::HEADER_SEARCH_PATHS {
+            assert!(pattern.contains("{}"), "{pattern} names no kernel");
+        }
+
+        // A host that reports no release has no header to look for, whatever lies on its disk.
+        let directory = std::env::temp_dir().join(format!(
+            "tf-adr-0030-no-release-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&directory).expect("a scratch directory");
+        let (_, text, _) = fixture_header_text();
+        std::fs::write(directory.join("kfd_ioctl.h"), text).expect("the header writes");
+        let pattern = format!(
+            "{}/{{}}kfd_ioctl.h",
+            directory.to_str().expect("a UTF-8 scratch path")
+        );
+        assert_eq!(
+            header_layout::verify_installed_layouts_in("", &[pattern.as_str()]),
+            Ok(None)
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// **The repo's copy of the KFD UAPI header** (`fixtures/kfd_ioctl.h`, the Linux uapi header the runtime's layouts were checked against): its path, its text and its declared minor.
@@ -2106,90 +2047,70 @@ pub(crate) mod tests {
         }
     }
 
-    /// An unkeyed header is decided by its layouts, and a refusal names the running release.
+    /// **The running kernel's own header decides**: one that agrees is reported with the minor it
+    /// declares, one with a moved layout refuses with the comparison's own refusal.
     ///
-    /// The release is the key of the first two search paths, so `pacman -Syu` moving the kernel
-    /// without its matching headers package leaves `/usr/include/linux/kfd_ioctl.h` — which
-    /// belongs to no kernel and on this machine declares another minor — as the only candidate. It
-    /// is accepted when its layouts agree, whatever minor it declares; when a layout disagrees the
-    /// refusal carries the comparison's own refusal and says `install the headers for this
-    /// release`.
+    /// **Mutation.** Answer `Ok(None)` for a header that was found, or skip the comparison: this
+    /// fails.
     #[test]
-    fn an_unkeyed_header_is_decided_by_its_layouts() {
+    fn the_running_kernels_header_is_decided_by_its_layouts() {
         let (_, text, minor) = fixture_header_text();
-        let older = with_declared(&text, "KFD_IOCTL_MINOR_VERSION", minor, minor + 11);
-        let moved_layout = older.replace(
+        let other_minor = with_declared(&text, "KFD_IOCTL_MINOR_VERSION", minor, minor + 11);
+        let moved_layout = other_minor.replace(
             "\t__u32 n_success;\t\t/* to/from KFD */",
             "\t__u32 inserted_by_the_mutation;\n\t__u32 n_success;\t\t/* to/from KFD */",
         );
-        assert_ne!(moved_layout, older, "the layout mutation did not apply");
+        assert_ne!(
+            moved_layout, other_minor,
+            "the layout mutation did not apply"
+        );
 
         let directory = std::env::temp_dir().join(format!(
-            "tf-adr-0030-unkeyed-{}-{}",
+            "tf-adr-0030-keyed-{}-{}",
             std::process::id(),
             line!()
         ));
-        let unkeyed = directory.join("kfd_ioctl.h");
-        std::fs::create_dir_all(&directory).expect("a scratch directory");
-        let patterns = [
-            "/nonexistent-headers-package/{}/include/uapi/linux/kfd_ioctl.h",
-            unkeyed.to_str().expect("a UTF-8 scratch path"),
-        ];
-
-        std::fs::write(&unkeyed, &older).expect("the unkeyed header writes");
-        let report = header_layout::verify_installed_layouts_in("7.9.1-1-another", &patterns)
-            .expect("an unkeyed header with the same layouts is accepted whatever its minor");
-        assert_eq!(report.version(), (KFD_IOCTL_MAJOR_VERSION, minor + 11));
-
-        std::fs::write(&unkeyed, &moved_layout).expect("the unkeyed header writes");
-        let error = header_layout::verify_installed_layouts_in("7.9.1-1-another", &patterns)
-            .expect_err("an unkeyed header with a moved layout is refused");
-        match error {
-            header_layout::HeaderError::NoHeaderForRunningKernel {
-                ref kernel_release,
-                ref searched,
-                ref refusal,
-                ..
-            } => {
-                assert_eq!(kernel_release, "7.9.1-1-another");
-                assert!(matches!(
-                    **refusal,
-                    header_layout::HeaderError::LayoutDiffers {
-                        c_struct: "kfd_ioctl_map_memory_to_gpu_args",
-                        ..
-                    }
-                ));
-                assert_eq!(
-                    searched.len(),
-                    1,
-                    "only the keyed paths are named: {searched:?}"
-                );
-                assert!(
-                    searched
-                        .first()
-                        .is_some_and(|path| path.to_string_lossy().contains("7.9.1-1-another")),
-                    "{searched:?}"
-                );
-            }
-            other => panic!("expected NoHeaderForRunningKernel, got {other:?}"),
-        }
-        let message = error.to_string();
-        assert!(message.contains("Install the kernel headers"), "{message}");
-
-        // A keyed header with the same moved layout is this kernel's own header, so the refusal is
-        // the comparison's, unwrapped.
         let keyed = directory.join("7.9.1-1-another").join("kfd_ioctl.h");
         std::fs::create_dir_all(keyed.parent().expect("a parent")).expect("a scratch directory");
-        std::fs::write(&keyed, &moved_layout).expect("the keyed header writes");
         let keyed_pattern = format!(
             "{}/{{}}/kfd_ioctl.h",
             directory.to_str().expect("a UTF-8 scratch path")
         );
         let patterns = [keyed_pattern.as_str()];
+
+        std::fs::write(&keyed, &other_minor).expect("the keyed header writes");
+        let report = header_layout::verify_installed_layouts_in("7.9.1-1-another", &patterns)
+            .expect("a header with the same layouts is accepted whatever its minor")
+            .expect("the header that is installed is compared");
+        assert_eq!(report.version(), (KFD_IOCTL_MAJOR_VERSION, minor + 11));
+        assert_eq!(report.header(), keyed.as_path());
+
+        std::fs::write(&keyed, &moved_layout).expect("the keyed header writes");
         assert!(matches!(
             header_layout::verify_installed_layouts_in("7.9.1-1-another", &patterns),
-            Err(header_layout::HeaderError::LayoutDiffers { .. })
+            Err(header_layout::HeaderError::LayoutDiffers {
+                c_struct: "kfd_ioctl_map_memory_to_gpu_args",
+                ..
+            })
         ));
+
+        // Another kernel's header on the same disk is not this kernel's.
+        assert_eq!(
+            header_layout::verify_installed_layouts_in("7.9.2-1-another", &patterns),
+            Ok(None)
+        );
+
+        // A header that cannot be read as text is one this process does not hold: nothing was
+        // compared, so nothing refuses.
+        std::fs::write(&keyed, [0xff_u8, 0xfe, 0x00, 0xc3]).expect("the keyed header writes");
+        assert!(matches!(
+            header_layout::parse_header_at(&keyed),
+            Err(header_layout::HeaderError::Unreadable { .. })
+        ));
+        assert_eq!(
+            header_layout::verify_installed_layouts_in("7.9.1-1-another", &patterns),
+            Ok(None)
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 

@@ -211,8 +211,9 @@ pub struct NativeContext {
     /// The software versions every number this process produces is stamped with, read off the
     /// machine that was probed. Provenance only (ADR-0030).
     host_stamp: HostStamp,
-    /// The installed UAPI header this process's ioctl layouts were checked against.
-    layouts: uapi::header_layout::LayoutReport,
+    /// The running kernel's UAPI header this process's ioctl layouts were checked against, `None`
+    /// on a machine that holds no header of its kernel.
+    layouts: Option<uapi::header_layout::LayoutReport>,
     apertures: KfdProcessDeviceApertures,
     /// See [`ResidentLedger`]. `Arc` because the context is cloned into every buffer and into the
     /// cached open of this card, and all of them must add to one set of totals.
@@ -265,9 +266,10 @@ pub struct NativeContext {
 struct ProcessKfd {
     kfd: Arc<File>,
     runtime: Arc<RuntimeGuard>,
-    /// The installed UAPI header this process's ioctl layouts were checked against. A property of
-    /// the host and not of a card: both cards are behind the same driver.
-    layouts: uapi::header_layout::LayoutReport,
+    /// The running kernel's UAPI header this process's ioctl layouts were checked against, `None`
+    /// on a machine that holds none. A property of the host and not of a card: both cards are
+    /// behind the same driver.
+    layouts: Option<uapi::header_layout::LayoutReport>,
     /// One render node per card this machine has, indexed by [`card_slot`], acquired here so that
     /// no order of opening the cards can acquire one of them twice. A slot the machine has no
     /// card for holds nothing ([`discovery::Device::present`]).
@@ -457,9 +459,10 @@ impl ProcessKfd {
     /// too, and because the caller needs it precisely when there is an error to look at.
     fn open(probed: &TargetProfile, acquired: &mut bool) -> io::Result<Self> {
         // The layouts first, and against the header the running kernel was built from rather than
-        // inferred from a version string: a missing header refuses before this process opens or
-        // acquires anything.
-        // An unreported kernel release searches only the unkeyed header (ADR-0030).
+        // inferred from a version string: one that disagrees refuses before this process opens or
+        // acquires anything. A machine that holds no such header (no headers package, a
+        // container) compares nothing and is served on the kernel's own answers (ADR-0030
+        // amendment of 2026-11-29).
         let layouts = uapi::header_layout::verify_installed_layouts(
             probed.kernel_release.as_deref().unwrap_or(""),
         )
@@ -840,11 +843,11 @@ impl NativeContext {
         &self.host_stamp
     }
 
-    /// The installed UAPI header this process's ioctl layouts were compared against, and how much
-    /// of them was compared.
+    /// The running kernel's UAPI header this process's ioctl layouts were compared against, and
+    /// how much of them was compared; `None` on a machine that holds no header of its kernel.
     #[must_use]
-    pub const fn uapi_layouts(&self) -> &uapi::header_layout::LayoutReport {
-        &self.layouts
+    pub const fn uapi_layouts(&self) -> Option<&uapi::header_layout::LayoutReport> {
+        self.layouts.as_ref()
     }
 
     pub const fn profile(&self) -> &TargetProfile {
