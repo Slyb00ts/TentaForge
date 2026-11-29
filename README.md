@@ -136,6 +136,12 @@ tenta models pull <id>            # download one into the engine's cache
 tenta --model <id> serve          # serve it (a catalogue id or a file path)
 ```
 
+A model that is not on the machine yet is downloaded before it is served, each file checked against
+its pinned SHA-256. A file the machine's Hugging Face cache already holds is used from there instead
+of downloaded. On Linux and macOS, where the environment names a Hugging Face cache (`HF_HUB_CACHE`,
+or `HF_HOME`), a downloaded file is also left in it in the hub's own layout, at no cost in disk
+space, for the tools and engines that read that cache.
+
 ## Build
 
 Rust 1.98 or newer.

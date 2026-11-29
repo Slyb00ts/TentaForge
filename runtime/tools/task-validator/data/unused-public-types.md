@@ -21,6 +21,7 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-11-29, `TF-P02-137`, the hub's own cache.** `tenta-fetch` 6 → **7**: `HubCaches` (the Hugging Face caches of the machine a pinned file is taken from and left in) is a field of `Settings`, which the environment fills; nothing outside the crate names the type.
 - **2026-11-23, the disk tier below a host store, step 2's roads (TF-P02-104, ADR-0069 amendment of 2026-11-23).**
   `tenta-pool-runtime` 22 → **23**: `deep_roads::StepRise`, what `SeatPool::rise_before_step` answers a device before
   a step (whole, or a rise in flight the device words its ordinary `BUSY` for). The first backend with deep slots
@@ -1153,7 +1154,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-distributed` — 53
 - `tenta-execution-artifact` — 14
 - `tenta-executor` — 75
-- `tenta-fetch` — 6
+- `tenta-fetch` — 7
 - `tenta-graph` — 1
 - `tenta-ir` — 6
 - `tenta-ir-verifier` — 6

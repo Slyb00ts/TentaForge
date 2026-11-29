@@ -13,6 +13,10 @@
 //! **The token.** [`Token`] has no `Display` and a redacting `Debug`; the curl transport hands it to the child through a configuration read from standard
 //! input, so it is in no argument list, no URL and no log line; curl does not forward it to another host on a redirect (the hub's CDN is fetched without it).
 //!
+//! **The hub's own cache.** A pinned hub file that a Hugging Face cache of this machine already holds is taken from it instead of downloaded, and a file
+//! fetched here is left in the cache the environment names, so one copy serves every engine of the machine ([`HubCaches`]). Such a file is trusted as a
+//! downloaded one is, by its length and digest.
+//!
 //! **Resume.** The partial file of a pull is kept; the next pull asks the transport to continue from its length. The whole file is hashed at the end, so a
 //! resumed file is trusted only once its digest matches.
 
@@ -27,6 +31,7 @@ use tenta_catalog::{Acquire, ModelEntry, Pin, SourceHost};
 
 /// The file a cache directory holds once every pinned file in it was verified.
 pub const MARKER_FILE: &str = ".tenta-verified";
+pub use hub_cache::HubCaches;
 /// The one switch that forbids every download (`--no-download`), for the callers that fetch beside this crate.
 pub use tenta_core_types::download;
 
@@ -458,11 +463,13 @@ pub struct Settings {
     /// Whether downloads are switched off (`--no-download`): [`pull`]
     /// refuses before any transport call.
     pub downloads_off: bool,
+    /// The machine's Hugging Face caches: a pinned hub file one of them holds is taken from it, a fetched one is left in the named one.
+    pub hub: HubCaches,
 }
 
 impl Settings {
     /// The settings of this process: the cache under `TENTA_MODEL_CACHE`, else the platform's cache directory; the endpoint from `HF_ENDPOINT` (https
-    /// only), else the hub; the token from the environment.
+    /// only), else the hub; the token and the hub's own caches from the environment.
     ///
     /// # Errors
     /// [`PullRefusal::NotHttps`] for an `HF_ENDPOINT` that is not https; [`PullRefusal::Io`] when no cache directory can be named.
@@ -471,10 +478,12 @@ impl Settings {
             .ok()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_ENDPOINT.to_owned());
-        Self::new(cache_root()?, &endpoint, Token::from_environment())
+        let mut settings = Self::new(cache_root()?, &endpoint, Token::from_environment())?;
+        settings.hub = HubCaches::from_environment();
+        Ok(settings)
     }
 
-    /// Settings over `root` and `endpoint`.
+    /// Settings over `root` and `endpoint`, with no hub cache of the machine.
     ///
     /// # Errors
     /// [`PullRefusal::NotHttps`].
@@ -490,6 +499,7 @@ impl Settings {
             free_space: Box::new(|path| fs2::available_space(path)),
             allow_loopback_http: false,
             downloads_off: tenta_core_types::download::forbidden(),
+            hub: HubCaches::default(),
         })
     }
 }
@@ -897,6 +907,8 @@ fn fetch_file(
         }
     }
     let partial = directory.join(".partial").join(partial_name(&file.path));
+    // a copy one of the machine's hub caches holds is taken instead of a download
+    let taken = take_from_a_hub_cache(plan, file, &partial, settings);
     let mut have = fs::metadata(&partial).map_or(0, |meta| meta.len());
     if have > file.bytes {
         fs::remove_file(&partial)?;
@@ -957,28 +969,77 @@ fn fetch_file(
         }
     }
     report(file.bytes, "verifying", progress);
-    let (length, digest) = digest_file(&partial)?;
-    if length != file.bytes {
-        fs::remove_file(&partial)?;
-        return Err(PullRefusal::PinLength {
-            file: file.path.clone(),
-            want: file.bytes,
-            got: length,
-        });
-    }
-    if digest != file.sha256 {
-        fs::remove_file(&partial)?;
-        return Err(PullRefusal::PinDigest {
-            file: file.path.clone(),
-            want: hex(&file.sha256),
-            got: hex(&digest),
-        });
+    // what was taken from a hub cache was hashed under its own name before it took the partial's
+    if !taken {
+        let (length, digest) = digest_file(&partial)?;
+        if length != file.bytes {
+            fs::remove_file(&partial)?;
+            return Err(PullRefusal::PinLength {
+                file: file.path.clone(),
+                want: file.bytes,
+                got: length,
+            });
+        }
+        if digest != file.sha256 {
+            fs::remove_file(&partial)?;
+            return Err(PullRefusal::PinDigest {
+                file: file.path.clone(),
+                want: hex(&file.sha256),
+                got: hex(&digest),
+            });
+        }
     }
     if let Some(parent) = final_path.parent() {
         private_directory(parent)?;
     }
     fs::rename(&partial, &final_path)?;
+    if plan.host == PullHost::Hub {
+        // the named hub cache gets a name of the same bytes; a cache that takes no link (another volume, another owner) changes nothing here
+        drop(settings.hub.leave(
+            &plan.repository,
+            &plan.revision,
+            &file.path,
+            &hex(&file.sha256),
+            &final_path,
+        ));
+    }
     Ok(())
+}
+
+/// **Takes a pinned hub file from a Hugging Face cache of this machine**: a name of its bytes (a copy where somebody else could change them afterwards, or the
+/// cache is on another volume) is hashed under a name no pinned path's partial can have, and takes the partial's name only when its length and SHA-256 are the
+/// pin's. Answers whether the partial now holds the pinned bytes. **A cache is never a reason to refuse**: a file that cannot be read, linked or copied, or
+/// that fails its pin, is left where it was and the pinned file is fetched as if no cache held it.
+fn take_from_a_hub_cache(
+    plan: &PullPlan,
+    file: &FileSpec,
+    partial: &Path,
+    settings: &Settings,
+) -> bool {
+    if plan.host != PullHost::Hub {
+        return false;
+    }
+    let Some(held) = settings.hub.held(
+        &plan.repository,
+        &plan.revision,
+        &file.path,
+        file.bytes,
+        &hex(&file.sha256),
+    ) else {
+        return false;
+    };
+    // `partial_name` writes `%` as `%25`, so no pinned path's partial ends in `%hub`
+    let mut taking = partial.as_os_str().to_owned();
+    taking.push("%hub");
+    let taking = PathBuf::from(taking);
+    drop(fs::remove_file(&taking));
+    let taken = hub_cache::bring(&held, &taking).is_ok()
+        && matches!(digest_file(&taking), Ok((length, digest)) if length == file.bytes && digest == file.sha256)
+        && fs::rename(&taking, partial).is_ok();
+    if !taken {
+        drop(fs::remove_file(&taking));
+    }
+    taken
 }
 
 /// **Re-hashes a verified directory against its plan.** Answers the first file that no longer matches, by name.
@@ -1051,6 +1112,7 @@ pub fn remove(root: &Path, id: &str) -> Result<(), PullRefusal> {
     Ok(())
 }
 
+mod hub_cache;
 mod unzip;
 
 #[cfg(test)]

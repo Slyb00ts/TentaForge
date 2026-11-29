@@ -1146,3 +1146,345 @@ fn a_pull_with_downloads_off_makes_no_transport_call_and_names_the_flag() {
         "a directory was created"
     );
 }
+
+/// A hub cache as the hub's own tools write one: the bytes under `blobs/<name>` and `snapshots/<revision>/<path>` a relative link to them.
+#[cfg(unix)]
+fn hub_cache_holding(cache: &Path, plan: &PullPlan, path: &str, blob: &str, body: &[u8]) {
+    let repository = cache.join(format!("models--{}", plan.repository.replace('/', "--")));
+    fs::create_dir_all(repository.join("blobs")).expect("blobs");
+    fs::write(repository.join("blobs").join(blob), body).expect("blob");
+    let pointer = repository.join("snapshots").join(&plan.revision).join(path);
+    fs::create_dir_all(pointer.parent().expect("parent")).expect("snapshot");
+    let up = "../".repeat(2 + path.matches('/').count());
+    std::os::unix::fs::symlink(format!("{up}blobs/{blob}"), pointer).expect("link");
+}
+
+#[cfg(unix)]
+fn inode_of(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).expect("metadata").ino()
+}
+
+/// **A pinned file the machine's hub cache holds is not downloaded**: it is found by its snapshot path or by the blob its SHA-256 names, takes its place as
+/// one more name of the same bytes, and only the file no cache holds is asked of the server.
+#[cfg(unix)]
+#[test]
+fn a_file_a_hub_cache_holds_is_taken_and_not_requested() {
+    let scratch = Scratch::new();
+    let (plan, config) = fixture();
+    let server = Server::start(config);
+    let first = scratch.0.join("hub-first");
+    let second = scratch.0.join("hub-second");
+    // the first cache holds nothing of the plan; the second holds the model under its snapshot path, behind a blob of another name
+    fs::create_dir_all(&first).expect("first");
+    hub_cache_holding(&second, &plan, "model.bin", "an-etag", &body_of(1, 100_000));
+    let mut settings = settings(&scratch, &server, None);
+    settings.root = scratch.0.join("engine");
+    settings.hub.read = vec![first, second.clone()];
+    let directory = pull(&plan, &settings, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert_eq!(
+        server
+            .seen()
+            .iter()
+            .map(|seen| seen.path.as_str())
+            .collect::<Vec<_>>(),
+        ["owner/repo/resolve/0123/sub/config.json"]
+    );
+    assert_eq!(
+        fs::read(directory.join("model.bin")).expect("read"),
+        body_of(1, 100_000)
+    );
+    assert_eq!(
+        inode_of(&directory.join("model.bin")),
+        inode_of(&second.join("models--owner--repo/blobs/an-etag")),
+        "the engine's file is a name of the cache's bytes, not a copy"
+    );
+    assert_eq!(state_of(&settings.root, &plan), State::Verified);
+
+    // a cache that holds only the blob named by the SHA-256 (another commit's snapshot) serves it too
+    let third = scratch.0.join("hub-third");
+    let small = body_of(2, 7_000);
+    let blobs = third.join("models--owner--repo/blobs");
+    fs::create_dir_all(&blobs).expect("blobs");
+    fs::write(blobs.join(hex(&digest_of(&small))), &small).expect("blob");
+    let mut settings = self::settings(&scratch, &server, None);
+    settings.root = scratch.0.join("engine-two");
+    settings.hub.read = vec![second, third];
+    let before = server.seen().len();
+    pull(&plan, &settings, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert_eq!(
+        server.seen().len(),
+        before,
+        "both files came from the caches"
+    );
+}
+
+/// **A hub cache is trusted by the pin and by nothing else**: a file of the pinned length whose bytes are not the pinned ones is left where it is, and the
+/// pinned file is fetched as if no cache held it. A github release never looks into a hub cache.
+#[cfg(unix)]
+#[test]
+fn a_hub_cache_file_that_fails_its_pin_is_left_and_the_file_is_fetched() {
+    let scratch = Scratch::new();
+    let (plan, config) = fixture();
+    let server = Server::start(config);
+    let cache = scratch.0.join("hub");
+    let wrong = body_of(9, 100_000);
+    hub_cache_holding(&cache, &plan, "model.bin", "an-etag", &wrong);
+    let mut settings = settings(&scratch, &server, None);
+    settings.root = scratch.0.join("engine");
+    settings.hub.read = vec![cache.clone()];
+    let directory = pull(&plan, &settings, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert_eq!(
+        fs::read(directory.join("model.bin")).expect("read"),
+        body_of(1, 100_000)
+    );
+    assert_eq!(server.seen().len(), 2, "both files were requested");
+    assert_eq!(
+        fs::read(cache.join("models--owner--repo/blobs/an-etag")).expect("blob"),
+        wrong,
+        "the cache's own file is not touched"
+    );
+    assert_eq!(
+        fs::read_dir(directory.join(".partial"))
+            .expect("dir")
+            .count(),
+        0,
+        "nothing of the refused copy is left"
+    );
+
+    // the same bytes under the same names, for a plan that is a github release: the cache is not asked
+    let mut release = plan.clone();
+    release.id = "release-model".to_owned();
+    release.host = PullHost::GithubRelease;
+    let right = scratch.0.join("hub-right");
+    hub_cache_holding(&right, &plan, "model.bin", "an-etag", &body_of(1, 100_000));
+    let partial = scratch.0.join("partial");
+    fs::write(&partial, b"").expect("partial");
+    settings.hub.read = vec![right.clone()];
+    assert!(!take_from_a_hub_cache(
+        &release,
+        &release.files[0],
+        &partial,
+        &settings
+    ));
+    assert!(take_from_a_hub_cache(
+        &plan,
+        &plan.files[0],
+        &partial,
+        &settings
+    ));
+    assert_eq!(fs::read(&partial).expect("read"), body_of(1, 100_000));
+
+    // a cache's file this process cannot read is no refusal: the pinned file is fetched
+    use std::os::unix::fs::PermissionsExt;
+    let blob = right.join("models--owner--repo/blobs/an-etag");
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o000)).expect("mode");
+    if fs::read(&blob).is_err() {
+        settings.root = scratch.0.join("engine-unreadable");
+        let before = server.seen().len();
+        pull(&plan, &settings, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+        assert_eq!(server.seen().len(), before + 2, "both files were requested");
+    }
+}
+
+/// **A name is shared only where nobody else can change the bytes afterwards.** The marker vouches for a verified file without hashing it again, so a hub
+/// cache's file that its group may write is taken as a copy: the right bytes, no request, another inode.
+#[cfg(unix)]
+#[test]
+fn a_cache_file_others_may_write_is_copied_and_not_linked() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let (plan, config) = fixture();
+    let server = Server::start(config);
+    let cache = scratch.0.join("hub");
+    hub_cache_holding(&cache, &plan, "model.bin", "an-etag", &body_of(1, 100_000));
+    let blob = cache.join("models--owner--repo/blobs/an-etag");
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o664)).expect("mode");
+    let mut settings = settings(&scratch, &server, None);
+    settings.root = scratch.0.join("engine");
+    settings.hub.read = vec![cache];
+    let directory = pull(&plan, &settings, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert_eq!(server.seen().len(), 1, "the model was not requested");
+    assert_eq!(
+        fs::read(directory.join("model.bin")).expect("read"),
+        body_of(1, 100_000)
+    );
+    assert_ne!(inode_of(&directory.join("model.bin")), inode_of(&blob));
+}
+
+/// **A fetched file is left in the named hub cache, in the hub's own layout**: the blob its SHA-256 names is a name of the engine's bytes and the snapshot path
+/// of the pinned commit links to it, so a second engine cache of the machine pulls the same plan without one request. A machine whose environment names no hub
+/// cache gets nothing written.
+#[cfg(unix)]
+#[test]
+fn a_fetched_file_is_left_in_the_named_hub_cache_for_the_next_engine() {
+    let scratch = Scratch::new();
+    let (plan, config) = fixture();
+    let server = Server::start(config);
+    let cache = scratch.0.join("hub");
+    let mut settings = settings(&scratch, &server, None);
+    settings.root = scratch.0.join("engine");
+    settings.hub = HubCaches {
+        read: vec![cache.clone()],
+        publish: Some(cache.clone()),
+    };
+    let directory = pull(&plan, &settings, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert_eq!(server.seen().len(), 2);
+    let repository = cache.join("models--owner--repo");
+    for (file, body) in [
+        ("model.bin", body_of(1, 100_000)),
+        ("sub/config.json", body_of(2, 7_000)),
+    ] {
+        let blob = repository.join("blobs").join(hex(&digest_of(&body)));
+        assert_eq!(
+            inode_of(&blob),
+            inode_of(&directory.join(file)),
+            "{file}: no second copy"
+        );
+        let pointer = repository.join("snapshots/0123").join(file);
+        assert!(
+            fs::symlink_metadata(&pointer)
+                .expect("pointer")
+                .file_type()
+                .is_symlink(),
+            "{file}: the snapshot path is the hub's link"
+        );
+        assert!(
+            fs::read_link(&pointer).expect("link").is_relative(),
+            "{file}"
+        );
+        assert_eq!(
+            fs::read(&pointer).expect("through the link"),
+            body,
+            "{file}"
+        );
+    }
+
+    // another engine cache of the same machine: nothing is requested
+    let mut other = self::settings(&scratch, &server, None);
+    other.root = scratch.0.join("engine-two");
+    other.hub.read = vec![cache.clone()];
+    pull(&plan, &other, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert_eq!(server.seen().len(), 2, "the second engine fetched nothing");
+    verify(&other.root, &plan).expect("verifies");
+
+    // a snapshot path the hub's own tools wrote, behind a blob of their name: nothing is added beside it
+    let theirs = scratch.0.join("hub-theirs");
+    hub_cache_holding(
+        &theirs,
+        &plan,
+        "sub/config.json",
+        "a-git-etag",
+        &body_of(2, 7_000),
+    );
+    let mut beside = self::settings(&scratch, &server, None);
+    beside.root = scratch.0.join("engine-beside");
+    beside.hub = HubCaches {
+        read: vec![theirs.clone()],
+        publish: Some(theirs.clone()),
+    };
+    pull(&plan, &beside, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    let mut blobs: Vec<String> = fs::read_dir(theirs.join("models--owner--repo/blobs"))
+        .expect("blobs")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let mut expected = [
+        "a-git-etag".to_owned(),
+        hex(&digest_of(&body_of(1, 100_000))),
+    ];
+    blobs.sort();
+    expected.sort();
+    assert_eq!(blobs, expected);
+
+    // no named cache: a pull writes into none
+    let quiet_cache = scratch.0.join("hub-unnamed");
+    let mut unnamed = self::settings(&scratch, &server, None);
+    unnamed.root = scratch.0.join("engine-three");
+    unnamed.hub.read = vec![quiet_cache.clone()];
+    pull(&plan, &unnamed, &mut LoopbackTransport, &mut quiet()).expect("pulled");
+    assert!(!quiet_cache.exists());
+
+    // a release is not a hub file: it is left in no hub cache, named or not
+    struct ByName;
+    impl FetchTransport for ByName {
+        fn get(&mut self, request: &Request<'_>) -> io::Result<u16> {
+            let body = if request.url.ends_with("model.bin") {
+                body_of(1, 100_000)
+            } else {
+                body_of(2, 7_000)
+            };
+            fs::write(request.dest, body).map(|()| 200)
+        }
+    }
+    let release_cache = scratch.0.join("hub-release");
+    let mut release = plan.clone();
+    release.id = "release-model".to_owned();
+    release.host = PullHost::GithubRelease;
+    let mut named = self::settings(&scratch, &server, None);
+    named.root = scratch.0.join("engine-release");
+    named.hub.publish = Some(release_cache.clone());
+    pull(&release, &named, &mut ByName, &mut quiet()).expect("pulled");
+    assert!(!release_cache.exists());
+}
+
+/// **The hub caches follow the hub's own variables, in its order.** The named cache is `HF_HUB_CACHE`, else `HUGGINGFACE_HUB_CACHE`, else `$HF_HOME/hub`; a
+/// file is looked for there first, then under `$HF_HOME/hub`, then in the hub's default places. An environment that names none has nowhere to leave a file.
+#[test]
+fn the_hub_caches_follow_the_hubs_own_variables_in_its_order() {
+    let of = |pairs: &[(&str, &str)]| {
+        let pairs: Vec<(String, PathBuf)> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), PathBuf::from(value)))
+            .collect();
+        HubCaches::of(move |name| {
+            pairs
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, value)| value.clone())
+        })
+    };
+    let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+
+    let all = of(&[
+        ("HF_HUB_CACHE", "/new"),
+        ("HUGGINGFACE_HUB_CACHE", "/old"),
+        ("HF_HOME", "/home-of-hf"),
+        ("XDG_CACHE_HOME", "/xdg"),
+        ("HOME", "/user"),
+    ]);
+    assert_eq!(all.publish, Some(PathBuf::from("/new")));
+    assert_eq!(
+        all.read,
+        paths(&[
+            "/new",
+            "/home-of-hf/hub",
+            "/xdg/huggingface/hub",
+            "/user/.cache/huggingface/hub"
+        ])
+    );
+
+    let older = of(&[
+        ("HUGGINGFACE_HUB_CACHE", "/old"),
+        ("HF_HOME", "/home-of-hf"),
+    ]);
+    assert_eq!(older.publish, Some(PathBuf::from("/old")));
+    assert_eq!(older.read, paths(&["/old", "/home-of-hf/hub"]));
+
+    let home = of(&[("HF_HOME", "/home-of-hf"), ("HOME", "/user")]);
+    assert_eq!(home.publish, Some(PathBuf::from("/home-of-hf/hub")));
+    assert_eq!(
+        home.read,
+        paths(&["/home-of-hf/hub", "/user/.cache/huggingface/hub"])
+    );
+
+    let none = of(&[("HOME", "/user")]);
+    assert_eq!(none.publish, None);
+    assert_eq!(none.read, paths(&["/user/.cache/huggingface/hub"]));
+    assert_eq!(of(&[]), HubCaches::default());
+}
