@@ -373,6 +373,24 @@ pub(crate) fn resolve_declared(
     }
 }
 
+/// **What a model still to be fetched will be to detection**, for the backend is chosen before the fetch; `None` for any other path. A voice of the catalogue
+/// is one before its files are there, as it is after.
+pub(crate) fn pending_kind(path: &Path) -> Option<crate::backend::DetectedModel> {
+    use crate::backend::DetectedModel;
+    let id = path.to_str()?.strip_prefix(PENDING)?;
+    let Item::Model(entry) = lookup(id)? else {
+        return None;
+    };
+    let graph = served_path(Path::new(""), entry)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"));
+    Some(match (entry.family, graph) {
+        ("piper", _) => DetectedModel::Voice,
+        (_, true) => DetectedModel::Graph,
+        (_, false) => DetectedModel::Other,
+    })
+}
+
 /// The ids among `paths` that are still to be fetched.
 pub(crate) fn pending_ids<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<String> {
     paths
@@ -1062,6 +1080,29 @@ mod tests {
             pending_ids([placeholder.as_path(), real.as_path()].into_iter()),
             vec!["whisper-tiny".to_owned()]
         );
+    }
+
+    /// **A model still to be fetched is known for what it will be**: a Piper voice is a voice before its files are there, a Whisper model is neither a voice nor
+    /// a graph; a path that is no placeholder has no such answer.
+    #[test]
+    fn a_pending_id_is_known_for_what_it_will_be() {
+        use crate::backend::DetectedModel;
+        let pending = |id: &str| std::path::PathBuf::from(format!("{PENDING}{id}"));
+        assert_eq!(
+            pending_kind(&pending("piper-pl_pl-darkman-medium")),
+            Some(DetectedModel::Voice)
+        );
+        assert_eq!(pending_kind(&pending("yunet")), Some(DetectedModel::Graph));
+        assert_eq!(
+            pending_kind(&pending("whisper-tiny")),
+            Some(DetectedModel::Other)
+        );
+        assert_eq!(
+            pending_kind(&pending("supertonic-3")),
+            Some(DetectedModel::Other)
+        );
+        assert_eq!(pending_kind(Path::new("/srv/voice.onnx")), None);
+        assert_eq!(pending_kind(&pending("no-such-model")), None);
     }
 
     /// **An id that is not in the catalogue is refused by name before anything is fetched.**

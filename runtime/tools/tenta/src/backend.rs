@@ -5968,11 +5968,26 @@ pub(crate) mod drafter_sizing_tests {
     }
 }
 
+/// What a `--model` is to detection: the kinds that decide a backend without a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetectedModel {
+    /// A tensor graph (an `.onnx` file that is no voice): the CPU is the only backend that runs
+    /// it.
+    Graph,
+    /// A Piper voice (an `.onnx` file with its `.onnx.json`): every backend speaks it, so it goes
+    /// to the card where the machine has one and to the CPU where it has none.
+    Voice,
+    /// Anything else: a GPU backend, or the operator's `--backend cpu`.
+    Other,
+}
+
 /// What detection reads about this build and machine, as data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DetectionFacts {
-    /// Every `--model` is an `.onnx` file.
+    /// Every `--model` is a tensor graph.
     pub all_graph_models: bool,
+    /// Every `--model` is a tensor graph or a voice: a line the CPU serves where no card is found.
+    pub all_graphs_or_voices: bool,
     /// Built with `apple-gpu` for macOS aarch64.
     pub apple_gpu_build: bool,
     /// Built with the `amd` feature for Linux.
@@ -5989,12 +6004,15 @@ pub(crate) struct DetectionFacts {
 
 impl DetectionFacts {
     /// This build and machine, with the cheap host probes.
-    pub(crate) fn of_this_host(all_graph_models: bool) -> Self {
+    pub(crate) fn of_this_host(models: &[DetectedModel]) -> Self {
+        let all_graph_models = models.iter().all(|model| *model == DetectedModel::Graph);
+        let all_graphs_or_voices = models.iter().all(|model| *model != DetectedModel::Other);
         // The parser tests write command lines for the card this binary was written for; their
         // outcome must not depend on the machine running them. Detection itself is tested as data.
         #[cfg(test)]
         return Self {
             all_graph_models,
+            all_graphs_or_voices,
             apple_gpu_build: false,
             amd_build: true,
             rdna4_card_present: true,
@@ -6018,6 +6036,7 @@ impl DetectionFacts {
             let found_earlier = all_graph_models || apple_gpu_build || rdna4_card_present;
             Self {
                 all_graph_models,
+                all_graphs_or_voices,
                 apple_gpu_build,
                 amd_build,
                 rdna4_card_present,
@@ -6028,11 +6047,12 @@ impl DetectionFacts {
     }
 }
 
-/// **The backend word a command line without `--backend` gets**: `cpu` for ONNX graphs (the only
-/// backend that runs them), else `apple-gpu` on an Apple build, else `amd` on an AMD build of a
-/// machine with an RDNA4 card, else `nvidia` on an NVIDIA build of a machine whose driver lists a
-/// card, else a refusal naming what this build and machine offer. Never a backend that cannot run
-/// the models.
+/// **The backend word a command line without `--backend` gets**: `cpu` for tensor graphs (the
+/// only backend that runs them), else `apple-gpu` on an Apple build, else `amd` on an AMD build of
+/// a machine with an RDNA4 card, else `nvidia` on an NVIDIA build of a machine whose driver lists a
+/// card, else `cpu` for a line of voices (a voice is spoken on the card where there is one, and on
+/// the CPU where there is none), else a refusal naming what this build and machine offer. Never a
+/// backend that cannot run the models.
 pub(crate) fn detect(facts: DetectionFacts) -> Result<&'static str, String> {
     if facts.all_graph_models {
         return Ok("cpu");
@@ -6045,6 +6065,9 @@ pub(crate) fn detect(facts: DetectionFacts) -> Result<&'static str, String> {
     }
     if facts.nvidia_build && facts.nvidia_card_present {
         return Ok("nvidia");
+    }
+    if facts.all_graphs_or_voices {
+        return Ok("cpu");
     }
     let built = |built: bool| if built { "yes" } else { "no" };
     Err(format!(
@@ -6111,6 +6134,7 @@ mod detection_tests {
 
     const NONE: DetectionFacts = DetectionFacts {
         all_graph_models: false,
+        all_graphs_or_voices: false,
         apple_gpu_build: false,
         amd_build: false,
         rdna4_card_present: false,
@@ -6122,6 +6146,7 @@ mod detection_tests {
     fn detection_table() {
         let onnx = DetectionFacts {
             all_graph_models: true,
+            all_graphs_or_voices: true,
             apple_gpu_build: true,
             amd_build: true,
             rdna4_card_present: true,
@@ -6185,6 +6210,52 @@ mod detection_tests {
             ..NONE
         };
         assert!(detect(node_without_build).is_err());
+    }
+
+    /// **A voice is spoken on the card where the machine has one, and on the CPU where it has
+    /// none**; a tensor graph is the CPU's whatever the machine has. (A voice's file is `.onnx`
+    /// too, and was read as a graph: it spoke on the CPU beside an idle card.)
+    #[test]
+    fn a_voice_takes_the_card_and_the_cpu_only_without_one() {
+        use super::DetectedModel::{Graph, Other, Voice};
+        let facts = |models: &[super::DetectedModel]| {
+            let of_models = DetectionFacts::of_this_host(models);
+            DetectionFacts {
+                all_graph_models: of_models.all_graph_models,
+                all_graphs_or_voices: of_models.all_graphs_or_voices,
+                ..NONE
+            }
+        };
+        let with_nvidia = |facts: DetectionFacts| DetectionFacts {
+            nvidia_build: true,
+            nvidia_card_present: true,
+            ..facts
+        };
+        let with_amd = |facts: DetectionFacts| DetectionFacts {
+            amd_build: true,
+            rdna4_card_present: true,
+            ..facts
+        };
+        let apple = |facts: DetectionFacts| DetectionFacts {
+            apple_gpu_build: true,
+            ..facts
+        };
+        assert_eq!(detect(with_nvidia(facts(&[Voice]))), Ok("nvidia"));
+        assert_eq!(detect(with_amd(facts(&[Voice, Voice]))), Ok("amd"));
+        assert_eq!(detect(apple(facts(&[Voice]))), Ok("apple-gpu"));
+        // no card: built for both, neither finds one
+        let no_card = |facts: DetectionFacts| DetectionFacts {
+            amd_build: true,
+            nvidia_build: true,
+            ..facts
+        };
+        assert_eq!(detect(no_card(facts(&[Voice]))), Ok("cpu"));
+        assert_eq!(detect(no_card(facts(&[Voice, Graph]))), Ok("cpu"));
+        assert!(detect(no_card(facts(&[Voice, Other]))).is_err());
+        assert!(detect(no_card(facts(&[Other]))).is_err());
+        // a graph is the CPU's beside any card
+        assert_eq!(detect(with_nvidia(facts(&[Graph, Graph]))), Ok("cpu"));
+        assert_eq!(detect(with_nvidia(facts(&[Graph, Voice]))), Ok("nvidia"));
     }
 
     /// A pass equal to the chunk (the 4090's 256 and 256) cannot hold a chunk beside decode rows

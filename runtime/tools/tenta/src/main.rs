@@ -4953,11 +4953,14 @@ where
         Some(named) => (named, "--backend"),
         None if parser.models.is_empty() => (backend::Backend::Amd, "default"),
         None => {
-            let graphs = parser
+            // a voice's file is `.onnx` as a tensor graph's is, and a voice is no graph: it takes the card. A
+            // model still to be fetched is known for what it will be, so its first start chooses as its second
+            let kinds: Vec<backend::DetectedModel> = parser
                 .models
                 .iter()
-                .all(|declared| is_graph_model(&declared.path));
-            let word = backend::detect(backend::DetectionFacts::of_this_host(graphs))?;
+                .map(|declared| detected_model(&declared.path))
+                .collect();
+            let word = backend::detect(backend::DetectionFacts::of_this_host(&kinds))?;
             (backend::Backend::named(word)?, "detected")
         }
     };
@@ -18920,6 +18923,22 @@ fn is_graph_model(path: &std::path::Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"))
 }
 
+/// **What a declared model is to backend detection.** A voice is asked first: its file is named
+/// `.onnx` as a graph's is, and what tells them apart is the `.onnx.json` beside it. A model still
+/// to be fetched is what its catalogue entry will be.
+fn detected_model(path: &std::path::Path) -> backend::DetectedModel {
+    if let Some(pending) = models_cmd::pending_kind(path) {
+        return pending;
+    }
+    if piper_road::is_piper_voice(path) {
+        backend::DetectedModel::Voice
+    } else if is_graph_model(path) {
+        backend::DetectedModel::Graph
+    } else {
+        backend::DetectedModel::Other
+    }
+}
+
 /// **`serve` and `run --tensors` over ONNX graph models** (TF-P02-080 S4d E1, E6, E7).
 ///
 /// 1. **One backend, one kind** (E1; S6 decision S6-9): every declared model is a graph, and the
@@ -20693,6 +20712,40 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 
 #[cfg(test)]
 mod tests {
+    /// **A voice's `.onnx` is a voice, not a graph**: the same file name without its
+    /// `.onnx.json` is a graph, and a file of another kind is neither. Fails if the graph is asked
+    /// before the voice (a cached voice would be sent to the CPU beside a card).
+    #[test]
+    fn a_cached_voice_is_told_from_a_graph_by_the_file_beside_it() {
+        let directory =
+            std::env::temp_dir().join(format!("tenta-detected-model-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let voice = directory.join("voice.onnx");
+        let graph = directory.join("graph.onnx");
+        for file in [&voice, &graph] {
+            std::fs::write(file, b"onnx").expect("a file");
+        }
+        std::fs::write(
+            directory.join("voice.onnx.json"),
+            br#"{"phoneme_id_map":{}}"#,
+        )
+        .expect("the voice's configuration");
+        let kinds = [
+            super::detected_model(&voice),
+            super::detected_model(&graph),
+            super::detected_model(&directory.join("model.gguf")),
+        ];
+        std::fs::remove_dir_all(&directory).expect("removed");
+        assert_eq!(
+            kinds,
+            [
+                super::backend::DetectedModel::Voice,
+                super::backend::DetectedModel::Graph,
+                super::backend::DetectedModel::Other
+            ]
+        );
+    }
+
     /// **`tenta --version` is the name and the workspace's one version**: the word an installer
     /// reads as the release is the manifest's, three numbers.
     ///
