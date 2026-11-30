@@ -374,6 +374,14 @@ mod imp {
     /// A promise of the device's fixed class, given back when it is dropped.
     pub(crate) struct PlatformPromise(crate::device::ClassPromise);
 
+    #[cfg(test)]
+    impl PlatformPromise {
+        /// What the ledger still holds for the promise.
+        pub(crate) fn left(&self) -> u64 {
+            self.0.left()
+        }
+    }
+
     /// One opened Metal device and its command queue.
     pub(crate) struct PlatformDevice(
         MetalDevice,
@@ -503,11 +511,6 @@ mod imp {
                 .map(PlatformPromise)
         }
 
-        /// Promises `bytes` more on `promise` ([`crate::device::ClassPromise::top_up`]).
-        pub(crate) fn top_up(&self, promise: &mut PlatformPromise, bytes: u64) -> bool {
-            promise.0.top_up(bytes)
-        }
-
         /// A buffer of `bytes` taken off `promise` ([`MetalDevice::allocate_promised`]).
         pub(crate) fn allocate_promised(
             &self,
@@ -526,6 +529,51 @@ mod imp {
             bytes: usize,
         ) -> Result<PlatformBuffer, MetalError> {
             self.0.allocate_as(holding, bytes).map(PlatformBuffer)
+        }
+
+        /// **What a graph load holds for its runs, made at its seal**
+        /// ([`crate::graph_engine::KeptRun::at_load`]): the tap weights of `filters` in a buffer of
+        /// `tap` bytes, for each of `seats` seats an inputs buffer of `inputs` bytes and an
+        /// outputs buffer of `outputs`, and `seats + 1` stand-ins of `stand_in` bytes, all taken
+        /// off `promise` (the graph class where there is none). `Err` with nothing kept: `true`
+        /// where no later seal can succeed (the filters do not lie in the weights), `false` for
+        /// an allocation the device refused.
+        pub(crate) fn graph_kept_at_load(
+            &self,
+            mut promise: Option<&mut PlatformPromise>,
+            filters: &[crate::graph_host::TapFilter],
+            weights: &PlatformBuffer,
+            seats: usize,
+            [inputs, outputs, tap, stand_in]: [usize; 4],
+        ) -> Result<PlatformKeptRun, bool> {
+            let mut make = |bytes: usize| -> Result<MetalBuffer, bool> {
+                match promise.as_mut() {
+                    Some(promise) => self.0.allocate_promised(&mut promise.0, bytes),
+                    None => self.0.allocate_as(super::HeldAs::Graph, bytes),
+                }
+                .map_err(|_| false)
+            };
+            let taps = make(tap)?;
+            let mut made_inputs = Vec::with_capacity(seats);
+            let mut made_outputs = Vec::with_capacity(seats);
+            for _ in 0..seats {
+                made_inputs.push(make(inputs)?);
+                made_outputs.push(make(outputs)?);
+            }
+            let mut stand_ins = Vec::with_capacity(seats + 1);
+            for _ in 0..=seats {
+                stand_ins.push(make(stand_in)?);
+            }
+            crate::graph_engine::KeptRun::at_load(
+                filters,
+                taps,
+                &weights.0,
+                made_inputs,
+                made_outputs,
+                stand_ins,
+            )
+            .map(PlatformKeptRun)
+            .map_err(|_| true)
         }
 
         /// **Makes the process's Metal library and pipelines, once a process** (the memory contract's C1.6): the first
@@ -2875,6 +2923,17 @@ mod imp {
             match *self {}
         }
 
+        pub(crate) fn graph_kept_at_load(
+            &self,
+            _promise: Option<&mut PlatformPromise>,
+            _filters: &[crate::graph_host::TapFilter],
+            _weights: &PlatformBuffer,
+            _seats: usize,
+            _bytes: [usize; 4],
+        ) -> Result<PlatformKeptRun, bool> {
+            match *self {}
+        }
+
         pub(crate) fn room_now(&self) -> u64 {
             match *self {}
         }
@@ -2914,10 +2973,6 @@ mod imp {
             _promise: &mut PlatformPromise,
             _bytes: usize,
         ) -> Result<PlatformBuffer, MetalError> {
-            match *self {}
-        }
-
-        pub(crate) fn top_up(&self, _promise: &mut PlatformPromise, _bytes: u64) -> bool {
             match *self {}
         }
 

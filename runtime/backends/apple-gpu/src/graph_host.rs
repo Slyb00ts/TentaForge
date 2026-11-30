@@ -24,7 +24,9 @@ use tenta_execution_artifact::{
     ExecutionManifest, LeafLedger, LeafRefusal, OnnxGraphHead, ProfileDescriptor,
     onnx_graph_body_hash, onnx_graph_dtype_width,
 };
-use tenta_schedule::graph::{FusedProgram, GraphProgram, GraphRefusal};
+use tenta_schedule::graph::{
+    FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, ValueLocation,
+};
 
 /// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
 /// graph load, page-charged. A policy figure, not a machine limit: a graph whose demand exceeds it
@@ -201,8 +203,18 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) fused: Arc<FusedProgram>,
     pub(crate) seats: u32,
     pub(crate) max_requests: u32,
-    /// One seat's arena in bytes (the plan's, page-charged): the answered `arena_bytes_per_seat`.
+    /// One seat's arena in bytes (the plan's, page-charged). The answered `arena_bytes_per_seat`
+    /// is this and the seat's inputs and outputs buffers (`seat_buffers`).
     pub(crate) arena: u64,
+    /// A seat's inputs buffer and its outputs buffer in bytes (the ports at their largest,
+    /// page-charged), and the load's tap weights (the filters `tap_filters` names, page-charged):
+    /// made at the seal off the load's promise.
+    pub(crate) seat_buffers: [u64; 2],
+    pub(crate) tap_bytes: u64,
+    /// What the load answered a seat costs (`arena_bytes_per_seat`): its arena, its two buffers, its stand-in and
+    /// its share of what the load holds once (the tap weights and the weights' stand-in). The seal takes this a seat.
+    pub(crate) seat_bytes: u64,
+    pub(crate) tap_filters: Vec<TapFilter>,
     /// The weights span. A lock because several loads of one graph file may hold the one span
     /// (ABI 39); a run holds the backend's lock, so the span's own is never contended.
     pub(crate) weights: Option<Arc<std::sync::Mutex<PlatformBuffer>>>,
@@ -218,8 +230,8 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) slots: Vec<Option<PlatformBuffer>>,
     /// What the load keeps between its runs: its last dispatch lists and a run's transient buffers.
     pub(crate) kept: crate::platform::PlatformKeptRun,
-    /// What the device's ledger still holds for this load's seats' arenas, from its begin to its seal: a promise of
-    /// the graph class the arenas are taken off, given back with the load.
+    /// What the device's ledger still holds for this load's seats (their arenas and buffers) and its tap weights, from
+    /// its begin to its seal: a promise of the graph class they are taken off, given back with the load.
     pub(crate) promise: Option<crate::platform::PlatformPromise>,
     pub(crate) model_released: bool,
     pub(crate) workspace_released: bool,
@@ -381,4 +393,117 @@ pub(crate) fn answers(
             ))
         })
         .collect()
+}
+
+/// The fewest output channels and, under a 3x3 kernel, the fewest output columns the matrix-unit
+/// convolution takes.
+pub(crate) const MATRIX_CONV_CHANNELS: u32 = 16;
+
+/// The fewest output columns the matrix-unit convolution takes under a 3x3 kernel.
+pub(crate) const MATRIX_CONV_COLUMNS: u32 = 10;
+
+/// Whether a row of a 3x3 convolution at unit steps is one the matrix units take: `wo` output
+/// columns from `wd` input columns under `pad_left` columns of padding, with at most one column of
+/// padding at each end and at least [`MATRIX_CONV_COLUMNS`] output columns (so no tile lies at
+/// both ends of a row). The one rule the run's choice and the load's copies share.
+pub(crate) const fn row_on_the_matrix_units(pad_left: u32, wd: u32, wo: u32) -> bool {
+    // the columns the kernel passes the row's right end by
+    let past = (wo + 2).saturating_sub(pad_left + wd);
+    pad_left <= 1 && past <= 1 && wo + 2 >= pad_left + wd && wo >= MATRIX_CONV_COLUMNS
+}
+
+/// The bytes of a filter's `graph_engine::tap_weights`: its values and a word an output channel.
+pub(crate) const fn tap_weight_bytes(m: usize, c: usize, taps: usize) -> usize {
+    (m * c * taps + m) * 4
+}
+
+/// A filter of the load's weights: its byte offset there, output channels, input channels, taps.
+pub(crate) type TapFilter = (u32, u32, u32, u32);
+
+/// **The filters a load copies with the taps outermost**: every 3x3 Conv of one group at unit
+/// strides and dilations whose filter is a weight with input channels a multiple of 8 and at
+/// least [`MATRIX_CONV_CHANNELS`] output channels, on a row [`row_on_the_matrix_units`] takes.
+/// That is `graph_engine::conv_on_the_matrix_units` under a 2-D kernel (a Conv's extents are
+/// static at admission), so a run finds each filter it names and the load copies no other. A
+/// function of the program and its weights' places, known at the load.
+///
+/// `None` for a filter whose extents or place cannot be named.
+pub(crate) fn tap_filters(
+    program: &GraphProgram,
+    fused: &FusedProgram,
+    weight_offsets: &[u64],
+) -> Option<Vec<TapFilter>> {
+    let none = BTreeMap::new();
+    let mut filters: Vec<TapFilter> = Vec::new();
+    for step in &fused.steps {
+        let FusedStep::Node {
+            node, reads, write, ..
+        } = step
+        else {
+            continue;
+        };
+        let Some(GraphOp::Conv {
+            group,
+            strides,
+            dilations,
+            pads,
+            ..
+        }) = program.nodes.get(*node).map(|node| &node.op)
+        else {
+            continue;
+        };
+        let Some(filter) = reads.get(1).copied() else {
+            continue;
+        };
+        let Some(ValueLocation::Weight(index)) =
+            fused.arena.locations.get(filter as usize).copied()
+        else {
+            continue;
+        };
+        let Some(dims) = program.dims_with(filter, &none) else {
+            continue;
+        };
+        let [m, cg, kh, kw] = <[u64; 4]>::try_from(dims.as_slice()).ok()?;
+        if *group != 1
+            || (kh, kw) != (3, 3)
+            || strides.iter().any(|step| *step != 1)
+            || dilations.iter().any(|step| *step != 1)
+            || cg % 8 != 0
+            || m < u64::from(MATRIX_CONV_CHANNELS)
+        {
+            continue;
+        }
+        let extent = |value: u32, axis: usize| -> Option<u32> {
+            u32::try_from(*program.dims_with(value, &none)?.get(axis)?).ok()
+        };
+        let (Some(wd), Some(wo), Some(pad_left)) = (
+            reads.first().and_then(|x| extent(*x, 3)),
+            extent(*write, 3),
+            pads.get(1).and_then(|pad| u32::try_from(*pad).ok()),
+        ) else {
+            continue;
+        };
+        if !row_on_the_matrix_units(pad_left, wd, wo) {
+            continue;
+        }
+        let offset = *weight_offsets.get(index)?;
+        let named = (
+            u32::try_from(offset).ok()?,
+            u32::try_from(m).ok()?,
+            u32::try_from(cg).ok()?,
+            9,
+        );
+        if !filters.contains(&named) {
+            filters.push(named);
+        }
+    }
+    Some(filters)
+}
+
+/// The bytes of the tap weights of `filters`, one after another.
+pub(crate) fn tap_filter_bytes(filters: &[TapFilter]) -> usize {
+    filters
+        .iter()
+        .map(|(_, m, c, taps)| tap_weight_bytes(*m as usize, *c as usize, *taps as usize))
+        .sum()
 }

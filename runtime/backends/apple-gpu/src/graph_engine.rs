@@ -19,6 +19,9 @@ mod chain;
 
 use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
 use crate::error::MetalError;
+pub(crate) use crate::graph_host::{
+    MATRIX_CONV_CHANNELS, TapFilter, row_on_the_matrix_units, tap_filter_bytes, tap_weight_bytes,
+};
 use std::collections::BTreeMap;
 use tenta_schedule::graph::{FusedProgram, FusedStep, GraphOp, GraphProgram, ValueLocation};
 
@@ -88,7 +91,7 @@ fn conv_tile(m: u32, per_group: u32, wo: u32, outputs: u64) -> (u32, u32) {
 /// - a 1x1 kernel with no padding and at least eight positions, or
 /// - a 3x3 kernel whose filter is a weight of the load (the kernel reads the load's copy of it with
 ///   the taps outermost, [`tap_weights`]), at most one column of padding at each end of a row and
-///   at least [`MATRIX_CONV_COLUMNS`] output columns (so no tile lies at both ends of a row).
+///   at least `MATRIX_CONV_COLUMNS` output columns (so no tile lies at both ends of a row).
 ///
 /// Stride 2, depthwise and grouped convolutions keep the register tiles and the reference's order.
 pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
@@ -98,25 +101,11 @@ pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
     let unit_steps = words[19] == 1 && words[20] == 1 && words[23] == 1 && words[24] == 1;
     let shape = match (kh, kw) {
         (1, 1) => (ho, wo) == (h, wd) && words[21] == 0 && words[22] == 0 && h * wd >= 8,
-        (3, 3) => {
-            let pad_left = words[22];
-            // the columns the kernel passes the row's right end by
-            let past = (wo + 2).saturating_sub(pad_left + wd);
-            words[4] == 2
-                && pad_left <= 1
-                && past <= 1
-                && wo + 2 >= pad_left + wd
-                && wo >= MATRIX_CONV_COLUMNS
-        }
+        (3, 3) => words[4] == 2 && row_on_the_matrix_units(words[22], wd, wo),
         _ => false,
     };
     one_group && unit_steps && shape && c.is_multiple_of(8) && m >= MATRIX_CONV_CHANNELS
 }
-
-/// The fewest output channels and, under a 3x3 kernel, the fewest output columns the matrix-unit
-/// convolution takes.
-const MATRIX_CONV_CHANNELS: u32 = 16;
-const MATRIX_CONV_COLUMNS: u32 = 10;
 
 /// The parameter word of a `g_conv_mu` step that names where its filter's copy with the taps
 /// outermost lies in the load's tap weights (bytes).
@@ -151,11 +140,6 @@ pub(crate) fn tap_weights(filter: &[u8], m: usize, c: usize, taps: usize) -> Vec
         out[values + co * 4..values + co * 4 + 4].copy_from_slice(&not_finite.to_le_bytes());
     }
     out
-}
-
-/// The bytes of a filter's [`tap_weights`]: its values and a word an output channel.
-pub(crate) const fn tap_weight_bytes(m: usize, c: usize, taps: usize) -> usize {
-    (m * c * taps + m) * 4
 }
 
 fn invalid(reason: impl Into<String>) -> MetalError {
@@ -226,40 +210,81 @@ struct KeptList {
 
 /// **What a load keeps between its runs** so a request does not pay for what the one before it
 /// already made: the dispatch lists of the last few request shapes (a list is a function of the
-/// load, the request's symbols and its inputs' lengths, nothing else) and the run's transient
-/// buffers (inputs, outputs, geometry, and the two stand-ins that sit in the arena's and the
-/// weights' places while a run holds them). Every byte a run reads from a kept buffer is one that
-/// run wrote, so a kept buffer answers what a fresh one would.
+/// load, the request's symbols and its inputs' lengths, nothing else), the buffers its seal made
+/// ([`KeptRun::at_load`]: a seat's inputs and outputs, the filters' tap weights) and a run's small
+/// ones (the geometry words, and the stand-ins that sit in the arenas' and the weights' places
+/// while a run holds them). Every byte a run reads from a kept buffer is one that run wrote or
+/// the load's own, so a kept buffer answers what a fresh one would.
 #[derive(Default)]
 pub(crate) struct KeptRun {
     lists: Vec<std::sync::Arc<KeptList>>,
-    /// The inputs' and the outputs' buffers, one of each for every request of a call.
+    /// The inputs' and the outputs' buffers, one of each a seat, each as large as the load's
+    /// ports at their largest: made at the seal, off the load's promise.
     inputs: Vec<Option<MetalBuffer>>,
     outputs: Vec<Option<MetalBuffer>>,
     geometry: Option<MetalBuffer>,
     stand_ins: Vec<MetalBuffer>,
     /// The load's filters with the taps outermost ([`tap_weights`]), one after another, for the
-    /// convolutions `g_conv_mu` runs: where each lies and the buffer that holds them. They are a
-    /// function of the load's weights, written once and added to when a request shape brings a
-    /// convolution the earlier shapes did not.
+    /// convolutions `g_conv_mu` may run ([`tap_filters`]): where each lies and the buffer that
+    /// holds them. A function of the load's weights, written once at the seal.
     tap_homes: Vec<(TapFilter, usize)>,
-    tap_bytes: usize,
     taps: Option<MetalBuffer>,
-    /// How many of `tap_homes` the buffer holds.
-    taps_held: usize,
 }
 
-/// A filter of the load's weights: its byte offset there, output channels, input channels, taps.
-type TapFilter = (u32, u32, u32, u32);
-
 impl KeptRun {
-    /// Names every `g_conv_mu` step of `steps` with a 2-D kernel the home of its filter's tap
-    /// weights ([`TAP_WORD`]), and writes the copies the buffer does not hold yet.
-    fn place_tap_weights(
-        &mut self,
-        engine: &GraphEngine,
-        device: &MetalDevice,
+    /// **What a load holds for its runs, made once**: `taps` filled with the tap weights of
+    /// `filters` read from `weights` (at least [`tap_filter_bytes`] long), a seat's `inputs`
+    /// and `outputs` buffers, one pair a seat, and the `stand_ins` that sit in the arenas' and
+    /// the weights' places while a run holds them, one a seat and one more.
+    ///
+    /// # Errors
+    /// A filter outside the weights, or a `taps` buffer too short for the filters.
+    pub(crate) fn at_load(
+        filters: &[TapFilter],
+        mut taps: MetalBuffer,
         weights: &MetalBuffer,
+        inputs: Vec<MetalBuffer>,
+        outputs: Vec<MetalBuffer>,
+        stand_ins: Vec<MetalBuffer>,
+    ) -> Result<Self, MetalError> {
+        if taps.as_bytes().len() < tap_filter_bytes(filters) {
+            return Err(invalid("a tap weights buffer shorter than the filters"));
+        }
+        let source = weights.as_bytes();
+        let mut tap_homes = Vec::with_capacity(filters.len());
+        let mut home = 0_usize;
+        for filter in filters {
+            let (offset, m, c, count) = (
+                filter.0 as usize,
+                filter.1 as usize,
+                filter.2 as usize,
+                filter.3 as usize,
+            );
+            let values = source
+                .get(offset..offset + m * c * count * 4)
+                .ok_or_else(|| invalid("a filter outside the weights"))?;
+            let bytes = tap_weight_bytes(m, c, count);
+            taps.as_bytes_mut()[home..home + bytes]
+                .copy_from_slice(&tap_weights(values, m, c, count));
+            tap_homes.push((*filter, home));
+            home += bytes;
+        }
+        Ok(Self {
+            lists: Vec::new(),
+            inputs: inputs.into_iter().map(Some).collect(),
+            outputs: outputs.into_iter().map(Some).collect(),
+            geometry: None,
+            stand_ins,
+            tap_homes,
+            taps: Some(taps),
+        })
+    }
+
+    /// Names every `g_conv_mu` step of `steps` with a 2-D kernel the home of its filter's tap
+    /// weights ([`TAP_WORD`]).
+    fn name_tap_weights(
+        &self,
+        engine: &GraphEngine,
         steps: &mut [Step<'_>],
     ) -> Result<(), MetalError> {
         for step in steps.iter_mut() {
@@ -268,35 +293,26 @@ impl KeptRun {
                 continue;
             }
             let filter = (step.words[5], m, c, kh * kw);
-            let home = match self.tap_homes.iter().find(|(known, _)| *known == filter) {
-                Some((_, home)) => *home,
-                None => {
-                    let home = self.tap_bytes;
-                    self.tap_bytes += tap_weight_bytes(m as usize, c as usize, (kh * kw) as usize);
-                    self.tap_homes.push((filter, home));
-                    home
-                }
-            };
+            let home = self
+                .tap_homes
+                .iter()
+                .find(|(known, _)| *known == filter)
+                .map(|(_, home)| *home)
+                .ok_or_else(|| invalid("a convolution whose filter the load did not copy"))?;
             step.words[TAP_WORD] = word(home as u64)?;
         }
-        // Decided on what the buffer holds, not on what this call named: a run that failed
-        // after naming a filter leaves its home without its bytes.
-        if self.taps_held == self.tap_homes.len() && self.taps.is_some() {
-            return Ok(());
-        }
-        let mut buffer = device.allocate(self.tap_bytes.max(16))?;
-        let source = weights.as_bytes();
-        for ((offset, m, c, taps), home) in &self.tap_homes {
-            let (m, c, taps) = (*m as usize, *c as usize, *taps as usize);
-            let filter = source
-                .get(*offset as usize..*offset as usize + m * c * taps * 4)
-                .ok_or_else(|| invalid("a filter outside the weights"))?;
-            buffer.as_bytes_mut()[*home..*home + tap_weight_bytes(m, c, taps)]
-                .copy_from_slice(&tap_weights(filter, m, c, taps));
-        }
-        self.taps = Some(buffer);
-        self.taps_held = self.tap_homes.len();
         Ok(())
+    }
+
+    /// A seat's kept buffer, which must hold `bytes`: the load made it for its ports at their
+    /// largest, so a request it admitted fits.
+    fn seat_buffer(
+        kept: &mut Option<MetalBuffer>,
+        bytes: usize,
+    ) -> Result<&mut MetalBuffer, MetalError> {
+        kept.as_mut()
+            .filter(|buffer| buffer.as_bytes().len() >= bytes)
+            .ok_or_else(|| invalid("a request past the buffers its load made for a seat"))
     }
 
     /// The lists kept a load: a detector has one request shape, a graph with free extents (a page
@@ -635,13 +651,12 @@ impl GraphEngine {
             input_offsets.push(total);
             total += length.next_multiple_of(16);
         }
-        if kept.inputs.len() < requests {
-            kept.inputs.resize_with(requests, || None);
-            kept.outputs.resize_with(requests, || None);
+        if kept.inputs.len() < requests || kept.outputs.len() < requests {
+            return Err(invalid("more requests than the load made buffers for"));
         }
         // The buffers stay in `kept` until nothing of the preparation can refuse any more.
         for (request, held) in inputs.iter().zip(kept.inputs.iter_mut()) {
-            let buffer = KeptRun::hold(held, device, total)?;
+            let buffer = KeptRun::seat_buffer(held, total)?;
             for (bytes, at) in request.iter().zip(&input_offsets) {
                 buffer.as_bytes_mut()[*at..*at + bytes.len()].copy_from_slice(bytes);
             }
@@ -669,7 +684,7 @@ impl GraphEngine {
             return Err(invalid("an output buffer shorter than its port"));
         }
         for held in kept.outputs.iter_mut().take(requests) {
-            KeptRun::hold(held, device, total)?;
+            KeptRun::seat_buffer(held, total)?;
         }
         // The dispatch list is a function of the load and of what the key names (the request's
         // symbols and its inputs' lengths): a request like one before it takes the list that one
@@ -772,7 +787,7 @@ impl GraphEngine {
                 labels.resize(steps.len(), String::new());
             }
             let (mut steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
-            kept.place_tap_weights(self, device, weights, &mut steps)?;
+            kept.name_tap_weights(self, &mut steps)?;
             if !profile {
                 let mut list = Vec::with_capacity(steps.len());
                 for step in &steps {
@@ -798,25 +813,15 @@ impl GraphEngine {
         // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, 5 the tap weights, of the
         // first request; then an arena, outputs and inputs for each request after it
         // (`request_slots`). Every stand-in is in hand before an arena or the span leaves its place.
-        let mut stand_ins = Vec::with_capacity(requests + 1);
-        for _ in 0..=requests {
-            stand_ins.push(match kept.stand_ins.pop() {
-                Some(buffer) => buffer,
-                None => device.allocate(16)?,
-            });
+        if kept.stand_ins.len() <= requests {
+            return Err(invalid("more requests than the load made stand-ins for"));
         }
-        let tap_buffer = match kept.taps.take() {
-            Some(buffer) => buffer,
-            None if kept.tap_homes.is_empty() => device.allocate(16)?,
-            None => {
-                // The filters' copies are gone while lists still name them: nothing kept is
-                // used again, and the next run builds its list and its copies anew.
-                kept.lists.clear();
-                kept.tap_homes.clear();
-                kept.tap_bytes = 0;
-                kept.taps_held = 0;
-                return Err(invalid("the tap weights of a kept dispatch list were lost"));
-            }
+        let stand_ins = kept
+            .stand_ins
+            .split_off(kept.stand_ins.len() - (requests + 1));
+        let Some(tap_buffer) = kept.taps.take() else {
+            kept.stand_ins.extend(stand_ins);
+            return Err(invalid("the load's tap weights are not in their place"));
         };
         let mut stand_ins = stand_ins.into_iter();
         let mut swap = |place: &mut MetalBuffer| -> Result<MetalBuffer, MetalError> {
@@ -828,6 +833,7 @@ impl GraphEngine {
         // From here nothing refuses: every kept buffer was placed above and is taken now.
         let Some(geometry_buffer) = kept.geometry.take() else {
             kept.taps = Some(tap_buffer);
+            kept.stand_ins.extend(stand_ins);
             return Err(invalid("the geometry buffer was lost"));
         };
         let mut output_buffers: Vec<MetalBuffer> = Vec::with_capacity(requests);
@@ -839,6 +845,7 @@ impl GraphEngine {
         {
             kept.geometry = Some(geometry_buffer);
             kept.taps = Some(tap_buffer);
+            kept.stand_ins.extend(stand_ins);
             return Err(invalid("a kept buffer for every request"));
         }
         output_buffers.extend(kept.outputs[..requests].iter_mut().filter_map(Option::take));
@@ -1029,8 +1036,6 @@ impl GraphEngine {
             produced.push(taken.next());
             kept.inputs[request] = taken.next();
         }
-        // a call of fewer requests keeps no more stand-ins than the widest call takes
-        kept.stand_ins.truncate(requests + 1);
         let outcome = outcome.and_then(|seconds| {
             for (ports, buffer) in outputs.iter_mut().zip(&produced) {
                 let buffer = buffer

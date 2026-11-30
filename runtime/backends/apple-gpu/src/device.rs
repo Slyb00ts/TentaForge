@@ -146,6 +146,17 @@ impl ClassPromise {
     }
 }
 
+impl ClassPromise {
+    /// What the ledger still holds for the promise.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> u64 {
+        self.grants
+            .iter()
+            .map(tenta_cache::one_budget::Grant::bytes)
+            .sum()
+    }
+}
+
 impl Drop for ClassPromise {
     fn drop(&mut self) {
         if let Some(account) = self.accounts.account(self.holding) {

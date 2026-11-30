@@ -112,13 +112,44 @@ fn the_s3_cases_on_the_metal_programs() {
             weight_offsets: &offsets,
         };
         let input_refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        // what a load makes at its seal: the tap weights and one seat's buffers
+        let filters =
+            crate::graph_host::tap_filters(&program, &fused, &offsets).expect("the filters");
+        let packed = |lengths: &mut dyn Iterator<Item = usize>| -> usize {
+            lengths
+                .map(|bytes| bytes.next_multiple_of(16))
+                .sum::<usize>()
+                .max(16)
+        };
+        let mut kept = crate::graph_engine::KeptRun::at_load(
+            &filters,
+            device
+                .allocate(crate::graph_engine::tap_filter_bytes(&filters).max(16))
+                .expect("the tap weights"),
+            &weight_buffer,
+            vec![
+                device
+                    .allocate(packed(&mut inputs.iter().map(Vec::len)))
+                    .expect("inputs"),
+            ],
+            vec![
+                device
+                    .allocate(packed(&mut outputs.iter().map(Vec::len)))
+                    .expect("outputs"),
+            ],
+            vec![
+                device.allocate(16).expect("a stand-in"),
+                device.allocate(16).expect("a stand-in"),
+            ],
+        )
+        .expect("what the load keeps");
         let mut output_refs: Vec<&mut [u8]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
         engine
             .run(
                 &device,
                 &job,
                 crate::graph_engine::RunMemory {
-                    kept: &mut crate::graph_engine::KeptRun::default(),
+                    kept: &mut kept,
                     arenas: &mut [&mut arena],
                     weights: &mut weight_buffer,
                 },

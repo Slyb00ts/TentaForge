@@ -28,7 +28,7 @@ use tenta_device::plugin::repr::{
 };
 use tenta_execution_artifact::{
     ExecutionManifest, LeafLedger, OnnxGraphParseLimits, decode_onnx_graph_head,
-    onnx_graph_identity,
+    onnx_graph_dtype_width, onnx_graph_identity,
 };
 use tenta_schedule::graph::{GPU_F32_REALIZATIONS, admit, fuse_views};
 
@@ -148,11 +148,53 @@ impl AppleBackend {
             .ok_or(MetalGraphError::Unsupported("budget"))?;
         let reserved_weights =
             page_charged(span.max(16), page).ok_or(MetalGraphError::Unsupported("budget"))?;
-        let reserved_arenas = arena
-            .checked_mul(u64::from(load.seats))
+        // A seat is its arena and the buffers a request's inputs and outputs lie in (the ports at their largest,
+        // each tensor at a 16-byte offset); the load also holds its 3x3 filters with the taps outermost. All of it
+        // is promised here and made at the seal, so a load holds nothing its promise does not price.
+        let port_bytes = |ports: &[GraphPortRepr]| -> Option<u64> {
+            ports.iter().try_fold(0_u64, |total, port| {
+                let extents = port.max.get(..port.rank as usize)?;
+                let bytes = extents
+                    .iter()
+                    .try_fold(onnx_graph_dtype_width(port.dtype)?, |bytes, extent| {
+                        bytes.checked_mul(*extent)
+                    })?;
+                total.checked_add(bytes.checked_next_multiple_of(16)?)
+            })
+        };
+        let seat_buffers = [&head_inputs, &head_outputs]
+            .map(|ports| port_bytes(ports).and_then(|bytes| page_charged(bytes.max(16), page)));
+        let [Some(seat_inputs), Some(seat_outputs)] = seat_buffers else {
+            return Err(MetalGraphError::Unsupported("budget"));
+        };
+        let tap_filters = crate::graph_host::tap_filters(&program, &fused, &offsets)
+            .ok_or(MetalGraphError::Invalid("a filter the load cannot place"))?;
+        // What the load holds once (the tap weights and the stand-in that sits in the span's place during a run) is
+        // answered as an equal share a seat, in whole pages, and the tap weights' buffer takes the pages the shares
+        // round up by: the host charges `arena_bytes_per_seat` a seat and that is all the load holds past its span.
+        let seats = u64::from(load.seats);
+        let once = page_charged(
+            (crate::graph_host::tap_filter_bytes(&tap_filters) as u64).max(16),
+            page,
+        )
+        .and_then(|taps| taps.checked_add(page))
+        .ok_or(MetalGraphError::Unsupported("budget"))?;
+        let share = page_charged(once.div_ceil(seats), page)
+            .ok_or(MetalGraphError::Unsupported("budget"))?;
+        let tap_bytes = share
+            .checked_mul(seats)
+            .and_then(|bytes| bytes.checked_sub(page))
+            .ok_or(MetalGraphError::Unsupported("budget"))?;
+        // a seat: its arena, its inputs and outputs buffers, the stand-in for its arena, its share
+        let seat = [seat_inputs, seat_outputs, page, share]
+            .into_iter()
+            .try_fold(arena, u64::checked_add)
+            .ok_or(MetalGraphError::Unsupported("budget"))?;
+        let reserved_seats = seat
+            .checked_mul(seats)
             .ok_or(MetalGraphError::Unsupported("budget"))?;
         let demand = reserved_weights
-            .checked_add(reserved_arenas)
+            .checked_add(reserved_seats)
             .ok_or(MetalGraphError::Unsupported("budget"))?;
         if demand > APPLE_GRAPH_CLASS_CAP {
             return Err(MetalGraphError::Unsupported(
@@ -196,6 +238,10 @@ impl AppleBackend {
                 seats: load.seats,
                 max_requests: load.max_requests,
                 arena,
+                seat_buffers: [seat_inputs, seat_outputs],
+                tap_bytes,
+                seat_bytes: seat,
+                tap_filters,
                 weights: Some(Arc::new(std::sync::Mutex::new(weights))),
                 root,
                 written: false,
@@ -214,7 +260,7 @@ impl AppleBackend {
             struct_size: std::mem::size_of::<GraphLoadAnswerRepr>(),
             load: ModelLoadHandle::new(raw, generation),
             workspace: WorkspaceHandle::new(workspace, generation),
-            arena_bytes_per_seat: arena,
+            arena_bytes_per_seat: seat,
             reserved: 0,
         })
     }
@@ -375,43 +421,86 @@ impl AppleBackend {
         if !record.shared && !record.ledger.is_complete() {
             return Err(MetalGraphError::Invalid("a weight leaf was not written"));
         }
-        let size = usize::try_from(record.arena).map_err(|_| MetalGraphError::Busy("arena"))?;
+        let page = platform::page_bytes().unwrap_or(16_384);
+        let sizes = [
+            record.arena,
+            record.seat_buffers[0],
+            record.seat_buffers[1],
+            record.tap_bytes,
+            page,
+        ]
+        .map(|bytes| usize::try_from(bytes).ok());
+        let [
+            Some(size),
+            Some(inputs),
+            Some(outputs),
+            Some(tap),
+            Some(stand_in),
+        ] = sizes
+        else {
+            return Err(MetalGraphError::Busy("a seat's sizes"));
+        };
+        let span = Arc::clone(
+            record
+                .weights
+                .as_ref()
+                .ok_or(MetalGraphError::Invalid("the load is not runnable"))?,
+        );
         let device = self
             .devices
             .get(&record.device)
             .ok_or(AppleRefusal::UnknownHandle(super::AppleHandleKind::Device))?;
         let seats = record.slots.len();
-        // the arenas are taken off what the load's begin promised; what is left of the promise goes back
+        let seal_bytes = record.seat_bytes.saturating_mul(seats as u64);
+        let filters = record.tap_filters.clone();
+        // Everything the seal makes is taken off what the load's begin promised: the seats' arenas, their buffers
+        // and stand-ins, the tap weights. Nothing between here and the end returns without settling the promise.
         let mut promise = self
             .graphs
             .loads
             .get_mut(&raw)
             .and_then(|record| record.promise.take());
-        let mut arenas = Vec::with_capacity(seats);
-        for _ in 0..seats {
-            let made = match promise.as_mut() {
-                Some(promise) => device.device.allocate_promised(promise, size),
-                None => device
-                    .device
-                    .allocate_as(crate::platform::HeldAs::Graph, size),
-            };
-            match made {
-                Ok(arena) => arenas.push(Some(arena)),
-                Err(_) => {
-                    // the load stays unsealed: the arenas made go back to the class, and with the one refused they
-                    // are promised again where the ledger still gives them (a later seal asks for what it lacks)
-                    let lost = (arenas.len() as u64 + 1).saturating_mul(size as u64);
-                    drop(arenas);
-                    if let Some(promise) = promise.as_mut() {
-                        let _ = device.device.top_up(promise, lost);
+        let made = (|| -> Result<_, bool> {
+            let mut arenas = Vec::with_capacity(seats);
+            for _ in 0..seats {
+                arenas.push(Some(
+                    match promise.as_mut() {
+                        Some(promise) => device.device.allocate_promised(promise, size),
+                        None => device
+                            .device
+                            .allocate_as(crate::platform::HeldAs::Graph, size),
                     }
-                    if let Some(record) = self.graphs.loads.get_mut(&raw) {
-                        record.promise = promise;
-                    }
-                    return Err(MetalGraphError::Busy("an arena could not be allocated"));
-                }
+                    .map_err(|_| false)?,
+                ));
             }
-        }
+            let span = span.lock().map_err(|_| false)?;
+            let kept = device.device.graph_kept_at_load(
+                promise.as_mut(),
+                &filters,
+                &span,
+                seats,
+                [inputs, outputs, tap, stand_in],
+            )?;
+            Ok((arenas, kept))
+        })();
+        let (arenas, kept) = match made {
+            Ok(made) => made,
+            Err(permanent) => {
+                // The load stays unsealed. What the seal made went back to the class as it dropped; what was left
+                // of the promise goes back too, and the whole of the seal is promised again as one grant where the
+                // ledger still gives it (a later seal takes it, or asks the class buffer by buffer).
+                let _ = promise.take();
+                let again = device.device.promise_graph(seal_bytes).ok();
+                if let Some(record) = self.graphs.loads.get_mut(&raw) {
+                    record.promise = again;
+                }
+                return Err(if permanent {
+                    MetalGraphError::Invalid("the load's filters do not lie in its weights")
+                } else {
+                    MetalGraphError::Busy("a seat or the tap weights could not be allocated")
+                });
+            }
+        };
         let (model, generation) = self.raw();
         let record = self
             .graphs
@@ -419,6 +508,21 @@ impl AppleBackend {
             .get_mut(&raw)
             .ok_or(MetalGraphError::Invalid("load handle"))?;
         record.slots = arenas;
+        record.kept = kept;
+        // the begin promised the span, the seats and the tap weights and the seal took the last of them: nothing of
+        // the promise is left to go back
+        #[cfg(all(
+            test,
+            feature = "apple-gpu",
+            any(target_os = "macos", target_os = "ios"),
+            target_arch = "aarch64"
+        ))]
+        SEAL_PROMISE_LEFT.store(
+            promise
+                .as_ref()
+                .map_or(u64::MAX, crate::platform::PlatformPromise::left),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         record.sealed = true;
         record.model = Some(model);
         self.graphs.models.insert(model, raw);
@@ -759,6 +863,27 @@ fn note_serial(reason: InTurnReason, requests: usize) {
             reason.name()
         );
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static SEAL_PROMISE_LEFT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// What was left of the last sealed load's promise once its seal had made everything the load
+/// holds (zero where the promise prices exactly that; `u64::MAX` before any seal).
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn seal_promise_left() -> u64 {
+    SEAL_PROMISE_LEFT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static OVERLAPPED_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

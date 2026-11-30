@@ -457,7 +457,8 @@ fn a_kept_dispatch_list_answers_a_fresh_loads_bytes() {
 /// call's requests at once, request `i` in seat `i`'s arena (`run_graph`'s overlap rule): YuNet,
 /// YOLOX-tiny and the PP-OCR detector (its batch, height and width are symbols, bound at the
 /// load) each answer four different inputs alone, then in calls of two, three and four, and every
-/// answer of a call is its request's own, bit for bit. Each such call is counted as overlapped.
+/// answer of a call is its request's own, bit for bit. Each such call is counted as overlapped,
+/// and each load's promise is used up by its seal: it priced the seats and the tap weights exactly.
 #[test]
 #[ignore = "runs YuNet, YOLOX-tiny and the PP-OCR detector on the Metal device through the plugin words"]
 fn every_request_of_a_call_answers_the_bytes_it_answers_alone() {
@@ -499,6 +500,13 @@ fn every_request_of_a_call_answers_the_bytes_it_answers_alone() {
         macro_rules! check {
             ($name:expr, $graph:expr, $dims:expr) => {{
                 let name: &str = $name;
+                // The load's promise priced what its seal made (the span, four seats' arenas and
+                // buffers, the tap weights) to the byte.
+                assert_eq!(
+                    crate::executor::graph_words::seal_promise_left(),
+                    0,
+                    "{name}: the load's promise closes at its seal"
+                );
                 let inputs: Vec<HostTensor> = (0..u64::from(SEATS))
                     .map(|k| tensor(7000 + 13 * k, $dims))
                     .collect();
