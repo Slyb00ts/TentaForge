@@ -231,6 +231,12 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::Nothing,
         backend: Instrumented::Nvidia,
     },
+    // one line a run of an NVIDIA tensor graph: dispatches, host stages, the stream's wait and the device time
+    Known {
+        name: "nvidia-graph-profile",
+        takes: Takes::Nothing,
+        backend: Instrumented::Nvidia,
+    },
     // each NVIDIA encoder pass's stage times, printed
     Known {
         name: "nvidia-encoder-timing",

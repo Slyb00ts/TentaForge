@@ -3677,13 +3677,88 @@ fn execute(
     symbols: &Symbols,
 ) -> Result<Vec<NvidiaOutputAnswer>, NvidiaGraphError> {
     let slot = claim.slot as usize;
+    let profile = crate::diagnostics::graph_profile_on();
+    let started = std::time::Instant::now();
     stage_inputs(claim, slot, request)?;
+    let staged = started.elapsed();
     ensure_prepared(claim, symbols)?;
+    let prepared = started.elapsed();
+    // whether this run records the seat's graph before it replays it: its queueing and device times are then the
+    // capture's too
+    let captures = profile
+        && claim
+            .run
+            .as_ref()
+            .and_then(|run| run.prepared.as_ref())
+            .and_then(|prepared| prepared.graphs.get(slot))
+            .is_some_and(Option::is_none);
+    let events = if profile {
+        run_events(claim, slot)
+    } else {
+        None
+    };
+    // the instrument's own events are left out of the run's spans
+    let bracketed = started.elapsed();
     claim.in_flight = true;
     let on_stream = queue_seat(claim, slot)?;
+    let queued = started.elapsed();
+    if let Some((_, end)) = &events {
+        let stream = on_stream
+            .then(|| claim.run.as_ref().and_then(|run| run.streams.get(slot)))
+            .flatten();
+        // an event the driver refuses leaves the line without its device time
+        let _ = end.record(stream);
+    }
+    let ended = started.elapsed();
     finish_seat(claim, slot, on_stream)?;
+    let finished = started.elapsed();
     claim.in_flight = false;
-    read_outputs(claim, slot, request, symbols)
+    let answers = read_outputs(claim, slot, request, symbols)?;
+    if profile {
+        let read = started.elapsed();
+        let device = events.filter(|_| on_stream).and_then(|(start, end)| {
+            end.synchronize()
+                .ok()
+                .and(end.elapsed_ms_since(&start).ok())
+        });
+        let launches = claim
+            .run
+            .as_ref()
+            .and_then(|run| run.prepared.as_ref())
+            .map_or(0, |prepared| prepared.launches.len());
+        let micros = |span: std::time::Duration| span.as_micros();
+        let device_us = device.map(|ms| f64::from(ms) * 1000.0);
+        eprintln!(
+            "tenta-backend-nvidia graph profile slot={slot} dispatches={launches} replayed={on_stream} \
+             captured={captures} stage_us={} prepare_us={} queue_us={} wait_us={} read_us={} device_us={} \
+             beyond_device_us={}",
+            micros(staged),
+            micros(prepared - staged),
+            micros(queued - bracketed),
+            micros(finished - ended),
+            micros(read - finished),
+            device_us.map_or_else(|| "-".to_owned(), |us| format!("{us:.0}")),
+            device_us.map_or_else(
+                || "-".to_owned(),
+                |us| format!("{:.0}", (finished - bracketed).as_secs_f64() * 1e6 - us)
+            ),
+        );
+    }
+    Ok(answers)
+}
+
+/// The two events `--diagnostics nvidia-graph-profile` brackets a run by, the first recorded on seat `slot`'s stream
+/// before the run is queued; `None` where the driver refuses one (the line then names no device time).
+fn run_events(
+    claim: &NvidiaGraphClaim,
+    slot: usize,
+) -> Option<(crate::driver::Event, crate::driver::Event)> {
+    let run = claim.run.as_ref()?;
+    let card = run.seats.get(slot)?.card();
+    let start = card.create_event().ok()?;
+    let end = start.same_card_event().ok()?;
+    start.record(run.streams.get(slot)).ok()?;
+    Some((start, end))
 }
 
 /// **Several requests of one call at once, a seat and a stream each** (request `i` on seat `i`; they share the load's weights and its

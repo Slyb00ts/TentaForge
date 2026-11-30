@@ -561,6 +561,10 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      nvidia-memory-audit  every card allocation, map, module load and graph by its
                        owner and the context's fall, a table at every seat's release
                      nvidia-launch-trace  every launch a tensor graph's load plans, printed
+                     nvidia-graph-profile  one line a tensor graph's run of one request: its
+                       dispatches, the host's time staging, preparing, queueing and reading, the
+                       stream's wait and the device time of the replayed graph (several requests of
+                       one call are not timed; no device time beside nvidia-kernel-profile)
                      nvidia-encoder-timing  each encoder pass's stage times, printed
                      nvidia-snapshot-pool-trace  each snapshot page copied out of the cards or back,
                        printed

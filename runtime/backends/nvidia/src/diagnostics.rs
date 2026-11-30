@@ -2,7 +2,7 @@
 // File: diagnostics.rs
 // Description: The backend's diagnostic instruments a host turns on by name (`tenta serve --diagnostics
 //              nvidia-kernel-profile,...`), before the backend opens a card: the per-kernel profile, the tensor graph's
-//              launch trace, the encoder's pass timing, the snapshot pool trace, the encode trace, the kernels a graph
+//              launch trace and run profile, the encoder's pass timing, the snapshot pool trace, the encode trace, the kernels a graph
 //              run skips, a tensor group's injected fault, the Whisper engine's timing and the streamed steps' copy
 //              clock. No environment variable is read (owner rule).
 // Example: tenta_backend_nvidia::diagnostics::kernel_profile();
@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static KERNEL_PROFILE: AtomicBool = AtomicBool::new(false);
 static MEMORY_AUDIT: AtomicBool = AtomicBool::new(false);
 static LAUNCH_TRACE: AtomicBool = AtomicBool::new(false);
+static GRAPH_PROFILE: AtomicBool = AtomicBool::new(false);
 static ENCODER_TIMING: AtomicBool = AtomicBool::new(false);
 static SNAPSHOT_POOL_TRACE: AtomicBool = AtomicBool::new(false);
 static ENCODE_TRACE: AtomicBool = AtomicBool::new(false);
@@ -61,6 +62,23 @@ pub fn launch_trace() {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn launch_trace_on() -> bool {
     LAUNCH_TRACE.load(Ordering::Relaxed)
+}
+
+/// **Prints one line a tensor graph's run** on stderr: the dispatches the run replays, the host's time staging the
+/// inputs, preparing, queueing and reading the outputs, the wait for the seat's stream and the device time between two
+/// events on that stream around the run (`beyond_device_us` is the queueing and the wait less that device time). The run
+/// stays the replayed graph of production (unlike [`kernel_profile`]); a run that records its seat's graph first says
+/// `captured=true` and its times are the capture's too. Only a call of one request prints: several requests of one call
+/// run at once on their seats and are not timed. Beside [`kernel_profile`] nothing is replayed and the line names no
+/// device time. Diagnostic, never a gate figure: the two events cost time.
+pub fn graph_profile() {
+    GRAPH_PROFILE.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`graph_profile`] was asked.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn graph_profile_on() -> bool {
+    GRAPH_PROFILE.load(Ordering::Relaxed)
 }
 
 /// **Prints each encoder pass's stage times** on stderr.

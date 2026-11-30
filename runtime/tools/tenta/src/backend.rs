@@ -917,6 +917,7 @@ pub(crate) fn enable_diagnostics(list: &crate::diagnostics::Diagnostics) -> Resu
             Instrumented::Nvidia => match known.name {
                 "nvidia-kernel-profile" => tenta_backend_nvidia::diagnostics::kernel_profile(),
                 "nvidia-launch-trace" => tenta_backend_nvidia::diagnostics::launch_trace(),
+                "nvidia-graph-profile" => tenta_backend_nvidia::diagnostics::graph_profile(),
                 "nvidia-memory-audit" => tenta_backend_nvidia::diagnostics::memory_audit(),
                 "nvidia-encoder-timing" => tenta_backend_nvidia::diagnostics::encoder_timing(),
                 "nvidia-snapshot-pool-trace" => {
