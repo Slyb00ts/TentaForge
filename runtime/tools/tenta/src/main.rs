@@ -333,6 +333,15 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      `language` is read in: `na` by default (no named language: the voice reads the text as
                      it finds it), or one of en ko ja ar bg cs da de el es et fi fr hi hr hu id it lt lv nl pl
                      pt ro ru sk sl sv tr uk vi. A request's own `language` field says it for that request
+  --speech-windows <independent|sequential>
+                     (`serve` and `run --audio`, a Whisper model) how a recording longer than one 30 s
+                     window is transcribed. `independent`, the default: the recording is cut at quiet
+                     frames into pieces of 20 to 30 s and every piece is transcribed as a file of its
+                     own, so the pieces decode as rows of one step and the text is the same on every
+                     backend and at every load. `sequential`: one window after another, each prompted
+                     with the text before it and placed by the last timestamp (the definition before
+                     2026-11-30; a few percent of a long recording's words may differ between the two).
+                     A recording of at most 30 s answers the same bytes either way
   --speech-max-chars <n>, --speech-max-chunks <n>
                      the most characters (default 4096, at most 65536) and chunks (default 32, at most
                      256) one request to a Supertonic voice may carry; more is refused `413`
@@ -940,6 +949,8 @@ struct Arguments {
     voice: Option<String>,
     /// **The language a Supertonic voice reads a request in where the request names none** (`--voice-language <code>`), as written.
     voice_language: Option<String>,
+    /// **How a Whisper model transcribes a recording longer than one window** (`--speech-windows <independent|sequential>`), as written; `None` is `independent` (ADR-0060 amendment of 2026-11-30).
+    speech_windows: Option<String>,
     /// The grid a live seat's reuse is rounded down to, in tokens. `0` is the prefill chunk.
     prefix_grid: usize,
     /// Whether this run reuses a prefix at all. `false` is the reference an agreement run needs.
@@ -3922,6 +3933,24 @@ where
                     .clone(),
                 );
             }
+            "--speech-windows" => {
+                parser.speech_windows = Some(
+                    OriginalParserPartial::next_value(
+                        &mut parser.words,
+                        &mut parser.pending_value,
+                        &mut parser.pending_native_word,
+                        &mut parser.first_input_cause,
+                    )?
+                    .ok_or("--speech-windows needs independent or sequential")?
+                    .clone(),
+                );
+                if !matches!(
+                    parser.speech_windows.as_deref(),
+                    Some("independent" | "sequential")
+                ) {
+                    return Err("--speech-windows needs independent or sequential".to_owned());
+                }
+            }
             "--speech-max-chunks" => {
                 parser.speech_max_chunks = Some(
                     OriginalParserPartial::next_value(
@@ -5114,6 +5143,7 @@ where
         speech_max_chunks: std::mem::take(&mut parser.speech_max_chunks),
         voice: std::mem::take(&mut parser.voice),
         voice_language: std::mem::take(&mut parser.voice_language),
+        speech_windows: std::mem::take(&mut parser.speech_windows),
         prefix_grid: std::mem::take(&mut parser.prefix_grid),
         prefix_reuse: std::mem::take(&mut parser.prefix_reuse),
         prefix_cache: std::mem::take(&mut parser.prefix_cache),
@@ -18812,6 +18842,19 @@ fn execute(
     opening: &mut plugin_session::OriginalPluginHostOpening,
     sources: &plugin_session::OriginalCommandSources,
 ) -> io::Result<()> {
+    // **`--speech-windows` says how a Whisper model reads a long recording, and only a Whisper model has it**: a
+    // command that loads no Whisper model refuses it by name, whichever road its models take.
+    if arguments.speech_windows.is_some()
+        && !arguments
+            .models
+            .iter()
+            .any(|declared| whisper_road::is_whisper_model(&declared.path))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--speech-windows is a Whisper model's (`--model <name>=<ggml file>`); no other model reads a recording in windows",
+        ));
+    }
     // **A graph model takes its own road, before any text declaration is read** (TF-P02-080 S4d
     // E1, E6): it has no prompt, no framing and no window, and a CPU process holds graph models or
     // text and encoder models, never both.

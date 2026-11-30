@@ -33,7 +33,7 @@ ONNX Runtime:
 | DSpine, DFlash 2, MTP drafters | speculative decoding | ✅ | ✅ | ✅ | — |
 | Nemotron Embed, EmbeddingGemma 2, Jina v5 | embeddings | ✅ | ✅ | ✅ | ✅ |
 | Nemotron Rerank, Qwen3-Reranker, jina-reranker-v3 | reranking | ✅ | 🟡 | ✅ | ✅ |
-| Whisper (tiny to large-v3-turbo) | speech to text | ✅ | ✅ | ✅ | ✅ |
+| Whisper (tiny to large-v3-turbo) | speech to text; a long recording is cut at quiet frames into independent windows decoded side by side (`--speech-windows`) | ✅ | ✅ | ✅ | ✅ |
 | Piper | text to speech | ✅ | ✅ | ✅ | ✅ |
 | Supertonic-3 | text to speech, selectable voices | 🟡 | 🟡 | 🟡 | 🟡 |
 | YuNet, PaddleOCR (ONNX) | face detection, OCR | 🟡 | 🟡 | 🟡 | ✅ |

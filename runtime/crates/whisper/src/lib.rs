@@ -1,6 +1,6 @@
 // =============================================================================
 // File: lib.rs
-// Description: Whisper's host-side decision logic as pure functions: the token layout of each vocabulary size, the prompt a window starts with, the logit filters, language detection, the fallback and skip rules, and how a window's tokens become segments and a seek.
+// Description: Whisper's host-side decision logic as pure functions: the token layout of each vocabulary size, the prompt a window starts with, the logit filters, language detection, the fallback and skip rules, how a window's tokens become segments and a seek, and how a long recording is cut into independent pieces.
 // Example: let layout = tenta_whisper::TokenLayout::from_vocab_size(51_865)?;
 // =============================================================================
 #![forbid(unsafe_code)]
@@ -26,6 +26,7 @@
 pub mod decision;
 pub mod filters;
 pub mod format;
+pub mod pieces;
 pub mod prompt;
 pub mod segments;
 pub mod tokens;

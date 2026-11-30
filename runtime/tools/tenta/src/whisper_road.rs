@@ -98,12 +98,21 @@ pub(crate) fn execute_whisper(
             started.elapsed().as_millis()
         );
     }
+    let windows = match arguments.speech_windows.as_deref() {
+        None => tenta_serving::speech_model::Windows::default(),
+        Some(word) => tenta_serving::speech_model::Windows::parse(word).ok_or_else(|| {
+            refusal(format!(
+                "--speech-windows {word} is not independent or sequential"
+            ))
+        })?,
+    };
     println!(
-        "tenta whisper model={} path={} backend={} load_ms={} bins={bins} vocabulary={vocabulary}",
+        "tenta whisper model={} path={} backend={} load_ms={} bins={bins} vocabulary={vocabulary} windows={}",
         declared.name,
         declared.path.display(),
         arguments.backend.as_str(),
-        started.elapsed().as_millis()
+        started.elapsed().as_millis(),
+        windows.as_str()
     );
     drop(file);
     let (executor, _kept) =
@@ -116,6 +125,7 @@ pub(crate) fn execute_whisper(
         bins,
         vocabulary,
         seats as usize,
+        windows,
     )
     .map_err(refusal)?;
     if arguments.command == Command::Run {

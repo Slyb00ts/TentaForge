@@ -1187,7 +1187,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-tts` — 3
 - `tenta-vision-tower` — 1
 - `tenta-w4a8` — 7
-- `tenta-whisper` — 3
+- `tenta-whisper` — 2
 
 ## ADR-0028 trusted model transport separation
 
