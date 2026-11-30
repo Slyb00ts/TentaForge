@@ -4,9 +4,11 @@
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_softmax -- --nocapture
 // =============================================================================
 
-//! The serial kernel stays in `graph.metal` as the reference arithmetic (the maximum with `>`,
-//! `precise::exp(x - max)` stored, the sum of the stored values ascending from +0.0, each divided by
-//! it). The row kernel must reproduce every output bit, NaN and infinities included.
+//! The serial kernel is the reference arithmetic (the maximum with `>`, `precise::exp(x - max)`
+//! stored, the sum of the stored values ascending from +0.0, each divided by it). The row kernel must
+//! reproduce every output bit, NaN and infinities included. The engine runs either by the row count
+//! (`graph_engine::softmax_rows_take_a_thread`): these are the permanent tests that choice rests on,
+//! and their shapes lie on both sides of its limit.
 
 use crate::device::{MetalBinding, MetalDevice, MetalDispatch};
 use crate::device_tests::DEVICE;
@@ -117,7 +119,12 @@ fn the_row_softmax_equals_the_serial_kernel_bit_for_bit() {
         eprintln!("SKIPPED: no supported Metal device");
         return;
     };
-    let shapes: [(usize, usize); 14] = [
+    const LIMIT: usize = crate::graph_engine::SOFTMAX_THREAD_ROWS as usize;
+    let shapes: [(usize, usize); 18] = [
+        (LIMIT - 1, 8),
+        (LIMIT, 8),
+        (LIMIT + 257, 33),
+        (33_600, 16),
         (1, 1),
         (1, 2),
         (3, 31),

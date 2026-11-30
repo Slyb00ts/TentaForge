@@ -130,6 +130,22 @@ pub(crate) fn conv_strided_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
         && wo >= MATRIX_STRIDED_COLUMNS
 }
 
+/// The rows from which a Softmax gives a row one thread (`g_softmax_serial`) and not a SIMD group
+/// (`g_softmax`). Measured on the M5-class device, one dispatch: 4,096 rows of 64 are 1.54 times
+/// faster a thread a row (25.0 -> 16.2 us), 512 rows of 64 are 2.4 times slower (6.4 -> 15.5 us).
+/// The row's length did not move the limit over what was measured (4,096 rows of 256: 86.7 -> 57.5
+/// us; 512 rows of 256: 19.3 -> 56.0 us); no row longer than 256 was measured at 4,096 rows.
+pub(crate) const SOFTMAX_THREAD_ROWS: u64 = 4096;
+
+/// **Whether a Softmax gives each row one thread**: many rows fill the device with a thread each,
+/// and a SIMD group a row then only waits on its neighbours' lanes; few rows leave it idle, and a
+/// row's 32 lanes use it. Both kernels answer the same bits
+/// (`graph_softmax_tests::the_row_softmax_equals_the_serial_kernel_bit_for_bit`), so the row count
+/// may choose.
+pub(crate) const fn softmax_rows_take_a_thread(rows: u64) -> bool {
+    rows >= SOFTMAX_THREAD_ROWS
+}
+
 /// The dispatches of the last list the engine built for a request (after its chains were joined):
 /// the card controls' count.
 #[cfg(test)]
@@ -223,6 +239,7 @@ pub(crate) struct GraphEngine {
     convt: MetalPipeline,
     reduce_mean: MetalPipeline,
     softmax: MetalPipeline,
+    softmax_serial: MetalPipeline,
     pick_row: MetalPipeline,
     matmul: MetalPipeline,
     matmul_tile: MetalPipeline,
@@ -502,6 +519,7 @@ impl GraphEngine {
             convt: device.pipeline(&library, "g_convt")?,
             reduce_mean: device.pipeline(&library, "g_reduce_mean")?,
             softmax: device.pipeline(&library, "g_softmax")?,
+            softmax_serial: device.pipeline(&library, "g_softmax_serial")?,
             pick_row: device.pipeline(&library, "g_pick_row")?,
             matmul: device.pipeline(&library, "g_matmul")?,
             matmul_tile: device.pipeline(&library, "g_matmul_tile")?,
@@ -1205,6 +1223,7 @@ impl GraphEngine {
             &self.convt,
             &self.reduce_mean,
             &self.softmax,
+            &self.softmax_serial,
             &self.pick_row,
             &self.matmul,
             &self.matmul_tile,
@@ -1802,14 +1821,16 @@ impl GraphEngine {
                 words[4] = word(rows)?;
                 words[5] = word(extent)?;
                 words[6] = u32::from(matches!(op, GraphOp::ReduceSum));
+                let softmax = matches!(op, GraphOp::Softmax);
+                let a_thread_a_row = softmax_rows_take_a_thread(rows);
                 Ok(Step {
-                    pipeline: if matches!(op, GraphOp::Softmax) {
-                        &self.softmax
-                    } else {
-                        &self.reduce_mean
+                    pipeline: match (softmax, a_thread_a_row) {
+                        (true, true) => &self.softmax_serial,
+                        (true, false) => &self.softmax,
+                        (false, _) => &self.reduce_mean,
                     },
                     words,
-                    threads: if matches!(op, GraphOp::Softmax) {
+                    threads: if softmax && !a_thread_a_row {
                         (rows as usize) * 32
                     } else {
                         rows as usize

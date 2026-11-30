@@ -25,8 +25,9 @@ use tenta_execution_artifact::{
     onnx_graph_body_hash, onnx_graph_dtype_width,
 };
 use tenta_schedule::graph::{
-    ArenaPlan, CopyPlacement, Dim, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
-    PlacedCopy, PlacedStep, ValueLocation, place_copies, plan_stated_steps,
+    ArenaPlan, CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
+    PlacedCopy, PlacedStep, ValueLocation, concat_part_run, place_copies, plan_stated_steps,
+    slice_run,
 };
 
 /// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
@@ -535,18 +536,9 @@ pub(crate) fn tap_filter_bytes(filters: &[TapFilter]) -> usize {
         .sum()
 }
 
-/// A value's extents where every one is static.
-fn static_dims(program: &GraphProgram, value: u32) -> Option<Vec<u64>> {
-    let dims = program.dims.get(value as usize)?;
-    dims.iter()
-        .all(|dim| matches!(dim, Dim::Static(_)))
-        .then(|| program.max_dims(value))
-        .flatten()
-}
-
-/// **A Slice that is one run of its source's bytes**: `(the source, the run's first byte)`. Every
-/// step is one, the extents are static, and at most one axis is cut, with nothing but extents of
-/// one before it. The first index of an axis is the one the engine's Slice dispatch reads.
+/// **A Slice that is one run of its source's bytes**: `(the source, the run's first byte)`, as the
+/// shared planner says it (`tenta_schedule::graph::slice_run`). The selection is the node's four
+/// lists entry by entry, as shape inference reads them.
 fn slice_window(
     program: &GraphProgram,
     node: usize,
@@ -555,63 +547,30 @@ fn slice_window(
 ) -> Option<(u32, u64)> {
     let GraphOp::Slice {
         starts,
+        ends,
         axes,
         steps,
-        ..
     } = &program.nodes.get(node)?.op
     else {
         return None;
     };
     let [source] = reads else { return None };
-    let dims = static_dims(program, *source)?;
-    let out = static_dims(program, write)?;
-    if out.len() != dims.len() {
+    if [starts.len(), ends.len(), steps.len()] != [axes.len(); 3] {
         return None;
     }
-    let rank = i64::try_from(dims.len()).ok()?;
-    let mut first = vec![0_u64; dims.len()];
-    for (k, axis) in axes.iter().enumerate() {
-        let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis }).ok()?;
-        let extent = i64::try_from(*dims.get(axis)?).ok()?;
-        if *steps.get(k)? != 1 {
-            return None;
-        }
-        let start = *starts.get(k)?;
-        let start = if start < 0 { start + extent } else { start };
-        first[axis] = u64::try_from(start.clamp(0, extent)).ok()?;
-    }
-    let mut at = 0_u64;
-    let mut stride = 1_u64;
-    let mut cut = None;
-    for axis in (0..dims.len()).rev() {
-        if first[axis].checked_add(out[axis])? > dims[axis] || out[axis] == 0 {
-            return None;
-        }
-        if out[axis] != dims[axis] {
-            if cut.is_some() {
-                return None;
-            }
-            cut = Some(axis);
-        }
-        at = at.checked_add(first[axis].checked_mul(stride)?)?;
-        stride = stride.checked_mul(dims[axis])?;
-    }
-    if let Some(axis) = cut
-        && dims[..axis].iter().any(|extent| *extent != 1)
-    {
-        return None;
-    }
-    let count: u64 = dims.iter().product();
-    let width = program
-        .bytes_with(*source, &program.symbol_bounds)?
-        .checked_div(count)?;
-    Some((*source, at.checked_mul(width)?))
+    let selection: Vec<(i64, i64, i64, i64)> = axes
+        .iter()
+        .zip(starts)
+        .zip(ends)
+        .zip(steps)
+        .map(|(((axis, start), end), step)| (*axis, *start, *end, *step))
+        .collect();
+    slice_run(program, *source, write, &selection).map(|at| (*source, at))
 }
 
-/// **The part of a Concat that is one run of the result's bytes**: the byte it lands at. The
-/// extents are static and nothing but extents of one lies before the axis, so operand `part` lands
-/// whole after the operands before it.
-fn concat_part_run(
+/// **The part of a Concat that is one run of the result's bytes**: the byte it lands at, as the
+/// shared planner says it (`tenta_schedule::graph::concat_part_run`).
+fn concat_part_at(
     program: &GraphProgram,
     node: usize,
     reads: &[u32],
@@ -621,19 +580,7 @@ fn concat_part_run(
     let GraphOp::Concat { axis } = &program.nodes.get(node)?.op else {
         return None;
     };
-    let out = static_dims(program, write)?;
-    let rank = i64::try_from(out.len()).ok()?;
-    let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis }).ok()?;
-    if out.get(..axis)?.iter().any(|extent| *extent != 1) {
-        return None;
-    }
-    let mut at = 0_u64;
-    for earlier in reads.get(..part)? {
-        static_dims(program, *earlier)?;
-        at = at.checked_add(program.bytes_with(*earlier, &program.symbol_bounds)?)?;
-    }
-    static_dims(program, *reads.get(part)?)?;
-    Some(at)
+    concat_part_run(program, write, *axis, reads, part)
 }
 
 /// The most operations a convolution runs in its epilogue (`graph_engine::chain`'s own bound,
@@ -796,7 +743,7 @@ pub(crate) fn place_graph_copies(
                         placed.push(PlacedStep {
                             reads: vec![*operand],
                             write: Some(*write),
-                            copy: concat_part_run(program, *node, reads, *write, part).map_or(
+                            copy: concat_part_at(program, *node, reads, *write, part).map_or(
                                 PlacedCopy::None,
                                 |at| PlacedCopy::Part {
                                     operand: *operand,

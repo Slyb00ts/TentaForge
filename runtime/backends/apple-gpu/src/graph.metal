@@ -1431,8 +1431,8 @@ kernel void g_pick_row(GRAPH_ARGS) {
     }
 }
 
-// The thread-a-row softmax: the reference arithmetic `g_softmax` reproduces bit for bit. Only the tests
-// build it (graph_softmax_tests.rs); the engine does not. One thread a row. The maximum, e = exp(x - max) stored, the sum of the
+// The thread-a-row softmax: the reference arithmetic `g_softmax` reproduces bit for bit
+// (graph_softmax_tests.rs). The engine runs it where rows are many (`softmax_rows_take_a_thread`). One thread a row. The maximum, e = exp(x - max) stored, the sum of the
 // e ascending, then each e divided by it. w: 0/1 destination, 2/3 x, 4 rows, 5 extent.
 kernel void g_softmax_serial(GRAPH_ARGS) {
     if (id >= g.w[4]) {
