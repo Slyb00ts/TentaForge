@@ -132,12 +132,12 @@ impl AppleBackend {
         // Reshape, Squeeze, Unsqueeze and Identity give their operand's bytes under another shape: no dispatch.
         let mut fused = fuse_views(&program).map_err(MetalGraphError::Admission)?;
         // A Slice or a Concat operand that is one run of bytes is placed, not copied: before the plan is priced.
-        let elided = if placing_copies() {
-            crate::graph_host::place_graph_copies(&program, &mut fused)
+        let (elided, stated) = if placing_copies() {
+            crate::graph_host::place_graph_copies(&program, &mut fused, stating_epilogues())
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
-        note_placed(elided.len());
+        note_placed(elided.len(), stated, fused.arena.arena_bytes_per_seat);
         let manifest = ExecutionManifest::decode(&head.manifest)
             .map_err(|_| MetalGraphError::Invalid("manifest"))?;
         let ledger =
@@ -952,8 +952,25 @@ const fn placing_copies() -> bool {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-fn note_placed(dispatches: usize) {
+static LAST_STATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static LAST_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+fn note_placed(dispatches: usize, stated: usize, arena: u64) {
     LAST_PLACED.store(dispatches, std::sync::atomic::Ordering::Relaxed);
+    LAST_STATED.store(stated, std::sync::atomic::Ordering::Relaxed);
+    LAST_ARENA.store(arena, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(not(all(
@@ -962,7 +979,64 @@ fn note_placed(dispatches: usize) {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 )))]
-const fn note_placed(_dispatches: usize) {}
+const fn note_placed(_dispatches: usize, _stated: usize, _arena: u64) {}
+
+/// The convolutions the last begun load stated as read through their activation, and the plan's
+/// arena bytes a seat.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn last_load_stated() -> (usize, u64) {
+    (
+        LAST_STATED.load(std::sync::atomic::Ordering::Relaxed),
+        LAST_ARENA.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static STATING_EPILOGUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a load plans its list with each convolution's input read by the activation after it:
+/// always, but in the card control that loads a graph both ways.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+fn stating_epilogues() -> bool {
+    STATING_EPILOGUES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+)))]
+const fn stating_epilogues() -> bool {
+    true
+}
+
+/// The control's second switch: the loads that follow plan the fused list's steps one by one
+/// (`false`) or as the engine runs them (`true`, what every load outside the control does).
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn state_epilogues_at_loads(on: bool) {
+    STATING_EPILOGUES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The control's switch: the loads that follow keep every Slice and Concat part a copy dispatch
 /// (`false`) or place the contiguous ones (`true`, what every load outside the control does).

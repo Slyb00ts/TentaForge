@@ -130,6 +130,12 @@ pub(crate) fn conv_strided_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
         && wo >= MATRIX_STRIDED_COLUMNS
 }
 
+/// The dispatches of the last list the engine built for a request (after its chains were joined):
+/// the card controls' count.
+#[cfg(test)]
+pub(crate) static LAST_LIST_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The most cells a block of a cell's sum (a tap's eight input channels) at which a matrix-unit
 /// convolution splits each cell's sum over a threadgroup. Measured on the M5-class device, one
 /// convolution on the card: a 1x1 of 384 > 384 at 13x13 (264 cells of 48 blocks, 5.5 a block) is
@@ -888,6 +894,8 @@ impl GraphEngine {
                 labels.resize(steps.len(), String::new());
             }
             let (mut steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
+            #[cfg(test)]
+            LAST_LIST_DISPATCHES.store(steps.len(), std::sync::atomic::Ordering::Relaxed);
             kept.name_tap_weights(self, &mut steps)?;
             if !profile {
                 let mut list = Vec::with_capacity(steps.len());

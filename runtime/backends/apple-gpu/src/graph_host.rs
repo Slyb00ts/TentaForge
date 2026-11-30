@@ -25,8 +25,8 @@ use tenta_execution_artifact::{
     onnx_graph_body_hash, onnx_graph_dtype_width,
 };
 use tenta_schedule::graph::{
-    CopyPlacement, Dim, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, PlacedCopy,
-    PlacedStep, ValueLocation, place_copies,
+    ArenaPlan, CopyPlacement, Dim, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
+    PlacedCopy, PlacedStep, ValueLocation, place_copies, plan_stated_steps,
 };
 
 /// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
@@ -636,6 +636,105 @@ fn concat_part_run(
     Some(at)
 }
 
+/// The most operations a convolution runs in its epilogue (`graph_engine::chain`'s own bound,
+/// which is held equal to this one there).
+pub(crate) const EPILOGUE_STEPS: usize = 8;
+
+/// Whether a node is an elementwise operation a chain may take after a convolution.
+fn joins_an_epilogue(op: &GraphOp) -> bool {
+    matches!(
+        op,
+        GraphOp::Add
+            | GraphOp::Sub
+            | GraphOp::Mul
+            | GraphOp::Div
+            | GraphOp::Relu
+            | GraphOp::Sigmoid
+            | GraphOp::HardSigmoid { .. }
+            | GraphOp::Tanh
+            | GraphOp::Erf
+            | GraphOp::Exp
+            | GraphOp::Sqrt
+            | GraphOp::Reciprocal
+            | GraphOp::Softplus
+            | GraphOp::Pow
+            | GraphOp::Sin
+            | GraphOp::Cos
+    )
+}
+
+/// **States a convolution's input as read by the activation after it** (decision 7 of the
+/// placed-copies amendment): the engine runs the elementwise steps that follow a convolution as its
+/// epilogue, one dispatch that reads the convolution's input and writes the last step's result, so
+/// that result may not take the input's bytes, which the plan of the steps one by one gives it (the
+/// input is free once the convolution alone has run). The same holds for the other operand of an
+/// earlier step of the epilogue (a shortcut added before the activation), stated alike. `placed[plain[i]]` is step `i` of
+/// `fused.steps`. Only a convolution whose input is at most `largest` bytes is stated. Answers the
+/// input sizes of the convolutions stated, one each.
+fn state_epilogue_reads(
+    program: &GraphProgram,
+    fused: &FusedProgram,
+    plain: &[Option<usize>],
+    placed: &mut [PlacedStep],
+    largest: u64,
+) -> Vec<u64> {
+    let op_of = |step: &FusedStep| match step {
+        FusedStep::Node { node, .. } => program.nodes.get(*node).map(|node| &node.op),
+        FusedStep::PortCopy { .. } => None,
+    };
+    let mut stated = Vec::new();
+    for (index, step) in fused.steps.iter().enumerate() {
+        let FusedStep::Node { reads, write, .. } = step else {
+            continue;
+        };
+        if !matches!(op_of(step), Some(GraphOp::Conv { .. })) {
+            continue;
+        }
+        let Some(input) = reads.first().copied() else {
+            continue;
+        };
+        let Some(input_bytes) = program
+            .bytes_with(input, &program.symbol_bounds)
+            .filter(|bytes| *bytes <= largest)
+        else {
+            continue;
+        };
+        let mut joined = false;
+        // what the epilogue reads so far: the input, then each joined step's other operands
+        let mut epilogue_reads = vec![input];
+        let mut previous = *write;
+        for next in index + 1..=index + EPILOGUE_STEPS {
+            let Some(follower @ FusedStep::Node { reads, write, .. }) = fused.steps.get(next)
+            else {
+                break;
+            };
+            if !reads.contains(&previous) || !op_of(follower).is_some_and(joins_an_epilogue) {
+                break;
+            }
+            let Some(at) = plain.get(next).copied().flatten() else {
+                break;
+            };
+            let Some(stated_step) = placed.get_mut(at).filter(|s| s.copy == PlacedCopy::None)
+            else {
+                break;
+            };
+            let own: Vec<u32> = stated_step.reads.clone();
+            for value in &epilogue_reads {
+                if !stated_step.reads.contains(value) {
+                    stated_step.reads.push(*value);
+                    joined = true;
+                }
+            }
+            epilogue_reads.extend(own.into_iter().filter(|value| *value != previous));
+            previous = *write;
+        }
+        if joined {
+            stated.push(input_bytes);
+        }
+    }
+    stated
+}
+
 /// **Places the copies a run need not make** (`tenta_schedule::graph::place_copies`, the ADR-0045
 /// amendment of 2026-11-30): a Slice that is one run of its source's bytes is those bytes, and an
 /// operand of a Concat that lands as one run of the result is written there by the dispatch that
@@ -645,10 +744,16 @@ fn concat_part_run(
 ///
 /// The views are `fuse_views`'s: a Reshape, Squeeze, Unsqueeze or Identity of one operand that is
 /// no output port and that the fused list does not run.
+///
+/// With `state_epilogues` the list is planned as the engine runs it: a convolution's input is read
+/// by the activation after it ([`state_epilogue_reads`]), also where nothing is placed, for the
+/// convolutions of the smallest inputs as far as a seat's arena stays what it was. The second
+/// answer is how many convolutions were stated so.
 pub(crate) fn place_graph_copies(
     program: &GraphProgram,
     fused: &mut FusedProgram,
-) -> Vec<(usize, usize)> {
+    state_epilogues: bool,
+) -> (Vec<(usize, usize)>, usize) {
     let run: std::collections::BTreeSet<usize> = fused
         .steps
         .iter()
@@ -676,6 +781,8 @@ pub(crate) fn place_graph_copies(
     }
     let mut placed = Vec::new();
     let mut names = Vec::new();
+    // the place in `placed` of each step that is one dispatch (a Concat is a dispatch an operand)
+    let mut plain: Vec<Option<usize>> = vec![None; fused.steps.len()];
     for (index, step) in fused.steps.iter().enumerate() {
         match step {
             FusedStep::Node {
@@ -701,6 +808,7 @@ pub(crate) fn place_graph_copies(
                     }
                     continue;
                 }
+                plain[index] = Some(placed.len());
                 placed.push(PlacedStep {
                     reads: reads.clone(),
                     write: Some(*write),
@@ -721,14 +829,51 @@ pub(crate) fn place_graph_copies(
             }
         }
     }
-    let Ok(Some(CopyPlacement { elided, arena, .. })) =
-        place_copies(program, &fused.arena, &views, &placed)
-    else {
-        return Vec::new();
+    // The plan of a list: its copies placed where it has any, the list as stated otherwise.
+    let plan = |list: &[PlacedStep], stated: bool| -> Option<(Vec<usize>, ArenaPlan)> {
+        match place_copies(program, &fused.arena, &views, list) {
+            Ok(Some(CopyPlacement { elided, arena, .. })) => Some((elided, arena)),
+            Ok(None) if stated => plan_stated_steps(program, &fused.arena, &views, list)
+                .ok()
+                .flatten()
+                .map(|arena| (Vec::new(), arena)),
+            _ => None,
+        }
+    };
+    let unstated = plan(&placed, false);
+    let mut chosen = unstated.clone();
+    let mut stated = 0;
+    if state_epilogues {
+        // An input that lives through its convolution's activation may raise a seat's arena (an
+        // early layer's is the largest value of the graph). The convolutions are stated from the
+        // smallest input up, as far as the arena stays what it was: no seat pays for an epilogue.
+        let ceiling = unstated
+            .as_ref()
+            .map_or(fused.arena.arena_bytes_per_seat, |(_, arena)| {
+                arena.arena_bytes_per_seat
+            });
+        let mut sizes = state_epilogue_reads(program, fused, &plain, &mut placed.clone(), u64::MAX);
+        sizes.sort_unstable();
+        sizes.dedup();
+        while let Some(largest) = sizes.pop() {
+            let mut list = placed.clone();
+            let count = state_epilogue_reads(program, fused, &plain, &mut list, largest).len();
+            if let Some(planned) = plan(&list, true)
+                && planned.1.arena_bytes_per_seat <= ceiling
+            {
+                chosen = Some(planned);
+                stated = count;
+                break;
+            }
+        }
+    }
+    let Some((elided, arena)) = chosen else {
+        return (Vec::new(), 0);
     };
     fused.arena = arena;
-    elided
+    let elided = elided
         .into_iter()
         .filter_map(|at| names.get(at).copied())
-        .collect()
+        .collect();
+    (elided, stated)
 }

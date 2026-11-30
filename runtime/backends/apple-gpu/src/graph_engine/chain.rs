@@ -81,6 +81,8 @@ pub(super) const CHAIN_BASE: usize = 6;
 pub(super) const EPILOGUE_BASE: usize = 31;
 const CHAIN_OPS: usize = (WORDS - CHAIN_BASE - 1) / 4;
 const EPILOGUE_OPS: usize = (WORDS - EPILOGUE_BASE - 1) / 4;
+// The load states a convolution's input as read by as many steps after it as an epilogue holds.
+const _: () = assert!(EPILOGUE_OPS == crate::graph_host::EPILOGUE_STEPS);
 
 #[derive(Clone, Copy, Debug)]
 struct Operand {

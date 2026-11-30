@@ -750,6 +750,121 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
     });
 }
 
+/// **A list planned as the engine runs it answers the bytes of the list planned step by step**
+/// (decision 7 of the placed-copies amendment of 2026-11-30, `plan_stated_steps`). Each of the five
+/// detectors is loaded with its fused list planned one step at a time, then with each convolution's
+/// input stated as read by the activation after it, and answers two inputs each: every output byte
+/// is equal. The stated load runs fewer dispatches, its seat's arena is no larger, and its promise
+/// closes at its seal.
+///
+/// **Mutation.** `state_epilogue_reads` states the convolution's result instead of its input: no
+/// detector runs fewer dispatches.
+#[test]
+#[ignore = "runs the five detectors on the Metal device through the plugin words"]
+fn the_stated_plan_answers_the_stepwise_plans_bytes() {
+    struct Stating;
+    impl Drop for Stating {
+        fn drop(&mut self) {
+            crate::executor::graph_words::state_epilogues_at_loads(true);
+        }
+    }
+    let mut graphs = Vec::new();
+    for (name, relative, dims) in [
+        (
+            "yunet",
+            "yunet/face_detection_yunet_2023mar.onnx",
+            [1_u64, 3, 640, 640],
+        ),
+        ("scrfd", "scrfd/det_500m.onnx", [1, 3, 640, 640]),
+        ("yolox-tiny", "yolox/yolox_tiny.onnx", [1, 3, 416, 416]),
+        (
+            "yolov8n-pose",
+            "yolov8n-pose/onnx/model.onnx",
+            [1, 3, 640, 640],
+        ),
+        ("yolo11n-face", "yolo11n-face/model.onnx", [1, 3, 640, 640]),
+    ] {
+        match std::fs::read(tenta_test_models::cached(relative)) {
+            Ok(bytes) => graphs.push((name, bytes, dims)),
+            Err(_) => eprintln!("SKIPPED in part: {name} is not cached"),
+        }
+    }
+    with_session(|session, source, _charges| {
+        let _restore = Stating;
+        for (name, document, dims) in &graphs {
+            let inputs: Vec<HostTensor> = [9200_u64, 9213]
+                .iter()
+                .map(|seed| HostTensor {
+                    dtype: tenta_reference::onnx::DTYPE_F32,
+                    bytes: pixels(*seed, dims.iter().product::<u64>() as usize),
+                    dims: dims.to_vec(),
+                })
+                .collect();
+            let mut answers = Vec::new();
+            let mut plans = [(0_usize, 0_u64); 2];
+            let mut dispatches = [0_usize; 2];
+            for (k, stating) in [false, true].into_iter().enumerate() {
+                crate::executor::graph_words::state_epilogues_at_loads(stating);
+                let graph = session
+                    .load_onnx(source, document, Vec::new(), 1, 1)
+                    .unwrap_or_else(|f| panic!("{name}: {:?}", f.cause));
+                plans[k] = crate::executor::graph_words::last_load_stated();
+                assert_eq!(
+                    crate::executor::graph_words::seal_promise_left(),
+                    0,
+                    "{name}: the load's promise closes at its seal (stating {stating})"
+                );
+                let bytes: Vec<Vec<Vec<u8>>> = inputs
+                    .iter()
+                    .map(|input| {
+                        session
+                            .run_many_on(source, &graph, 0, &[(&[input.view(0)], None)])
+                            .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                            .remove(0)
+                            .outputs
+                            .into_iter()
+                            .map(|o| o.bytes)
+                            .collect()
+                    })
+                    .collect();
+                dispatches[k] = crate::graph_engine::LAST_LIST_DISPATCHES
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                session
+                    .release(source, graph)
+                    .map_err(|(_, r)| r)
+                    .expect("released");
+                answers.push(bytes);
+            }
+            assert!(
+                dispatches[1] < dispatches[0],
+                "{name}: the stated plan runs no fewer dispatches ({} against {})",
+                dispatches[1],
+                dispatches[0]
+            );
+            assert_eq!(plans[0].0, 0, "{name}: the stepwise plan states nothing");
+            assert!(plans[1].0 > 0, "{name}: no convolution was stated");
+            assert!(
+                plans[1].1 <= plans[0].1,
+                "{name}: the stated plan's arena grew ({} > {})",
+                plans[1].1,
+                plans[0].1
+            );
+            assert!(
+                answers[0][0] != answers[0][1],
+                "{name}: the two inputs answer differently"
+            );
+            assert!(
+                answers[0] == answers[1],
+                "{name}: the stated plan's bytes differ from the stepwise plan's"
+            );
+            eprintln!(
+                "{name}: {} convolutions stated, {} -> {} dispatches, arena {} -> {} bytes a seat, bytes equal",
+                plans[1].0, dispatches[0], dispatches[1], plans[0].1, plans[1].1
+            );
+        }
+    });
+}
+
 fn splitmix(seed: u64, count: usize) -> Vec<u64> {
     let mut state = seed;
     (0..count)
