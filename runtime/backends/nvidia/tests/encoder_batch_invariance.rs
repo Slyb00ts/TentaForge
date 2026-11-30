@@ -8,8 +8,9 @@
 //          --test encoder_batch_invariance -- --ignored --nocapture --test-threads=1
 //              Every Q8_0 model is run in both activation formats (half precision and Q8 blocks).
 // Environment: TENTA_ENCODER_CAUSAL (a qwen3-family encoder GGUF, K-quant: half precision only),
-//              TENTA_ENCODER_CAUSAL_Q8 (a qwen3-family Q8_0 one), TENTA_ENCODER_BIDIRECTIONAL (a llama-family Q8_0 one);
-//              a missing file fails its test.
+//              TENTA_ENCODER_CAUSAL_Q8 (a qwen3-family Q8_0 one), TENTA_ENCODER_CAUSAL_4B_Q8 (Qwen3-Reranker 4B Q8_0),
+//              TENTA_ENCODER_BIDIRECTIONAL (a llama-family Q8_0 one); a missing file fails its test, but the 4B's
+//              default, which is skipped by name where the machine does not hold it.
 // =============================================================================
 #![cfg(target_os = "linux")]
 
@@ -27,6 +28,10 @@ fn causal_file() -> &'static str {
 }
 fn causal_q8_file() -> &'static str {
     tenta_test_models::cached("qwen3-reranker-0.6b-q8/qwen3-reranker-0.6b-q8.gguf")
+}
+/// Qwen3-Reranker 4B as its Q8_0 file: 36 layers, hidden 2560, the stage's larger reranker.
+fn causal_4b_q8_file() -> &'static str {
+    tenta_test_models::path("hf-embed/converted/Qwen3-Reranker-4B-Q8_0.gguf")
 }
 fn bidirectional_file() -> &'static str {
     tenta_test_models::cached("nemotron-embed-1b-q8/nemotron-embed-1b-q8.gguf")
@@ -294,6 +299,41 @@ fn causal_q8_encoder_inputs_do_not_depend_on_their_call() {
             vocabulary,
             logits,
             &format!("causal Q8_0 encoder, {activation:?}"),
+        );
+    }
+}
+
+/// **Qwen3-Reranker 4B: an input's states and selected logits are the same bits alone and in any call**, in both
+/// activation formats, as the 0.6B's are ([`check`]: calls of 2 to 16 inputs in any order, lengths around the tiled
+/// attention's 2048 rows, one input repeated, and 32 short inputs in one call). Skipped by name where the machine does
+/// not hold the file.
+///
+/// **Mutation.** Answer a call's states in another order than its inputs (`NvidiaEncoderEngine::last_hidden_many`):
+/// the last state of an input in a call of two is another input's.
+#[test]
+#[ignore = "opens card 0 and reads the Qwen3-Reranker 4B Q8_0 file"]
+fn the_4b_causal_q8_encoder_inputs_do_not_depend_on_their_call() {
+    // skipped only where no file is written and the machine does not hold the default: a written file that is missing
+    // fails at its open, as every other
+    if std::env::var_os("TENTA_ENCODER_CAUSAL_4B_Q8").is_none()
+        && !std::path::Path::new(causal_4b_q8_file()).exists()
+    {
+        eprintln!("skipped: {} is absent", causal_4b_q8_file());
+        return;
+    }
+    for activation in [Activation::Half, Activation::Q8Blocks] {
+        let (mut engine, vocabulary, logits) = engine(
+            "TENTA_ENCODER_CAUSAL_4B_Q8",
+            causal_4b_q8_file(),
+            "qwen3",
+            activation,
+        );
+        assert!(logits, "the reranker's head is its tied embedding");
+        check(
+            &mut engine,
+            vocabulary,
+            logits,
+            &format!("Qwen3-Reranker 4B Q8_0, {activation:?}"),
         );
     }
 }
