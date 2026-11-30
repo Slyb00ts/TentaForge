@@ -844,6 +844,18 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::graph_conv::direct_tile(),
             "graph_conv_direct_tile_gfx1201_v1.s",
         ),
+        "graph-conv-direct-tile-narrow" => (
+            kernels::graph_conv::direct_tile_narrow(),
+            "graph_conv_direct_tile_narrow_gfx1201_v1.s",
+        ),
+        "graph-conv-direct-tile-strided" => (
+            kernels::graph_conv::direct_tile_strided(),
+            "graph_conv_direct_tile_strided_gfx1201_v1.s",
+        ),
+        "graph-conv-direct-tile-strided-narrow" => (
+            kernels::graph_conv::direct_tile_strided_narrow(),
+            "graph_conv_direct_tile_strided_narrow_gfx1201_v1.s",
+        ),
         "graph-conv-patches" => (
             kernels::graph_conv::patches(),
             "graph_conv_patches_gfx1201_v1.s",
@@ -1339,6 +1351,18 @@ const EVERY: &[(&str, &str)] = &[
     ("graph-row-pick", "graph_row_pick"),
     ("graph-conv-patches", "graph_conv_patches"),
     ("graph-conv-direct-tile", "graph_conv_direct_tile"),
+    (
+        "graph-conv-direct-tile-narrow",
+        "graph_conv_direct_tile_narrow",
+    ),
+    (
+        "graph-conv-direct-tile-strided",
+        "graph_conv_direct_tile_strided",
+    ),
+    (
+        "graph-conv-direct-tile-strided-narrow",
+        "graph_conv_direct_tile_strided_narrow",
+    ),
     // **The Whisper engine's programs** (TF-P02-129); the backend lists them apart from `Program`,
     // in `emitter::whisper_program::WhisperKernel`.
     ("whisper-gemm-w4x4", "whisper_gemm_w4x4"),
@@ -3535,6 +3559,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::graph_conv::DIRECT_TILE_CHANNELS),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_DIRECT_TILE_CHANNELS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::DIRECT_TILE_NARROW_CHANNELS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_DIRECT_TILE_NARROW_CHANNELS",
         },
         HostConstant {
             generated: u64::from(kernels::graph_conv::DIRECT_TILE_PIXELS),

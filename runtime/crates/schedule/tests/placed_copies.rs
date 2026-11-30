@@ -606,6 +606,67 @@ fn a_stated_list_is_planned_as_stated() {
     );
 }
 
+/// **A list is never planned past the places it was handed**: a small value `a`, two values twice
+/// as large (`b = f(a)`, `c = g(b)`) and a Slice of `c`'s first half. The plan before holds `a` in
+/// the arena's second slot (a dispatch grouped away before it left the first free), `b` behind it and
+/// `c` at the start. Planned from nothing by first fit, `a` takes the first slot, `b` lands one slot
+/// in and `c` finds no run of its size below them: the arena grows by a slot (the Apple GPU's
+/// recognition graph grew so under `place_copies`). With each value first tried at the place the
+/// plan before gave it, the list is planned within that plan, by `place_copies` and by
+/// `plan_stated_steps`.
+///
+/// **Mutation.** Answer the first-fit plan alone in `plan_owned_either`: both arenas are 320 bytes.
+#[test]
+fn a_list_is_never_planned_past_the_places_it_was_handed() {
+    const ROW: &[u64] = &[1, 16];
+    const WIDE: &[u64] = &[1, 32];
+    // 0 input, 1 a, 2 b = f(a), 3 c = g(b), 4 c's first half, 5 the port
+    let (program, loose) = program_of(&[ROW, ROW, WIDE, WIDE, ROW, ROW]);
+    let before = ArenaPlan {
+        arena_bytes_per_seat: 256,
+        locations: vec![
+            ValueLocation::Input(0),
+            ValueLocation::Arena(64),
+            ValueLocation::Arena(128),
+            ValueLocation::Arena(0),
+            ValueLocation::Arena(128),
+            ValueLocation::Output(0),
+        ],
+        ..loose
+    };
+    let none = BTreeMap::new();
+    let steps = vec![
+        compute(&[0], 1),
+        compute(&[1], 2),
+        compute(&[2], 3),
+        window(3, 0, 4),
+        compute(&[4], 5),
+    ];
+    let placement = place_copies(&program, &before, &none, &steps)
+        .expect("planned")
+        .expect("a copy goes");
+    assert_eq!(placement.elided, [3]);
+    assert_eq!(placement.arena.arena_bytes_per_seat, 256);
+    assert_eq!(
+        [1, 2, 3].map(|value| arena(&placement, value)),
+        [64, 128, 0]
+    );
+    check_lifetimes(&program, &steps, &placement);
+    check_tags(&program, &none, &steps, &placement);
+
+    let stated = vec![
+        compute(&[0], 1),
+        compute(&[1], 2),
+        compute(&[2], 3),
+        compute(&[3], 4),
+        compute(&[4], 5),
+    ];
+    let plan = plan_stated_steps(&program, &before, &none, &stated)
+        .expect("planned")
+        .expect("a plan");
+    assert_eq!(plan.arena_bytes_per_seat, 256);
+}
+
 /// **Which copies are one run of bytes** (`slice_run`, `concat_part_run`): a Slice of step one that
 /// cuts one axis behind axes of extent one, with the specification's wraps and clamps and through
 /// two cuts of one axis; a Concat operand behind axes of extent one. Everything else is `None`.

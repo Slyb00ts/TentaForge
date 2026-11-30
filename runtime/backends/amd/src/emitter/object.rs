@@ -192,10 +192,12 @@ use super::{
 };
 use super::{
     graph_batchnorm_program, graph_chain_program, graph_conv_depthwise_program,
-    graph_conv_direct_tile_program, graph_conv_patches_program, graph_conv_pointwise_tile_program,
-    graph_conv_transpose_program, graph_embedding_program, graph_global_average_pool_program,
-    graph_layernorm_program, graph_matmul_program, graph_row_pick_program, graph_softmax_program,
-    graph_transcend_program, graph_transpose_tile_program, graph_where_program,
+    graph_conv_direct_tile_narrow_program, graph_conv_direct_tile_program,
+    graph_conv_direct_tile_strided_narrow_program, graph_conv_direct_tile_strided_program,
+    graph_conv_patches_program, graph_conv_pointwise_tile_program, graph_conv_transpose_program,
+    graph_embedding_program, graph_global_average_pool_program, graph_layernorm_program,
+    graph_matmul_program, graph_row_pick_program, graph_softmax_program, graph_transcend_program,
+    graph_transpose_tile_program, graph_where_program,
 };
 use super::{
     vits_attention_program, vits_conv_program, vits_conv_transpose_program,
@@ -1206,6 +1208,24 @@ pub(super) fn build_graph_conv_patches(emitter: Emitter) -> Result<NativeModule,
 
 pub(super) fn build_graph_conv_direct_tile(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, graph_conv_direct_tile_spec())
+}
+
+pub(super) fn build_graph_conv_direct_tile_narrow(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, graph_conv_direct_tile_narrow_spec())
+}
+
+pub(super) fn build_graph_conv_direct_tile_strided(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, graph_conv_direct_tile_strided_spec())
+}
+
+pub(super) fn build_graph_conv_direct_tile_strided_narrow(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, graph_conv_direct_tile_strided_narrow_spec())
 }
 
 pub(super) fn build_graph_conv_pointwise_tile(
@@ -4309,15 +4329,52 @@ fn graph_conv_patches_spec() -> ModuleSpec {
     }
 }
 
-/// The tiled direct Conv (TF-P02-080): VGPRs up to `v99` (32 accumulators from `v64`, four products
-/// above), thirteen granules of eight.
+/// The tiled direct Conv (TF-P02-080): VGPRs up to `v254` (the accumulators in register bank 3 and
+/// the two sets of products in bank 2), thirty-two granules of eight.
 fn graph_conv_direct_tile_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_000c,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: graph_conv_direct_tile_program().to_vec(),
         ..graph_spec(
             GraphKernel::ConvDirectTile,
             "gfx1201-graph-conv-direct-tile-v1",
+        )
+    }
+}
+
+/// The narrow tiled direct Conv: VGPRs up to `v143` (the stored quad), eighteen granules of eight.
+fn graph_conv_direct_tile_narrow_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0011,
+        program: graph_conv_direct_tile_narrow_program().to_vec(),
+        ..graph_spec(
+            GraphKernel::ConvDirectTileNarrow,
+            "gfx1201-graph-conv-direct-tile-narrow-v1",
+        )
+    }
+}
+
+/// The tiled direct Conv of stride two: VGPRs up to `v254`, thirty-two granules of eight.
+fn graph_conv_direct_tile_strided_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: graph_conv_direct_tile_strided_program().to_vec(),
+        ..graph_spec(
+            GraphKernel::ConvDirectTileStrided,
+            "gfx1201-graph-conv-direct-tile-strided-v1",
+        )
+    }
+}
+
+/// The narrow tiled direct Conv of stride two: VGPRs up to `v185` (the last window value),
+/// twenty-four granules of eight.
+fn graph_conv_direct_tile_strided_narrow_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0017,
+        program: graph_conv_direct_tile_strided_narrow_program().to_vec(),
+        ..graph_spec(
+            GraphKernel::ConvDirectTileStridedNarrow,
+            "gfx1201-graph-conv-direct-tile-strided-narrow-v1",
         )
     }
 }
@@ -5976,6 +6033,11 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-graph-conv-pointwise-tile-v1" => Ok(graph_conv_pointwise_tile_spec()),
         "gfx1201-graph-conv-patches-v1" => Ok(graph_conv_patches_spec()),
         "gfx1201-graph-conv-direct-tile-v1" => Ok(graph_conv_direct_tile_spec()),
+        "gfx1201-graph-conv-direct-tile-narrow-v1" => Ok(graph_conv_direct_tile_narrow_spec()),
+        "gfx1201-graph-conv-direct-tile-strided-v1" => Ok(graph_conv_direct_tile_strided_spec()),
+        "gfx1201-graph-conv-direct-tile-strided-narrow-v1" => {
+            Ok(graph_conv_direct_tile_strided_narrow_spec())
+        }
         "gfx1201-whisper-gemm-w4x4-v1" => Ok(whisper_gemm_w4x4_spec()),
         "gfx1201-whisper-gemm-w4x1-v1" => Ok(whisper_gemm_w4x1_spec()),
         "gfx1201-whisper-layer-norm-v1" => Ok(whisper_layer_norm_spec()),

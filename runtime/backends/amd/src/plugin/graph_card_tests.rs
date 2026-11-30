@@ -2204,7 +2204,10 @@ fn diagnostic_onnx_graph_dispatch_profile_on_the_card() {
 /// TF-P02-080): YOLOX-tiny (31 Convs lowered), the PP-OCR detector at its served 960 canvas (three) and
 /// YuNet (none: its one direct Conv has 27 patch rows) are each loaded twice through
 /// `GraphSession::load_onnx`, once with every Conv on the direct program and once lowered to the patch
-/// matrix and the tiled product, and run on the same three inputs; every output is equal byte for byte.
+/// matrix and the product over it, and run on the same three inputs; every output is equal byte for byte.
+/// The tiled direct walks, which a served plan gives these 3x3 Convs ahead of the lowering, are held off
+/// in both passes ([`graph::DirectWalks`]), so the lowering is held on real graphs although none of them
+/// is served with it.
 /// Each pass's plan is held to its lowered Conv count (none direct; 31, 3 and 0 lowered), so neither
 /// pass can run the other's plan unnoticed.
 /// Prints each load's run time (median of 50 after 10 warm-up runs). Files under `<test models>/onnx`;
@@ -2268,6 +2271,8 @@ fn the_lowered_detectors_answer_the_direct_plans_bytes() {
             .collect();
         let mut answers: Vec<Vec<Vec<HostTensor>>> = Vec::new();
         for direct in [true, false] {
+            // the tiled direct walks take these Convs ahead of the lowering: held off in both passes
+            let _walks = graph::DirectWalks::for_a_test(&lock);
             let switch = direct.then(|| graph::DirectConvs::for_a_test(&lock));
             let source = loan.current().expect("the operation");
             let mut session = hosted.session(Arc::new(GraphCharges::new(UNREACHED_LIMIT)));
@@ -2595,24 +2600,61 @@ fn the_merged_copies_answer_the_separate_copies_bytes() {
     );
 }
 
-/// **The tiled direct walk answers the direct program's bytes on the real detectors** (TF-P02-080): the
-/// written graph of `graph_tests::written_3x3_convs_run_as_their_patch_matrix_and_the_tiled_product`'s
-/// shape (its 54-row 3x3 Conv of eight output channels runs the tiled walk) and YOLOX-tiny (none: every
-/// 3x3 Conv is lowered), the PP-OCR detector at 960 (its two `96 → 24` Convs at `240²`) and YuNet (none:
-/// its stem has three input channels and 16 outputs but stride two), each loaded with every such Conv on
-/// the direct program and on the tiled walk ([`both_plans_answer_the_same_bytes`], the dispatch counts
-/// equal: only the program changes).
+/// **The tiled direct walks answer the bytes of the programs before them** (TF-P02-080, TF-P02-104):
+/// the written graph of [`super::graph_tests::direct_tile_graph`] (walks of both strides, two with a SiLU
+/// epilogue; without the walks two Convs run the direct program and two are lowered) and the real
+/// detectors (YOLOX-tiny, the PP-OCR detector at 960, YuNet, YOLO pose and YOLO face), each loaded with
+/// every group-one 3x3 Conv on its patch matrix and the product or on the direct program
+/// ([`graph::DirectWalks`]) and on its tiled direct walk ([`plans_answer_the_same_bytes`]; a lowered Conv
+/// is one dispatch more, which is each model's figure, and
+/// `graph_tests::written_3x3_convs_run_the_tiled_direct_walk` holds that the switch changes the
+/// programs).
+///
+/// **Mutation.** A walk multiplies a tap by its neighbour's weight (`+ j` to `+ (j ^ 1)` in the
+/// generator's product): every model's outputs differ.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_direct_tile_answers_the_direct_programs_bytes() {
-    both_plans_answer_the_same_bytes(
+    let real: [RealModel; 5] = [
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+            [1, 3, 416, 416],
+            31,
+        ),
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            PPOCR_DET_960,
+            [1, 3, 960, 960],
+            3,
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov8n-pose/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            44,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            34,
+        ),
+    ];
+    plans_answer_the_same_bytes(
         "direct-tile",
         (
             super::graph_tests::direct_tile_graph(),
             &[&[1, 6, 24, 24]],
-            0,
+            2,
         ),
-        [0, 0, 0],
+        &real,
         &|lock| Box::new(graph::DirectWalks::for_a_test(lock)),
     );
 }
@@ -2759,7 +2801,7 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
 }
 
 /// **The wave product answers the bytes of the programs before it** (TF-P02-104): the written graph of
-/// [`super::graph_tests::silu_graph`] (pointwise Convs of 8 and 64 channels and a lowered 3x3 Conv, each
+/// [`super::graph_tests::silu_graph`] (pointwise Convs of 8 and 64 channels and a lowered 5x5 Conv, each
 /// with its SiLU epilogue; planted specials) and the real detectors (YOLOX-tiny, the PP-OCR detector at
 /// 960, YuNet, YOLO pose and YOLO face), each loaded with every pointwise Conv and every product over a
 /// patch matrix on the tiled product or the direct program ([`graph::TiledProducts`]) and on the

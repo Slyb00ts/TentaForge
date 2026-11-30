@@ -1,6 +1,6 @@
 // =============================================================================
 // File: graph_conv_direct_tile_gfx1201_v1.s
-// Description: Project-owned gfx1201 tensor-graph Conv-11, group one, 3x3, stride one, dilation one, NCHW f32: a wave is eight output channels by 128 output pixels, four pixels of a row and all eight channels a lane, the weights of an input channel in scalars, the window of three rows by six columns loaded once an input channel with the padding read as +0, input channels, kernel rows and kernel columns ascending with one rounded product and one rounded sum a term, then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept.
+// Description: Project-owned gfx1201 tensor-graph Conv-11, group one, 3x3, stride 1, dilation one, NCHW f32: a wave is 8 output channels by 128 output pixels, four pixels of a row and all the channels a lane; a chunk is a kernel row of an input channel, its three taps' weights in scalars and its window columns read from the tensor two chunks ahead with the padding read as +0; input channels, kernel rows and kernel columns ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj graph_conv_direct_tile_gfx1201_v1.s
 // =============================================================================
 
@@ -21,2345 +21,2760 @@
         s_lshr_b32 s40, s40, s33
         s_mul_i32 s41, s40, s31
         s_sub_u32 s41, s38, s41
-        // s30 = the tile's first output channel, s31 = the batch
-        s_mul_i32 s30, s41, 8
-        s_mov_b32 s31, s40
+        // the tile's first output channel, the batch, the last real output channel
+        s_mul_i32 s98, s41, 8
+        s_mov_b32 s99, s40
+        s_sub_u32 s100, s17, 1
         // the quad this lane writes: q = block * 32 + lane, valid below Ho * quads a row
         s_add_u32 s43, s25, 3
         s_lshr_b32 s43, s43, 2
         s_mul_i32 s42, s24, s43
         s_mul_i32 s44, s39, 32
-        v_add_nc_u32 v37, s44, v0
-        v_cmp_gt_u32 vcc_lo, s42, v37
-        s_and_saveexec_b32 s44, vcc_lo
+        v_add_nc_u32 v4, s44, v0
+        v_cmp_gt_u32 vcc_lo, s42, v4
+        s_and_saveexec_b32 s93, vcc_lo
         s_cbranch_execz .Ldone
-        // oh = q / quads, ow = (q - oh * quads) * 4; p0 = oh * Wo + ow; the window's first row and column, signed
-        v_lshlrev_b32 v38, 1, v37
-        v_mul_hi_u32 v38, v38, s26
-        v_lshrrev_b32 v38, s27, v38
-        v_mul_lo_u32 v39, v38, s43
-        v_sub_nc_u32 v39, v37, v39
-        v_lshlrev_b32 v39, 2, v39
-        v_mul_lo_u32 v37, v38, s25
-        v_add_nc_u32 v37, v37, v39
-        // v63 = how many pixels of the quad lie inside the row: Wo - ow
-        v_sub_nc_u32 v63, s25, v39
-        v_subrev_nc_u32 v38, s22, v38
-        v_subrev_nc_u32 v39, s23, v39
+        // oh = q / quads, ow = (q - oh * quads) * 4; the first pixel oh * Wo + ow; the window's first row and column, signed
+        v_lshlrev_b32 v5, 1, v4
+        v_mul_hi_u32 v5, v5, s26
+        v_lshrrev_b32 v5, s27, v5
+        v_mul_lo_u32 v8, v5, s43
+        v_sub_nc_u32 v8, v4, v8
+        v_lshlrev_b32 v8, 2, v8
+        v_mul_lo_u32 v4, v5, s25
+        v_add_nc_u32 v4, v4, v8
+        // the store's byte offset in an output plane, and how many pixels of the quad lie inside the row: Wo - ow
+        v_lshlrev_b32 v21, 2, v4
+        v_sub_nc_u32 v20, s25, v8
+        v_subrev_nc_u32 v5, s22, v5
+        v_subrev_nc_u32 v8, s23, v8
         s_sub_u32 s45, s13, 1
         s_sub_u32 s46, s14, 1
         // each window position: its clamped offset in the plane, in bytes, and its mask (+0 outside)
-        v_add_nc_u32 v58, 0, v38
-        v_med3_i32 v60, 0, s45, v58
-        v_cmp_gt_u32 s47, s13, v58
-        v_add_nc_u32 v59, 0, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_add_nc_u32 v9, 0, v5
+        v_med3_i32 v13, 0, s45, v9
+        v_cmp_gt_u32 s47, s13, v9
+        v_add_nc_u32 v12, 0, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v19, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v1, 2, v62
-        v_add_nc_u32 v59, 1, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v61, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v25, 2, v17
+        v_add_nc_u32 v12, 1, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v20, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v2, 2, v62
-        v_add_nc_u32 v59, 2, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v64, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v28, 2, v17
+        v_add_nc_u32 v12, 2, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v21, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v3, 2, v62
-        v_add_nc_u32 v59, 3, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v65, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v29, 2, v17
+        v_add_nc_u32 v12, 3, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v22, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v4, 2, v62
-        v_add_nc_u32 v59, 4, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v68, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v32, 2, v17
+        v_add_nc_u32 v12, 4, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v23, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v5, 2, v62
-        v_add_nc_u32 v59, 5, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v69, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v33, 2, v17
+        v_add_nc_u32 v12, 5, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v24, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v6, 2, v62
-        v_add_nc_u32 v58, 1, v38
-        v_med3_i32 v60, 0, s45, v58
-        v_cmp_gt_u32 s47, s13, v58
-        v_add_nc_u32 v59, 0, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v72, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v36, 2, v17
+        v_add_nc_u32 v9, 1, v5
+        v_med3_i32 v13, 0, s45, v9
+        v_cmp_gt_u32 s47, s13, v9
+        v_add_nc_u32 v12, 0, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v25, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v7, 2, v62
-        v_add_nc_u32 v59, 1, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v73, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v37, 2, v17
+        v_add_nc_u32 v12, 1, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v26, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v8, 2, v62
-        v_add_nc_u32 v59, 2, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v76, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v40, 2, v17
+        v_add_nc_u32 v12, 2, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v27, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v9, 2, v62
-        v_add_nc_u32 v59, 3, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v77, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v41, 2, v17
+        v_add_nc_u32 v12, 3, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v28, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v10, 2, v62
-        v_add_nc_u32 v59, 4, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v80, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v44, 2, v17
+        v_add_nc_u32 v12, 4, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v29, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v11, 2, v62
-        v_add_nc_u32 v59, 5, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v81, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v45, 2, v17
+        v_add_nc_u32 v12, 5, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v30, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v12, 2, v62
-        v_add_nc_u32 v58, 2, v38
-        v_med3_i32 v60, 0, s45, v58
-        v_cmp_gt_u32 s47, s13, v58
-        v_add_nc_u32 v59, 0, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v84, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v48, 2, v17
+        v_add_nc_u32 v9, 2, v5
+        v_med3_i32 v13, 0, s45, v9
+        v_cmp_gt_u32 s47, s13, v9
+        v_add_nc_u32 v12, 0, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v31, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v13, 2, v62
-        v_add_nc_u32 v59, 1, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v85, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v49, 2, v17
+        v_add_nc_u32 v12, 1, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v32, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v14, 2, v62
-        v_add_nc_u32 v59, 2, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v88, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v52, 2, v17
+        v_add_nc_u32 v12, 2, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v33, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v15, 2, v62
-        v_add_nc_u32 v59, 3, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v89, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v53, 2, v17
+        v_add_nc_u32 v12, 3, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v34, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v16, 2, v62
-        v_add_nc_u32 v59, 4, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v92, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v56, 2, v17
+        v_add_nc_u32 v12, 4, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v35, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v17, 2, v62
-        v_add_nc_u32 v59, 5, v39
-        v_med3_i32 v61, 0, s46, v59
-        v_cmp_gt_u32 vcc_lo, s14, v59
+        v_cndmask_b32 v93, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v57, 2, v17
+        v_add_nc_u32 v12, 5, v8
+        v_med3_i32 v16, 0, s46, v12
+        v_cmp_gt_u32 vcc_lo, s14, v12
         s_and_b32 vcc_lo, vcc_lo, s47
-        v_cndmask_b32 v36, 0, -1, vcc_lo
-        v_mul_lo_u32 v62, v60, s14
-        v_add_nc_u32 v62, v62, v61
-        v_lshlrev_b32 v18, 2, v62
-        // x moves to this batch's first input plane; the plane's bytes
+        v_cndmask_b32 v96, 0, -1, vcc_lo
+        v_mul_lo_u32 v17, v13, s14
+        v_add_nc_u32 v17, v17, v16
+        v_lshlrev_b32 v60, 2, v17
+        // x moves to this batch's first input plane; the plane's bytes; a chunk a kernel row of an input channel
         s_mul_i32 s47, s13, s14
-        s_lshl_b32 s10, s47, 2
-        s_mul_i32 s48, s31, s12
-        s_mul_i32 s48, s48, s10
+        s_lshl_b32 s97, s47, 2
+        s_mul_i32 s48, s99, s12
+        s_mul_i32 s48, s48, s97
         s_add_u32 s6, s6, s48
         s_addc_u32 s7, s7, 0
-        // the input channels to walk (s12 is about to hold the first filter pointer)
-        s_mov_b32 s5, s12
-        // each channel's filter pointer: w + (first + t) * C * 9 * 4
+        s_mul_i32 s95, s12, 3
+        // each channel's filter, w + min(first + t, M - 1) * C * 9 * 4: a channel past the last real one reads the last real one's
         s_mul_i32 s49, s12, 36
-        s_mul_i32 s48, s30, s49
-        s_add_u32 s8, s8, s48
-        s_addc_u32 s9, s9, 0
-        s_mov_b32 s12, s8
-        s_mov_b32 s13, s9
-        s_add_u32 s14, s12, s49
-        s_addc_u32 s15, s13, 0
-        s_add_u32 s16, s14, s49
-        s_addc_u32 s17, s15, 0
-        s_add_u32 s18, s16, s49
-        s_addc_u32 s19, s17, 0
-        s_add_u32 s20, s18, s49
-        s_addc_u32 s21, s19, 0
-        s_add_u32 s22, s20, s49
-        s_addc_u32 s23, s21, 0
-        s_add_u32 s24, s22, s49
-        s_addc_u32 s25, s23, 0
-        s_add_u32 s26, s24, s49
-        s_addc_u32 s27, s25, 0
-        s_mov_b32 s4, 0
-        v_mov_b32 v64, 0
-        v_mov_b32 v65, 0
-        v_mov_b32 v66, 0
+        s_add_u32 s96, s98, 0
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s64, s8, s96
+        s_addc_u32 s65, s9, 0
+        s_add_u32 s96, s98, 1
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s66, s8, s96
+        s_addc_u32 s67, s9, 0
+        s_add_u32 s96, s98, 2
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s68, s8, s96
+        s_addc_u32 s69, s9, 0
+        s_add_u32 s96, s98, 3
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s70, s8, s96
+        s_addc_u32 s71, s9, 0
+        s_add_u32 s96, s98, 4
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s72, s8, s96
+        s_addc_u32 s73, s9, 0
+        s_add_u32 s96, s98, 5
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s74, s8, s96
+        s_addc_u32 s75, s9, 0
+        s_add_u32 s96, s98, 6
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s76, s8, s96
+        s_addc_u32 s77, s9, 0
+        s_add_u32 s96, s98, 7
+        s_min_u32 s96, s96, s100
+        s_mul_i32 s96, s96, s49
+        s_add_u32 s78, s8, s96
+        s_addc_u32 s79, s9, 0
+        s_mov_b32 s94, 0
+        s_mov_b32 s92, 0
+        // every accumulator from +0; the products a first tap's pairs add are +0 too
+        v_mov_b32 v3, 0
+        v_mov_b32 v130, 0
+        v_mov_b32 v7, 0
+        v_mov_b32 v134, 0
+        v_mov_b32 v11, 0
+        v_mov_b32 v138, 0
+        v_mov_b32 v15, 0
+        v_mov_b32 v142, 0
+        v_mov_b32 v19, 0
+        v_mov_b32 v146, 0
+        v_mov_b32 v23, 0
+        v_mov_b32 v150, 0
+        v_mov_b32 v27, 0
+        v_mov_b32 v154, 0
+        v_mov_b32 v31, 0
+        v_mov_b32 v158, 0
+        v_mov_b32 v35, 0
+        v_mov_b32 v162, 0
+        v_mov_b32 v39, 0
+        v_mov_b32 v166, 0
+        v_mov_b32 v43, 0
+        v_mov_b32 v170, 0
+        v_mov_b32 v47, 0
+        v_mov_b32 v174, 0
+        v_mov_b32 v51, 0
+        v_mov_b32 v178, 0
+        v_mov_b32 v55, 0
+        v_mov_b32 v182, 0
+        v_mov_b32 v59, 0
+        v_mov_b32 v186, 0
+        v_mov_b32 v63, 0
+        v_mov_b32 v190, 0
         v_mov_b32 v67, 0
-        v_mov_b32 v68, 0
-        v_mov_b32 v69, 0
-        v_mov_b32 v70, 0
+        v_mov_b32 v194, 0
         v_mov_b32 v71, 0
-        v_mov_b32 v72, 0
-        v_mov_b32 v73, 0
-        v_mov_b32 v74, 0
+        v_mov_b32 v198, 0
         v_mov_b32 v75, 0
-        v_mov_b32 v76, 0
-        v_mov_b32 v77, 0
-        v_mov_b32 v78, 0
+        v_mov_b32 v202, 0
         v_mov_b32 v79, 0
-        v_mov_b32 v80, 0
-        v_mov_b32 v81, 0
-        v_mov_b32 v82, 0
+        v_mov_b32 v206, 0
         v_mov_b32 v83, 0
-        v_mov_b32 v84, 0
-        v_mov_b32 v85, 0
-        v_mov_b32 v86, 0
+        v_mov_b32 v210, 0
         v_mov_b32 v87, 0
-        v_mov_b32 v88, 0
-        v_mov_b32 v89, 0
-        v_mov_b32 v90, 0
+        v_mov_b32 v214, 0
         v_mov_b32 v91, 0
-        v_mov_b32 v92, 0
-        v_mov_b32 v93, 0
-        v_mov_b32 v94, 0
+        v_mov_b32 v218, 0
         v_mov_b32 v95, 0
-        // input channels ascending
-.Lchannel:
-        s_load_dwordx8 s[32:39], s[12:13], 0x0
-        s_load_dword s96, s[12:13], 0x20
-        s_load_dwordx8 s[40:47], s[14:15], 0x0
-        s_load_dword s97, s[14:15], 0x20
-        s_load_dwordx8 s[48:55], s[16:17], 0x0
-        s_load_dword s98, s[16:17], 0x20
-        s_load_dwordx8 s[56:63], s[18:19], 0x0
-        s_load_dword s99, s[18:19], 0x20
-        s_load_dwordx8 s[64:71], s[20:21], 0x0
-        s_load_dword s100, s[20:21], 0x20
-        s_load_dwordx8 s[72:79], s[22:23], 0x0
-        s_load_dword s101, s[22:23], 0x20
-        s_load_dwordx8 s[80:87], s[24:25], 0x0
-        s_load_dword s102, s[24:25], 0x20
-        s_load_dwordx8 s[88:95], s[26:27], 0x0
-        s_load_dword s103, s[26:27], 0x20
-        global_load_dword v40, v1, s[6:7]
-        global_load_dword v41, v2, s[6:7]
-        global_load_dword v42, v3, s[6:7]
-        global_load_dword v43, v4, s[6:7]
-        global_load_dword v44, v5, s[6:7]
-        global_load_dword v45, v6, s[6:7]
-        global_load_dword v46, v7, s[6:7]
-        global_load_dword v47, v8, s[6:7]
-        global_load_dword v48, v9, s[6:7]
-        global_load_dword v49, v10, s[6:7]
-        global_load_dword v50, v11, s[6:7]
-        global_load_dword v51, v12, s[6:7]
-        global_load_dword v52, v13, s[6:7]
-        global_load_dword v53, v14, s[6:7]
-        global_load_dword v54, v15, s[6:7]
-        global_load_dword v55, v16, s[6:7]
-        global_load_dword v56, v17, s[6:7]
-        global_load_dword v57, v18, s[6:7]
-        s_wait_loadcnt 0x0
-        s_wait_storecnt 0x0
-        s_wait_dscnt 0x0
+        v_mov_b32 v222, 0
+        v_mov_b32 v99, 0
+        v_mov_b32 v226, 0
+        v_mov_b32 v103, 0
+        v_mov_b32 v230, 0
+        v_mov_b32 v107, 0
+        v_mov_b32 v234, 0
+        v_mov_b32 v111, 0
+        v_mov_b32 v238, 0
+        v_mov_b32 v115, 0
+        v_mov_b32 v242, 0
+        v_mov_b32 v119, 0
+        v_mov_b32 v246, 0
+        v_mov_b32 v123, 0
+        v_mov_b32 v250, 0
+        v_mov_b32 v127, 0
+        v_mov_b32 v254, 0
+        global_load_dword v97, v25, s[6:7]
+        global_load_dword v100, v28, s[6:7]
+        global_load_dword v101, v29, s[6:7]
+        global_load_dword v104, v32, s[6:7]
+        global_load_dword v105, v33, s[6:7]
+        global_load_dword v108, v36, s[6:7]
+        global_load_dword v109, v37, s[6:7]
+        global_load_dword v112, v40, s[6:7]
+        global_load_dword v113, v41, s[6:7]
+        global_load_dword v116, v44, s[6:7]
+        global_load_dword v117, v45, s[6:7]
+        global_load_dword v120, v48, s[6:7]
+        s_load_dwordx4 s[12:15], s[64:65], s92
+        s_load_dwordx4 s[16:19], s[66:67], s92
+        s_load_dwordx4 s[20:23], s[68:69], s92
+        s_load_dwordx4 s[24:27], s[70:71], s92
+        s_load_dwordx4 s[28:31], s[72:73], s92
+        s_load_dwordx4 s[32:35], s[74:75], s92
+        s_load_dwordx4 s[36:39], s[76:77], s92
+        s_load_dwordx4 s[40:43], s[78:79], s92
+        s_add_u32 s92, s92, 12
+.Lchunk_0:
+        // this chunk's values are in once only the next chunk's are in flight; its weights
+        s_wait_loadcnt 0x6
         s_wait_kmcnt 0x0
-        v_and_b32 v40, v19, v40
-        v_and_b32 v41, v20, v41
-        v_and_b32 v42, v21, v42
-        v_and_b32 v43, v22, v43
-        v_and_b32 v44, v23, v44
-        v_and_b32 v45, v24, v45
-        v_and_b32 v46, v25, v46
-        v_and_b32 v47, v26, v47
-        v_and_b32 v48, v27, v48
-        v_and_b32 v49, v28, v49
-        v_and_b32 v50, v29, v50
-        v_and_b32 v51, v30, v51
-        v_and_b32 v52, v31, v52
-        v_and_b32 v53, v32, v53
-        v_and_b32 v54, v33, v54
-        v_and_b32 v55, v34, v55
-        v_and_b32 v56, v35, v56
-        v_and_b32 v57, v36, v57
-        // kernel rows, then kernel columns: every output takes w * x, then the sum
-        v_mul_f32 v96, s32, v40
-        v_mul_f32 v97, s32, v41
-        v_mul_f32 v98, s32, v42
-        v_mul_f32 v99, s32, v43
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s40, v40
-        v_mul_f32 v97, s40, v41
-        v_mul_f32 v98, s40, v42
-        v_mul_f32 v99, s40, v43
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s48, v40
-        v_mul_f32 v97, s48, v41
-        v_mul_f32 v98, s48, v42
-        v_mul_f32 v99, s48, v43
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s56, v40
-        v_mul_f32 v97, s56, v41
-        v_mul_f32 v98, s56, v42
-        v_mul_f32 v99, s56, v43
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s64, v40
-        v_mul_f32 v97, s64, v41
-        v_mul_f32 v98, s64, v42
-        v_mul_f32 v99, s64, v43
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s72, v40
-        v_mul_f32 v97, s72, v41
-        v_mul_f32 v98, s72, v42
-        v_mul_f32 v99, s72, v43
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s80, v40
-        v_mul_f32 v97, s80, v41
-        v_mul_f32 v98, s80, v42
-        v_mul_f32 v99, s80, v43
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s88, v40
-        v_mul_f32 v97, s88, v41
-        v_mul_f32 v98, s88, v42
-        v_mul_f32 v99, s88, v43
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s33, v41
-        v_mul_f32 v97, s33, v42
-        v_mul_f32 v98, s33, v43
-        v_mul_f32 v99, s33, v44
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s41, v41
-        v_mul_f32 v97, s41, v42
-        v_mul_f32 v98, s41, v43
-        v_mul_f32 v99, s41, v44
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s49, v41
-        v_mul_f32 v97, s49, v42
-        v_mul_f32 v98, s49, v43
-        v_mul_f32 v99, s49, v44
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s57, v41
-        v_mul_f32 v97, s57, v42
-        v_mul_f32 v98, s57, v43
-        v_mul_f32 v99, s57, v44
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s65, v41
-        v_mul_f32 v97, s65, v42
-        v_mul_f32 v98, s65, v43
-        v_mul_f32 v99, s65, v44
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s73, v41
-        v_mul_f32 v97, s73, v42
-        v_mul_f32 v98, s73, v43
-        v_mul_f32 v99, s73, v44
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s81, v41
-        v_mul_f32 v97, s81, v42
-        v_mul_f32 v98, s81, v43
-        v_mul_f32 v99, s81, v44
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s89, v41
-        v_mul_f32 v97, s89, v42
-        v_mul_f32 v98, s89, v43
-        v_mul_f32 v99, s89, v44
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s34, v42
-        v_mul_f32 v97, s34, v43
-        v_mul_f32 v98, s34, v44
-        v_mul_f32 v99, s34, v45
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s42, v42
-        v_mul_f32 v97, s42, v43
-        v_mul_f32 v98, s42, v44
-        v_mul_f32 v99, s42, v45
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s50, v42
-        v_mul_f32 v97, s50, v43
-        v_mul_f32 v98, s50, v44
-        v_mul_f32 v99, s50, v45
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s58, v42
-        v_mul_f32 v97, s58, v43
-        v_mul_f32 v98, s58, v44
-        v_mul_f32 v99, s58, v45
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s66, v42
-        v_mul_f32 v97, s66, v43
-        v_mul_f32 v98, s66, v44
-        v_mul_f32 v99, s66, v45
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s74, v42
-        v_mul_f32 v97, s74, v43
-        v_mul_f32 v98, s74, v44
-        v_mul_f32 v99, s74, v45
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s82, v42
-        v_mul_f32 v97, s82, v43
-        v_mul_f32 v98, s82, v44
-        v_mul_f32 v99, s82, v45
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s90, v42
-        v_mul_f32 v97, s90, v43
-        v_mul_f32 v98, s90, v44
-        v_mul_f32 v99, s90, v45
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s35, v46
-        v_mul_f32 v97, s35, v47
-        v_mul_f32 v98, s35, v48
-        v_mul_f32 v99, s35, v49
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s43, v46
-        v_mul_f32 v97, s43, v47
-        v_mul_f32 v98, s43, v48
-        v_mul_f32 v99, s43, v49
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s51, v46
-        v_mul_f32 v97, s51, v47
-        v_mul_f32 v98, s51, v48
-        v_mul_f32 v99, s51, v49
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s59, v46
-        v_mul_f32 v97, s59, v47
-        v_mul_f32 v98, s59, v48
-        v_mul_f32 v99, s59, v49
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s67, v46
-        v_mul_f32 v97, s67, v47
-        v_mul_f32 v98, s67, v48
-        v_mul_f32 v99, s67, v49
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s75, v46
-        v_mul_f32 v97, s75, v47
-        v_mul_f32 v98, s75, v48
-        v_mul_f32 v99, s75, v49
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s83, v46
-        v_mul_f32 v97, s83, v47
-        v_mul_f32 v98, s83, v48
-        v_mul_f32 v99, s83, v49
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s91, v46
-        v_mul_f32 v97, s91, v47
-        v_mul_f32 v98, s91, v48
-        v_mul_f32 v99, s91, v49
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s36, v47
-        v_mul_f32 v97, s36, v48
-        v_mul_f32 v98, s36, v49
-        v_mul_f32 v99, s36, v50
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s44, v47
-        v_mul_f32 v97, s44, v48
-        v_mul_f32 v98, s44, v49
-        v_mul_f32 v99, s44, v50
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s52, v47
-        v_mul_f32 v97, s52, v48
-        v_mul_f32 v98, s52, v49
-        v_mul_f32 v99, s52, v50
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s60, v47
-        v_mul_f32 v97, s60, v48
-        v_mul_f32 v98, s60, v49
-        v_mul_f32 v99, s60, v50
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s68, v47
-        v_mul_f32 v97, s68, v48
-        v_mul_f32 v98, s68, v49
-        v_mul_f32 v99, s68, v50
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s76, v47
-        v_mul_f32 v97, s76, v48
-        v_mul_f32 v98, s76, v49
-        v_mul_f32 v99, s76, v50
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s84, v47
-        v_mul_f32 v97, s84, v48
-        v_mul_f32 v98, s84, v49
-        v_mul_f32 v99, s84, v50
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s92, v47
-        v_mul_f32 v97, s92, v48
-        v_mul_f32 v98, s92, v49
-        v_mul_f32 v99, s92, v50
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s37, v48
-        v_mul_f32 v97, s37, v49
-        v_mul_f32 v98, s37, v50
-        v_mul_f32 v99, s37, v51
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s45, v48
-        v_mul_f32 v97, s45, v49
-        v_mul_f32 v98, s45, v50
-        v_mul_f32 v99, s45, v51
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s53, v48
-        v_mul_f32 v97, s53, v49
-        v_mul_f32 v98, s53, v50
-        v_mul_f32 v99, s53, v51
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s61, v48
-        v_mul_f32 v97, s61, v49
-        v_mul_f32 v98, s61, v50
-        v_mul_f32 v99, s61, v51
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s69, v48
-        v_mul_f32 v97, s69, v49
-        v_mul_f32 v98, s69, v50
-        v_mul_f32 v99, s69, v51
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s77, v48
-        v_mul_f32 v97, s77, v49
-        v_mul_f32 v98, s77, v50
-        v_mul_f32 v99, s77, v51
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s85, v48
-        v_mul_f32 v97, s85, v49
-        v_mul_f32 v98, s85, v50
-        v_mul_f32 v99, s85, v51
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s93, v48
-        v_mul_f32 v97, s93, v49
-        v_mul_f32 v98, s93, v50
-        v_mul_f32 v99, s93, v51
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s38, v52
-        v_mul_f32 v97, s38, v53
-        v_mul_f32 v98, s38, v54
-        v_mul_f32 v99, s38, v55
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s46, v52
-        v_mul_f32 v97, s46, v53
-        v_mul_f32 v98, s46, v54
-        v_mul_f32 v99, s46, v55
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s54, v52
-        v_mul_f32 v97, s54, v53
-        v_mul_f32 v98, s54, v54
-        v_mul_f32 v99, s54, v55
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s62, v52
-        v_mul_f32 v97, s62, v53
-        v_mul_f32 v98, s62, v54
-        v_mul_f32 v99, s62, v55
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s70, v52
-        v_mul_f32 v97, s70, v53
-        v_mul_f32 v98, s70, v54
-        v_mul_f32 v99, s70, v55
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s78, v52
-        v_mul_f32 v97, s78, v53
-        v_mul_f32 v98, s78, v54
-        v_mul_f32 v99, s78, v55
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s86, v52
-        v_mul_f32 v97, s86, v53
-        v_mul_f32 v98, s86, v54
-        v_mul_f32 v99, s86, v55
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s94, v52
-        v_mul_f32 v97, s94, v53
-        v_mul_f32 v98, s94, v54
-        v_mul_f32 v99, s94, v55
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s39, v53
-        v_mul_f32 v97, s39, v54
-        v_mul_f32 v98, s39, v55
-        v_mul_f32 v99, s39, v56
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s47, v53
-        v_mul_f32 v97, s47, v54
-        v_mul_f32 v98, s47, v55
-        v_mul_f32 v99, s47, v56
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s55, v53
-        v_mul_f32 v97, s55, v54
-        v_mul_f32 v98, s55, v55
-        v_mul_f32 v99, s55, v56
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s63, v53
-        v_mul_f32 v97, s63, v54
-        v_mul_f32 v98, s63, v55
-        v_mul_f32 v99, s63, v56
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s71, v53
-        v_mul_f32 v97, s71, v54
-        v_mul_f32 v98, s71, v55
-        v_mul_f32 v99, s71, v56
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s79, v53
-        v_mul_f32 v97, s79, v54
-        v_mul_f32 v98, s79, v55
-        v_mul_f32 v99, s79, v56
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s87, v53
-        v_mul_f32 v97, s87, v54
-        v_mul_f32 v98, s87, v55
-        v_mul_f32 v99, s87, v56
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s95, v53
-        v_mul_f32 v97, s95, v54
-        v_mul_f32 v98, s95, v55
-        v_mul_f32 v99, s95, v56
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        v_mul_f32 v96, s96, v54
-        v_mul_f32 v97, s96, v55
-        v_mul_f32 v98, s96, v56
-        v_mul_f32 v99, s96, v57
-        v_add_f32 v64, v64, v96
-        v_add_f32 v65, v65, v97
-        v_add_f32 v66, v66, v98
-        v_add_f32 v67, v67, v99
-        v_mul_f32 v96, s97, v54
-        v_mul_f32 v97, s97, v55
-        v_mul_f32 v98, s97, v56
-        v_mul_f32 v99, s97, v57
-        v_add_f32 v68, v68, v96
-        v_add_f32 v69, v69, v97
-        v_add_f32 v70, v70, v98
-        v_add_f32 v71, v71, v99
-        v_mul_f32 v96, s98, v54
-        v_mul_f32 v97, s98, v55
-        v_mul_f32 v98, s98, v56
-        v_mul_f32 v99, s98, v57
-        v_add_f32 v72, v72, v96
-        v_add_f32 v73, v73, v97
-        v_add_f32 v74, v74, v98
-        v_add_f32 v75, v75, v99
-        v_mul_f32 v96, s99, v54
-        v_mul_f32 v97, s99, v55
-        v_mul_f32 v98, s99, v56
-        v_mul_f32 v99, s99, v57
-        v_add_f32 v76, v76, v96
-        v_add_f32 v77, v77, v97
-        v_add_f32 v78, v78, v98
-        v_add_f32 v79, v79, v99
-        v_mul_f32 v96, s100, v54
-        v_mul_f32 v97, s100, v55
-        v_mul_f32 v98, s100, v56
-        v_mul_f32 v99, s100, v57
-        v_add_f32 v80, v80, v96
-        v_add_f32 v81, v81, v97
-        v_add_f32 v82, v82, v98
-        v_add_f32 v83, v83, v99
-        v_mul_f32 v96, s101, v54
-        v_mul_f32 v97, s101, v55
-        v_mul_f32 v98, s101, v56
-        v_mul_f32 v99, s101, v57
-        v_add_f32 v84, v84, v96
-        v_add_f32 v85, v85, v97
-        v_add_f32 v86, v86, v98
-        v_add_f32 v87, v87, v99
-        v_mul_f32 v96, s102, v54
-        v_mul_f32 v97, s102, v55
-        v_mul_f32 v98, s102, v56
-        v_mul_f32 v99, s102, v57
-        v_add_f32 v88, v88, v96
-        v_add_f32 v89, v89, v97
-        v_add_f32 v90, v90, v98
-        v_add_f32 v91, v91, v99
-        v_mul_f32 v96, s103, v54
-        v_mul_f32 v97, s103, v55
-        v_mul_f32 v98, s103, v56
-        v_mul_f32 v99, s103, v57
-        v_add_f32 v92, v92, v96
-        v_add_f32 v93, v93, v97
-        v_add_f32 v94, v94, v98
-        v_add_f32 v95, v95, v99
-        s_add_u32 s6, s6, s10
+        global_load_dword v121, v49, s[6:7]
+        global_load_dword v124, v52, s[6:7]
+        global_load_dword v125, v53, s[6:7]
+        global_load_dword v128, v56, s[6:7]
+        global_load_dword v129, v57, s[6:7]
+        global_load_dword v132, v60, s[6:7]
+        s_add_u32 s96, s94, 3
+        s_cmp_lt_u32 s96, s95
+        s_cselect_b32 s96, s97, 0
+        s_add_u32 s6, s6, s96
         s_addc_u32 s7, s7, 0
-        s_add_u32 s12, s12, 36
-        s_addc_u32 s13, s13, 0
-        s_add_u32 s14, s14, 36
-        s_addc_u32 s15, s15, 0
-        s_add_u32 s16, s16, 36
-        s_addc_u32 s17, s17, 0
-        s_add_u32 s18, s18, 36
-        s_addc_u32 s19, s19, 0
-        s_add_u32 s20, s20, 36
-        s_addc_u32 s21, s21, 0
-        s_add_u32 s22, s22, 36
-        s_addc_u32 s23, s23, 0
-        s_add_u32 s24, s24, 36
-        s_addc_u32 s25, s25, 0
-        s_add_u32 s26, s26, 36
-        s_addc_u32 s27, s27, 0
-        s_add_u32 s4, s4, 1
-        s_cmp_lt_u32 s4, s5
-        s_cbranch_scc1 .Lchannel
+        s_add_u32 s96, s94, 1
+        s_cmp_lt_u32 s96, s95
+        s_cbranch_scc0 .Lwalk_0
+        s_load_dwordx4 s[44:47], s[64:65], s92
+        s_load_dwordx4 s[48:51], s[66:67], s92
+        s_load_dwordx4 s[52:55], s[68:69], s92
+        s_load_dwordx4 s[56:59], s[70:71], s92
+        s_load_dwordx4 s[60:63], s[72:73], s92
+        s_load_dwordx4 s[80:83], s[74:75], s92
+        s_load_dwordx4 s[84:87], s[76:77], s92
+        s_load_dwordx4 s[88:91], s[78:79], s92
+        s_add_u32 s92, s92, 8
+.Lwalk_0:
+        v_and_b32 v97, v61, v97
+        v_and_b32 v100, v64, v100
+        v_and_b32 v101, v65, v101
+        v_and_b32 v104, v68, v104
+        v_and_b32 v105, v69, v105
+        v_and_b32 v108, v72, v108
+        v_dual_mul_f32 v2, s12, v97 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s12, v100 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s12, v101 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s12, v104 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s16, v97 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s16, v100 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s16, v101 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s16, v104 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s20, v97 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s20, v100 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s20, v101 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s20, v104 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s24, v97 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s24, v100 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s24, v101 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s24, v104 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s28, v97 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s28, v100 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s28, v101 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s28, v104 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s32, v97 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s32, v100 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s32, v101 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s32, v104 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s36, v97 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s36, v100 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s36, v101 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s36, v104 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s40, v97 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s40, v100 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s40, v101 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s40, v104 :: v_dual_add_f32 v127, v127, v254
+        v_dual_mul_f32 v130, s13, v100 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s13, v101 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s13, v104 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s13, v105 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s17, v100 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s17, v101 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s17, v104 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s17, v105 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s21, v100 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s21, v101 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s21, v104 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s21, v105 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s25, v100 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s25, v101 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s25, v104 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s25, v105 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s29, v100 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s29, v101 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s29, v104 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s29, v105 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s33, v100 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s33, v101 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s33, v104 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s33, v105 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s37, v100 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s37, v101 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s37, v104 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s37, v105 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s41, v100 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s41, v101 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s41, v104 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s41, v105 :: v_dual_add_f32 v127, v127, v126
+        v_dual_mul_f32 v2, s14, v101 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s14, v104 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s14, v105 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s14, v108 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s18, v101 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s18, v104 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s18, v105 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s18, v108 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s22, v101 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s22, v104 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s22, v105 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s22, v108 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s26, v101 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s26, v104 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s26, v105 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s26, v108 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s30, v101 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s30, v104 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s30, v105 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s30, v108 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s34, v101 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s34, v104 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s34, v105 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s34, v108 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s38, v101 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s38, v104 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s38, v105 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s38, v108 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s42, v101 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s42, v104 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s42, v105 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s42, v108 :: v_dual_add_f32 v127, v127, v254
+        s_add_u32 s94, s94, 1
+        s_cmp_lt_u32 s94, s95
+        s_cbranch_scc0 .Llast_0
+.Lchunk_1:
+        // this chunk's values are in once only the next chunk's are in flight; its weights
+        s_wait_loadcnt 0x6
+        s_wait_kmcnt 0x0
+        global_load_dword v97, v25, s[6:7]
+        global_load_dword v100, v28, s[6:7]
+        global_load_dword v101, v29, s[6:7]
+        global_load_dword v104, v32, s[6:7]
+        global_load_dword v105, v33, s[6:7]
+        global_load_dword v108, v36, s[6:7]
+        s_add_u32 s96, s94, 1
+        s_cmp_lt_u32 s96, s95
+        s_cbranch_scc0 .Lwalk_1
+        s_load_dwordx4 s[12:15], s[64:65], s92
+        s_load_dwordx4 s[16:19], s[66:67], s92
+        s_load_dwordx4 s[20:23], s[68:69], s92
+        s_load_dwordx4 s[24:27], s[70:71], s92
+        s_load_dwordx4 s[28:31], s[72:73], s92
+        s_load_dwordx4 s[32:35], s[74:75], s92
+        s_load_dwordx4 s[36:39], s[76:77], s92
+        s_load_dwordx4 s[40:43], s[78:79], s92
+        s_add_u32 s92, s92, 16
+.Lwalk_1:
+        v_and_b32 v109, v73, v109
+        v_and_b32 v112, v76, v112
+        v_and_b32 v113, v77, v113
+        v_and_b32 v116, v80, v116
+        v_and_b32 v117, v81, v117
+        v_and_b32 v120, v84, v120
+        v_dual_mul_f32 v130, s44, v109 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s44, v112 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s44, v113 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s44, v116 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s48, v109 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s48, v112 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s48, v113 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s48, v116 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s52, v109 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s52, v112 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s52, v113 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s52, v116 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s56, v109 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s56, v112 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s56, v113 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s56, v116 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s60, v109 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s60, v112 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s60, v113 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s60, v116 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s80, v109 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s80, v112 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s80, v113 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s80, v116 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s84, v109 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s84, v112 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s84, v113 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s84, v116 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s88, v109 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s88, v112 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s88, v113 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s88, v116 :: v_dual_add_f32 v127, v127, v126
+        v_dual_mul_f32 v2, s45, v112 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s45, v113 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s45, v116 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s45, v117 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s49, v112 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s49, v113 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s49, v116 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s49, v117 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s53, v112 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s53, v113 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s53, v116 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s53, v117 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s57, v112 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s57, v113 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s57, v116 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s57, v117 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s61, v112 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s61, v113 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s61, v116 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s61, v117 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s81, v112 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s81, v113 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s81, v116 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s81, v117 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s85, v112 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s85, v113 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s85, v116 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s85, v117 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s89, v112 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s89, v113 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s89, v116 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s89, v117 :: v_dual_add_f32 v127, v127, v254
+        v_dual_mul_f32 v130, s46, v113 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s46, v116 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s46, v117 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s46, v120 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s50, v113 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s50, v116 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s50, v117 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s50, v120 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s54, v113 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s54, v116 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s54, v117 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s54, v120 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s58, v113 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s58, v116 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s58, v117 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s58, v120 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s62, v113 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s62, v116 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s62, v117 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s62, v120 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s82, v113 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s82, v116 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s82, v117 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s82, v120 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s86, v113 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s86, v116 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s86, v117 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s86, v120 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s90, v113 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s90, v116 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s90, v117 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s90, v120 :: v_dual_add_f32 v127, v127, v126
+        s_add_u32 s94, s94, 1
+        s_cmp_lt_u32 s94, s95
+        s_cbranch_scc0 .Llast_1
+.Lchunk_2:
+        // this chunk's values are in once only the next chunk's are in flight; its weights
+        s_wait_loadcnt 0x6
+        s_wait_kmcnt 0x0
+        global_load_dword v109, v37, s[6:7]
+        global_load_dword v112, v40, s[6:7]
+        global_load_dword v113, v41, s[6:7]
+        global_load_dword v116, v44, s[6:7]
+        global_load_dword v117, v45, s[6:7]
+        global_load_dword v120, v48, s[6:7]
+        s_add_u32 s96, s94, 1
+        s_cmp_lt_u32 s96, s95
+        s_cbranch_scc0 .Lwalk_2
+        s_load_dwordx4 s[44:47], s[64:65], s92
+        s_load_dwordx4 s[48:51], s[66:67], s92
+        s_load_dwordx4 s[52:55], s[68:69], s92
+        s_load_dwordx4 s[56:59], s[70:71], s92
+        s_load_dwordx4 s[60:63], s[72:73], s92
+        s_load_dwordx4 s[80:83], s[74:75], s92
+        s_load_dwordx4 s[84:87], s[76:77], s92
+        s_load_dwordx4 s[88:91], s[78:79], s92
+        s_add_u32 s92, s92, 12
+.Lwalk_2:
+        v_and_b32 v121, v85, v121
+        v_and_b32 v124, v88, v124
+        v_and_b32 v125, v89, v125
+        v_and_b32 v128, v92, v128
+        v_and_b32 v129, v93, v129
+        v_and_b32 v132, v96, v132
+        v_dual_mul_f32 v2, s13, v121 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s13, v124 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s13, v125 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s13, v128 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s17, v121 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s17, v124 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s17, v125 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s17, v128 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s21, v121 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s21, v124 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s21, v125 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s21, v128 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s25, v121 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s25, v124 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s25, v125 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s25, v128 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s29, v121 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s29, v124 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s29, v125 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s29, v128 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s33, v121 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s33, v124 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s33, v125 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s33, v128 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s37, v121 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s37, v124 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s37, v125 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s37, v128 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s41, v121 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s41, v124 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s41, v125 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s41, v128 :: v_dual_add_f32 v127, v127, v254
+        v_dual_mul_f32 v130, s14, v124 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s14, v125 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s14, v128 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s14, v129 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s18, v124 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s18, v125 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s18, v128 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s18, v129 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s22, v124 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s22, v125 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s22, v128 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s22, v129 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s26, v124 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s26, v125 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s26, v128 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s26, v129 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s30, v124 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s30, v125 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s30, v128 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s30, v129 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s34, v124 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s34, v125 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s34, v128 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s34, v129 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s38, v124 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s38, v125 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s38, v128 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s38, v129 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s42, v124 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s42, v125 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s42, v128 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s42, v129 :: v_dual_add_f32 v127, v127, v126
+        v_dual_mul_f32 v2, s15, v125 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s15, v128 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s15, v129 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s15, v132 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s19, v125 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s19, v128 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s19, v129 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s19, v132 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s23, v125 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s23, v128 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s23, v129 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s23, v132 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s27, v125 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s27, v128 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s27, v129 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s27, v132 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s31, v125 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s31, v128 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s31, v129 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s31, v132 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s35, v125 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s35, v128 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s35, v129 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s35, v132 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s39, v125 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s39, v128 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s39, v129 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s39, v132 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s43, v125 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s43, v128 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s43, v129 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s43, v132 :: v_dual_add_f32 v127, v127, v254
+        s_add_u32 s94, s94, 1
+        s_cmp_lt_u32 s94, s95
+        s_cbranch_scc0 .Llast_0
+.Lchunk_3:
+        // this chunk's values are in once only the next chunk's are in flight; its weights
+        s_wait_loadcnt 0x6
+        s_wait_kmcnt 0x0
+        global_load_dword v121, v49, s[6:7]
+        global_load_dword v124, v52, s[6:7]
+        global_load_dword v125, v53, s[6:7]
+        global_load_dword v128, v56, s[6:7]
+        global_load_dword v129, v57, s[6:7]
+        global_load_dword v132, v60, s[6:7]
+        s_add_u32 s96, s94, 3
+        s_cmp_lt_u32 s96, s95
+        s_cselect_b32 s96, s97, 0
+        s_add_u32 s6, s6, s96
+        s_addc_u32 s7, s7, 0
+        s_add_u32 s96, s94, 1
+        s_cmp_lt_u32 s96, s95
+        s_cbranch_scc0 .Lwalk_3
+        s_load_dwordx4 s[12:15], s[64:65], s92
+        s_load_dwordx4 s[16:19], s[66:67], s92
+        s_load_dwordx4 s[20:23], s[68:69], s92
+        s_load_dwordx4 s[24:27], s[70:71], s92
+        s_load_dwordx4 s[28:31], s[72:73], s92
+        s_load_dwordx4 s[32:35], s[74:75], s92
+        s_load_dwordx4 s[36:39], s[76:77], s92
+        s_load_dwordx4 s[40:43], s[78:79], s92
+        s_add_u32 s92, s92, 8
+.Lwalk_3:
+        v_and_b32 v97, v61, v97
+        v_and_b32 v100, v64, v100
+        v_and_b32 v101, v65, v101
+        v_and_b32 v104, v68, v104
+        v_and_b32 v105, v69, v105
+        v_and_b32 v108, v72, v108
+        v_dual_mul_f32 v130, s44, v97 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s44, v100 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s44, v101 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s44, v104 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s48, v97 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s48, v100 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s48, v101 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s48, v104 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s52, v97 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s52, v100 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s52, v101 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s52, v104 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s56, v97 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s56, v100 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s56, v101 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s56, v104 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s60, v97 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s60, v100 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s60, v101 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s60, v104 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s80, v97 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s80, v100 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s80, v101 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s80, v104 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s84, v97 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s84, v100 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s84, v101 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s84, v104 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s88, v97 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s88, v100 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s88, v101 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s88, v104 :: v_dual_add_f32 v127, v127, v126
+        v_dual_mul_f32 v2, s45, v100 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s45, v101 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s45, v104 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s45, v105 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s49, v100 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s49, v101 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s49, v104 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s49, v105 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s53, v100 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s53, v101 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s53, v104 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s53, v105 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s57, v100 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s57, v101 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s57, v104 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s57, v105 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s61, v100 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s61, v101 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s61, v104 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s61, v105 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s81, v100 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s81, v101 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s81, v104 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s81, v105 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s85, v100 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s85, v101 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s85, v104 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s85, v105 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s89, v100 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s89, v101 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s89, v104 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s89, v105 :: v_dual_add_f32 v127, v127, v254
+        v_dual_mul_f32 v130, s46, v101 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s46, v104 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s46, v105 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s46, v108 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s50, v101 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s50, v104 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s50, v105 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s50, v108 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s54, v101 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s54, v104 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s54, v105 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s54, v108 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s58, v101 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s58, v104 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s58, v105 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s58, v108 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s62, v101 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s62, v104 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s62, v105 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s62, v108 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s82, v101 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s82, v104 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s82, v105 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s82, v108 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s86, v101 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s86, v104 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s86, v105 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s86, v108 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s90, v101 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s90, v104 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s90, v105 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s90, v108 :: v_dual_add_f32 v127, v127, v126
+        s_add_u32 s94, s94, 1
+        s_cmp_lt_u32 s94, s95
+        s_cbranch_scc0 .Llast_1
+.Lchunk_4:
+        // this chunk's values are in once only the next chunk's are in flight; its weights
+        s_wait_loadcnt 0x6
+        s_wait_kmcnt 0x0
+        global_load_dword v97, v25, s[6:7]
+        global_load_dword v100, v28, s[6:7]
+        global_load_dword v101, v29, s[6:7]
+        global_load_dword v104, v32, s[6:7]
+        global_load_dword v105, v33, s[6:7]
+        global_load_dword v108, v36, s[6:7]
+        s_add_u32 s96, s94, 1
+        s_cmp_lt_u32 s96, s95
+        s_cbranch_scc0 .Lwalk_4
+        s_load_dwordx4 s[44:47], s[64:65], s92
+        s_load_dwordx4 s[48:51], s[66:67], s92
+        s_load_dwordx4 s[52:55], s[68:69], s92
+        s_load_dwordx4 s[56:59], s[70:71], s92
+        s_load_dwordx4 s[60:63], s[72:73], s92
+        s_load_dwordx4 s[80:83], s[74:75], s92
+        s_load_dwordx4 s[84:87], s[76:77], s92
+        s_load_dwordx4 s[88:91], s[78:79], s92
+        s_add_u32 s92, s92, 16
+.Lwalk_4:
+        v_and_b32 v109, v73, v109
+        v_and_b32 v112, v76, v112
+        v_and_b32 v113, v77, v113
+        v_and_b32 v116, v80, v116
+        v_and_b32 v117, v81, v117
+        v_and_b32 v120, v84, v120
+        v_dual_mul_f32 v2, s12, v109 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s12, v112 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s12, v113 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s12, v116 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s16, v109 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s16, v112 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s16, v113 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s16, v116 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s20, v109 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s20, v112 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s20, v113 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s20, v116 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s24, v109 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s24, v112 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s24, v113 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s24, v116 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s28, v109 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s28, v112 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s28, v113 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s28, v116 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s32, v109 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s32, v112 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s32, v113 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s32, v116 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s36, v109 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s36, v112 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s36, v113 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s36, v116 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s40, v109 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s40, v112 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s40, v113 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s40, v116 :: v_dual_add_f32 v127, v127, v254
+        v_dual_mul_f32 v130, s13, v112 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s13, v113 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s13, v116 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s13, v117 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s17, v112 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s17, v113 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s17, v116 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s17, v117 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s21, v112 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s21, v113 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s21, v116 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s21, v117 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s25, v112 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s25, v113 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s25, v116 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s25, v117 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s29, v112 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s29, v113 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s29, v116 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s29, v117 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s33, v112 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s33, v113 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s33, v116 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s33, v117 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s37, v112 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s37, v113 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s37, v116 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s37, v117 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s41, v112 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s41, v113 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s41, v116 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s41, v117 :: v_dual_add_f32 v127, v127, v126
+        v_dual_mul_f32 v2, s14, v113 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s14, v116 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s14, v117 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s14, v120 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s18, v113 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s18, v116 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s18, v117 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s18, v120 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s22, v113 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s22, v116 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s22, v117 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s22, v120 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s26, v113 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s26, v116 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s26, v117 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s26, v120 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s30, v113 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s30, v116 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s30, v117 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s30, v120 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s34, v113 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s34, v116 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s34, v117 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s34, v120 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s38, v113 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s38, v116 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s38, v117 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s38, v120 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s42, v113 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s42, v116 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s42, v117 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s42, v120 :: v_dual_add_f32 v127, v127, v254
+        s_add_u32 s94, s94, 1
+        s_cmp_lt_u32 s94, s95
+        s_cbranch_scc0 .Llast_0
+.Lchunk_5:
+        // this chunk's values are in once only the next chunk's are in flight; its weights
+        s_wait_loadcnt 0x6
+        s_wait_kmcnt 0x0
+        global_load_dword v109, v37, s[6:7]
+        global_load_dword v112, v40, s[6:7]
+        global_load_dword v113, v41, s[6:7]
+        global_load_dword v116, v44, s[6:7]
+        global_load_dword v117, v45, s[6:7]
+        global_load_dword v120, v48, s[6:7]
+        s_add_u32 s96, s94, 1
+        s_cmp_lt_u32 s96, s95
+        s_cbranch_scc0 .Lwalk_5
+        s_load_dwordx4 s[12:15], s[64:65], s92
+        s_load_dwordx4 s[16:19], s[66:67], s92
+        s_load_dwordx4 s[20:23], s[68:69], s92
+        s_load_dwordx4 s[24:27], s[70:71], s92
+        s_load_dwordx4 s[28:31], s[72:73], s92
+        s_load_dwordx4 s[32:35], s[74:75], s92
+        s_load_dwordx4 s[36:39], s[76:77], s92
+        s_load_dwordx4 s[40:43], s[78:79], s92
+        s_add_u32 s92, s92, 12
+.Lwalk_5:
+        v_and_b32 v121, v85, v121
+        v_and_b32 v124, v88, v124
+        v_and_b32 v125, v89, v125
+        v_and_b32 v128, v92, v128
+        v_and_b32 v129, v93, v129
+        v_and_b32 v132, v96, v132
+        v_dual_mul_f32 v130, s45, v121 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s45, v124 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s45, v125 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s45, v128 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s49, v121 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s49, v124 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s49, v125 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s49, v128 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s53, v121 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s53, v124 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s53, v125 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s53, v128 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s57, v121 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s57, v124 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s57, v125 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s57, v128 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s61, v121 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s61, v124 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s61, v125 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s61, v128 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s81, v121 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s81, v124 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s81, v125 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s81, v128 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s85, v121 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s85, v124 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s85, v125 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s85, v128 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s89, v121 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s89, v124 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s89, v125 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s89, v128 :: v_dual_add_f32 v127, v127, v126
+        v_dual_mul_f32 v2, s46, v124 :: v_dual_add_f32 v3, v3, v130
+        v_dual_mul_f32 v6, s46, v125 :: v_dual_add_f32 v7, v7, v134
+        v_dual_mul_f32 v10, s46, v128 :: v_dual_add_f32 v11, v11, v138
+        v_dual_mul_f32 v14, s46, v129 :: v_dual_add_f32 v15, v15, v142
+        v_dual_mul_f32 v18, s50, v124 :: v_dual_add_f32 v19, v19, v146
+        v_dual_mul_f32 v22, s50, v125 :: v_dual_add_f32 v23, v23, v150
+        v_dual_mul_f32 v26, s50, v128 :: v_dual_add_f32 v27, v27, v154
+        v_dual_mul_f32 v30, s50, v129 :: v_dual_add_f32 v31, v31, v158
+        v_dual_mul_f32 v34, s54, v124 :: v_dual_add_f32 v35, v35, v162
+        v_dual_mul_f32 v38, s54, v125 :: v_dual_add_f32 v39, v39, v166
+        v_dual_mul_f32 v42, s54, v128 :: v_dual_add_f32 v43, v43, v170
+        v_dual_mul_f32 v46, s54, v129 :: v_dual_add_f32 v47, v47, v174
+        v_dual_mul_f32 v50, s58, v124 :: v_dual_add_f32 v51, v51, v178
+        v_dual_mul_f32 v54, s58, v125 :: v_dual_add_f32 v55, v55, v182
+        v_dual_mul_f32 v58, s58, v128 :: v_dual_add_f32 v59, v59, v186
+        v_dual_mul_f32 v62, s58, v129 :: v_dual_add_f32 v63, v63, v190
+        v_dual_mul_f32 v66, s62, v124 :: v_dual_add_f32 v67, v67, v194
+        v_dual_mul_f32 v70, s62, v125 :: v_dual_add_f32 v71, v71, v198
+        v_dual_mul_f32 v74, s62, v128 :: v_dual_add_f32 v75, v75, v202
+        v_dual_mul_f32 v78, s62, v129 :: v_dual_add_f32 v79, v79, v206
+        v_dual_mul_f32 v82, s82, v124 :: v_dual_add_f32 v83, v83, v210
+        v_dual_mul_f32 v86, s82, v125 :: v_dual_add_f32 v87, v87, v214
+        v_dual_mul_f32 v90, s82, v128 :: v_dual_add_f32 v91, v91, v218
+        v_dual_mul_f32 v94, s82, v129 :: v_dual_add_f32 v95, v95, v222
+        v_dual_mul_f32 v98, s86, v124 :: v_dual_add_f32 v99, v99, v226
+        v_dual_mul_f32 v102, s86, v125 :: v_dual_add_f32 v103, v103, v230
+        v_dual_mul_f32 v106, s86, v128 :: v_dual_add_f32 v107, v107, v234
+        v_dual_mul_f32 v110, s86, v129 :: v_dual_add_f32 v111, v111, v238
+        v_dual_mul_f32 v114, s90, v124 :: v_dual_add_f32 v115, v115, v242
+        v_dual_mul_f32 v118, s90, v125 :: v_dual_add_f32 v119, v119, v246
+        v_dual_mul_f32 v122, s90, v128 :: v_dual_add_f32 v123, v123, v250
+        v_dual_mul_f32 v126, s90, v129 :: v_dual_add_f32 v127, v127, v254
+        v_dual_mul_f32 v130, s47, v125 :: v_dual_add_f32 v3, v3, v2
+        v_dual_mul_f32 v134, s47, v128 :: v_dual_add_f32 v7, v7, v6
+        v_dual_mul_f32 v138, s47, v129 :: v_dual_add_f32 v11, v11, v10
+        v_dual_mul_f32 v142, s47, v132 :: v_dual_add_f32 v15, v15, v14
+        v_dual_mul_f32 v146, s51, v125 :: v_dual_add_f32 v19, v19, v18
+        v_dual_mul_f32 v150, s51, v128 :: v_dual_add_f32 v23, v23, v22
+        v_dual_mul_f32 v154, s51, v129 :: v_dual_add_f32 v27, v27, v26
+        v_dual_mul_f32 v158, s51, v132 :: v_dual_add_f32 v31, v31, v30
+        v_dual_mul_f32 v162, s55, v125 :: v_dual_add_f32 v35, v35, v34
+        v_dual_mul_f32 v166, s55, v128 :: v_dual_add_f32 v39, v39, v38
+        v_dual_mul_f32 v170, s55, v129 :: v_dual_add_f32 v43, v43, v42
+        v_dual_mul_f32 v174, s55, v132 :: v_dual_add_f32 v47, v47, v46
+        v_dual_mul_f32 v178, s59, v125 :: v_dual_add_f32 v51, v51, v50
+        v_dual_mul_f32 v182, s59, v128 :: v_dual_add_f32 v55, v55, v54
+        v_dual_mul_f32 v186, s59, v129 :: v_dual_add_f32 v59, v59, v58
+        v_dual_mul_f32 v190, s59, v132 :: v_dual_add_f32 v63, v63, v62
+        v_dual_mul_f32 v194, s63, v125 :: v_dual_add_f32 v67, v67, v66
+        v_dual_mul_f32 v198, s63, v128 :: v_dual_add_f32 v71, v71, v70
+        v_dual_mul_f32 v202, s63, v129 :: v_dual_add_f32 v75, v75, v74
+        v_dual_mul_f32 v206, s63, v132 :: v_dual_add_f32 v79, v79, v78
+        v_dual_mul_f32 v210, s83, v125 :: v_dual_add_f32 v83, v83, v82
+        v_dual_mul_f32 v214, s83, v128 :: v_dual_add_f32 v87, v87, v86
+        v_dual_mul_f32 v218, s83, v129 :: v_dual_add_f32 v91, v91, v90
+        v_dual_mul_f32 v222, s83, v132 :: v_dual_add_f32 v95, v95, v94
+        v_dual_mul_f32 v226, s87, v125 :: v_dual_add_f32 v99, v99, v98
+        v_dual_mul_f32 v230, s87, v128 :: v_dual_add_f32 v103, v103, v102
+        v_dual_mul_f32 v234, s87, v129 :: v_dual_add_f32 v107, v107, v106
+        v_dual_mul_f32 v238, s87, v132 :: v_dual_add_f32 v111, v111, v110
+        v_dual_mul_f32 v242, s91, v125 :: v_dual_add_f32 v115, v115, v114
+        v_dual_mul_f32 v246, s91, v128 :: v_dual_add_f32 v119, v119, v118
+        v_dual_mul_f32 v250, s91, v129 :: v_dual_add_f32 v123, v123, v122
+        v_dual_mul_f32 v254, s91, v132 :: v_dual_add_f32 v127, v127, v126
+        s_add_u32 s94, s94, 1
+        s_cmp_lt_u32 s94, s95
+        s_cbranch_scc1 .Lchunk_0
+        // the last tap's sums: its products are the odd set after an odd chunk, the even set after an even one
+.Llast_1:
+        v_add_f32 v3, v3, v130
+        v_add_f32 v7, v7, v134
+        v_add_f32 v11, v11, v138
+        v_add_f32 v15, v15, v142
+        v_add_f32 v19, v19, v146
+        v_add_f32 v23, v23, v150
+        v_add_f32 v27, v27, v154
+        v_add_f32 v31, v31, v158
+        v_add_f32 v35, v35, v162
+        v_add_f32 v39, v39, v166
+        v_add_f32 v43, v43, v170
+        v_add_f32 v47, v47, v174
+        v_add_f32 v51, v51, v178
+        v_add_f32 v55, v55, v182
+        v_add_f32 v59, v59, v186
+        v_add_f32 v63, v63, v190
+        v_add_f32 v67, v67, v194
+        v_add_f32 v71, v71, v198
+        v_add_f32 v75, v75, v202
+        v_add_f32 v79, v79, v206
+        v_add_f32 v83, v83, v210
+        v_add_f32 v87, v87, v214
+        v_add_f32 v91, v91, v218
+        v_add_f32 v95, v95, v222
+        v_add_f32 v99, v99, v226
+        v_add_f32 v103, v103, v230
+        v_add_f32 v107, v107, v234
+        v_add_f32 v111, v111, v238
+        v_add_f32 v115, v115, v242
+        v_add_f32 v119, v119, v246
+        v_add_f32 v123, v123, v250
+        v_add_f32 v127, v127, v254
+        s_branch .Lwalked
+.Llast_0:
+        v_add_f32 v3, v3, v2
+        v_add_f32 v7, v7, v6
+        v_add_f32 v11, v11, v10
+        v_add_f32 v15, v15, v14
+        v_add_f32 v19, v19, v18
+        v_add_f32 v23, v23, v22
+        v_add_f32 v27, v27, v26
+        v_add_f32 v31, v31, v30
+        v_add_f32 v35, v35, v34
+        v_add_f32 v39, v39, v38
+        v_add_f32 v43, v43, v42
+        v_add_f32 v47, v47, v46
+        v_add_f32 v51, v51, v50
+        v_add_f32 v55, v55, v54
+        v_add_f32 v59, v59, v58
+        v_add_f32 v63, v63, v62
+        v_add_f32 v67, v67, v66
+        v_add_f32 v71, v71, v70
+        v_add_f32 v75, v75, v74
+        v_add_f32 v79, v79, v78
+        v_add_f32 v83, v83, v82
+        v_add_f32 v87, v87, v86
+        v_add_f32 v91, v91, v90
+        v_add_f32 v95, v95, v94
+        v_add_f32 v99, v99, v98
+        v_add_f32 v103, v103, v102
+        v_add_f32 v107, v107, v106
+        v_add_f32 v111, v111, v110
+        v_add_f32 v115, v115, v114
+        v_add_f32 v119, v119, v118
+        v_add_f32 v123, v123, v122
+        v_add_f32 v127, v127, v126
+.Lwalked:
+        // every read ahead has landed before its register is used again
+        s_wait_loadcnt 0x0
         // the epilogue's words again: dst, bias, M, Ho, Wo and the flags
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dword s12, s[0:1], 0x34
         s_load_dwordx2 s[14:15], s[0:1], 0x50
         s_load_dword s37, s[0:1], 0x84
+        s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
         // the bias, after the whole sum, as the reference adds it
         s_bitcmp1_b32 s37, 1
         s_cbranch_scc0 .Lunbiased
-        s_lshl_b32 s16, s30, 2
-        s_add_u32 s10, s10, s16
-        s_addc_u32 s11, s11, 0
-        s_load_dwordx8 s[40:47], s[10:11], 0x0
+        s_add_u32 s96, s98, 0
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s40, s[10:11], s96
+        s_add_u32 s96, s98, 1
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s41, s[10:11], s96
+        s_add_u32 s96, s98, 2
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s42, s[10:11], s96
+        s_add_u32 s96, s98, 3
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s43, s[10:11], s96
+        s_add_u32 s96, s98, 4
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s44, s[10:11], s96
+        s_add_u32 s96, s98, 5
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s45, s[10:11], s96
+        s_add_u32 s96, s98, 6
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s46, s[10:11], s96
+        s_add_u32 s96, s98, 7
+        s_min_u32 s96, s96, s100
+        s_lshl_b32 s96, s96, 2
+        s_load_dword s47, s[10:11], s96
         s_wait_kmcnt 0x0
-        v_add_f32 v64, s40, v64
-        v_add_f32 v65, s40, v65
-        v_add_f32 v66, s40, v66
-        v_add_f32 v67, s40, v67
-        v_add_f32 v68, s41, v68
-        v_add_f32 v69, s41, v69
-        v_add_f32 v70, s41, v70
-        v_add_f32 v71, s41, v71
-        v_add_f32 v72, s42, v72
-        v_add_f32 v73, s42, v73
-        v_add_f32 v74, s42, v74
-        v_add_f32 v75, s42, v75
-        v_add_f32 v76, s43, v76
-        v_add_f32 v77, s43, v77
-        v_add_f32 v78, s43, v78
-        v_add_f32 v79, s43, v79
-        v_add_f32 v80, s44, v80
-        v_add_f32 v81, s44, v81
-        v_add_f32 v82, s44, v82
-        v_add_f32 v83, s44, v83
-        v_add_f32 v84, s45, v84
-        v_add_f32 v85, s45, v85
-        v_add_f32 v86, s45, v86
+        v_add_f32 v3, s40, v3
+        v_add_f32 v7, s40, v7
+        v_add_f32 v11, s40, v11
+        v_add_f32 v15, s40, v15
+        v_add_f32 v19, s41, v19
+        v_add_f32 v23, s41, v23
+        v_add_f32 v27, s41, v27
+        v_add_f32 v31, s41, v31
+        v_add_f32 v35, s42, v35
+        v_add_f32 v39, s42, v39
+        v_add_f32 v43, s42, v43
+        v_add_f32 v47, s42, v47
+        v_add_f32 v51, s43, v51
+        v_add_f32 v55, s43, v55
+        v_add_f32 v59, s43, v59
+        v_add_f32 v63, s43, v63
+        v_add_f32 v67, s44, v67
+        v_add_f32 v71, s44, v71
+        v_add_f32 v75, s44, v75
+        v_add_f32 v79, s44, v79
+        v_add_f32 v83, s45, v83
         v_add_f32 v87, s45, v87
-        v_add_f32 v88, s46, v88
-        v_add_f32 v89, s46, v89
-        v_add_f32 v90, s46, v90
-        v_add_f32 v91, s46, v91
-        v_add_f32 v92, s47, v92
-        v_add_f32 v93, s47, v93
-        v_add_f32 v94, s47, v94
-        v_add_f32 v95, s47, v95
+        v_add_f32 v91, s45, v91
+        v_add_f32 v95, s45, v95
+        v_add_f32 v99, s46, v99
+        v_add_f32 v103, s46, v103
+        v_add_f32 v107, s46, v107
+        v_add_f32 v111, s46, v111
+        v_add_f32 v115, s47, v115
+        v_add_f32 v119, s47, v119
+        v_add_f32 v123, s47, v123
+        v_add_f32 v127, s47, v127
 .Lunbiased:
         // fusion F1: the Relu select on every output
         s_bitcmp1_b32 s37, 0
         s_cbranch_scc0 .Lunrectified
-        v_cmp_nge_f32 vcc_lo, 0, v64
-        v_cndmask_b32 v64, 0, v64, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v65
-        v_cndmask_b32 v65, 0, v65, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v66
-        v_cndmask_b32 v66, 0, v66, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v3
+        v_cndmask_b32 v3, 0, v3, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v7
+        v_cndmask_b32 v7, 0, v7, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v11
+        v_cndmask_b32 v11, 0, v11, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v15
+        v_cndmask_b32 v15, 0, v15, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v19
+        v_cndmask_b32 v19, 0, v19, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v27
+        v_cndmask_b32 v27, 0, v27, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v31
+        v_cndmask_b32 v31, 0, v31, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v35
+        v_cndmask_b32 v35, 0, v35, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v39
+        v_cndmask_b32 v39, 0, v39, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v43
+        v_cndmask_b32 v43, 0, v43, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v47
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v51
+        v_cndmask_b32 v51, 0, v51, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v55
+        v_cndmask_b32 v55, 0, v55, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v59
+        v_cndmask_b32 v59, 0, v59, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v63
+        v_cndmask_b32 v63, 0, v63, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v67
         v_cndmask_b32 v67, 0, v67, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v68
-        v_cndmask_b32 v68, 0, v68, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v69
-        v_cndmask_b32 v69, 0, v69, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v70
-        v_cndmask_b32 v70, 0, v70, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v71
         v_cndmask_b32 v71, 0, v71, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v72
-        v_cndmask_b32 v72, 0, v72, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v73
-        v_cndmask_b32 v73, 0, v73, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v74
-        v_cndmask_b32 v74, 0, v74, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v75
         v_cndmask_b32 v75, 0, v75, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v76
-        v_cndmask_b32 v76, 0, v76, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v77
-        v_cndmask_b32 v77, 0, v77, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v78
-        v_cndmask_b32 v78, 0, v78, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v79
         v_cndmask_b32 v79, 0, v79, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v80
-        v_cndmask_b32 v80, 0, v80, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v81
-        v_cndmask_b32 v81, 0, v81, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v82
-        v_cndmask_b32 v82, 0, v82, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v83
         v_cndmask_b32 v83, 0, v83, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v84
-        v_cndmask_b32 v84, 0, v84, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v85
-        v_cndmask_b32 v85, 0, v85, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v86
-        v_cndmask_b32 v86, 0, v86, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v87
         v_cndmask_b32 v87, 0, v87, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v88
-        v_cndmask_b32 v88, 0, v88, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v89
-        v_cndmask_b32 v89, 0, v89, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v90
-        v_cndmask_b32 v90, 0, v90, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v91
         v_cndmask_b32 v91, 0, v91, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v92
-        v_cndmask_b32 v92, 0, v92, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v93
-        v_cndmask_b32 v93, 0, v93, vcc_lo
-        v_cmp_nge_f32 vcc_lo, 0, v94
-        v_cndmask_b32 v94, 0, v94, vcc_lo
         v_cmp_nge_f32 vcc_lo, 0, v95
         v_cndmask_b32 v95, 0, v95, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v99
+        v_cndmask_b32 v99, 0, v99, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v103
+        v_cndmask_b32 v103, 0, v103, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v107
+        v_cndmask_b32 v107, 0, v107, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v111
+        v_cndmask_b32 v111, 0, v111, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v115
+        v_cndmask_b32 v115, 0, v115, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v119
+        v_cndmask_b32 v119, 0, v119, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v123
+        v_cndmask_b32 v123, 0, v123, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v127
+        v_cndmask_b32 v127, 0, v127, vcc_lo
 .Lunrectified:
         // the SiLU epilogue: x * sigmoid(x), the chain's Sigmoid and Mul on the same value
         s_bitcmp1_b32 s37, 4
         s_cbranch_scc0 .Lstore
         s_bitcmp1_b32 s37, 5
-        s_cselect_b32 s16, -1, 0
-        v_mov_b32 v49, v64
+        s_cselect_b32 s101, -1, 0
+        v_mov_b32 v137, v3
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v64, v49, s16
-        v_cndmask_b32 v41, v49, v64, s16
-        v_mul_f32 v64, v40, v41
-        v_mov_b32 v49, v65
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v3, v137, s101
+        v_cndmask_b32 v129, v137, v3, s101
+        v_mul_f32 v3, v128, v129
+        v_mov_b32 v137, v7
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v65, v49, s16
-        v_cndmask_b32 v41, v49, v65, s16
-        v_mul_f32 v65, v40, v41
-        v_mov_b32 v49, v66
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v7, v137, s101
+        v_cndmask_b32 v129, v137, v7, s101
+        v_mul_f32 v7, v128, v129
+        v_mov_b32 v137, v11
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v66, v49, s16
-        v_cndmask_b32 v41, v49, v66, s16
-        v_mul_f32 v66, v40, v41
-        v_mov_b32 v49, v67
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v11, v137, s101
+        v_cndmask_b32 v129, v137, v11, s101
+        v_mul_f32 v11, v128, v129
+        v_mov_b32 v137, v15
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v67, v49, s16
-        v_cndmask_b32 v41, v49, v67, s16
-        v_mul_f32 v67, v40, v41
-        v_mov_b32 v49, v68
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v15, v137, s101
+        v_cndmask_b32 v129, v137, v15, s101
+        v_mul_f32 v15, v128, v129
+        v_mov_b32 v137, v19
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v68, v49, s16
-        v_cndmask_b32 v41, v49, v68, s16
-        v_mul_f32 v68, v40, v41
-        v_mov_b32 v49, v69
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v19, v137, s101
+        v_cndmask_b32 v129, v137, v19, s101
+        v_mul_f32 v19, v128, v129
+        v_mov_b32 v137, v23
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v69, v49, s16
-        v_cndmask_b32 v41, v49, v69, s16
-        v_mul_f32 v69, v40, v41
-        v_mov_b32 v49, v70
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v23, v137, s101
+        v_cndmask_b32 v129, v137, v23, s101
+        v_mul_f32 v23, v128, v129
+        v_mov_b32 v137, v27
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v70, v49, s16
-        v_cndmask_b32 v41, v49, v70, s16
-        v_mul_f32 v70, v40, v41
-        v_mov_b32 v49, v71
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v27, v137, s101
+        v_cndmask_b32 v129, v137, v27, s101
+        v_mul_f32 v27, v128, v129
+        v_mov_b32 v137, v31
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v71, v49, s16
-        v_cndmask_b32 v41, v49, v71, s16
-        v_mul_f32 v71, v40, v41
-        v_mov_b32 v49, v72
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v31, v137, s101
+        v_cndmask_b32 v129, v137, v31, s101
+        v_mul_f32 v31, v128, v129
+        v_mov_b32 v137, v35
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v72, v49, s16
-        v_cndmask_b32 v41, v49, v72, s16
-        v_mul_f32 v72, v40, v41
-        v_mov_b32 v49, v73
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v35, v137, s101
+        v_cndmask_b32 v129, v137, v35, s101
+        v_mul_f32 v35, v128, v129
+        v_mov_b32 v137, v39
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v73, v49, s16
-        v_cndmask_b32 v41, v49, v73, s16
-        v_mul_f32 v73, v40, v41
-        v_mov_b32 v49, v74
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v39, v137, s101
+        v_cndmask_b32 v129, v137, v39, s101
+        v_mul_f32 v39, v128, v129
+        v_mov_b32 v137, v43
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v74, v49, s16
-        v_cndmask_b32 v41, v49, v74, s16
-        v_mul_f32 v74, v40, v41
-        v_mov_b32 v49, v75
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v43, v137, s101
+        v_cndmask_b32 v129, v137, v43, s101
+        v_mul_f32 v43, v128, v129
+        v_mov_b32 v137, v47
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v75, v49, s16
-        v_cndmask_b32 v41, v49, v75, s16
-        v_mul_f32 v75, v40, v41
-        v_mov_b32 v49, v76
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v47, v137, s101
+        v_cndmask_b32 v129, v137, v47, s101
+        v_mul_f32 v47, v128, v129
+        v_mov_b32 v137, v51
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v76, v49, s16
-        v_cndmask_b32 v41, v49, v76, s16
-        v_mul_f32 v76, v40, v41
-        v_mov_b32 v49, v77
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v51, v137, s101
+        v_cndmask_b32 v129, v137, v51, s101
+        v_mul_f32 v51, v128, v129
+        v_mov_b32 v137, v55
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v77, v49, s16
-        v_cndmask_b32 v41, v49, v77, s16
-        v_mul_f32 v77, v40, v41
-        v_mov_b32 v49, v78
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v55, v137, s101
+        v_cndmask_b32 v129, v137, v55, s101
+        v_mul_f32 v55, v128, v129
+        v_mov_b32 v137, v59
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v78, v49, s16
-        v_cndmask_b32 v41, v49, v78, s16
-        v_mul_f32 v78, v40, v41
-        v_mov_b32 v49, v79
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v59, v137, s101
+        v_cndmask_b32 v129, v137, v59, s101
+        v_mul_f32 v59, v128, v129
+        v_mov_b32 v137, v63
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v79, v49, s16
-        v_cndmask_b32 v41, v49, v79, s16
-        v_mul_f32 v79, v40, v41
-        v_mov_b32 v49, v80
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v63, v137, s101
+        v_cndmask_b32 v129, v137, v63, s101
+        v_mul_f32 v63, v128, v129
+        v_mov_b32 v137, v67
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v80, v49, s16
-        v_cndmask_b32 v41, v49, v80, s16
-        v_mul_f32 v80, v40, v41
-        v_mov_b32 v49, v81
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v67, v137, s101
+        v_cndmask_b32 v129, v137, v67, s101
+        v_mul_f32 v67, v128, v129
+        v_mov_b32 v137, v71
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v81, v49, s16
-        v_cndmask_b32 v41, v49, v81, s16
-        v_mul_f32 v81, v40, v41
-        v_mov_b32 v49, v82
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v71, v137, s101
+        v_cndmask_b32 v129, v137, v71, s101
+        v_mul_f32 v71, v128, v129
+        v_mov_b32 v137, v75
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v82, v49, s16
-        v_cndmask_b32 v41, v49, v82, s16
-        v_mul_f32 v82, v40, v41
-        v_mov_b32 v49, v83
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v75, v137, s101
+        v_cndmask_b32 v129, v137, v75, s101
+        v_mul_f32 v75, v128, v129
+        v_mov_b32 v137, v79
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v83, v49, s16
-        v_cndmask_b32 v41, v49, v83, s16
-        v_mul_f32 v83, v40, v41
-        v_mov_b32 v49, v84
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v79, v137, s101
+        v_cndmask_b32 v129, v137, v79, s101
+        v_mul_f32 v79, v128, v129
+        v_mov_b32 v137, v83
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v84, v49, s16
-        v_cndmask_b32 v41, v49, v84, s16
-        v_mul_f32 v84, v40, v41
-        v_mov_b32 v49, v85
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v83, v137, s101
+        v_cndmask_b32 v129, v137, v83, s101
+        v_mul_f32 v83, v128, v129
+        v_mov_b32 v137, v87
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v85, v49, s16
-        v_cndmask_b32 v41, v49, v85, s16
-        v_mul_f32 v85, v40, v41
-        v_mov_b32 v49, v86
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v87, v137, s101
+        v_cndmask_b32 v129, v137, v87, s101
+        v_mul_f32 v87, v128, v129
+        v_mov_b32 v137, v91
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v86, v49, s16
-        v_cndmask_b32 v41, v49, v86, s16
-        v_mul_f32 v86, v40, v41
-        v_mov_b32 v49, v87
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v91, v137, s101
+        v_cndmask_b32 v129, v137, v91, s101
+        v_mul_f32 v91, v128, v129
+        v_mov_b32 v137, v95
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v87, v49, s16
-        v_cndmask_b32 v41, v49, v87, s16
-        v_mul_f32 v87, v40, v41
-        v_mov_b32 v49, v88
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v95, v137, s101
+        v_cndmask_b32 v129, v137, v95, s101
+        v_mul_f32 v95, v128, v129
+        v_mov_b32 v137, v99
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v88, v49, s16
-        v_cndmask_b32 v41, v49, v88, s16
-        v_mul_f32 v88, v40, v41
-        v_mov_b32 v49, v89
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v99, v137, s101
+        v_cndmask_b32 v129, v137, v99, s101
+        v_mul_f32 v99, v128, v129
+        v_mov_b32 v137, v103
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v89, v49, s16
-        v_cndmask_b32 v41, v49, v89, s16
-        v_mul_f32 v89, v40, v41
-        v_mov_b32 v49, v90
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v103, v137, s101
+        v_cndmask_b32 v129, v137, v103, s101
+        v_mul_f32 v103, v128, v129
+        v_mov_b32 v137, v107
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v90, v49, s16
-        v_cndmask_b32 v41, v49, v90, s16
-        v_mul_f32 v90, v40, v41
-        v_mov_b32 v49, v91
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v107, v137, s101
+        v_cndmask_b32 v129, v137, v107, s101
+        v_mul_f32 v107, v128, v129
+        v_mov_b32 v137, v111
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v91, v49, s16
-        v_cndmask_b32 v41, v49, v91, s16
-        v_mul_f32 v91, v40, v41
-        v_mov_b32 v49, v92
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v111, v137, s101
+        v_cndmask_b32 v129, v137, v111, s101
+        v_mul_f32 v111, v128, v129
+        v_mov_b32 v137, v115
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v92, v49, s16
-        v_cndmask_b32 v41, v49, v92, s16
-        v_mul_f32 v92, v40, v41
-        v_mov_b32 v49, v93
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v115, v137, s101
+        v_cndmask_b32 v129, v137, v115, s101
+        v_mul_f32 v115, v128, v129
+        v_mov_b32 v137, v119
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v93, v49, s16
-        v_cndmask_b32 v41, v49, v93, s16
-        v_mul_f32 v93, v40, v41
-        v_mov_b32 v49, v94
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v119, v137, s101
+        v_cndmask_b32 v129, v137, v119, s101
+        v_mul_f32 v119, v128, v129
+        v_mov_b32 v137, v123
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v94, v49, s16
-        v_cndmask_b32 v41, v49, v94, s16
-        v_mul_f32 v94, v40, v41
-        v_mov_b32 v49, v95
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v123, v137, s101
+        v_cndmask_b32 v129, v137, v123, s101
+        v_mul_f32 v123, v128, v129
+        v_mov_b32 v137, v127
         // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
-        v_xor_b32 v40, 0x80000000, v49
-        v_mov_b32 v41, 0x43800000
-        v_cmp_lt_f32 vcc_lo, 0x43800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
-        v_mov_b32 v41, 0xc3800000
-        v_cmp_gt_f32 vcc_lo, 0xc3800000, v40
-        v_cndmask_b32 v40, v40, v41, vcc_lo
+        v_xor_b32 v128, 0x80000000, v137
+        v_mov_b32 v129, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
+        v_mov_b32 v129, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v128
+        v_cndmask_b32 v128, v128, v129, vcc_lo
         // t_hi: twelve significant bits; t_lo = t - t_hi exactly
-        v_and_b32 v41, 0xfffff000, v40
-        v_sub_f32 v42, v40, v41
+        v_and_b32 v129, 0xfffff000, v128
+        v_sub_f32 v130, v128, v129
         // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
-        v_mul_f32 v43, 0x3fb8a000, v41
-        v_mul_f32 v44, 0x39a3b296, v42
-        v_fmac_f32 v44, 0x3fb8a000, v42
-        v_fmac_f32 v44, 0x39a3b296, v41
+        v_mul_f32 v131, 0x3fb8a000, v129
+        v_mul_f32 v132, 0x39a3b296, v130
+        v_fmac_f32 v132, 0x3fb8a000, v130
+        v_fmac_f32 v132, 0x39a3b296, v129
         // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
-        v_rndne_f32 v45, v43
-        v_sub_f32 v43, v43, v45
-        v_add_f32 v43, v43, v44
-        v_exp_f32 v46, v43
+        v_rndne_f32 v133, v131
+        v_sub_f32 v131, v131, v133
+        v_add_f32 v131, v131, v132
+        v_exp_f32 v134, v131
         s_nop 1
-        v_cvt_i32_f32 v45, v45
-        v_ldexp_f32 v46, v46, v45
+        v_cvt_i32_f32 v133, v133
+        v_ldexp_f32 v134, v134, v133
         // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
-        v_add_f32 v47, 1.0, v46
-        v_rcp_f32 v48, v47
+        v_add_f32 v135, 1.0, v134
+        v_rcp_f32 v136, v135
         s_nop 1
-        v_fma_f32 v40, -v47, v48, 1.0
-        v_fma_f32 v49, v40, v48, v48
+        v_fma_f32 v128, -v135, v136, 1.0
+        v_fma_f32 v137, v128, v136, v136
         // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
-        v_mov_b32 v40, 0
-        v_cmp_eq_f32 vcc_lo, 0x7f800000, v46
-        v_cndmask_b32 v49, v49, v40, vcc_lo
-        v_cndmask_b32 v40, v95, v49, s16
-        v_cndmask_b32 v41, v49, v95, s16
-        v_mul_f32 v95, v40, v41
+        v_mov_b32 v128, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v134
+        v_cndmask_b32 v137, v137, v128, vcc_lo
+        v_cndmask_b32 v128, v127, v137, s101
+        v_cndmask_b32 v129, v137, v127, s101
+        v_mul_f32 v127, v128, v129
 .Lstore:
-        // dst moves to this batch's first output channel of the tile; a channel further is Ho * Wo * 4 bytes
+        // dst moves to this batch's first output channel of the tile; a channel further is Ho * Wo * 4 bytes; the tile's real channels
         s_mul_i32 s17, s14, s15
         s_lshl_b32 s18, s17, 2
-        s_mul_i32 s19, s31, s12
-        s_add_u32 s19, s19, s30
+        s_mul_i32 s19, s99, s12
+        s_add_u32 s19, s19, s98
         s_mul_i32 s19, s19, s18
         s_add_u32 s4, s4, s19
         s_addc_u32 s5, s5, 0
-        v_lshlrev_b32 v62, 2, v37
+        s_sub_u32 s16, s12, s98
         // a row of whole quads stores each channel's quad at once (16-byte aligned); else pixel by pixel
         s_and_b32 s19, s15, 3
         s_cmp_lg_u32 s19, 0
         s_cbranch_scc1 .Lragged
-        global_store_dwordx4 v62, v[64:67], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[68:71], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[72:75], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[76:79], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[80:83], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[84:87], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[88:91], s[4:5]
-        v_add_nc_u32 v62, s18, v62
-        global_store_dwordx4 v62, v[92:95], s[4:5]
+        s_cmp_le_u32 s16, 0
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v3
+        v_mov_b32 v141, v7
+        v_mov_b32 v142, v11
+        v_mov_b32 v143, v15
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 1
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v19
+        v_mov_b32 v141, v23
+        v_mov_b32 v142, v27
+        v_mov_b32 v143, v31
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 2
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v35
+        v_mov_b32 v141, v39
+        v_mov_b32 v142, v43
+        v_mov_b32 v143, v47
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 3
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v51
+        v_mov_b32 v141, v55
+        v_mov_b32 v142, v59
+        v_mov_b32 v143, v63
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 4
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v67
+        v_mov_b32 v141, v71
+        v_mov_b32 v142, v75
+        v_mov_b32 v143, v79
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 5
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v83
+        v_mov_b32 v141, v87
+        v_mov_b32 v142, v91
+        v_mov_b32 v143, v95
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 6
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v99
+        v_mov_b32 v141, v103
+        v_mov_b32 v142, v107
+        v_mov_b32 v143, v111
+        global_store_dwordx4 v21, v[140:143], s[4:5]
+        v_add_nc_u32 v21, s18, v21
+        s_cmp_le_u32 s16, 7
+        s_cbranch_scc1 .Ldone
+        v_mov_b32 v140, v115
+        v_mov_b32 v141, v119
+        v_mov_b32 v142, v123
+        v_mov_b32 v143, v127
+        global_store_dwordx4 v21, v[140:143], s[4:5]
         s_branch .Ldone
 .Lragged:
         s_mov_b32 s19, exec_lo
-        v_cmp_lt_u32 vcc_lo, 0, v63
+        v_cmp_lt_u32 vcc_lo, 0, v20
         s_and_b32 exec_lo, s19, vcc_lo
-        v_mov_b32 v96, v62
-        global_store_dword v96, v64, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v68, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v72, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v76, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v80, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v84, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v88, s[4:5] offset:0
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v92, s[4:5] offset:0
-        v_cmp_lt_u32 vcc_lo, 1, v63
+        v_mov_b32 v24, v21
+        s_cmp_le_u32 s16, 0
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v3, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 1
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v19, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 2
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v35, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 3
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v51, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 4
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v67, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 5
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v83, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 6
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v99, s[4:5] offset:0
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 7
+        s_cbranch_scc1 .Lragged_0
+        global_store_dword v24, v115, s[4:5] offset:0
+.Lragged_0:
+        v_cmp_lt_u32 vcc_lo, 1, v20
         s_and_b32 exec_lo, s19, vcc_lo
-        v_mov_b32 v96, v62
-        global_store_dword v96, v65, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v69, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v73, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v77, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v81, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v85, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v89, s[4:5] offset:4
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v93, s[4:5] offset:4
-        v_cmp_lt_u32 vcc_lo, 2, v63
+        v_mov_b32 v24, v21
+        s_cmp_le_u32 s16, 0
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v7, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 1
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v23, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 2
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v39, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 3
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v55, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 4
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v71, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 5
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v87, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 6
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v103, s[4:5] offset:4
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 7
+        s_cbranch_scc1 .Lragged_1
+        global_store_dword v24, v119, s[4:5] offset:4
+.Lragged_1:
+        v_cmp_lt_u32 vcc_lo, 2, v20
         s_and_b32 exec_lo, s19, vcc_lo
-        v_mov_b32 v96, v62
-        global_store_dword v96, v66, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v70, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v74, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v78, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v82, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v86, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v90, s[4:5] offset:8
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v94, s[4:5] offset:8
-        v_cmp_lt_u32 vcc_lo, 3, v63
+        v_mov_b32 v24, v21
+        s_cmp_le_u32 s16, 0
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v11, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 1
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v27, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 2
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v43, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 3
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v59, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 4
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v75, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 5
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v91, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 6
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v107, s[4:5] offset:8
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 7
+        s_cbranch_scc1 .Lragged_2
+        global_store_dword v24, v123, s[4:5] offset:8
+.Lragged_2:
+        v_cmp_lt_u32 vcc_lo, 3, v20
         s_and_b32 exec_lo, s19, vcc_lo
-        v_mov_b32 v96, v62
-        global_store_dword v96, v67, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v71, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v75, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v79, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v83, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v87, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v91, s[4:5] offset:12
-        v_add_nc_u32 v96, s18, v96
-        global_store_dword v96, v95, s[4:5] offset:12
+        v_mov_b32 v24, v21
+        s_cmp_le_u32 s16, 0
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v15, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 1
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v31, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 2
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v47, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 3
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v63, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 4
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v79, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 5
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v95, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 6
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v111, s[4:5] offset:12
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 7
+        s_cbranch_scc1 .Lragged_3
+        global_store_dword v24, v127, s[4:5] offset:12
+.Lragged_3:
 .Ldone:
         s_endpgm

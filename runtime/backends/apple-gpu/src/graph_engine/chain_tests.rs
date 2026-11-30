@@ -333,6 +333,7 @@ mod device {
         })
     }
 
+    /// **Mutation.** `chain_values`' SiLU form takes the fast exponential: the four SiLU cases differ.
     /// **Mutation.** `group_step` writes a held operand as a memory read of its unstored home: the
     /// cases with a hold differ (and the dispatch reads past the arena).
     #[test]
@@ -391,6 +392,20 @@ mod device {
                 Spec::Binary(MUL, From::Stream, From::Member(3)),
             ]
         };
+        // a SiLU alone on the convolution's output: the form the chain runs with no operation decoded,
+        // the product's operands in either order
+        let silu: Members = |_, _, _| {
+            vec![
+                Spec::Unary(2, [0.0, 0.0]),
+                Spec::Binary(MUL, From::Member(0), From::Stream),
+            ]
+        };
+        let silu_stream_first: Members = |_, _, _| {
+            vec![
+                Spec::Unary(2, [0.0, 0.0]),
+                Spec::Binary(MUL, From::Stream, From::Member(0)),
+            ]
+        };
         // the same without a convolution: member 0 is the first operation
         let held_in_a_chain: Members = |side0, _, _| {
             vec![
@@ -401,7 +416,7 @@ mod device {
                 Spec::Binary(SUB, From::Member(2), From::Stream),
             ]
         };
-        let cases: [([usize; 8], Members, (bool, usize)); 6] = [
+        let cases: [([usize; 8], Members, (bool, usize)); 10] = [
             ([0, 1, 40, 160, 0, 0, 0, 0], fourteen, (false, 14)),
             ([1, 16, 20, 20, 16, 1, 3, 1], eight, (true, 8)),
             ([1, 32, 16, 16, 64, 32, 1, 0], eight, (true, 8)),
@@ -416,6 +431,12 @@ mod device {
                 (true, 5),
             ),
             ([0, 1, 40, 160, 0, 0, 0, 0], held_in_a_chain, (false, 5)),
+            // the SiLU behind a pointwise product and two register tiles (behind a 3x3 on the matrix
+            // units, which reads a load's tap weights, the served graphs' control holds it)
+            ([1, 32, 16, 16, 64, 32, 1, 0], silu, (true, 2)),
+            ([1, 32, 16, 16, 64, 32, 1, 0], silu_stream_first, (true, 2)),
+            ([1, 16, 20, 20, 16, 1, 3, 1], silu, (true, 2)),
+            ([1, 8, 40, 48, 8, 8, 3, 1], silu_stream_first, (true, 2)),
         ];
         for (index, ([n, c, h, wd, m, cg, k, pad], members, wanted)) in
             cases.into_iter().enumerate()
@@ -588,7 +609,7 @@ mod device {
             }
         }
         eprintln!(
-            "graph groups: a chain of 14, two convolutions with epilogues of 8 and three groups with held values give the bits of their members one by one"
+            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values and four SiLU epilogues give the bits of their members one by one"
         );
     }
 }

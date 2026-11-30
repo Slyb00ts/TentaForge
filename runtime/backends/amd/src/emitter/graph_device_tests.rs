@@ -6186,19 +6186,22 @@ fn the_pool_tree_answers_the_shared_definition() {
     }
 }
 
-/// **The tiled direct Conv answers the direct program's bits** (TF-P02-080, the PP-OCR detector's
-/// `96 → 24` 3x3 Convs at `240²`): each shape runs on `ConvDirect` and on `ConvDirectTile` over the same
-/// buffers, and the two outputs are compared bit for bit, NaN payloads included (the same instructions on
-/// the same operands in the same order). The shapes: the detector's Conv at `30²`, `60²`, `120²` and
-/// `240²`; output rows that are not whole quads (13, 15, 18, 1); asymmetric and zero padding; 8, 16 and
-/// 32 output channels; a batch of two; with and without the bias, the Relu, and the SiLU in both Mul
-/// orders; and planted specials (NaNs of several payloads, infinities, signed zeros, subnormals). Prints
-/// the card time of one dispatch of each program.
+/// **Every tiled direct Conv answers the direct program's bits** (TF-P02-080, TF-P02-104): each shape
+/// runs on `ConvDirect` and on both walks of its stride (eight and four output channels a wave) over the
+/// same buffers, and each walk's output is compared with the direct program's bit for bit, NaN payloads
+/// included (the same instructions on the same operands in the same order). The plan chooses between the
+/// two walks by a Conv's own plane (`plugin::graph::DIRECT_TILE_WIDE_PIXELS`), so this test is what holds
+/// every choice to one answer. The shapes, at stride one and two: the PP-OCR detector's Conv at `30²` to
+/// `240²` and the YOLO detectors' Convs; output rows that are not whole quads; output channels that are no
+/// whole tile (1, 3, 5, 9, 31, 51, 70); one, two and three input channels and more; asymmetric and zero
+/// padding; even and odd planes under a stride of two; a batch of two; with and without the bias, the
+/// Relu, and the SiLU in both Mul orders; and planted specials (NaNs of several payloads, infinities,
+/// signed zeros, subnormals). Prints the card time of one dispatch of each program.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_direct_tile_answers_the_direct_conv_bits() {
     let mut card = Card::open().expect("the card opens");
-    // (n, c, m, h, w, pads [t, l, b, r], planted, bias, relu, silu)
+    // (n, c, m, h, w, pads [t, l, b, r], stride, planted, bias, relu, silu)
     type Case = (
         u64,
         u64,
@@ -6206,6 +6209,7 @@ fn the_direct_tile_answers_the_direct_conv_bits() {
         u64,
         u64,
         [u64; 4],
+        u64,
         bool,
         bool,
         bool,
@@ -6213,32 +6217,153 @@ fn the_direct_tile_answers_the_direct_conv_bits() {
     );
     let mut cases: Vec<Case> = Vec::new();
     for side in [30, 60, 120, 240] {
-        cases.push((1, 96, 24, side, side, [1; 4], false, true, false, None));
+        cases.push((1, 96, 24, side, side, [1; 4], 1, false, true, false, None));
     }
-    cases.push((1, 96, 24, 240, 240, [1; 4], true, true, false, None));
-    cases.push((1, 7, 8, 13, 13, [1; 4], true, true, true, None));
-    cases.push((1, 5, 16, 15, 15, [1; 4], true, false, false, Some(false)));
-    cases.push((2, 9, 32, 18, 18, [1; 4], true, true, false, Some(true)));
-    cases.push((1, 3, 8, 3, 1, [1; 4], true, true, false, None));
-    cases.push((1, 12, 24, 17, 21, [0, 2, 1, 0], true, true, false, None));
-    cases.push((1, 16, 8, 9, 10, [0; 4], false, false, true, None));
-    cases.push((
-        1,
-        48,
-        16,
-        52,
-        52,
-        [2, 1, 0, 2],
-        false,
-        true,
-        false,
-        Some(true),
-    ));
-    let reps = std::env::var("TENTA_PATCH_REPS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(20_u32);
-    for (index, (n, c, m, h, w, pads, planted, biased, relu, silu)) in cases.into_iter().enumerate()
+    cases.push((1, 96, 24, 240, 240, [1; 4], 1, true, true, false, None));
+    // the YOLO detectors' Convs (c, m, side, stride)
+    for (c, m, side, stride) in [
+        (3, 16, 640, 2),
+        (16, 32, 320, 2),
+        (16, 16, 160, 1),
+        (32, 64, 160, 2),
+        (32, 32, 80, 1),
+        (64, 64, 80, 1),
+        (51, 51, 80, 1),
+        (64, 128, 80, 2),
+        (64, 64, 40, 1),
+        (128, 256, 40, 2),
+        (128, 128, 20, 1),
+        (12, 24, 208, 1),
+        (24, 48, 208, 2),
+        (24, 24, 104, 1),
+        (48, 96, 104, 2),
+        (48, 48, 52, 1),
+        (96, 192, 52, 2),
+        (96, 96, 52, 1),
+        (96, 96, 26, 1),
+        (192, 384, 26, 2),
+        (192, 192, 13, 1),
+    ] {
+        cases.push((
+            1,
+            c,
+            m,
+            side,
+            side,
+            [1; 4],
+            stride,
+            false,
+            true,
+            false,
+            Some(true),
+        ));
+    }
+    for stride in [1, 2] {
+        cases.push((1, 7, 8, 13, 13, [1; 4], stride, true, true, true, None));
+        cases.push((
+            1,
+            5,
+            16,
+            15,
+            15,
+            [1; 4],
+            stride,
+            true,
+            false,
+            false,
+            Some(false),
+        ));
+        cases.push((
+            2,
+            9,
+            32,
+            18,
+            18,
+            [1; 4],
+            stride,
+            true,
+            true,
+            false,
+            Some(true),
+        ));
+        cases.push((1, 3, 8, 3, 1, [1; 4], stride, true, true, false, None));
+        cases.push((
+            1,
+            12,
+            24,
+            17,
+            21,
+            [0, 2, 1, 0],
+            stride,
+            true,
+            true,
+            false,
+            None,
+        ));
+        cases.push((1, 16, 8, 9, 10, [0; 4], stride, false, false, true, None));
+        cases.push((
+            1,
+            48,
+            16,
+            52,
+            52,
+            [2, 1, 0, 2],
+            stride,
+            false,
+            true,
+            false,
+            Some(true),
+        ));
+        // channels that are no whole tile, one to three input channels, a plane of one pixel
+        cases.push((1, 1, 1, 5, 7, [1; 4], stride, true, true, false, None));
+        cases.push((1, 2, 3, 9, 6, [1; 4], stride, true, true, true, None));
+        cases.push((
+            2,
+            3,
+            5,
+            11,
+            11,
+            [1, 0, 0, 1],
+            stride,
+            true,
+            false,
+            false,
+            Some(true),
+        ));
+        cases.push((
+            1,
+            33,
+            70,
+            17,
+            17,
+            [1; 4],
+            stride,
+            true,
+            true,
+            false,
+            Some(false),
+        ));
+        cases.push((1, 40, 31, 23, 23, [1; 4], stride, true, true, true, None));
+        cases.push((
+            1,
+            51,
+            51,
+            20,
+            21,
+            [1; 4],
+            stride,
+            false,
+            true,
+            false,
+            Some(true),
+        ));
+        cases.push((1, 4, 9, 1, 1, [1; 4], stride, true, true, false, None));
+        cases.push((1, 6, 12, 2, 130, [1; 4], stride, false, true, false, None));
+    }
+    let reps = 20_u32;
+    let mut outputs_checked = 0_usize;
+    for (index, (n, c, m, h, w, pads, stride, planted, biased, relu, silu)) in
+        cases.into_iter().enumerate()
     {
         let seed = 0x9020_0000_u64 + index as u64;
         let x_count = (n * c * h * w) as usize;
@@ -6269,10 +6394,17 @@ fn the_direct_tile_answers_the_direct_conv_bits() {
             group: 1,
             kernel: [3, 3],
             pads,
-            strides: [1, 1],
+            strides: [stride, stride],
             dilations: [1, 1],
         };
-        assert!(shape.admits(GraphKernel::ConvDirectTile, &[n, c, h, w], &[m, c, 3, 3]));
+        let walks: Vec<GraphKernel> = GraphKernel::ALL
+            .into_iter()
+            .filter(|program| {
+                program.direct_tile().is_some()
+                    && shape.admits(*program, &[n, c, h, w], &[m, c, 3, 3])
+            })
+            .collect();
+        assert_eq!(walks.len(), 2, "case {index}: a wide and a narrow walk");
         let x_at = card.upload(&bytes_of(&x)).expect("x").va;
         let w_at = card.upload(&bytes_of(&weights)).expect("w").va;
         let b_at = card.upload(&bytes_of(&b)).expect("b").va;
@@ -6296,77 +6428,78 @@ fn the_direct_tile_answers_the_direct_conv_bits() {
         };
         let dims = arguments(GraphKernel::ConvDirect, 0).out_dims();
         let count = dims.iter().product::<u64>() as usize;
+        // behind the output, the planes the channels past the last real one of a ragged tile would
+        // take: nothing may be stored there
+        let guard = 7 * (dims[2] * dims[3]) as usize;
         let mut outputs = Vec::new();
         let mut micros = Vec::new();
-        for program in [GraphKernel::ConvDirect, GraphKernel::ConvDirectTile] {
-            let dst = card.output(count * 4).expect("dst");
+        for program in std::iter::once(GraphKernel::ConvDirect).chain(walks.iter().copied()) {
+            let dst = card.output((count + guard) * 4).expect("dst");
             let args = arguments(program, dst.va);
             assert_eq!(args.out_dims(), dims);
             card.run(program, args.workgroups(), &args.kernarg())
                 .expect("runs");
-            outputs.push(floats(&card.read(dst).expect("read")));
+            let mut written = card.read(dst).expect("read");
+            let behind = written.split_off(count * 4);
+            let stored_behind = behind
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|word| **word != [0xde, 0xad, 0xbe, 0x7f])
+                .count();
+            assert_eq!(
+                stored_behind, 0,
+                "case {index}: {program:?} stored behind its output"
+            );
+            outputs.push(floats(&written));
             micros.push(
                 card.time(program, args.workgroups(), &args.kernarg(), reps)
                     .expect("timed"),
             );
         }
         card.release();
-        let differing = outputs[0]
-            .iter()
-            .zip(&outputs[1])
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
         let nans = outputs[0].iter().filter(|v| v.is_nan()).count();
-        let non_nan = outputs[0]
+        let differing: Vec<usize> = outputs[1..]
             .iter()
-            .zip(&outputs[1])
-            .filter(|(a, b)| a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan()))
-            .count();
-        for (k, (direct, tile)) in outputs[0]
-            .iter()
-            .zip(&outputs[1])
-            .enumerate()
-            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
-            .take(4)
-        {
-            // the direct program's order on the host: `acc + f32(w · x)` from `+0`, then `bias + acc`
-            let plane = (dims[2] * dims[3]) as usize;
-            let (batch, rest) = (k / (m as usize * plane), k % (m as usize * plane));
-            let (channel, pixel) = (rest / plane, rest % plane);
-            let (oh, ow) = (pixel / dims[3] as usize, pixel % dims[3] as usize);
-            let mut acc = 0.0_f32;
-            for ci in 0..c as usize {
-                for i in 0..3 {
-                    for j in 0..3 {
-                        let row = oh as i64 + i as i64 - pads[0] as i64;
-                        let column = ow as i64 + j as i64 - pads[1] as i64;
-                        let value =
-                            if row >= 0 && row < h as i64 && column >= 0 && column < w as i64 {
-                                x[((batch * c as usize + ci) * h as usize + row as usize)
-                                    * w as usize
-                                    + column as usize]
-                            } else {
-                                0.0
-                            };
-                        acc += weights[((channel * c as usize + ci) * 3 + i) * 3 + j] * value;
-                    }
-                }
+            .map(|walk| {
+                outputs[0]
+                    .iter()
+                    .zip(walk)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count()
+            })
+            .collect();
+        for (walk, output) in walks.iter().zip(&outputs[1..]) {
+            for (k, (direct, tile)) in outputs[0]
+                .iter()
+                .zip(output)
+                .enumerate()
+                .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+                .take(4)
+            {
+                let plane = (dims[2] * dims[3]) as usize;
+                let rest = k % (m as usize * plane);
+                println!(
+                    "direct-tile case={index} {walk:?} differs at {k} (channel {}, row {}, column {}): direct {:#010x} tile {:#010x}",
+                    rest / plane,
+                    rest % plane / dims[3] as usize,
+                    rest % plane % dims[3] as usize,
+                    direct.to_bits(),
+                    tile.to_bits()
+                );
             }
-            // the bias first, as the program adds it (`v_add_f32 acc, bias, acc`)
-            let sum = if biased { b[channel] + acc } else { acc };
-            println!(
-                "direct-tile case={index} differs at {k} (channel {channel}, pixel {pixel}): direct {:#010x} tile {:#010x} host {:#010x}",
-                direct.to_bits(),
-                tile.to_bits(),
-                sum.to_bits()
-            );
         }
         println!(
-            "direct-tile case={index} n={n} c={c} m={m} in={h}x{w} pads={pads:?} out={}x{} bias={biased} relu={relu} silu={silu:?} planted={planted} nans={nans} differing_bits={differing} non_nan_differing={non_nan} of {count} direct_us={:.1} tile_us={:.1}",
-            dims[2], dims[3], micros[0], micros[1]
+            "direct-tile case={index} n={n} c={c} m={m} in={h}x{w} pads={pads:?} stride={stride} out={}x{} bias={biased} relu={relu} silu={silu:?} planted={planted} nans={nans} differing_bits={differing:?} of {count} direct_us={:.1} wide_us={:.1} narrow_us={:.1}",
+            dims[2], dims[3], micros[0], micros[1], micros[2]
         );
-        assert_eq!(differing, 0, "case {index}");
+        assert!(
+            differing.iter().all(|count| *count == 0),
+            "case {index}: {differing:?}"
+        );
+        outputs_checked += count * walks.len();
     }
+    println!("direct-tile outputs_checked={outputs_checked}");
 }
 
 /// **Where the PP-OCR detector's last dispatch should write** (a diagnostic, not a gate result): its Sigmoid

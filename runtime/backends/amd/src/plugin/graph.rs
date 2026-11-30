@@ -1138,10 +1138,9 @@ fn conv_patches() -> bool {
 }
 
 /// **The largest patch matrix a lowered Conv may write**, 64 MiB: the patch region is device memory a
-/// seat holds for its life, charged to the load. Every YOLOX-tiny Conv fits (its largest, the stem's,
-/// is 17.8 MiB); the PP-OCR detector's two 96 → 24 Convs at `240²` (190 MiB a seat, for about 0.14 ms
-/// each on the R9700) keep the direct program, and its three smaller levels (at most 47.5 MiB) are
-/// lowered.
+/// seat holds for its life, charged to the load. A Conv whose matrix is past it keeps the direct
+/// program. (The 3x3 Convs of the served detectors, which this bound was measured on, run their tiled
+/// direct walks since TF-P02-104 and have no patch matrix.)
 const PATCH_REGION_MAX_BYTES: u64 = 64 << 20;
 
 /// The pointwise shape the tiled product reads a patch matrix with.
@@ -1153,8 +1152,10 @@ const POINTWISE: GraphConvShape = GraphConvShape {
     dilations: [1, 1],
 };
 
-/// **A Conv the direct program runs, lowered to its patch matrix and the tiled product** (the YOLOX
-/// lowering of TF-P02-080): a group-one Conv of at least [`TILED_POINTWISE_CHANNELS`] patch rows
+/// **A Conv the direct program runs, lowered to its patch matrix and the product over it** (the YOLOX
+/// lowering of TF-P02-080; since TF-P02-104 for the Convs no tiled direct walk takes, [`direct_tile_of`]:
+/// a kernel that is not 3x3, a dilation, a stride past two): a group-one Conv of at least
+/// [`TILED_POINTWISE_CHANNELS`] patch rows
 /// `C · kh · kw` becomes two dispatches, [`CardOp::Patches`] writing `P[n, (c · kh + i) · kw + j, oh, ow]`
 /// (the input at the tap's dilated, strided position, `+0` in the padding) into the seat's patch
 /// region, then [`CardOp::PatchedConv`], the tiled product over `P` with the weights `[M, C, kh, kw]`
@@ -1356,17 +1357,50 @@ fn direct_tiles() -> bool {
     answer
 }
 
-/// **A Conv left on the direct program, on the tiled direct walk** (TF-P02-080, the PP-OCR detector's
-/// two `96 → 24` Convs at `240²`, whose patch matrices are past [`PATCH_REGION_MAX_BYTES`]): a
-/// group-one 3x3 Conv of stride and dilation one whose output channels are whole tiles of eight
-/// ([`GraphConvShape::admits`]) runs [`GraphKernel::ConvDirectTile`] in place of
-/// [`GraphKernel::ConvDirect`]. Same step, same reads, same target, same barrier: only the program.
+/// Output pixels of a Conv's plane from which its tiled direct walk keeps eight output channels a
+/// wave, by stride (one, two); below it the narrow walk of four runs. A wave's length is its output
+/// channels by the Conv's input channels, and a plane of few waves does not fill the card: twice the
+/// waves, each half as long, answer sooner there, while on a large plane the wide wave's fewer reads of
+/// the window win. Measured on the R9700 (the evidence note of 2026-11-30); both walks answer the same
+/// bits (`emitter::graph_device_tests::the_direct_tile_answers_the_direct_conv_bits`).
+pub(crate) const DIRECT_TILE_WIDE_PIXELS: [u64; 2] = [40_000, 2_704];
+
+/// The tiled direct walk a group-one 3x3 Conv of dilation one takes: by its stride, and by its
+/// output plane against [`DIRECT_TILE_WIDE_PIXELS`]. `None` for any other Conv.
+pub(crate) fn direct_tile_of(shape: &GraphConvShape, x: &[u64], w: &[u64]) -> Option<GraphKernel> {
+    let (wide, narrow, from) = match shape.strides {
+        [1, 1] => (
+            GraphKernel::ConvDirectTile,
+            GraphKernel::ConvDirectTileNarrow,
+            DIRECT_TILE_WIDE_PIXELS[0],
+        ),
+        [2, 2] => (
+            GraphKernel::ConvDirectTileStrided,
+            GraphKernel::ConvDirectTileStridedNarrow,
+            DIRECT_TILE_WIDE_PIXELS[1],
+        ),
+        _ => return None,
+    };
+    if !shape.admits(wide, x, w) {
+        return None;
+    }
+    let [_, _, ho, wo] = ConvArguments::new(wide, 0, 0, 0, None, false, x, w, *shape)
+        .ok()?
+        .out_dims();
+    Some(if ho * wo >= from { wide } else { narrow })
+}
+
+/// **A group-one 3x3 Conv on its tiled direct walk** (TF-P02-080 for the PP-OCR detector's two
+/// `96 → 24` Convs at `240²`; TF-P02-104 for every such Conv of stride one or two, ahead of the patch
+/// lowering, whose patch matrix and barrier it spares): the step runs the walk [`direct_tile_of`]
+/// names in place of [`GraphKernel::ConvDirect`]. Same step, same reads, same target, same barrier:
+/// only the program.
 ///
-/// **The same bits.** The tiled walk takes every output's terms as the direct program does: from
+/// **The same bits.** A tiled walk takes every output's terms as the direct program does: from
 /// `+0`, over the input channels, kernel rows and kernel columns ascending, `acc + f32(w · x)` with
 /// the weight the scalar first operand of the product and a padding tap a product with `+0`, then
-/// `bias + acc`, then the same Relu select or SiLU epilogue; it only keeps eight channels by four
-/// pixels a lane where the direct program keeps sixteen channels by one pixel.
+/// `bias + acc`, then the same Relu select or SiLU epilogue; it only keeps eight or four channels by
+/// four pixels a lane where the direct program keeps sixteen channels by one pixel.
 fn direct_tile_steps(program: &GraphProgram, mut steps: Vec<CardStep>) -> Vec<CardStep> {
     if !direct_tiles() {
         return steps;
@@ -1390,8 +1424,8 @@ fn direct_tile_steps(program: &GraphProgram, mut steps: Vec<CardStep>) -> Vec<Ca
         ) else {
             continue;
         };
-        if shape.admits(GraphKernel::ConvDirectTile, &x, &w) {
-            step.kernel = GraphKernel::ConvDirectTile;
+        if let Some(walk) = direct_tile_of(shape, &x, &w) {
+            step.kernel = walk;
         }
     }
     steps
@@ -1566,6 +1600,9 @@ fn takes_silu(step: &CardStep) -> bool {
                 | GraphKernel::ConvDepthwise
                 | GraphKernel::ConvPointwiseTile
                 | GraphKernel::ConvDirectTile
+                | GraphKernel::ConvDirectTileNarrow
+                | GraphKernel::ConvDirectTileStrided
+                | GraphKernel::ConvDirectTileStridedNarrow
         )
 }
 
@@ -2961,10 +2998,10 @@ pub(crate) fn card_plan(
     let room = usize::try_from(kernarg_seat_bytes / KERNARG_BLOCK)
         .unwrap_or(0)
         .saturating_sub(steps.len());
+    // the Convs the tiled direct walk takes; the lowering takes what it leaves on the direct program
+    steps = direct_tile_steps(program, steps);
     let patches_bytes;
     (steps, patches_bytes) = patch_steps(program, steps, room);
-    // the Convs the lowering left on the direct program, where the tiled direct walk takes them
-    steps = direct_tile_steps(program, steps);
     if fused_variant && merged_copies() {
         steps = view_steps(program, &fused, steps);
         steps = nested_concat_steps(program, &fused, steps);

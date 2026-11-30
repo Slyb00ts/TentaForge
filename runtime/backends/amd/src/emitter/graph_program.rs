@@ -47,6 +47,8 @@ pub(crate) const GRAPH_TRANSPOSE_GROUP_SEGMENT: u32 = 4224;
 
 /// Output channels of one tiled direct Conv wave (every lane all of them); bound to the generator.
 pub(crate) const GRAPH_DIRECT_TILE_CHANNELS: u32 = 8;
+/// Output channels of one wave of the narrow tiled direct Convs; bound to the generator.
+pub(crate) const GRAPH_DIRECT_TILE_NARROW_CHANNELS: u32 = 4;
 /// Consecutive output pixels of one row a lane of the tiled direct Conv takes; bound to the generator.
 pub(crate) const GRAPH_DIRECT_TILE_PIXELS: u32 = 4;
 /// Lanes of one tiled direct Conv workgroup: one wave; bound to the generator.
@@ -101,7 +103,7 @@ pub(crate) const GRAPH_ELEMENT_LIMIT: u64 = 1 << 30;
 /// hundred entries. A geometry past it is refused before any map exists.
 pub(crate) const GRAPH_TABLE_ENTRY_LIMIT: u64 = 1 << 24;
 
-const _: () = assert!(GRAPH_CODE_BYTES == 884_736);
+const _: () = assert!(GRAPH_CODE_BYTES == 995_328);
 
 /// **Every tensor-graph program**, one realization each (the S6 packet's table, section 4).
 ///
@@ -168,12 +170,20 @@ pub(crate) enum GraphKernel {
     /// `[M, C · kh · kw]`: the direct program's terms in its order, so its bits.
     ConvPatches,
     /// A group-one 3x3 Conv of stride and dilation one as a tiled direct walk (TF-P02-080): a wave is
-    /// eight output channels by 128 output pixels, four pixels of a row and every channel a lane.
+    /// eight output channels by 128 output pixels, four pixels of a row and every channel a lane; it
+    /// reads its window from the tensor a kernel row at a time, so the Conv has no patch matrix.
     ConvDirectTile,
+    /// [`Self::ConvDirectTile`] with four output channels a wave (TF-P02-104): twice the waves, each
+    /// half as long, for a plane whose waves do not fill the card. The same sums, so the same bits.
+    ConvDirectTileNarrow,
+    /// [`Self::ConvDirectTile`] for a stride of two on both axes (TF-P02-104).
+    ConvDirectTileStrided,
+    /// [`Self::ConvDirectTileStrided`] with four output channels a wave.
+    ConvDirectTileStridedNarrow,
 }
 
 impl GraphKernel {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 27;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ConvPointwise,
@@ -200,7 +210,22 @@ impl GraphKernel {
         Self::RowPick,
         Self::ConvPatches,
         Self::ConvDirectTile,
+        Self::ConvDirectTileNarrow,
+        Self::ConvDirectTileStrided,
+        Self::ConvDirectTileStridedNarrow,
     ];
+
+    /// A tiled direct walk's output channels a wave and its stride (`None`: no such program).
+    #[must_use]
+    pub const fn direct_tile(self) -> Option<(u32, u64)> {
+        match self {
+            Self::ConvDirectTile => Some((GRAPH_DIRECT_TILE_CHANNELS, 1)),
+            Self::ConvDirectTileNarrow => Some((GRAPH_DIRECT_TILE_NARROW_CHANNELS, 1)),
+            Self::ConvDirectTileStrided => Some((GRAPH_DIRECT_TILE_CHANNELS, 2)),
+            Self::ConvDirectTileStridedNarrow => Some((GRAPH_DIRECT_TILE_NARROW_CHANNELS, 2)),
+            _ => None,
+        }
+    }
 
     /// Its slot in a load's graph code buffer.
     #[must_use]
@@ -230,6 +255,9 @@ impl GraphKernel {
             Self::RowPick => 21,
             Self::ConvPatches => 22,
             Self::ConvDirectTile => 23,
+            Self::ConvDirectTileNarrow => 24,
+            Self::ConvDirectTileStrided => 25,
+            Self::ConvDirectTileStridedNarrow => 26,
         }
     }
 
@@ -261,6 +289,9 @@ impl GraphKernel {
             Self::RowPick => "graph_row_pick",
             Self::ConvPatches => "graph_conv_patches",
             Self::ConvDirectTile => "graph_conv_direct_tile",
+            Self::ConvDirectTileNarrow => "graph_conv_direct_tile_narrow",
+            Self::ConvDirectTileStrided => "graph_conv_direct_tile_strided",
+            Self::ConvDirectTileStridedNarrow => "graph_conv_direct_tile_strided_narrow",
         }
     }
 
@@ -292,6 +323,11 @@ impl GraphKernel {
             Self::RowPick => "graph_row_pick_gfx1201_v1.s",
             Self::ConvPatches => "graph_conv_patches_gfx1201_v1.s",
             Self::ConvDirectTile => "graph_conv_direct_tile_gfx1201_v1.s",
+            Self::ConvDirectTileNarrow => "graph_conv_direct_tile_narrow_gfx1201_v1.s",
+            Self::ConvDirectTileStrided => "graph_conv_direct_tile_strided_gfx1201_v1.s",
+            Self::ConvDirectTileStridedNarrow => {
+                "graph_conv_direct_tile_strided_narrow_gfx1201_v1.s"
+            }
         }
     }
 
@@ -305,7 +341,10 @@ impl GraphKernel {
             | Self::ConvDepthwise
             | Self::ConvPointwiseTile
             | Self::ConvPatches
-            | Self::ConvDirectTile => ConvArguments::BYTES as u16,
+            | Self::ConvDirectTile
+            | Self::ConvDirectTileNarrow
+            | Self::ConvDirectTileStrided
+            | Self::ConvDirectTileStridedNarrow => ConvArguments::BYTES as u16,
             Self::MaxPool => PoolArguments::BYTES as u16,
             Self::ResizeNearest | Self::Add | Self::CopyStrided => GatherArguments::BYTES as u16,
             Self::Unary => UnaryArguments::BYTES as u16,
@@ -330,7 +369,10 @@ impl GraphKernel {
     pub const fn threads(self) -> u16 {
         match self {
             Self::ConvPointwiseTile => GRAPH_POINTWISE_THREADS as u16,
-            Self::ConvDirectTile => GRAPH_DIRECT_TILE_THREADS as u16,
+            Self::ConvDirectTile
+            | Self::ConvDirectTileNarrow
+            | Self::ConvDirectTileStrided
+            | Self::ConvDirectTileStridedNarrow => GRAPH_DIRECT_TILE_THREADS as u16,
             Self::ConvPointwise => GRAPH_POINTWISE_WAVE_THREADS as u16,
             _ => GRAPH_THREADS as u16,
         }
@@ -377,6 +419,9 @@ impl GraphKernel {
             Self::RowPick => b"tf.graph.rowpick",
             Self::ConvPatches => b"tf.graph.convpat",
             Self::ConvDirectTile => b"tf.graph.convdtl",
+            Self::ConvDirectTileNarrow => b"tf.graph.convdtn",
+            Self::ConvDirectTileStrided => b"tf.graph.convdts",
+            Self::ConvDirectTileStridedNarrow => b"tf.graph.convdsn",
         };
         tag[..name.len()].copy_from_slice(name);
         let mut bytes = [0_u8; 24];
@@ -416,6 +461,11 @@ impl GraphKernel {
             Self::RowPick => emitter.emit_graph_row_pick(),
             Self::ConvPatches => emitter.emit_graph_conv_patches(),
             Self::ConvDirectTile => emitter.emit_graph_conv_direct_tile(),
+            Self::ConvDirectTileNarrow => emitter.emit_graph_conv_direct_tile_narrow(),
+            Self::ConvDirectTileStrided => emitter.emit_graph_conv_direct_tile_strided(),
+            Self::ConvDirectTileStridedNarrow => {
+                emitter.emit_graph_conv_direct_tile_strided_narrow()
+            }
         }
     }
 
@@ -446,6 +496,11 @@ impl GraphKernel {
             Self::RowPick => super::graph_row_pick::program(),
             Self::ConvPatches => super::graph_conv_patches::program(),
             Self::ConvDirectTile => super::graph_conv_direct_tile::program(),
+            Self::ConvDirectTileNarrow => super::graph_conv_direct_tile_narrow::program(),
+            Self::ConvDirectTileStrided => super::graph_conv_direct_tile_strided::program(),
+            Self::ConvDirectTileStridedNarrow => {
+                super::graph_conv_direct_tile_strided_narrow::program()
+            }
         }
     }
 }
@@ -2211,14 +2266,17 @@ impl GraphConvShape {
             GraphKernel::ConvDepthwise => self.group == c && c == m,
             // the patch matrix of any group-one Conv: the tiled product reads it with the weights flat
             GraphKernel::ConvPatches => self.group == 1,
-            // the tiled direct walk: one group, 3x3, stride and dilation one, its output channels whole
-            // tiles of eight (a row's last quad of pixels may be ragged)
-            GraphKernel::ConvDirectTile => {
+            // a tiled direct walk: one group, 3x3, its stride, dilation one (a ragged last tile of
+            // channels and a ragged last quad of a row are computed and not stored)
+            GraphKernel::ConvDirectTile
+            | GraphKernel::ConvDirectTileNarrow
+            | GraphKernel::ConvDirectTileStrided
+            | GraphKernel::ConvDirectTileStridedNarrow => {
+                let stride = program.direct_tile().map_or(0, |(_, stride)| stride);
                 self.group == 1
                     && self.kernel == [3, 3]
-                    && self.strides == [1, 1]
+                    && self.strides == [stride, stride]
                     && self.dilations == [1, 1]
-                    && m % u64::from(GRAPH_DIRECT_TILE_CHANNELS) == 0
             }
             _ => false,
         }
@@ -2312,8 +2370,13 @@ impl ConvArguments {
             GraphKernel::ConvPointwiseTile => {
                 (u64::from(GRAPH_POINTWISE_TILE), GRAPH_POINTWISE_TILE)
             }
-            GraphKernel::ConvDirectTile => (
-                u64::from(GRAPH_DIRECT_TILE_CHANNELS),
+            GraphKernel::ConvDirectTile
+            | GraphKernel::ConvDirectTileNarrow
+            | GraphKernel::ConvDirectTileStrided
+            | GraphKernel::ConvDirectTileStridedNarrow => (
+                program
+                    .direct_tile()
+                    .map_or(1, |(channels, _)| u64::from(channels)),
                 GRAPH_DIRECT_TILE_THREADS * GRAPH_DIRECT_TILE_PIXELS,
             ),
             GraphKernel::ConvPointwise => (
@@ -2324,7 +2387,7 @@ impl ConvArguments {
         };
         // the tiled direct Conv's lanes are quads of a row's pixels, and its `Wo` divisor divides by them
         let quads = wo.div_ceil(u64::from(GRAPH_DIRECT_TILE_PIXELS));
-        let blocks = if program == GraphKernel::ConvDirectTile {
+        let blocks = if program.direct_tile().is_some() {
             (ho * quads).div_ceil(u64::from(GRAPH_DIRECT_TILE_THREADS))
         } else {
             (ho * wo).div_ceil(u64::from(block))
@@ -2342,7 +2405,7 @@ impl ConvArguments {
                 "a Conv's workgroup count is past 2^30",
             ))?;
         let range = "a Conv word is zero or past 2^30";
-        let row_divisor = if program == GraphKernel::ConvDirectTile {
+        let row_divisor = if program.direct_tile().is_some() {
             quads
         } else {
             wo
@@ -2461,6 +2524,9 @@ impl ConvArguments {
                 | GraphKernel::ConvDepthwise
                 | GraphKernel::ConvPointwiseTile
                 | GraphKernel::ConvDirectTile
+                | GraphKernel::ConvDirectTileNarrow
+                | GraphKernel::ConvDirectTileStrided
+                | GraphKernel::ConvDirectTileStridedNarrow
         ) || self.words[25] & GRAPH_CONV_RELU != 0
         {
             return Err(GraphArgumentError::Program(
@@ -3917,7 +3983,10 @@ mod tests {
             );
             let threads = match program {
                 GraphKernel::ConvPointwiseTile => GRAPH_POINTWISE_THREADS,
-                GraphKernel::ConvDirectTile => GRAPH_DIRECT_TILE_THREADS,
+                GraphKernel::ConvDirectTile
+                | GraphKernel::ConvDirectTileNarrow
+                | GraphKernel::ConvDirectTileStrided
+                | GraphKernel::ConvDirectTileStridedNarrow => GRAPH_DIRECT_TILE_THREADS,
                 GraphKernel::ConvPointwise => GRAPH_POINTWISE_WAVE_THREADS,
                 _ => GRAPH_THREADS,
             };

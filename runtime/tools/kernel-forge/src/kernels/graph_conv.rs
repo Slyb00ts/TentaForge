@@ -1890,59 +1890,151 @@ fn pointwise_tiled_program(geometry: PointwiseTile, file: &str, description: &st
 
 /// Output channels one wave of [`direct_tile`] accumulates (each lane all of them).
 pub const DIRECT_TILE_CHANNELS: u32 = 8;
+/// Output channels one wave of the narrow programs of [`direct_tile`] accumulates.
+pub const DIRECT_TILE_NARROW_CHANNELS: u32 = 4;
 /// Output pixels a lane of [`direct_tile`] accumulates: four consecutive ones of one output row.
 pub const DIRECT_TILE_PIXELS: u32 = 4;
 /// Lanes of one [`direct_tile`] workgroup: one wave.
 pub const DIRECT_TILE_THREADS: u32 = 32;
 
-/// **The tiled direct Conv** (TF-P02-080, the PP-OCR detector's `96 → 24` 3x3 Convs at `240²`): a
-/// group-one 3x3 Conv of stride one and dilation one whose output channels are a multiple of
-/// [`DIRECT_TILE_CHANNELS`]. A workgroup is one wave, `(n · tiles + tile) · blocks + block`:
-/// [`DIRECT_TILE_CHANNELS`] output channels (their weights of one input channel in 72 scalars) by 32
-/// quads of [`DIRECT_TILE_PIXELS`] consecutive output pixels of one row (a row is `⌈Wo / 4⌉` quads,
-/// the pixels of the last one past `Wo` computed and not stored), one quad a lane, 32 accumulators a
-/// lane. The block's `Wo` divisor words divide by the quads a row. For each input channel a lane loads its window of three rows
-/// by six columns once (a padding position read as `+0`: the load is from a clamped address and
-/// masked to `+0` afterwards) and takes every term of its 32 outputs.
+/// Chunks of input values in flight ahead of the chunk [`direct_tile`] walks.
+const DIRECT_TILE_AHEAD: u32 = 2;
+
+/// **The tiled direct Conv** (TF-P02-080, the PP-OCR detector's `96 → 24` 3x3 Convs at `240²`;
+/// since TF-P02-104 every group-one 3x3 Conv of stride one or two, whose patch matrix and barrier it
+/// spares): a group-one 3x3 Conv of dilation one, four programs of one generator
+/// ([`direct_tile_walk`]): this one for a stride of one, [`direct_tile_strided`] for a stride of two,
+/// and a narrow one of each ([`direct_tile_narrow`], [`direct_tile_strided_narrow`]). A workgroup is
+/// one wave, `(n · tiles + tile) · blocks + block`: [`DIRECT_TILE_CHANNELS`] output channels (the
+/// narrow programs [`DIRECT_TILE_NARROW_CHANNELS`]) by 32 quads of [`DIRECT_TILE_PIXELS`] consecutive
+/// output pixels of one row (a row is `⌈Wo / 4⌉` quads, the pixels of the last one past `Wo` computed
+/// and not stored), one quad a lane, an accumulator a channel and pixel. The block's `Wo` divisor
+/// words divide by the quads a row.
 ///
-/// **The direct program's bits.** Each output's accumulator starts at `+0` and takes, over the input
-/// channels, kernel rows and kernel columns ascending, `acc = v_add_f32(acc, v_mul_f32(w, x))` with
-/// the weight the scalar first operand and the input value the second, a padding tap a product with
-/// `+0`; then `v_add_f32(bias, acc)`, then the Relu select or the SiLU epilogue: the direct program's
-/// instructions on the same operands in the same order, only more outputs a lane.
+/// The walk goes a kernel row of an input channel at a time (a chunk: three taps). A lane reads the
+/// chunk's row of its window from the tensor, six columns at a stride of one and nine at a stride of
+/// two (a padding position from a clamped address and masked to `+0`), and the weights of the chunk
+/// are the wave's scalars: one load an output channel brings four words of the filter that hold the
+/// row's three taps. The loads run ahead of the walk as [`pointwise`]'s do: the values of the chunk
+/// [`DIRECT_TILE_AHEAD`] chunks further and the weights of the next chunk are issued before a chunk
+/// is walked, and the walk waits only for its own. Past the last chunk the same reads are issued on
+/// the last channel (the wait's count holds, no read leaves the tensor). An output channel past the
+/// last real one of a ragged tile reads the last real one's weights and is not stored.
+///
+/// **Why a narrow program** (measured on the R9700, the evidence note of 2026-11-30): a wave's length
+/// is its output channels by the Conv's input channels, and on a small plane the waves do not fill
+/// the card, so the time of the dispatch is one wave's own; twice the waves, each half as long,
+/// answer sooner there. On a large plane the wide wave reads the window once for twice the channels
+/// and wins. The backend chooses by the Conv's own output plane.
+///
+/// **The direct program's bits**, whichever program runs. Each output's accumulator starts at `+0`
+/// and takes, over the input channels, kernel rows and kernel columns ascending,
+/// `acc = v_add_f32(acc, v_mul_f32(w, x))` with the weight the scalar first operand and the input
+/// value the second, a padding tap a product with `+0`; then `v_add_f32(bias, acc)`, then the Relu
+/// select or the SiLU epilogue: the direct program's instructions on the same operands in the same
+/// order. A tap's products issue beside the previous tap's sums as dual-issue pairs (the first tap's
+/// pairs add the `+0` the products start as to the `+0` accumulators): a pair reads its input value
+/// in register bank 0 or 1, a product in bank 2 and an accumulator in bank 3.
 ///
 /// It reads the Conv's 144-byte block (see the table above), the channel tiles a group counted in
-/// [`DIRECT_TILE_CHANNELS`] and the pixel blocks in 128 pixels.
+/// the program's output channels a wave and the pixel blocks in 128 pixels.
 pub fn direct_tile() -> String {
-    let mut out = Source::new(
+    direct_tile_walk(
         "graph_conv_direct_tile_gfx1201_v1.s",
-        "Project-owned gfx1201 tensor-graph Conv-11, group one, 3x3, stride one, dilation one, NCHW f32: a wave is eight output channels by 128 output pixels, four pixels of a row and all eight channels a lane, the weights of an input channel in scalars, the window of three rows by six columns loaded once an input channel with the padding read as +0, input channels, kernel rows and kernel columns ascending with one rounded product and one rounded sum a term, then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept.",
+        DIRECT_TILE_CHANNELS,
+        1,
+    )
+}
+
+/// [`direct_tile`] with [`DIRECT_TILE_NARROW_CHANNELS`] output channels a wave: twice the waves, each
+/// half as long, for a plane whose waves do not fill the card.
+pub fn direct_tile_narrow() -> String {
+    direct_tile_walk(
+        "graph_conv_direct_tile_narrow_gfx1201_v1.s",
+        DIRECT_TILE_NARROW_CHANNELS,
+        1,
+    )
+}
+
+/// [`direct_tile`] for a stride of two on both axes: a lane's window is nine columns a kernel row.
+pub fn direct_tile_strided() -> String {
+    direct_tile_walk(
+        "graph_conv_direct_tile_strided_gfx1201_v1.s",
+        DIRECT_TILE_CHANNELS,
+        2,
+    )
+}
+
+/// [`direct_tile_strided`] with [`DIRECT_TILE_NARROW_CHANNELS`] output channels a wave.
+pub fn direct_tile_strided_narrow() -> String {
+    direct_tile_walk(
+        "graph_conv_direct_tile_strided_narrow_gfx1201_v1.s",
+        DIRECT_TILE_NARROW_CHANNELS,
+        2,
+    )
+}
+
+/// [`direct_tile`]'s program for a channel tile and a stride (one or two, the same on both axes).
+fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
+    assert!(matches!(stride, 1 | 2) && matches!(channels, 4 | 8));
+    let mut out = Source::new(
+        file,
+        &format!(
+            "Project-owned gfx1201 tensor-graph Conv-11, group one, 3x3, stride {stride}, dilation one, NCHW f32: a wave is {channels} output channels by 128 output pixels, four pixels of a row and all the channels a lane; a chunk is a kernel row of an input channel, its three taps' weights in scalars and its window columns read from the tensor two chunks ahead with the padding read as +0; input channels, kernel rows and kernel columns ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept."
+        ),
     );
-    // the window: three rows by six columns, offsets, masks and values
-    const OFFSET: u32 = 1;
-    const MASKS: u32 = 19;
-    const VALUES: u32 = 40;
-    const ACC: u32 = 64;
-    const TEMPORARY: u32 = 96;
-    // the setup's vector registers (spent before the walk's values arrive)
-    const P0: u32 = 37;
-    const OH: u32 = 38;
-    const OW: u32 = 39;
-    const ROW_IN: u32 = 58;
-    const COLUMN_IN: u32 = 59;
-    const CLAMPED_ROW: u32 = 60;
-    const CLAMPED_COLUMN: u32 = 61;
-    const WORK: u32 = 62;
-    // the scalars the walk keeps
-    const S_CHANNEL: u32 = 4;
-    const S_CHANNELS: u32 = 5;
-    const S_PLANE_BYTES: u32 = 10;
-    const S_FILTER: u32 = 12; // eight pointer pairs s12..s27, one a channel of the tile
-    const S_FIRST_OUTPUT: u32 = 30;
-    const S_BATCH: u32 = 31;
-    const S_WEIGHTS: u32 = 32; // eight runs of eight taps, s32..s95
-    const S_LAST_TAPS: u32 = 96; // the ninth tap of each channel, s96..s103
-    let windows = 3 * 6;
+    let (pixels, ahead) = (DIRECT_TILE_PIXELS, DIRECT_TILE_AHEAD);
+    // the columns of a lane's window: its pixels' taps
+    let columns = (pixels - 1) * stride + 3;
+    // the n-th register of banks 0 and 1, from v4
+    let low = |n: u32| 4 + 4 * (n / 2) + n % 2;
+    // the first of them are the setup's and the stores' (see below)
+    const LOW_SCRATCH: u32 = 11;
+    // a window position's clamped byte offset in the plane and its mask (all ones inside, zero in the padding)
+    let offset = |r: u32, k: u32| low(LOW_SCRATCH + columns * r + k);
+    let mask = |r: u32, k: u32| low(LOW_SCRATCH + 3 * columns + columns * r + k);
+    // the values of a chunk: one set more than the chunks in flight, chunk `i` in set `i mod sets`
+    let sets = ahead + 1;
+    let value = |s: u32, k: u32| low(LOW_SCRATCH + 6 * columns + columns * s + k);
+    // bank 3: the accumulator of channel `t`, pixel `p`
+    let acc = |t: u32, p: u32| 3 + 4 * (pixels * t + p);
+    // bank 2: the product of channel `t`, pixel `p`, of an even (`q = 0`) or odd tap
+    let product = |q: u32, t: u32, p: u32| 2 + 4 * (channels * pixels * q + pixels * t + p);
+    // the setup's and the stores' vector registers
+    let scratch = low;
+    let (v_quad, v_row, v_column) = (scratch(0), scratch(1), scratch(2));
+    let (v_row_in, v_column_in) = (scratch(3), scratch(4));
+    let (v_clamped_row, v_clamped_column, v_work) = (scratch(5), scratch(6), scratch(7));
+    let (v_inside, v_at, v_ragged) = (scratch(8), scratch(9), scratch(10));
+    // after the walk: the Sigmoid's ten registers and a quad to store, in registers the walk has spent
+    const V_SIGMOID: u32 = 128;
+    const V_STORE: u32 = 140;
+    // the weights of a chunk: set `s` of two, four scalars an output channel (aligned groups of four)
+    let weight = |s: u32, t: u32| -> u32 {
+        if s == 0 {
+            12 + 4 * t
+        } else if t < 5 {
+            44 + 4 * t
+        } else {
+            80 + 4 * (t - 5)
+        }
+    };
+    // each output channel's filter, eight pointer pairs
+    const S_FILTERS: u32 = 64;
+    // the scalars the walk keeps, clear of the weights
+    const S_WEIGHT_OFFSET: u32 = 92;
+    const S_ENTRY: u32 = 93;
+    const S_CHUNK: u32 = 94;
+    const S_CHUNKS: u32 = 95;
+    const S_WORK: u32 = 96;
+    const S_PLANE_BYTES: u32 = 97;
+    const S_FIRST_OUTPUT: u32 = 98;
+    const S_BATCH: u32 = 99;
+    const S_LAST: u32 = 100;
+    const S_SILU: u32 = 101;
+    let outputs: Vec<(u32, u32)> = (0..channels)
+        .flat_map(|t| (0..pixels).map(move |p| (t, p)))
+        .collect();
 
     out.comment("the 144-byte block (see graph_conv.rs): s4.. dst, x, w, bias, C, H, W, C/g, M/g, M, kh, kw");
     out.line("s_load_dwordx16 s[4:19], s[0:1], 0x0");
@@ -1956,153 +2048,189 @@ pub fn direct_tile() -> String {
     divide_scalar(&mut out, "s38", 32, 33, 40);
     out.line("s_mul_i32 s41, s40, s31");
     out.line("s_sub_u32 s41, s38, s41");
-    out.comment("s30 = the tile's first output channel, s31 = the batch");
-    out.line(&format!(
-        "s_mul_i32 s{S_FIRST_OUTPUT}, s41, {DIRECT_TILE_CHANNELS}"
-    ));
+    out.comment("the tile's first output channel, the batch, the last real output channel");
+    out.line(&format!("s_mul_i32 s{S_FIRST_OUTPUT}, s41, {channels}"));
     out.line(&format!("s_mov_b32 s{S_BATCH}, s40"));
+    out.line(&format!("s_sub_u32 s{S_LAST}, s{OUTPUTS}, 1"));
     out.comment("the quad this lane writes: q = block * 32 + lane, valid below Ho * quads a row");
-    out.line(&format!("s_add_u32 s43, s25, {}", DIRECT_TILE_PIXELS - 1));
-    out.line(&format!(
-        "s_lshr_b32 s43, s43, {}",
-        DIRECT_TILE_PIXELS.trailing_zeros()
-    ));
+    out.line(&format!("s_add_u32 s43, s25, {}", pixels - 1));
+    out.line(&format!("s_lshr_b32 s43, s43, {}", pixels.trailing_zeros()));
     out.line("s_mul_i32 s42, s24, s43");
     out.line(&format!("s_mul_i32 s44, s39, {DIRECT_TILE_THREADS}"));
-    out.line(&format!("v_add_nc_u32 v{P0}, s44, v0"));
-    out.line(&format!("v_cmp_gt_u32 vcc_lo, s42, v{P0}"));
-    out.line("s_and_saveexec_b32 s44, vcc_lo");
+    out.line(&format!("v_add_nc_u32 v{v_quad}, s44, v0"));
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, s42, v{v_quad}"));
+    out.line(&format!("s_and_saveexec_b32 s{S_ENTRY}, vcc_lo"));
     out.line("s_cbranch_execz .Ldone");
-    out.comment("oh = q / quads, ow = (q - oh * quads) * 4; p0 = oh * Wo + ow; the window's first row and column, signed");
-    divide_vector(&mut out, P0, 26, 27, OH);
-    out.line(&format!("v_mul_lo_u32 v{OW}, v{OH}, s43"));
-    out.line(&format!("v_sub_nc_u32 v{OW}, v{P0}, v{OW}"));
+    out.comment("oh = q / quads, ow = (q - oh * quads) * 4; the first pixel oh * Wo + ow; the window's first row and column, signed");
+    divide_vector(&mut out, v_quad, 26, 27, v_row);
+    out.line(&format!("v_mul_lo_u32 v{v_column}, v{v_row}, s43"));
+    out.line(&format!("v_sub_nc_u32 v{v_column}, v{v_quad}, v{v_column}"));
     out.line(&format!(
-        "v_lshlrev_b32 v{OW}, {}, v{OW}",
-        DIRECT_TILE_PIXELS.trailing_zeros()
+        "v_lshlrev_b32 v{v_column}, {}, v{v_column}",
+        pixels.trailing_zeros()
     ));
-    out.line(&format!("v_mul_lo_u32 v{P0}, v{OH}, s25"));
-    out.line(&format!("v_add_nc_u32 v{P0}, v{P0}, v{OW}"));
-    out.comment("v63 = how many pixels of the quad lie inside the row: Wo - ow");
-    out.line(&format!("v_sub_nc_u32 v63, s25, v{OW}"));
-    out.line(&format!("v_subrev_nc_u32 v{OH}, s22, v{OH}"));
-    out.line(&format!("v_subrev_nc_u32 v{OW}, s23, v{OW}"));
+    out.line(&format!("v_mul_lo_u32 v{v_quad}, v{v_row}, s25"));
+    out.line(&format!("v_add_nc_u32 v{v_quad}, v{v_quad}, v{v_column}"));
+    out.comment("the store's byte offset in an output plane, and how many pixels of the quad lie inside the row: Wo - ow");
+    out.line(&format!("v_lshlrev_b32 v{v_at}, 2, v{v_quad}"));
+    out.line(&format!("v_sub_nc_u32 v{v_inside}, s25, v{v_column}"));
+    if stride == 2 {
+        out.line(&format!("v_lshlrev_b32 v{v_row}, 1, v{v_row}"));
+        out.line(&format!("v_lshlrev_b32 v{v_column}, 1, v{v_column}"));
+    }
+    out.line(&format!("v_subrev_nc_u32 v{v_row}, s22, v{v_row}"));
+    out.line(&format!("v_subrev_nc_u32 v{v_column}, s23, v{v_column}"));
     out.line("s_sub_u32 s45, s13, 1");
     out.line("s_sub_u32 s46, s14, 1");
     out.comment("each window position: its clamped offset in the plane, in bytes, and its mask (+0 outside)");
     for r in 0..3 {
-        out.line(&format!("v_add_nc_u32 v{ROW_IN}, {r}, v{OH}"));
-        out.line(&format!("v_med3_i32 v{CLAMPED_ROW}, 0, s45, v{ROW_IN}"));
-        out.line(&format!("v_cmp_gt_u32 s47, s13, v{ROW_IN}"));
-        for k in 0..6 {
-            let q = r * 6 + k;
-            out.line(&format!("v_add_nc_u32 v{COLUMN_IN}, {k}, v{OW}"));
+        out.line(&format!("v_add_nc_u32 v{v_row_in}, {r}, v{v_row}"));
+        out.line(&format!("v_med3_i32 v{v_clamped_row}, 0, s45, v{v_row_in}"));
+        out.line(&format!("v_cmp_gt_u32 s47, s13, v{v_row_in}"));
+        for k in 0..columns {
+            out.line(&format!("v_add_nc_u32 v{v_column_in}, {k}, v{v_column}"));
             out.line(&format!(
-                "v_med3_i32 v{CLAMPED_COLUMN}, 0, s46, v{COLUMN_IN}"
+                "v_med3_i32 v{v_clamped_column}, 0, s46, v{v_column_in}"
             ));
-            out.line(&format!("v_cmp_gt_u32 vcc_lo, s14, v{COLUMN_IN}"));
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, s14, v{v_column_in}"));
             out.line("s_and_b32 vcc_lo, vcc_lo, s47");
-            out.line(&format!("v_cndmask_b32 v{}, 0, -1, vcc_lo", MASKS + q));
-            out.line(&format!("v_mul_lo_u32 v{WORK}, v{CLAMPED_ROW}, s14"));
-            out.line(&format!("v_add_nc_u32 v{WORK}, v{WORK}, v{CLAMPED_COLUMN}"));
-            out.line(&format!("v_lshlrev_b32 v{}, 2, v{WORK}", OFFSET + q));
+            out.line(&format!("v_cndmask_b32 v{}, 0, -1, vcc_lo", mask(r, k)));
+            out.line(&format!("v_mul_lo_u32 v{v_work}, v{v_clamped_row}, s14"));
+            out.line(&format!(
+                "v_add_nc_u32 v{v_work}, v{v_work}, v{v_clamped_column}"
+            ));
+            out.line(&format!("v_lshlrev_b32 v{}, 2, v{v_work}", offset(r, k)));
         }
     }
-    out.comment("x moves to this batch's first input plane; the plane's bytes");
+    out.comment("x moves to this batch's first input plane; the plane's bytes; a chunk a kernel row of an input channel");
     out.line("s_mul_i32 s47, s13, s14");
     out.line(&format!("s_lshl_b32 s{S_PLANE_BYTES}, s47, 2"));
-    out.line("s_mul_i32 s48, s31, s12");
+    out.line(&format!("s_mul_i32 s48, s{S_BATCH}, s12"));
     out.line(&format!("s_mul_i32 s48, s48, s{S_PLANE_BYTES}"));
     out.line("s_add_u32 s6, s6, s48");
     out.line("s_addc_u32 s7, s7, 0");
-    out.comment("the input channels to walk (s12 is about to hold the first filter pointer)");
-    out.line(&format!("s_mov_b32 s{S_CHANNELS}, s12"));
-    out.comment("each channel's filter pointer: w + (first + t) * C * 9 * 4");
+    out.line(&format!("s_mul_i32 s{S_CHUNKS}, s12, 3"));
+    out.comment("each channel's filter, w + min(first + t, M - 1) * C * 9 * 4: a channel past the last real one reads the last real one's");
     out.line("s_mul_i32 s49, s12, 36");
-    out.line(&format!("s_mul_i32 s48, s{S_FIRST_OUTPUT}, s49"));
-    out.line("s_add_u32 s8, s8, s48");
-    out.line("s_addc_u32 s9, s9, 0");
-    for t in 0..DIRECT_TILE_CHANNELS {
-        let pair = S_FILTER + 2 * t;
-        if t == 0 {
-            out.line(&format!("s_mov_b32 s{pair}, s8"));
-            out.line(&format!("s_mov_b32 s{}, s9", pair + 1));
-        } else {
-            out.line(&format!("s_add_u32 s{pair}, s{}, s49", pair - 2));
-            out.line(&format!("s_addc_u32 s{}, s{}, 0", pair + 1, pair - 1));
+    for t in 0..channels {
+        let pair = S_FILTERS + 2 * t;
+        out.line(&format!("s_add_u32 s{S_WORK}, s{S_FIRST_OUTPUT}, {t}"));
+        out.line(&format!("s_min_u32 s{S_WORK}, s{S_WORK}, s{S_LAST}"));
+        out.line(&format!("s_mul_i32 s{S_WORK}, s{S_WORK}, s49"));
+        out.line(&format!("s_add_u32 s{pair}, s8, s{S_WORK}"));
+        out.line(&format!("s_addc_u32 s{}, s9, 0", pair + 1));
+    }
+    out.line(&format!("s_mov_b32 s{S_CHUNK}, 0"));
+    out.line(&format!("s_mov_b32 s{S_WEIGHT_OFFSET}, 0"));
+    out.comment("every accumulator from +0; the products a first tap's pairs add are +0 too");
+    for &(t, p) in &outputs {
+        out.line(&format!("v_mov_b32 v{}, 0", acc(t, p)));
+        out.line(&format!("v_mov_b32 v{}, 0", product(1, t, p)));
+    }
+    // the values of the chunk `further` chunks on, of kernel row `r`, into set `r`. Past the last
+    // chunk the same reads of the last channel: x moves a plane on only where a chunk follows the
+    // one just read
+    let values = |out: &mut Source, set: u32, r: u32, further: u32| {
+        for k in 0..columns {
+            out.line(&format!(
+                "global_load_dword v{}, v{}, s[6:7]",
+                value(set, k),
+                offset(r, k)
+            ));
         }
-    }
-    out.line(&format!("s_mov_b32 s{S_CHANNEL}, 0"));
-    for a in 0..DIRECT_TILE_CHANNELS * DIRECT_TILE_PIXELS {
-        out.line(&format!("v_mov_b32 v{}, 0", ACC + a));
-    }
-    out.comment("input channels ascending");
-    out.label(".Lchannel");
-    for t in 0..DIRECT_TILE_CHANNELS {
-        let pair = S_FILTER + 2 * t;
+        if r == 2 {
+            out.line(&format!("s_add_u32 s{S_WORK}, s{S_CHUNK}, {}", further + 1));
+            out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_CHUNKS}"));
+            out.line(&format!("s_cselect_b32 s{S_WORK}, s{S_PLANE_BYTES}, 0"));
+            out.line(&format!("s_add_u32 s6, s6, s{S_WORK}"));
+            out.line("s_addc_u32 s7, s7, 0");
+        }
+    };
+    // the weights of a chunk of kernel row `r` into set `s`: the four words that hold its three taps
+    // (the last row's from the word before its first tap, so the read stays in the filter)
+    let weights = |out: &mut Source, s: u32, r: u32| {
+        for t in 0..channels {
+            let (to, pair) = (weight(s, t), S_FILTERS + 2 * t);
+            out.line(&format!(
+                "s_load_dwordx4 s[{to}:{}], s[{pair}:{}], s{S_WEIGHT_OFFSET}",
+                to + 3,
+                pair + 1
+            ));
+        }
         out.line(&format!(
-            "s_load_dwordx8 s[{}:{}], s[{pair}:{}], 0x0",
-            S_WEIGHTS + 8 * t,
-            S_WEIGHTS + 8 * t + 7,
-            pair + 1
+            "s_add_u32 s{S_WEIGHT_OFFSET}, s{S_WEIGHT_OFFSET}, {}",
+            [12, 8, 16][r as usize]
         ));
-        out.line(&format!(
-            "s_load_dword s{}, s[{pair}:{}], 0x20",
-            S_LAST_TAPS + t,
-            pair + 1
-        ));
+    };
+    for first in 0..ahead {
+        values(&mut out, first % sets, first % 3, first);
     }
-    for q in 0..windows {
-        out.line(&format!(
-            "global_load_dword v{}, v{}, s[6:7]",
-            VALUES + q,
-            OFFSET + q
-        ));
-    }
-    out.line("s_waitcnt vmcnt(0) lgkmcnt(0)");
-    for q in 0..windows {
-        out.line(&format!(
-            "v_and_b32 v{}, v{}, v{}",
-            VALUES + q,
-            MASKS + q,
-            VALUES + q
-        ));
-    }
-    out.comment("kernel rows, then kernel columns: every output takes w * x, then the sum");
-    for i in 0..3 {
+    weights(&mut out, 0, 0);
+    // the kernel rows turn over three chunks, the weight sets and the taps' parity over two, the
+    // value sets over their count: the bodies are the least count all of them divide
+    let bodies = (1..).map(|n| 6 * n).find(|n| n % sets == 0).unwrap_or(6);
+    for body in 0..bodies {
+        let (r, set) = (body % 3, body % sets);
+        out.label(&format!(".Lchunk_{body}"));
+        out.comment(
+            "this chunk's values are in once only the next chunk's are in flight; its weights",
+        );
+        out.line(&format!("s_wait_loadcnt 0x{:x}", columns * (ahead - 1)));
+        out.line("s_wait_kmcnt 0x0");
+        values(&mut out, (body + ahead) % sets, (body + ahead) % 3, ahead);
+        out.line(&format!("s_add_u32 s{S_WORK}, s{S_CHUNK}, 1"));
+        out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_CHUNKS}"));
+        out.line(&format!("s_cbranch_scc0 .Lwalk_{body}"));
+        weights(&mut out, (body + 1) % 2, (body + 1) % 3);
+        out.label(&format!(".Lwalk_{body}"));
+        for k in 0..columns {
+            out.line(&format!(
+                "v_and_b32 v{}, v{}, v{}",
+                value(set, k),
+                mask(r, k),
+                value(set, k)
+            ));
+        }
         for j in 0..3 {
-            let tap = i * 3 + j;
-            for t in 0..DIRECT_TILE_CHANNELS {
-                let weight = if tap < 8 {
-                    S_WEIGHTS + 8 * t + tap
-                } else {
-                    S_LAST_TAPS + t
-                };
-                for p in 0..DIRECT_TILE_PIXELS {
-                    out.line(&format!(
-                        "v_mul_f32 v{}, s{weight}, v{}",
-                        TEMPORARY + p,
-                        VALUES + i * 6 + p + j
-                    ));
-                }
-                for p in 0..DIRECT_TILE_PIXELS {
-                    let acc = ACC + t * DIRECT_TILE_PIXELS + p;
-                    out.line(&format!("v_add_f32 v{acc}, v{acc}, v{}", TEMPORARY + p));
-                }
+            let q = (body + j) % 2;
+            for &(t, p) in &outputs {
+                out.line(&format!(
+                    "v_dual_mul_f32 v{}, s{}, v{} :: v_dual_add_f32 v{}, v{}, v{}",
+                    product(q, t, p),
+                    weight(body % 2, t) + j + u32::from(r == 2),
+                    value(set, p * stride + j),
+                    acc(t, p),
+                    acc(t, p),
+                    product(1 - q, t, p)
+                ));
             }
         }
+        out.line(&format!("s_add_u32 s{S_CHUNK}, s{S_CHUNK}, 1"));
+        out.line(&format!("s_cmp_lt_u32 s{S_CHUNK}, s{S_CHUNKS}"));
+        if body + 1 == bodies {
+            out.line("s_cbranch_scc1 .Lchunk_0");
+        } else {
+            out.line(&format!("s_cbranch_scc0 .Llast_{}", body % 2));
+        }
     }
-    out.line(&format!("s_add_u32 s6, s6, s{S_PLANE_BYTES}"));
-    out.line("s_addc_u32 s7, s7, 0");
-    for t in 0..DIRECT_TILE_CHANNELS {
-        let pair = S_FILTER + 2 * t;
-        out.line(&format!("s_add_u32 s{pair}, s{pair}, 36"));
-        out.line(&format!("s_addc_u32 s{}, s{}, 0", pair + 1, pair + 1));
+    out.comment("the last tap's sums: its products are the odd set after an odd chunk, the even set after an even one");
+    for q in [1, 0] {
+        out.label(&format!(".Llast_{q}"));
+        for &(t, p) in &outputs {
+            out.line(&format!(
+                "v_add_f32 v{}, v{}, v{}",
+                acc(t, p),
+                acc(t, p),
+                product(q, t, p)
+            ));
+        }
+        if q == 1 {
+            out.line("s_branch .Lwalked");
+        }
     }
-    out.line(&format!("s_add_u32 s{S_CHANNEL}, s{S_CHANNEL}, 1"));
-    out.line(&format!("s_cmp_lt_u32 s{S_CHANNEL}, s{S_CHANNELS}"));
-    out.line("s_cbranch_scc1 .Lchannel");
-
+    out.label(".Lwalked");
+    out.comment("every read ahead has landed before its register is used again");
+    out.line("s_wait_loadcnt 0x0");
     out.comment("the epilogue's words again: dst, bias, M, Ho, Wo and the flags");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dword s12, s[0:1], 0x34");
@@ -2115,21 +2243,25 @@ pub fn direct_tile() -> String {
         BIAS.trailing_zeros()
     ));
     out.line("s_cbranch_scc0 .Lunbiased");
-    out.line(&format!("s_lshl_b32 s16, s{S_FIRST_OUTPUT}, 2"));
-    out.line("s_add_u32 s10, s10, s16");
-    out.line("s_addc_u32 s11, s11, 0");
     // the biases land in s40.. (spent weights), clear of the flags word in s37
     const S_BIASES: u32 = 40;
-    out.line(&format!(
-        "s_load_dwordx8 s[{S_BIASES}:{}], s[10:11], 0x0",
-        S_BIASES + 7
-    ));
+    for t in 0..channels {
+        out.line(&format!("s_add_u32 s{S_WORK}, s{S_FIRST_OUTPUT}, {t}"));
+        out.line(&format!("s_min_u32 s{S_WORK}, s{S_WORK}, s{S_LAST}"));
+        out.line(&format!("s_lshl_b32 s{S_WORK}, s{S_WORK}, 2"));
+        out.line(&format!(
+            "s_load_dword s{}, s[10:11], s{S_WORK}",
+            S_BIASES + t
+        ));
+    }
     out.line("s_waitcnt lgkmcnt(0)");
-    for t in 0..DIRECT_TILE_CHANNELS {
-        for p in 0..DIRECT_TILE_PIXELS {
-            let acc = ACC + t * DIRECT_TILE_PIXELS + p;
-            out.line(&format!("v_add_f32 v{acc}, s{}, v{acc}", S_BIASES + t));
-        }
+    for &(t, p) in &outputs {
+        out.line(&format!(
+            "v_add_f32 v{}, s{}, v{}",
+            acc(t, p),
+            S_BIASES + t,
+            acc(t, p)
+        ));
     }
     out.label(".Lunbiased");
     out.comment("fusion F1: the Relu select on every output");
@@ -2138,25 +2270,22 @@ pub fn direct_tile() -> String {
         RELU.trailing_zeros()
     ));
     out.line("s_cbranch_scc0 .Lunrectified");
-    for a in 0..DIRECT_TILE_CHANNELS * DIRECT_TILE_PIXELS {
-        relu(&mut out, ACC + a);
+    for &(t, p) in &outputs {
+        relu(&mut out, acc(t, p));
     }
     out.label(".Lunrectified");
-    let values: Vec<u32> = (0..DIRECT_TILE_CHANNELS * DIRECT_TILE_PIXELS)
-        .map(|a| ACC + a)
-        .collect();
-    // the window's registers v40.. are spent after the walk
+    let results: Vec<u32> = outputs.iter().map(|&(t, p)| acc(t, p)).collect();
     silu(
         &mut out,
-        &values,
-        VALUES,
-        VALUES + SIGMOID_SCRATCH,
-        16,
+        &results,
+        V_SIGMOID,
+        V_SIGMOID + SIGMOID_SCRATCH,
+        S_SILU,
         FLAGS,
         ".Lstore",
     );
     out.label(".Lstore");
-    out.comment("dst moves to this batch's first output channel of the tile; a channel further is Ho * Wo * 4 bytes");
+    out.comment("dst moves to this batch's first output channel of the tile; a channel further is Ho * Wo * 4 bytes; the tile's real channels");
     out.line("s_mul_i32 s17, s14, s15");
     out.line("s_lshl_b32 s18, s17, 2");
     out.line(&format!("s_mul_i32 s19, s{S_BATCH}, s12"));
@@ -2164,38 +2293,45 @@ pub fn direct_tile() -> String {
     out.line("s_mul_i32 s19, s19, s18");
     out.line("s_add_u32 s4, s4, s19");
     out.line("s_addc_u32 s5, s5, 0");
-    out.line(&format!("v_lshlrev_b32 v{WORK}, 2, v{P0}"));
+    out.line(&format!("s_sub_u32 s16, s12, s{S_FIRST_OUTPUT}"));
     out.comment("a row of whole quads stores each channel's quad at once (16-byte aligned); else pixel by pixel");
-    out.line(&format!("s_and_b32 s19, s15, {}", DIRECT_TILE_PIXELS - 1));
+    out.line(&format!("s_and_b32 s19, s15, {}", pixels - 1));
     out.line("s_cmp_lg_u32 s19, 0");
     out.line("s_cbranch_scc1 .Lragged");
-    for t in 0..DIRECT_TILE_CHANNELS {
-        let first = ACC + t * DIRECT_TILE_PIXELS;
+    for t in 0..channels {
+        out.line(&format!("s_cmp_le_u32 s16, {t}"));
+        out.line("s_cbranch_scc1 .Ldone");
+        for p in 0..pixels {
+            out.line(&format!("v_mov_b32 v{}, v{}", V_STORE + p, acc(t, p)));
+        }
         out.line(&format!(
-            "global_store_dwordx4 v{WORK}, v[{first}:{}], s[4:5]",
-            first + 3
+            "global_store_dwordx4 v{v_at}, v[{V_STORE}:{}], s[4:5]",
+            V_STORE + pixels - 1
         ));
-        if t + 1 < DIRECT_TILE_CHANNELS {
-            out.line(&format!("v_add_nc_u32 v{WORK}, s18, v{WORK}"));
+        if t + 1 < channels {
+            out.line(&format!("v_add_nc_u32 v{v_at}, s18, v{v_at}"));
         }
     }
     out.line("s_branch .Ldone");
     out.label(".Lragged");
     out.line("s_mov_b32 s19, exec_lo");
-    for p in 0..DIRECT_TILE_PIXELS {
-        out.line(&format!("v_cmp_lt_u32 vcc_lo, {p}, v63"));
+    for p in 0..pixels {
+        out.line(&format!("v_cmp_lt_u32 vcc_lo, {p}, v{v_inside}"));
         out.line("s_and_b32 exec_lo, s19, vcc_lo");
-        out.line(&format!("v_mov_b32 v{TEMPORARY}, v{WORK}"));
-        for t in 0..DIRECT_TILE_CHANNELS {
+        out.line(&format!("v_mov_b32 v{v_ragged}, v{v_at}"));
+        for t in 0..channels {
+            out.line(&format!("s_cmp_le_u32 s16, {t}"));
+            out.line(&format!("s_cbranch_scc1 .Lragged_{p}"));
             out.line(&format!(
-                "global_store_dword v{TEMPORARY}, v{}, s[4:5] offset:{}",
-                ACC + t * DIRECT_TILE_PIXELS + p,
+                "global_store_dword v{v_ragged}, v{}, s[4:5] offset:{}",
+                acc(t, p),
                 4 * p
             ));
-            if t + 1 < DIRECT_TILE_CHANNELS {
-                out.line(&format!("v_add_nc_u32 v{TEMPORARY}, s18, v{TEMPORARY}"));
+            if t + 1 < channels {
+                out.line(&format!("v_add_nc_u32 v{v_ragged}, s18, v{v_ragged}"));
             }
         }
+        out.label(&format!(".Lragged_{p}"));
     }
     out.label(".Ldone");
     out.line("s_endpgm");

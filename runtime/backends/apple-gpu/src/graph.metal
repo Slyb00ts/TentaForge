@@ -116,16 +116,38 @@ template <uint ROWS, uint PX>
 inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan span, device uchar *arena,
                          device uchar *outputs, device const uchar *weights, device const uchar *inputs) {
     const uint head = g.w[base];
-    float held[ROWS * PX];
-    for (uint n = 0; n < ROWS * PX; ++n) {
-        held[n] = (head & 256u) != 0 ? x[n] : 0.0f;
-    }
     const uint count = head & 255u;
+    // A SiLU (the first value held back, a Sigmoid, a Mul by the held value: what follows most convolutions)
+    // runs as its two expressions with no operation decoded: the Sigmoid's own expression and the product,
+    // whose two operands the Mul takes in either order to the same bits.
+    if (head == (256u | 2u) && (g.w[base + 1] & 0xFFFFu) == (2u | 256u)
+        && (g.w[base + 5] & 0x8EFFu) == (23u | (4u << 9))) {
+        for (uint n = 0; n < ROWS * PX; ++n) {
+            const float v = x[n];
+            const float t = isnan(v) ? v : 1.0f / (1.0f + precise::exp(-v));
+            x[n] = t * v;
+        }
+        return;
+    }
+    float held[ROWS * PX];
+    if ((head & 256u) != 0) {
+        for (uint n = 0; n < ROWS * PX; ++n) {
+            held[n] = x[n];
+        }
+    }
     for (uint k = 0; k < count; ++k) {
         const uint at_word = base + 1 + 4 * k;
         const uint op = g.w[at_word];
         const uint code = op & 255u;
-        if (code == 3u) {
+        if (code == 1u) {
+            for (uint n = 0; n < ROWS * PX; ++n) {
+                x[n] = (x[n] > 0.0f || isnan(x[n])) ? x[n] : 0.0f;
+            }
+        } else if (code == 2u) {
+            for (uint n = 0; n < ROWS * PX; ++n) {
+                x[n] = isnan(x[n]) ? x[n] : 1.0f / (1.0f + precise::exp(-x[n]));
+            }
+        } else if (code == 3u) {
             const float alpha = as_type<float>(g.w[at_word + 2]), beta = as_type<float>(g.w[at_word + 3]);
             for (uint n = 0; n < ROWS * PX; ++n) {
                 const float v = alpha * x[n] + beta;
@@ -137,16 +159,20 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
                 x[n] = chain_unary(code, x[n]);
             }
         } else {
+            // The operation's other operand for every value first, then the operation over them all.
             const uint mode = (op >> 9) & 7u;
-            const uint p1 = g.w[at_word + 2], p2 = g.w[at_word + 3];
-            const bool per_channel = mode == 3u && p1 == span.plane && p2 == span.m;
-            device const float *side = src_ptr(arena, outputs, weights, inputs, (op >> 12) & 3u, g.w[at_word + 1]);
-            const bool stream_is_a = ((op >> 8) & 1u) != 0;
-            for (uint r = 0; r < ROWS; ++r) {
-                for (uint p = 0; p < PX; ++p) {
-                    const uint n = r * PX + p;
-                    float y = held[n];
-                    if (mode != 4u) {
+            float y[ROWS * PX];
+            if (mode == 4u) {
+                for (uint n = 0; n < ROWS * PX; ++n) {
+                    y[n] = held[n];
+                }
+            } else {
+                const uint p1 = g.w[at_word + 2], p2 = g.w[at_word + 3];
+                const bool per_channel = mode == 3u && p1 == span.plane && p2 == span.m;
+                device const float *side =
+                    src_ptr(arena, outputs, weights, inputs, (op >> 12) & 3u, g.w[at_word + 1]);
+                for (uint r = 0; r < ROWS; ++r) {
+                    for (uint p = 0; p < PX; ++p) {
                         uint i = span.at0 + r * span.at_step + p;
                         if (mode == 1u) {
                             i = 0;
@@ -157,16 +183,26 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
                         } else if (mode == 3u) {
                             i = (i / p1) % p2;
                         }
-                        y = p < span.live ? side[i] : 0.0f;
+                        y[r * PX + p] = p < span.live ? side[i] : 0.0f;
                     }
-                    const float a = stream_is_a ? x[n] : y;
-                    const float b = stream_is_a ? y : x[n];
-                    switch (code) {
-                        case 21: x[n] = a + b; break;
-                        case 22: x[n] = a - b; break;
-                        case 23: x[n] = a * b; break;
-                        default: x[n] = a / b; break;
-                    }
+                }
+            }
+            const bool stream_is_a = ((op >> 8) & 1u) != 0;
+            if (code == 21u) {
+                for (uint n = 0; n < ROWS * PX; ++n) {
+                    x[n] = stream_is_a ? x[n] + y[n] : y[n] + x[n];
+                }
+            } else if (code == 22u) {
+                for (uint n = 0; n < ROWS * PX; ++n) {
+                    x[n] = stream_is_a ? x[n] - y[n] : y[n] - x[n];
+                }
+            } else if (code == 23u) {
+                for (uint n = 0; n < ROWS * PX; ++n) {
+                    x[n] = stream_is_a ? x[n] * y[n] : y[n] * x[n];
+                }
+            } else {
+                for (uint n = 0; n < ROWS * PX; ++n) {
+                    x[n] = stream_is_a ? x[n] / y[n] : y[n] / x[n];
                 }
             }
         }

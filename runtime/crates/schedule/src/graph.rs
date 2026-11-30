@@ -3984,7 +3984,7 @@ pub fn place_copies(
         .map(|(_, step)| step)
         .collect();
     Ok(
-        plan_owned(program, before, &inside, &kept, Fit::First)?.map(|arena| CopyPlacement {
+        plan_owned_either(program, before, &inside, &kept)?.map(|arena| CopyPlacement {
             elided: elided.into_iter().collect(),
             arena,
             inside,
@@ -4014,7 +4014,30 @@ pub fn plan_stated_steps(
         return Ok(None);
     };
     let kept: Vec<&PlacedStep> = steps.iter().collect();
-    plan_owned(program, before, &inside, &kept, Fit::First)
+    plan_owned_either(program, before, &inside, &kept)
+}
+
+/// **The plan of a list by both placements, the smaller arena of the two** (first fit on a tie): by
+/// first fit, and with each value first tried at the place the plan before gave it
+/// ([`Fit::Before`]). A list planned from nothing by first fit can come out larger than the plan it
+/// was handed: where an earlier rewrite freed the arena's first slot, the next value takes it and a
+/// large value behind finds no run of its size (the Apple GPU's recognition graph grew by one small
+/// value under [`place_copies`] after [`group_steps`] had kept the plan). The places of the plan
+/// before are a plan that is known to fit.
+fn plan_owned_either(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    inside: &BTreeMap<u32, (u32, u64)>,
+    kept: &[&PlacedStep],
+) -> Result<Option<ArenaPlan>, GraphRefusal> {
+    let first = plan_owned(program, before, inside, kept, Fit::First)?;
+    let had = plan_owned(program, before, inside, kept, Fit::Before)?;
+    Ok(match (first, had) {
+        (Some(first), Some(had)) if had.arena_bytes_per_seat < first.arena_bytes_per_seat => {
+            Some(had)
+        }
+        (first, had) => first.or(had),
+    })
 }
 
 /// The views of [`plan_stated_steps`], each resolved to the value that owns its bytes; `None` on a

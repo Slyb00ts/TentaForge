@@ -103,7 +103,7 @@ fn weight_offsets(head: &OnnxGraphHead) -> Vec<u64> {
 
 /// **C12's backend half and the kernel selection**: YuNet's fused plan is 71 dispatches — 26
 /// pointwise Conv (all on the pointwise program, the wave product), 26 depthwise (the 20 depthwise layers and the six 1 → 1 score heads, whose group
-/// is their one channel), 1 direct (the stem), 4 MaxPool, 2 Add
+/// is their one channel), the stem on the tiled direct walk of stride two, 4 MaxPool, 2 Add
 /// with the F2 gather and 12 strided port copies — with F1 ×15, F2 ×2 and F3 ×12 (6 with a
 /// Sigmoid), every barrier the shared `dispatch_order` derives (52) and the last dispatch, which
 /// carries the completion signal.
@@ -126,10 +126,10 @@ fn yunet_plans_into_the_shared_fused_program_with_its_kernels_and_barriers() {
         [
             (GraphKernel::ConvPointwise, 26),
             (GraphKernel::ConvDepthwise3, 26),
-            (GraphKernel::ConvDirect, 1),
             (GraphKernel::MaxPool, 4),
             (GraphKernel::Add, 2),
             (GraphKernel::CopyStrided, 12),
+            (GraphKernel::ConvDirectTileStrided, 1),
         ]
     );
     let sites = plan.sites();
@@ -272,9 +272,9 @@ fn the_answered_arena_carries_the_per_load_device_bytes() {
     const G: u64 = 2 * 1024 * 1024;
     // A context-save area of 30 MiB (the R9700 reports its own; this is arithmetic).
     let cwsr = 30 * 1024 * 1024;
-    let executor = G /* code, 884,736 B */ + G /* EOP */ + (30 * G / 2 + G);
+    let executor = G /* code, 995,328 B */ + G /* EOP */ + (30 * G / 2 + G);
     let geometry = G;
-    assert_eq!(GRAPH_CODE_BYTES, 884_736);
+    assert_eq!(GRAPH_CODE_BYTES, 995_328);
     // YuNet's seat buffer: the arena, the input copy and one copy's tail page — 21,303,296 bytes,
     // 23,068,672 granule-charged (eleven granules).
     let seat = 16_384_000 + 4_915_200 + 4_096;
@@ -819,10 +819,12 @@ fn a_hardswish_rides_the_chain_before_it() {
     assert_eq!(chained.unordered_hazards(&program), Vec::new());
 }
 
-/// **A written graph of 3x3 Convs the tiled direct walk takes** (TF-P02-080): `x` `[1, 6, 24, 24]` into two
-/// 6 → 8 Convs of group one and stride one (54 patch rows each, under the lowering's 64): one with a bias
-/// and its padding on every side, one without a bias and with uneven padding (`[1, 0, 1, 2]`); their sum is
-/// `y` `[1, 8, 24, 24]`.
+/// **A written graph of 3x3 Convs the tiled direct walks take** (TF-P02-080, TF-P02-104): `x`
+/// `[1, 6, 24, 24]` into two 6 → 8 Convs of group one and stride one (54 patch rows each, under the
+/// lowering's 64: the direct program's without the walk): `a` with a bias, its padding on every side and
+/// its SiLU (`σ · x`), `b` without a bias and with uneven padding (`[1, 0, 1, 2]`). Each feeds an 8 → 8
+/// Conv of stride two (72 patch rows: the lowering's without the walk), `c` with a bias and `d` with its
+/// SiLU (`x · σ`); their sum is `y` `[1, 8, 12, 12]`.
 pub(super) fn direct_tile_graph() -> Vec<u8> {
     use super::graph_card_tests::onnx_writer::{floats, ints_attribute, model, node, value_info};
     let values = |count: u64, salt: u64| -> Vec<f32> {
@@ -838,22 +840,32 @@ pub(super) fn direct_tile_graph() -> Vec<u8> {
     model(
         &[
             node("Conv", &["x", "wa", "ba"], &["a"], &conv2d(3, 1, 1, 1)),
+            node("Sigmoid", &["a"], &["sa"], &[]),
+            node("Mul", &["sa", "a"], &["a2"], &[]),
             node("Conv", &["x", "wb"], &["b"], &uneven),
-            node("Add", &["a", "b"], &["y"], &[]),
+            node("Conv", &["a2", "wc", "bc"], &["c"], &conv2d(3, 1, 2, 1)),
+            node("Conv", &["b", "wd"], &["d"], &conv2d(3, 1, 2, 1)),
+            node("Sigmoid", &["d"], &["sd"], &[]),
+            node("Mul", &["d", "sd"], &["d2"], &[]),
+            node("Add", &["c", "d2"], &["y"], &[]),
         ],
         &[
             floats("wa", &[8, 6, 3, 3], &values(8 * 6 * 9, 1)),
             floats("ba", &[8], &values(8, 2)),
             floats("wb", &[8, 6, 3, 3], &values(8 * 6 * 9, 3)),
+            floats("wc", &[8, 8, 3, 3], &values(8 * 8 * 9, 4)),
+            floats("bc", &[8], &values(8, 5)),
+            floats("wd", &[8, 8, 3, 3], &values(8 * 8 * 9, 6)),
         ],
         &[value_info("x", &[1, 6, 24, 24])],
-        &value_info("y", &[1, 8, 24, 24]),
+        &value_info("y", &[1, 8, 12, 12]),
     )
 }
 
-/// **The written 3x3 Convs run the tiled direct walk**: every Conv of [`direct_tile_graph`] is
-/// `ConvDirectTile`, and with the walk held off (`graph::DirectWalks`) every one is `ConvDirect`, the
-/// same dispatches otherwise.
+/// **The written 3x3 Convs run the tiled direct walks**: the Convs of [`direct_tile_graph`] run the
+/// narrow walk of their stride (their planes are small), two of each, and each SiLU is its walk's
+/// epilogue; with the walks held off (`graph::DirectWalks`) the two of 54 patch rows are `ConvDirect`
+/// and the two of 72 are lowered to their patch matrix and the product, two dispatches more.
 #[test]
 fn written_3x3_convs_run_the_tiled_direct_walk() {
     let lock = crate::plugin::executor::plugin_lock();
@@ -868,40 +880,67 @@ fn written_3x3_convs_run_the_tiled_direct_walk() {
         plan.kernels(),
         direct.kernels()
     );
-    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTile), 2);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileNarrow), 2);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileStridedNarrow), 2);
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 0);
     assert_eq!(count_of(&direct, GraphKernel::ConvDirect), 2);
-    assert_eq!(plan.dispatches(), direct.dispatches());
+    assert_eq!(count_of(&direct, GraphKernel::ConvPatches), 2);
+    assert_eq!(count_of(&direct, GraphKernel::Chain), 0);
+    assert_eq!(plan.dispatches() + 2, direct.dispatches());
+    assert_eq!(plan.patches_bytes(), 0);
     assert_eq!(plan.unordered_hazards(&program), Vec::new());
+    assert_eq!(direct.unordered_hazards(&program), Vec::new());
+    // the plan's choice between the two walks of a stride is by the Conv's own output plane
+    let chosen = |stride: u64, side: u64| {
+        graph::direct_tile_of(
+            &crate::emitter::graph_program::GraphConvShape {
+                group: 1,
+                kernel: [3, 3],
+                pads: [1; 4],
+                strides: [stride, stride],
+                dilations: [1, 1],
+            },
+            &[1, 16, side * stride, side * stride],
+            &[16, 16, 3, 3],
+        )
+    };
+    assert_eq!(chosen(1, 199), Some(GraphKernel::ConvDirectTileNarrow));
+    assert_eq!(chosen(1, 200), Some(GraphKernel::ConvDirectTile));
+    assert_eq!(
+        chosen(2, 51),
+        Some(GraphKernel::ConvDirectTileStridedNarrow)
+    );
+    assert_eq!(chosen(2, 52), Some(GraphKernel::ConvDirectTileStrided));
+    assert_eq!(chosen(3, 52), None);
 }
 
 /// **A Conv the direct program ran becomes its patch matrix and the product over it**: in a written
-/// graph, the 3x3 Convs of `32 · 9 = 288` and `40 · 9 = 360` patch rows (one with a bias, one of stride
-/// two without) each run as two dispatches, `ConvPatches` then the pointwise program (the wave
-/// product), both with the
-/// barrier bit; the 3x3 Conv of `6 · 9 = 54` rows (under the lowering's 64; group one, stride one,
-/// eight output channels) runs the tiled direct walk, and the grouped Conv stays on the direct program. The seat's buffer grows by one patch region, the largest matrix
-/// (`288 × 24 × 24` floats, 663,552 bytes), after the input copy's tail; the staging stays the host's
-/// figure.
+/// graph, the 5x5 Convs of `32 · 25 = 800` and `40 · 25 = 1000` patch rows (one with a bias, one of
+/// stride two without; no tiled direct walk takes a 5x5) each run as two dispatches, `ConvPatches` then
+/// the pointwise program (the wave product), both with the barrier bit; the 3x3 Conv of group one runs
+/// its tiled direct walk, and the grouped Conv stays on the direct program. The seat's buffer grows by
+/// one patch region, the largest matrix (`800 × 24 × 24` floats), after the input copy's tail; the
+/// staging stays the host's figure.
 ///
 /// **Mutation.** Lower a Conv under 64 patch rows or a grouped one, drop a barrier, size the region
 /// by the last matrix instead of the largest, or charge the region nowhere: a figure below changes.
 #[test]
-fn written_3x3_convs_run_as_their_patch_matrix_and_the_tiled_product() {
+fn written_wide_convs_run_as_their_patch_matrix_and_the_product() {
     // the card controls switch the lowering off under this lock (`graph::DirectConvs`)
     let _lock = crate::plugin::executor::plugin_lock();
     use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
     let values = |count: u64| vec![0.25_f32; count as usize];
     let bytes = model(
         &[
-            node("Conv", &["x", "wa", "ba"], &["a"], &conv2d(3, 1, 1, 1)),
-            node("Conv", &["a", "wb"], &["b"], &conv2d(3, 1, 2, 1)),
+            node("Conv", &["x", "wa", "ba"], &["a"], &conv2d(5, 2, 1, 1)),
+            node("Conv", &["a", "wb"], &["b"], &conv2d(5, 2, 2, 1)),
             node("Conv", &["b", "wc"], &["c"], &conv2d(3, 1, 1, 1)),
             node("Conv", &["c", "wd"], &["y"], &conv2d(3, 1, 1, 2)),
         ],
         &[
-            floats("wa", &[40, 32, 3, 3], &values(40 * 32 * 9)),
+            floats("wa", &[40, 32, 5, 5], &values(40 * 32 * 25)),
             floats("ba", &[40], &values(40)),
-            floats("wb", &[6, 40, 3, 3], &values(6 * 40 * 9)),
+            floats("wb", &[6, 40, 5, 5], &values(6 * 40 * 25)),
             floats("wc", &[8, 6, 3, 3], &values(8 * 6 * 9)),
             floats("wd", &[8, 4, 3, 3], &values(8 * 4 * 9)),
         ],
@@ -922,18 +961,18 @@ fn written_3x3_convs_run_as_their_patch_matrix_and_the_tiled_product() {
             GraphKernel::ConvPointwise,
             GraphKernel::ConvPatches,
             GraphKernel::ConvPointwise,
-            GraphKernel::ConvDirectTile,
+            GraphKernel::ConvDirectTileNarrow,
             GraphKernel::ConvDirect,
         ]
     );
     assert!(kernels[6..].iter().all(|k| *k == GraphKernel::CopyStrided));
     let barriers = plan.barriers();
     assert!((0..4).all(|index| barriers.contains(&index)));
-    assert_eq!(plan.patches_bytes(), 288 * 24 * 24 * 4);
+    assert_eq!(plan.patches_bytes(), 800 * 24 * 24 * 4);
     let input = 32 * 24 * 24 * 4;
     assert_eq!(
         plan.seat_device_bytes(),
-        page(plan.arena()) + page(input) + 4_096 + page(288 * 24 * 24 * 4)
+        page(plan.arena()) + page(input) + 4_096 + page(800 * 24 * 24 * 4)
     );
     assert_eq!(
         Some(plan.staging_bytes()),
@@ -942,7 +981,7 @@ fn written_3x3_convs_run_as_their_patch_matrix_and_the_tiled_product() {
 }
 
 /// **The lowering takes only the kernel-argument blocks the host's staging holds**: a chain of twelve
-/// 3x3 Convs of `8 · 9 = 72` patch rows is twelve dispatches and its port copies on the host's figure
+/// 5x5 Convs of `8 · 25 = 200` patch rows is twelve dispatches and its port copies on the host's figure
 /// (one 4 KiB page of 192-byte blocks: 21), so only the first `21 − dispatches` Convs are lowered and
 /// the rest keep the direct program; the plan's argument blocks still fit the staging.
 #[test]
@@ -964,12 +1003,12 @@ fn the_lowering_stops_where_the_hosts_argument_page_ends() {
             "Conv",
             &[names[k].as_str(), weights[k].as_str()],
             &[output],
-            &conv2d(3, 1, 1, 1),
+            &conv2d(5, 2, 1, 1),
         ));
     }
     let initializers: Vec<Vec<u8>> = weights
         .iter()
-        .map(|name| floats(name, &[8, 8, 3, 3], &vec![0.125_f32; 8 * 8 * 9]))
+        .map(|name| floats(name, &[8, 8, 5, 5], &vec![0.125_f32; 8 * 8 * 25]))
         .collect();
     let bytes = model(
         &nodes,
@@ -985,10 +1024,10 @@ fn the_lowering_stops_where_the_hosts_argument_page_ends() {
         .iter()
         .filter(|k| **k == GraphKernel::ConvPatches)
         .count();
-    // a Conv the lowering leaves runs the direct program or the tiled direct walk
+    // a Conv the lowering leaves runs the direct program
     let direct = kernels
         .iter()
-        .filter(|k| matches!(k, GraphKernel::ConvDirect | GraphKernel::ConvDirectTile))
+        .filter(|k| **k == GraphKernel::ConvDirect)
         .count();
     println!("argument-page lowering host_dispatches={hosts} lowered={lowered} direct={direct}");
     assert_eq!(lowered, 4_096 / 192 - hosts);
@@ -1039,19 +1078,19 @@ fn count_of(plan: &graph::CardPlan, kernel: GraphKernel) -> usize {
     plan.kernels().iter().filter(|k| **k == kernel).count()
 }
 
-/// **YOLOX-tiny's plan** (`yolox_tiny.onnx`, SHA-256 `427cc366…`): its 31 group-one 3x3 Convs, each of
-/// at least 108 patch rows, run as the patch matrix and the tiled product: 31 more dispatches than the
-/// direct plan's 221, no direct Conv left, and one patch region of the largest matrix (the stem's
-/// `12 · 9 = 108` rows of `208²` pixels). Every one of its 74 SiLUs is its Conv's epilogue (the planner
-/// plans the grouped list, so a SiLU's result never takes the bytes of its Conv's input); the 7 that run
-/// on into an Add leave that Add a dispatch, so 67 dispatches go and no chain is left: 252 − 67 = 185.
-/// Its Focus (eight Slices and four Concat parts) is one strided view (−11); one level of its head
+/// **YOLOX-tiny's plan** (`yolox_tiny.onnx`, SHA-256 `427cc366…`): its 31 group-one 3x3 Convs each run
+/// a tiled direct walk (25 of stride one, the stem's at `208²` on the wide walk; 6 of stride two, the
+/// two whose output plane is `52²` or more on the wide one), so no patch matrix and no direct Conv is
+/// left and the direct plan's 221 dispatches are not added to. Every one of its 74 SiLUs is its Conv's
+/// epilogue (the planner plans the grouped list, so a SiLU's result never takes the bytes of its Conv's
+/// input); the 7 that run on into an Add leave that Add a dispatch, so 67 dispatches go and no chain is
+/// left. Its Focus (eight Slices and four Concat parts) is one strided view (−11); one level of its head
 /// writes its three Concat parts straight into the `[1, 85, 3549]` Concat, whose own part for it goes
 /// (−1; the other levels' results share bytes with values still in use and keep their parts); 32 parts
 /// of its Concats each land as one run of their result, so the dispatch that computes the operand
-/// writes it there (`place_steps`, −32): 141 dispatches, 8 copies.
+/// writes it there (`place_steps`, −32): 110 dispatches, 8 copies.
 #[test]
-fn the_yolox_plan_lowers_every_direct_conv() {
+fn the_yolox_plan_walks_every_3x3_conv() {
     let Some(plan) = detector_plan(
         tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
         &[],
@@ -1063,7 +1102,11 @@ fn the_yolox_plan_lowers_every_direct_conv() {
         plan.dispatches(),
         histogram(&plan)
     );
-    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 31);
+    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 0);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTile), 1);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileNarrow), 24);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileStrided), 2);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileStridedNarrow), 4);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 0);
     assert_eq!(count_of(&plan, GraphKernel::Chain), 0);
     let operations = plan.operations();
@@ -1073,17 +1116,17 @@ fn the_yolox_plan_lowers_every_direct_conv() {
     assert_eq!(named("ConcatInto"), 3);
     assert_eq!(named("Add"), 7);
     assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 1 - 32);
-    assert_eq!(plan.dispatches(), 221 + 31 - 67 - 11 - 1 - 32);
-    assert_eq!(plan.patches_bytes(), 108 * 208 * 208 * 4);
+    assert_eq!(plan.dispatches(), 221 - 67 - 11 - 1 - 32);
+    assert_eq!(plan.patches_bytes(), 0);
 }
 
 /// **The PP-OCR detector's plan** (`ppocrv5_det.onnx`, SHA-256 `1eb7b4f7…`, at its served 960 canvas):
-/// its five 96 → 24 3x3 Convs of 864 patch rows are lowered at the `30²`, `60²` and `120²` levels; the
-/// two at `240²` (190 MiB of patch matrix) run the tiled direct walk (24 output channels, three tiles
-/// of eight), and the stem (27 rows, stride two) keeps the direct program. The patch region is the
-/// `120²` level's matrix.
+/// its five 96 → 24 3x3 Convs run a tiled direct walk, the two at `240²` the wide one and those at
+/// `30²`, `60²` and `120²` the narrow one (24 output channels: three tiles of eight or six of four), and
+/// the stem (stride two, `480²`) the wide walk of stride two. No Conv is lowered and none keeps the
+/// direct program, so the plan holds no patch region.
 #[test]
-fn the_ppocr_detector_plan_lowers_its_wide_convs() {
+fn the_ppocr_detector_plan_walks_its_3x3_convs() {
     let Some(plan) = detector_plan(
         tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
         &[
@@ -1099,25 +1142,27 @@ fn the_ppocr_detector_plan_lowers_its_wide_convs() {
         plan.dispatches(),
         histogram(&plan)
     );
-    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 3);
+    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 0);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirectTile), 2);
-    assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 1);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileNarrow), 3);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileStrided), 1);
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 0);
     // the 24 PP-LCNet blocks' HardSigmoid and Mul ride the chain before them (`chain_of`), eight of the ten
     // squeeze-excitation gates' HardSigmoids the chain of their producer (a lone Add's too, its records in
     // the Add's own geometry slot), and four Concat parts are written where their result lies
     // (`place_steps`): 57 chains, 2 HardSigmoids of their own
     assert_eq!(count_of(&plan, GraphKernel::Chain), 57);
     assert_eq!(count_of(&plan, GraphKernel::Unary), 2);
-    assert_eq!(plan.dispatches(), 152);
-    assert_eq!(plan.patches_bytes(), 864 * 120 * 120 * 4);
+    assert_eq!(plan.dispatches(), 149);
+    assert_eq!(plan.patches_bytes(), 0);
 }
 
 // ---- the SiLU epilogue (TF-P02-080, YOLOX) ------------------------------------------------------
 
 /// **A written graph of every Conv program followed by its SiLU** (`Sigmoid`, then `Mul` of the Conv's
 /// result with it), in both Mul orders, each a branch reading an input port (so no SiLU's result can
-/// take the bytes of the value its Conv reads): a lane pointwise Conv (`x8`, a bias, `x · σ`), a 3x3 Conv
-/// of 72 patch rows (lowered, `σ · x`), a tiled pointwise Conv (`x64`, a bias), a 3x3 depthwise
+/// take the bytes of the value its Conv reads): a lane pointwise Conv (`x8`, a bias, `x · σ`), a 5x5 Conv
+/// of 200 patch rows (lowered, `σ · x`), a tiled pointwise Conv (`x64`, a bias), a 3x3 depthwise
 /// (`σ · x`), a 5x5 depthwise with a bias, a grouped 3x3 (the direct program), and a last lane Conv whose
 /// SiLU runs on into an Add of the Conv's result (a chain of three, which no epilogue takes); the seven
 /// branches are summed. The weights are `weight(k)`; inputs `x8` `[1, 8, 16, 16]` and `x64`
@@ -1145,7 +1190,7 @@ pub(super) fn silu_graph(weight: impl Fn(usize) -> f32) -> Vec<u8> {
         &conv2d(1, 0, 1, 1),
     )];
     nodes.extend(silu("a", "sa", "a2", false));
-    nodes.push(node("Conv", &["x8", "w2"], &["b"], &conv2d(3, 1, 1, 1)));
+    nodes.push(node("Conv", &["x8", "w2"], &["b"], &conv2d(5, 2, 1, 1)));
     nodes.extend(silu("b", "sb", "b2", true));
     nodes.push(node(
         "Conv",
@@ -1179,7 +1224,7 @@ pub(super) fn silu_graph(weight: impl Fn(usize) -> f32) -> Vec<u8> {
         &[
             floats("w1", &[8, 8, 1, 1], &values(64, 1)),
             floats("b1", &[8], &values(8, 2)),
-            floats("w2", &[8, 8, 3, 3], &values(8 * 72, 3)),
+            floats("w2", &[8, 8, 5, 5], &values(8 * 200, 3)),
             floats("w3", &[8, 64, 1, 1], &values(8 * 64, 4)),
             floats("b3", &[8], &values(8, 5)),
             floats("w4", &[8, 1, 3, 3], &values(8 * 9, 6)),

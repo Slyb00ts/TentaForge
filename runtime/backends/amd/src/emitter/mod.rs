@@ -128,6 +128,9 @@ mod graph_conv_depthwise;
 mod graph_conv_depthwise3;
 mod graph_conv_direct;
 mod graph_conv_direct_tile;
+mod graph_conv_direct_tile_narrow;
+mod graph_conv_direct_tile_strided;
+mod graph_conv_direct_tile_strided_narrow;
 mod graph_conv_patches;
 mod graph_conv_pointwise;
 mod graph_conv_pointwise_tile;
@@ -627,6 +630,9 @@ pub enum Instruction {
     GraphConvPointwiseTileProgram,
     GraphConvPatchesProgram,
     GraphConvDirectTileProgram,
+    GraphConvDirectTileNarrowProgram,
+    GraphConvDirectTileStridedProgram,
+    GraphConvDirectTileStridedNarrowProgram,
     GraphEmbeddingProgram,
     GraphLayerNormProgram,
     GraphChainProgram,
@@ -7267,6 +7273,18 @@ impl Emitter {
                 output.extend_from_slice(&graph_conv_direct_tile::program());
                 return Ok(());
             }
+            Instruction::GraphConvDirectTileNarrowProgram => {
+                output.extend_from_slice(&graph_conv_direct_tile_narrow::program());
+                return Ok(());
+            }
+            Instruction::GraphConvDirectTileStridedProgram => {
+                output.extend_from_slice(&graph_conv_direct_tile_strided::program());
+                return Ok(());
+            }
+            Instruction::GraphConvDirectTileStridedNarrowProgram => {
+                output.extend_from_slice(&graph_conv_direct_tile_strided_narrow::program());
+                return Ok(());
+            }
             Instruction::GraphConvPointwiseTileProgram => {
                 output.extend_from_slice(&graph_conv_pointwise_tile::program());
                 return Ok(());
@@ -8626,6 +8644,18 @@ impl Emitter {
         object::build_graph_conv_direct_tile(self)
     }
 
+    pub fn emit_graph_conv_direct_tile_narrow(self) -> Result<NativeModule, EmitterError> {
+        object::build_graph_conv_direct_tile_narrow(self)
+    }
+
+    pub fn emit_graph_conv_direct_tile_strided(self) -> Result<NativeModule, EmitterError> {
+        object::build_graph_conv_direct_tile_strided(self)
+    }
+
+    pub fn emit_graph_conv_direct_tile_strided_narrow(self) -> Result<NativeModule, EmitterError> {
+        object::build_graph_conv_direct_tile_strided_narrow(self)
+    }
+
     pub fn emit_graph_conv_pointwise_tile(self) -> Result<NativeModule, EmitterError> {
         object::build_graph_conv_pointwise_tile(self)
     }
@@ -9886,6 +9916,18 @@ fn graph_conv_patches_program() -> [Instruction; 1] {
 
 fn graph_conv_direct_tile_program() -> [Instruction; 1] {
     [Instruction::GraphConvDirectTileProgram]
+}
+
+fn graph_conv_direct_tile_narrow_program() -> [Instruction; 1] {
+    [Instruction::GraphConvDirectTileNarrowProgram]
+}
+
+fn graph_conv_direct_tile_strided_program() -> [Instruction; 1] {
+    [Instruction::GraphConvDirectTileStridedProgram]
+}
+
+fn graph_conv_direct_tile_strided_narrow_program() -> [Instruction; 1] {
+    [Instruction::GraphConvDirectTileStridedNarrowProgram]
 }
 
 fn graph_conv_pointwise_tile_program() -> [Instruction; 1] {
