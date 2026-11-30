@@ -25,9 +25,9 @@ use tenta_execution_artifact::{
     onnx_graph_body_hash, onnx_graph_dtype_width,
 };
 use tenta_schedule::graph::{
-    ArenaPlan, CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
-    PlacedCopy, PlacedStep, ValueLocation, concat_part_run, place_copies, plan_stated_steps,
-    slice_run,
+    CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember,
+    GroupRole, GroupSource, GroupStep, PlacedCopy, PlacedStep, ValueLocation, concat_part_run,
+    group_steps, place_copies, slice_run,
 };
 
 /// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
@@ -203,8 +203,10 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) model: Option<u64>,
     pub(crate) program: Arc<GraphProgram>,
     pub(crate) fused: Arc<FusedProgram>,
-    /// The dispatches the load's placement took out of the list (`place_graph_copies`).
+    /// The dispatches the load's placement took out of the list (`plan_graph_list`).
     pub(crate) elided: Arc<Vec<(usize, usize)>>,
+    /// The dispatches that run as one (`plan_graph_list`).
+    pub(crate) groups: Arc<StepGroups>,
     pub(crate) seats: u32,
     pub(crate) max_requests: u32,
     /// One seat's arena in bytes (the plan's, page-charged). The answered `arena_bytes_per_seat`
@@ -593,124 +595,264 @@ fn concat_part_at(
     concat_part_run(program, write, *axis, reads, part)
 }
 
-/// The most operations a convolution runs in its epilogue (`graph_engine::chain`'s own bound,
-/// which is held equal to this one there).
-pub(crate) const EPILOGUE_STEPS: usize = 8;
+/// The most operations a convolution runs in its epilogue and a chain runs in all (the words a
+/// dispatch has after its own: `graph_engine::chain` holds its layout to these).
+pub(crate) const EPILOGUE_OPS: usize = 8;
+pub(crate) const CHAIN_OPS: usize = 14;
 
-/// Whether a node is an elementwise operation a chain may take after a convolution.
-fn joins_an_epilogue(op: &GraphOp) -> bool {
-    matches!(
-        op,
-        GraphOp::Add
-            | GraphOp::Sub
-            | GraphOp::Mul
-            | GraphOp::Div
-            | GraphOp::Relu
-            | GraphOp::Sigmoid
-            | GraphOp::HardSigmoid { .. }
-            | GraphOp::Tanh
-            | GraphOp::Erf
-            | GraphOp::Exp
-            | GraphOp::Sqrt
-            | GraphOp::Reciprocal
-            | GraphOp::Softplus
-            | GraphOp::Pow
-            | GraphOp::Sin
-            | GraphOp::Cos
-    )
-}
+/// How a chain reads an operand that lies in memory, by the element number `i` of the result: the
+/// same element, one value, `i % p1`, or `(i / p1) % p2` (`graph_engine::chain`'s modes).
+pub(crate) const SIDE_SAME: u32 = 0;
+pub(crate) const SIDE_SCALAR: u32 = 1;
+pub(crate) const SIDE_INNER: u32 = 2;
+pub(crate) const SIDE_CHANNEL: u32 = 3;
 
-/// **States a convolution's input as read by the activation after it** (decision 7 of the
-/// placed-copies amendment): the engine runs the elementwise steps that follow a convolution as its
-/// epilogue, one dispatch that reads the convolution's input and writes the last step's result, so
-/// that result may not take the input's bytes, which the plan of the steps one by one gives it (the
-/// input is free once the convolution alone has run). The same holds for the other operand of an
-/// earlier step of the epilogue (a shortcut added before the activation), stated alike. `placed[plain[i]]` is step `i` of
-/// `fused.steps`. Only a convolution whose input is at most `largest` bytes is stated. Answers the
-/// input sizes of the convolutions stated, one each.
-fn state_epilogue_reads(
-    program: &GraphProgram,
-    fused: &FusedProgram,
-    plain: &[Option<usize>],
-    placed: &mut [PlacedStep],
-    largest: u64,
-) -> Vec<u64> {
-    let op_of = |step: &FusedStep| match step {
-        FusedStep::Node { node, .. } => program.nodes.get(*node).map(|node| &node.op),
-        FusedStep::PortCopy { .. } => None,
+/// **How a chain reads the two operands of a broadcast operation of result `out`**: the mode of
+/// each ([`SIDE_SAME`] and the rest), `None` for an operand no mode reads. The axes are the
+/// engine's own (`fill_map_merged`): an axis of extent one is dropped and two neighbours are one
+/// where both operands step over the inner one's extent in the outer.
+pub(crate) fn side_modes(out: &[u64], a: &[u64], b: &[u64]) -> Option<[Option<u32>; 2]> {
+    let steps = |dims: &[u64]| -> Option<Vec<u64>> {
+        let lead = out.len().checked_sub(dims.len())?;
+        let mut strides = vec![1_u64; dims.len()];
+        for axis in (0..dims.len().saturating_sub(1)).rev() {
+            strides[axis] = strides[axis + 1].checked_mul(dims[axis + 1])?;
+        }
+        Some(
+            (0..out.len())
+                .map(|axis| {
+                    axis.checked_sub(lead)
+                        .map_or(0, |own| if dims[own] == 1 { 0 } else { strides[own] })
+                })
+                .collect(),
+        )
     };
-    let mut stated = Vec::new();
-    for (index, step) in fused.steps.iter().enumerate() {
-        let FusedStep::Node { reads, write, .. } = step else {
-            continue;
-        };
-        if !matches!(op_of(step), Some(GraphOp::Conv { .. })) {
+    let (a, b) = (steps(a)?, steps(b)?);
+    let mut merged: Vec<(u64, u64, u64)> = Vec::new();
+    for ((extent, a), b) in out.iter().zip(&a).zip(&b) {
+        if *extent == 1 {
             continue;
         }
-        let Some(input) = reads.first().copied() else {
-            continue;
-        };
-        let Some(input_bytes) = program
-            .bytes_with(input, &program.symbol_bounds)
-            .filter(|bytes| *bytes <= largest)
-        else {
-            continue;
-        };
-        let mut joined = false;
-        // what the epilogue reads so far: the input, then each joined step's other operands
-        let mut epilogue_reads = vec![input];
-        let mut previous = *write;
-        for next in index + 1..=index + EPILOGUE_STEPS {
-            let Some(follower @ FusedStep::Node { reads, write, .. }) = fused.steps.get(next)
-            else {
-                break;
-            };
-            if !reads.contains(&previous) || !op_of(follower).is_some_and(joins_an_epilogue) {
-                break;
+        match merged.last_mut() {
+            Some((outer, outer_a, outer_b))
+                if Some(*outer_a) == a.checked_mul(*extent)
+                    && Some(*outer_b) == b.checked_mul(*extent) =>
+            {
+                *outer = outer.checked_mul(*extent)?;
+                *outer_a = *a;
+                *outer_b = *b;
             }
-            let Some(at) = plain.get(next).copied().flatten() else {
-                break;
-            };
-            let Some(stated_step) = placed.get_mut(at).filter(|s| s.copy == PlacedCopy::None)
-            else {
-                break;
-            };
-            let own: Vec<u32> = stated_step.reads.clone();
-            for value in &epilogue_reads {
-                if !stated_step.reads.contains(value) {
-                    stated_step.reads.push(*value);
-                    joined = true;
-                }
-            }
-            epilogue_reads.extend(own.into_iter().filter(|value| *value != previous));
-            previous = *write;
-        }
-        if joined {
-            stated.push(input_bytes);
+            _ => merged.push((*extent, *a, *b)),
         }
     }
-    stated
+    if merged.is_empty() {
+        merged.push((1, 0, 0));
+    }
+    let total = out
+        .iter()
+        .try_fold(1_u64, |n, extent| n.checked_mul(*extent))?;
+    let mode = |of: fn(&(u64, u64, u64)) -> u64| -> Option<u32> {
+        let own: Vec<u64> = merged.iter().map(of).collect();
+        let mut inner = 1_u64;
+        let row_major = merged.iter().zip(&own).rev().all(|((extent, _, _), step)| {
+            let same = *step == inner;
+            inner = inner.saturating_mul(*extent);
+            same
+        });
+        if row_major && inner == total {
+            return Some(SIDE_SAME);
+        }
+        match own.as_slice() {
+            steps if steps.iter().all(|step| *step == 0) => Some(SIDE_SCALAR),
+            [0, 1] => Some(SIDE_INNER),
+            [1, 0] | [0, 1, 0] => Some(SIDE_CHANNEL),
+            _ => None,
+        }
+    };
+    Some([mode(|axis| axis.1), mode(|axis| axis.2)])
 }
 
-/// **Places the copies a run need not make** (`tenta_schedule::graph::place_copies`, the ADR-0045
-/// amendment of 2026-11-30): a Slice that is one run of its source's bytes is those bytes, and an
-/// operand of a Concat that lands as one run of the result is written there by the dispatch that
-/// computes it. `fused` takes the plan without them; the answer names the dispatches that go as
-/// `(the step of fused.steps, the dispatch of that step)`, ascending: a Concat is a dispatch an
-/// operand, every other node one. A program with nothing to place keeps its plan and answers none.
+/// One operation a chain runs: over one operand, or over two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainOpKind {
+    Unary,
+    Binary,
+}
+
+/// The elementwise operations a chain runs (`graph_engine::chain`'s codes), or `None`.
+pub(crate) fn chain_kind(op: &GraphOp) -> Option<ChainOpKind> {
+    match op {
+        GraphOp::Add | GraphOp::Sub | GraphOp::Mul | GraphOp::Div => Some(ChainOpKind::Binary),
+        GraphOp::Relu
+        | GraphOp::Sigmoid
+        | GraphOp::HardSigmoid { .. }
+        | GraphOp::Sqrt
+        | GraphOp::Pow
+        | GraphOp::Erf
+        | GraphOp::Tanh
+        | GraphOp::Sin
+        | GraphOp::Cos
+        | GraphOp::Exp
+        | GraphOp::Reciprocal
+        | GraphOp::Softplus => Some(ChainOpKind::Unary),
+        _ => None,
+    }
+}
+
+/// One operation of a group as the chain planner reads it: its kind, where each operand comes from
+/// (in the node's order) and how a chain reads each from memory ([`side_modes`]).
+#[derive(Clone, Debug)]
+pub(crate) struct ChainMember {
+    pub(crate) kind: ChainOpKind,
+    pub(crate) operands: Vec<GroupSource>,
+    pub(crate) modes: [Option<u32>; 2],
+}
+
+/// Where an operation takes the operand that is not its stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChainSide {
+    /// A unary operation has none.
+    None,
+    /// The one value a chain holds back in a register.
+    Held,
+    /// Memory, read by the operand's mode.
+    Memory,
+}
+
+/// One operation of a planned chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainOpPlan {
+    /// The stream is the operation's first operand.
+    pub(crate) stream_is_a: bool,
+    pub(crate) side: ChainSide,
+    /// The chain holds this operation's result back for a later one.
+    pub(crate) save: bool,
+}
+
+/// A group as the chain kernels run it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChainLayout {
+    /// The chain holds the stream's first value back (a convolution's output).
+    pub(crate) save_head: bool,
+    pub(crate) steps: Vec<ChainOpPlan>,
+}
+
+/// **What the chain kernels make of a group's operations**, or `None` where they run no such
+/// chain: the one definition the load's predicate and the run's words share. `ops` are the group's
+/// elementwise members in order (a convolution head is not among them: its output is the stream's
+/// first value). An operation's stream is the member before it, or for the first operation of a
+/// chain with no convolution the operand it reads element for element. Its other operand is memory
+/// read by a mode, or an earlier member's result, which the chain holds back in its one register:
+/// a second value is held only once the first has no reader left.
+pub(crate) fn chain_plan(head_is_convolution: bool, ops: &[ChainMember]) -> Option<ChainLayout> {
+    let first = usize::from(head_is_convolution);
+    let limit = if head_is_convolution {
+        EPILOGUE_OPS
+    } else {
+        CHAIN_OPS
+    };
+    if ops.is_empty() || ops.len() > limit {
+        return None;
+    }
+    let mut plan = ChainLayout {
+        save_head: false,
+        steps: Vec::with_capacity(ops.len()),
+    };
+    // the register held back (0: the stream's first value, k + 1: operation k's result) and the
+    // last operation that reads it
+    let (mut held, mut last_read): (Option<usize>, Option<usize>) = (None, None);
+    for (k, op) in ops.iter().enumerate() {
+        // the member before this operation, as its operands name it
+        let previous = (k + first).checked_sub(1).map(GroupSource::Member);
+        let (stream_is_a, side) = match (op.kind, op.operands.as_slice(), previous) {
+            (ChainOpKind::Unary, [x, ..], Some(previous)) if *x == previous => (true, None),
+            (ChainOpKind::Unary, [GroupSource::Value(_), ..], None) => (true, None),
+            (ChainOpKind::Binary, [x, y], Some(previous)) => {
+                if *x == previous && op.modes[0] == Some(SIDE_SAME) {
+                    (true, Some((*y, op.modes[1])))
+                } else if *y == previous && op.modes[1] == Some(SIDE_SAME) {
+                    (false, Some((*x, op.modes[0])))
+                } else {
+                    return None;
+                }
+            }
+            (ChainOpKind::Binary, [x, y], None) => {
+                if op.modes[0] == Some(SIDE_SAME) {
+                    (true, Some((*y, op.modes[1])))
+                } else if op.modes[1] == Some(SIDE_SAME) {
+                    (false, Some((*x, op.modes[0])))
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let side = match side {
+            None => ChainSide::None,
+            Some((GroupSource::Value(_), mode)) => {
+                mode?;
+                ChainSide::Memory
+            }
+            Some((GroupSource::Member(member), mode)) => {
+                if mode != Some(SIDE_SAME) || member >= k + first {
+                    return None;
+                }
+                // member `member` is register `member` behind a convolution, `member + 1` otherwise
+                let register = member + 1 - first;
+                if held != Some(register) {
+                    if held.is_some_and(|other| other > register)
+                        || last_read.is_some_and(|at| at >= register)
+                    {
+                        return None;
+                    }
+                    match register.checked_sub(1) {
+                        None => plan.save_head = true,
+                        Some(of) => plan.steps.get_mut(of)?.save = true,
+                    }
+                    held = Some(register);
+                }
+                last_read = Some(k);
+                ChainSide::Held
+            }
+        };
+        plan.steps.push(ChainOpPlan {
+            stream_is_a,
+            side,
+            save: false,
+        });
+    }
+    Some(plan)
+}
+
+/// A group of the load's list: its members by their step of `fused.steps`, each with its operands
+/// (`GroupSource::Member` counts the group's own members).
+pub(crate) type StepGroups = Vec<Vec<GroupMember>>;
+
+/// The most members a group has: a chain's operations and a convolution before them.
+const GROUP_MEMBERS: usize = CHAIN_OPS + 1;
+
+/// **The list a load runs: which dispatches run as one, and which copies go.** First the shared
+/// `group_steps` (the ADR-0045 amendment of 2026-11-30, grouped steps) decides which elementwise
+/// dispatches run as one chain and which follow a convolution as its epilogue; this backend says
+/// only what its chain kernels run ([`chain_plan`]) and that every convolution kernel but the 1-D
+/// tap product takes an epilogue. Then `place_copies` (the amendment's placed copies) over the
+/// grouped list: a Slice that is one run of its source's bytes is those bytes, and an operand of a
+/// Concat that lands as one run of the result is written there by the dispatch that computes it.
+/// `fused` takes the plan of the list as it runs. The answers: the dispatches that go as `(the step
+/// of fused.steps, the dispatch of that step)`, ascending (a Concat is a dispatch an operand, every
+/// other node one), and the groups.
+///
+/// An operand's mode is judged at the largest and at the smallest extents the load admits, and a
+/// group is taken only where both agree: the decision is the load's, for every request.
 ///
 /// The views are `fuse_views`'s: a Reshape, Squeeze, Unsqueeze or Identity of one operand that is
 /// no output port and that the fused list does not run.
-///
-/// With `state_epilogues` the list is planned as the engine runs it: a convolution's input is read
-/// by the activation after it ([`state_epilogue_reads`]), also where nothing is placed, for the
-/// convolutions of the smallest inputs as far as a seat's arena stays what it was. The second
-/// answer is how many convolutions were stated so.
-pub(crate) fn place_graph_copies(
+pub(crate) fn plan_graph_list(
     program: &GraphProgram,
     fused: &mut FusedProgram,
-    state_epilogues: bool,
-) -> (Vec<(usize, usize)>, usize) {
+    grouping: bool,
+    placing: bool,
+) -> (Vec<(usize, usize)>, StepGroups) {
     let run: std::collections::BTreeSet<usize> = fused
         .steps
         .iter()
@@ -786,51 +928,175 @@ pub(crate) fn place_graph_copies(
             }
         }
     }
-    // The plan of a list: its copies placed where it has any, the list as stated otherwise.
-    let plan = |list: &[PlacedStep], stated: bool| -> Option<(Vec<usize>, ArenaPlan)> {
-        match place_copies(program, &fused.arena, &views, list) {
-            Ok(Some(CopyPlacement { elided, arena, .. })) => Some((elided, arena)),
-            Ok(None) if stated => plan_stated_steps(program, &fused.arena, &views, list)
-                .ok()
-                .flatten()
-                .map(|arena| (Vec::new(), arena)),
-            _ => None,
+    // the node of each entry of `placed` that is one dispatch of its step
+    let node_of = |at: usize| -> Option<(usize, &GraphOp)> {
+        let (step, _) = *names.get(at)?;
+        plain
+            .get(step)
+            .copied()
+            .flatten()
+            .filter(|own| *own == at)?;
+        match fused.steps.get(step)? {
+            FusedStep::Node { node, .. } => Some((*node, &program.nodes.get(*node)?.op)),
+            FusedStep::PortCopy { .. } => None,
         }
     };
-    let unstated = plan(&placed, false);
-    let mut chosen = unstated.clone();
-    let mut stated = 0;
-    if state_epilogues {
-        // An input that lives through its convolution's activation may raise a seat's arena (an
-        // early layer's is the largest value of the graph). The convolutions are stated from the
-        // smallest input up, as far as the arena stays what it was: no seat pays for an epilogue.
-        let ceiling = unstated
-            .as_ref()
-            .map_or(fused.arena.arena_bytes_per_seat, |(_, arena)| {
-                arena.arena_bytes_per_seat
-            });
-        let mut sizes = state_epilogue_reads(program, fused, &plain, &mut placed.clone(), u64::MAX);
-        sizes.sort_unstable();
-        sizes.dedup();
-        while let Some(largest) = sizes.pop() {
-            let mut list = placed.clone();
-            let count = state_epilogue_reads(program, fused, &plain, &mut list, largest).len();
-            if let Some(planned) = plan(&list, true)
-                && planned.1.arena_bytes_per_seat <= ceiling
-            {
-                chosen = Some(planned);
-                stated = count;
-                break;
+    let mut groups: StepGroups = Vec::new();
+    let mut list = placed.clone();
+    let mut gone = vec![false; placed.len()];
+    if grouping {
+        let smallest: BTreeMap<u32, (u64, u64)> = program
+            .symbol_bounds
+            .iter()
+            .map(|(symbol, (least, _))| (*symbol, (*least, *least)))
+            .collect();
+        let modes_of = |at: usize, result: u32| -> [Option<u32>; 2] {
+            let Some(reads) = placed.get(at).map(|step| step.reads.as_slice()) else {
+                return [None; 2];
+            };
+            let at_bounds = |symbols: &BTreeMap<u32, (u64, u64)>| -> Option<[Option<u32>; 2]> {
+                let out = program.dims_with(result, symbols)?;
+                match reads {
+                    [x] => side_modes(&out, &program.dims_with(*x, symbols)?, &[]),
+                    [x, y, ..] => side_modes(
+                        &out,
+                        &program.dims_with(*x, symbols)?,
+                        &program.dims_with(*y, symbols)?,
+                    ),
+                    [] => None,
+                }
+            };
+            match (at_bounds(&program.symbol_bounds), at_bounds(&smallest)) {
+                (Some(largest), Some(least)) if largest == least => largest,
+                _ => [None; 2],
             }
+        };
+        let role_of = |at: usize| -> GroupRole {
+            let (Some((_, op)), Some(step)) = (node_of(at), placed.get(at)) else {
+                return GroupRole::Other;
+            };
+            if step.copy != PlacedCopy::None {
+                return GroupRole::Other;
+            }
+            match op {
+                GraphOp::Conv { .. } => {
+                    // the 1-D tap product (`g_conv_tap`, a filter of one row and several taps) has no
+                    // epilogue form: such a filter is no head at any width
+                    let taps = step
+                        .reads
+                        .get(1)
+                        .and_then(|filter| program.max_dims(*filter))
+                        .is_some_and(|dims| dims.get(2) == Some(&1) && dims.get(3) != Some(&1));
+                    if taps {
+                        GroupRole::Other
+                    } else {
+                        GroupRole::Head
+                    }
+                }
+                op if chain_kind(op).is_some() => GroupRole::Elementwise,
+                _ => GroupRole::Other,
+            }
+        };
+        let roles: Vec<GroupRole> = (0..placed.len()).map(role_of).collect();
+        let stated: Vec<GroupStep> = placed
+            .iter()
+            .zip(&roles)
+            .map(|(step, role)| GroupStep {
+                step: step.clone(),
+                result: step.write,
+                role: *role,
+            })
+            .collect();
+        let takes = |members: &[GroupMember]| -> bool {
+            let Some(head) = members.first().and_then(|member| roles.get(member.step)) else {
+                return false;
+            };
+            let head_is_convolution = *head == GroupRole::Head;
+            let ops: Option<Vec<ChainMember>> = members[usize::from(head_is_convolution)..]
+                .iter()
+                .map(|member| {
+                    let kind = chain_kind(node_of(member.step)?.1)?;
+                    let result = placed.get(member.step)?.write?;
+                    Some(ChainMember {
+                        kind,
+                        operands: member.operands.clone(),
+                        modes: modes_of(member.step, result),
+                    })
+                })
+                .collect();
+            // an elementwise chain is worth a dispatch only past one operation
+            ops.is_some_and(|ops| {
+                (head_is_convolution || ops.len() > 1)
+                    && chain_plan(head_is_convolution, &ops).is_some()
+            })
+        };
+        if let Ok(grouping) =
+            group_steps(program, &fused.arena, &views, &stated, GROUP_MEMBERS, takes)
+            && !grouping.groups.is_empty()
+        {
+            fused.arena = grouping.arena;
+            for members in &grouping.groups {
+                // the group is one dispatch at its last member's place: it reads every value its
+                // members read from memory and writes its last member's result
+                let Some((last, before)) = members.split_last() else {
+                    continue;
+                };
+                let mut reads: Vec<u32> = Vec::new();
+                for member in members {
+                    for operand in &member.operands {
+                        if let GroupSource::Value(value) = operand
+                            && !reads.contains(value)
+                        {
+                            reads.push(*value);
+                        }
+                    }
+                }
+                if let Some(step) = list.get_mut(last.step) {
+                    step.reads = reads;
+                }
+                for member in before {
+                    if let Some(flag) = gone.get_mut(member.step) {
+                        *flag = true;
+                    }
+                }
+            }
+            groups = grouping
+                .groups
+                .into_iter()
+                .filter_map(|members| {
+                    members
+                        .into_iter()
+                        .map(|member| {
+                            Some(GroupMember {
+                                step: names.get(member.step)?.0,
+                                operands: member.operands,
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect();
         }
     }
-    let Some((elided, arena)) = chosen else {
-        return (Vec::new(), 0);
-    };
-    fused.arena = arena;
-    let elided = elided
-        .into_iter()
-        .filter_map(|at| names.get(at).copied())
-        .collect();
-    (elided, stated)
+    // The copies of the list as it runs now: the members a group took in are no dispatches.
+    let kept: Vec<usize> = (0..list.len()).filter(|at| !gone[*at]).collect();
+    let running: Vec<PlacedStep> = kept.iter().map(|at| list[*at].clone()).collect();
+    let mut elided = Vec::new();
+    if placing
+        && let Ok(Some(CopyPlacement {
+            elided: placed_out,
+            arena,
+            ..
+        })) = place_copies(program, &fused.arena, &views, &running)
+    {
+        fused.arena = arena;
+        elided = placed_out
+            .into_iter()
+            .filter_map(|at| names.get(*kept.get(at)?).copied())
+            .collect();
+    }
+    (elided, groups)
 }
+
+#[cfg(test)]
+#[path = "graph_host_chain_tests.rs"]
+mod chain_plan_tests;

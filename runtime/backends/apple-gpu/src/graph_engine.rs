@@ -24,7 +24,9 @@ pub(crate) use crate::graph_host::{
     row_on_the_matrix_units, tap_filter_bytes, tap_weight_bytes,
 };
 use std::collections::BTreeMap;
-use tenta_schedule::graph::{FusedProgram, FusedStep, GraphOp, GraphProgram, ValueLocation};
+use tenta_schedule::graph::{
+    FusedProgram, FusedStep, GraphOp, GraphProgram, GroupMember, GroupSource, ValueLocation,
+};
 
 pub(crate) const SOURCE: &str = include_str!("graph.metal");
 pub(crate) const WORDS: usize = 64;
@@ -260,6 +262,9 @@ pub(crate) struct GraphJob<'a> {
     pub(crate) fused: &'a FusedProgram,
     /// The dispatches the load's placement took out: `(the step of fused.steps, its dispatch)`, ascending.
     pub(crate) elided: &'a [(usize, usize)],
+    /// The dispatches the load decided run as one: each group's members by their step of
+    /// `fused.steps`, with their operands.
+    pub(crate) groups: &'a [Vec<GroupMember>],
     pub(crate) symbols: &'a BTreeMap<u32, (u64, u64)>,
     pub(crate) weight_offsets: &'a [u64],
 }
@@ -827,30 +832,80 @@ impl GraphEngine {
                 inputs: &input_offsets,
                 outputs: &output_offsets,
                 weights: job.weight_offsets,
+                in_a_group: std::cell::Cell::new(false),
             };
             let mut geometry: Vec<u32> = vec![0];
             let mut steps: Vec<Step<'_>> = Vec::new();
             let mut labels: Vec<String> = Vec::new();
-            let mut access: Vec<chain::Access> = Vec::new();
-            let range = |value: u32| -> Result<chain::Range, MetalError> {
-                let home = homes.of(value)?;
-                Ok(chain::Range {
-                    space: home.space,
-                    offset: u64::from(home.offset),
-                    bytes: program
-                        .bytes_with(value, job.symbols)
-                        .ok_or_else(|| invalid("a value size that cannot be evaluated"))?,
-                })
-            };
+            // each group's place by its members' steps, and the members' dispatches as they are made
+            let mut member_of: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (group, members) in job.groups.iter().enumerate() {
+                for (index, member) in members.iter().enumerate() {
+                    member_of.insert(member.step, (group, index));
+                }
+            }
+            let mut members_made: Vec<Vec<Step<'_>>> =
+                job.groups.iter().map(|_| Vec::new()).collect();
             for (step_index, step) in job.fused.steps.iter().enumerate() {
                 match step {
                     FusedStep::Node {
                         node, reads, write, ..
                     } => {
+                        if let Some((group, index)) = member_of.get(&step_index).copied() {
+                            // A member of a group is no dispatch of its own: the group runs as one
+                            // at its last member's place.
+                            homes.in_a_group.set(true);
+                            let made =
+                                self.node_steps(job, &homes, *node, reads, *write, &mut geometry);
+                            homes.in_a_group.set(false);
+                            let (members, held) = job
+                                .groups
+                                .get(group)
+                                .zip(members_made.get_mut(group))
+                                .ok_or_else(|| invalid("a group the load lacks"))?;
+                            match <[Step<'_>; 1]>::try_from(made?) {
+                                Ok([step]) if held.len() == index => held.push(step),
+                                _ => {
+                                    return Err(invalid("a group member that is not one dispatch"));
+                                }
+                            }
+                            if held.len() < members.len() {
+                                continue;
+                            }
+                            let with: Vec<(Step<'_>, &[GroupSource])> = std::mem::take(held)
+                                .into_iter()
+                                .zip(members)
+                                .map(|(step, member)| (step, member.operands.as_slice()))
+                                .collect();
+                            let made = chain::group_step(self, &with).ok_or_else(|| {
+                                invalid("a group the chain kernels do not run at this shape")
+                            })?;
+                            steps.push(made.step);
+                            if profile {
+                                let head = members
+                                    .first()
+                                    .and_then(|member| job.fused.steps.get(member.step))
+                                    .and_then(|step| match step {
+                                        FusedStep::Node { node: head, .. } => {
+                                            program.nodes.get(*head)
+                                        }
+                                        FusedStep::PortCopy { .. } => None,
+                                    })
+                                    .map(|node| format!("{:?}", node.op))
+                                    .unwrap_or_default();
+                                let head = head.split([' ', '{', '(']).next().unwrap_or("");
+                                labels.resize(steps.len() - 1, String::new());
+                                labels.push(if made.epilogue {
+                                    format!("{head}+Chain{}", made.operations)
+                                } else {
+                                    format!("Chain{}", made.operations)
+                                });
+                            }
+                            continue;
+                        }
                         let mut made =
                             self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
                         // A dispatch the load placed is not run: its bytes already lie where it would copy them.
-                        let all = made.len();
                         let mut part = 0;
                         made.retain(|_| {
                             part += 1;
@@ -859,19 +914,6 @@ impl GraphEngine {
                         if made.is_empty() {
                             continue;
                         }
-                        let mut own = chain::Access {
-                            exact: all == 1,
-                            reads: reads.iter().map(|r| range(*r)).collect::<Result<_, _>>()?,
-                            write: Some(range(*write)?),
-                        };
-                        if all != 1 {
-                            // Several dispatches share the node, each reading some of the node's
-                            // operands and writing a part of its result (which a later one of
-                            // them may read): every one of them is held to read all of both and
-                            // to cover nothing.
-                            own.reads.extend(own.write.take());
-                        }
-                        access.extend(std::iter::repeat_n(own, made.len()));
                         steps.extend(made);
                         if profile {
                             let op = format!("{:?}", program.nodes[*node].op);
@@ -898,18 +940,15 @@ impl GraphEngine {
                             words,
                             threads: count as usize,
                         });
-                        access.push(chain::Access {
-                            exact: false,
-                            reads: vec![range(*value)?],
-                            write: None,
-                        });
                     }
                 }
             }
             if profile {
                 labels.resize(steps.len(), String::new());
             }
-            let (mut steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
+            if members_made.iter().any(|held| !held.is_empty()) {
+                return Err(invalid("a group whose last member the list does not run"));
+            }
             #[cfg(test)]
             LAST_LIST_DISPATCHES.store(steps.len(), std::sync::atomic::Ordering::Relaxed);
             kept.name_tap_weights(self, &mut steps)?;
@@ -2069,6 +2108,9 @@ struct Homes<'a> {
     inputs: &'a [usize],
     outputs: &'a [usize],
     weights: &'a [u64],
+    /// The dispatch being made is a member of a group: a value the plan gives no place is one the
+    /// group does not store, named by `chain::UNSTORED` until the group's own dispatch is written.
+    in_a_group: std::cell::Cell<bool>,
 }
 
 impl Homes<'_> {
@@ -2100,6 +2142,12 @@ impl Homes<'_> {
                     .ok_or_else(|| invalid("an output port"))? as u64,
             ),
             ValueLocation::Arena(offset) => (0, offset),
+            ValueLocation::Absorbed if self.in_a_group.get() => {
+                return Ok(Home {
+                    space: 0,
+                    offset: chain::UNSTORED,
+                });
+            }
             ValueLocation::Unused | ValueLocation::Absorbed => {
                 return Err(invalid("a value no dispatch writes"));
             }

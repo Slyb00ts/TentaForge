@@ -3984,7 +3984,7 @@ pub fn place_copies(
         .map(|(_, step)| step)
         .collect();
     Ok(
-        plan_owned(program, before, &inside, &kept)?.map(|arena| CopyPlacement {
+        plan_owned(program, before, &inside, &kept, Fit::First)?.map(|arena| CopyPlacement {
             elided: elided.into_iter().collect(),
             arena,
             inside,
@@ -4010,6 +4010,16 @@ pub fn plan_stated_steps(
 ) -> Result<Option<ArenaPlan>, GraphRefusal> {
     // each view resolved to the value that owns its bytes (a chain of views ends at one; a cycle
     // plans nothing)
+    let Some(inside) = owners_of_views(views) else {
+        return Ok(None);
+    };
+    let kept: Vec<&PlacedStep> = steps.iter().collect();
+    plan_owned(program, before, &inside, &kept, Fit::First)
+}
+
+/// The views of [`plan_stated_steps`], each resolved to the value that owns its bytes; `None` on a
+/// cycle.
+fn owners_of_views(views: &BTreeMap<u32, u32>) -> Option<BTreeMap<u32, (u32, u64)>> {
     let mut inside = BTreeMap::new();
     for view in views.keys() {
         let mut owner = *view;
@@ -4018,13 +4028,22 @@ pub fn plan_stated_steps(
             owner = *of;
             hops += 1;
             if hops > views.len() {
-                return Ok(None);
+                return None;
             }
         }
         inside.insert(*view, (owner, 0));
     }
-    let kept: Vec<&PlacedStep> = steps.iter().collect();
-    plan_owned(program, before, &inside, &kept)
+    Some(inside)
+}
+
+/// Where [`plan_owned`] first looks for a value's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// The plan v1 rule: the first run of free slots from the arena's start.
+    First,
+    /// The place the plan before gave the value, where every byte of it is free at the value's
+    /// first write; the first fit elsewhere.
+    Before,
 }
 
 /// What a dispatch is to [`group_steps`].
@@ -4099,8 +4118,11 @@ pub struct StepGrouping {
 /// hold, as it was for its own chains.
 ///
 /// **The plan.** The grouped list is planned as stated ([`plan_stated_steps`]): a group reads what
-/// all its members read, so its result takes none of those bytes. Where that plan is larger than
-/// `before`, groups are taken one by one, from the one whose reads hold the fewest bytes up, each
+/// all its members read, so its result takes none of those bytes. Where the first fit is larger
+/// than `before`, the list is planned once more with each value first tried at the place `before`
+/// gave it (a group's result that took other bytes can leave first fit a later value in the middle
+/// of the run a later group's result needs; YuNet on the Apple GPU, the amendment's note of
+/// 2026-11-30). Where that is larger too, groups are taken one by one, from the one whose reads hold the fewest bytes up, each
 /// kept only where the plan stays within `before`; with no group the plan is `before` itself.
 ///
 /// # Errors
@@ -4282,9 +4304,24 @@ where
             })
             .collect()
     };
+    // the stated plan by first fit; where that is larger than the plan before, the plan that keeps
+    // each value where the plan before had it (first fit may have split the run a later group's
+    // result needs)
+    let inside = owners_of_views(views);
     let within = |chosen: &[bool]| -> Result<Option<ArenaPlan>, GraphRefusal> {
-        Ok(plan_stated_steps(program, before, views, &stated(chosen))?
-            .filter(|plan| plan.arena_bytes_per_seat <= before.arena_bytes_per_seat))
+        let Some(inside) = &inside else {
+            return Ok(None);
+        };
+        let list = stated(chosen);
+        let kept: Vec<&PlacedStep> = list.iter().collect();
+        for fit in [Fit::First, Fit::Before] {
+            let plan = plan_owned(program, before, inside, &kept, fit)?
+                .filter(|plan| plan.arena_bytes_per_seat <= before.arena_bytes_per_seat);
+            if plan.is_some() {
+                return Ok(plan);
+            }
+        }
+        Ok(None)
     };
     let mut chosen = vec![true; groups.len()];
     let mut arena = if groups.is_empty() {
@@ -4334,11 +4371,14 @@ where
 
 /// The plan v1 rule over the values that own bytes (`inside`: each value that lives in another, its
 /// owner and offset), for the dispatches `kept`, with the answer's own check ([`place_copies`]).
+/// `fit` says where a value's bytes are looked for first; liveness, the refusals and the check are
+/// the same either way.
 fn plan_owned(
     program: &GraphProgram,
     before: &ArenaPlan,
     inside: &BTreeMap<u32, (u32, u64)>,
     kept: &[&PlacedStep],
+    fit: Fit,
 ) -> Result<Option<ArenaPlan>, GraphRefusal> {
     let in_arena = |value: u32| {
         matches!(
@@ -4389,13 +4429,27 @@ fn plan_owned(
             let size = bytes(owner).and_then(round).ok_or(GraphRefusal::PlanCap)?;
             counted = counted.saturating_add(1 + live.len() as u64);
             live.sort_unstable();
-            let mut offset = 0_u64;
-            for (start, end, _) in &live {
-                if offset.checked_add(size).is_some_and(|e| e <= *start) {
-                    break;
+            // the place it had, where nothing live (its dispatch's reads among them) holds a byte of it
+            let had = match (fit, before.locations.get(owner as usize)) {
+                (Fit::Before, Some(ValueLocation::Arena(at))) => {
+                    at.checked_add(size).and_then(|end| {
+                        live.iter()
+                            .all(|(from, to, _)| *to <= *at || end <= *from)
+                            .then_some(*at)
+                    })
                 }
-                offset = offset.max(*end);
-            }
+                _ => None,
+            };
+            let offset = had.unwrap_or_else(|| {
+                let mut offset = 0_u64;
+                for (start, end, _) in &live {
+                    if offset.checked_add(size).is_some_and(|e| e <= *start) {
+                        break;
+                    }
+                    offset = offset.max(*end);
+                }
+                offset
+            });
             let end = offset.checked_add(size).ok_or(GraphRefusal::PlanCap)?;
             live.push((offset, end, owner));
             placed_at.insert(owner, offset);

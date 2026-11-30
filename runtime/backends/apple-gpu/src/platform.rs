@@ -408,6 +408,7 @@ mod imp {
             program: &tenta_schedule::graph::GraphProgram,
             fused: &tenta_schedule::graph::FusedProgram,
             elided: &[(usize, usize)],
+            groups: &[Vec<tenta_schedule::graph::GroupMember>],
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
             kept: &mut PlatformKeptRun,
@@ -425,6 +426,7 @@ mod imp {
                 program,
                 fused,
                 elided,
+                groups,
                 symbols,
                 weight_offsets,
             };
@@ -2992,6 +2994,7 @@ mod imp {
             _program: &tenta_schedule::graph::GraphProgram,
             _fused: &tenta_schedule::graph::FusedProgram,
             _elided: &[(usize, usize)],
+            _groups: &[Vec<tenta_schedule::graph::GroupMember>],
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
             _kept: &mut PlatformKeptRun,

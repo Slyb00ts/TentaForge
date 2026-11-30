@@ -131,13 +131,15 @@ impl AppleBackend {
             .map_err(MetalGraphError::Admission)?;
         // Reshape, Squeeze, Unsqueeze and Identity give their operand's bytes under another shape: no dispatch.
         let mut fused = fuse_views(&program).map_err(MetalGraphError::Admission)?;
-        // A Slice or a Concat operand that is one run of bytes is placed, not copied: before the plan is priced.
-        let (elided, stated) = if placing_copies() {
-            crate::graph_host::place_graph_copies(&program, &mut fused, stating_epilogues())
-        } else {
-            (Vec::new(), 0)
-        };
-        note_placed(elided.len(), stated, fused.arena.arena_bytes_per_seat);
+        // Which dispatches run as one, and which Slice or Concat operand that is one run of bytes is placed,
+        // not copied: before the plan is priced.
+        let (elided, groups) = crate::graph_host::plan_graph_list(
+            &program,
+            &mut fused,
+            grouping_steps(),
+            placing_copies(),
+        );
+        note_placed(elided.len(), groups.len(), fused.arena.arena_bytes_per_seat);
         let manifest = ExecutionManifest::decode(&head.manifest)
             .map_err(|_| MetalGraphError::Invalid("manifest"))?;
         let ledger =
@@ -243,6 +245,7 @@ impl AppleBackend {
                 program: Arc::new(program),
                 fused: Arc::new(fused),
                 elided: Arc::new(elided),
+                groups: Arc::new(groups),
                 seats: load.seats,
                 max_requests: load.max_requests,
                 arena,
@@ -679,6 +682,7 @@ impl AppleBackend {
         let program = Arc::clone(&record.program);
         let fused = Arc::clone(&record.fused);
         let elided = Arc::clone(&record.elided);
+        let groups = Arc::clone(&record.groups);
         let mut symbols_of = Vec::with_capacity(requests.len());
         for request in requests.iter() {
             symbols_of.push(check_request(&program, request)?);
@@ -779,6 +783,7 @@ impl AppleBackend {
                     &program,
                     &fused,
                     &elided,
+                    &groups,
                     symbols,
                     &record.weight_offsets,
                     &mut record.kept,
@@ -952,7 +957,7 @@ const fn placing_copies() -> bool {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-static LAST_STATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_GROUPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(all(
     test,
     feature = "apple-gpu",
@@ -967,9 +972,9 @@ static LAST_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-fn note_placed(dispatches: usize, stated: usize, arena: u64) {
+fn note_placed(dispatches: usize, grouped: usize, arena: u64) {
     LAST_PLACED.store(dispatches, std::sync::atomic::Ordering::Relaxed);
-    LAST_STATED.store(stated, std::sync::atomic::Ordering::Relaxed);
+    LAST_GROUPED.store(grouped, std::sync::atomic::Ordering::Relaxed);
     LAST_ARENA.store(arena, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -979,19 +984,18 @@ fn note_placed(dispatches: usize, stated: usize, arena: u64) {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 )))]
-const fn note_placed(_dispatches: usize, _stated: usize, _arena: u64) {}
+const fn note_placed(_dispatches: usize, _grouped: usize, _arena: u64) {}
 
-/// The convolutions the last begun load stated as read through their activation, and the plan's
-/// arena bytes a seat.
+/// The groups the last begun load made of its dispatches, and the plan's arena bytes a seat.
 #[cfg(all(
     test,
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-pub(crate) fn last_load_stated() -> (usize, u64) {
+pub(crate) fn last_load_grouped() -> (usize, u64) {
     (
-        LAST_STATED.load(std::sync::atomic::Ordering::Relaxed),
+        LAST_GROUPED.load(std::sync::atomic::Ordering::Relaxed),
         LAST_ARENA.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
@@ -1002,18 +1006,18 @@ pub(crate) fn last_load_stated() -> (usize, u64) {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-static STATING_EPILOGUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static GROUPING_STEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether a load plans its list with each convolution's input read by the activation after it:
-/// always, but in the card control that loads a graph both ways.
+/// Whether a load groups its dispatches (`tenta_schedule::graph::group_steps`): always, but in the
+/// card control that loads a graph both ways.
 #[cfg(all(
     test,
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-fn stating_epilogues() -> bool {
-    STATING_EPILOGUES.load(std::sync::atomic::Ordering::Relaxed)
+fn grouping_steps() -> bool {
+    GROUPING_STEPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(not(all(
@@ -1022,20 +1026,20 @@ fn stating_epilogues() -> bool {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 )))]
-const fn stating_epilogues() -> bool {
+const fn grouping_steps() -> bool {
     true
 }
 
-/// The control's second switch: the loads that follow plan the fused list's steps one by one
-/// (`false`) or as the engine runs them (`true`, what every load outside the control does).
+/// The control's second switch: the loads that follow run every dispatch on its own (`false`) or
+/// group them (`true`, what every load outside the control does).
 #[cfg(all(
     test,
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-pub(crate) fn state_epilogues_at_loads(on: bool) {
-    STATING_EPILOGUES.store(on, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn group_steps_at_loads(on: bool) {
+    GROUPING_STEPS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The control's switch: the loads that follow keep every Slice and Concat part a copy dispatch

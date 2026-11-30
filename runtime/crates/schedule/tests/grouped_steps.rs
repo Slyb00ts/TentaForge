@@ -506,3 +506,52 @@ fn random_lists_compute_what_they_computed() {
     }
     assert!(grouped * 2 > lists, "{grouped} of {lists} lists grouped");
 }
+
+/// **A group whose result moves does not cost the list its plan**: a convolution and its Relu,
+/// then two dispatches that each write a value twice as large. One dispatch a step, the Relu's
+/// result lies beside the convolution's and the first large value behind both, so the second large
+/// value takes the two slots before it. Grouped and planned by first fit, the Relu's result takes
+/// the convolution's slot at the arena's start, the first large value lands one slot in, and the
+/// second finds no run of its size within the plan before: the group was dropped (YuNet on the
+/// Apple GPU lost five such pairs). Planned with each value first tried at the place the plan
+/// before gave it, the group stands within that plan.
+///
+/// **Mutation.** Plan the grouped list by first fit alone (`Fit::First` twice in `within`): no
+/// group is left.
+#[test]
+fn a_group_whose_result_moves_does_not_cost_the_list_its_plan() {
+    const WIDE: &[u64] = &[1, 32];
+    let (program, loose) = program_of(&[ROW, ROW, ROW, WIDE, WIDE, ROW]);
+    let steps = [
+        step(Head, &[0], 1),
+        step(Elementwise, &[1], 2),
+        step(Other, &[2], 3),
+        step(Other, &[3], 4),
+        to_port(Other, &[4], 5),
+    ];
+    let before = tight(&program, &loose, &steps);
+    assert_eq!(before.arena_bytes_per_seat, 256);
+    assert_eq!(
+        before.locations[1..5],
+        [
+            ValueLocation::Arena(0),
+            ValueLocation::Arena(64),
+            ValueLocation::Arena(128),
+            ValueLocation::Arena(0),
+        ]
+    );
+    let grouping = group_steps(&program, &before, &BTreeMap::new(), &steps, 8, |_| true).unwrap();
+    assert_eq!(members(&grouping), [[0, 1]]);
+    assert_eq!(grouping.arena.arena_bytes_per_seat, 256);
+    // the Relu's result where it was, the convolution's result nowhere
+    assert_eq!(
+        grouping.arena.locations[1..5],
+        [
+            ValueLocation::Absorbed,
+            ValueLocation::Arena(64),
+            ValueLocation::Arena(128),
+            ValueLocation::Arena(0),
+        ]
+    );
+    check(&program, &steps, &grouping);
+}

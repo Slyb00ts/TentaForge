@@ -641,13 +641,13 @@ fn split_block_document() -> Vec<u8> {
 }
 
 /// **The placed copies answer the copy dispatches' bytes** (the ADR-0045 amendment of 2026-11-30,
-/// `place_graph_copies` over the shared `place_copies`). A written split block and the five
+/// `plan_graph_list` over the shared `place_copies`). A written split block and the five
 /// detectors are each loaded with every Slice and Concat part a copy dispatch, then with the
 /// contiguous ones placed, and answer two inputs each: every output byte is equal. The placed
 /// load of the split block and of each YOLO graph runs fewer dispatches, and its promise closes at
 /// its seal as the other's does.
 ///
-/// **Mutation.** `place_graph_copies` keeps the arena plan it had (the dispatches go, the values
+/// **Mutation.** `plan_graph_list` keeps the arena plan it had (the dispatches go, the values
 /// stay where they lay): the split block's and every YOLO's outputs differ.
 #[test]
 #[ignore = "runs a written graph and the five detectors on the Metal device through the plugin words"]
@@ -750,69 +750,97 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
     });
 }
 
-/// **A list planned as the engine runs it answers the bytes of the list planned step by step**
-/// (decision 7 of the placed-copies amendment of 2026-11-30, `plan_stated_steps`). Each of the five
-/// detectors is loaded with its fused list planned one step at a time, then with each convolution's
-/// input stated as read by the activation after it, and answers two inputs each: every output byte
-/// is equal. The stated load runs fewer dispatches, its seat's arena is no larger, and its promise
-/// closes at its seal.
+/// **A grouped list answers the bytes of the list run dispatch by dispatch** (the ADR-0045
+/// amendment of 2026-11-30, grouped steps: `graph_host::plan_graph_list` over the shared
+/// `group_steps`). Each of the seven served graphs is loaded with every dispatch on its own, then
+/// grouped, and answers two inputs each: every output byte is equal. The grouped load runs fewer
+/// dispatches, its seat's arena is no larger, and its promise closes at its seal. The recognizer
+/// is loaded at two bindings of its width. A load through this file's document road binds every
+/// symbol to one extent, so a group judged over a range of a symbol is not run here: the served
+/// answers hold that (one load of each OCR graph answers images of many shapes).
 ///
-/// **Mutation.** `state_epilogue_reads` states the convolution's result instead of its input: no
-/// detector runs fewer dispatches.
+/// **Mutation.** `chain::group_step` writes a held operand as a memory read: every graph with a
+/// SiLU or a hard swish answers other bytes (or the request is refused).
 #[test]
-#[ignore = "runs the five detectors on the Metal device through the plugin words"]
-fn the_stated_plan_answers_the_stepwise_plans_bytes() {
-    struct Stating;
-    impl Drop for Stating {
+#[ignore = "runs the seven served graphs on the Metal device through the plugin words"]
+fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
+    struct Grouping;
+    impl Drop for Grouping {
         fn drop(&mut self) {
-            crate::executor::graph_words::state_epilogues_at_loads(true);
+            crate::executor::graph_words::group_steps_at_loads(true);
         }
     }
+    const DETECTION: &str = "ppocr-v5-detection/ppocrv5_det.onnx";
+    const RECOGNITION: &str = "ppocr-v5-recognition/ppocrv5_rec.onnx";
     let mut graphs = Vec::new();
     for (name, relative, dims) in [
         (
             "yunet",
             "yunet/face_detection_yunet_2023mar.onnx",
-            [1_u64, 3, 640, 640],
+            vec![1_u64, 3, 640, 640],
         ),
-        ("scrfd", "scrfd/det_500m.onnx", [1, 3, 640, 640]),
-        ("yolox-tiny", "yolox/yolox_tiny.onnx", [1, 3, 416, 416]),
+        ("scrfd", "scrfd/det_500m.onnx", vec![1, 3, 640, 640]),
+        ("yolox-tiny", "yolox/yolox_tiny.onnx", vec![1, 3, 416, 416]),
         (
             "yolov8n-pose",
             "yolov8n-pose/onnx/model.onnx",
-            [1, 3, 640, 640],
+            vec![1, 3, 640, 640],
         ),
-        ("yolo11n-face", "yolo11n-face/model.onnx", [1, 3, 640, 640]),
+        (
+            "yolo11n-face",
+            "yolo11n-face/model.onnx",
+            vec![1, 3, 640, 640],
+        ),
+        ("ppocr-v5-detection at 960", DETECTION, vec![1, 3, 960, 960]),
+        (
+            "ppocr-v5-recognition at 320",
+            RECOGNITION,
+            vec![1, 3, 48, 320],
+        ),
+        (
+            "ppocr-v5-recognition at 1280",
+            RECOGNITION,
+            vec![1, 3, 48, 1280],
+        ),
     ] {
+        // the symbols of an OCR graph, bound at the load to the input's extents
+        let bindings: Vec<(String, u64)> = match relative {
+            DETECTION => vec![(0, dims[0]), (1, dims[2]), (2, dims[3])],
+            RECOGNITION => vec![(0, dims[0]), (1, dims[3])],
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .map(|(symbol, extent)| (format!("DynamicDimension.{symbol}"), extent))
+        .collect();
         match std::fs::read(tenta_test_models::cached(relative)) {
-            Ok(bytes) => graphs.push((name, bytes, dims)),
+            Ok(bytes) => graphs.push((name, bytes, bindings, dims)),
             Err(_) => eprintln!("SKIPPED in part: {name} is not cached"),
         }
     }
     with_session(|session, source, _charges| {
-        let _restore = Stating;
-        for (name, document, dims) in &graphs {
+        let _restore = Grouping;
+        for (name, document, bindings, dims) in &graphs {
             let inputs: Vec<HostTensor> = [9200_u64, 9213]
                 .iter()
                 .map(|seed| HostTensor {
                     dtype: tenta_reference::onnx::DTYPE_F32,
                     bytes: pixels(*seed, dims.iter().product::<u64>() as usize),
-                    dims: dims.to_vec(),
+                    dims: dims.clone(),
                 })
                 .collect();
             let mut answers = Vec::new();
             let mut plans = [(0_usize, 0_u64); 2];
             let mut dispatches = [0_usize; 2];
-            for (k, stating) in [false, true].into_iter().enumerate() {
-                crate::executor::graph_words::state_epilogues_at_loads(stating);
+            for (k, grouping) in [false, true].into_iter().enumerate() {
+                crate::executor::graph_words::group_steps_at_loads(grouping);
                 let graph = session
-                    .load_onnx(source, document, Vec::new(), 1, 1)
+                    .load_onnx(source, document, bindings.clone(), 1, 1)
                     .unwrap_or_else(|f| panic!("{name}: {:?}", f.cause));
-                plans[k] = crate::executor::graph_words::last_load_stated();
+                plans[k] = crate::executor::graph_words::last_load_grouped();
                 assert_eq!(
                     crate::executor::graph_words::seal_promise_left(),
                     0,
-                    "{name}: the load's promise closes at its seal (stating {stating})"
+                    "{name}: the load's promise closes at its seal (grouping {grouping})"
                 );
                 let bytes: Vec<Vec<Vec<u8>>> = inputs
                     .iter()
@@ -835,17 +863,17 @@ fn the_stated_plan_answers_the_stepwise_plans_bytes() {
                     .expect("released");
                 answers.push(bytes);
             }
+            assert_eq!(plans[0].0, 0, "{name}: the ungrouped load has no group");
+            assert!(plans[1].0 > 0, "{name}: no group was made");
             assert!(
                 dispatches[1] < dispatches[0],
-                "{name}: the stated plan runs no fewer dispatches ({} against {})",
+                "{name}: the grouped list runs no fewer dispatches ({} against {})",
                 dispatches[1],
                 dispatches[0]
             );
-            assert_eq!(plans[0].0, 0, "{name}: the stepwise plan states nothing");
-            assert!(plans[1].0 > 0, "{name}: no convolution was stated");
             assert!(
                 plans[1].1 <= plans[0].1,
-                "{name}: the stated plan's arena grew ({} > {})",
+                "{name}: the grouped plan's arena grew ({} > {})",
                 plans[1].1,
                 plans[0].1
             );
@@ -855,10 +883,10 @@ fn the_stated_plan_answers_the_stepwise_plans_bytes() {
             );
             assert!(
                 answers[0] == answers[1],
-                "{name}: the stated plan's bytes differ from the stepwise plan's"
+                "{name}: the grouped list's bytes differ from the ungrouped list's"
             );
             eprintln!(
-                "{name}: {} convolutions stated, {} -> {} dispatches, arena {} -> {} bytes a seat, bytes equal",
+                "{name}: {} groups, {} -> {} dispatches, arena {} -> {} bytes a seat, bytes equal",
                 plans[1].0, dispatches[0], dispatches[1], plans[0].1, plans[1].1
             );
         }

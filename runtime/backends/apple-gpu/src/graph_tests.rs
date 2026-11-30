@@ -109,6 +109,7 @@ fn the_s3_cases_on_the_metal_programs() {
             program: &program,
             fused: &fused,
             elided: &[],
+            groups: &[],
             symbols: &symbols,
             weight_offsets: &offsets,
         };
