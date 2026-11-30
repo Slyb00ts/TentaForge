@@ -359,6 +359,8 @@ enum Which {
     Conv,
     ConvDense,
     ConvDirect3,
+    /// The tiled 3x3 kernel of one group at stride 1 or 2 (`graph_conv_tile3`), the direct kernel's sums.
+    ConvTile3(kernels::Tile3),
     /// The implicit GEMM on the matrix unit over 16-bit operands (`graph_conv_mma`), for a one-group Conv when the load's plan asks for 16-bit operands.
     ConvMma,
     Mul,
@@ -447,6 +449,8 @@ struct Kernels {
     conv_depthwise3: Function,
     conv_dense: Function,
     conv_direct3: Function,
+    /// The tiled 3x3 kernels: `[stride - 1][filters a thread - 1]`.
+    conv_tile3: [[Function; 2]; 2],
     /// The matrix-unit Conv; none when the plan asks for `f32`.
     conv_mma: Option<Arc<Function>>,
     pool: Function,
@@ -525,6 +529,16 @@ impl Kernels {
             conv_depthwise3: load(kernels::conv_depthwise3_f32(target, None))?,
             conv_dense: load(kernels::conv_dense_f32(target, None))?,
             conv_direct3: load(kernels::conv_direct3_f32(target, None))?,
+            conv_tile3: {
+                let tile = |stride, filters| {
+                    load(kernels::conv_tile3_f32(
+                        target,
+                        kernels::Tile3 { stride, filters },
+                        None,
+                    ))
+                };
+                [[tile(1, 1)?, tile(1, 2)?], [tile(2, 1)?, tile(2, 2)?]]
+            },
             conv_mma: matrix_unit_conv
                 .then(|| load(conv_mma::conv_mma(target, None)).map(Arc::new))
                 .transpose()?,
@@ -591,6 +605,10 @@ impl Kernels {
             Which::ConvDepthwise3 => &self.conv_depthwise3,
             Which::ConvDense => &self.conv_dense,
             Which::ConvDirect3 => &self.conv_direct3,
+            // the table's rows are strides and filters of 1 and 2 ([`kernels::conv_tile3`])
+            Which::ConvTile3(tile) => {
+                &self.conv_tile3[usize::from(tile.stride == 2)][usize::from(tile.filters == 2)]
+            }
             // a matrix-unit Conv carries its own function (`Launch::function`); never asked here
             Which::ConvMma => &self.conv_direct3,
             Which::Pool => &self.pool,
@@ -810,6 +828,7 @@ fn tail_geometry(conv: &Launch) -> Option<(u64, u64, u64)> {
         | Which::Conv
         | Which::ConvDense
         | Which::ConvDirect3
+        | Which::ConvTile3(_)
         | Which::ConvPointwise
         | Which::ConvPointwiseNarrow
         | Which::ConvPointwiseHalf
@@ -1166,6 +1185,10 @@ fn fuse_conv_tails(
                         plan.tail.name = format!("graph_conv_direct3_f32_tail_{}", built.len());
                         kernels::conv_direct3_f32(target, Some(&plan.tail))
                     }
+                    Which::ConvTile3(tile) => {
+                        plan.tail.name = format!("graph_conv_tile3_f32_tail_{}", built.len());
+                        kernels::conv_tile3_f32(target, tile, Some(&plan.tail))
+                    }
                     Which::ConvPointwise => {
                         plan.tail.name = format!("graph_conv_pointwise_f32_tail_{}", built.len());
                         kernels::conv_pointwise_f32(target, Some(&plan.tail))
@@ -1427,6 +1450,7 @@ fn launch_all(
             | Which::ConvDepthwise3
             | Which::ConvDense
             | Which::ConvDirect3
+            | Which::ConvTile3(_)
             | Which::ConvMma => {
                 args.extend([
                     Arg::View(&reads[0]),
@@ -2799,6 +2823,22 @@ fn prepare(
                         } else {
                             kernels::conv_threads(variant, total, m)
                         };
+                        // a one-group 3x3 Conv at stride 1 or 2 runs tiled: the direct kernel's sums, a tile by the shape of one image
+                        if variant == kernels::ConvVariant::Direct3
+                            && let Some(tile) =
+                                kernels::conv_tile3(*group, *kernel, *strides, c, ho * wo)
+                        {
+                            launch.kernel = Which::ConvTile3(tile);
+                            launch.total = kernels::conv_tile3_threads(
+                                tile,
+                                x.first()
+                                    .copied()
+                                    .ok_or(NvidiaGraphError::Invalid("operand"))?,
+                                m,
+                                ho,
+                                wo,
+                            );
+                        }
                         // a one-group Conv over a one-row input with a one-row kernel that is too long a sum for the dense kernel runs tiled
                         if variant == kernels::ConvVariant::General
                             && *group == 1
@@ -4159,6 +4199,10 @@ mod tests {
             Which::Conv,
             Which::ConvDense,
             Which::ConvDirect3,
+            Which::ConvTile3(kernels::Tile3 {
+                stride: 1,
+                filters: 2,
+            }),
             Which::ConvPointwise,
             Which::ConvPointwiseNarrow,
             Which::ConvPointwiseHalf,
