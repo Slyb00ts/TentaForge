@@ -26,8 +26,8 @@ use tenta_execution_artifact::{
 };
 use tenta_schedule::graph::{
     CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember,
-    GroupRole, GroupSource, GroupStep, PlacedCopy, PlacedStep, ValueLocation, concat_part_run,
-    group_steps, place_copies, slice_run,
+    GroupRole, GroupSource, GroupStep, PadFold, PadFolding, PadStep, PlacedCopy, PlacedStep,
+    ValueLocation, concat_part_run, fold_pads, group_steps, place_copies, slice_run,
 };
 
 /// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
@@ -274,6 +274,8 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) elided: Arc<Vec<(usize, usize)>>,
     /// The dispatches that run as one (`plan_graph_list`).
     pub(crate) groups: Arc<StepGroups>,
+    /// The Pads the load folded into their Convs (`plan_graph_list`).
+    pub(crate) pads: Arc<FoldedPads>,
     pub(crate) seats: u32,
     pub(crate) max_requests: u32,
     /// One seat's arena in bytes (the plan's, page-charged). The answered `arena_bytes_per_seat`
@@ -551,17 +553,11 @@ pub(crate) fn tap_filters(
         let Some(dims) = program.dims_with(filter, &none) else {
             continue;
         };
-        let [m, cg, kh, kw] = <[u64; 4]>::try_from(dims.as_slice()).ok()?;
-        if *group != 1
-            || (kh, kw) != (3, 3)
-            || !(strides.as_slice() == [1, 1] || strides.as_slice() == [2, 2])
-            || dilations.iter().any(|step| *step != 1)
-            || (cg % 8 != 0
-                && (strides.as_slice() == [2, 2] || cg < u64::from(MATRIX_ODD_CHANNELS)))
-            || m < u64::from(MATRIX_CONV_CHANNELS)
-        {
+        let filter = <[u64; 4]>::try_from(dims.as_slice()).ok()?;
+        if !filter_on_the_matrix_units(*group, filter, strides, dilations) {
             continue;
         }
+        let [m, cg, _, _] = filter;
         let extent = |value: u32, axis: usize| -> Option<u32> {
             u32::try_from(*program.dims_with(value, &none)?.get(axis)?).ok()
         };
@@ -606,6 +602,68 @@ pub(crate) fn tap_filters(
     }
     Some(filters)
 }
+
+/// **Whether a 3x3 filter is one the matrix-unit kernels may run**, by what no request changes: one
+/// group, a 3x3 kernel `[m, c, 3, 3]` at unit dilations and at strides 1 or 2 both ways, input
+/// channels a multiple of 8 (or, at unit strides, any count of at least [`MATRIX_ODD_CHANNELS`])
+/// and at least [`MATRIX_CONV_CHANNELS`] output channels. The run's rules
+/// (`graph_engine::conv_on_the_matrix_units`, `conv_strided_on_the_matrix_units`) ask this of a 2-D
+/// kernel and then the row's extents and the filter's place; a Conv this refuses runs the register
+/// tiles at every extent.
+pub(crate) fn filter_on_the_matrix_units(
+    group: u64,
+    [m, cg, kh, kw]: [u64; 4],
+    strides: &[u64],
+    dilations: &[u64],
+) -> bool {
+    group == 1
+        && (kh, kw) == (3, 3)
+        && (strides == [1, 1] || strides == [2, 2])
+        && dilations.iter().all(|step| *step == 1)
+        && (cg % 8 == 0 || (strides == [1, 1] && cg >= u64::from(MATRIX_ODD_CHANNELS)))
+        && m >= u64::from(MATRIX_CONV_CHANNELS)
+}
+
+/// **Whether a Conv's kernel reads a Pad before it as its own padding to the Pad's bits** (the
+/// ADR-0045 amendment of 2026-11-30, a Pad is its Conv's padding): what this backend answers the
+/// shared `fold_pads`. The register tiles (`g_conv_tiled`) and the 1-D tap product (`g_conv_tap`)
+/// read a position outside the plane as `+0.0` on any side by any amount and take its product like
+/// any other tap, in the order they sum the padded tensor in, so a filter value that is not finite
+/// there gives the NaN the Pad's zero gave. The other kernels do not: the pointwise product reads
+/// no padding, and the matrix units skip a padding row and sum a padding column apart, another
+/// order than the one they sum a padded tensor in. A Conv is taken only where no request runs it
+/// on those, as its filter says ([`filter_on_the_matrix_units`]; a 1x1 kernel is left out whole).
+/// No kernel clamps its reads, so a Pad by its border keeps its dispatch.
+pub(crate) fn conv_takes_a_pad(
+    program: &GraphProgram,
+    op: &GraphOp,
+    reads: &[u32],
+    edge: bool,
+) -> bool {
+    let GraphOp::Conv {
+        group,
+        strides,
+        dilations,
+        ..
+    } = op
+    else {
+        return false;
+    };
+    // a filter of fixed extents: the kernel a request runs is then the one judged here
+    let filter = reads
+        .get(1)
+        .and_then(|filter| program.dims_with(*filter, &BTreeMap::new()))
+        .and_then(|dims| <[u64; 4]>::try_from(dims.as_slice()).ok());
+    let Some(filter) = filter else {
+        return false;
+    };
+    let [_, _, kh, kw] = filter;
+    !edge && (kh, kw) != (1, 1) && !filter_on_the_matrix_units(*group, filter, strides, dilations)
+}
+
+/// The Pads a load folded: each Conv node that reads its Pad's input, with the padding it runs
+/// with, `[top, left, bottom, right]`; ascending by node.
+pub(crate) type FoldedPads = Vec<(usize, [u64; 4])>;
 
 /// The bytes of the tap weights of `filters`, one after another.
 pub(crate) fn tap_filter_bytes(filters: &[TapFilter]) -> usize {
@@ -898,16 +956,19 @@ pub(crate) type StepGroups = Vec<Vec<GroupMember>>;
 /// The most members a group has: a chain's operations and a convolution before them.
 const GROUP_MEMBERS: usize = CHAIN_OPS + 1;
 
-/// **The list a load runs: which dispatches run as one, and which copies go.** First the shared
+/// **The list a load runs: which Pads are a Conv's padding, which dispatches run as one, and which
+/// copies go.** First the shared `fold_pads` (the ADR-0045 amendment of 2026-11-30, a Pad is its
+/// Conv's padding): a folded Pad's step leaves `fused.steps`, and its Conv reads the Pad's input
+/// with the padding the answer names ([`conv_takes_a_pad`] is this backend's word). Then the shared
 /// `group_steps` (the ADR-0045 amendment of 2026-11-30, grouped steps) decides which elementwise
 /// dispatches run as one chain and which follow a convolution as its epilogue; this backend says
 /// only what its chain kernels run ([`chain_plan`]) and that every convolution kernel but the 1-D
 /// tap product takes an epilogue. Then `place_copies` (the amendment's placed copies) over the
 /// grouped list: a Slice that is one run of its source's bytes is those bytes, and an operand of a
 /// Concat that lands as one run of the result is written there by the dispatch that computes it.
-/// `fused` takes the plan of the list as it runs. The answers: the dispatches that go as `(the step
-/// of fused.steps, the dispatch of that step)`, ascending (a Concat is a dispatch an operand, every
-/// other node one), and the groups.
+/// `fused` takes the list without the folded Pads and the plan of the list as it runs. The answers:
+/// the dispatches that go as `(the step of fused.steps, the dispatch of that step)`, ascending (a
+/// Concat is a dispatch an operand, every other node one), the groups, and the folded Pads.
 ///
 /// An operand's mode is judged at the largest and at the smallest extents the load admits, and a
 /// group is taken only where both agree: the decision is the load's, for every request.
@@ -917,9 +978,10 @@ const GROUP_MEMBERS: usize = CHAIN_OPS + 1;
 pub(crate) fn plan_graph_list(
     program: &GraphProgram,
     fused: &mut FusedProgram,
+    folding: bool,
     grouping: bool,
     placing: bool,
-) -> (Vec<(usize, usize)>, StepGroups) {
+) -> (Vec<(usize, usize)>, StepGroups, FoldedPads) {
     let run: std::collections::BTreeSet<usize> = fused
         .steps
         .iter()
@@ -945,56 +1007,128 @@ pub(crate) fn plan_graph_list(
             views.insert(node.result, bytes);
         }
     }
-    let mut placed = Vec::new();
-    let mut names = Vec::new();
-    // the place in `placed` of each step that is one dispatch (a Concat is a dispatch an operand)
-    let mut plain: Vec<Option<usize>> = vec![None; fused.steps.len()];
-    for (index, step) in fused.steps.iter().enumerate() {
-        match step {
-            FusedStep::Node {
-                node, reads, write, ..
-            } => {
-                if matches!(
-                    program.nodes.get(*node).map(|n| &n.op),
-                    Some(GraphOp::Concat { .. })
-                ) {
-                    for (part, operand) in reads.iter().enumerate() {
+    // The list as the plan reads it: its entries, each entry's `(step of fused.steps, dispatch)`, and
+    // the place among the entries of each step that is one dispatch (a Concat is a dispatch an operand).
+    type Stated = (Vec<PlacedStep>, Vec<(usize, usize)>, Vec<Option<usize>>);
+    let state =
+        |fused: &FusedProgram| -> Stated {
+            let mut placed = Vec::new();
+            let mut names = Vec::new();
+            let mut plain: Vec<Option<usize>> = vec![None; fused.steps.len()];
+            for (index, step) in fused.steps.iter().enumerate() {
+                match step {
+                    FusedStep::Node {
+                        node, reads, write, ..
+                    } => {
+                        if matches!(
+                            program.nodes.get(*node).map(|n| &n.op),
+                            Some(GraphOp::Concat { .. })
+                        ) {
+                            for (part, operand) in reads.iter().enumerate() {
+                                placed.push(PlacedStep {
+                                    reads: vec![*operand],
+                                    write: Some(*write),
+                                    copy: concat_part_at(program, *node, reads, *write, part)
+                                        .map_or(PlacedCopy::None, |at| PlacedCopy::Part {
+                                            operand: *operand,
+                                            at,
+                                        }),
+                                });
+                                names.push((index, part));
+                            }
+                            continue;
+                        }
+                        plain[index] = Some(placed.len());
                         placed.push(PlacedStep {
-                            reads: vec![*operand],
+                            reads: reads.clone(),
                             write: Some(*write),
-                            copy: concat_part_at(program, *node, reads, *write, part).map_or(
+                            copy: slice_window(program, *node, reads, *write).map_or(
                                 PlacedCopy::None,
-                                |at| PlacedCopy::Part {
-                                    operand: *operand,
-                                    at,
-                                },
+                                |(source, at)| PlacedCopy::Window { source, at },
                             ),
                         });
-                        names.push((index, part));
+                        names.push((index, 0));
                     }
-                    continue;
+                    FusedStep::PortCopy { value, .. } => {
+                        placed.push(PlacedStep {
+                            reads: vec![*value],
+                            write: None,
+                            copy: PlacedCopy::None,
+                        });
+                        names.push((index, 0));
+                    }
                 }
-                plain[index] = Some(placed.len());
-                placed.push(PlacedStep {
-                    reads: reads.clone(),
-                    write: Some(*write),
-                    copy: slice_window(program, *node, reads, *write).map_or(
-                        PlacedCopy::None,
-                        |(source, at)| PlacedCopy::Window { source, at },
-                    ),
-                });
-                names.push((index, 0));
             }
-            FusedStep::PortCopy { value, .. } => {
-                placed.push(PlacedStep {
-                    reads: vec![*value],
-                    write: None,
-                    copy: PlacedCopy::None,
+            (placed, names, plain)
+        };
+    let mut pads: FoldedPads = Vec::new();
+    if folding {
+        let (placed, names, plain) = state(fused);
+        let node_at = |at: usize| -> Option<usize> {
+            let (step, _) = *names.get(at)?;
+            plain
+                .get(step)
+                .copied()
+                .flatten()
+                .filter(|own| *own == at)?;
+            match fused.steps.get(step)? {
+                FusedStep::Node { node, .. } => Some(*node),
+                FusedStep::PortCopy { .. } => None,
+            }
+        };
+        let stated: Vec<PadStep> = placed
+            .iter()
+            .enumerate()
+            .map(|(at, step)| PadStep {
+                step: step.clone(),
+                node: node_at(at),
+            })
+            .collect();
+        let takes = |fold: &PadFold| -> bool {
+            let conv = node_at(fold.conv).and_then(|node| program.nodes.get(node));
+            let rank = program.max_dims(fold.source).map(|dims| dims.len());
+            conv.zip(placed.get(fold.conv)).is_some_and(|(node, step)| {
+                matches!(rank, Some(3 | 4))
+                    && fold.pads.iter().all(|pad| u32::try_from(*pad).is_ok())
+                    && conv_takes_a_pad(program, &node.op, &step.reads, fold.edge)
+            })
+        };
+        if let Ok(PadFolding { folds, arena }) =
+            fold_pads(program, &fused.arena, &views, &stated, takes)
+            && !folds.is_empty()
+        {
+            // every fold names its Pad's and its Conv's step, or none is made
+            let named: Option<Vec<(usize, usize, usize, &PadFold)>> = folds
+                .iter()
+                .map(|fold| {
+                    Some((
+                        names.get(fold.pad)?.0,
+                        names.get(fold.conv)?.0,
+                        node_at(fold.conv)?,
+                        fold,
+                    ))
+                })
+                .collect();
+            if let Some(named) = named {
+                for (_, conv, node, fold) in &named {
+                    if let Some(FusedStep::Node { reads, .. }) = fused.steps.get_mut(*conv)
+                        && let Some(input) = reads.first_mut()
+                    {
+                        *input = fold.source;
+                    }
+                    pads.push((*node, fold.pads));
+                }
+                let mut at = 0;
+                fused.steps.retain(|_| {
+                    at += 1;
+                    !named.iter().any(|(pad, ..)| *pad == at - 1)
                 });
-                names.push((index, 0));
+                fused.arena = arena;
+                pads.sort_unstable();
             }
         }
     }
+    let (placed, names, plain) = state(fused);
     // the node of each entry of `placed` that is one dispatch of its step
     let node_of = |at: usize| -> Option<(usize, &GraphOp)> {
         let (step, _) = *names.get(at)?;
@@ -1161,7 +1295,7 @@ pub(crate) fn plan_graph_list(
             .filter_map(|at| names.get(*kept.get(at)?).copied())
             .collect();
     }
-    (elided, groups)
+    (elided, groups, pads)
 }
 
 #[cfg(test)]

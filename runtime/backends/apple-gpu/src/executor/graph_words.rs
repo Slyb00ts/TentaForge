@@ -151,11 +151,12 @@ impl AppleBackend {
         }
         // Reshape, Squeeze, Unsqueeze and Identity give their operand's bytes under another shape: no dispatch.
         let mut fused = fuse_views(&program).map_err(MetalGraphError::Admission)?;
-        // Which dispatches run as one, and which Slice or Concat operand that is one run of bytes is placed,
+        // Which Pads are a Conv's padding, which dispatches run as one, and which Slice or Concat operand that is one run of bytes is placed,
         // not copied: before the plan is priced.
-        let (elided, groups) = crate::graph_host::plan_graph_list(
+        let (elided, groups, pads) = crate::graph_host::plan_graph_list(
             &program,
             &mut fused,
+            folding_pads(),
             grouping_steps(),
             placing_copies(),
         );
@@ -285,6 +286,7 @@ impl AppleBackend {
                 fused: Arc::new(fused),
                 elided: Arc::new(elided),
                 groups: Arc::new(groups),
+                pads: Arc::new(pads),
                 seats: load.seats,
                 max_requests: load.max_requests,
                 arena,
@@ -738,6 +740,7 @@ impl AppleBackend {
         let fused = Arc::clone(&record.fused);
         let elided = Arc::clone(&record.elided);
         let groups = Arc::clone(&record.groups);
+        let pads = Arc::clone(&record.pads);
         let byte_inputs = Arc::clone(&record.byte_inputs);
         let mut symbols_of = Vec::with_capacity(requests.len());
         for request in requests.iter() {
@@ -841,6 +844,7 @@ impl AppleBackend {
                     &fused,
                     &elided,
                     &groups,
+                    &pads,
                     symbols,
                     &record.weight_offsets,
                     &byte_inputs,
@@ -1086,6 +1090,48 @@ fn grouping_steps() -> bool {
 )))]
 const fn grouping_steps() -> bool {
     true
+}
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static FOLDING_PADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a load reads a Pad as its Conv's padding (`tenta_schedule::graph::fold_pads`): always,
+/// but in the card control that loads a graph both ways.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+fn folding_pads() -> bool {
+    FOLDING_PADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+)))]
+const fn folding_pads() -> bool {
+    true
+}
+
+/// The control's third switch: the loads that follow run every Pad as a dispatch (`false`) or
+/// fold the ones a Conv takes (`true`, what every load outside the control does).
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn fold_pads_at_loads(on: bool) {
+    FOLDING_PADS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The control's second switch: the loads that follow run every dispatch on its own (`false`) or

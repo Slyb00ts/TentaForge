@@ -107,11 +107,29 @@ pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
     let unit_steps = words[19] == 1 && words[20] == 1 && words[23] == 1 && words[24] == 1;
     let shape = match (kh, kw) {
         (1, 1) => (ho, wo) == (h, wd) && words[21] == 0 && words[22] == 0 && h * wd >= 8,
-        (3, 3) => words[4] == 2 && row_on_the_matrix_units(words[22], wd, wo),
+        (3, 3) => {
+            words[4] == 2
+                && row_on_the_matrix_units(words[22], wd, wo)
+                && filter_of_the_matrix_units(words)
+        }
         _ => false,
     };
     let channels = c.is_multiple_of(8) || (kh * kw > 1 && c >= MATRIX_ODD_CHANNELS);
     one_group && unit_steps && shape && channels && m >= MATRIX_CONV_CHANNELS
+}
+
+/// The load's word on a 2-D filter (`graph_host::filter_on_the_matrix_units`), from a Conv's
+/// parameter words: both matrix-unit rules of a 3x3 kernel ask it, so a Conv the load judged off the
+/// matrix units (one it folded a Pad into, `graph_host::conv_takes_a_pad`) runs on none at any extent.
+fn filter_of_the_matrix_units(words: &[u32; WORDS]) -> bool {
+    let [c, m, cg, kh, kw] = [10, 13, 14, 15, 16].map(|slot| u64::from(words[slot]));
+    let one_group = u64::from(words[25]) == m && c == cg;
+    crate::graph_host::filter_on_the_matrix_units(
+        if one_group { 1 } else { 2 },
+        [m, cg, kh, kw],
+        &[u64::from(words[19]), u64::from(words[20])],
+        &[u64::from(words[23]), u64::from(words[24])],
+    )
 }
 
 /// **Which convolutions the strided matrix-unit kernel `g_conv_mu_s2` takes: a function of the
@@ -122,7 +140,8 @@ pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
 /// its columns and a column on the padding is a zero.
 pub(crate) fn conv_strided_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
     let [c, m, cg, kh, kw, wo] = [10, 13, 14, 15, 16, 18].map(|slot| words[slot]);
-    words[25] == m
+    filter_of_the_matrix_units(words)
+        && words[25] == m
         && c == cg
         && (kh, kw) == (3, 3)
         && words[19] == 2
@@ -269,6 +288,9 @@ pub(crate) struct GraphJob<'a> {
     /// The dispatches the load decided run as one: each group's members by their step of
     /// `fused.steps`, with their operands.
     pub(crate) groups: &'a [Vec<GroupMember>],
+    /// The Convs that read a folded Pad's input, by node, each with the padding it runs with,
+    /// `[top, left, bottom, right]` (`graph_host::plan_graph_list`); ascending.
+    pub(crate) pads: &'a [(usize, [u64; 4])],
     pub(crate) symbols: &'a BTreeMap<u32, (u64, u64)>,
     pub(crate) weight_offsets: &'a [u64],
     /// The program's folded ports of bytes (`tenta_schedule::byte_input`), each with its table: a
@@ -1631,6 +1653,20 @@ impl GraphEngine {
             } => {
                 let (x, w) = (read(0)?, read(1)?);
                 let (x_dims, w_dims) = (dims(x)?, dims(w)?);
+                // A Conv that reads a folded Pad's input runs with the padding the load named: the
+                // kernel reads a position outside the plane as +0.0 on every side, the bottom and the
+                // right by the output's extents. A Pad of one row left a tensor of three dimensions.
+                let folded = job
+                    .pads
+                    .binary_search_by_key(&node, |(conv, _)| *conv)
+                    .ok()
+                    .and_then(|at| job.pads.get(at))
+                    .map(|(_, pads)| pads);
+                let pads = folded.map_or(pads.as_slice(), |pads| pads.as_slice());
+                let x_dims = match (folded, x_dims.as_slice()) {
+                    (Some(_), [n, c, row]) => vec![*n, *c, 1, *row],
+                    _ => x_dims,
+                };
                 let ([n, c, h, wd], [m, cg, kh, kw], [_, _, ho, wo]) =
                     (four(&x_dims)?, four(&w_dims)?, four(&out_dims)?);
                 set_home(&mut words, 2, homes.of(x)?);
