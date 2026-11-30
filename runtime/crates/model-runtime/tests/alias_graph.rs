@@ -1,6 +1,7 @@
 // =============================================================================
 // File: alias_graph.rs
-// Description: Version aliases (ADR-0045 amendment of 2026-11-01): a model at opset 13 or later builds the head of the same graph at opset 11.
+// Description: Version aliases (ADR-0045 amendments of 2026-11-01 and 2026-11-30): a model at opset 13 or later builds the head of the same graph at
+//              opset 11, and an operator exported below its entry's opset builds the head of the entry's.
 // Example: cargo test -p tenta-model-runtime --test alias_graph
 // =============================================================================
 
@@ -182,5 +183,89 @@ fn an_operator_without_an_alias_refuses_by_version() {
         &[ints_attribute("axes", &[1])],
     );
     let refused = build_at(13, &[reduce]).expect_err("refused");
+    assert!(refused.contains("UnregisteredVersion"), "{refused}");
+}
+
+const DTYPE_I64: u64 = 7;
+
+/// A tensor of the graph's initializers: its dimensions, element type, name and little-endian bytes.
+fn initializer(name: &str, dims: &[u64], dtype: u64, raw: &[u8]) -> Vec<u8> {
+    let mut body: Vec<u8> = dims.iter().flat_map(|d| vi(1, *d)).collect();
+    body.extend(vi(2, dtype));
+    body.extend(ld(8, name.as_bytes()));
+    body.extend(ld(9, raw));
+    body
+}
+
+fn floats(name: &str, dims: &[u64], values: &[f32]) -> Vec<u8> {
+    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    initializer(name, dims, DTYPE_F32, &raw)
+}
+
+fn string_attribute(name: &str, value: &str) -> Vec<u8> {
+    [ld(1, name.as_bytes()), ld(4, value.as_bytes()), vi(20, 3)].concat()
+}
+
+/// **An operator exported below its entry's opset builds the entry's head** (ADR-0045 amendment of 2026-11-30, earlier-version aliases): one graph
+/// of Cast, PRelu, Clip, Pad and Gemm at the opsets 11, 12, 13, 16 and 18 builds the head it builds at 19, where every one of the five is an entry
+/// or a later-version alias of one.
+/// **Mutation caught:** the earlier-version lookup taken out of `resolve` (opset 11 is refused at Cast-9); a row dropped from the list (its opset is
+/// refused by the operator's version).
+#[test]
+fn an_operator_below_its_entrys_opset_builds_the_entrys_head() {
+    let nodes = [
+        node("Cast", &["x"], &["c"], &[int_attribute("to", 1)]),
+        node("PRelu", &["c", "slope"], &["p"], &[]),
+        node("Clip", &["p", "low", "high"], &["k"], &[]),
+        node(
+            "Pad",
+            &["k", "pads"],
+            &["d"],
+            &[string_attribute("mode", "constant")],
+        ),
+        node("Gemm", &["d", "weight", "bias"], &["y"], &[]),
+    ];
+    let pads: Vec<u8> = [0i64, 1, 0, 1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let weight: Vec<f32> = (0..24).map(|i| i as f32 * 0.125 - 1.0).collect();
+    let initializers = [
+        floats("slope", &[4], &[0.25, 0.5, 0.75, 1.5]),
+        floats("low", &[], &[-0.5]),
+        floats("high", &[], &[6.0]),
+        initializer("pads", &[4], DTYPE_I64, &pads),
+        floats("weight", &[6, 4], &weight),
+        floats("bias", &[4], &[0.5, -0.5, 0.25, -0.25]),
+    ];
+    let at = |opset: u64| {
+        build(&model(
+            &nodes,
+            &initializers,
+            &[value_info("x", &[1, 4])],
+            &value_info("y", &[1, 4]),
+            opset,
+        ))
+    };
+    let base = at(19).expect("opset 19 builds");
+    assert!(!base.head.operations.is_empty());
+    for opset in [11, 12, 13, 16, 18] {
+        let earlier = at(opset).unwrap_or_else(|e| panic!("opset {opset}: {e}"));
+        assert_eq!(
+            earlier.profile_version, base.profile_version,
+            "opset {opset}"
+        );
+        assert!(
+            earlier.head.operations == base.head.operations
+                && earlier.head.records == base.head.records
+                && earlier.head.nodes == base.head.nodes
+                && earlier.head.values == base.head.values
+                && earlier.head.signature == base.head.signature
+                && earlier.head.schema_table == base.head.schema_table,
+            "opset {opset}"
+        );
+    }
+    // below the earliest row an operator is still refused by its version
+    let refused = at(8).expect_err("opset 8 is refused");
     assert!(refused.contains("UnregisteredVersion"), "{refused}");
 }

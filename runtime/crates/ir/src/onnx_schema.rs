@@ -1876,6 +1876,7 @@ pub fn resolve(
     entries_in(profile, op_type)
         .find(|entry| entry.since == since)
         .or_else(|| alias_entry(profile, op_type, since))
+        .or_else(|| earlier_alias_entry(profile, op_type, since))
         .ok_or(OnnxResolveRefusal::UnregisteredVersion { since, import })
 }
 
@@ -1961,6 +1962,50 @@ pub fn alias_attribute_default(op_type: &str, attribute: &str, import: u64) -> O
         .iter()
         .find(|(op, name, since, _)| *op == op_type && *name == attribute && import >= *since)
         .map(|(_, _, _, default)| *default)
+}
+
+/// **Earlier-version aliases** (ADR-0045 amendment of 2026-11-30, models exported below an entry's opset): the specification
+/// versions of an operator that are the entry's own text less what a later version added (an element type the entry does not
+/// compute, an optional operand or an attribute value the earlier text cannot state). A node that resolves to one of these is
+/// the profile's entry of the operator with the least `since` above the alias version: everything the earlier version can say,
+/// the entry reads the same way, so a model exported at opset 11 and one at opset 19 with the same graph build the same head and
+/// no backend changes. The list is not part of any profile's `schema_ref`.
+///
+/// Each row: what the entry's version added over the row's, as the evidence lists it.
+pub const ONNX_EARLIER_VERSION_ALIASES: [(&str, u64); 9] = [
+    // Cast 9: `to` alone; 13 added bfloat16; 19 (the entry) added `saturate` and the float8 types
+    ("Cast", 9),
+    ("Cast", 13),
+    // Clip 11: `min` and `max` are operands, float types; 12 added the integer types; 13 (the entry) bfloat16
+    ("Clip", 11),
+    ("Clip", 12),
+    // PRelu 9: the slope broadcasts one way to X, as at 16 (the entry), which added bfloat16
+    ("PRelu", 9),
+    // Pad 11: `pads` and `constant_value` are operands, `mode` constant, reflect or edge; 13 added bfloat16; 18 the `axes`
+    // operand; 19 (the entry) the `wrap` mode
+    ("Pad", 11),
+    ("Pad", 13),
+    ("Pad", 18),
+    // Gemm 11: A, B and an optional C with `alpha`, `beta`, `transA`, `transB`; 13 (the entry) added bfloat16. Gemm 9 has no
+    // row: its C is required, and the entry would admit a node without one
+    ("Gemm", 11),
+];
+
+/// The entry an earlier-version alias stands for in `profile`: the entry of `op_type` with the least `since` above `version`.
+fn earlier_alias_entry(
+    profile: u32,
+    op_type: &str,
+    version: u64,
+) -> Option<&'static OnnxSchemaEntry> {
+    ONNX_EARLIER_VERSION_ALIASES
+        .iter()
+        .any(|(name, aliased)| *name == op_type && *aliased == version)
+        .then(|| {
+            entries_in(profile, op_type)
+                .filter(|entry| entry.since > version)
+                .min_by_key(|entry| entry.since)
+        })
+        .flatten()
 }
 
 /// The entry an alias version stands for in `profile`: the entry of `op_type` with the greatest `since` below `version`.
@@ -3066,6 +3111,65 @@ mod tests {
         for entry in &ONNX_SCHEMA_TABLE {
             assert!(entry.versions.contains(&entry.since));
             assert!(entry.versions.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    /// **An operator exported below its entry's opset resolves to the entry where the earlier text is the entry's own less what a later version
+    /// added** (ADR-0045 amendment of 2026-11-30), and a version with no row is still refused by its number. Every row names a specification version
+    /// of an operator that has an entry above it.
+    ///
+    /// **Mutation.** Take the lookup out of `resolve`, or let `earlier_alias_entry` look below the version: the first loop fails. Add a row for
+    /// PRelu 7 or Cast 6: a refusal below fails.
+    #[test]
+    fn an_earlier_version_resolves_to_the_entry_above_it() {
+        for (op_type, imports, entry) in [
+            ("Cast", 9..=18, 19),
+            ("Clip", 11..=12, 13),
+            ("PRelu", 9..=15, 16),
+            ("Pad", 11..=18, 19),
+            ("Gemm", 11..=12, 13),
+        ] {
+            for import in imports {
+                assert_eq!(
+                    resolve(ONNX_PROFILE, 10, "", Some(import), op_type).map(|found| found.since),
+                    Ok(entry),
+                    "{op_type} at opset {import}"
+                );
+            }
+        }
+        for (op_type, import, since) in [
+            ("PRelu", 8, 7),
+            ("Cast", 8, 6),
+            ("Clip", 10, 6),
+            ("Pad", 10, 2),
+            ("Gemm", 10, 9),
+        ] {
+            assert_eq!(
+                resolve(ONNX_PROFILE, 10, "", Some(import), op_type),
+                Err(OnnxResolveRefusal::UnregisteredVersion { since, import }),
+                "{op_type} at opset {import}"
+            );
+        }
+        for (op_type, version) in ONNX_EARLIER_VERSION_ALIASES {
+            let above = ONNX_SCHEMA_TABLE
+                .iter()
+                .filter(|entry| entry.op_type == op_type && entry.since > version)
+                .min_by_key(|entry| entry.since)
+                .unwrap_or_else(|| panic!("{op_type}-{version} has no entry above it"));
+            assert!(
+                above.versions.contains(&version),
+                "{op_type}-{version} is no specification version"
+            );
+            assert!(
+                !ONNX_SCHEMA_TABLE
+                    .iter()
+                    .any(|entry| entry.op_type == op_type && entry.since == version),
+                "{op_type}-{version} is an entry of its own"
+            );
+            assert!(
+                !ONNX_VERSION_ALIASES.contains(&(op_type, version)),
+                "{op_type}-{version} is a later-version alias too"
+            );
         }
     }
 
