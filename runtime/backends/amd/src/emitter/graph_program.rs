@@ -27,7 +27,7 @@ use super::{Emitter, EmitterError, NativeModule};
 /// Threads of every graph program's workgroup; `kernel-forge --check` binds it to the generator.
 pub(crate) const GRAPH_THREADS: u32 = 256;
 
-/// Output channels one Conv work-item accumulates (pointwise and direct); bound like the width.
+/// Output channels one work-item of the direct Conv accumulates; bound like the width.
 pub(crate) const GRAPH_CONV_TILE: u32 = 16;
 
 /// Output channels and pixels of one tiled pointwise workgroup; bound to the generator. 32 since the
@@ -51,6 +51,12 @@ pub(crate) const GRAPH_DIRECT_TILE_CHANNELS: u32 = 8;
 pub(crate) const GRAPH_DIRECT_TILE_PIXELS: u32 = 4;
 /// Lanes of one tiled direct Conv workgroup: one wave; bound to the generator.
 pub(crate) const GRAPH_DIRECT_TILE_THREADS: u32 = 32;
+/// Output channels one wave of the pointwise Conv accumulates; bound to the generator.
+pub(crate) const GRAPH_POINTWISE_WAVE_CHANNELS: u32 = 8;
+/// Output pixels a lane of the pointwise Conv accumulates; bound to the generator.
+pub(crate) const GRAPH_POINTWISE_WAVE_PIXELS: u32 = 2;
+/// Lanes of one pointwise Conv workgroup, one wave; bound to the generator.
+pub(crate) const GRAPH_POINTWISE_WAVE_THREADS: u32 = 32;
 
 /// Planes one GlobalAveragePool workgroup sums on the wave road (one a wave); bound to the generator.
 pub(crate) const GRAPH_POOL_PLANES_PER_GROUP: u32 = 8;
@@ -103,7 +109,9 @@ const _: () = assert!(GRAPH_CODE_BYTES == 884_736);
 /// adding a program is a decision at every match rather than a default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum GraphKernel {
-    /// Conv 1x1, group 1, stride 1, no padding; epilogue none or Relu (F1).
+    /// Conv 1x1, group 1, stride 1, no padding, and the product over a patch matrix, as a wave product
+    /// (TF-P02-104): a wave is eight output channels by 64 pixels, the weights its scalars, no local
+    /// memory; epilogue none, Relu (F1) or SiLU.
     ConvPointwise,
     /// Conv 3x3 with group = C = M; any stride and padding; epilogue.
     ConvDepthwise3,
@@ -317,12 +325,13 @@ impl GraphKernel {
     }
 
     /// Threads of its workgroup: 256, the tiled pointwise Conv's 64 (a 32 x 32 tile, four by four a lane),
-    /// the tiled direct Conv's 32 (one wave).
+    /// the tiled direct Conv's and the pointwise Conv's 32 (one wave).
     #[must_use]
     pub const fn threads(self) -> u16 {
         match self {
             Self::ConvPointwiseTile => GRAPH_POINTWISE_THREADS as u16,
             Self::ConvDirectTile => GRAPH_DIRECT_TILE_THREADS as u16,
+            Self::ConvPointwise => GRAPH_POINTWISE_WAVE_THREADS as u16,
             _ => GRAPH_THREADS as u16,
         }
     }
@@ -2307,6 +2316,10 @@ impl ConvArguments {
                 u64::from(GRAPH_DIRECT_TILE_CHANNELS),
                 GRAPH_DIRECT_TILE_THREADS * GRAPH_DIRECT_TILE_PIXELS,
             ),
+            GraphKernel::ConvPointwise => (
+                u64::from(GRAPH_POINTWISE_WAVE_CHANNELS),
+                GRAPH_POINTWISE_WAVE_THREADS * GRAPH_POINTWISE_WAVE_PIXELS,
+            ),
             _ => (u64::from(GRAPH_CONV_TILE), GRAPH_THREADS),
         };
         // the tiled direct Conv's lanes are quads of a row's pixels, and its `Wo` divisor divides by them
@@ -3905,6 +3918,7 @@ mod tests {
             let threads = match program {
                 GraphKernel::ConvPointwiseTile => GRAPH_POINTWISE_THREADS,
                 GraphKernel::ConvDirectTile => GRAPH_DIRECT_TILE_THREADS,
+                GraphKernel::ConvPointwise => GRAPH_POINTWISE_WAVE_THREADS,
                 _ => GRAPH_THREADS,
             };
             assert_eq!(u32::from(program.threads()), threads);

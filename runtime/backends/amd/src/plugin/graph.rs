@@ -736,11 +736,11 @@ fn scales_of(bits: &[u32]) -> Vec<f32> {
     bits.iter().copied().map(f32::from_bits).collect()
 }
 
-/// **Which program runs a Conv**: the tiled pointwise product on a 1x1 group-one Conv of at least
-/// [`TILED_POINTWISE_CHANNELS`] input channels (version 6) and on a group-one row convolution (one input
-/// row, a kernel of one row, stride one) of at least as many virtual channels `C · kw` (the TF-P02-082
-/// performance slice: the vocoder's dense `[2048, 512, 1, 3]`), the lane pointwise program on the other
-/// 1x1 group-one Convs, the 3x3 depthwise one on its, the
+/// **Which program runs a Conv**: the pointwise program, a wave product, on a 1x1 group-one Conv
+/// ([`wave_products`]); the tiled pointwise product on a group-one row convolution (one input
+/// row, a kernel of one row, stride one) of at least [`TILED_POINTWISE_CHANNELS`] virtual channels
+/// `C · kw` (the TF-P02-082 performance slice: the vocoder's dense `[2048, 512, 1, 3]`); the 3x3
+/// depthwise one on its, the
 /// depthwise one of any kernel and dilation on a group of one channel (version 6), the direct one
 /// otherwise (packet §4).
 fn conv_kernel(shape: &GraphConvShape, x: &[u64], w: &[u64]) -> GraphKernel {
@@ -748,12 +748,12 @@ fn conv_kernel(shape: &GraphConvShape, x: &[u64], w: &[u64]) -> GraphKernel {
         .get(1)
         .zip(w.get(3))
         .map_or(0, |(c, kw)| c.saturating_mul(*kw));
-    if shape.admits(GraphKernel::ConvPointwiseTile, x, w)
+    if wave_products() && shape.admits(GraphKernel::ConvPointwise, x, w) {
+        GraphKernel::ConvPointwise
+    } else if shape.admits(GraphKernel::ConvPointwiseTile, x, w)
         && virtual_channels >= TILED_POINTWISE_CHANNELS
     {
         GraphKernel::ConvPointwiseTile
-    } else if shape.admits(GraphKernel::ConvPointwise, x, w) {
-        GraphKernel::ConvPointwise
     } else if shape.admits(GraphKernel::ConvDepthwise3, x, w) {
         GraphKernel::ConvDepthwise3
     } else if shape.admits(GraphKernel::ConvDepthwise, x, w) {
@@ -763,9 +763,11 @@ fn conv_kernel(shape: &GraphConvShape, x: &[u64], w: &[u64]) -> GraphKernel {
     }
 }
 
-/// **The input channels from which a pointwise Conv runs as the tiled product**: measured on the R9700
-/// (TF-P02-082 evidence), the tiled product is 1.6x to 6x faster from 64 input channels and ties or
-/// loses below 32, where a chunk of sixteen channels leaves the workgroup's local memory mostly idle.
+/// **The virtual channels `C · kw` from which a row convolution runs as the tiled product** (and the
+/// rows from which a 3x3 Conv is lowered to its patch matrix): measured on the R9700 against the
+/// direct program (TF-P02-082 evidence), the tiled product is 1.6x to 6x faster from 64 channels and
+/// ties or loses below 32, where a chunk of sixteen channels leaves the workgroup's local memory mostly
+/// idle. A 1x1 Conv of any channel count is the pointwise program's, the wave product.
 const TILED_POINTWISE_CHANNELS: u64 = 64;
 
 /// **Whether a MatMul runs as the tiled product** (TF-P02-082 performance slice,
@@ -1216,7 +1218,7 @@ fn patch_steps(
         }
         let bias = step.reads.get(2).map(|_| 0);
         let product = ConvArguments::new(
-            GraphKernel::ConvPointwiseTile,
+            patched_product(),
             0,
             0,
             0,
@@ -1245,7 +1247,7 @@ fn patch_steps(
         };
         let second = CardStep {
             node: step.node,
-            kernel: GraphKernel::ConvPointwiseTile,
+            kernel: patched_product(),
             op: CardOp::PatchedConv {
                 shape: *shape,
                 relu: *relu,
@@ -1274,6 +1276,50 @@ fn patch_steps(
         }
     }
     (out, region)
+}
+
+#[cfg(test)]
+static TILED_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// **Every pointwise Conv and every product over a patch matrix kept off the wave product while the
+/// guard lives** (the tiled product from [`TILED_POINTWISE_CHANNELS`] channels and over a patch matrix,
+/// the direct program below; the A/B of the wave product's bit-identity controls), in this test process; dropping the guard, on a panic too, gives them
+/// back. Taken under [`crate::plugin::executor::plugin_lock`].
+#[cfg(test)]
+pub(crate) struct TiledProducts(());
+
+#[cfg(test)]
+impl TiledProducts {
+    pub(crate) fn for_a_test(_lock: &std::sync::MutexGuard<'static, ()>) -> Self {
+        TILED_PRODUCTS.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TiledProducts {
+    fn drop(&mut self) {
+        TILED_PRODUCTS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether a pointwise Conv and a product over a patch matrix run as the wave product (a test may
+/// keep the programs before it).
+fn wave_products() -> bool {
+    #[cfg(test)]
+    let answer = !TILED_PRODUCTS.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let answer = true;
+    answer
+}
+
+/// The program of a product over a patch matrix.
+fn patched_product() -> GraphKernel {
+    if wave_products() {
+        GraphKernel::ConvPointwise
+    } else {
+        GraphKernel::ConvPointwiseTile
+    }
 }
 
 #[cfg(test)]
@@ -3329,7 +3375,7 @@ fn build_step(
                 .first()
                 .ok_or(CardGraphError::Invalid("a Conv's weights"))?;
             let args = ConvArguments::new(
-                GraphKernel::ConvPointwiseTile,
+                step.kernel,
                 dst,
                 patches_address,
                 at(w)?,
@@ -3343,9 +3389,7 @@ fn build_step(
                 POINTWISE,
             )?;
             let args = match silu {
-                Some(sigmoid_first) => {
-                    args.with_silu(GraphKernel::ConvPointwiseTile, *sigmoid_first)?
-                }
+                Some(sigmoid_first) => args.with_silu(step.kernel, *sigmoid_first)?,
                 None => args,
             };
             if args.out_dims().as_slice() != out_dims.as_slice() {

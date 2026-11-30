@@ -3797,8 +3797,9 @@ fn version_seven_programs_are_bit_equal_to_the_cpu_oracle() {
 
 // ---- the tiled pointwise product on the Supertonic-3 shapes -------------------------------------
 
-/// **The tiled pointwise Conv on the shapes Supertonic-3 runs, bit for bit and timed** (TF-P02-082
-/// performance slice): every shape the four graphs give the tiled program (the estimator's 2048 → 512
+/// **The tiled pointwise Conv on the shapes Supertonic-3 runs, bit for bit and timed, and the wave
+/// product beside it on the 1x1 shapes** (TF-P02-082
+/// performance slice): every shape the four graphs gave the tiled program (the estimator's 2048 → 512
 /// and 512 → 2048 on two rows of 160 pixels, the vocoder's on 960, the text encoder's and the duration
 /// predictor's), and edge shapes (channels not a multiple of the chunk, outputs and pixels not a
 /// multiple of the tile, planes of 13 x 13, 26 x 26 and 3 x 5 whose chunks change road, planted
@@ -3819,7 +3820,6 @@ fn the_tiled_pointwise_conv_is_bit_equal_and_timed_on_supertonic_shapes() {
         strides: [1, 1],
         dilations: [1, 1],
     };
-    let program = GraphKernel::ConvPointwiseTile;
     let mut seed = 0x7f0b_0000_u64;
     // (name, n, c, m, h, w, bias, relu, planted, timed)
     type PointwiseCase = (
@@ -4284,36 +4284,42 @@ fn the_tiled_pointwise_conv_is_bit_equal_and_timed_on_supertonic_shapes() {
             shape,
             relu,
         };
-        let (got, dims) = conv.on_card(&mut card, program).expect("the Conv runs");
-        assert_eq!(dims, od, "{name}");
-        // `TENTA_POINTWISE_TIME_ONLY` times a probe variant without judging it (diagnostic only)
-        if !env::var("TENTA_POINTWISE_TIME_ONLY").is_ok_and(|value| value == "1") {
-            bit_for_bit(name, program, &got, &want, false);
-        }
-        if timed {
-            let x_at = card.upload(&bytes_of(&x)).expect("x").va;
-            let w_at = card.upload(&bytes_of(&weights)).expect("w").va;
-            let b_at = card.upload(&bytes_of(&b)).expect("b").va;
-            let dst = card.output(want.len()).expect("dst").va;
-            let arguments = ConvArguments::new(
-                program,
-                dst,
-                x_at,
-                w_at,
-                bias.then_some(b_at),
-                relu,
-                &x_dims,
-                &w_dims,
-                shape,
-            )
-            .expect("arguments");
-            let us = card
-                .time(program, arguments.workgroups(), &arguments.kernarg(), 200)
-                .expect("timed");
-            println!(
-                "pointwise_time {name} workgroups={} us={us:.1}",
-                arguments.workgroups()
-            );
+        // the tiled product, and the pointwise program (the wave product) on the shapes it admits
+        for program in [GraphKernel::ConvPointwiseTile, GraphKernel::ConvPointwise] {
+            if !shape.admits(program, &x_dims, &w_dims) {
+                continue;
+            }
+            let (got, dims) = conv.on_card(&mut card, program).expect("the Conv runs");
+            assert_eq!(dims, od, "{name}");
+            // `TENTA_POINTWISE_TIME_ONLY` times a probe variant without judging it (diagnostic only)
+            if !env::var("TENTA_POINTWISE_TIME_ONLY").is_ok_and(|value| value == "1") {
+                bit_for_bit(name, program, &got, &want, false);
+            }
+            if timed {
+                let x_at = card.upload(&bytes_of(&x)).expect("x").va;
+                let w_at = card.upload(&bytes_of(&weights)).expect("w").va;
+                let b_at = card.upload(&bytes_of(&b)).expect("b").va;
+                let dst = card.output(want.len()).expect("dst").va;
+                let arguments = ConvArguments::new(
+                    program,
+                    dst,
+                    x_at,
+                    w_at,
+                    bias.then_some(b_at),
+                    relu,
+                    &x_dims,
+                    &w_dims,
+                    shape,
+                )
+                .expect("arguments");
+                let us = card
+                    .time(program, arguments.workgroups(), &arguments.kernarg(), 200)
+                    .expect("timed");
+                println!(
+                    "pointwise_time {name} program={program:?} workgroups={} us={us:.1}",
+                    arguments.workgroups()
+                );
+            }
         }
         card.release();
     }
@@ -5378,14 +5384,150 @@ fn host_patches(conv: &Conv<'_>, out: [u64; 4]) -> Vec<f32> {
     patches
 }
 
-/// **A group-one Conv as its patch matrix and the tiled product answers the direct program's bits**
+/// **The pointwise Conv, the wave product, answers the direct program's bits and the tiled product's**
+/// (TF-P02-104): over shapes that reach every road of the wave (no whole chunk: one to four input
+/// channels; one, two, three, four and five whole chunks, so the loads ahead run dry before, at and
+/// after the walk's first turn; a last channel walked alone and four of them; output channels below,
+/// at and past a wave's eight with a ragged last tile; planes of one pixel, of an odd count, of 63, 64
+/// and 65 pixels, so a lane's second pixel lies past the plane; batches of two and three), with and
+/// without the bias, the F1 Relu and the SiLU epilogue in both orders, over planted specials (NaN,
+/// infinities, signed zeros, subnormals) and calm values, the wave's outputs equal the direct
+/// program's and the tiled product's NaN-aware bit for bit: each output's sum takes the input channels
+/// ascending from `+0` with one rounded product and one rounded sum a term on all three.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_pointwise_wave_answers_the_direct_and_the_tiled_bits() {
+    let mut card = Card::open().expect("the card opens");
+    let shape = GraphConvShape {
+        group: 1,
+        kernel: [1, 1],
+        pads: [0; 4],
+        strides: [1, 1],
+        dilations: [1, 1],
+    };
+    // (n, c, m, h, w)
+    let mut shapes: Vec<[u64; 5]> = Vec::new();
+    for c in [1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 37] {
+        shapes.push([1, c, 11, 5, 7]);
+    }
+    for m in [1, 7, 8, 9, 16, 51] {
+        shapes.push([1, 22, m, 3, 9]);
+    }
+    for (h, w) in [(1, 1), (1, 2), (1, 3), (7, 9), (8, 8), (5, 13), (1, 129)] {
+        shapes.push([1, 10, 12, h, w]);
+    }
+    shapes.push([2, 19, 13, 9, 9]);
+    shapes.push([3, 6, 5, 3, 5]);
+    shapes.push([1, 288, 64, 20, 20]);
+    shapes.push([2, 144, 33, 13, 13]);
+    let calm = |seed: u64, count: usize| -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 40) as f32) / 4_194_304.0 - 2.0
+            })
+            .collect()
+    };
+    // (bias, relu, silu)
+    let epilogues: [(bool, bool, Option<bool>); 6] = [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (false, true, None),
+        (true, false, Some(false)),
+        (false, false, Some(true)),
+    ];
+    let mut compared = 0_usize;
+    for (index, [n, c, m, h, w]) in shapes.into_iter().enumerate() {
+        for planted in [false, true] {
+            let seed = 0x9040_0000_u64 + 2 * index as u64 + u64::from(planted);
+            let (x_count, w_count) = ((n * c * h * w) as usize, (m * c) as usize);
+            let (x, weights, b) = if planted {
+                (
+                    specials(seed, x_count),
+                    specials(seed ^ 0xa5, w_count),
+                    specials(seed ^ 0x5a, m as usize),
+                )
+            } else {
+                (
+                    calm(seed, x_count),
+                    calm(seed ^ 0xa5, w_count),
+                    calm(seed ^ 0x5a, m as usize),
+                )
+            };
+            let (x_dims, w_dims) = ([n, c, h, w], [m, c, 1, 1]);
+            let x_at = card.upload(&bytes_of(&x)).expect("x").va;
+            let w_at = card.upload(&bytes_of(&weights)).expect("w").va;
+            let b_at = card.upload(&bytes_of(&b)).expect("b").va;
+            for (biased, relu, silu) in epilogues {
+                let mut outputs = Vec::new();
+                for program in [
+                    GraphKernel::ConvPointwise,
+                    GraphKernel::ConvDirect,
+                    GraphKernel::ConvPointwiseTile,
+                ] {
+                    assert!(shape.admits(program, &x_dims, &w_dims));
+                    let dst = card.output((n * m * h * w) as usize * 4).expect("dst");
+                    let args = ConvArguments::new(
+                        program,
+                        dst.va,
+                        x_at,
+                        w_at,
+                        biased.then_some(b_at),
+                        relu,
+                        &x_dims,
+                        &w_dims,
+                        shape,
+                    )
+                    .expect("arguments");
+                    let args = match silu {
+                        Some(first) => args.with_silu(program, first).expect("silu"),
+                        None => args,
+                    };
+                    assert_eq!(args.out_dims(), [n, m, h, w]);
+                    card.run(program, args.workgroups(), &args.kernarg())
+                        .expect("runs");
+                    outputs.push(floats(&card.read(dst).expect("read")));
+                }
+                for (other, name) in [(1, "direct"), (2, "tiled")] {
+                    let wrong = outputs[0].iter().zip(&outputs[other]).position(|(a, b)| {
+                        a.to_bits() != b.to_bits() && !(a.is_nan() && b.is_nan())
+                    });
+                    assert_eq!(
+                        wrong, None,
+                        "n={n} c={c} m={m} {h}x{w} planted={planted} bias={biased} relu={relu} silu={silu:?}: the wave against the {name} program"
+                    );
+                    // a NaN is a NaN on both
+                    assert!(
+                        outputs[0]
+                            .iter()
+                            .zip(&outputs[other])
+                            .all(|(a, b)| a.is_nan() == b.is_nan())
+                    );
+                }
+                compared += outputs[0].len();
+            }
+            card.release();
+        }
+    }
+    println!(
+        "pointwise-wave compared_outputs={compared} against the direct and the tiled programs"
+    );
+}
+
+/// **A group-one Conv as its patch matrix and the product over it answers the direct program's bits**
 /// (the YOLOX lowering of TF-P02-080, `plugin::graph::patch_steps`): for every 3x3 Conv YOLOX-tiny runs
 /// on the direct program (13 shapes), the PP-OCR detector's 96 → 24 3x3 Convs at its four pyramid levels,
 /// and shapes with dilation, asymmetric padding, a batch of two and planted specials (NaN, infinities,
 /// signed zeros, subnormals), the `ConvPatches` program writes the host's patch matrix bit for bit
-/// (every padding position `+0`), and the tiled product over it answers the direct program's outputs bit
+/// (every padding position `+0`), and the pointwise program (the wave product, which the plan runs) over
+/// it answers the direct program's outputs bit
 /// for bit, NaN-aware (a NaN's payload may differ: the bias is added on the other side). Prints the card
-/// time of one dispatch of each (`reps` back to back): the direct Conv, the patch matrix and the product.
+/// time of one dispatch of each (`reps` back to back): the direct Conv, the patch matrix, the product,
+/// and the tiled product the wave replaced there.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_patch_lowering_answers_the_direct_conv_bits() {
@@ -5513,8 +5655,29 @@ fn the_patch_lowering_answers_the_direct_conv_bits() {
             .count();
         assert_eq!(misplaced, 0, "case {index}: the patch matrix");
         let dst = card.output(want.len() * 4).expect("dst");
+        let product_arguments = |program: GraphKernel| {
+            ConvArguments::new(
+                program,
+                dst.va,
+                region.va,
+                w_at,
+                biased.then_some(b_at),
+                relu,
+                &patch_dims,
+                &[m, patch_dims[1], 1, 1],
+                GraphConvShape {
+                    group: 1,
+                    kernel: [1, 1],
+                    pads: [0; 4],
+                    strides: [1, 1],
+                    dilations: [1, 1],
+                },
+            )
+            .expect("the product's arguments")
+        };
+        let tiled = product_arguments(GraphKernel::ConvPointwiseTile);
         let product = ConvArguments::new(
-            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwise,
             dst.va,
             region.va,
             w_at,
@@ -5533,7 +5696,7 @@ fn the_patch_lowering_answers_the_direct_conv_bits() {
         .expect("the product's arguments");
         assert_eq!(product.out_dims(), dims);
         card.run(
-            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwise,
             product.workgroups(),
             &product.kernarg(),
         )
@@ -5572,13 +5735,14 @@ fn the_patch_lowering_answers_the_direct_conv_bits() {
         };
         let direct_us = timed(GraphKernel::ConvDirect, &direct);
         let patches_us = timed(GraphKernel::ConvPatches, &patches);
-        let product_us = timed(GraphKernel::ConvPointwiseTile, &product);
+        let product_us = timed(GraphKernel::ConvPointwise, &product);
+        let tiled_us = timed(GraphKernel::ConvPointwiseTile, &tiled);
         if !planted {
             direct_sum += direct_us;
             lowered_sum += patches_us + product_us;
         }
         println!(
-            "patch-lowering case={index} n={n} c={c} m={m} in={h}x{w} k={k} pads={pads:?} stride={stride} dilation={dilation} out={}x{} rows={} patch_mib={:.2} direct_us={direct_us:.1} patches_us={patches_us:.1} product_us={product_us:.1} lowered_us={:.1} differing_bits={differing} non_nan_differing={non_nan} of {}",
+            "patch-lowering case={index} n={n} c={c} m={m} in={h}x{w} k={k} pads={pads:?} stride={stride} dilation={dilation} out={}x{} rows={} patch_mib={:.2} direct_us={direct_us:.1} patches_us={patches_us:.1} product_us={product_us:.1} tiled_product_us={tiled_us:.1} lowered_us={:.1} differing_bits={differing} non_nan_differing={non_nan} of {}",
             dims[2],
             dims[3],
             patch_dims[1],

@@ -3547,6 +3547,21 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GRAPH_DIRECT_TILE_THREADS",
         },
         HostConstant {
+            generated: u64::from(kernels::graph_conv::POINTWISE_WAVE_CHANNELS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_POINTWISE_WAVE_CHANNELS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::POINTWISE_WAVE_PIXELS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_POINTWISE_WAVE_PIXELS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::POINTWISE_WAVE_THREADS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_POINTWISE_WAVE_THREADS",
+        },
+        HostConstant {
             generated: u64::from(kernels::graph_pool::POOL_PLANES_PER_GROUP),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_POOL_PLANES_PER_GROUP",

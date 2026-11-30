@@ -102,8 +102,7 @@ fn weight_offsets(head: &OnnxGraphHead) -> Vec<u64> {
 // ---- device-free -------------------------------------------------------------------------------
 
 /// **C12's backend half and the kernel selection**: YuNet's fused plan is 71 dispatches — 26
-/// pointwise Conv (21 of at least 64 input channels on the tiled product since profile version 6, five
-/// on the lane program), 26 depthwise (the 20 depthwise layers and the six 1 → 1 score heads, whose group
+/// pointwise Conv (all on the pointwise program, the wave product), 26 depthwise (the 20 depthwise layers and the six 1 → 1 score heads, whose group
 /// is their one channel), 1 direct (the stem), 4 MaxPool, 2 Add
 /// with the F2 gather and 12 strided port copies — with F1 ×15, F2 ×2 and F3 ×12 (6 with a
 /// Sigmoid), every barrier the shared `dispatch_order` derives (52) and the last dispatch, which
@@ -113,6 +112,8 @@ fn weight_offsets(head: &OnnxGraphHead) -> Vec<u64> {
 /// derives, or leave the last packet without one: a figure below changes.
 #[test]
 fn yunet_plans_into_the_shared_fused_program_with_its_kernels_and_barriers() {
+    // the kernel selection reads a test's switch (`graph::TiledProducts`)
+    let _lock = crate::plugin::executor::plugin_lock();
     let (head, program) = yunet_program();
     let plan = graph::card_plan(&program, weight_offsets(&head), 1, true).expect("planned");
     assert_eq!(plan.dispatches(), 71);
@@ -123,13 +124,12 @@ fn yunet_plans_into_the_shared_fused_program_with_its_kernels_and_barriers() {
     assert_eq!(
         counts.into_iter().collect::<Vec<_>>(),
         [
-            (GraphKernel::ConvPointwise, 5),
+            (GraphKernel::ConvPointwise, 26),
             (GraphKernel::ConvDepthwise3, 26),
             (GraphKernel::ConvDirect, 1),
             (GraphKernel::MaxPool, 4),
             (GraphKernel::Add, 2),
             (GraphKernel::CopyStrided, 12),
-            (GraphKernel::ConvPointwiseTile, 21),
         ]
     );
     let sites = plan.sites();
@@ -874,10 +874,11 @@ fn written_3x3_convs_run_the_tiled_direct_walk() {
     assert_eq!(plan.unordered_hazards(&program), Vec::new());
 }
 
-/// **A Conv the direct program ran becomes its patch matrix and the tiled product**: in a written
+/// **A Conv the direct program ran becomes its patch matrix and the product over it**: in a written
 /// graph, the 3x3 Convs of `32 · 9 = 288` and `40 · 9 = 360` patch rows (one with a bias, one of stride
-/// two without) each run as two dispatches, `ConvPatches` then `ConvPointwiseTile`, both with the
-/// barrier bit; the 3x3 Conv of `6 · 9 = 54` rows (under the tiled product's 64; group one, stride one,
+/// two without) each run as two dispatches, `ConvPatches` then the pointwise program (the wave
+/// product), both with the
+/// barrier bit; the 3x3 Conv of `6 · 9 = 54` rows (under the lowering's 64; group one, stride one,
 /// eight output channels) runs the tiled direct walk, and the grouped Conv stays on the direct program. The seat's buffer grows by one patch region, the largest matrix
 /// (`288 × 24 × 24` floats, 663,552 bytes), after the input copy's tail; the staging stays the host's
 /// figure.
@@ -918,9 +919,9 @@ fn written_3x3_convs_run_as_their_patch_matrix_and_the_tiled_product() {
         kernels[..6],
         [
             GraphKernel::ConvPatches,
-            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwise,
             GraphKernel::ConvPatches,
-            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwise,
             GraphKernel::ConvDirectTile,
             GraphKernel::ConvDirect,
         ]
@@ -1196,8 +1197,9 @@ pub(super) fn silu_graph(weight: impl Fn(usize) -> f32) -> Vec<u8> {
 }
 
 /// **A Conv's SiLU runs as its epilogue**: in [`silu_graph`], each of the six Convs' `Sigmoid` and `Mul`
-/// chain is gone into the Conv's dispatch (every program that has the epilogue: the lane and the tiled
-/// pointwise, the lowered product, both depthwise programs and the direct one), and the last SiLU, whose
+/// chain is gone into the Conv's dispatch (every program that has the epilogue: the pointwise
+/// program, the product over a patch matrix, both depthwise programs and the direct one; and, with the
+/// wave product held off, the tiled product and the direct program in its place), and the last SiLU, whose
 /// chain runs on into an Add of the Conv's result, keeps its chain; the branches' sum is one chain. Each
 /// fused Conv carries the barrier its chain carried; the staging stays the host's figure.
 ///
@@ -1219,8 +1221,8 @@ fn a_convs_silu_runs_as_its_epilogue() {
         [
             GraphKernel::ConvPointwise,
             GraphKernel::ConvPatches,
-            GraphKernel::ConvPointwiseTile,
-            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPointwise,
             GraphKernel::ConvDepthwise3,
             GraphKernel::ConvDepthwise,
             GraphKernel::ConvDirect,
@@ -1241,11 +1243,32 @@ fn a_convs_silu_runs_as_its_epilogue() {
     // the Adds of the sum (members need not be neighbours), so one chain fewer than SiLUs and sums
     let chained = {
         let _switch = graph::ChainedSilu::for_a_test(&_lock);
-        graph::card_plan(&program, offsets, 1, true).expect("planned")
+        graph::card_plan(&program, offsets.clone(), 1, true).expect("planned")
     };
     println!("silu-chained plan kernels={:?}", chained.kernels());
     assert_eq!(count_of(&chained, GraphKernel::Chain), 2 + 6 - 1);
     assert_eq!(chained.dispatches(), plan.dispatches() + 5);
+    // the programs before the wave product (the other side of the card's A/B): the tiled product on the
+    // 64-channel Conv and over the patch matrix, the direct program on the 8-channel pointwise Convs
+    let tiled = {
+        let _switch = graph::TiledProducts::for_a_test(&_lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    assert_eq!(
+        tiled.kernels()[..9],
+        [
+            GraphKernel::ConvDirect,
+            GraphKernel::ConvPatches,
+            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvPointwiseTile,
+            GraphKernel::ConvDepthwise3,
+            GraphKernel::ConvDepthwise,
+            GraphKernel::ConvDirect,
+            GraphKernel::ConvDirect,
+            GraphKernel::Chain,
+        ]
+    );
+    assert_eq!(tiled.barriers(), plan.barriers());
 }
 
 // ---- merged copies (TF-P02-080, YOLOX's Focus and head) ----------------------------------------

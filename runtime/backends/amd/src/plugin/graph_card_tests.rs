@@ -2758,6 +2758,64 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
     );
 }
 
+/// **The wave product answers the bytes of the programs before it** (TF-P02-104): the written graph of
+/// [`super::graph_tests::silu_graph`] (pointwise Convs of 8 and 64 channels and a lowered 3x3 Conv, each
+/// with its SiLU epilogue; planted specials) and the real detectors (YOLOX-tiny, the PP-OCR detector at
+/// 960, YuNet, YOLO pose and YOLO face), each loaded with every pointwise Conv and every product over a
+/// patch matrix on the tiled product or the direct program ([`graph::TiledProducts`]) and on the
+/// pointwise program, the wave product ([`plans_answer_the_same_bytes`]; the dispatch counts are equal,
+/// only the program changes, and `graph_tests::a_convs_silu_runs_as_its_epilogue` holds that the
+/// switch changes it).
+///
+/// **Mutation.** The wave's walk multiplies an input channel by its neighbour's weight
+/// (`weight(body % 2, i) + (u ^ 1)` in the generator): every model's outputs differ.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_wave_product_answers_the_tiled_products_bytes() {
+    let real: [RealModel; 5] = [
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+            [1, 3, 416, 416],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            PPOCR_DET_960,
+            [1, 3, 960, 960],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov8n-pose/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+    ];
+    #[allow(clippy::cast_precision_loss)]
+    let written = super::graph_tests::silu_graph(|k| {
+        ((k.wrapping_mul(2_654_435_761) % 2001) as f32 - 1000.0) / 2000.0
+    });
+    plans_answer_the_same_bytes(
+        "wave-product",
+        (written, &[&[1, 8, 16, 16], &[1, 64, 16, 16]], 0),
+        &real,
+        &|lock| Box::new(graph::TiledProducts::for_a_test(lock)),
+    );
+}
+
 // ---- profile version 6: a Supertonic-shaped subgraph through the one entry ---------------------
 
 /// A minimal ONNX writer (the S2 generator's field layout, as `tenta-model-runtime`'s v6 tests write it).

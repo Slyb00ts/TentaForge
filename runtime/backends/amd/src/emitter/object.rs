@@ -3912,9 +3912,12 @@ fn graph_spec(program: GraphKernel, version: &'static str) -> ModuleSpec {
     }
 }
 
+/// The pointwise Conv, a wave product (TF-P02-104): VGPRs up to `v253` (sixteen accumulators and two
+/// sets of products from `v66`, four sets of input values from `v192`), thirty-two granules of eight;
+/// no local memory.
 fn graph_conv_pointwise_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_0003,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: graph_conv_pointwise_program().to_vec(),
         ..graph_spec(
             GraphKernel::ConvPointwise,

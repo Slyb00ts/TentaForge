@@ -131,13 +131,48 @@ struct Prepared {
 /// A request holds at most [`Seats::width`] of them at once.
 trait Seats: Sync {
     /// A seat's backend.
-    type Backend: SpeechBackend<Error = ServingRefusal>;
+    type Backend: SpeechBackend<Error = ServingRefusal> + Send;
     /// The most seats one request may hold at once.
     fn width(&self) -> usize;
     /// A seat, when one is free.
     fn take(&self) -> ServingResult<Self::Backend>;
     /// The seat back, emptied.
     fn give(&self, backend: Self::Backend) -> ServingResult<()>;
+}
+
+/// **A backend whose encoder already holds a window**: the first encode asked of it, when it is of that same window
+/// (every value's bits), only empties the decoder; the encoder's product is the one it holds, which is what the same
+/// window through the same encoder would leave again. Any other encode runs.
+struct Encoded<'a, B> {
+    inner: &'a mut B,
+    window: Option<Vec<f32>>,
+}
+
+impl<B: SpeechBackend<Error = ServingRefusal>> SpeechBackend for Encoded<'_, B> {
+    type Error = ServingRefusal;
+
+    fn encode(&mut self, mel: &[f32]) -> ServingResult<()> {
+        let held = self.window.take().is_some_and(|window| {
+            window.len() == mel.len()
+                && window
+                    .iter()
+                    .zip(mel)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+        if held {
+            self.inner.reset_decoder()
+        } else {
+            self.inner.encode(mel)
+        }
+    }
+
+    fn reset_decoder(&mut self) -> ServingResult<()> {
+        self.inner.reset_decoder()
+    }
+
+    fn feed(&mut self, tokens: &[u32], rows: &[usize]) -> ServingResult<Vec<Vec<f32>>> {
+        self.inner.feed(tokens, rows)
+    }
 }
 
 impl Voice {
@@ -234,14 +269,14 @@ impl Voice {
         pieces > 1 && prepared.options.language.is_none() && self.layout.is_multilingual()
     }
 
-    /// The language of a recording that names none, from its first piece (`tenta_whisper::pieces::language_of`).
+    /// The language of a recording that names none, from its first piece's first window `mel`
+    /// (`tenta_whisper::pieces::language_of`); the backend's encoder is left holding that window.
     fn language<B: SpeechBackend<Error = ServingRefusal>>(
         &self,
-        first: &[f32],
+        mel: &[f32],
         backend: &mut B,
     ) -> ServingResult<Option<String>> {
-        let mel = self.spectrogram(first).window(0);
-        tenta_whisper::pieces::language_of(backend, &self.layout, &mel).map_err(speech_refusal)
+        tenta_whisper::pieces::language_of(backend, &self.layout, mel).map_err(speech_refusal)
     }
 
     fn rendered(
@@ -270,18 +305,37 @@ impl Voice {
         let front_end = began.elapsed();
         let pieces = self.pieces(&prepared.samples);
         let answer = (|| {
+            // the first piece's log-mel and first window, where the language is detected on it: its decode then starts on
+            // the encoder's product the detection left
+            let mut first: Option<(Spectrogram, Vec<f32>)> = None;
             if self.detects(&prepared, pieces.len()) {
-                let first = pieces.first().cloned().unwrap_or_default();
-                prepared.options.language =
-                    self.language(prepared.samples.get(first).unwrap_or_default(), backend)?;
+                let piece = pieces.first().cloned().unwrap_or_default();
+                let spectrogram = self.spectrogram(prepared.samples.get(piece).unwrap_or_default());
+                let mel = spectrogram.window(0);
+                prepared.options.language = self.language(&mel, backend)?;
+                first = Some((spectrogram, mel));
             }
             let mut transcripts = Vec::with_capacity(pieces.len());
             for piece in &pieces {
                 let samples = prepared.samples.get(piece.clone()).unwrap_or_default();
-                let spectrogram = self.spectrogram(samples);
                 let frames = samples.len() / FRAME_SAMPLES;
-                let transcript =
-                    self.transcript(&spectrogram, frames, &prepared.options, backend)?;
+                let transcript = match first.take() {
+                    Some((spectrogram, mel)) => self.transcript(
+                        &spectrogram,
+                        frames,
+                        &prepared.options,
+                        &mut Encoded {
+                            inner: &mut *backend,
+                            window: Some(mel),
+                        },
+                    )?,
+                    None => self.transcript(
+                        &self.spectrogram(samples),
+                        frames,
+                        &prepared.options,
+                        backend,
+                    )?,
+                };
                 transcripts.push((piece.start, transcript));
             }
             Ok(Self::rendered(
@@ -303,16 +357,26 @@ impl Voice {
     ) -> ServingResult<SpeechAnswer> {
         let mut prepared = self.prepare(request)?;
         let pieces = self.pieces(&prepared.samples);
+        // the seat the language was detected on, with the first piece's log-mel and first window: the first piece is
+        // decoded on it, from the encoder's product the detection left
+        let mut detected: Option<(S::Backend, Spectrogram, Vec<f32>)> = None;
         if self.detects(&prepared, pieces.len()) {
-            let first = pieces.first().cloned().unwrap_or_default();
+            let piece = pieces.first().cloned().unwrap_or_default();
+            let spectrogram = self.spectrogram(prepared.samples.get(piece).unwrap_or_default());
+            let mel = spectrogram.window(0);
             let mut backend = seats.take()?;
-            let language = self.language(
-                prepared.samples.get(first).unwrap_or_default(),
-                &mut backend,
-            );
-            seats.give(backend)?;
-            prepared.options.language = language?;
+            match self.language(&mel, &mut backend) {
+                Ok(language) => {
+                    prepared.options.language = language;
+                    detected = Some((backend, spectrogram, mel));
+                }
+                Err(refusal) => {
+                    seats.give(backend)?;
+                    return Err(refusal);
+                }
+            }
         }
+        let detected = std::sync::Mutex::new(detected);
         let prepared = &prepared;
         let next = std::sync::atomic::AtomicUsize::new(0);
         // the earliest piece that failed: the pieces after it are not started, every piece before it is decoded, so the
@@ -330,13 +394,41 @@ impl Voice {
                     continue;
                 }
                 let samples = prepared.samples.get(piece.clone()).unwrap_or_default();
-                let spectrogram = self.spectrogram(samples);
                 let frames = samples.len() / FRAME_SAMPLES;
-                let outcome = seats.take().and_then(|mut backend| {
-                    let transcript =
-                        self.transcript(&spectrogram, frames, &prepared.options, &mut backend);
-                    seats.give(backend).and(transcript)
-                });
+                let held = if index == 0 {
+                    detected
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                } else {
+                    None
+                };
+                let outcome = match held {
+                    Some((mut backend, spectrogram, mel)) => {
+                        let transcript = self.transcript(
+                            &spectrogram,
+                            frames,
+                            &prepared.options,
+                            &mut Encoded {
+                                inner: &mut backend,
+                                window: Some(mel),
+                            },
+                        );
+                        seats.give(backend).and(transcript)
+                    }
+                    None => {
+                        let spectrogram = self.spectrogram(samples);
+                        seats.take().and_then(|mut backend| {
+                            let transcript = self.transcript(
+                                &spectrogram,
+                                frames,
+                                &prepared.options,
+                                &mut backend,
+                            );
+                            seats.give(backend).and(transcript)
+                        })
+                    }
+                };
                 if outcome.is_err() {
                     failed.fetch_min(index, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1010,6 +1102,8 @@ mod tests {
         encoded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Whether its encoder refuses.
         broken: bool,
+        /// The language detections asked of every seat: a step over the start token alone.
+        detections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Scripted {
@@ -1061,6 +1155,10 @@ mod tests {
 
         fn feed(&mut self, tokens: &[u32], rows: &[usize]) -> ServingResult<Vec<Vec<f32>>> {
             let before = self.fed.len();
+            if before == 0 && tokens == [self.layout.sot] {
+                self.detections
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.fed.extend_from_slice(tokens);
             Ok(rows.iter().map(|row| self.row(before + row)).collect())
         }
@@ -1073,6 +1171,7 @@ mod tests {
         out: std::sync::atomic::AtomicUsize,
         most: std::sync::atomic::AtomicUsize,
         encoded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        detections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// The seat (counted as they are taken) whose encoder refuses, if any.
         refuse: Option<usize>,
         taken: std::sync::atomic::AtomicUsize,
@@ -1088,6 +1187,7 @@ mod tests {
                 out: std::sync::atomic::AtomicUsize::new(0),
                 most: std::sync::atomic::AtomicUsize::new(0),
                 encoded: std::sync::Arc::default(),
+                detections: std::sync::Arc::default(),
                 refuse: None,
                 taken: std::sync::atomic::AtomicUsize::new(0),
                 meet: None,
@@ -1100,6 +1200,7 @@ mod tests {
                 window: 0,
                 fed: Vec::new(),
                 encoded: std::sync::Arc::clone(&self.encoded),
+                detections: std::sync::Arc::clone(&self.detections),
                 broken: false,
             }
         }
@@ -1297,18 +1398,18 @@ mod tests {
         );
     }
 
-    /// **A recording that names no language has it detected once, on its first piece, before any piece is decoded**,
-    /// and every piece is read in it: four pieces are five encodes (the detection's and one a piece) and the answer
-    /// names English; with the language named there are four. A recording of one piece is detected inside its own
-    /// window loop: one encode.
+    /// **A recording that names no language has it detected once, on its first piece, before any piece is decoded,
+    /// and the detection's encode is the first piece's**: four pieces are four encodes and one detection step, the
+    /// answer names English and is, byte for byte, the answer with English named (which has four encodes and no
+    /// detection). A recording of one piece is detected inside its own window loop: one encode, one detection.
     ///
-    /// **Mutation.** Leave the detection to every piece's own loop: no encode is added for it (four encodes, not
-    /// five).
+    /// **Mutation.** Leave the detection to every piece's own loop: four detections. Encode the first piece's window
+    /// again for its decode: five encodes.
     #[test]
     fn a_recording_without_a_language_is_detected_once_on_its_first_piece() {
         let voice = voice(Windows::Independent);
         let audio = recording(100, &[25, 50, 75]);
-        let encodes = |language: Option<&str>, audio: &[u8]| {
+        let counts = |language: Option<&str>, audio: &[u8]| {
             let seats = ScriptedSeats::new(2);
             let answer = voice
                 .transcribe_on(&request(audio, language), &seats)
@@ -1318,17 +1419,67 @@ mod tests {
                 "{}",
                 answer.body
             );
+            assert_eq!(seats.out.load(std::sync::atomic::Ordering::SeqCst), 0);
+            let at_once = (
+                seats.encoded.swap(0, std::sync::atomic::Ordering::SeqCst),
+                seats
+                    .detections
+                    .swap(0, std::sync::atomic::Ordering::SeqCst),
+            );
             let in_turn = voice
                 .transcribe(&request(audio, language), &mut seats.backend())
                 .0
                 .expect("an answer");
             assert_eq!(answer, in_turn);
-            seats.encoded.load(std::sync::atomic::Ordering::SeqCst)
+            let in_turn = (
+                seats.encoded.load(std::sync::atomic::Ordering::SeqCst),
+                seats.detections.load(std::sync::atomic::Ordering::SeqCst),
+            );
+            assert_eq!(at_once, in_turn, "the two roads ask the same words");
+            (answer, at_once)
         };
-        // each count is the at-once road's and the in-turn road's together
-        assert_eq!(encodes(None, &audio), 2 * 5);
-        assert_eq!(encodes(Some("en"), &audio), 2 * 4);
-        assert_eq!(encodes(None, &recording(20, &[])), 2);
+        let (detected, words) = counts(None, &audio);
+        assert_eq!(words, (4, 1));
+        let (named, words) = counts(Some("en"), &audio);
+        assert_eq!(words, (4, 0));
+        assert_eq!(detected, named);
+        assert_eq!(counts(None, &recording(20, &[])).1, (1, 1));
+    }
+
+    /// **A backend that holds a window does not encode it again, once**: the first encode of the same window (every
+    /// bit) empties the decoder and leaves the encoder's product; an encode of another window runs, and so does a
+    /// second encode of the same one.
+    ///
+    /// **Mutation.** Skip the first encode whatever the window: the other window is not encoded. Keep the window
+    /// after its first use: the second encode of it does not run.
+    #[test]
+    fn a_window_the_encoder_holds_is_not_encoded_again() {
+        let seats = ScriptedSeats::new(1);
+        let (window, other) = (vec![0.5_f32, -0.0, 2.0], vec![0.5_f32, 0.0, 2.0]);
+        let encodes = || seats.encoded.load(std::sync::atomic::Ordering::SeqCst);
+        let mut backend = seats.backend();
+        backend.encode(&window).expect("encoded");
+        backend.feed(&[seats.layout.sot], &[0]).expect("a step");
+        let seen = backend.window;
+        {
+            let mut held = Encoded {
+                inner: &mut backend,
+                window: Some(window.clone()),
+            };
+            held.encode(&window).expect("held");
+            assert_eq!(encodes(), 1, "the held window is not encoded again");
+            assert!(held.inner.fed.is_empty(), "the decoder is emptied");
+            held.encode(&window).expect("encoded");
+            assert_eq!(encodes(), 2, "only once");
+        }
+        assert!(backend.fed.is_empty() && backend.window == seen);
+        let mut held = Encoded {
+            inner: &mut backend,
+            window: Some(window),
+        };
+        // the same values but for the sign of a zero: another window
+        held.encode(&other).expect("encoded");
+        assert_eq!(encodes(), 3);
     }
 
     /// **A piece the backend refuses refuses the request, and every seat taken is given back**, the refused piece's

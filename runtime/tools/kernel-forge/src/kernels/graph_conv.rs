@@ -1,6 +1,6 @@
 // =============================================================================
 // File: graph_conv.rs
-// Description: The three Conv-11 programs of a tensor graph (TF-P02-080 S6), and ConvTranspose-11 with its kernel equal to its stride (profile version 3), NCHW f32: the 1x1 pointwise product, the 3x3 depthwise and the direct convolution for every admitted Conv. Lanes are output pixels, output channels of a tile sit in VGPRs, weights arrive by scalar loads, every kernel position is accumulated in the reference's order and rounding with the padding read as +0, then the bias and the F1 Relu epilogue.
+// Description: The three Conv-11 programs of a tensor graph (TF-P02-080 S6), and ConvTranspose-11 with its kernel equal to its stride (profile version 3), NCHW f32: the 1x1 pointwise product (a wave product, its own geometry), the 3x3 depthwise and the direct convolution for every admitted Conv. Lanes are output pixels, output channels of a tile sit in VGPRs, weights arrive by scalar loads, every kernel position is accumulated in the reference's order and rounding with the padding read as +0, then the bias and the F1 Relu epilogue.
 // Example: kernel-forge graph-conv-direct backends/amd/asm/graph_conv_direct_gfx1201_v1.s
 // =============================================================================
 
@@ -19,7 +19,9 @@
 //! | `0x88` | the dilations `dh`, `dw` (profile version 6; read by the direct and the depthwise program) |
 //!
 //! A workgroup is `((n · g + group) · tiles + tile) · blocks + block`: 256 output pixels of one
-//! plane, for a tile of [`TILE`] output channels of one group (one channel for the depthwise).
+//! plane, for a tile of [`TILE`] output channels of one group (one channel for the depthwise). The
+//! pointwise program counts its own ([`pointwise`]): a wave of [`POINTWISE_WAVE_CHANNELS`] output
+//! channels by 64 pixels, `(n · blocks + block) · tiles + tile`.
 //!
 //! **The order is the reference's, rounding for rounding.** Each output channel's accumulator
 //! starts at `+0` and takes `acc = f32(acc + f32(x · w))` — a `v_mul_f32` then a `v_add_f32`, never
@@ -95,11 +97,9 @@ fn silu(
     }
 }
 
-/// Which of the three programs.
+/// Which of the programs of the direct walk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
-    /// 1x1, stride 1, no padding: the plane is read flat.
-    Pointwise,
     /// 3x3, one input and one output channel a group, nine weights in scalars.
     Depthwise3,
     /// Every admitted Conv.
@@ -112,7 +112,7 @@ enum Shape {
 impl Shape {
     const fn tile(self) -> u32 {
         match self {
-            Self::Pointwise | Self::Direct => TILE,
+            Self::Direct => TILE,
             Self::Depthwise3 | Self::Depthwise => 1,
         }
     }
@@ -201,15 +201,6 @@ const PRODUCT: u32 = 28;
 /// The SiLU epilogue's registers ([`silu`]): the sigmoid's scratch from `v22`, its value in `v31`.
 const SILU_SCRATCH: u32 = IN_ROW;
 const SILU_VALUE: u32 = 31;
-
-/// The 1x1 pointwise Conv.
-pub fn pointwise() -> String {
-    write(
-        Shape::Pointwise,
-        "graph_conv_pointwise_gfx1201_v1.s",
-        "Project-owned gfx1201 tensor-graph Conv-11, 1x1 pointwise (stride 1, no padding), NCHW f32: lanes are output pixels along the flat plane, sixteen output channels a work-item in VGPRs, input channels ascending with one rounded product and sum each, weights by scalar loads, then the bias and the F1 Relu select or the SiLU epilogue (the chain's Sigmoid and Mul); single-precision denormals kept.",
-    )
-}
 
 /// The 3x3 depthwise Conv.
 pub fn depthwise3() -> String {
@@ -376,7 +367,6 @@ fn write(shape: Shape, file: &str, description: &str) -> String {
     }
 
     match shape {
-        Shape::Pointwise => pointwise_body(&mut out),
         Shape::Depthwise3 => depthwise_body(&mut out),
         Shape::Direct => direct_body(&mut out, tile, false),
         Shape::Depthwise => direct_body(&mut out, tile, true),
@@ -407,23 +397,6 @@ fn accumulate(out: &mut Source, tile: u32) {
     }
     out.line(&format!("s_add_u32 s{W}, s{W}, 4"));
     out.line(&format!("s_addc_u32 s{}, s{}, 0", W + 1, W + 1));
-}
-
-fn pointwise_body(out: &mut Source) {
-    out.comment("1x1, stride 1, no padding: the input pixel is the output pixel");
-    out.line(&format!("v_lshlrev_b32 v{ADDRESS}, 2, v{PIXEL}"));
-    out.line(&format!("s_mov_b32 s{CHANNEL}, 0"));
-    out.label(".Lchannel");
-    out.line(&format!(
-        "global_load_dword v{VALUE}, v{ADDRESS}, s[{X}:{}]",
-        X + 1
-    ));
-    accumulate(out, TILE);
-    out.line(&format!("s_add_u32 s{X}, s{X}, s{PLANE_BYTES}"));
-    out.line(&format!("s_addc_u32 s{}, s{}, 0", X + 1, X + 1));
-    out.line(&format!("s_add_u32 s{CHANNEL}, s{CHANNEL}, 1"));
-    out.line(&format!("s_cmp_lt_u32 s{CHANNEL}, s{GROUP_INPUTS}"));
-    out.line("s_cbranch_scc1 .Lchannel");
 }
 
 /// The output pixel's coordinates and its window's first input row and column, signed.
@@ -2223,6 +2196,414 @@ pub fn direct_tile() -> String {
                 out.line(&format!("v_add_nc_u32 v{TEMPORARY}, s18, v{TEMPORARY}"));
             }
         }
+    }
+    out.label(".Ldone");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// Output channels one wave of [`pointwise`] accumulates (each lane all of them).
+pub const POINTWISE_WAVE_CHANNELS: u32 = 8;
+/// Output pixels a lane of [`pointwise`] accumulates: two consecutive ones of the plane.
+pub const POINTWISE_WAVE_PIXELS: u32 = 2;
+/// Lanes of one [`pointwise`] workgroup: one wave.
+pub const POINTWISE_WAVE_THREADS: u32 = 32;
+/// Input channels whose weights one scalar load of [`pointwise`] brings for an output channel.
+const POINTWISE_WAVE_CHUNK: u32 = 4;
+/// Chunks of input values in flight ahead of the chunk [`pointwise`] walks.
+const POINTWISE_WAVE_AHEAD: u32 = 3;
+
+/// **The 1x1 pointwise Conv, a wave product** (TF-P02-104, the YOLO detectors' Convs and patch
+/// matrices; it replaced the program of sixteen channels by one pixel a lane, whose every channel
+/// waited on sixteen scalar loads): a workgroup is one wave, `(n · blocks + block) · tiles + tile`:
+/// [`POINTWISE_WAVE_CHANNELS`] output channels by 64 pixels, [`POINTWISE_WAVE_PIXELS`] pixels and all
+/// eight channels a lane in sixteen accumulators. The weights are the wave's scalars: for each output
+/// channel one load brings the weights of [`POINTWISE_WAVE_CHUNK`] input channels (the row
+/// `w[m][c0 .. c0 + 4]`), and a lane loads its two input values of a channel with one 8-byte read
+/// from the tensor. Nothing passes through local memory: on the R9700 the tiled product spent 29 % of
+/// its time reading its staged chunk back and 14 % staging it (measured, the evidence note of
+/// 2026-11-30), and the arithmetic was not its bound.
+///
+/// The loads run ahead of the walk: the input values of the chunk [`POINTWISE_WAVE_AHEAD`] chunks
+/// further and the weights of the next chunk are issued before a chunk is walked, the walk waits
+/// only for its own. A chunk past the last whole one loads nothing new (the same count of reads of a
+/// channel already read, so the wait's count holds). The whole chunks stop before the last input
+/// channel: the 8-byte read of a lane whose second pixel lies past the plane takes the first value
+/// of the next channel, which no real output takes, and the last one to four channels are walked one
+/// at a time with a read a pixel under its own mask, so no load leaves its tensor.
+///
+/// **Its bits are the direct program's.** Each output's accumulator starts at `+0` and takes, over
+/// the input channels ascending, `acc = v_add_f32(acc, v_mul_f32(w, x))` with the weight the scalar
+/// first operand; then `v_add_f32(bias, acc)`, then the Relu select or the SiLU epilogue. A channel's
+/// products issue beside the previous channel's sums as dual-issue pairs (the first channel's pairs
+/// add the `+0` the products start as to the `+0` accumulators): the pair reads its input value in
+/// register bank 0 or 1, a product in bank 2 and an accumulator in bank 3.
+///
+/// It reads the Conv's 144-byte block (see the table above), the channel tiles counted in
+/// [`POINTWISE_WAVE_CHANNELS`] and the pixel blocks in 64 pixels. The tile is the fastest index of the
+/// workgroup, so the waves that read one block of pixels are launched together.
+pub fn pointwise() -> String {
+    let mut out = Source::new(
+        "graph_conv_pointwise_gfx1201_v1.s",
+        "Project-owned gfx1201 tensor-graph Conv-11, 1x1 pointwise, NCHW f32, as a wave product: a wave is eight output channels by 64 pixels, two pixels and all eight channels a lane, the weights of four input channels an output channel in scalars, the input values read from the tensor three chunks ahead, no local memory; input channels ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept.",
+    );
+    // the scalars the walk keeps: everything below s12 and above s91, the weights' registers between
+    const S_FLAGS: u32 = 0;
+    const S_WEIGHT_OFFSET: u32 = 92;
+    const S_ENTRY: u32 = 93;
+    const S_SECOND: u32 = 94;
+    const S_FIRST_OUTPUT: u32 = 95;
+    const S_WORK: u32 = 96;
+    const S_LAST: u32 = 97;
+    const S_VALID: u32 = 98;
+    const S_SILU: u32 = 99;
+    const S_OUTPUTS: u32 = 100;
+    const S_PLANE: u32 = 101;
+    const S_INPUTS: u32 = 102;
+    const S_WHOLE: u32 = 103;
+    const S_PLANE_BYTES: u32 = 104;
+    const S_CHANNEL: u32 = 105;
+    // each output channel's row of weights, eight pointer pairs
+    const S_ROWS: u32 = 64;
+    // the lane's first pixel and its byte offset in a plane
+    const V_PIXEL: u32 = 1;
+    const V_OFFSET: u32 = 2;
+    const V_WORK: u32 = 3;
+    const V_SIGMOID: u32 = 8;
+    let (channels, pixels, chunk, ahead) = (
+        POINTWISE_WAVE_CHANNELS,
+        POINTWISE_WAVE_PIXELS,
+        POINTWISE_WAVE_CHUNK,
+        POINTWISE_WAVE_AHEAD,
+    );
+    // the weights of a chunk: set `s` of two, four scalars an output channel (aligned groups of four)
+    let weight = |s: u32, i: u32| -> u32 {
+        if s == 0 {
+            12 + 4 * i
+        } else if i < 5 {
+            44 + 4 * i
+        } else {
+            80 + 4 * (i - 5)
+        }
+    };
+    // bank 3: the accumulator of channel `i`, pixel `j`
+    let acc = |i: u32, j: u32| 67 + 4 * (pixels * i + j);
+    // bank 2: the product of channel `i`, pixel `j`, of an even (`q = 0`) or odd input channel
+    let product = |q: u32, i: u32, j: u32| 66 + 64 * q + 4 * (pixels * i + j);
+    // banks 0 and 1: the two input values of channel `u` of the chunk in set `s` of four
+    let pixel = |s: u32, u: u32, j: u32| 192 + 16 * s + 4 * u + j;
+    let outputs: Vec<(u32, u32)> = (0..channels)
+        .flat_map(|i| (0..pixels).map(move |j| (i, j)))
+        .collect();
+
+    out.comment("the 144-byte block (see graph_conv.rs)");
+    out.line("s_load_dwordx16 s[4:19], s[0:1], 0x0");
+    out.line("s_load_dwordx16 s[20:35], s[0:1], 0x40");
+    out.line("s_load_dwordx2 s[36:37], s[0:1], 0x80");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.comment("the flags leave the block's words: the weights take s12 to s63 and s80 to s91");
+    out.line(&format!("s_mov_b32 s{S_FLAGS}, s{FLAGS}"));
+    out.comment(
+        "the workgroup's tile s39, block s41 and batch s40: (n * blocks + block) * tiles + tile",
+    );
+    divide_scalar(&mut out, "ttmp9", TILES_MAGIC, TILES_SHIFT, 38);
+    out.line(&format!("s_mul_i32 s39, s38, s{TILES}"));
+    out.line("s_sub_u32 s39, ttmp9, s39");
+    divide_scalar(&mut out, "s38", BLOCKS_MAGIC, BLOCKS_SHIFT, 40);
+    out.line(&format!("s_mul_i32 s41, s40, s{BLOCKS}"));
+    out.line("s_sub_u32 s41, s38, s41");
+    out.comment(
+        "M, P = Ho * Wo, K = C * kw, the input plane's bytes, the tile's first output channel",
+    );
+    out.line(&format!("s_mov_b32 s{S_OUTPUTS}, s{OUTPUTS}"));
+    out.line(&format!(
+        "s_mul_i32 s{S_PLANE}, s{OUT_HEIGHT}, s{OUT_WIDTH}"
+    ));
+    out.line(&format!(
+        "s_mul_i32 s{S_INPUTS}, s{CHANNELS}, s{KERNEL_COLUMNS}"
+    ));
+    out.line(&format!("s_mul_i32 s{S_PLANE_BYTES}, s{HEIGHT}, s{WIDTH}"));
+    out.line(&format!("s_lshl_b32 s{S_PLANE_BYTES}, s{S_PLANE_BYTES}, 2"));
+    out.line(&format!(
+        "s_lshl_b32 s{S_FIRST_OUTPUT}, s39, {}",
+        channels.trailing_zeros()
+    ));
+    out.comment("x and dst move to this batch: n * C * H * W and n * M * P elements");
+    out.line(&format!("s_mul_i32 s{S_WORK}, s40, s{CHANNELS}"));
+    out.line(&format!("s_mul_i32 s{S_WORK}, s{S_WORK}, s{S_PLANE_BYTES}"));
+    out.line(&format!("s_add_u32 s{X}, s{X}, s{S_WORK}"));
+    out.line(&format!("s_addc_u32 s{}, s{}, 0", X + 1, X + 1));
+    out.line(&format!("s_mul_i32 s{S_WORK}, s40, s{S_OUTPUTS}"));
+    out.line(&format!("s_mul_i32 s{S_WORK}, s{S_WORK}, s{S_PLANE}"));
+    out.line(&format!("s_lshl_b32 s{S_WORK}, s{S_WORK}, 2"));
+    out.line(&format!("s_add_u32 s{DST}, s{DST}, s{S_WORK}"));
+    out.line(&format!("s_addc_u32 s{}, s{}, 0", DST + 1, DST + 1));
+    out.comment(
+        "the lane's first pixel, block * 64 + 2 * lane; the lanes that have one, and a second",
+    );
+    out.line(&format!(
+        "s_mul_i32 s41, s41, {}",
+        POINTWISE_WAVE_THREADS * pixels
+    ));
+    out.line(&format!(
+        "v_lshlrev_b32 v{V_PIXEL}, {}, v0",
+        pixels.trailing_zeros()
+    ));
+    out.line(&format!("v_add_nc_u32 v{V_PIXEL}, s41, v{V_PIXEL}"));
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, s{S_PLANE}, v{V_PIXEL}"));
+    out.line(&format!("s_and_saveexec_b32 s{S_ENTRY}, vcc_lo"));
+    out.line("s_cbranch_execz .Ldone");
+    out.line(&format!("v_add_nc_u32 v{V_WORK}, 1, v{V_PIXEL}"));
+    out.line(&format!(
+        "v_cmp_gt_u32_e64 s{S_SECOND}, s{S_PLANE}, v{V_WORK}"
+    ));
+    out.line(&format!("v_lshlrev_b32 v{V_OFFSET}, 2, v{V_PIXEL}"));
+    out.comment("each channel's row of weights, w + min(m0 + i, M - 1) * K * 4: a channel past the last real one reads the last real one's");
+    out.line(&format!("s_sub_u32 s{S_LAST}, s{S_OUTPUTS}, 1"));
+    for i in 0..channels {
+        let pair = S_ROWS + 2 * i;
+        out.line(&format!("s_add_u32 s{S_WORK}, s{S_FIRST_OUTPUT}, {i}"));
+        out.line(&format!("s_min_u32 s{S_WORK}, s{S_WORK}, s{S_LAST}"));
+        out.line(&format!("s_mul_i32 s{S_WORK}, s{S_WORK}, s{S_INPUTS}"));
+        out.line(&format!("s_lshl_b32 s{S_WORK}, s{S_WORK}, 2"));
+        out.line(&format!("s_add_u32 s{pair}, s{W}, s{S_WORK}"));
+        out.line(&format!("s_addc_u32 s{}, s{}, 0", pair + 1, W + 1));
+    }
+    out.comment("the whole chunks end before the last input channel: (K - 1) & -4");
+    out.line(&format!("s_sub_u32 s{S_WHOLE}, s{S_INPUTS}, 1"));
+    out.line(&format!("s_and_b32 s{S_WHOLE}, s{S_WHOLE}, -{chunk}"));
+    out.line(&format!("s_mov_b32 s{S_CHANNEL}, 0"));
+    out.line(&format!("s_mov_b32 s{S_WEIGHT_OFFSET}, 0"));
+    out.comment("every accumulator from +0; the products a first channel's pairs add are +0 too");
+    for &(i, j) in &outputs {
+        out.line(&format!("v_mov_b32 v{}, 0", acc(i, j)));
+        out.line(&format!("v_mov_b32 v{}, 0", product(1, i, j)));
+    }
+    // the input values of the chunk `chunks` further into set `s`; past the whole chunks, as many reads of a
+    // channel already read
+    let values = |out: &mut Source, s: u32, chunks: u32, tag: &str| {
+        out.line(&format!(
+            "s_add_u32 s{S_WORK}, s{S_CHANNEL}, {}",
+            chunk * chunks
+        ));
+        out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_WHOLE}"));
+        out.line(&format!("s_cbranch_scc0 .Lspent_{tag}"));
+        for u in 0..chunk {
+            out.line(&format!(
+                "global_load_dwordx2 v[{}:{}], v{V_OFFSET}, s[{X}:{}]",
+                pixel(s, u, 0),
+                pixel(s, u, 1),
+                X + 1
+            ));
+            out.line(&format!("s_add_u32 s{X}, s{X}, s{S_PLANE_BYTES}"));
+            out.line(&format!("s_addc_u32 s{}, s{}, 0", X + 1, X + 1));
+        }
+        out.line(&format!("s_branch .Lissued_{tag}"));
+        out.label(&format!(".Lspent_{tag}"));
+        for u in 0..chunk {
+            out.line(&format!(
+                "global_load_dword v{}, v{V_OFFSET}, s[{X}:{}]",
+                pixel(s, u, 0),
+                X + 1
+            ));
+        }
+        out.label(&format!(".Lissued_{tag}"));
+    };
+    let weights = |out: &mut Source, s: u32| {
+        for i in 0..channels {
+            let (to, pair) = (weight(s, i), S_ROWS + 2 * i);
+            out.line(&format!(
+                "s_load_dwordx4 s[{to}:{}], s[{pair}:{}], s{S_WEIGHT_OFFSET}",
+                to + 3,
+                pair + 1
+            ));
+        }
+        out.line(&format!(
+            "s_add_u32 s{S_WEIGHT_OFFSET}, s{S_WEIGHT_OFFSET}, {}",
+            4 * chunk
+        ));
+    };
+    out.line(&format!("s_cmp_lt_u32 s{S_CHANNEL}, s{S_WHOLE}"));
+    out.line("s_cbranch_scc0 .Lwhole_done");
+    for first in 0..ahead {
+        values(&mut out, first, first, &format!("first_{first}"));
+    }
+    weights(&mut out, 0);
+    // four bodies: the value sets turn over four chunks, the weight sets over two
+    let sets = ahead + 1;
+    for body in 0..sets {
+        out.label(&format!(".Lchunk_{body}"));
+        out.comment(
+            "this chunk's values are in once only the later chunks' are in flight; its weights",
+        );
+        out.line(&format!("s_wait_loadcnt 0x{:x}", chunk * (ahead - 1)));
+        out.line("s_wait_kmcnt 0x0");
+        values(
+            &mut out,
+            (body + ahead) % sets,
+            ahead,
+            &format!("next_{body}"),
+        );
+        out.line(&format!("s_add_u32 s{S_WORK}, s{S_CHANNEL}, {chunk}"));
+        out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_WHOLE}"));
+        out.line(&format!("s_cbranch_scc0 .Lwalk_{body}"));
+        weights(&mut out, (body + 1) % 2);
+        out.label(&format!(".Lwalk_{body}"));
+        for u in 0..chunk {
+            let q = u % 2;
+            for &(i, j) in &outputs {
+                out.line(&format!(
+                    "v_dual_mul_f32 v{}, s{}, v{} :: v_dual_add_f32 v{}, v{}, v{}",
+                    product(q, i, j),
+                    weight(body % 2, i) + u,
+                    pixel(body, u, j),
+                    acc(i, j),
+                    acc(i, j),
+                    product(1 - q, i, j)
+                ));
+            }
+        }
+        out.line(&format!("s_add_u32 s{S_CHANNEL}, s{S_CHANNEL}, {chunk}"));
+        out.line(&format!("s_cmp_lt_u32 s{S_CHANNEL}, s{S_WHOLE}"));
+        if body + 1 == sets {
+            out.line("s_cbranch_scc1 .Lchunk_0");
+        } else {
+            out.line("s_cbranch_scc0 .Lwhole_done");
+        }
+    }
+    out.label(".Lwhole_done");
+    out.comment("the last whole channel's sums (+0 where no chunk was whole)");
+    for &(i, j) in &outputs {
+        out.line(&format!(
+            "v_add_f32 v{}, v{}, v{}",
+            acc(i, j),
+            acc(i, j),
+            product(1, i, j)
+        ));
+    }
+    out.comment("the last one to four channels, one at a time, a read a pixel inside the tensor");
+    out.label(".Ltail");
+    out.line(&format!(
+        "global_load_dword v{}, v{V_OFFSET}, s[{X}:{}]",
+        pixel(0, 0, 0),
+        X + 1
+    ));
+    out.line(&format!("s_mov_b32 s{S_WORK}, exec_lo"));
+    out.line(&format!("s_and_b32 exec_lo, exec_lo, s{S_SECOND}"));
+    out.line(&format!(
+        "global_load_dword v{}, v{V_OFFSET}, s[{X}:{}] offset:4",
+        pixel(0, 0, 1),
+        X + 1
+    ));
+    out.line(&format!("s_mov_b32 exec_lo, s{S_WORK}"));
+    for i in 0..channels {
+        let pair = S_ROWS + 2 * i;
+        out.line(&format!(
+            "s_load_dword s{}, s[{pair}:{}], s{S_WEIGHT_OFFSET}",
+            weight(0, i),
+            pair + 1
+        ));
+    }
+    out.line("s_waitcnt vmcnt(0) lgkmcnt(0)");
+    for &(i, j) in &outputs {
+        out.line(&format!(
+            "v_mul_f32 v{}, s{}, v{}",
+            product(0, i, j),
+            weight(0, i),
+            pixel(0, 0, j)
+        ));
+        out.line(&format!(
+            "v_add_f32 v{}, v{}, v{}",
+            acc(i, j),
+            acc(i, j),
+            product(0, i, j)
+        ));
+    }
+    out.line(&format!("s_add_u32 s{X}, s{X}, s{S_PLANE_BYTES}"));
+    out.line(&format!("s_addc_u32 s{}, s{}, 0", X + 1, X + 1));
+    out.line(&format!(
+        "s_add_u32 s{S_WEIGHT_OFFSET}, s{S_WEIGHT_OFFSET}, 4"
+    ));
+    out.line(&format!("s_add_u32 s{S_CHANNEL}, s{S_CHANNEL}, 1"));
+    out.line(&format!("s_cmp_lt_u32 s{S_CHANNEL}, s{S_INPUTS}"));
+    out.line("s_cbranch_scc1 .Ltail");
+    out.comment("the bias, after the whole sum: bias + acc");
+    out.line(&format!(
+        "s_bitcmp1_b32 s{S_FLAGS}, {}",
+        BIAS.trailing_zeros()
+    ));
+    out.line("s_cbranch_scc0 .Lunbiased");
+    for i in 0..channels {
+        out.line(&format!("s_add_u32 s{S_WORK}, s{S_FIRST_OUTPUT}, {i}"));
+        out.line(&format!("s_min_u32 s{S_WORK}, s{S_WORK}, s{S_LAST}"));
+        out.line(&format!("s_lshl_b32 s{S_WORK}, s{S_WORK}, 2"));
+        out.line(&format!(
+            "s_load_dword s{}, s[{BIAS_POINTER}:{}], s{S_WORK}",
+            weight(0, i),
+            BIAS_POINTER + 1
+        ));
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    for &(i, j) in &outputs {
+        out.line(&format!(
+            "v_add_f32 v{}, s{}, v{}",
+            acc(i, j),
+            weight(0, i),
+            acc(i, j)
+        ));
+    }
+    out.label(".Lunbiased");
+    out.comment("fusion F1: the Relu select");
+    out.line(&format!(
+        "s_bitcmp1_b32 s{S_FLAGS}, {}",
+        RELU.trailing_zeros()
+    ));
+    out.line("s_cbranch_scc0 .Lunrectified");
+    for &(i, j) in &outputs {
+        relu(&mut out, acc(i, j));
+    }
+    out.label(".Lunrectified");
+    let results: Vec<u32> = outputs.iter().map(|&(i, j)| acc(i, j)).collect();
+    silu(
+        &mut out,
+        &results,
+        V_SIGMOID,
+        V_SIGMOID + SIGMOID_SCRATCH,
+        S_SILU,
+        S_FLAGS,
+        ".Lstore",
+    );
+    out.label(".Lstore");
+    out.comment("one store a real output: dst + ((m0 + i) * P + p + j) * 4; the second pixels under their mask");
+    out.line(&format!(
+        "s_sub_u32 s{S_VALID}, s{S_OUTPUTS}, s{S_FIRST_OUTPUT}"
+    ));
+    out.line(&format!(
+        "s_mul_i32 s{S_WORK}, s{S_FIRST_OUTPUT}, s{S_PLANE}"
+    ));
+    out.line(&format!("s_lshl_b32 s{S_WORK}, s{S_WORK}, 2"));
+    out.line(&format!("s_add_u32 s{DST}, s{DST}, s{S_WORK}"));
+    out.line(&format!("s_addc_u32 s{}, s{}, 0", DST + 1, DST + 1));
+    out.line(&format!("s_lshl_b32 s{S_LAST}, s{S_PLANE}, 2"));
+    for j in 0..pixels {
+        out.line(&format!("s_mov_b32 s{W}, s{DST}"));
+        out.line(&format!("s_mov_b32 s{}, s{}", W + 1, DST + 1));
+        if j == 1 {
+            out.line(&format!("s_and_b32 exec_lo, exec_lo, s{S_SECOND}"));
+        }
+        for i in 0..channels {
+            out.line(&format!("s_cmp_le_u32 s{S_VALID}, {i}"));
+            out.line(&format!("s_cbranch_scc1 .Lstored_{j}"));
+            out.line(&format!(
+                "global_store_dword v{V_OFFSET}, v{}, s[{W}:{}]{}",
+                acc(i, j),
+                W + 1,
+                if j == 1 { " offset:4" } else { "" }
+            ));
+            out.line(&format!("s_add_u32 s{W}, s{W}, s{S_LAST}"));
+            out.line(&format!("s_addc_u32 s{}, s{}, 0", W + 1, W + 1));
+        }
+        out.label(&format!(".Lstored_{j}"));
     }
     out.label(".Ldone");
     out.line("s_endpgm");
