@@ -773,25 +773,63 @@ pub fn pick_recognizer_symbols() -> Vec<(String, u64)> {
     ]
 }
 
-/// **The bytes a graph file is loaded as**: the pinned recognition model (`PPOCR_REC_SOURCE`) with the CTC pick appended to its graph
-/// ([`tenta_tensor_processors::pick_graph::with_device_pick`]), any other file as it was read. The second answer says whether the pick was appended,
+/// **The bytes a graph file is loaded as** on the backend `realization`: the pinned recognition model (`PPOCR_REC_SOURCE`) with the CTC pick appended
+/// to its graph ([`tenta_tensor_processors::pick_graph::with_device_pick`]); a detector a profile lists, on a backend whose row of
+/// [`BYTE_INPUT_DETECTORS`] names it, with its input handed as the canvas's bytes ([`tenta_tensor_processors::byte_graph::with_byte_input`] with the
+/// profile's normalisation: the same model, the same profile, its input stage writing bytes); any other file as it was read. The second answer says whether the pick was appended,
 /// which the deployment declaration pins ([`GraphDeclaration::pick_recognizer`]) and the OCR routes read back ([`GraphModel::ctc_pick_recognizer`]): a
 /// file that is not the pinned recognizer is never one, so a different recognition export is refused by the route that would use it as one, before its request
 /// runs the detector. A backend that cannot run `ArgMax` and `ReduceMax` refuses the load by name.
 ///
 /// # Errors
-/// The pinned file is not a model the pick can be appended to (its operator set is outside [`tenta_tensor_processors::pick_graph::PICK_OPSETS`] included).
-pub fn graph_file(file: Vec<u8>) -> ServingResult<(Vec<u8>, bool)> {
+/// The pinned file is not a model the pick can be appended to (its operator set is outside [`tenta_tensor_processors::pick_graph::PICK_OPSETS`] included);
+/// a listed detector is not a model the byte input can be written into.
+pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, bool)> {
     use sha2::Digest as _;
     let digest: [u8; 32] = sha2::Sha256::digest(&file).into();
     if digest != tenta_tensor_processors::PPOCR_REC_SOURCE {
-        return Ok((file, false));
+        let Some(profile) = byte_input_profile(&digest, realization) else {
+            return Ok((file, false));
+        };
+        let bytes = tenta_tensor_processors::byte_graph::with_byte_input(&file, &profile.normalise)
+            .map_err(|refusal| ServingRefusal::Processor {
+                rule: refusal.rule(),
+            })?;
+        return Ok((bytes, false));
     }
     let picked = tenta_tensor_processors::pick_graph::with_device_pick(&file, "fetch_name_0")
         .map_err(|refusal| ServingRefusal::Processor {
             rule: refusal.rule(),
         })?;
     Ok((picked, true))
+}
+
+/// **The detectors a backend is served with a byte input**, by the backend's own measurement through the production path:
+/// `(realization, profile names)` (ADR-0045 amendment of 2026-11-30, decision 8). The backend's admission table takes a port of
+/// bytes ([`tenta_schedule::graph::backend_realizations`]) and its kernel reads the planner's table; a backend that is not here,
+/// and a detector its row does not name, are fed the normalised tensor as before.
+const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 1] = [(
+    AMD_REALIZATION_ID,
+    &[
+        "ppocr-det-v1",
+        "yolo-pose-v1",
+        "yolo-face-v1",
+        "yolox-v1",
+        "yunet-v1",
+        "scrfd-v1",
+    ],
+)];
+
+/// The profile that lists the source file with SHA-256 `digest`, where `realization`'s row serves it with a byte input.
+fn byte_input_profile(digest: &[u8; 32], realization: &str) -> Option<&'static Profile> {
+    let profile = DETECTION_PROFILES
+        .iter()
+        .copied()
+        .find(|profile| profile.applies_to(digest) && !profile.takes_bytes(digest))?;
+    BYTE_INPUT_DETECTORS
+        .iter()
+        .any(|(backend, names)| *backend == realization && names.contains(&profile.name))
+        .then_some(profile)
 }
 
 /// The most seats, and requests in one `run_graph` call, a graph load may name (the plugin ABI's bound).
@@ -2967,6 +3005,19 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
         self.graph.profile
     }
 
+    fn input_element(&self) -> tenta_tensor_processors::InputElement {
+        let bytes =
+            self.graph.profile.is_some()
+                && self.graph.inputs.first().is_some_and(|port| {
+                    port.dtype == tenta_device::plugin::graph::GRAPH_DTYPE_BYTE
+                });
+        if bytes {
+            tenta_tensor_processors::InputElement::Byte
+        } else {
+            tenta_tensor_processors::InputElement::F32
+        }
+    }
+
     fn ctc_pick_recognizer(&self) -> bool {
         let declared = GraphDeclaration::pick_recognizer(1, 1)
             .is_ok_and(|declared| declared.processors() == self.pins.processors());
@@ -3525,6 +3576,73 @@ mod tests {
         assert!(!pick_outputs(&[ids, values, values]), "three outputs");
     }
 
+    /// **A listed detector is loaded with a byte input where its backend's row names it, once, and stays its profile's**
+    /// (ADR-0045 amendment of 2026-11-30, decision 8): YuNet's file comes back edited for AMD (a port of bytes, the digest its
+    /// profile pins) and as it was read for a backend with no row; the edited file is not edited again; its family's seats,
+    /// its profile's name and its profile's bindings are the source file's. Every row names a backend whose admission table
+    /// takes a port of bytes and profiles that exist.
+    ///
+    /// **Mutation.** Give every backend the row, edit an edited file again, or name a backend whose table refuses the port:
+    /// an assertion fails.
+    #[test]
+    fn a_listed_detector_takes_a_byte_input_by_its_backends_row() {
+        use sha2::Digest as _;
+        let yunet = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../model-runtime/tests/fixtures/models/face_detection_yunet_2023mar.onnx"
+        ))
+        .expect("the YuNet file");
+        let source: [u8; 32] = sha2::Sha256::digest(&yunet).into();
+        let (amd, nvidia) = ("amd-gfx1201", super::NVIDIA_REALIZATION_ID);
+        let (edited, picked) = super::graph_file(yunet.clone(), amd).expect("edited");
+        assert!(!picked);
+        let digest: [u8; 32] = sha2::Sha256::digest(&edited).into();
+        assert_ne!(digest, source);
+        assert!(tenta_tensor_processors::YUNET.takes_bytes(&digest));
+        assert!(!tenta_tensor_processors::YUNET.takes_bytes(&source));
+        assert_eq!(
+            super::graph_file(edited.clone(), amd).expect("as it was read"),
+            (edited.clone(), false),
+            "an edited file is not edited again"
+        );
+        assert_eq!(
+            super::graph_file(yunet.clone(), nvidia).expect("as it was read"),
+            (yunet.clone(), false),
+            "a backend with no row"
+        );
+        for realization in [amd, nvidia, super::APPLE_GPU_REALIZATION_ID, "cpu"] {
+            assert_eq!(
+                super::family_of_digest(&digest, realization),
+                super::family_of_digest(&source, realization),
+                "{realization}"
+            );
+        }
+        assert_eq!(
+            super::detection_profile_of_digest(&digest),
+            Some("yunet-v1")
+        );
+        assert_eq!(
+            super::profile_bindings(&edited),
+            super::profile_bindings(&yunet)
+        );
+        for (backend, names) in super::BYTE_INPUT_DETECTORS {
+            assert!(
+                tenta_schedule::graph::backend_realizations(backend)
+                    .port_dtypes
+                    .contains(&tenta_device::plugin::graph::GRAPH_DTYPE_BYTE),
+                "{backend}: its table takes a port of bytes"
+            );
+            for name in names {
+                assert!(
+                    super::DETECTION_PROFILES
+                        .iter()
+                        .any(|profile| profile.name == *name),
+                    "{backend} {name}"
+                );
+            }
+        }
+    }
+
     /// **A file that is not the pinned recognizer is loaded as it was read, and is not the pick recognizer**: a different recognition export (here a
     /// tiny model) comes back byte for byte with `picked` false, so its deployment is the raw one and `/v1/vision/ocr` refuses it by name.
     ///
@@ -3532,7 +3650,8 @@ mod tests {
     #[test]
     fn a_file_that_is_not_the_pinned_recognizer_is_loaded_as_it_was_read() {
         let export = vec![0x08, 0x06, 0x3a, 0x02, 0x0a, 0x00];
-        let (bytes, picked) = super::graph_file(export.clone()).expect("any other file");
+        let (bytes, picked) =
+            super::graph_file(export.clone(), "amd-gfx1201").expect("any other file");
         assert_eq!((bytes, picked), (export, false));
         assert_eq!(
             super::pick_recognizer_symbols(),

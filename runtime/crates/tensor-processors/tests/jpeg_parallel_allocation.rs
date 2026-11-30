@@ -111,7 +111,12 @@ fn a_parallel_decode_allocates_only_on_its_calling_thread() {
                 let (w, h) = header.stored();
                 let frame = Frame::new(FrameFormat::Rgb8, w, h, &rgb).expect("a frame");
                 profile
-                    .prepare_leased(&frame, Isa::detect(), &mut lease)
+                    .prepare_leased(
+                        &frame,
+                        tenta_tensor_processors::InputElement::F32,
+                        Isa::detect(),
+                        &mut lease,
+                    )
                     .expect("prepared");
             }
         }

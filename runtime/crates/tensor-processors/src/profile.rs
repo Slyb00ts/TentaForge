@@ -10,7 +10,7 @@ use crate::decode::decode_yunet;
 use crate::fit::{FitKind, FitSpec, Geometry, geometry};
 use crate::frame::{Frame, FrameFormat};
 use crate::nms::{MAX_CANDIDATES, Suppressed, nms};
-use crate::normalise::{ChannelOrder, NormaliseSpec, NormaliseTables};
+use crate::normalise::{ChannelOrder, InputElement, NormaliseSpec, NormaliseTables};
 use crate::prepare::{BandScratch, CanvasPlacement, Content, RowTaps, write_tensor};
 use crate::refusal::{PortMismatch, TensorProcessorRefusal};
 use crate::resize::{ColumnTaps, axis_taps};
@@ -90,8 +90,10 @@ impl Thresholds {
 /// A frame prepared for the graph: the input tensor and the geometry its answer maps back with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prepared {
-    /// NCHW binary32, little-endian.
+    /// NCHW, little-endian binary32 or bytes ([`Self::element`]).
     pub tensor: Vec<u8>,
+    /// What an element of the tensor is.
+    pub element: InputElement,
     /// `[1, 3, side, side]`.
     pub dims: [u64; 4],
     /// The fit's geometry record.
@@ -137,6 +139,10 @@ pub struct Profile {
     /// The SHA-256 of every model file this profile is checked for (decision S4-17): only a
     /// listed file gets this profile; any other ONNX file runs raw.
     pub fingerprints: &'static [[u8; 32]],
+    /// The SHA-256 of each listed file as it is loaded with a byte input
+    /// ([`crate::byte_graph::with_byte_input`] with [`Self::normalise`]; ADR-0045 amendment of
+    /// 2026-11-30): the same model fed the canvas's bytes, so the same profile.
+    pub byte_fingerprints: &'static [[u8; 32]],
 }
 
 /// `face_detection_yunet_2023mar.onnx`, the YuNet file of S3 and of TentaFlow
@@ -144,6 +150,12 @@ pub struct Profile {
 const YUNET_2023MAR: [u8; 32] = [
     0x8f, 0x23, 0x83, 0xe4, 0xdd, 0x3c, 0xfb, 0xb4, 0x55, 0x3e, 0xa8, 0x71, 0x81, 0x07, 0xfc, 0x04,
     0x23, 0x21, 0x0d, 0xc9, 0x64, 0xf9, 0xf4, 0x28, 0x06, 0x04, 0x80, 0x4e, 0xd2, 0x55, 0x2f, 0xa4,
+];
+
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const YUNET_2023MAR_BYTES: [u8; 32] = [
+    0x27, 0x1a, 0x93, 0x05, 0x85, 0x88, 0x8c, 0xd5, 0x4c, 0xc1, 0x6a, 0x17, 0x42, 0x80, 0x19, 0x6d,
+    0xa6, 0x17, 0x3e, 0x1f, 0x36, 0x29, 0xf3, 0x79, 0x44, 0xf6, 0xfd, 0x95, 0xd9, 0x11, 0x01, 0x98,
 ];
 
 /// YuNet's output ports at side 640, in port order: `[1, (640 / s)², values]` (see
@@ -229,6 +241,7 @@ pub const YUNET: Profile = Profile {
     iou_threshold: 0.3,
     ports: &YUNET_PORT_SPECS,
     fingerprints: &[YUNET_2023MAR],
+    byte_fingerprints: &[YUNET_2023MAR_BYTES],
 };
 
 /// The most candidates a decoder of `side` can produce, and the keypoints each carries.
@@ -295,7 +308,14 @@ impl Profile {
     /// Whether this profile is checked for the model file with this SHA-256 (decision S4-17).
     #[must_use]
     pub fn applies_to(&self, sha256: &[u8; 32]) -> bool {
-        self.fingerprints.iter().any(|f| f == sha256)
+        self.fingerprints.iter().any(|f| f == sha256) || self.takes_bytes(sha256)
+    }
+
+    /// Whether the model file with this SHA-256 is a listed file with the byte input: its input
+    /// is the canvas's bytes ([`InputElement::Byte`]), which its own first nodes normalise.
+    #[must_use]
+    pub fn takes_bytes(&self, sha256: &[u8; 32]) -> bool {
+        self.byte_fingerprints.iter().any(|f| f == sha256)
     }
 
     /// `ProfilePorts` at load (§5): the graph's declared output ports must equal the profile's in
@@ -363,12 +383,13 @@ impl Profile {
     /// `FrameFormat` for a format the profile does not accept; `FrameExtent` when the profile's
     /// canvas exceeds the frame limits.
     pub fn prepare(&self, frame: &Frame<'_>) -> Result<Prepared, TensorProcessorRefusal> {
-        self.prepare_on(frame, Isa::configured(), None)
+        self.prepare_on(frame, InputElement::F32, Isa::configured(), None)
     }
 
-    /// [`Self::prepare`] on `lease`'s participants with the kernels at `isa`'s level (TF-P02-080
-    /// prepare): the canvas rows in bands, every participant count and level giving the same
-    /// bits. The participants' rows are allocated by the calling thread; the pool's workers
+    /// [`Self::prepare`] with the tensor's elements as `element` ([`InputElement`]: the normalised
+    /// value, or the canvas byte), on `lease`'s participants with the kernels at `isa`'s level
+    /// (TF-P02-080 prepare): the canvas rows in bands, every participant count and level giving the
+    /// same bits. The participants' rows are allocated by the calling thread; the pool's workers
     /// allocate nothing.
     ///
     /// # Errors
@@ -376,29 +397,32 @@ impl Profile {
     pub fn prepare_leased(
         &self,
         frame: &Frame<'_>,
+        element: InputElement,
         isa: Isa,
         lease: &mut Lease<'_>,
     ) -> Result<Prepared, TensorProcessorRefusal> {
-        self.prepare_on(frame, isa, Some(lease))
+        self.prepare_on(frame, element, isa, Some(lease))
     }
 
-    /// [`Self::prepare`] on `pool`: a lease of the participants the canvas asks for (one per 64
-    /// rows, up to eight), granted fewer under load, down to the calling thread alone.
+    /// [`Self::prepare_leased`] on `pool`: a lease of the participants the canvas asks for (one per
+    /// 64 rows, up to eight), granted fewer under load, down to the calling thread alone.
     ///
     /// # Errors
     /// As [`Self::prepare`].
     pub fn prepare_pooled(
         &self,
         frame: &Frame<'_>,
+        element: InputElement,
         pool: &WorkerPool,
     ) -> Result<Prepared, TensorProcessorRefusal> {
         let mut lease = pool.lease(crate::prepare::wanted_participants(self.fit.side as usize));
-        self.prepare_on(frame, Isa::configured(), Some(&mut lease))
+        self.prepare_on(frame, element, Isa::configured(), Some(&mut lease))
     }
 
     fn prepare_on(
         &self,
         frame: &Frame<'_>,
+        element: InputElement,
         isa: Isa,
         lease: Option<&mut Lease<'_>>,
     ) -> Result<Prepared, TensorProcessorRefusal> {
@@ -423,7 +447,7 @@ impl Profile {
         let columns = ColumnTaps::new(placement.nw, |_| across.next()).ok_or(refused)?;
         let mut down = axis_taps(h, placement.nh);
         let rows = RowTaps::new(placement.nh, |_| down.next()).ok_or(refused)?;
-        let tables = NormaliseTables::new(&self.normalise, canvas_order);
+        let tables = NormaliseTables::new(&self.normalise, canvas_order, element);
         let participants = lease.as_ref().map_or(1, |l| l.participants());
         let mut scratch: [BandScratch; MAX_PARTICIPANTS] = Default::default();
         for slot in scratch.iter_mut().take(participants) {
@@ -446,6 +470,7 @@ impl Profile {
         let side = u64::from(self.fit.side);
         Ok(Prepared {
             tensor,
+            element,
             dims: [1, 3, side, side],
             geometry,
         })
@@ -520,10 +545,22 @@ const PPOCR_DET_SOURCE: [u8; 32] = [
     0xf2, 0x97, 0x68, 0xa2, 0xe3, 0xc1, 0x5e, 0x52, 0xda, 0xec, 0xbb, 0xa1, 0xa8, 0xe4, 0xa0, 0x39,
 ];
 
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const PPOCR_DET_BYTES: [u8; 32] = [
+    0x3c, 0x36, 0x9c, 0xa8, 0x7e, 0x72, 0x06, 0x14, 0x13, 0xe1, 0xb1, 0x71, 0x97, 0xfd, 0x45, 0xd2,
+    0xfc, 0x54, 0xec, 0x55, 0xea, 0xd0, 0x97, 0x56, 0x70, 0x40, 0xde, 0x88, 0x87, 0x24, 0x1b, 0x98,
+];
+
 /// The retained census file SHA-256 for scrfd.
 const SCRFD_SOURCE: [u8; 32] = [
     0x5e, 0x44, 0x47, 0xf5, 0x02, 0x45, 0xbb, 0xd7, 0x96, 0x6b, 0xd6, 0xc0, 0xfa, 0x52, 0x93, 0x8c,
     0x61, 0x47, 0x4a, 0x04, 0xec, 0x7d, 0xef, 0x48, 0x75, 0x36, 0x68, 0xa9, 0xd8, 0xb4, 0xea, 0x3a,
+];
+
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const SCRFD_BYTES: [u8; 32] = [
+    0x79, 0x6a, 0x50, 0x11, 0x94, 0xeb, 0xa0, 0x9a, 0x93, 0x28, 0x80, 0xdd, 0x72, 0x6f, 0x18, 0x07,
+    0xda, 0x33, 0x70, 0xdc, 0x4c, 0x14, 0xe2, 0x0c, 0xd1, 0x66, 0xe1, 0x80, 0xae, 0x0d, 0x7f, 0x2f,
 ];
 
 /// The retained census file SHA-256 for yolo-face.
@@ -532,16 +569,34 @@ const YOLO_FACE_SOURCE: [u8; 32] = [
     0xbf, 0xf4, 0x41, 0x6b, 0x1f, 0x29, 0xef, 0xf7, 0xc9, 0xef, 0x58, 0x30, 0xf5, 0x1c, 0x57, 0x19,
 ];
 
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const YOLO_FACE_BYTES: [u8; 32] = [
+    0x81, 0x1d, 0x1d, 0x85, 0x68, 0x55, 0xf9, 0xa1, 0x16, 0x5a, 0x3d, 0x87, 0x80, 0x22, 0x51, 0xb3,
+    0xcd, 0x38, 0x84, 0x91, 0x74, 0xa5, 0x28, 0x4f, 0xdf, 0x6e, 0xd1, 0xee, 0x18, 0x84, 0xbe, 0x94,
+];
+
 /// The retained census file SHA-256 for yolo-pose.
 const YOLO_POSE_SOURCE: [u8; 32] = [
     0x04, 0xf6, 0xd2, 0x41, 0x62, 0x66, 0xf2, 0xab, 0xa6, 0xc5, 0xba, 0x8b, 0x26, 0xde, 0x33, 0xed,
     0x9e, 0xba, 0x32, 0x79, 0xf9, 0x72, 0xac, 0x02, 0xe3, 0x3f, 0x9f, 0x13, 0x66, 0x54, 0x75, 0x86,
 ];
 
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const YOLO_POSE_BYTES: [u8; 32] = [
+    0xc4, 0x73, 0x68, 0xe1, 0xc3, 0xb0, 0x78, 0xb0, 0x1d, 0xb5, 0x53, 0xae, 0xdf, 0xcc, 0x47, 0x7a,
+    0x46, 0xe9, 0xc8, 0x0e, 0x13, 0xed, 0x30, 0x61, 0x2e, 0x81, 0xcd, 0x3c, 0x41, 0xab, 0x67, 0xad,
+];
+
 /// The retained census file SHA-256 for yolox.
 const YOLOX_SOURCE: [u8; 32] = [
     0x42, 0x7c, 0xc3, 0x66, 0xd3, 0x4e, 0x27, 0xff, 0x7a, 0x03, 0xe2, 0x89, 0x9b, 0x5e, 0x36, 0x71,
     0x42, 0x5c, 0x26, 0x2e, 0xa2, 0x29, 0x1f, 0x88, 0xbb, 0x94, 0x2b, 0xc1, 0xcc, 0x70, 0xb0, 0xf7,
+];
+
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const YOLOX_BYTES: [u8; 32] = [
+    0xea, 0xb2, 0x13, 0xe9, 0x82, 0xb4, 0x37, 0xb0, 0x01, 0x07, 0x73, 0x7c, 0xe3, 0xa8, 0x25, 0x1b,
+    0x54, 0x05, 0x8f, 0x5a, 0x6f, 0x85, 0x55, 0x55, 0x2c, 0x34, 0x9d, 0xf4, 0x8a, 0xc9, 0xbb, 0xe0,
 ];
 
 /// SCRFD's static rank-two ports from the original buffalo_s ONNX capture.
@@ -612,6 +667,7 @@ pub const SCRFD: Profile = Profile {
     iou_threshold: 0.4,
     ports: &SCRFD_PORT_SPECS,
     fingerprints: &[SCRFD_SOURCE],
+    byte_fingerprints: &[SCRFD_BYTES],
 };
 
 /// `ppocr-det-v1` (ADR-0045 profile version 3; `decode-db` v1): rgb8, bgr8 or nv12; centred letterbox on a 960 canvas padded
@@ -647,6 +703,7 @@ pub const PPOCR_DET: Profile = Profile {
         dims: &[1, 1, 960, 960],
     }],
     fingerprints: &[PPOCR_DET_SOURCE],
+    byte_fingerprints: &[PPOCR_DET_BYTES],
 };
 
 /// `yolo-face-v1`, with exact census output ports and original file identity (§7, S4-17).
@@ -684,6 +741,7 @@ pub const YOLO_FACE: Profile = Profile {
         dims: &[1, 5, 8400],
     }],
     fingerprints: &[YOLO_FACE_SOURCE],
+    byte_fingerprints: &[YOLO_FACE_BYTES],
 };
 
 /// `yolo-pose-v1`, with exact census output ports and original file identity (§7, S4-17).
@@ -721,6 +779,7 @@ pub const YOLO_POSE: Profile = Profile {
         dims: &[1, 56, 8400],
     }],
     fingerprints: &[YOLO_POSE_SOURCE],
+    byte_fingerprints: &[YOLO_POSE_BYTES],
 };
 
 /// `yolox-v1`, with exact census output ports and original file identity (§7, S4-17).
@@ -755,6 +814,7 @@ pub const YOLOX: Profile = Profile {
         dims: &[1, 3549, 85],
     }],
     fingerprints: &[YOLOX_SOURCE],
+    byte_fingerprints: &[YOLOX_BYTES],
 };
 
 /// The deployment's vehicle keep set: car, bus and truck share one output-label group.

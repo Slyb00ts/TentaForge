@@ -1419,6 +1419,7 @@ impl ServingEntry {
             request,
             header,
             profile,
+            element: graph.input_element(),
             thresholds,
             opened,
             identifier,
@@ -1567,6 +1568,7 @@ impl ServingEntry {
             request,
             header,
             profile,
+            element: _,
             thresholds,
             opened,
             identifier,
@@ -3128,6 +3130,8 @@ pub struct AdmittedDetection<R> {
     request: R,
     header: ImageHeader,
     profile: &'static tenta_tensor_processors::Profile,
+    /// What the input stage writes for the served graph: the normalised tensor, or the canvas's bytes.
+    element: tenta_tensor_processors::InputElement,
     thresholds: tenta_tensor_processors::Thresholds,
     opened: GraphOpened,
     identifier: RequestId,
@@ -3158,11 +3162,13 @@ pub struct PreparedDetection<R> {
     preprocess_wall: Duration,
 }
 
-/// **The profile's input tensor, as phase 2 frames it**: little-endian binary32 NCHW bytes and
-/// their dimensions, borrowed into a one-tensor frame under the request's model name.
+/// **The profile's input tensor, as phase 2 frames it**: NCHW, little-endian binary32 or the canvas's
+/// bytes (`element`), and its dimensions, borrowed into a one-tensor frame under the request's model
+/// name.
 #[derive(Debug)]
 struct PreparedInput {
     tensor: Vec<u8>,
+    element: tenta_tensor_processors::InputElement,
     dims: [u64; 4],
 }
 
@@ -3176,7 +3182,14 @@ fn detection_frame<R: std::borrow::Borrow<ServingRequest>>(
     }
     let tensor = FrameTensor {
         port: 0,
-        dtype: tenta_device::plugin::graph::GRAPH_DTYPE_F32,
+        dtype: match prepared.input.element {
+            tenta_tensor_processors::InputElement::F32 => {
+                tenta_device::plugin::graph::GRAPH_DTYPE_F32
+            }
+            tenta_tensor_processors::InputElement::Byte => {
+                tenta_device::plugin::graph::GRAPH_DTYPE_BYTE
+            }
+        },
         rank: 4,
         shape,
         bytes: &prepared.input.tensor,
@@ -3359,12 +3372,13 @@ impl<R: std::borrow::Borrow<ServingRequest>> AdmittedDetection<R> {
         let (width, height) = input.upright();
         // The preparation finishes what the fused decode began on the same untrusted file: a
         // panic in it is the decoder's, as above.
-        let prepared =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| input.prepare(profile)))
-                .map_err(|_| ServingRefusal::Processor {
-                    rule: "the image decoder panicked",
-                })?
-                .map_err(processor)?;
+        let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            input.prepare(profile, self.element)
+        }))
+        .map_err(|_| ServingRefusal::Processor {
+            rule: "the image decoder panicked",
+        })?
+        .map_err(processor)?;
         drop(decode_charge);
         // **The prepared tensor is the run's input as it is** (TF-P02-080 CPU image path, slice
         // A): phase 2 frames it by borrowing (`TensorFrame::from_parts`), so no encoded copy of it
@@ -3374,6 +3388,7 @@ impl<R: std::borrow::Borrow<ServingRequest>> AdmittedDetection<R> {
         let geometry = prepared.geometry;
         let input = PreparedInput {
             tensor: prepared.tensor,
+            element: prepared.element,
             dims: prepared.dims,
         };
         let preprocess_wall = preparing.elapsed();

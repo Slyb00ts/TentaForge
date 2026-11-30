@@ -27,7 +27,7 @@ use tenta_cpu_simd::pool::MAX_PARTICIPANTS;
 use tenta_cpu_simd::{Isa, Lease};
 
 use crate::fit::{FitSpec, Geometry};
-use crate::normalise::{NormaliseRow, NormaliseTables};
+use crate::normalise::{InputElement, NormaliseRow, NormaliseTables, planar_bytes};
 use crate::refusal::TensorProcessorRefusal;
 use crate::resize::{BlendRows, ColumnTaps, HorizontalTaps};
 
@@ -77,7 +77,7 @@ impl CanvasPlacement {
         }
     }
 
-    /// The tensor's bytes: three planes of `side²` binary32 values.
+    /// The most bytes a tensor takes: three planes of `side²` binary32 values (a tensor of bytes is a quarter).
     pub(crate) fn tensor_bytes(&self) -> u64 {
         12 * self.side as u64 * self.side as u64
     }
@@ -280,13 +280,17 @@ fn content_row<'s>(
     }
 }
 
-/// `value` repeated over `out` (whole four-byte values).
+/// One element repeated over `out`: `value` whole (binary32), or its first byte.
 #[inline]
-fn fill(out: &mut [u8], value: [u8; 4]) {
-    out.as_chunks_mut::<4>().0.fill(value);
+fn fill(out: &mut [u8], value: [u8; 4], element: InputElement) {
+    match element {
+        InputElement::F32 => out.as_chunks_mut::<4>().0.fill(value),
+        InputElement::Byte => out.fill(value[0]),
+    }
 }
 
-/// Canvas rows `r0..` into the band's three plane slices (`4 · side` bytes per row each).
+/// Canvas rows `r0..` into the band's three plane slices (`width · side` bytes per row each, `width` the
+/// element's).
 fn write_band(
     content: &Content<'_>,
     placement: &CanvasPlacement,
@@ -304,8 +308,10 @@ fn write_band(
         py,
         pad,
     } = *placement;
-    let stride = 4 * side;
-    let pads = [0, 1, 2].map(|c| tables.bytes(c, pad));
+    let element = tables.element;
+    let width = element.width();
+    let stride = width * side;
+    let pads = [0, 1, 2].map(|c| tables.element_bytes(c, pad));
     let [p0, p1, p2] = planes;
     let rows = p0
         .chunks_exact_mut(stride)
@@ -318,7 +324,7 @@ fn write_band(
         let mut planes = [o0, o1, o2];
         let Some(e) = r.checked_sub(py).filter(|e| *e < nh) else {
             for (plane, value) in planes.iter_mut().zip(pads) {
-                fill(plane, value);
+                fill(plane, value, element);
             }
             continue;
         };
@@ -326,23 +332,26 @@ fn write_band(
             content_row(content, e, scratch, isa).ok_or(TensorProcessorRefusal::FrameLength)?;
         let mut parts: [&mut [u8]; 3] = [&mut [], &mut [], &mut []];
         for ((plane, value), part) in planes.iter_mut().zip(pads).zip(parts.iter_mut()) {
-            let (left, rest) = plane.split_at_mut((4 * px).min(plane.len()));
-            fill(left, value);
-            let (middle, right) = rest.split_at_mut((4 * nw).min(rest.len()));
-            fill(right, value);
+            let (left, rest) = plane.split_at_mut((width * px).min(plane.len()));
+            fill(left, value, element);
+            let (middle, right) = rest.split_at_mut((width * nw).min(rest.len()));
+            fill(right, value, element);
             *part = middle;
         }
-        isa.dispatch(NormaliseRow {
-            pixels: row,
-            tables,
-            planes: parts,
-        });
+        match element {
+            InputElement::F32 => isa.dispatch(NormaliseRow {
+                pixels: row,
+                tables,
+                planes: parts,
+            }),
+            InputElement::Byte => planar_bytes(row, tables, parts),
+        }
     }
     Ok(())
 }
 
-/// **The tensor of `content` placed by `placement`**, normalised by `tables`: `12 · side²` bytes,
-/// on `lease`'s participants (none: the calling thread alone), each with its `scratch` (one per
+/// **The tensor of `content` placed by `placement`**, normalised by `tables`: `12 · side²` bytes, or
+/// `3 · side²` where the tables' element is the byte, on `lease`'s participants (none: the calling thread alone), each with its `scratch` (one per
 /// participant the step uses; fewer narrows it).
 ///
 /// # Errors
@@ -357,9 +366,10 @@ pub(crate) fn write_tensor(
     scratch: &mut [BandScratch],
 ) -> Result<Vec<u8>, TensorProcessorRefusal> {
     let side = placement.side;
+    let width = tables.element.width();
     let plane_bytes = side
         .checked_mul(side)
-        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_mul(width))
         .ok_or(TensorProcessorRefusal::FrameExtent)?;
     let mut tensor = vec![0_u8; 3 * plane_bytes];
     let participants = lease
@@ -372,7 +382,7 @@ pub(crate) fn write_tensor(
     } else {
         (participants * BANDS_PER_PARTICIPANT).min(side.max(1))
     };
-    let grid = Grid::new(3, plane_bytes, 3, 4 * side.max(1), bands)
+    let grid = Grid::new(3, plane_bytes, 3, width * side.max(1), bands)
         .map_err(|_| TensorProcessorRefusal::FrameExtent)?;
     let split =
         PlaneSplit::new(&mut tensor, grid).map_err(|_| TensorProcessorRefusal::FrameExtent)?;
@@ -381,7 +391,7 @@ pub(crate) fn write_tensor(
         let Some(mut cell) = split.claim(band) else {
             return;
         };
-        let r0 = cell.span().start / (4 * side.max(1));
+        let r0 = cell.span().start / (width * side.max(1));
         let Some(planes) = cell.planes_mut::<3>(0, 3) else {
             return;
         };

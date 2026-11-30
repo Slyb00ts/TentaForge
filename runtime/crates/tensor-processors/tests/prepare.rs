@@ -24,8 +24,8 @@ use tenta_cpu_simd::{Isa, WorkerPool};
 use tenta_tensor_processors::jpeg::{decode_prepare_at, decode_prepare_leased, decode_rgb_at};
 use tenta_tensor_processors::{
     ChannelOrder, ColourMatrix, ColourRange, FitKind, FitSpec, Frame, FrameFormat, Geometry,
-    IMAGE_LIMITS, ImageHeader, ImageInput, InputRefusal, NormaliseSpec, Nv12Colour, Profile, SCRFD,
-    YOLO_FACE, YOLOX, YUNET, geometry, nv12_to_rgb,
+    IMAGE_LIMITS, ImageHeader, ImageInput, InputElement, InputRefusal, NormaliseSpec, Nv12Colour,
+    Profile, SCRFD, YOLO_FACE, YOLOX, YUNET, geometry, nv12_to_rgb,
 };
 
 // ---- a thread-local peak-counting allocator ---------------------------------------------------
@@ -267,6 +267,26 @@ fn levels() -> Vec<Isa> {
 
 /// The profiles of every fit: YuNet stretches (640, RGB), SCRFD and YOLO-face letterbox centred
 /// (640, pads 0 and 114), YOLOX letterboxes top-left (416, pad 114, a BGR tensor).
+/// **Whether a tensor of bytes is the float tensor `reference` before its normalisation** (ADR-0045 amendment of
+/// 2026-11-30, the byte input): three planes of a quarter the bytes, and every byte's normalised value in its plane's
+/// channel, `((b / divisor) − mean[c]) / std[c]` in binary32, the reference's element to the bit. The graph loaded with
+/// a byte input computes exactly that from the byte, so the two inputs are one to the model.
+fn bytes_normalise_to(profile: &Profile, bytes: &[u8], reference: &[u8]) -> bool {
+    let plane = bytes.len() / 3;
+    let spec = &profile.normalise;
+    bytes.len() * 4 == reference.len()
+        && plane > 0
+        && bytes
+            .iter()
+            .zip(reference.as_chunks::<4>().0)
+            .enumerate()
+            .all(|(at, (byte, want))| {
+                let c = at / plane;
+                (((f32::from(*byte) / spec.divisor) - spec.mean[c]) / spec.std[c]).to_le_bytes()
+                    == *want
+            })
+}
+
 fn profiles() -> [(&'static str, Profile); 4] {
     [
         ("yunet", YUNET),
@@ -357,6 +377,14 @@ fn fused_all_ways(
             match (&fused, &reference) {
                 (Ok(prepared), Ok((tensor, upright))) => {
                     assert!(prepared.tensor == *tensor, "{what}: the tensor differs");
+                    let bytes = ImageInput::decode_leased(bytes, &header, profile, isa, &mut lease)
+                        .expect("decoded")
+                        .prepare_leased(profile, InputElement::Byte, isa, &mut lease)
+                        .expect("prepared");
+                    assert!(
+                        bytes_normalise_to(profile, &bytes.tensor, tensor),
+                        "{what}: the tensor of bytes differs"
+                    );
                     assert_eq!(prepared.geometry.frame(), *upright, "{what}: the frame");
                     let (w, h) = *upright;
                     assert_eq!(
@@ -426,11 +454,24 @@ fn the_engine_gives_the_reference_tensor_on_every_participant_count_and_level() 
                 assert_eq!(lease.participants(), count);
                 for isa in levels() {
                     let prepared = profile
-                        .prepare_leased(&frame, isa, &mut lease)
+                        .prepare_leased(&frame, InputElement::F32, isa, &mut lease)
                         .expect("prepared");
                     assert!(
                         prepared.tensor == reference,
                         "{name} {format:?} {w}x{h}: {count} participants at {}",
+                        isa.level().name()
+                    );
+                    let bytes = profile
+                        .prepare_leased(&frame, InputElement::Byte, isa, &mut lease)
+                        .expect("prepared");
+                    assert_eq!(bytes.element, InputElement::Byte);
+                    assert_eq!(
+                        (bytes.dims, bytes.geometry),
+                        (prepared.dims, prepared.geometry)
+                    );
+                    assert!(
+                        bytes_normalise_to(&profile, &bytes.tensor, &reference),
+                        "{name} {format:?} {w}x{h}: bytes, {count} participants at {}",
                         isa.level().name()
                     );
                 }
@@ -765,7 +806,7 @@ fn the_fused_decode_stays_within_its_demands() {
                 });
                 let image = image.expect("decoded");
                 let (prepared, finish_peak) =
-                    counted(|| image.prepare_leased(&profile, isa, &mut lease));
+                    counted(|| image.prepare_leased(&profile, InputElement::F32, isa, &mut lease));
                 let prepared = prepared.expect("prepared");
                 let (w, h) = header.upright();
                 let whole =
@@ -875,8 +916,18 @@ fn the_image_input_gives_the_reference_tensor() {
             );
             let input = ImageInput::decode(&bytes, &header, &profile).expect("decoded");
             assert_eq!(input.upright(), (image.width, image.height), "{name}");
-            let prepared = input.prepare(&profile).expect("prepared");
+            let prepared = input
+                .prepare(&profile, InputElement::F32)
+                .expect("prepared");
             assert!(prepared.tensor == reference, "{name} {profile_name}");
+            let as_bytes = ImageInput::decode(&bytes, &header, &profile)
+                .expect("decoded")
+                .prepare(&profile, InputElement::Byte)
+                .expect("prepared");
+            assert!(
+                bytes_normalise_to(&profile, &as_bytes.tensor, &reference),
+                "{name} {profile_name}: bytes"
+            );
             let one = decode_prepare_at(&bytes, &header, &profile, Isa::detect());
             if header.format() == tenta_tensor_processors::ImageFormat::Jpeg {
                 assert!(

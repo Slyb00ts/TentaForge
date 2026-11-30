@@ -884,8 +884,14 @@ fn the_prepare_demand_is_its_real_peak_on_eight_participants() {
         let demand = YUNET.prepare_demand(FrameFormat::Rgb8, w, h);
         let mut lease = pool.lease(8);
         assert_eq!(lease.participants(), 8, "the grant");
-        let (prepared, peak, _) =
-            counted(|| YUNET.prepare_leased(&frame, Isa::detect(), &mut lease));
+        let (prepared, peak, _) = counted(|| {
+            YUNET.prepare_leased(
+                &frame,
+                tenta_tensor_processors::InputElement::F32,
+                Isa::detect(),
+                &mut lease,
+            )
+        });
         let prepared = prepared.expect("prepared");
         assert_eq!(
             prepared.tensor,

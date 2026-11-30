@@ -97,7 +97,7 @@ pub use image::{
 pub use nms::{
     Candidate, CandidateKeypoint, CandidatePayload, MAX_CANDIDATES, Suppressed, iou, nms,
 };
-pub use normalise::{ChannelOrder, NormaliseSpec, normalise};
+pub use normalise::{ChannelOrder, InputElement, NormaliseSpec, normalise};
 pub use ocr::{Crop, REC_CANVAS, REC_HEIGHT, REC_INPUT_BYTES, crop_quad, recognition_input};
 pub use profile::{
     Answer, DecoderKind, GraphPort, PPOCR_DET, PortElement, PortSpec, Prepared, Profile, SCRFD,

@@ -1777,6 +1777,70 @@ fn a_kept_load_failure_never_starves_a_held_graphs_worst_run() {
     assert!(loan.settle().is_ok(), "the original loan settles");
 }
 
+/// **Each listed detector with the byte input is the file its profile pins** (ADR-0045 amendment of 2026-11-30, decision
+/// 8; ignored: the models are read in place under `<test models>/onnx`). A profile lists a detector's file by its SHA-256
+/// and, beside it, the SHA-256 of that file as it is loaded with a byte input (`with_byte_input` with the profile's own
+/// normalisation): the edit is the same bytes for the same file, so the profile the float graph is bound to is the one
+/// the byte graph is bound to. Prints the digest a profile.
+#[test]
+#[ignore = "reads the real inventory models in place (<test models>/onnx)"]
+fn the_listed_detectors_with_a_byte_input_are_the_files_their_profiles_pin() {
+    use tenta_tensor_processors::byte_graph::with_byte_input;
+    let root = PathBuf::from(tenta_test_models::path("onnx"));
+    let mut checked = 0;
+    let mut unpinned = Vec::new();
+    for (name, path) in [
+        ("yunet-v1", "yunet/face_detection_yunet_2023mar.onnx"),
+        ("scrfd-v1", "buffalo_s/det_500m.onnx"),
+        ("ppocr-det-v1", "ppocrv5/ppocrv5_det.onnx"),
+        ("yolo-face-v1", "yolov11n-face/model.onnx"),
+        ("yolo-pose-v1", "yolov8n-pose/model.onnx"),
+        ("yolox-v1", "yolox-tiny/yolox_tiny.onnx"),
+    ] {
+        let profile = tenta_serving::graph::DETECTION_PROFILES
+            .iter()
+            .copied()
+            .find(|profile| profile.name == name)
+            .expect("a listed profile");
+        let Ok(file) = std::fs::read(root.join(path)) else {
+            println!("MISSING {path}");
+            continue;
+        };
+        let source: [u8; 32] = Sha256::digest(&file).into();
+        assert!(
+            profile.applies_to(&source) && !profile.takes_bytes(&source),
+            "{path} is {name}'s listed file"
+        );
+        let edited = with_byte_input(&file, &profile.normalise).expect("the byte input");
+        let digest: [u8; 32] = Sha256::digest(&edited).into();
+        println!("{name} {}", hex(&digest));
+        if !(profile.takes_bytes(&digest) && profile.applies_to(&digest)) {
+            unpinned.push(format!("{name} {}", hex(&digest)));
+            continue;
+        }
+        // no other profile takes it
+        assert_eq!(
+            tenta_serving::graph::DETECTION_PROFILES
+                .iter()
+                .filter(|other| other.applies_to(&digest))
+                .count(),
+            1,
+            "{name}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "no listed detector is under {}",
+        root.display()
+    );
+    assert_eq!(
+        unpinned,
+        Vec::<String>::new(),
+        "the files with the byte input"
+    );
+}
+
 /// **Real inventory models construct within their reservation** (S4d construction review,
 /// finding 1a; ignored: the models are read in place under `TENTA_ONNX_MODELS`, default
 /// `<test models>/onnx`, each at its SHA-256 in `tests/fixtures/real-onnx-models.txt`). Through a

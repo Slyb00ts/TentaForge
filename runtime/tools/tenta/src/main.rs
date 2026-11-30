@@ -19793,7 +19793,8 @@ fn load_graph_at<'d, 'l>(
             ),
         )
     })?;
-    let (bytes, picked) = tenta_serving::graph::graph_file(bytes).map_err(serve::refusal_as_io)?;
+    let (bytes, picked) =
+        tenta_serving::graph::graph_file(bytes, realization).map_err(serve::refusal_as_io)?;
     // **The seats and the call width of this graph's family** (G1), or what the operator wrote.
     let (seats, width) = match seat_written {
         Some(written) => (written, written),

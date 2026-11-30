@@ -76,6 +76,10 @@ pub const GRAPH_DTYPE_F32: u32 = 66;
 /// `int64`'s tensor dtype code: the registry `RowMajor` code of `int64`.
 pub const GRAPH_DTYPE_I64: u32 = 98;
 
+/// The dtype code of the byte (ADR-0045: a bool is the byte 0 or 1; an input port of bytes carries an image's bytes,
+/// the amendment of 2026-11-30).
+pub const GRAPH_DTYPE_BYTE: u32 = 100;
+
 // ---- the two identity hashes (ADR-0045 "Loading") ----------------------------------------------
 
 fn push_hash(buffer: &mut Vec<u8>, hash: &ContentHashRepr) {

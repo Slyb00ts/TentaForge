@@ -620,6 +620,93 @@ fn real_photographs_are_detected_through_the_one_entry_in_both_modes() {
     });
 }
 
+/// **A detector loaded with a byte input answers the float detector's detections through the one entry** (ADR-0045
+/// amendment of 2026-11-30, the byte input), in both hosting modes: YuNet as its file is, and YuNet with its input handed
+/// as bytes (`with_byte_input` with the profile's normalisation, the file a backend's serving row loads). The edited file
+/// is bound to the same profile by its pinned digest; the served graph says its input stage writes bytes; the entry
+/// prepares the canvas's bytes, frames them as a port of bytes and runs them; every number of every answer is the float
+/// graph's to the bit, for a JPEG, a rotated JPEG and a PNG.
+///
+/// **Mutation.** Prepare the normalised tensor whatever the graph says, or frame the bytes as `f32`: the byte graph's
+/// request is refused at its ports. Take the edited digest out of the profile: the byte graph has no profile.
+#[test]
+fn a_detector_with_a_byte_input_answers_the_float_detectors_numbers() {
+    use tenta_tensor_processors::InputElement;
+    let float = yunet();
+    let bytes = tenta_tensor_processors::byte_graph::with_byte_input(&float, &YUNET.normalise)
+        .expect("the byte input");
+    let catalog = GraphCatalog(vec![
+        ("yunet".to_owned(), catalog_pins(&float)),
+        ("yunet-bytes".to_owned(), catalog_pins(&bytes)),
+    ]);
+    both_modes(|hosted, mode| {
+        let loan = hosted.source();
+        let account = Arc::new(GraphCharges::new(AMPLE));
+        let mut plain = served(hosted, &loan, &account, &float, "yunet");
+        let mut edited = served(hosted, &loan, &account, &bytes, "yunet-bytes");
+        assert_eq!(
+            edited.profile().map(|p| p.name),
+            Some("yunet-v1"),
+            "{mode}: the edited file is the profile's"
+        );
+        assert_eq!(
+            (plain.input_element(), edited.input_element()),
+            (InputElement::F32, InputElement::Byte),
+            "{mode}"
+        );
+        assert_eq!(edited.graph().inputs()[0].dtype, 100, "{mode}");
+        assert_eq!(
+            edited.graph().inputs()[0].max,
+            plain.graph().inputs()[0].max,
+            "{mode}: the port keeps its shape"
+        );
+        let mut front = Front::new();
+        for (name, faces) in [
+            ("tolstoy.jpg", 1),
+            ("tolstoy-orientation6.jpg", 1),
+            ("tolstoy.png", 1),
+            ("antietam.jpg", 3),
+        ] {
+            let file = image(name);
+            let mut numbers = Vec::new();
+            for model in ["yunet", "yunet-bytes"] {
+                let body = form(&[("model", None, model.as_bytes()), ("file", None, &file)]);
+                let talker = client(
+                    front.address(),
+                    detect_head(SECRET, &form_media(), body.len()),
+                    body,
+                );
+                let mut routes =
+                    GraphRoutes::over(Arc::clone(&account), vec![&mut plain, &mut edited]);
+                let (outcome, _) = front.accept(&catalog, &mut routes);
+                drop(routes);
+                let outcome = outcome
+                    .unwrap_or_else(|r| panic!("{mode} {name} {model}: {r:?}"))
+                    .expect("an outcome");
+                let reply = talker.join().expect("the client");
+                assert_eq!(reply.status, 200, "{mode} {name} {model}: {}", reply.text());
+                drop(outcome);
+                numbers.push(
+                    detection_numbers(reply.text())
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            assert!(!numbers[0].is_empty(), "{mode} {name}: {faces} faces");
+            assert_eq!(
+                numbers[0], numbers[1],
+                "{mode} {name}: the byte graph's numbers are the float graph's"
+            );
+            assert_eq!(account.transient(), 0, "{mode} {name}");
+        }
+        release(edited, &loan);
+        release(plain, &loan);
+        assert_eq!((account.charged(), account.transient()), (0, 0), "{mode}");
+        assert!(loan.settle().is_ok(), "the original loan settles");
+    });
+}
+
 // ---- hostile uploads -----------------------------------------------------------------------------
 
 /// The JPEG fixture with its frame header's width and height replaced.

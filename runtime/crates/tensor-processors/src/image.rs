@@ -812,11 +812,12 @@ impl ImageInput {
     pub fn prepare_leased(
         self,
         profile: &crate::profile::Profile,
+        element: crate::normalise::InputElement,
         isa: tenta_cpu_simd::Isa,
         lease: &mut tenta_cpu_simd::Lease<'_>,
     ) -> Result<crate::profile::Prepared, crate::refusal::TensorProcessorRefusal> {
         match self.input {
-            Input::Jpeg(image) => image.finish(Some(lease)),
+            Input::Jpeg(image) => image.finish(element, Some(lease)),
             Input::Frame(image) => {
                 let frame = crate::frame::Frame::new(
                     crate::frame::FrameFormat::Rgb8,
@@ -824,13 +825,14 @@ impl ImageInput {
                     image.height,
                     &image.rgb,
                 )?;
-                profile.prepare_leased(&frame, isa, lease)
+                profile.prepare_leased(&frame, element, isa, lease)
             }
         }
     }
 
-    /// **The profile's input tensor**, on the process-wide CPU pool (a lease of the participants
-    /// the canvas asks for, granted fewer under load). The caller has reserved
+    /// **The profile's input tensor**, its elements as `element` (the normalised value, or the
+    /// canvas byte for a graph loaded with a byte input), on the process-wide CPU pool (a lease of
+    /// the participants the canvas asks for, granted fewer under load). The caller has reserved
     /// [`ImageHeader::input_prepare_demand`] beside the decoded input.
     ///
     /// # Errors
@@ -838,12 +840,13 @@ impl ImageInput {
     pub fn prepare(
         self,
         profile: &crate::profile::Profile,
+        element: crate::normalise::InputElement,
     ) -> Result<crate::profile::Prepared, crate::refusal::TensorProcessorRefusal> {
         let pool = tenta_cpu_simd::WorkerPool::global();
         match self.input {
             Input::Jpeg(image) => {
                 let mut lease = pool.lease(1);
-                crate::jpeg::finish_pooled(image, profile, &mut lease)
+                crate::jpeg::finish_pooled(image, profile, element, &mut lease)
             }
             Input::Frame(image) => {
                 let frame = crate::frame::Frame::new(
@@ -852,7 +855,7 @@ impl ImageInput {
                     image.height,
                     &image.rgb,
                 )?;
-                profile.prepare_pooled(&frame, pool)
+                profile.prepare_pooled(&frame, element, pool)
             }
         }
     }

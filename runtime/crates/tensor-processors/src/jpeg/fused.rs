@@ -41,7 +41,7 @@ use super::{Decoder, JpegError, wanted_participants};
 use crate::fit::{Geometry, geometry};
 use crate::frame::FrameFormat;
 use crate::image::{ImageHeader, ImageRefusal, InputRefusal, Orientation};
-use crate::normalise::{ChannelOrder, NormaliseSpec, NormaliseTables};
+use crate::normalise::{ChannelOrder, InputElement, NormaliseSpec, NormaliseTables};
 use crate::prepare::{
     BandScratch, CanvasPlacement, Content, RowTaps, band_scratch_bytes, produce_rows,
     row_taps_bytes, write_tensor,
@@ -583,6 +583,7 @@ impl FusedImage {
     /// the plan reads (a defect, never a file's).
     pub(crate) fn finish(
         self,
+        element: InputElement,
         mut lease: Option<&mut Lease<'_>>,
     ) -> Result<Prepared, TensorProcessorRefusal> {
         let FusedImage {
@@ -595,7 +596,7 @@ impl FusedImage {
         let shape = plan.shape;
         let placement = shape.placement;
         let refused = TensorProcessorRefusal::FrameExtent;
-        let tables = NormaliseTables::new(&normalise, ChannelOrder::Rgb);
+        let tables = NormaliseTables::new(&normalise, ChannelOrder::Rgb, element);
         let participants = lease
             .as_ref()
             .map_or(1, |l| l.participants())
@@ -607,6 +608,7 @@ impl FusedImage {
         let side = placement.side as u64;
         let finished = |tensor| Prepared {
             tensor,
+            element,
             dims: [1, 3, side, side],
             geometry,
         };
@@ -711,7 +713,7 @@ pub fn decode_prepare_at(
     isa: Isa,
 ) -> Result<Prepared, InputRefusal> {
     FusedImage::decode(data, header, profile, isa, None)?
-        .finish(None)
+        .finish(InputElement::F32, None)
         .map_err(InputRefusal::Processor)
 }
 
@@ -734,7 +736,7 @@ pub fn decode_prepare_leased(
         isa,
         Some(Participants::Leased(lease)),
     )?
-    .finish(Some(lease))
+    .finish(InputElement::F32, Some(lease))
     .map_err(InputRefusal::Processor)
 }
 
@@ -753,7 +755,7 @@ pub fn decode_prepare_pooled(
 ) -> Result<Prepared, InputRefusal> {
     let mut lease = pool.lease(1);
     let image = decode_pooled(data, header, profile, isa, &mut lease)?;
-    finish_pooled(image, profile, &mut lease).map_err(InputRefusal::Processor)
+    finish_pooled(image, profile, InputElement::F32, &mut lease).map_err(InputRefusal::Processor)
 }
 
 /// The fused decode's first half on a lease in flight (`lease(1)`), widened only for the decode's
@@ -775,12 +777,13 @@ pub(crate) fn decode_pooled(
 pub(crate) fn finish_pooled(
     image: FusedImage,
     profile: &Profile,
+    element: InputElement,
     lease: &mut Lease<'_>,
 ) -> Result<Prepared, TensorProcessorRefusal> {
     lease.widen(crate::prepare::wanted_participants(
         profile.fit.side as usize,
     ));
-    let prepared = image.finish(Some(lease));
+    let prepared = image.finish(element, Some(lease));
     lease.return_helpers();
     prepared
 }

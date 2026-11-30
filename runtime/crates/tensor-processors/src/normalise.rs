@@ -20,6 +20,29 @@ pub enum ChannelOrder {
     Bgr,
 }
 
+/// **What the input stage writes for a canvas byte** (ADR-0045 amendment of 2026-11-30, the byte input): the normalised
+/// binary32 value, or the byte itself for a graph whose first nodes normalise it
+/// ([`crate::byte_graph::with_byte_input`]). Either way the tensor is three planes in the profile's channel order, the
+/// padding included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputElement {
+    /// `((byte / divisor) − mean[c]) / std[c]`, four bytes little-endian.
+    F32,
+    /// The canvas byte.
+    Byte,
+}
+
+impl InputElement {
+    /// The bytes of one element of the tensor.
+    #[must_use]
+    pub const fn width(self) -> usize {
+        match self {
+            InputElement::F32 => 4,
+            InputElement::Byte => 1,
+        }
+    }
+}
+
 /// A profile's normalisation: three binary32 constants per channel and the channel order its
 /// graph wants.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,11 +65,17 @@ pub struct NormaliseSpec {
 pub(crate) struct NormaliseTables {
     pub(crate) values: [[f32; 256]; 3],
     pub(crate) channels: [usize; 3],
+    /// What a plane holds for a byte: its value of `values`, or the byte.
+    pub(crate) element: InputElement,
 }
 
 impl NormaliseTables {
     /// The tables of `spec` for a canvas laid out in `canvas_order`.
-    pub(crate) fn new(spec: &NormaliseSpec, canvas_order: ChannelOrder) -> NormaliseTables {
+    pub(crate) fn new(
+        spec: &NormaliseSpec,
+        canvas_order: ChannelOrder,
+        element: InputElement,
+    ) -> NormaliseTables {
         let flip = canvas_order != spec.order;
         let mut values = [[0_f32; 256]; 3];
         for (c, table) in values.iter_mut().enumerate() {
@@ -60,7 +89,21 @@ impl NormaliseTables {
         }
         // Output channel `c` reads canvas channel `c`, or `2 − c` when the orders differ.
         let channels = if flip { [2, 1, 0] } else { [0, 1, 2] };
-        NormaliseTables { values, channels }
+        NormaliseTables {
+            values,
+            channels,
+            element,
+        }
+    }
+
+    /// What a plane of output channel `c` holds for canvas byte `byte`: the element's bytes first
+    /// ([`InputElement::width`] of them).
+    #[inline]
+    pub(crate) fn element_bytes(&self, c: usize, byte: u8) -> [u8; 4] {
+        match self.element {
+            InputElement::F32 => self.bytes(c, byte),
+            InputElement::Byte => [byte, 0, 0, 0],
+        }
     }
 
     /// The little-endian bytes of output channel `c`'s value of canvas byte `byte`.
@@ -81,6 +124,24 @@ pub(crate) struct NormaliseRow<'a> {
     pub(crate) pixels: &'a [u8],
     pub(crate) tables: &'a NormaliseTables,
     pub(crate) planes: [&'a mut [u8]; 3],
+}
+
+/// **A run of packed pixels as three planes of bytes** (each `n` bytes): output channel `c` is the canvas channel the
+/// tables name for it. No arithmetic: one definition at every level.
+#[inline]
+pub(crate) fn planar_bytes(pixels: &[u8], tables: &NormaliseTables, planes: [&mut [u8]; 3]) {
+    let flipped = tables.channels != [0, 1, 2];
+    let [first, second, third] = planes;
+    let pixels = pixels.as_chunks::<3>().0;
+    for (((pixel, a), b), c) in pixels
+        .iter()
+        .zip(first.iter_mut())
+        .zip(second.iter_mut())
+        .zip(third.iter_mut())
+    {
+        let [x, y, z] = *pixel;
+        (*a, *b, *c) = if flipped { (z, y, x) } else { (x, y, z) };
+    }
 }
 
 /// The scalar definition from pixel `from` on.
@@ -220,7 +281,7 @@ pub fn normalise(
         .and_then(|n| n.checked_mul(4))
         .ok_or(TensorProcessorRefusal::FrameExtent)?;
     let mut tensor = vec![0_u8; tensor_length];
-    let tables = NormaliseTables::new(spec, canvas_order);
+    let tables = NormaliseTables::new(spec, canvas_order, InputElement::F32);
     let isa = Isa::configured();
     // Blocks of pixels, each written plane by plane (TF-P02-080 CPU image path, slice A): the
     // block's canvas bytes stay in L1 across the three planes.
@@ -271,7 +332,7 @@ mod tests {
                 })
                 .collect();
             for order in [ChannelOrder::Rgb, ChannelOrder::Bgr] {
-                let tables = NormaliseTables::new(&spec, order);
+                let tables = NormaliseTables::new(&spec, order, InputElement::F32);
                 let mut expected = vec![vec![0x77_u8; 4 * n + 3]; 3];
                 for (i, pixel) in pixels.as_chunks::<3>().0.iter().enumerate() {
                     for (c, plane) in expected.iter_mut().enumerate() {

@@ -1224,6 +1224,12 @@ pub trait GraphModel {
         None
     }
 
+    /// **What the profile's input stage writes for this graph** (ADR-0045 amendment of 2026-11-30, the byte input): the
+    /// normalised tensor, or the canvas's bytes for a graph loaded with a byte input, whose port 0 is a port of bytes.
+    fn input_element(&self) -> tenta_tensor_processors::InputElement {
+        tenta_tensor_processors::InputElement::F32
+    }
+
     /// **Whether this graph is served as the CTC recognizer whose graph ends in the device pick** (`ctc_pick_ids` and `ctc_pick_values`, its
     /// deployment's processor chain `ctc-pick-argmax/1`), the one model `/v1/vision/ocr` and `run --ocr` decode the recognition of. A
     /// recognition model that is not it is refused by the route before any request runs.

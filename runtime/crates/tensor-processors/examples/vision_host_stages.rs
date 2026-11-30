@@ -185,7 +185,7 @@ fn prepare(
     let input = ImageInput::decode(file, &header, profile).map_err(|e| format!("decode: {e:?}"))?;
     let (width, height) = input.upright();
     let prepared = input
-        .prepare(profile)
+        .prepare(profile, tenta_tensor_processors::InputElement::F32)
         .map_err(|e| format!("prepare: {e:?}"))?;
     let image = if crops && profile.name == "ppocr-det-v1" {
         let decoded = decode_rgb(file, &header).map_err(|e| format!("decode: {e:?}"))?;
