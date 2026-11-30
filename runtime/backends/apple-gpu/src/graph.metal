@@ -547,7 +547,9 @@ kernel void g_conv_tap(GRAPH_ARGS) {
 // of the tap weights, buffer 6; a 1x1 kernel's filter is that already and is read at word 4/5), so eight
 // channels of one tap are eight neighbours in it, and
 // eight channels of the input at eight neighbouring columns of one row are a strided tile of x. c is a
-// multiple of 8; m and wo are any extents the host's rule admits (`conv_on_the_matrix_units`).
+// multiple of 8; m and wo are any extents the host's rule admits (`conv_on_the_matrix_units`). A c
+// that is no multiple of 8 stays on the tiles: its last tile would be padded with zeros, and a padded
+// zero times an infinite weight is a NaN the definition never forms.
 //
 // A SIMD group answers one cell: 16 output channels by 16 columns of one output row, as two by two tiles
 // of eight. A tile that would pass the last channel or the last column starts eight before it instead,

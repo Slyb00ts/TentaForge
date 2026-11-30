@@ -453,6 +453,147 @@ fn a_kept_dispatch_list_answers_a_fresh_loads_bytes() {
     });
 }
 
+/// **Every request of a call answers the bytes it answers alone.** A load of four seats runs a
+/// call's requests at once, request `i` in seat `i`'s arena (`run_graph`'s overlap rule): YuNet,
+/// YOLOX-tiny and the PP-OCR detector (its batch, height and width are symbols, bound at the
+/// load) each answer four different inputs alone, then in calls of two, three and four, and every
+/// answer of a call is its request's own, bit for bit. Each such call is counted as overlapped.
+#[test]
+#[ignore = "runs YuNet, YOLOX-tiny and the PP-OCR detector on the Metal device through the plugin words"]
+fn every_request_of_a_call_answers_the_bytes_it_answers_alone() {
+    const SEATS: u32 = 4;
+    let tensor = |seed: u64, dims: [u64; 4]| HostTensor {
+        dtype: tenta_reference::onnx::DTYPE_F32,
+        bytes: pixels(seed, dims.iter().product::<u64>() as usize),
+        dims: dims.to_vec(),
+    };
+    let entries = unpack(&s3("graphs/yunet-weights.pack"));
+    let [(_, _, yunet_weights)] = entries.as_slice() else {
+        panic!("one YuNet weights entry");
+    };
+    let yunet_head = s3("heads/yunet.bin");
+    let yunet_refs: Vec<&[u8]> = yunet_weights.iter().map(Vec::as_slice).collect();
+    let file = |relative: &str| std::fs::read(tenta_test_models::cached(relative)).ok();
+    let yolox = file("yolox/yolox_tiny.onnx");
+    let detector = file("ppocr-v5-detection/ppocrv5_det.onnx");
+    if yolox.is_none() || detector.is_none() {
+        eprintln!("SKIPPED in part: YOLOX-tiny or the PP-OCR detector is not cached");
+    }
+    with_session(|session, source, _charges| {
+        // The answers of a call, a request each, as bytes a port.
+        macro_rules! call_of {
+            ($name:expr, $graph:expr, $call:expr) => {
+                session
+                    .run_many_on(source, $graph, 0, $call)
+                    .unwrap_or_else(|r| panic!("{}: {r:?}", $name))
+                    .into_iter()
+                    .map(|run| {
+                        run.outputs
+                            .into_iter()
+                            .map(|o| o.bytes)
+                            .collect::<Vec<Vec<u8>>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+        }
+        macro_rules! check {
+            ($name:expr, $graph:expr, $dims:expr) => {{
+                let name: &str = $name;
+                let inputs: Vec<HostTensor> = (0..u64::from(SEATS))
+                    .map(|k| tensor(7000 + 13 * k, $dims))
+                    .collect();
+                let alone: Vec<Vec<Vec<u8>>> = inputs
+                    .iter()
+                    .map(|input| call_of!(name, $graph, &[(&[input.view(0)], None)]).remove(0))
+                    .collect();
+                for a in 0..alone.len() {
+                    for b in a + 1..alone.len() {
+                        assert!(
+                            alone[a] != alone[b],
+                            "{name}: inputs {a} and {b} answer differently"
+                        );
+                    }
+                }
+                for width in 2..=SEATS as usize {
+                    let before = crate::executor::graph_words::overlapped_calls();
+                    let views: Vec<_> = inputs[..width]
+                        .iter()
+                        .map(|input| [input.view(0)])
+                        .collect();
+                    let call: Vec<_> = views.iter().map(|view| (view.as_slice(), None)).collect();
+                    let together = call_of!(name, $graph, &call);
+                    assert_eq!(
+                        crate::executor::graph_words::overlapped_calls(),
+                        before + 1,
+                        "{name}: a call of {width} equal requests runs at once on the seats"
+                    );
+                    for (k, answer) in together.iter().enumerate() {
+                        assert!(
+                            *answer == alone[k],
+                            "{name}: request {k} of a call of {width} differs from the request alone"
+                        );
+                    }
+                }
+                // The inputs in the other order: every seat's arena and kept buffers last held
+                // another request's bytes, and none of them shows.
+                let views: Vec<_> = inputs.iter().rev().map(|input| [input.view(0)]).collect();
+                let call: Vec<_> = views.iter().map(|view| (view.as_slice(), None)).collect();
+                let reversed = call_of!(name, $graph, &call);
+                for (k, answer) in reversed.iter().enumerate() {
+                    assert!(
+                        *answer == alone[alone.len() - 1 - k],
+                        "{name}: request {k} of the reversed call differs from the request alone"
+                    );
+                }
+                // And a request alone after the wide calls answers what it answered before them.
+                for k in [3, 0] {
+                    let after = call_of!(name, $graph, &[(&[inputs[k].view(0)], None)]).remove(0);
+                    assert!(
+                        after == alone[k],
+                        "{name}: request {k} alone after the calls differs"
+                    );
+                }
+                alone
+            }};
+        }
+        let graph = session
+            .load_head(source, &yunet_head, &yunet_refs, SEATS, SEATS)
+            .unwrap_or_else(|f| panic!("{:?}", f.cause));
+        check!("yunet", &graph, [1, 3, 640, 640]);
+        session
+            .release(source, graph)
+            .map_err(|(_, r)| r)
+            .expect("released");
+        if let Some(bytes) = &yolox {
+            let graph = session
+                .load_onnx(source, bytes, Vec::new(), SEATS, SEATS)
+                .unwrap_or_else(|f| panic!("{:?}", f.cause));
+            check!("yolox-tiny", &graph, [1, 3, 416, 416]);
+            session
+                .release(source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+        }
+        if let Some(bytes) = &detector {
+            let bindings = [
+                ("DynamicDimension.0", 1_u64),
+                ("DynamicDimension.1", 960),
+                ("DynamicDimension.2", 960),
+            ]
+            .map(|(name, extent)| (name.to_owned(), extent))
+            .to_vec();
+            let graph = session
+                .load_onnx(source, bytes, bindings, SEATS, SEATS)
+                .unwrap_or_else(|f| panic!("{:?}", f.cause));
+            check!("the detector at 960", &graph, [1, 3, 960, 960]);
+            session
+                .release(source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+        }
+    });
+}
+
 fn splitmix(seed: u64, count: usize) -> Vec<u64> {
     let mut state = seed;
     (0..count)

@@ -207,11 +207,11 @@ pub(crate) struct GraphJob<'a> {
     pub(crate) weight_offsets: &'a [u64],
 }
 
-/// The memory a run works in: what its load keeps between runs, the seat's arena and the load's
-/// weights span.
-pub(crate) struct RunMemory<'a> {
+/// The memory a run works in: what its load keeps between runs, an arena for each request of the
+/// call (request `i` on `arenas[i]`, a seat's each) and the load's weights span.
+pub(crate) struct RunMemory<'a, 'b> {
     pub(crate) kept: &'a mut KeptRun,
-    pub(crate) arena: &'a mut MetalBuffer,
+    pub(crate) arenas: &'a mut [&'b mut MetalBuffer],
     pub(crate) weights: &'a mut MetalBuffer,
 }
 
@@ -233,8 +233,9 @@ struct KeptList {
 #[derive(Default)]
 pub(crate) struct KeptRun {
     lists: Vec<std::sync::Arc<KeptList>>,
-    input: Option<MetalBuffer>,
-    output: Option<MetalBuffer>,
+    /// The inputs' and the outputs' buffers, one of each for every request of a call.
+    inputs: Vec<Option<MetalBuffer>>,
+    outputs: Vec<Option<MetalBuffer>>,
     geometry: Option<MetalBuffer>,
     stand_ins: Vec<MetalBuffer>,
     /// The load's filters with the taps outermost ([`tap_weights`]), one after another, for the
@@ -336,28 +337,38 @@ impl KeptRun {
         );
     }
 
-    /// The kept buffer when it holds `bytes`, a new one otherwise.
-    fn buffer(
-        kept: &mut Option<MetalBuffer>,
+    /// **Holds a buffer of `bytes` in `kept`** and answers it: the kept one where it fits, a new
+    /// one otherwise (the one it replaces is wiped first). The buffer stays in its place, so a
+    /// refusal later in the run's preparation loses none.
+    fn hold<'k>(
+        kept: &'k mut Option<MetalBuffer>,
         device: &MetalDevice,
         bytes: usize,
-    ) -> Result<MetalBuffer, MetalError> {
+    ) -> Result<&'k mut MetalBuffer, MetalError> {
         // A kept buffer serves a request it holds and is not more than twice: one large request
         // does not pin its buffers on the load for good.
         let need = bytes.max(16);
-        match kept.take() {
-            Some(buffer) if (need..=need.saturating_mul(2)).contains(&buffer.as_bytes().len()) => {
-                Ok(buffer)
+        let fits = kept.as_ref().is_some_and(|buffer| {
+            (need..=need.saturating_mul(2)).contains(&buffer.as_bytes().len())
+        });
+        if !fits {
+            if let Some(mut old) = kept.take() {
+                old.as_bytes_mut().fill(0);
             }
-            _ => device.allocate(need),
+            *kept = Some(device.allocate(need)?);
         }
+        kept.as_mut()
+            .ok_or_else(|| invalid("a kept buffer that was just placed"))
     }
 
     /// Writes zeros over what the kept buffers hold of the last request (its inputs, its outputs
     /// and its geometry), before they are given back.
     pub(crate) fn wipe(&mut self) {
-        for buffer in [&mut self.input, &mut self.output, &mut self.geometry]
-            .into_iter()
+        for buffer in self
+            .inputs
+            .iter_mut()
+            .chain(self.outputs.iter_mut())
+            .chain(std::iter::once(&mut self.geometry))
             .flatten()
         {
             buffer.as_bytes_mut().fill(0);
@@ -565,65 +576,104 @@ impl GraphEngine {
         })
     }
 
-    /// **Runs the program once**: `inputs` are the request's input tensors' bytes in port order,
-    /// `outputs` the buffers the output ports are written to (each at least its port's size).
-    /// Answers the device time.
+    /// **Runs the program for every request of a call at once**: `inputs[i]` are request `i`'s
+    /// input tensors' bytes in port order, `outputs[i]` the buffers its output ports are written
+    /// to (each at least its port's size), `memory.arenas[i]` the arena it computes in. The
+    /// requests bind the same symbols (`job.symbols`) and bring inputs of the same lengths, so one
+    /// dispatch list serves them all: each step is encoded once a request, over that request's own
+    /// arena, inputs and outputs, and the requests' dispatches of one step run side by side (they
+    /// share nothing they write). A request's bytes are the ones it answers alone: every kernel
+    /// reads its own request's buffers and the load's, never a neighbour's. Answers the device time.
     ///
     /// # Errors
-    /// A shape or a value the dispatch cannot name, or a device refusal.
+    /// A shape or a value the dispatch cannot name, requests that differ in their inputs' lengths,
+    /// or a device refusal.
     pub(crate) fn run(
         &self,
         device: &MetalDevice,
         job: &GraphJob<'_>,
-        memory: RunMemory<'_>,
-        inputs: &[&[u8]],
-        outputs: &mut [&mut [u8]],
+        memory: RunMemory<'_, '_>,
+        inputs: &[&[&[u8]]],
+        outputs: &mut [&mut [&mut [u8]]],
     ) -> Result<f64, MetalError> {
         let started = std::time::Instant::now();
         let RunMemory {
             kept,
-            arena,
+            arenas,
             weights,
         } = memory;
         let program = job.program;
-        if outputs.len() != program.outputs.len() {
+        let requests = arenas.len();
+        if requests == 0 || inputs.len() != requests || outputs.len() != requests {
+            return Err(invalid("an arena, inputs and outputs for every request"));
+        }
+        if outputs
+            .iter()
+            .any(|ports| ports.len() != program.outputs.len())
+        {
             return Err(invalid("an output buffer for every output port, no more"));
         }
         let profile = crate::diagnostics::get().graph_profile;
-        // The request's inputs and the output buffers, packed at 16-byte offsets.
-        let mut input_offsets = Vec::with_capacity(inputs.len());
+        if profile && requests > 1 {
+            return Err(invalid("a profiled run takes one request"));
+        }
+        // A request's inputs and its output buffers, packed at 16-byte offsets: the same offsets
+        // for every request.
+        let input_lengths: Vec<usize> = inputs[0].iter().map(|bytes| bytes.len()).collect();
+        if inputs.iter().any(|request| {
+            request.len() != input_lengths.len()
+                || request
+                    .iter()
+                    .zip(&input_lengths)
+                    .any(|(bytes, length)| bytes.len() != *length)
+        }) {
+            return Err(invalid("requests of one call with inputs of other lengths"));
+        }
+        let mut input_offsets = Vec::with_capacity(input_lengths.len());
         let mut total = 0_usize;
-        for bytes in inputs {
+        for length in &input_lengths {
             input_offsets.push(total);
-            total += bytes.len().next_multiple_of(16);
+            total += length.next_multiple_of(16);
         }
-        let mut input_buffer = KeptRun::buffer(&mut kept.input, device, total)?;
-        for (bytes, at) in inputs.iter().zip(&input_offsets) {
-            input_buffer.as_bytes_mut()[*at..*at + bytes.len()].copy_from_slice(bytes);
+        if kept.inputs.len() < requests {
+            kept.inputs.resize_with(requests, || None);
+            kept.outputs.resize_with(requests, || None);
         }
-        let mut output_offsets = Vec::with_capacity(outputs.len());
-        let mut total = 0_usize;
-        for (port, bytes) in outputs.iter().enumerate() {
-            output_offsets.push(total);
-            let value = *program
-                .outputs
-                .get(port)
-                .ok_or_else(|| invalid("an output port the program lacks"))?;
-            let need = program
-                .bytes_with(value, job.symbols)
-                .ok_or_else(|| invalid("an output size that cannot be evaluated"))?;
-            if (bytes.len() as u64) < need {
-                return Err(invalid("an output buffer shorter than its port"));
+        // The buffers stay in `kept` until nothing of the preparation can refuse any more.
+        for (request, held) in inputs.iter().zip(kept.inputs.iter_mut()) {
+            let buffer = KeptRun::hold(held, device, total)?;
+            for (bytes, at) in request.iter().zip(&input_offsets) {
+                buffer.as_bytes_mut()[*at..*at + bytes.len()].copy_from_slice(bytes);
             }
-            total += usize::try_from(need)
-                .map_err(|_| invalid("an output size"))?
-                .next_multiple_of(16);
         }
-        let output_buffer = KeptRun::buffer(&mut kept.output, device, total)?;
+        let mut output_offsets = Vec::with_capacity(program.outputs.len());
+        let mut output_needs = Vec::with_capacity(program.outputs.len());
+        let mut total = 0_usize;
+        for value in &program.outputs {
+            output_offsets.push(total);
+            let need = usize::try_from(
+                program
+                    .bytes_with(*value, job.symbols)
+                    .ok_or_else(|| invalid("an output size that cannot be evaluated"))?,
+            )
+            .map_err(|_| invalid("an output size"))?;
+            output_needs.push(need);
+            total += need.next_multiple_of(16);
+        }
+        if outputs.iter().any(|ports| {
+            ports
+                .iter()
+                .zip(&output_needs)
+                .any(|(bytes, need)| bytes.len() < *need)
+        }) {
+            return Err(invalid("an output buffer shorter than its port"));
+        }
+        for held in kept.outputs.iter_mut().take(requests) {
+            KeptRun::hold(held, device, total)?;
+        }
         // The dispatch list is a function of the load and of what the key names (the request's
         // symbols and its inputs' lengths): a request like one before it takes the list that one
         // made. A profiled run makes its own, for the kernels' names.
-        let input_lengths: Vec<usize> = inputs.iter().map(|bytes| bytes.len()).collect();
         let known = if profile {
             None
         } else {
@@ -738,20 +788,23 @@ impl GraphEngine {
             }
             (steps, labels, geometry)
         };
-        let mut geometry_buffer = KeptRun::buffer(&mut kept.geometry, device, geometry.len() * 4)?;
+        let geometry_buffer = KeptRun::hold(&mut kept.geometry, device, geometry.len() * 4)?;
         for (word, chunk) in geometry
             .iter()
             .zip(geometry_buffer.as_bytes_mut().as_chunks_mut::<4>().0)
         {
             *chunk = word.to_le_bytes();
         }
-        // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, 5 the tap weights.
-        // Both stand-ins are in hand before the arena or the span leaves its place.
-        let mut stand_in = || match kept.stand_ins.pop() {
-            Some(buffer) => Ok(buffer),
-            None => device.allocate(16),
-        };
-        let (for_arena, for_weights) = (stand_in()?, stand_in()?);
+        // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, 5 the tap weights, of the
+        // first request; then an arena, outputs and inputs for each request after it
+        // (`request_slots`). Every stand-in is in hand before an arena or the span leaves its place.
+        let mut stand_ins = Vec::with_capacity(requests + 1);
+        for _ in 0..=requests {
+            stand_ins.push(match kept.stand_ins.pop() {
+                Some(buffer) => buffer,
+                None => device.allocate(16)?,
+            });
+        }
         let tap_buffer = match kept.taps.take() {
             Some(buffer) => buffer,
             None if kept.tap_homes.is_empty() => device.allocate(16)?,
@@ -765,14 +818,51 @@ impl GraphEngine {
                 return Err(invalid("the tap weights of a kept dispatch list were lost"));
             }
         };
+        let mut stand_ins = stand_ins.into_iter();
+        let mut swap = |place: &mut MetalBuffer| -> Result<MetalBuffer, MetalError> {
+            let stand_in = stand_ins
+                .next()
+                .ok_or_else(|| invalid("a stand-in for every buffer a run takes"))?;
+            Ok(std::mem::replace(place, stand_in))
+        };
+        // From here nothing refuses: every kept buffer was placed above and is taken now.
+        let Some(geometry_buffer) = kept.geometry.take() else {
+            kept.taps = Some(tap_buffer);
+            return Err(invalid("the geometry buffer was lost"));
+        };
+        let mut output_buffers: Vec<MetalBuffer> = Vec::with_capacity(requests);
+        let mut input_buffers: Vec<MetalBuffer> = Vec::with_capacity(requests);
+        if kept.outputs[..requests]
+            .iter()
+            .chain(&kept.inputs[..requests])
+            .any(Option::is_none)
+        {
+            kept.geometry = Some(geometry_buffer);
+            kept.taps = Some(tap_buffer);
+            return Err(invalid("a kept buffer for every request"));
+        }
+        output_buffers.extend(kept.outputs[..requests].iter_mut().filter_map(Option::take));
+        input_buffers.extend(kept.inputs[..requests].iter_mut().filter_map(Option::take));
+        let mut output_buffers = output_buffers.into_iter();
+        let mut input_buffers = input_buffers.into_iter();
+        let next = |buffers: &mut std::vec::IntoIter<MetalBuffer>| {
+            buffers
+                .next()
+                .ok_or_else(|| invalid("a buffer for every request"))
+        };
         let mut set = vec![
-            std::mem::replace(arena, for_arena),
-            output_buffer,
-            std::mem::replace(weights, for_weights),
-            input_buffer,
+            swap(arenas[0])?,
+            next(&mut output_buffers)?,
+            swap(weights)?,
+            next(&mut input_buffers)?,
             geometry_buffer,
             tap_buffer,
         ];
+        for arena in arenas.iter_mut().skip(1) {
+            set.push(swap(arena)?);
+            set.push(next(&mut output_buffers)?);
+            set.push(next(&mut input_buffers)?);
+        }
         let prepared = std::time::Instant::now();
         let outcome = (|| -> Result<f64, MetalError> {
             // `--diagnostics apple-graph-profile` (diagnostic): where a graph spends its device time.
@@ -883,12 +973,24 @@ impl GraphEngine {
             // The answer's own pass (after the profile's table, when that is on, with the host's
             // part of the run beside the device's).
             let planned = std::time::Instant::now();
-            let mut batch = device.batch(&mut set)?;
+            // A step of several requests is that many dispatches with nothing written in common:
+            // the first is ordered after everything before it, the others run beside it.
+            let mut batch = device.batch_with(&mut set, requests > 1)?;
             for (index, step) in steps.into_iter().enumerate() {
-                let block = step_block(&step.words);
                 let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
                 let pipeline = step.pipeline;
-                batch.encode(move |set| step_dispatch(set, pipeline, block, groups))?;
+                for request in 0..requests {
+                    let block = step_block(&step.words);
+                    if request == 0 {
+                        batch.encode(move |set| {
+                            request_dispatch(set, request, pipeline, block, groups)
+                        })?;
+                    } else {
+                        batch.encode_unordered(move |set| {
+                            request_dispatch(set, request, pipeline, block, groups)
+                        })?;
+                    }
+                }
                 // The device starts on the first dispatches while the rest are still being
                 // encoded; a command buffer of the queue runs after the one before it.
                 if index + 1 == FIRST_FLUSH || (index + 1) % FLUSH_EVERY == 0 {
@@ -908,33 +1010,44 @@ impl GraphEngine {
             }
             Ok(seconds)
         })();
+        // Everything goes back where it came from, whatever the outcome.
         let mut taken = set.into_iter();
-        let (restored_arena, produced, restored_weights) =
-            (taken.next(), taken.next(), taken.next());
-        if let Some(buffer) = restored_arena {
-            kept.stand_ins.push(std::mem::replace(arena, buffer));
-        }
-        if let Some(buffer) = restored_weights {
-            kept.stand_ins.push(std::mem::replace(weights, buffer));
-        }
-        kept.input = taken.next();
+        let mut produced = Vec::with_capacity(requests);
+        let mut put_back = |place: &mut MetalBuffer, buffer: Option<MetalBuffer>| {
+            if let Some(buffer) = buffer {
+                kept.stand_ins.push(std::mem::replace(place, buffer));
+            }
+        };
+        put_back(arenas[0], taken.next());
+        produced.push(taken.next());
+        put_back(weights, taken.next());
+        kept.inputs[0] = taken.next();
         kept.geometry = taken.next();
         kept.taps = taken.next();
-        let seconds = outcome?;
-        let produced = produced.ok_or_else(|| invalid("the outputs buffer was lost"))?;
-        for (port, destination) in outputs.iter_mut().enumerate() {
-            let value = program.outputs[port];
-            let need = usize::try_from(
-                program
-                    .bytes_with(value, job.symbols)
-                    .ok_or_else(|| invalid("an output size"))?,
-            )
-            .map_err(|_| invalid("an output size"))?;
-            let at = output_offsets[port];
-            destination[..need].copy_from_slice(&produced.as_bytes()[at..at + need]);
+        for (request, arena) in arenas.iter_mut().enumerate().skip(1) {
+            put_back(arena, taken.next());
+            produced.push(taken.next());
+            kept.inputs[request] = taken.next();
         }
-        kept.output = Some(produced);
-        Ok(seconds)
+        // a call of fewer requests keeps no more stand-ins than the widest call takes
+        kept.stand_ins.truncate(requests + 1);
+        let outcome = outcome.and_then(|seconds| {
+            for (ports, buffer) in outputs.iter_mut().zip(&produced) {
+                let buffer = buffer
+                    .as_ref()
+                    .ok_or_else(|| invalid("an outputs buffer was lost"))?;
+                for ((destination, need), at) in
+                    ports.iter_mut().zip(&output_needs).zip(&output_offsets)
+                {
+                    destination[..*need].copy_from_slice(&buffer.as_bytes()[*at..*at + *need]);
+                }
+            }
+            Ok(seconds)
+        });
+        for (held, buffer) in kept.outputs.iter_mut().zip(produced) {
+            *held = buffer;
+        }
+        outcome
     }
 
     /// Whether a step runs `g_conv_mu` (either form), which takes the tap weights as a sixth buffer.
@@ -1892,17 +2005,44 @@ pub(crate) fn step_block(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-/// One step's dispatch over the slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, and for
-/// `g_conv_mu` 5 the tap weights (the one kernel with a sixth buffer, after its parameter block).
+/// Where a request's own buffers lie in a run's set: its arena, its outputs and its inputs. The
+/// first request's are slots 0, 1 and 3 (beside the weights at 2, the geometry at 4 and the tap
+/// weights at 5, which every request reads); each request after it has three slots of its own.
+const fn request_slots(request: usize) -> [usize; 3] {
+    if request == 0 {
+        [0, 1, 3]
+    } else {
+        let base = 6 + 3 * (request - 1);
+        [base, base + 1, base + 2]
+    }
+}
+
+/// One step's dispatch for the first request of a set ([`request_dispatch`]).
 pub(crate) fn step_dispatch<'c, 's>(
     set: crate::device::BatchSet<'c, 's>,
     pipeline: &'c MetalPipeline,
     block: Vec<u8>,
     groups: usize,
 ) -> Result<MetalDispatch<'c>, MetalError> {
+    request_dispatch(set, 0, pipeline, block, groups)
+}
+
+/// One step's dispatch for request `request` of a set: its arena and outputs written, its inputs,
+/// the weights and the geometry read, and for `g_conv_mu` the tap weights (the one kernel with a
+/// sixth buffer, after its parameter block).
+pub(crate) fn request_dispatch<'c, 's>(
+    set: crate::device::BatchSet<'c, 's>,
+    request: usize,
+    pipeline: &'c MetalPipeline,
+    block: Vec<u8>,
+    groups: usize,
+) -> Result<MetalDispatch<'c>, MetalError> {
     let with_taps = pipeline.function().starts_with("g_conv_mu");
-    let ([weights, inputs, geometry, taps], [arena, outputs]) =
-        set.slots([2, 3, 4, if with_taps { 5 } else { 2 }], [0, 1])?;
+    let [arena, outputs, inputs] = request_slots(request);
+    let ([weights, inputs, geometry, taps], [arena, outputs]) = set.slots(
+        [2, inputs, 4, if with_taps { 5 } else { 2 }],
+        [arena, outputs],
+    )?;
     let mut bindings = vec![
         MetalBinding::Write(arena),
         MetalBinding::Write(outputs),

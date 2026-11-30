@@ -45,6 +45,8 @@ sha2 = { workspace = true }
 tenta-vision-tower = { path = "../../crates/vision-tower" }
 
 [dev-dependencies]
+# Where a test finds a model file: no test carries a machine's own path.
+tenta-test-models = { path = "../../crates/test-models" }
 tenta-reference = { path = "../../crates/reference" }
 # The device crate's worker fixture (the status table and the process deadline), for the worker
 # hosting test only; the shipped library keeps the plain dependency.

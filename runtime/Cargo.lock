@@ -582,6 +582,7 @@ dependencies = [
  "tenta-schedule",
  "tenta-serving",
  "tenta-spill",
+ "tenta-test-models",
  "tenta-tokenizer",
  "tenta-tts",
  "tenta-vision-tower",

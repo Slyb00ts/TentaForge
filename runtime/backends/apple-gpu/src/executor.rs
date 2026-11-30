@@ -48,7 +48,7 @@ use tenta_device::plugin::status::Status;
 mod async_words;
 pub(crate) mod encode_words;
 pub(crate) use async_words::{collect_step, poll_step};
-mod graph_words;
+pub(crate) mod graph_words;
 mod park_words;
 mod resident_table;
 mod seat_image_words;

@@ -575,12 +575,13 @@ impl AppleBackend {
             .get(&record.device)
             .ok_or(AppleRefusal::UnknownHandle(super::AppleHandleKind::Device))?
             .device;
-        let arena = record
-            .slots
-            .get_mut(slot)
-            .ok_or(MetalGraphError::Invalid("slot past the seats"))?
-            .as_mut()
-            .ok_or(MetalGraphError::Invalid("the load is not runnable"))?;
+        if record.slots.get(slot).is_none_or(Option::is_none) {
+            return Err(if slot < record.slots.len() {
+                MetalGraphError::Invalid("the load is not runnable")
+            } else {
+                MetalGraphError::Invalid("slot past the seats")
+            });
+        }
         let weights = Arc::clone(
             record
                 .weights
@@ -590,14 +591,76 @@ impl AppleBackend {
         let mut weights = weights
             .lock()
             .map_err(|_| MetalGraphError::Busy("the span is poisoned"))?;
+        // **A call's requests run at once on the load's seats**, request `i` in seat `i`'s arena,
+        // where the call has no more requests than the load has seats and every request binds the
+        // same symbols and brings inputs of the same lengths (one dispatch list serves them all);
+        // any other call runs its requests one after another in the caller's seat. Either way a
+        // request answers the bytes it answers alone.
+        let equal = symbols_of.windows(2).all(|pair| pair[0] == pair[1])
+            && requests.windows(2).all(|pair| {
+                pair[0].inputs.len() == pair[1].inputs.len()
+                    && pair[0]
+                        .inputs
+                        .iter()
+                        .zip(pair[1].inputs.iter())
+                        .all(|(a, b)| a.1.len() == b.1.len())
+            });
+        let seated = record
+            .slots
+            .iter()
+            .take_while(|seat| seat.is_some())
+            .count();
+        let serial = serial_reason(
+            requests.len(),
+            seated,
+            equal,
+            crate::diagnostics::get().graph_profile,
+        );
+        let turns: Vec<std::ops::Range<usize>> = match serial {
+            None => {
+                if requests.len() > 1 {
+                    OVERLAPPED_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                std::iter::once(0..requests.len()).collect()
+            }
+            Some(reason) => {
+                if requests.len() > 1 {
+                    note_serial(reason, requests.len());
+                }
+                (0..requests.len()).map(|at| at..at + 1).collect()
+            }
+        };
         let mut all = Vec::with_capacity(requests.len());
-        for (request, symbols) in requests.iter_mut().zip(&symbols_of) {
-            let inputs: Vec<&[u8]> = request.inputs.iter().map(|(_, bytes)| *bytes).collect();
-            let mut outputs: Vec<&mut [u8]> = request
-                .outputs
-                .iter_mut()
-                .map(|(_, bytes)| &mut **bytes)
-                .collect();
+        for turn in turns {
+            let overlapped = turn.len() > 1;
+            let mut arenas: Vec<&mut crate::platform::PlatformBuffer> = if overlapped {
+                record.slots.iter_mut().take(turn.len()).flatten().collect()
+            } else {
+                record.slots.get_mut(slot).into_iter().flatten().collect()
+            };
+            // Every seat of a sealed load holds its arena and no graph word leaves a step in
+            // flight (the backend is entered by one caller at a time), so an overlapped call may
+            // take seats 0 to n-1 whatever seat its caller holds: an arena keeps nothing between
+            // runs.
+            if arenas.len() != turn.len() {
+                return Err(MetalGraphError::Invalid("the load is not runnable"));
+            }
+            let symbols = &symbols_of[turn.start];
+            let mut inputs: Vec<Vec<&[u8]>> = Vec::with_capacity(turn.len());
+            let mut outputs: Vec<Vec<&mut [u8]>> = Vec::with_capacity(turn.len());
+            for request in requests[turn.clone()].iter_mut() {
+                inputs.push(request.inputs.iter().map(|(_, bytes)| *bytes).collect());
+                outputs.push(
+                    request
+                        .outputs
+                        .iter_mut()
+                        .map(|(_, bytes)| &mut **bytes)
+                        .collect(),
+                );
+            }
+            let input_refs: Vec<&[&[u8]]> = inputs.iter().map(Vec::as_slice).collect();
+            let mut output_refs: Vec<&mut [&mut [u8]]> =
+                outputs.iter_mut().map(Vec::as_mut_slice).collect();
             device
                 .run_graph(
                     &program,
@@ -605,13 +668,15 @@ impl AppleBackend {
                     symbols,
                     &record.weight_offsets,
                     &mut record.kept,
-                    arena,
+                    &mut arenas,
                     &mut weights,
-                    &inputs,
-                    &mut outputs,
+                    &input_refs,
+                    &mut output_refs,
                 )
                 .map_err(|error| MetalGraphError::Backend(AppleRefusal::Device(error)))?;
-            all.push(answers(&program, symbols)?);
+            for at in turn {
+                all.push(answers(&program, &symbols_of[at])?);
+            }
         }
         Ok(all)
     }
@@ -635,4 +700,101 @@ fn graph_short(shortfall: &tenta_cache::one_budget::Shortfall) -> MetalGraphErro
             }
         },
     )
+}
+
+/// Why a call of several requests runs them one after another instead of at once on the load's seats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InTurnReason {
+    /// The call has more requests than the load has seats.
+    TooFewSeats,
+    /// The requests bind different symbols or bring inputs of different lengths, so one dispatch
+    /// list cannot serve them all.
+    UnequalBindings,
+    /// `--diagnostics apple-graph-profile` prices one request's kernels.
+    Profiled,
+}
+
+impl InTurnReason {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::TooFewSeats => "more-requests-than-seats",
+            Self::UnequalBindings => "unequal-bindings",
+            Self::Profiled => "profiled",
+        }
+    }
+}
+
+/// The reason a call of `requests` requests cannot run at once on `seats` seats, or `None` when it
+/// can: a function of the call and the load, never of what the requests hold.
+pub(crate) const fn serial_reason(
+    requests: usize,
+    seats: usize,
+    equal_bindings: bool,
+    profiled: bool,
+) -> Option<InTurnReason> {
+    if requests > seats {
+        Some(InTurnReason::TooFewSeats)
+    } else if !equal_bindings {
+        Some(InTurnReason::UnequalBindings)
+    } else if profiled {
+        Some(InTurnReason::Profiled)
+    } else {
+        None
+    }
+}
+
+static SERIAL_CALLS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Counts a call that ran its requests one after another and names the reason on stderr the first
+/// time it happens.
+fn note_serial(reason: InTurnReason, requests: usize) {
+    let index = reason as usize;
+    if SERIAL_CALLS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        eprintln!(
+            "tenta-apple graph: a call of {requests} requests ran one after another ({})",
+            reason.name()
+        );
+    }
+}
+
+static OVERLAPPED_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The calls of several requests that ran them at once on the load's seats since the process
+/// started (what a test reads to know its call took that road).
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn overlapped_calls() -> u64 {
+    OVERLAPPED_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::{InTurnReason, serial_reason};
+
+    /// A call runs at once only with a seat for every request, equal bindings and no profile.
+    #[test]
+    fn a_call_overlaps_only_on_enough_seats_with_equal_bindings() {
+        assert_eq!(serial_reason(4, 4, true, false), None);
+        assert_eq!(serial_reason(1, 1, true, false), None);
+        assert_eq!(
+            serial_reason(5, 4, true, false),
+            Some(InTurnReason::TooFewSeats)
+        );
+        assert_eq!(
+            serial_reason(2, 4, false, false),
+            Some(InTurnReason::UnequalBindings)
+        );
+        assert_eq!(
+            serial_reason(2, 4, true, true),
+            Some(InTurnReason::Profiled)
+        );
+    }
 }

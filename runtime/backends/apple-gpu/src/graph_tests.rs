@@ -119,11 +119,11 @@ fn the_s3_cases_on_the_metal_programs() {
                 &job,
                 crate::graph_engine::RunMemory {
                     kept: &mut crate::graph_engine::KeptRun::default(),
-                    arena: &mut arena,
+                    arenas: &mut [&mut arena],
                     weights: &mut weight_buffer,
                 },
-                &input_refs,
-                &mut output_refs,
+                &[&input_refs],
+                &mut [&mut output_refs],
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         ran += 1;

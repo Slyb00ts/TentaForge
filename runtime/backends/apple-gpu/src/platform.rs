@@ -391,8 +391,9 @@ mod imp {
             crate::seats::device_can_give(&self.0)
         }
 
-        /// **Runs one request of a tensor graph** (ADR-0045) on this device: the kernels are
-        /// compiled on the first run, then kept. Answers the device time.
+        /// **Runs the requests of one call of a tensor graph at once** (ADR-0045) on this device,
+        /// request `i` in `arenas[i]` with `inputs[i]` and `outputs[i]`, all under the same
+        /// symbols: the kernels are compiled on the first run, then kept. Answers the device time.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn run_graph(
             &self,
@@ -401,10 +402,10 @@ mod imp {
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
             kept: &mut PlatformKeptRun,
-            arena: &mut PlatformBuffer,
+            arenas: &mut [&mut PlatformBuffer],
             weights: &mut PlatformBuffer,
-            inputs: &[&[u8]],
-            outputs: &mut [&mut [u8]],
+            inputs: &[&[&[u8]]],
+            outputs: &mut [&mut [&mut [u8]]],
         ) -> Result<f64, MetalError> {
             if self.1.get().is_none() {
                 let engine = crate::graph_engine::GraphEngine::new(&self.0)?;
@@ -418,9 +419,11 @@ mod imp {
                 weight_offsets,
             };
             {
+                let mut arenas: Vec<&mut MetalBuffer> =
+                    arenas.iter_mut().map(|arena| &mut arena.0).collect();
                 let memory = crate::graph_engine::RunMemory {
                     kept: &mut kept.0,
-                    arena: &mut arena.0,
+                    arenas: &mut arenas,
                     weights: &mut weights.0,
                 };
                 engine.run(&self.0, &job, memory, inputs, outputs)
@@ -2934,10 +2937,10 @@ mod imp {
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
             _kept: &mut PlatformKeptRun,
-            _arena: &mut PlatformBuffer,
+            _arenas: &mut [&mut PlatformBuffer],
             _weights: &mut PlatformBuffer,
-            _inputs: &[&[u8]],
-            _outputs: &mut [&mut [u8]],
+            _inputs: &[&[&[u8]]],
+            _outputs: &mut [&mut [&mut [u8]]],
         ) -> Result<f64, MetalError> {
             match *self {}
         }
