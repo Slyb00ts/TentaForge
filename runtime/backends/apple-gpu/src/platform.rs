@@ -13,9 +13,9 @@
 //! construction rather than by a runtime check.
 
 pub(crate) use imp::{
-    PlatformBuffer, PlatformDevice, PlatformEngine, PlatformPromise, device_allocated_bytes,
-    kernel_release, kernel_reserve_bytes, os_page_counts, page_bytes, process_footprint_bytes,
-    prompt_int8_planes_priced,
+    PlatformBuffer, PlatformDevice, PlatformEngine, PlatformKeptRun, PlatformPromise,
+    device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts, page_bytes,
+    process_footprint_bytes, prompt_int8_planes_priced,
 };
 
 /// **What a prompt call takes of its paired tower seat** (ABI 38): the call's plan against the
@@ -400,6 +400,7 @@ mod imp {
             fused: &tenta_schedule::graph::FusedProgram,
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
+            kept: &mut PlatformKeptRun,
             arena: &mut PlatformBuffer,
             weights: &mut PlatformBuffer,
             inputs: &[&[u8]],
@@ -416,7 +417,14 @@ mod imp {
                 symbols,
                 weight_offsets,
             };
-            engine.run(&self.0, &job, &mut arena.0, &mut weights.0, inputs, outputs)
+            {
+                let memory = crate::graph_engine::RunMemory {
+                    kept: &mut kept.0,
+                    arena: &mut arena.0,
+                    weights: &mut weights.0,
+                };
+                engine.run(&self.0, &job, memory, inputs, outputs)
+            }
         }
 
         pub(crate) fn facts(&self) -> DeviceFacts {
@@ -550,6 +558,18 @@ mod imp {
     /// held. The page padding past the requested length is never written, so it is still Metal's
     /// zero fill.
     pub(crate) struct PlatformBuffer(MetalBuffer);
+
+    /// What a graph load keeps between its runs ([`crate::graph_engine::KeptRun`]): the dispatch
+    /// lists of its last request shapes and a run's transient buffers.
+    #[derive(Default)]
+    pub(crate) struct PlatformKeptRun(crate::graph_engine::KeptRun);
+
+    impl Drop for PlatformKeptRun {
+        /// The last request's bytes are zero before the buffers go back, as a seat's arena's are.
+        fn drop(&mut self) {
+            self.0.wipe();
+        }
+    }
 
     impl Drop for PlatformBuffer {
         fn drop(&mut self) {
@@ -2913,6 +2933,7 @@ mod imp {
             _fused: &tenta_schedule::graph::FusedProgram,
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
+            _kept: &mut PlatformKeptRun,
             _arena: &mut PlatformBuffer,
             _weights: &mut PlatformBuffer,
             _inputs: &[&[u8]],
@@ -2924,6 +2945,10 @@ mod imp {
 
     /// No Metal buffer exists in this build.
     pub(crate) enum PlatformBuffer {}
+
+    /// What a graph load keeps between its runs: nothing where no device opens.
+    #[derive(Default)]
+    pub(crate) struct PlatformKeptRun(());
 
     impl PlatformBuffer {
         pub(crate) fn len(&self) -> usize {

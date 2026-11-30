@@ -126,6 +126,106 @@ pub(crate) struct GraphJob<'a> {
     pub(crate) weight_offsets: &'a [u64],
 }
 
+/// The memory a run works in: what its load keeps between runs, the seat's arena and the load's
+/// weights span.
+pub(crate) struct RunMemory<'a> {
+    pub(crate) kept: &'a mut KeptRun,
+    pub(crate) arena: &'a mut MetalBuffer,
+    pub(crate) weights: &'a mut MetalBuffer,
+}
+
+/// One kept dispatch list: the kernels by their place in [`GraphEngine::pipelines`], each with its
+/// parameter words and thread count, and the geometry words they read.
+struct KeptList {
+    symbols: BTreeMap<u32, (u64, u64)>,
+    input_lengths: Vec<usize>,
+    steps: Vec<(usize, [u32; WORDS], usize)>,
+    geometry: Vec<u32>,
+}
+
+/// **What a load keeps between its runs** so a request does not pay for what the one before it
+/// already made: the dispatch lists of the last few request shapes (a list is a function of the
+/// load, the request's symbols and its inputs' lengths, nothing else) and the run's transient
+/// buffers (inputs, outputs, geometry, and the two stand-ins that sit in the arena's and the
+/// weights' places while a run holds them). Every byte a run reads from a kept buffer is one that
+/// run wrote, so a kept buffer answers what a fresh one would.
+#[derive(Default)]
+pub(crate) struct KeptRun {
+    lists: Vec<std::sync::Arc<KeptList>>,
+    input: Option<MetalBuffer>,
+    output: Option<MetalBuffer>,
+    geometry: Option<MetalBuffer>,
+    stand_ins: Vec<MetalBuffer>,
+}
+
+impl KeptRun {
+    /// The lists kept a load: a detector has one request shape, a graph with free extents (a page
+    /// of text) a few.
+    const LISTS: usize = 8;
+
+    fn list_of(
+        &mut self,
+        symbols: &BTreeMap<u32, (u64, u64)>,
+        input_lengths: &[usize],
+    ) -> Option<std::sync::Arc<KeptList>> {
+        let at = self
+            .lists
+            .iter()
+            .position(|list| list.symbols == *symbols && list.input_lengths == input_lengths)?;
+        // the list just used moves to the front; the last is the one given up
+        let list = self.lists.remove(at);
+        self.lists.insert(0, std::sync::Arc::clone(&list));
+        Some(list)
+    }
+
+    fn keep(
+        &mut self,
+        symbols: &BTreeMap<u32, (u64, u64)>,
+        input_lengths: Vec<usize>,
+        steps: Vec<(usize, [u32; WORDS], usize)>,
+        geometry: Vec<u32>,
+    ) {
+        self.lists.truncate(Self::LISTS - 1);
+        self.lists.insert(
+            0,
+            std::sync::Arc::new(KeptList {
+                symbols: symbols.clone(),
+                input_lengths,
+                steps,
+                geometry,
+            }),
+        );
+    }
+
+    /// The kept buffer when it holds `bytes`, a new one otherwise.
+    fn buffer(
+        kept: &mut Option<MetalBuffer>,
+        device: &MetalDevice,
+        bytes: usize,
+    ) -> Result<MetalBuffer, MetalError> {
+        // A kept buffer serves a request it holds and is not more than twice: one large request
+        // does not pin its buffers on the load for good.
+        let need = bytes.max(16);
+        match kept.take() {
+            Some(buffer) if (need..=need.saturating_mul(2)).contains(&buffer.as_bytes().len()) => {
+                Ok(buffer)
+            }
+            _ => device.allocate(need),
+        }
+    }
+
+    /// Writes zeros over what the kept buffers hold of the last request (its inputs, its outputs
+    /// and its geometry), before they are given back.
+    pub(crate) fn wipe(&mut self) {
+        for buffer in [&mut self.input, &mut self.output, &mut self.geometry]
+            .into_iter()
+            .flatten()
+        {
+            buffer.as_bytes_mut().fill(0);
+        }
+    }
+}
+
 /// A value's home as a kernel names it: the space (0 arena, 1 outputs, 2 weights, 3 inputs) and the
 /// byte offset in it.
 #[derive(Clone, Copy)]
@@ -305,12 +405,21 @@ impl GraphEngine {
         &self,
         device: &MetalDevice,
         job: &GraphJob<'_>,
-        arena: &mut MetalBuffer,
-        weights: &mut MetalBuffer,
+        memory: RunMemory<'_>,
         inputs: &[&[u8]],
         outputs: &mut [&mut [u8]],
     ) -> Result<f64, MetalError> {
+        let started = std::time::Instant::now();
+        let RunMemory {
+            kept,
+            arena,
+            weights,
+        } = memory;
         let program = job.program;
+        if outputs.len() != program.outputs.len() {
+            return Err(invalid("an output buffer for every output port, no more"));
+        }
+        let profile = crate::diagnostics::get().graph_profile;
         // The request's inputs and the output buffers, packed at 16-byte offsets.
         let mut input_offsets = Vec::with_capacity(inputs.len());
         let mut total = 0_usize;
@@ -318,7 +427,7 @@ impl GraphEngine {
             input_offsets.push(total);
             total += bytes.len().next_multiple_of(16);
         }
-        let mut input_buffer = device.allocate(total.max(16))?;
+        let mut input_buffer = KeptRun::buffer(&mut kept.input, device, total)?;
         for (bytes, at) in inputs.iter().zip(&input_offsets) {
             input_buffer.as_bytes_mut()[*at..*at + bytes.len()].copy_from_slice(bytes);
         }
@@ -340,90 +449,128 @@ impl GraphEngine {
                 .map_err(|_| invalid("an output size"))?
                 .next_multiple_of(16);
         }
-        let output_buffer = device.allocate(total.max(16))?;
-        let homes = Homes {
-            fused: job.fused,
-            inputs: &input_offsets,
-            outputs: &output_offsets,
-            weights: job.weight_offsets,
+        let output_buffer = KeptRun::buffer(&mut kept.output, device, total)?;
+        // The dispatch list is a function of the load and of what the key names (the request's
+        // symbols and its inputs' lengths): a request like one before it takes the list that one
+        // made. A profiled run makes its own, for the kernels' names.
+        let input_lengths: Vec<usize> = inputs.iter().map(|bytes| bytes.len()).collect();
+        let known = if profile {
+            None
+        } else {
+            kept.list_of(job.symbols, &input_lengths)
         };
-        let mut geometry: Vec<u32> = vec![0];
-        let mut steps: Vec<Step<'_>> = Vec::new();
-        let profile = crate::diagnostics::get().graph_profile;
-        let mut labels: Vec<String> = Vec::new();
-        let mut access: Vec<chain::Access> = Vec::new();
-        let range = |value: u32| -> Result<chain::Range, MetalError> {
-            let home = homes.of(value)?;
-            Ok(chain::Range {
-                space: home.space,
-                offset: u64::from(home.offset),
-                bytes: program
-                    .bytes_with(value, job.symbols)
-                    .ok_or_else(|| invalid("a value size that cannot be evaluated"))?,
-            })
-        };
-        for step in &job.fused.steps {
-            match step {
-                FusedStep::Node {
-                    node, reads, write, ..
-                } => {
-                    let made = self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
-                    let mut own = chain::Access {
-                        exact: made.len() == 1,
-                        reads: reads.iter().map(|r| range(*r)).collect::<Result<_, _>>()?,
-                        write: Some(range(*write)?),
-                    };
-                    if made.len() != 1 {
-                        // Several dispatches share the node: unknown order inside, so the
-                        // node is read-everything and covers nothing.
-                        own.reads.push(chain::Range {
-                            space: 0,
-                            offset: 0,
-                            bytes: u64::MAX / 4,
+        let pipelines = self.pipelines();
+        let (steps, labels, geometry) = if let Some(list) = known {
+            let mut steps = Vec::with_capacity(list.steps.len());
+            for (pipeline, words, threads) in &list.steps {
+                steps.push(Step {
+                    pipeline: pipelines
+                        .get(*pipeline)
+                        .copied()
+                        .ok_or_else(|| invalid("a kept dispatch names no kernel"))?,
+                    words: *words,
+                    threads: *threads,
+                });
+            }
+            (steps, Vec::new(), list.geometry.clone())
+        } else {
+            let homes = Homes {
+                fused: job.fused,
+                inputs: &input_offsets,
+                outputs: &output_offsets,
+                weights: job.weight_offsets,
+            };
+            let mut geometry: Vec<u32> = vec![0];
+            let mut steps: Vec<Step<'_>> = Vec::new();
+            let mut labels: Vec<String> = Vec::new();
+            let mut access: Vec<chain::Access> = Vec::new();
+            let range = |value: u32| -> Result<chain::Range, MetalError> {
+                let home = homes.of(value)?;
+                Ok(chain::Range {
+                    space: home.space,
+                    offset: u64::from(home.offset),
+                    bytes: program
+                        .bytes_with(value, job.symbols)
+                        .ok_or_else(|| invalid("a value size that cannot be evaluated"))?,
+                })
+            };
+            for step in &job.fused.steps {
+                match step {
+                    FusedStep::Node {
+                        node, reads, write, ..
+                    } => {
+                        let made =
+                            self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
+                        let mut own = chain::Access {
+                            exact: made.len() == 1,
+                            reads: reads.iter().map(|r| range(*r)).collect::<Result<_, _>>()?,
+                            write: Some(range(*write)?),
+                        };
+                        if made.len() != 1 {
+                            // Several dispatches share the node: unknown order inside, so the
+                            // node is read-everything and covers nothing.
+                            own.reads.push(chain::Range {
+                                space: 0,
+                                offset: 0,
+                                bytes: u64::MAX / 4,
+                            });
+                            own.write = None;
+                        }
+                        access.extend(std::iter::repeat_n(own, made.len()));
+                        steps.extend(made);
+                        if profile {
+                            let op = format!("{:?}", program.nodes[*node].op);
+                            let op = op.split([' ', '{', '(']).next().unwrap_or("").to_owned();
+                            labels.resize(steps.len(), op);
+                        }
+                    }
+                    FusedStep::PortCopy { port, value } => {
+                        let count = element_count(job, *value)?;
+                        let mut words = [0_u32; WORDS];
+                        let to =
+                            Home {
+                                space: 1,
+                                offset: *homes.outputs.get(*port).ok_or_else(|| {
+                                    invalid("a port copy to a port the program lacks")
+                                })? as u32,
+                            };
+                        set_home(&mut words, 0, to);
+                        set_home(&mut words, 2, homes.of(*value)?);
+                        words[4] = count;
+                        words[5] = 0;
+                        steps.push(Step {
+                            pipeline: &self.unary,
+                            words,
+                            threads: count as usize,
                         });
-                        own.write = None;
+                        access.push(chain::Access {
+                            exact: false,
+                            reads: vec![range(*value)?],
+                            write: None,
+                        });
                     }
-                    access.extend(std::iter::repeat_n(own, made.len()));
-                    steps.extend(made);
-                    if profile {
-                        let op = format!("{:?}", program.nodes[*node].op);
-                        let op = op.split([' ', '{', '(']).next().unwrap_or("").to_owned();
-                        labels.resize(steps.len(), op);
-                    }
-                }
-                FusedStep::PortCopy { port, value } => {
-                    let count = element_count(job, *value)?;
-                    let mut words = [0_u32; WORDS];
-                    let to = Home {
-                        space: 1,
-                        offset: *homes
-                            .outputs
-                            .get(*port)
-                            .ok_or_else(|| invalid("a port copy to a port the program lacks"))?
-                            as u32,
-                    };
-                    set_home(&mut words, 0, to);
-                    set_home(&mut words, 2, homes.of(*value)?);
-                    words[4] = count;
-                    words[5] = 0;
-                    steps.push(Step {
-                        pipeline: &self.unary,
-                        words,
-                        threads: count as usize,
-                    });
-                    access.push(chain::Access {
-                        exact: false,
-                        reads: vec![range(*value)?],
-                        write: None,
-                    });
                 }
             }
-        }
-        if profile {
-            labels.resize(steps.len(), String::new());
-        }
-        let (steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
-        let mut geometry_buffer = device.allocate((geometry.len() * 4).max(16))?;
+            if profile {
+                labels.resize(steps.len(), String::new());
+            }
+            let (steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
+            if !profile {
+                let mut list = Vec::with_capacity(steps.len());
+                for step in &steps {
+                    let pipeline = pipelines
+                        .iter()
+                        .position(|known| std::ptr::eq(*known, step.pipeline))
+                        .ok_or_else(|| {
+                            invalid("a dispatch on a kernel the engine does not list")
+                        })?;
+                    list.push((pipeline, step.words, step.threads));
+                }
+                kept.keep(job.symbols, input_lengths, list, geometry.clone());
+            }
+            (steps, labels, geometry)
+        };
+        let mut geometry_buffer = KeptRun::buffer(&mut kept.geometry, device, geometry.len() * 4)?;
         for (word, chunk) in geometry
             .iter()
             .zip(geometry_buffer.as_bytes_mut().as_chunks_mut::<4>().0)
@@ -431,68 +578,119 @@ impl GraphEngine {
             *chunk = word.to_le_bytes();
         }
         // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry.
-        let placeholder = device.allocate(16)?;
+        // Both stand-ins are in hand before the arena or the span leaves its place.
+        let mut stand_in = || match kept.stand_ins.pop() {
+            Some(buffer) => Ok(buffer),
+            None => device.allocate(16),
+        };
+        let (for_arena, for_weights) = (stand_in()?, stand_in()?);
         let mut set = vec![
-            std::mem::replace(arena, placeholder),
+            std::mem::replace(arena, for_arena),
             output_buffer,
-            std::mem::replace(weights, device.allocate(16)?),
+            std::mem::replace(weights, for_weights),
             input_buffer,
             geometry_buffer,
         ];
+        let prepared = std::time::Instant::now();
         let outcome = (|| -> Result<f64, MetalError> {
-            // `--diagnostics apple-graph-profile` (diagnostic): every dispatch runs in a command buffer of
-            // its own and the device time of each kernel is summed and printed, so the figures say
-            // where a graph spends its time (the whole run is slower for it).
+            // `--diagnostics apple-graph-profile` (diagnostic): where a graph spends its device time.
+            // The dispatches of one kernel run together in command buffers of their own, repeated
+            // until a buffer lasts long enough for the device to hold its clock, and the best of
+            // four is that kernel's price; the whole graph is priced the same way beside them. A
+            // dispatch alone in a command buffer is priced several times too high (the device
+            // idles and drops its clock between buffers), which is why the kernels are grouped.
             if profile {
-                let mut by_kernel: BTreeMap<String, (usize, f64)> = BTreeMap::new();
-                let mut elapsed = 0.0;
-                for (step, label) in steps
-                    .into_iter()
+                let names: Vec<String> = steps
+                    .iter()
                     .zip(labels.iter().chain(std::iter::repeat(&String::new())))
-                {
-                    let block = step_block(&step.words);
-                    let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
-                    let pipeline = step.pipeline;
-                    let mut one = device.batch(&mut set)?;
-                    one.encode(move |set| step_dispatch(set, pipeline, block, groups))?;
-                    let seconds = one.finish()?.gpu_seconds;
-                    elapsed += seconds;
-                    let name = if pipeline.function().starts_with("g_conv_c") {
-                        format!(
-                            "g_conv m={} cg={} k={} d={} wo={}",
-                            step.words[13],
-                            step.words[14],
-                            step.words[16],
-                            step.words[24],
-                            step.words[18]
-                        )
-                    } else if pipeline.function() == "g_matmul" {
-                        format!(
-                            "g_matmul m={} n={} k={} batch={}",
-                            step.words[6],
-                            step.words[7],
-                            step.words[8],
-                            step.words[11] / (step.words[6] * step.words[7])
-                        )
-                    } else {
-                        format!("{} {label}", pipeline.function())
-                    };
-                    let entry = by_kernel.entry(name).or_insert((0, 0.0));
-                    entry.0 += 1;
-                    entry.1 += seconds;
+                    .map(|(step, label)| {
+                        let function = step.pipeline.function();
+                        if function.starts_with("g_conv_c") {
+                            format!(
+                                "g_conv m={} cg={} k={} d={} wo={}",
+                                step.words[13],
+                                step.words[14],
+                                step.words[16],
+                                step.words[24],
+                                step.words[18]
+                            )
+                        } else if function == "g_matmul" {
+                            format!(
+                                "g_matmul m={} n={} k={} batch={}",
+                                step.words[6],
+                                step.words[7],
+                                step.words[8],
+                                step.words[11] / (step.words[6] * step.words[7]).max(1)
+                            )
+                        } else {
+                            format!("{function} {label}")
+                        }
+                    })
+                    .collect();
+                let mut price = |chosen: &[usize], once: bool| -> Result<f64, MetalError> {
+                    let mut repeats = 1_usize;
+                    let mut best = f64::INFINITY;
+                    for round in 0..5 {
+                        let mut batch = device.batch(&mut set)?;
+                        for _ in 0..repeats {
+                            for &index in chosen {
+                                let step = &steps[index];
+                                let block = step_block(&step.words);
+                                let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
+                                let pipeline = step.pipeline;
+                                batch.encode(move |set| {
+                                    step_dispatch(set, pipeline, block, groups)
+                                })?;
+                            }
+                        }
+                        let seconds = batch.finish()?.gpu_seconds / repeats as f64;
+                        if once {
+                            return Ok(seconds);
+                        }
+                        if round == 0 {
+                            // the first round sizes the repeats: a buffer of about 20 ms
+                            repeats = ((0.02 / seconds.max(1e-7)) as usize).clamp(1, 256);
+                        } else {
+                            best = best.min(seconds);
+                        }
+                    }
+                    Ok(best)
+                };
+                let everything: Vec<usize> = (0..steps.len()).collect();
+                let whole = price(&everything, false)?;
+                let mut by_kernel: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+                for (index, name) in names.iter().enumerate() {
+                    by_kernel.entry(name.as_str()).or_default().push(index);
                 }
-                let mut rows: Vec<_> = by_kernel.into_iter().collect();
-                rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+                // A kernel priced alone runs repeated and out of the graph's order, so what it
+                // leaves is not the graph's values: the whole graph runs once in order before each
+                // kernel, and every kernel is priced on the values the graph gives it (its own
+                // repeats may still move a value it writes in place).
+                let mut rows = Vec::new();
+                for (name, chosen) in &by_kernel {
+                    price(&everything, true)?;
+                    rows.push((*name, chosen.len(), price(chosen, false)?));
+                }
+                rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+                let sum: f64 = rows.iter().map(|row| row.2).sum();
                 eprintln!(
-                    "tenta graph profile: {:.3} ms in {} kernels",
-                    elapsed * 1e3,
-                    rows.len()
+                    "tenta graph profile: whole graph {:.3} ms in {} dispatches of {} kernels (kernels priced apart sum to {:.3} ms)",
+                    whole * 1e3,
+                    steps.len(),
+                    rows.len(),
+                    sum * 1e3
                 );
-                for (name, (count, seconds)) in rows.iter().take(40) {
-                    eprintln!("  {name:<28} {count:>5} x {:>9.3} ms", seconds * 1e3);
+                for (name, count, seconds) in rows.iter().take(48) {
+                    eprintln!(
+                        "  {name:<40} {count:>5} x {:>9.3} ms {:>5.1} %",
+                        seconds * 1e3,
+                        100.0 * seconds / sum.max(1e-12)
+                    );
                 }
-                return Ok(elapsed);
             }
+            // The answer's own pass (after the profile's table, when that is on, with the host's
+            // part of the run beside the device's).
+            let planned = std::time::Instant::now();
             let mut batch = device.batch(&mut set)?;
             for (index, step) in steps.into_iter().enumerate() {
                 let block = step_block(&step.words);
@@ -505,17 +703,30 @@ impl GraphEngine {
                     batch.flush()?;
                 }
             }
-            Ok(batch.finish()?.gpu_seconds)
+            let encoded = std::time::Instant::now();
+            let seconds = batch.finish()?.gpu_seconds;
+            if profile {
+                eprintln!(
+                    "tenta graph profile: this run's host side: prepare {:.3} ms (inputs, buffers, the dispatch list), encode {:.3} ms, wait {:.3} ms for {:.3} ms of device time",
+                    (prepared - started).as_secs_f64() * 1e3,
+                    (encoded - planned).as_secs_f64() * 1e3,
+                    encoded.elapsed().as_secs_f64() * 1e3,
+                    seconds * 1e3
+                );
+            }
+            Ok(seconds)
         })();
         let mut taken = set.into_iter();
         let (restored_arena, produced, restored_weights) =
             (taken.next(), taken.next(), taken.next());
         if let Some(buffer) = restored_arena {
-            *arena = buffer;
+            kept.stand_ins.push(std::mem::replace(arena, buffer));
         }
         if let Some(buffer) = restored_weights {
-            *weights = buffer;
+            kept.stand_ins.push(std::mem::replace(weights, buffer));
         }
+        kept.input = taken.next();
+        kept.geometry = taken.next();
         let seconds = outcome?;
         let produced = produced.ok_or_else(|| invalid("the outputs buffer was lost"))?;
         for (port, destination) in outputs.iter_mut().enumerate() {
@@ -529,7 +740,42 @@ impl GraphEngine {
             let at = output_offsets[port];
             destination[..need].copy_from_slice(&produced.as_bytes()[at..at + need]);
         }
+        kept.output = Some(produced);
         Ok(seconds)
+    }
+
+    /// Every kernel a dispatch list may name, in one fixed order: a kept list names a kernel by
+    /// its place here.
+    fn pipelines(&self) -> Vec<&MetalPipeline> {
+        let mut all: Vec<&MetalPipeline> = Vec::new();
+        for (_, _, plain, chained) in &self.conv_tiles {
+            all.push(plain);
+            all.extend(chained.as_ref());
+        }
+        all.extend([
+            &self.conv_pointwise,
+            &self.conv_pointwise_chained,
+            &self.conv_tap,
+            &self.maxpool,
+            &self.map,
+            &self.unary,
+            &self.chain,
+            &self.batchnorm,
+            &self.gap,
+            &self.convt,
+            &self.reduce_mean,
+            &self.softmax,
+            &self.pick_row,
+            &self.matmul,
+            &self.matmul_tile,
+            &self.avgpool,
+            &self.cast,
+            &self.where_,
+            &self.embedding,
+            &self.layernorm,
+            &self.layernorm_row,
+        ]);
+        all
     }
 
     /// The dispatches of node `node`: one, except a Concat's, which writes each operand into its

@@ -519,7 +519,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      apple-profile[=<GB/s>]  every dispatch its own command buffer, device time
                        summed by kernel and printed; the value is the device's read peak and
                        ranks the table by the time lost against it
-                     apple-graph-profile  the same for every dispatch of a tensor graph
+                     apple-graph-profile  a tensor graph's device time by kernel, each kernel's
+                       dispatches priced together, and the host's side of a run
                      stage-times  the hybrid engine prints each pass's device time per stage
                        (the CPU's hybrid engine prints its row too, below)
                      step-clock  every command buffer's device span, the device idle before it and

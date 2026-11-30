@@ -204,6 +204,7 @@ impl AppleBackend {
                 ledger,
                 sealed: false,
                 slots: (0..load.seats).map(|_| None).collect(),
+                kept: crate::platform::PlatformKeptRun::default(),
                 promise: Some(promise),
                 model_released: false,
                 workspace_released: false,
@@ -515,6 +516,8 @@ impl AppleBackend {
         }
         record.workspace_released = true;
         record.slots = (0..record.seats).map(|_| None).collect();
+        // what the load kept of its last request goes with its seats
+        record.kept = crate::platform::PlatformKeptRun::default();
         self.graphs.retire(raw);
         Ok(())
     }
@@ -601,6 +604,7 @@ impl AppleBackend {
                     &fused,
                     symbols,
                     &record.weight_offsets,
+                    &mut record.kept,
                     arena,
                     &mut weights,
                     &inputs,

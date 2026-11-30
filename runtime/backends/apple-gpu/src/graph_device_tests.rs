@@ -391,6 +391,68 @@ fn yunet_through_the_plugin_words() {
     });
 }
 
+/// **A load's kept dispatch list and kept buffers answer what a fresh load answers.** A load keeps
+/// its last dispatch lists and its run's transient buffers between requests
+/// (`graph_engine::KeptRun`): a second request must read nothing the first left. YuNet runs one
+/// input, then another, then the first again on one load, and the second input alone on a fresh
+/// load: the first input's two answers are one, and the second's is the fresh load's, bit for bit.
+#[test]
+#[ignore = "runs YuNet on the Metal device through the plugin words"]
+fn a_kept_dispatch_list_answers_a_fresh_loads_bytes() {
+    let entries = unpack(&s3("graphs/yunet-weights.pack"));
+    let [(_, _, weights)] = entries.as_slice() else {
+        panic!("one YuNet weights entry");
+    };
+    let head_bytes = s3("heads/yunet.bin");
+    let refs: Vec<&[u8]> = weights.iter().map(Vec::as_slice).collect();
+    let input = |seed: u64| HostTensor {
+        dtype: tenta_reference::onnx::DTYPE_F32,
+        dims: vec![1, 3, 640, 640],
+        bytes: pixels(seed, 3 * 640 * 640),
+    };
+    let (one, other) = (input(1001), input(2002));
+    with_session(|session, source, _charges| {
+        macro_rules! run_of {
+            ($session:expr, $source:expr, $graph:expr, $tensor:expr) => {
+                $session
+                    .run($source, $graph, 0, &[$tensor.view(0)])
+                    .unwrap_or_else(|r| panic!("{r:?}"))
+                    .outputs
+                    .into_iter()
+                    .map(|output| output.bytes)
+                    .collect::<Vec<Vec<u8>>>()
+            };
+        }
+        let kept = session
+            .load_head(source, &head_bytes, &refs, 1, 1)
+            .unwrap_or_else(|f| panic!("{:?}", f.cause));
+        let first = run_of!(session, source, &kept, &one);
+        let second = run_of!(session, source, &kept, &other);
+        let third = run_of!(session, source, &kept, &one);
+        assert!(first != second, "the two inputs answer differently");
+        assert!(
+            first == third,
+            "an input's answer does not depend on the request before it"
+        );
+        session
+            .release(source, kept)
+            .map_err(|(_, r)| r)
+            .expect("released");
+        let fresh = session
+            .load_head(source, &head_bytes, &refs, 1, 1)
+            .unwrap_or_else(|f| panic!("{:?}", f.cause));
+        let alone = run_of!(session, source, &fresh, &other);
+        assert!(
+            second == alone,
+            "a kept list and kept buffers answer a fresh load's bytes"
+        );
+        session
+            .release(source, fresh)
+            .map_err(|(_, r)| r)
+            .expect("released");
+    });
+}
+
 fn splitmix(seed: u64, count: usize) -> Vec<u64> {
     let mut state = seed;
     (0..count)

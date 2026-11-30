@@ -26,8 +26,9 @@ pub struct AppleDiagnostics {
     /// `Some(Some(peak))` on with the device's read peak in GB/s, which ranks the table by the
     /// milliseconds a kernel spends above what its largest read would take at that rate.
     pub profile: Option<Option<f64>>,
-    /// **`apple-graph-profile`**: every dispatch of a tensor graph runs in a command buffer of its own
-    /// and the device time of each kernel is summed and printed.
+    /// **`apple-graph-profile`**: a tensor graph's device time by kernel (each kernel's dispatches run
+    /// together in command buffers of their own, repeated until the device holds its clock) and the
+    /// host's side of the run (prepare, encode, wait).
     pub graph_profile: bool,
     /// **`stage-times`**: the hybrid engine cuts each pass's command buffer at every stage and prints
     /// the device time of each; a streamed pass prints each round's cut and stage-in instead (blocks, bytes, wall

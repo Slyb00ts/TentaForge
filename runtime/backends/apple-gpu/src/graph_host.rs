@@ -216,6 +216,8 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) ledger: LeafLedger,
     pub(crate) sealed: bool,
     pub(crate) slots: Vec<Option<PlatformBuffer>>,
+    /// What the load keeps between its runs: its last dispatch lists and a run's transient buffers.
+    pub(crate) kept: crate::platform::PlatformKeptRun,
     /// What the device's ledger still holds for this load's seats' arenas, from its begin to its seal: a promise of
     /// the graph class the arenas are taken off, given back with the load.
     pub(crate) promise: Option<crate::platform::PlatformPromise>,

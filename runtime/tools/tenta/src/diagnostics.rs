@@ -63,7 +63,7 @@ pub(crate) const KNOWN: &[Known] = &[
         takes: Takes::OptionalNumber,
         backend: Instrumented::AppleGpu,
     },
-    // the same for every dispatch of a tensor graph
+    // a tensor graph's device time by kernel (each kernel's dispatches priced together) and a run's host side
     Known {
         name: "apple-graph-profile",
         takes: Takes::Nothing,
