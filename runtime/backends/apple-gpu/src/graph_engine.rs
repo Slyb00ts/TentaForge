@@ -20,7 +20,8 @@ mod chain;
 use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
 use crate::error::MetalError;
 pub(crate) use crate::graph_host::{
-    MATRIX_CONV_CHANNELS, TapFilter, row_on_the_matrix_units, tap_filter_bytes, tap_weight_bytes,
+    MATRIX_CONV_CHANNELS, MATRIX_STRIDED_COLUMNS, TapFilter, row_on_the_matrix_units,
+    tap_filter_bytes, tap_weight_bytes,
 };
 use std::collections::BTreeMap;
 use tenta_schedule::graph::{FusedProgram, FusedStep, GraphOp, GraphProgram, ValueLocation};
@@ -93,7 +94,8 @@ fn conv_tile(m: u32, per_group: u32, wo: u32, outputs: u64) -> (u32, u32) {
 ///   the taps outermost, [`tap_weights`]), at most one column of padding at each end of a row and
 ///   at least `MATRIX_CONV_COLUMNS` output columns (so no tile lies at both ends of a row).
 ///
-/// Stride 2, depthwise and grouped convolutions keep the register tiles and the reference's order.
+/// A 3x3 kernel at stride 2 is [`conv_strided_on_the_matrix_units`]'s; depthwise and grouped
+/// convolutions keep the register tiles and the reference's order.
 pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
     let [c, h, wd, m, cg, kh, kw, ho, wo] =
         [10, 11, 12, 13, 14, 15, 16, 17, 18].map(|slot| words[slot]);
@@ -105,6 +107,27 @@ pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
         _ => false,
     };
     one_group && unit_steps && shape && c.is_multiple_of(8) && m >= MATRIX_CONV_CHANNELS
+}
+
+/// **Which convolutions the strided matrix-unit kernel `g_conv_mu_s2` takes: a function of the
+/// convolution's own shape and of where its filter lies, nothing else.** One group, a 3x3 kernel
+/// at stride 2 both ways and dilation 1 whose filter is a weight of the load, input channels a
+/// multiple of eight, at least [`MATRIX_CONV_CHANNELS`] output channels and at least
+/// [`MATRIX_STRIDED_COLUMNS`] output columns (one tile of eight). Any padding: the kernel gathers
+/// its columns and a column on the padding is a zero.
+pub(crate) fn conv_strided_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
+    let [c, m, cg, kh, kw, wo] = [10, 13, 14, 15, 16, 18].map(|slot| words[slot]);
+    words[25] == m
+        && c == cg
+        && (kh, kw) == (3, 3)
+        && words[19] == 2
+        && words[20] == 2
+        && words[23] == 1
+        && words[24] == 1
+        && words[4] == 2
+        && c.is_multiple_of(8)
+        && m >= MATRIX_CONV_CHANNELS
+        && wo >= MATRIX_STRIDED_COLUMNS
 }
 
 /// The parameter word of a `g_conv_mu` step that names where its filter's copy with the taps
@@ -162,6 +185,8 @@ pub(crate) struct GraphEngine {
     conv_tap: MetalPipeline,
     conv_matrix: MetalPipeline,
     conv_matrix_chained: MetalPipeline,
+    conv_strided: MetalPipeline,
+    conv_strided_chained: MetalPipeline,
     maxpool: MetalPipeline,
     map: MetalPipeline,
     unary: MetalPipeline,
@@ -227,7 +252,7 @@ pub(crate) struct KeptRun {
     geometry: Option<MetalBuffer>,
     stand_ins: Vec<MetalBuffer>,
     /// The load's filters with the taps outermost ([`tap_weights`]), one after another, for the
-    /// convolutions `g_conv_mu` may run ([`tap_filters`]): where each lies and the buffer that
+    /// convolutions `g_conv_mu` and `g_conv_mu_s2` may run ([`tap_filters`]): where each lies and the buffer that
     /// holds them. A function of the load's weights, written once at the seal.
     tap_homes: Vec<(TapFilter, usize)>,
     taps: Option<MetalBuffer>,
@@ -282,7 +307,7 @@ impl KeptRun {
         })
     }
 
-    /// Names every `g_conv_mu` step of `steps` with a 2-D kernel the home of its filter's tap
+    /// Names every `g_conv_mu` and `g_conv_mu_s2` step of `steps` with a 2-D kernel the home of its filter's tap
     /// weights ([`TAP_WORD`]).
     fn name_tap_weights(
         &self,
@@ -435,6 +460,8 @@ impl GraphEngine {
             conv_tap: device.pipeline(&library, "g_conv_tap")?,
             conv_matrix: device.pipeline(&library, "g_conv_mu")?,
             conv_matrix_chained: device.pipeline(&library, "g_conv_mu_chained")?,
+            conv_strided: device.pipeline(&library, "g_conv_mu_s2")?,
+            conv_strided_chained: device.pipeline(&library, "g_conv_mu_s2_chained")?,
             maxpool: device.pipeline(&library, "g_maxpool")?,
             map: device.pipeline(&library, "g_map")?,
             unary: device.pipeline(&library, "g_unary")?,
@@ -463,11 +490,14 @@ impl GraphEngine {
     }
 
     /// The kernel that runs `pipeline`'s convolution with the chain of words 31..63 in its epilogue,
-    /// for the register tiles and the matrix-unit kernels `g_conv_pw` and `g_conv_mu`; `None` for any
+    /// for the register tiles and the matrix-unit kernels `g_conv_pw`, `g_conv_mu` and `g_conv_mu_s2`; `None` for any
     /// other pipeline.
     pub(crate) fn chained(&self, pipeline: &MetalPipeline) -> Option<&MetalPipeline> {
         if std::ptr::eq(pipeline, &self.conv_pointwise) {
             return Some(&self.conv_pointwise_chained);
+        }
+        if std::ptr::eq(pipeline, &self.conv_strided) {
+            return Some(&self.conv_strided_chained);
         }
         if std::ptr::eq(pipeline, &self.conv_matrix) {
             return Some(&self.conv_matrix_chained);
@@ -550,6 +580,21 @@ impl GraphEngine {
                 pipeline: &self.conv_matrix,
                 words,
                 threads: usize::try_from(n * cells_m * rows * cells_x)
+                    .map_err(|_| invalid("a cell count"))?
+                    * 32,
+            });
+        }
+        // A 3x3 convolution of one group at stride 2: the matrix units over the same cells, each
+        // block's columns gathered (every second one of the input).
+        if conv_strided_on_the_matrix_units(&words) {
+            let cells_x = wo.div_ceil(16);
+            let cells_m = m.div_ceil(16);
+            words[27] = word(cells_x)?;
+            words[28] = word(cells_m)?;
+            return Ok(Step {
+                pipeline: &self.conv_strided,
+                words,
+                threads: usize::try_from(n * cells_m * ho * cells_x)
                     .map_err(|_| invalid("a cell count"))?
                     * 32,
             });
@@ -1071,6 +1116,8 @@ impl GraphEngine {
     pub(crate) fn reads_tap_weights(&self, pipeline: &MetalPipeline) -> bool {
         std::ptr::eq(pipeline, &self.conv_matrix)
             || std::ptr::eq(pipeline, &self.conv_matrix_chained)
+            || std::ptr::eq(pipeline, &self.conv_strided)
+            || std::ptr::eq(pipeline, &self.conv_strided_chained)
     }
 
     /// Every kernel a dispatch list may name, in one fixed order: a kept list names a kernel by
@@ -1087,6 +1134,8 @@ impl GraphEngine {
             &self.conv_tap,
             &self.conv_matrix,
             &self.conv_matrix_chained,
+            &self.conv_strided,
+            &self.conv_strided_chained,
             &self.maxpool,
             &self.map,
             &self.unary,

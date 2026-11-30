@@ -405,6 +405,10 @@ pub(crate) const MATRIX_CONV_CHANNELS: u32 = 16;
 /// The fewest output columns the matrix-unit convolution takes under a 3x3 kernel.
 pub(crate) const MATRIX_CONV_COLUMNS: u32 = 10;
 
+/// The fewest output columns of a 3x3 convolution at stride 2 the matrix units take: one tile of
+/// eight (`g_conv_mu_s2` gathers its columns, so a row's ends need no tile of their own).
+pub(crate) const MATRIX_STRIDED_COLUMNS: u32 = 8;
+
 /// Whether a row of a 3x3 convolution at unit steps is one the matrix units take: `wo` output
 /// columns from `wd` input columns under `pad_left` columns of padding, with at most one column of
 /// padding at each end and at least [`MATRIX_CONV_COLUMNS`] output columns (so no tile lies at
@@ -424,9 +428,11 @@ pub(crate) const fn tap_weight_bytes(m: usize, c: usize, taps: usize) -> usize {
 pub(crate) type TapFilter = (u32, u32, u32, u32);
 
 /// **The filters a load copies with the taps outermost**: every 3x3 Conv of one group at unit
-/// strides and dilations whose filter is a weight with input channels a multiple of 8 and at
-/// least [`MATRIX_CONV_CHANNELS`] output channels, on a row [`row_on_the_matrix_units`] takes.
-/// That is `graph_engine::conv_on_the_matrix_units` under a 2-D kernel (a Conv's extents are
+/// dilations whose filter is a weight with input channels a multiple of 8 and at least
+/// [`MATRIX_CONV_CHANNELS`] output channels, either at unit strides on a row
+/// [`row_on_the_matrix_units`] takes or at stride 2 both ways with at least
+/// [`MATRIX_STRIDED_COLUMNS`] output columns. That is `graph_engine::conv_on_the_matrix_units` and
+/// `graph_engine::conv_strided_on_the_matrix_units` under a 2-D kernel (a Conv's extents are
 /// static at admission), so a run finds each filter it names and the load copies no other. A
 /// function of the program and its weights' places, known at the load.
 ///
@@ -469,7 +475,7 @@ pub(crate) fn tap_filters(
         let [m, cg, kh, kw] = <[u64; 4]>::try_from(dims.as_slice()).ok()?;
         if *group != 1
             || (kh, kw) != (3, 3)
-            || strides.iter().any(|step| *step != 1)
+            || !(strides.as_slice() == [1, 1] || strides.as_slice() == [2, 2])
             || dilations.iter().any(|step| *step != 1)
             || cg % 8 != 0
             || m < u64::from(MATRIX_CONV_CHANNELS)
@@ -479,15 +485,26 @@ pub(crate) fn tap_filters(
         let extent = |value: u32, axis: usize| -> Option<u32> {
             u32::try_from(*program.dims_with(value, &none)?.get(axis)?).ok()
         };
-        let (Some(wd), Some(wo), Some(pad_left)) = (
-            reads.first().and_then(|x| extent(*x, 3)),
-            extent(*write, 3),
-            pads.get(1).and_then(|pad| u32::try_from(*pad).ok()),
-        ) else {
-            continue;
-        };
-        if !row_on_the_matrix_units(pad_left, wd, wo) {
-            continue;
+        if strides.as_slice() == [2, 2] {
+            // The strided rule asks only for enough output columns, so the widest request decides:
+            // a filter is copied where any request the load admits runs it on the matrix units.
+            let widest = program
+                .max_dims(*write)
+                .and_then(|dims| dims.get(3).copied());
+            if widest.is_none_or(|wo| wo < u64::from(MATRIX_STRIDED_COLUMNS)) {
+                continue;
+            }
+        } else {
+            let (Some(wd), Some(wo), Some(pad_left)) = (
+                reads.first().and_then(|x| extent(*x, 3)),
+                extent(*write, 3),
+                pads.get(1).and_then(|pad| u32::try_from(*pad).ok()),
+            ) else {
+                continue;
+            };
+            if !row_on_the_matrix_units(pad_left, wd, wo) {
+                continue;
+            }
         }
         let offset = *weight_offsets.get(index)?;
         let named = (

@@ -700,6 +700,132 @@ kernel void g_conv_mu(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
 template [[host_name("g_conv_mu")]] kernel void g_conv_mu<false>(GRAPH_ARGS_TYPES, device const uchar *);
 template [[host_name("g_conv_mu_chained")]] kernel void g_conv_mu<true>(GRAPH_ARGS_TYPES, device const uchar *);
 
+// g_conv_mu for a 3x3 kernel at stride 2 (`conv_strided_on_the_matrix_units`): the same cells of 16
+// output channels by 16 columns of one output row. A matrix unit loads eight neighbours and a stride
+// leaves none, so the cell's SIMD group gathers each block (eight input channels by the cell's 16
+// columns, every second column of the input, a column on the padding a zero) into the threadgroup's
+// memory and loads its two tiles from there. One pass over the taps inside the rows: an element's
+// value is its blocks' sum in tap order, then the bias (and the chain of words 31..63 in
+// `g_conv_mu_s2_chained`). The order is a function of the convolution's shape and the element alone;
+// it is not the reference's: held to Conv's dot bound, not to the bit. A zero times a filter value
+// that is not finite is a NaN, as the reference's padding gives; the word after the tap weights says
+// the same for a tap whose row lies on the padding, which is skipped. Words as g_conv_mu.
+template <bool CHAINED>
+kernel void g_conv_mu_s2(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
+    threadgroup float sums[8][256];
+    threadgroup float gathered[8][128];
+    const uint simd = (id % 256) / 32;
+    const uint lane = id % 32;
+    const uint cell = id / 32;
+    const uint c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13];
+    const uint kh = g.w[15], kw = g.w[16], ho = g.w[17], wo = g.w[18];
+    const uint sy = g.w[19], sx = g.w[20];
+    const uint pad_top = g.w[21], pad_left = g.w[22];
+    const uint cells_x = g.w[27], cells_m = g.w[28];
+    const uint cx = cell % cells_x;
+    const uint oy = (cell / cells_x) % ho;
+    const uint cm = (cell / (cells_x * ho)) % cells_m;
+    const uint batch = cell / (cells_x * ho * cells_m);
+    if (batch >= g.w[9]) {
+        return;
+    }
+    const uint depth = kh * kw * c;
+    const uint plane = h * width;
+    const uint co_cell = cm * 16, ox_cell = cx * 16;
+    const uint co_tile[2] = {min(co_cell, m - 8), min(co_cell + 8, m - 8)};
+    const uint ox_tile[2] = {min(ox_cell, wo - 8), min(ox_cell + 8, wo - 8)};
+    device const float *x = SRC(2, 3) + ulong(batch) * c * plane;
+    device const float *wt = (device const float *)(taps + g.w[29]);
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint ky = 0; ky < kh; ++ky) {
+        const int iy = int(oy * sy + ky) - int(pad_top);
+        if (iy < 0 || iy >= int(h)) {
+            continue;
+        }
+        for (uint kx = 0; kx < kw; ++kx) {
+            device const float *wk = wt + (ky * kw + kx) * c;
+            for (uint c0 = 0; c0 < c; c0 += 8) {
+                for (uint n = 0; n < 4; ++n) {
+                    const uint e = lane + 32 * n;
+                    const uint q = e % 16;
+                    const uint ox = ox_tile[q / 8] + q % 8;
+                    const int ix = int(ox * sx + kx) - int(pad_left);
+                    float v = 0.0f;
+                    if (ix >= 0 && ix < int(width)) {
+                        v = x[ulong(c0 + e / 16) * plane + uint(iy) * width + uint(ix)];
+                    }
+                    gathered[simd][e] = v;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_float8x8 a[2], b[2];
+                simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                simdgroup_load(b[0], &gathered[simd][0], 16);
+                simdgroup_load(b[1], &gathered[simd][8], 16);
+                for (uint i = 0; i < 2; ++i) {
+                    for (uint j = 0; j < 2; ++j) {
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            simdgroup_store(acc[i][j], &sums[simd][128 * i + 8 * j], 16);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device float *out = DST(0, 1) + ulong(batch) * m * ho * wo;
+    device const float *bias = SRC(6, 7);
+    const uint j = (lane % 16) / 8;
+    const uint ox = ox_tile[j] + lane % 8;
+    if (ox < ox_cell + 8 * j) {
+        return;
+    }
+    uint on_padding = 0;
+    for (uint ky = 0; ky < kh; ++ky) {
+        const int iy = int(oy * sy + ky) - int(pad_top);
+        for (uint kx = 0; kx < kw; ++kx) {
+            const int ix = int(ox * sx + kx) - int(pad_left);
+            if (iy < 0 || iy >= int(h) || ix < 0 || ix >= int(width)) {
+                on_padding |= 1u << (ky * kw + kx);
+            }
+        }
+    }
+    device const uint *not_finite = (device const uint *)(wt + ulong(m) * depth);
+    for (uint n = 0; n < 8; ++n) {
+        const uint r = (lane + 32 * n) / 16;
+        const uint i = r / 8;
+        const uint co = co_tile[i] + r % 8;
+        if (co < co_cell + 8 * i) {
+            continue;
+        }
+        float v = sums[simd][lane + 32 * n];
+        if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+            v = as_type<float>(0x7FC00000u);
+        }
+        if (g.w[8] != 0) {
+            v = v + bias[co];
+        }
+        const uint at = (co * ho + oy) * wo + ox;
+        if (CHAINED) {
+            const ChainSpan span{batch * m * ho * wo + at, 0, co, 0, 1, ho * wo, m};
+            chain_values<1, 1>(g, 31, &v, span, arena, outputs, weights, inputs);
+        }
+        out[at] = v;
+    }
+}
+
+template [[host_name("g_conv_mu_s2")]] kernel void g_conv_mu_s2<false>(GRAPH_ARGS_TYPES, device const uchar *);
+template [[host_name("g_conv_mu_s2_chained")]] kernel void g_conv_mu_s2<true>(GRAPH_ARGS_TYPES, device const uchar *);
+
 // MaxPool-8 on NCHW f32 (a NaN in the window gives NaN). w: 0/1 destination, 2/3 x, 4 planes (n * c),
 // 5 h, 6 w, 7 ho, 8 wo, 9 kh, 10 kw, 11 sh, 12 sw, 13 pad top, 14 pad left, 15 total.
 kernel void g_maxpool(GRAPH_ARGS) {

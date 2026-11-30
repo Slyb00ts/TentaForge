@@ -240,7 +240,7 @@ fn engine_or_skip(device: &MetalDevice) -> Option<GraphEngine> {
 }
 
 /// (n, c, h, w, m, cg, kh, kw, stride, pad): a depthwise 3x3 with partial column tiles, a strided
-/// dense 3x3, two pointwise convolutions the matrix units take (one with a partial position tile), and
+/// dense 3x3 (`g_conv_mu_s2`'s epilogue), two pointwise convolutions the matrix units take (one with a partial position tile), and
 /// a dense 3x3 and a pointwise convolution of odd extents `g_conv_mu` takes.
 const CONVOLUTIONS: [[u32; 10]; 6] = [
     [1, 16, 13, 13, 24, 16, 3, 3, 1, 1],

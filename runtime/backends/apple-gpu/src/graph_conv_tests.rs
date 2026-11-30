@@ -82,6 +82,7 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
         .iter()
         .chain(EDGES.iter())
         .chain(MATRIX_UNIT.iter())
+        .chain(STRIDED_MATRIX_UNIT.iter())
         .chain(KEPT_ON_TILES.iter())
         .collect();
     let (mut runs, mut tile_runs, mut picked_tiled, mut picked_matrix, mut elements) =
@@ -194,6 +195,12 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                 chosen.pipeline.function()
             );
             assert!(
+                !STRIDED_MATRIX_UNIT.contains(shape)
+                    || chosen.pipeline.function() == "g_conv_mu_s2",
+                "shape #{index} {shape:?} left the strided matrix units for {}",
+                chosen.pipeline.function()
+            );
+            assert!(
                 !KEPT_ON_TILES.contains(shape)
                     || chosen.pipeline.function().starts_with("g_conv_c"),
                 "shape #{index} {shape:?} left the register tiles for {}",
@@ -252,11 +259,12 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
         }
     }
     eprintln!(
-        "graph conv: {} shapes ({} recorded, {} edge, {} named for the matrix units, {} beside them kept on tiles), {runs} runs with and without bias and with infinities and a NaN, {tile_runs} tile launches (every tile each shape admits) compared with the reference, {elements} outputs per kernel, engine picked tiled {picked_tiled}, matrix-unit {picked_matrix} (worst finite error {worst_ratio:.3} of its bound); the tiled kernels equal the reference to_bits (NaN by NaN-ness)",
+        "graph conv: {} shapes ({} recorded, {} edge, {} named for the matrix units, {} for them at stride 2, {} beside them kept on tiles), {runs} runs with and without bias and with infinities and a NaN, {tile_runs} tile launches (every tile each shape admits) compared with the reference, {elements} outputs per kernel, engine picked tiled {picked_tiled}, matrix-unit {picked_matrix} (worst finite error {worst_ratio:.3} of its bound); the tiled kernels equal the reference to_bits (NaN by NaN-ness)",
         shapes.len(),
         RECORDED.len(),
         EDGES.len(),
         MATRIX_UNIT.len(),
+        STRIDED_MATRIX_UNIT.len(),
         KEPT_ON_TILES.len()
     );
 }
@@ -306,8 +314,8 @@ fn conv_bits(
 
 /// **A row of a matrix-unit convolution is the same bits alone and inside a batch**: the kernel a
 /// convolution takes and the order of an element's sum are functions of the convolution's shape,
-/// and a batch is more cells of the same sums. Every shape named for `g_conv_mu`, with a bias, run
-/// as a batch of three rows and each row alone.
+/// and a batch is more cells of the same sums. Every shape named for `g_conv_mu` and for
+/// `g_conv_mu_s2`, with a bias, run as a batch of three rows and each row alone.
 #[test]
 fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -317,7 +325,12 @@ fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() 
     };
     let engine = GraphEngine::new(&device).expect("the graph kernels");
     const ROWS: usize = 3;
-    for (index, shape) in MATRIX_UNIT.iter().enumerate() {
+    let named = MATRIX_UNIT.iter().map(|shape| (shape, "g_conv_mu")).chain(
+        STRIDED_MATRIX_UNIT
+            .iter()
+            .map(|shape| (shape, "g_conv_mu_s2")),
+    );
+    for (index, (shape, kernel)) in named.enumerate() {
         let mut words = [0_u32; WORDS];
         words[9..26].copy_from_slice(&shape[1..18]);
         let [c, h, wd, m, cg, kh, kw, ho, wo] =
@@ -341,7 +354,7 @@ fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() 
         };
         let (together, alone) = (step_of(ROWS), step_of(1));
         assert!(
-            together.pipeline.function() == "g_conv_mu" && alone.pipeline.function() == "g_conv_mu",
+            together.pipeline.function() == kernel && alone.pipeline.function() == kernel,
             "shape #{index} {shape:?}: the kernel follows the batch ({} alone, {} together)",
             alone.pipeline.function(),
             together.pipeline.function()
@@ -402,9 +415,13 @@ fn tap_weights_are_the_filters_values_with_the_taps_outermost() {
     assert_eq!(out.len(), (flags + m) * 4);
 }
 
+/// A timed convolution: its name, `c`, `h`, `w`, `m`, the kernel's side, the padding, the stride.
+type RateCase = (&'static str, u32, u32, u32, u32, u32, u32, u32);
+
 /// **A timing, not a check**: the device's rate on the convolutions the detectors spend their time
 /// in, on the register tiles (the reference's order of the sum) and, for the same count of
-/// products written as a pointwise product, on the matrix units (another order). Each kernel runs
+/// products written as a pointwise product, on the matrix units (another order); a convolution at
+/// stride 2 on the strided matrix-unit kernel and on the tiles it left. Each kernel runs
 /// repeated in one command buffer long enough for the device to hold its clock; the best of five.
 #[test]
 #[ignore = "a timing, not a check: run alone with --nocapture"]
@@ -415,23 +432,35 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
         return;
     };
     let engine = GraphEngine::new(&device).expect("the graph kernels");
-    // (name, c, h, w, m, k, pad): one group, stride 1.
-    let cases: [(&str, u32, u32, u32, u32, u32, u32); 10] = [
-        ("3x3 96>96 at 26x26", 96, 26, 26, 96, 3, 1),
-        ("the same products pointwise", 864, 26, 32, 96, 1, 0),
-        ("3x3 64>64 at 80x80", 64, 80, 80, 64, 3, 1),
-        ("the same products pointwise", 576, 80, 80, 64, 1, 0),
-        ("3x3 64>64 at 20x20", 64, 20, 20, 64, 3, 1),
-        ("the same products pointwise", 576, 20, 20, 64, 1, 0),
-        ("3x3 192>192 at 13x13", 192, 13, 13, 192, 3, 1),
-        ("the same products pointwise", 1728, 13, 16, 192, 1, 0),
-        ("1x1 384>192 at 13x13", 384, 13, 13, 192, 1, 0),
-        ("the same products pointwise", 384, 13, 16, 192, 1, 0),
+    // (name, c, h, w, m, k, pad, stride): one group. A stride-2 case is timed on the kernel the
+    // engine picks and on the register tiles it left.
+    let cases: [RateCase; 16] = [
+        ("3x3 96>96 at 26x26", 96, 26, 26, 96, 3, 1, 1),
+        ("the same products pointwise", 864, 26, 32, 96, 1, 0, 1),
+        ("3x3 64>64 at 80x80", 64, 80, 80, 64, 3, 1, 1),
+        ("the same products pointwise", 576, 80, 80, 64, 1, 0, 1),
+        ("3x3 64>64 at 20x20", 64, 20, 20, 64, 3, 1, 1),
+        ("the same products pointwise", 576, 20, 20, 64, 1, 0, 1),
+        ("3x3 192>192 at 13x13", 192, 13, 13, 192, 3, 1, 1),
+        ("the same products pointwise", 1728, 13, 16, 192, 1, 0, 1),
+        ("1x1 384>192 at 13x13", 384, 13, 13, 192, 1, 0, 1),
+        ("the same products pointwise", 384, 13, 16, 192, 1, 0, 1),
+        ("3x3 s2 24>48 at 208x208", 24, 208, 208, 48, 3, 1, 2),
+        ("3x3 s2 48>96 at 104x104", 48, 104, 104, 96, 3, 1, 2),
+        ("3x3 s2 96>96 at 52x52", 96, 52, 52, 96, 3, 1, 2),
+        ("3x3 s2 96>192 at 52x52", 96, 52, 52, 192, 3, 1, 2),
+        ("3x3 s2 192>192 at 26x26", 192, 26, 26, 192, 3, 1, 2),
+        ("3x3 s2 192>384 at 26x26", 192, 26, 26, 384, 3, 1, 2),
     ];
-    for (name, c, h, w, m, k, pad) in cases {
+    for (name, c, h, w, m, k, pad, stride) in cases {
         let mut words = [0_u32; WORDS];
-        let (ho, wo) = (h + 2 * pad + 1 - k, w + 2 * pad + 1 - k);
-        words[9..26].copy_from_slice(&[1, c, h, w, m, c, k, k, ho, wo, 1, 1, pad, pad, 1, 1, m]);
+        let (ho, wo) = (
+            (h + 2 * pad - k) / stride + 1,
+            (w + 2 * pad - k) / stride + 1,
+        );
+        words[9..26].copy_from_slice(&[
+            1, c, h, w, m, c, k, k, ho, wo, stride, stride, pad, pad, 1, 1, m,
+        ]);
         let (x_len, w_len, out_len) = (
             (c * h * w) as usize,
             (m * c * k * k) as usize,
@@ -441,7 +470,11 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
         words[2] = 3;
         words[4] = 2;
         words[26] = out_len as u32;
-        let step = engine.conv_step(words).expect("a step");
+        let picked = engine.conv_step(words).expect("a step");
+        let mut steps = vec![picked];
+        if stride > 1 {
+            steps.push(engine.conv_tiled_step(words).expect("a tiled step"));
+        }
         let mut set = vec![
             device.allocate(16).expect("arena"),
             device.allocate(out_len * 4 + 64).expect("outputs"),
@@ -460,30 +493,32 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
         set[3]
             .as_bytes_mut()
             .copy_from_slice(&bytes_of(&fill(1, x_len)));
-        let (mut repeats, mut best) = (1_usize, f64::INFINITY);
-        for round in 0..6 {
-            let mut batch = device.batch(&mut set).expect("batch");
-            for _ in 0..repeats {
-                let block = step_block(&step.words);
-                let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
-                let pipeline = step.pipeline;
-                batch
-                    .encode(move |set| step_dispatch(set, pipeline, block, groups))
-                    .expect("encode");
+        for step in &steps {
+            let (mut repeats, mut best) = (1_usize, f64::INFINITY);
+            for round in 0..6 {
+                let mut batch = device.batch(&mut set).expect("batch");
+                for _ in 0..repeats {
+                    let block = step_block(&step.words);
+                    let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
+                    let pipeline = step.pipeline;
+                    batch
+                        .encode(move |set| step_dispatch(set, pipeline, block, groups))
+                        .expect("encode");
+                }
+                let seconds = batch.finish().expect("ran").gpu_seconds / repeats as f64;
+                if round == 0 {
+                    repeats = ((0.03 / seconds.max(1e-7)) as usize).clamp(1, 512);
+                } else {
+                    best = best.min(seconds);
+                }
             }
-            let seconds = batch.finish().expect("ran").gpu_seconds / repeats as f64;
-            if round == 0 {
-                repeats = ((0.03 / seconds.max(1e-7)) as usize).clamp(1, 512);
-            } else {
-                best = best.min(seconds);
-            }
+            let flops = 2.0 * f64::from(m) * f64::from(c) * f64::from(k * k) * f64::from(ho * wo);
+            eprintln!(
+                "{name:<30} {:<20} {:>8.1} us {:>7.2} TFLOP/s",
+                step.pipeline.function(),
+                best * 1e6,
+                flops / best / 1e12
+            );
         }
-        let flops = 2.0 * f64::from(m) * f64::from(c) * f64::from(k * k) * f64::from(ho * wo);
-        eprintln!(
-            "{name:<30} {:<20} {:>8.1} us {:>7.2} TFLOP/s",
-            step.pipeline.function(),
-            best * 1e6,
-            flops / best / 1e12
-        );
     }
 }
