@@ -75,7 +75,7 @@ use tenta_model_runtime::{
 };
 use tenta_quant::BackendId;
 use tenta_tensor_processors::{
-    GraphPort, IMAGE_LIMITS, PPOCR_DET, PortElement, PortMismatch, Profile, SCRFD,
+    GraphPort, HSEMOTION, IMAGE_LIMITS, PPOCR_DET, PortElement, PortMismatch, Profile, SCRFD,
     TensorProcessorRefusal, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
 };
 
@@ -707,8 +707,9 @@ pub fn largest_route_body(inputs: &[GraphPortRepr], profile: Option<&Profile>) -
 /// listed by none of them serves raw tensors only. YuNet runs on every graph backend; YOLOX-tiny joins with
 /// `onnx-graph` version 2 (Concat, Mul and Slice; ADR-0045 amendment of 2026-11-01); the other detector profiles join
 /// when their graphs do.
-pub const DETECTION_PROFILES: &[&Profile] =
-    &[&YUNET, &YOLOX, &SCRFD, &PPOCR_DET, &YOLO_FACE, &YOLO_POSE];
+pub const DETECTION_PROFILES: &[&Profile] = &[
+    &YUNET, &YOLOX, &SCRFD, &PPOCR_DET, &YOLO_FACE, &YOLO_POSE, &HSEMOTION,
+];
 
 /// **The input symbols a detector file leaves free, bound to the profile's frame side** when a load names no bindings
 /// (`(profile name, symbols)`): SCRFD declares its input `[1,3,?,?]` and its decoder is built for the 640 frame.
@@ -727,6 +728,8 @@ const PROFILE_SYMBOLS: &[ProfileSymbols] = &[
             ("DynamicDimension.2", None),
         ],
     ),
+    // HSEmotion declares `[batch_size, 3, 224, 224]`: one image a run
+    ("hsemotion-v1", &[("batch_size", Some(1))]),
 ];
 
 /// The transform pin of the recognizer whose graph ends in the device pick (the processor chain of its declaration).
@@ -817,6 +820,7 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 1] = [(
         "yolox-v1",
         "yunet-v1",
         "scrfd-v1",
+        "hsemotion-v1",
     ],
 )];
 
@@ -920,7 +924,7 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
     (
         AMD_REALIZATION_ID,
         4,
-        &["yolox-v1", "yolo-pose-v1", "yolo-face-v1"],
+        &["yolox-v1", "yolo-pose-v1", "yolo-face-v1", "hsemotion-v1"],
     ),
     (
         APPLE_GPU_REALIZATION_ID,
@@ -955,10 +959,14 @@ fn detection_profile_of_digest(digest: &[u8; 32]) -> Option<&'static str> {
 /// The bindings a load of `bytes` gets from the detector profile that lists its file, if any.
 fn profile_bindings(bytes: &[u8]) -> Vec<(String, u64)> {
     use sha2::Digest as _;
-    let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+    bindings_of_digest(&sha2::Sha256::digest(bytes).into())
+}
+
+/// The bindings of the file of `digest`: its profile's row of [`PROFILE_SYMBOLS`], none where no profile lists it.
+fn bindings_of_digest(digest: &[u8; 32]) -> Vec<(String, u64)> {
     DETECTION_PROFILES
         .iter()
-        .find(|profile| profile.applies_to(&digest))
+        .find(|profile| profile.applies_to(digest))
         .and_then(|profile| {
             let (_, symbols) = PROFILE_SYMBOLS
                 .iter()
@@ -3200,7 +3208,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(wide(nvidia), ["yunet-v1", "yolox-v1", "ppocr-det-v1"]);
-        assert_eq!(wide(amd), ["yolox-v1", "yolo-face-v1", "yolo-pose-v1"]);
+        assert_eq!(
+            wide(amd),
+            ["yolox-v1", "yolo-face-v1", "yolo-pose-v1", "hsemotion-v1"]
+        );
         let apple = super::APPLE_GPU_REALIZATION_ID;
         assert_eq!(
             wide(apple),
@@ -3639,6 +3650,54 @@ mod tests {
                         .any(|profile| profile.name == *name),
                     "{backend} {name}"
                 );
+            }
+        }
+    }
+
+    /// **A classifier is a detection profile with its own rows** (ADR-0045 amendment of 2026-11-30, a classifier's answer): HSEmotion's file and
+    /// that file with the byte input are both `hsemotion-v1`; a load of either binds the free batch symbol to 1, one image a run; AMD loads it
+    /// with four seats and a call as wide, a backend with no row with one; and every name a row of the three tables lists is a listed profile.
+    ///
+    /// **Mutations.** Take `hsemotion-v1` out of `DETECTION_PROFILES`, out of `PROFILE_SYMBOLS`, or out of AMD's row of
+    /// `OVERLAPPED_DETECTORS` or `BYTE_INPUT_DETECTORS`; bind the batch symbol to the frame side.
+    #[test]
+    fn a_classifier_is_a_detection_profile_with_its_own_rows() {
+        let profile = &tenta_tensor_processors::HSEMOTION;
+        let amd = super::AMD_REALIZATION_ID;
+        let (&[source], &[bytes]) = (profile.fingerprints, profile.byte_fingerprints) else {
+            panic!("one file and its byte input");
+        };
+        assert!(!profile.takes_bytes(&source) && profile.takes_bytes(&bytes));
+        for digest in [source, bytes] {
+            assert_eq!(
+                super::detection_profile_of_digest(&digest),
+                Some("hsemotion-v1")
+            );
+            assert_eq!(
+                super::bindings_of_digest(&digest),
+                [("batch_size".to_owned(), 1)]
+            );
+            assert_eq!(super::family_of_digest(&digest, amd), (4, 4));
+            assert_eq!(super::family_of_digest(&digest, "cpu"), (1, 1));
+        }
+        assert_eq!(super::byte_input_profile(&source, amd), Some(profile));
+        assert_eq!(super::byte_input_profile(&source, "cpu"), None);
+        let listed = |name: &str| {
+            super::DETECTION_PROFILES
+                .iter()
+                .any(|profile| profile.name == name)
+        };
+        for (name, _) in super::PROFILE_SYMBOLS {
+            assert!(listed(name), "{name}");
+        }
+        for (backend, _, names) in super::OVERLAPPED_DETECTORS {
+            for name in names {
+                assert!(listed(name), "{backend} {name}");
+            }
+        }
+        for (backend, names) in super::BYTE_INPUT_DETECTORS {
+            for name in names {
+                assert!(listed(name), "{backend} {name}");
             }
         }
     }

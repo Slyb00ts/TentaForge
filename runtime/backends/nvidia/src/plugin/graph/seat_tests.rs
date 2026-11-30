@@ -33,7 +33,9 @@ fn load(path: &str, bindings: &[(&str, u64)], pick: bool, seats: usize) -> Optio
     use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
     let file = cached(path)?;
     let file = if pick {
-        tenta_serving::graph::graph_file(file).ok()?.0
+        tenta_serving::graph::graph_file(file, tenta_serving::graph::NVIDIA_REALIZATION_ID)
+            .ok()?
+            .0
     } else {
         file
     };

@@ -36,7 +36,7 @@ ONNX Runtime:
 | Whisper (tiny to large-v3-turbo) | speech to text; a long recording is cut at quiet frames into independent windows decoded side by side (`--speech-windows`) | ✅ | ✅ | ✅ | ✅ |
 | Piper | text to speech | ✅ | ✅ | ✅ | ✅ |
 | Supertonic-3 | text to speech, selectable voices | 🟡 | 🟡 | 🟡 | 🟡 |
-| YuNet, PaddleOCR (ONNX) | face detection, OCR | 🟡 | 🟡 | 🟡 | ✅ |
+| YuNet, SCRFD, YOLO face / pose, YOLOX, HSEmotion, PaddleOCR (ONNX) | face, person and pose detection, emotion classification, OCR | 🟡 | 🟡 | 🟡 | ✅ |
 
 ✅ supported · 🟡 runs, not fully qualified yet · — not supported
 
@@ -195,7 +195,7 @@ requests.
 | `POST /v1/rerank` | Reranking |
 | `POST /v1/audio/transcriptions`, `/v1/audio/translations` | Speech to text (WAV) |
 | `POST /v1/audio/speech` | Text to speech |
-| `POST /v1/vision/detect`, `/v1/vision/ocr` | Face detection and OCR from a JPEG or PNG |
+| `POST /v1/vision/detect`, `/v1/vision/ocr` | Detection, classification and OCR from a JPEG or PNG |
 | `GET /v1/models`, `GET /v1/stats` | Served models and live statistics |
 
 ```sh

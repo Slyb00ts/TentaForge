@@ -860,7 +860,7 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
                 s.layout,
             ))],
             DecoderKind::Yolox(_) => vec![bytes(&yolox_values(6301))],
-            DecoderKind::YuNet | DecoderKind::Db(_) => unreachable!(),
+            DecoderKind::YuNet | DecoderKind::Db(_) | DecoderKind::Classes(_) => unreachable!(),
         };
         let views: Vec<&[u8]> = outputs.iter().map(Vec::as_slice).collect();
         let g = geometry_for(&profile, 1280, 720);
@@ -875,7 +875,7 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
             DecoderKind::Yolox(Some(keep)) if keep == YOLOX_VEHICLES => "yolox-vehicles",
             DecoderKind::Yolox(Some(_)) => "yolox-persons",
             DecoderKind::Yolox(None) => "yolox-all",
-            DecoderKind::YuNet | DecoderKind::Db(_) => unreachable!(),
+            DecoderKind::YuNet | DecoderKind::Db(_) | DecoderKind::Classes(_) => unreachable!(),
         };
         let golden = text("s4-goldens.txt");
         let expected = golden
@@ -891,4 +891,99 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
         assert_eq!(digest(&response.detections), expected["sha256"]);
         assert_clean(&response.detections);
     }
+}
+
+/// **A classifier's scores answer one detection a class, the softmax's probabilities, the likeliest first** (`decode-classes`
+/// v1): each probability is the written restatement's (`tenta-exp(x - largest)` over their sum taken in class order, in
+/// binary64, rounded to binary32), a tie stays in class order, the box is the whole image and the payload the class; the
+/// threshold keeps the classes at or above it; scores that are no number, or of another count, have no answer.
+/// **Mutation caught:** the sum taken without the largest score subtracted (an overflow to infinity on large scores); the
+/// classes left in class order; the box left on the canvas; the threshold compared before the softmax.
+#[test]
+fn a_classifiers_scores_answer_the_softmax_a_class_the_likeliest_first() {
+    use tenta_numerics::tenta_exp;
+    let restated = |scores: &[f32]| -> Vec<f32> {
+        let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let powers: Vec<f64> = scores
+            .iter()
+            .map(|score| tenta_exp(f64::from(*score) - f64::from(largest)))
+            .collect();
+        let mut sum = 0.0_f64;
+        for power in &powers {
+            sum += power;
+        }
+        powers.iter().map(|power| (power / sum) as f32).collect()
+    };
+    let g = geometry_for(&HSEMOTION, 320, 447);
+    for scores in [
+        vec![1.0_f32, 3.0, 2.0, 3.0, -4.5, 0.25, 0.0, 2.999],
+        // scores a plain exponential overflows on
+        vec![900.0, 905.5, 899.0, 905.5, 100.0, -900.0, 904.0, 0.0],
+        vec![0.0; 8],
+    ] {
+        let probabilities = restated(&scores);
+        let answer = HSEMOTION
+            .answer(
+                &[&bytes(&scores)],
+                &g,
+                HSEMOTION.thresholds(None, None).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            answer.detections.len(),
+            8,
+            "every class at the default threshold"
+        );
+        assert_eq!((answer.candidates, answer.cut), (8, 0));
+        let mut order: Vec<u32> = (0..8).collect();
+        order.sort_by(|a, b| probabilities[*b as usize].total_cmp(&probabilities[*a as usize]));
+        for (detection, class) in answer.detections.iter().zip(&order) {
+            assert_eq!(
+                detection.payload,
+                DetectionPayload::Class(*class),
+                "{scores:?}"
+            );
+            assert_eq!(
+                detection.score.to_bits(),
+                probabilities[*class as usize].to_bits(),
+                "{scores:?} class {class}"
+            );
+            assert_eq!(detection.bbox, [0.0, 0.0, 320.0, 447.0], "the whole image");
+        }
+        let total: f64 = answer.detections.iter().map(|d| f64::from(d.score)).sum();
+        assert!((total - 1.0).abs() < 1e-6, "{scores:?}: {total}");
+        // the threshold keeps the classes at or above it, compared with the probability
+        let at = probabilities[order[2] as usize];
+        let kept = HSEMOTION
+            .answer(
+                &[&bytes(&scores)],
+                &g,
+                HSEMOTION.thresholds(Some(f64::from(at)), None).unwrap(),
+            )
+            .unwrap();
+        let expected = probabilities.iter().filter(|p| **p >= at).count();
+        assert_eq!(kept.detections.len(), expected, "{scores:?}");
+        assert!(kept.detections.iter().all(|d| d.score >= at));
+    }
+    let thresholds = HSEMOTION.thresholds(None, None).unwrap();
+    for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut scores = vec![0.5_f32; 8];
+        scores[3] = hostile;
+        assert_eq!(
+            HSEMOTION.answer(&[&bytes(&scores)], &g, thresholds),
+            Err(TensorProcessorRefusal::NonFiniteAnswer),
+            "{hostile}"
+        );
+    }
+    for count in [0, 7, 9] {
+        assert!(matches!(
+            HSEMOTION.answer(&[&bytes(&vec![0.5_f32; count])], &g, thresholds),
+            Err(TensorProcessorRefusal::ProfilePorts { .. })
+        ));
+    }
+    assert!(matches!(
+        HSEMOTION.answer(&[&bytes(&[0.5; 8]), &bytes(&[0.5; 8])], &g, thresholds),
+        Err(TensorProcessorRefusal::ProfilePorts { .. })
+    ));
+    assert_eq!(HSEMOTION_CLASSES.len(), 8);
 }

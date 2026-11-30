@@ -397,6 +397,54 @@ pub struct YoloClass {
     pub group: u32,
 }
 
+/// **`decode-classes` v1**: a classifier's one output, `[1, classes]` scores, as one candidate a class.
+///
+/// The probabilities are the softmax of the scores in binary64: `e[k] = tenta-exp(x[k] - m)` with `m` the largest score,
+/// their sum taken in class order from zero, `p[k] = e[k] / sum`, then rounded to binary32. A class whose probability is at
+/// or above the threshold is a candidate: its score the probability, its box the whole canvas (the classifier saw the whole
+/// image), its payload the class. The candidates come in descending score, a tie in class order; nothing suppresses them.
+///
+/// # Errors
+/// `FrameExtent` for an invalid canvas; `ProfilePorts` for a byte-length mismatch; `NonFiniteAnswer` where a score is not
+/// a number or is infinite: a classifier that answers no number has no answer.
+pub fn decode_classes(
+    output: &[u8],
+    classes: u32,
+    side: u32,
+    score_threshold: f32,
+) -> Result<Vec<Candidate>, TensorProcessorRefusal> {
+    canvas(side)?;
+    check_length(output, classes as usize, 1, 0)?;
+    let scores: Vec<f64> = values(output).map(f64::from).collect();
+    if scores.is_empty() || scores.iter().any(|score| !score.is_finite()) {
+        return Err(TensorProcessorRefusal::NonFiniteAnswer);
+    }
+    let largest = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let powers: Vec<f64> = scores
+        .iter()
+        .map(|score| tenta_exp(score - largest))
+        .collect();
+    let mut sum = 0.0_f64;
+    for power in &powers {
+        sum += power;
+    }
+    let extent = f64::from(side);
+    let mut candidates: Vec<Candidate> = (0_u32..)
+        .zip(&powers)
+        .map(|(class, power)| (class, (power / sum) as f32))
+        .filter(|(_, probability)| passes(*probability, score_threshold))
+        .map(|(class, probability)| Candidate {
+            score: probability,
+            bbox: [0.0, 0.0, extent, extent],
+            group: class,
+            payload: CandidatePayload::Class(class),
+        })
+        .collect();
+    // stable: equal probabilities stay in class order
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    Ok(candidates)
+}
+
 /// Decodes YOLOX's anchor-major `[1, A, 85]` (§5.4). `None` keeps all winning classes in group
 /// zero; a deployment's keep set maps each winning class to its output-label group.
 ///

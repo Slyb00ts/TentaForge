@@ -64,6 +64,8 @@ pub enum DecoderKind {
     Yolox(Option<&'static [crate::decode::YoloClass]>),
     /// `decode-db` v1: oriented text boxes from a probability map, no NMS.
     Db(crate::db::DbSpec),
+    /// `decode-classes` v1: a classifier's scores of this many classes, one detection a class over the whole image, no NMS.
+    Classes(u32),
 }
 
 /// The thresholds of one request: the profile's, or an override admitted once (§4.3, §5.5).
@@ -255,6 +257,7 @@ fn candidates_and_keypoints(decoder: DecoderKind, side: u32) -> (u64, u64) {
         DecoderKind::Yolo(spec) => (8400, spec.keypoints as u64),
         DecoderKind::Yolox(_) => (pyramid, 0),
         DecoderKind::Db(spec) => (spec.max_candidates as u64, 4),
+        DecoderKind::Classes(classes) => (u64::from(classes), 0),
     }
 }
 
@@ -522,6 +525,28 @@ impl Profile {
                 let count = boxes.len();
                 return Ok(Answer {
                     detections: finish(&boxes, geometry)?,
+                    candidates: count,
+                    cut: 0,
+                    thresholds,
+                });
+            }
+            DecoderKind::Classes(classes) => {
+                let &[output] = outputs else {
+                    return Err(TensorProcessorRefusal::ProfilePorts {
+                        port: 1,
+                        mismatch: PortMismatch::Count,
+                    });
+                };
+                // classes are not suppressed: every one at or above the threshold is answered, the likeliest first
+                let ranked = crate::decode::decode_classes(
+                    output,
+                    classes,
+                    self.fit.side,
+                    thresholds.score,
+                )?;
+                let count = ranked.len();
+                return Ok(Answer {
+                    detections: finish(&ranked, geometry)?,
                     candidates: count,
                     cut: 0,
                     thresholds,
@@ -836,6 +861,71 @@ pub const YOLOX_PERSONS_PROFILE: Profile = Profile {
     decoder: DecoderKind::Yolox(Some(&YOLOX_PERSONS)),
     score_threshold: 0.3,
     ..YOLOX
+};
+
+/// `enet_b0_8_best_afew.onnx`, the HSEmotion file of TentaFlow (`HSE-asavchenko/face-emotion-recognition`,
+/// `models/affectnet_emotions/onnx`).
+const HSEMOTION_SOURCE: [u8; 32] = [
+    0x7a, 0xa2, 0xea, 0x31, 0xc1, 0x31, 0x1f, 0x4f, 0x8a, 0xa9, 0xd3, 0xfd, 0xb0, 0x85, 0xd4, 0x18,
+    0xdd, 0x4e, 0x7a, 0x48, 0xc4, 0xb9, 0xed, 0x41, 0xdf, 0x8c, 0x04, 0x4f, 0x91, 0xd0, 0x21, 0x3f,
+];
+
+/// The SHA-256 of that file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const HSEMOTION_BYTES: [u8; 32] = [
+    0x76, 0x03, 0x8a, 0x03, 0x6b, 0xfb, 0x14, 0xf6, 0x2e, 0x99, 0x16, 0xc0, 0x8e, 0xc1, 0xd0, 0xe2,
+    0x39, 0xcc, 0x07, 0x7c, 0x48, 0x90, 0x55, 0xb7, 0xb5, 0xb7, 0x06, 0x35, 0x61, 0xb6, 0xcc, 0xca,
+];
+
+/// HSEmotion's one output: the scores of the eight AffectNet classes.
+const HSEMOTION_PORT_SPECS: [PortSpec; 1] = [PortSpec {
+    name: "output",
+    dims: &[1, 8],
+}];
+
+/// The classes of `hsemotion-v1` in the order of the detection answer's `class`: the eight AffectNet emotions.
+pub const HSEMOTION_CLASSES: [&str; 8] = [
+    "anger",
+    "contempt",
+    "disgust",
+    "fear",
+    "happiness",
+    "neutral",
+    "sadness",
+    "surprise",
+];
+
+/// `hsemotion-v1` (`decode-classes` v1): rgb8, bgr8 or nv12; the image (a face's crop) stretched to 224; R G B,
+/// `(p / 255 - mean) / std` with ImageNet's mean and standard deviation; the softmax of the eight scores. The answer is one
+/// detection a class at or above the score threshold (0 by default: every class), the likeliest first, its box the whole
+/// image and its `class` an index of [`HSEMOTION_CLASSES`]. The loaded file binds its free batch symbol to 1.
+pub const HSEMOTION: Profile = Profile {
+    name: "hsemotion-v1",
+    stages: &[
+        "nv12-rgb/1",
+        "resize-q8/1",
+        "fit/1",
+        "normalise/1",
+        "decode-classes/1",
+        "tenta-exp/1",
+    ],
+    accepts: [true; 3],
+    fit: FitSpec {
+        kind: FitKind::Stretch,
+        side: 224,
+        pad: 0,
+    },
+    normalise: NormaliseSpec {
+        order: ChannelOrder::Rgb,
+        divisor: 255.0,
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+    },
+    decoder: DecoderKind::Classes(8),
+    score_threshold: 0.0,
+    iou_threshold: 1.0,
+    ports: &HSEMOTION_PORT_SPECS,
+    fingerprints: &[HSEMOTION_SOURCE],
+    byte_fingerprints: &[HSEMOTION_BYTES],
 };
 
 #[cfg(test)]

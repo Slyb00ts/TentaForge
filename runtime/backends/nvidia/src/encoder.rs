@@ -337,6 +337,35 @@ struct PerLayerInput {
 /// The most inputs one pass carries.
 pub const PACKED_INPUTS: usize = 32;
 
+/// **The most rows one launch of a weight product reads, a table keyed by target** (`None`: every row of the pass in one
+/// launch). A product's grid walks the weight rows for every tile of tokens, so each block of weight rows reads the
+/// whole pass's input again: past the card's cache that input is fetched from memory once a block of weight rows. Cut
+/// into slabs of rows, each its own launch of the same kernel on the same tile, the input a slab reads stays cached.
+/// A row's product reads its own row alone, so the bits are the launch's whatever the cut
+/// (`tests/encoder_batch_invariance` holds an input to the bits it has alone across a slab's edge). On the GB10 the
+/// Q8 product of Qwen3-Reranker 4B cost 1.82 times as much a row in a pass of 8103 rows as in one of 2518; cut at 2560
+/// rows a request of 100 documents took 4.32 s where it took 6.30 (`evidence/TF-P02-104/gb10-reranker-slope-20261130.md`).
+/// The other targets keep the one launch until they measure it.
+const fn product_slab_rows(target: Target) -> Option<u32> {
+    match target {
+        Target::Sm121a => Some(2560),
+        _ => None,
+    }
+}
+
+/// The `(first row, rows)` of each launch of a product over `rows` rows on a tile of `tile` tokens: one launch where
+/// `limit` is `None` or holds them all, else the least number of slabs within `limit`, of equal length rounded up to
+/// whole tiles (the last takes what is left; a slab may pass `limit` by less than a tile).
+fn product_slabs(rows: u32, tile: u32, limit: Option<u32>) -> impl Iterator<Item = (u32, u32)> {
+    let per = match limit {
+        Some(limit) if limit > 0 && rows > limit => rows
+            .div_ceil(rows.div_ceil(limit))
+            .next_multiple_of(tile.max(1)),
+        _ => rows.max(1),
+    };
+    (0..rows.div_ceil(per)).map(move |index| (index * per, (rows - index * per).min(per)))
+}
+
 /// The device buffers of one pass, cut for `max_rows`.
 struct Scratch {
     ids: DeviceBuffer,
@@ -382,6 +411,8 @@ pub struct NvidiaEncoderEngine {
     _small_weights: Option<crate::driver::GrowableBuffer>,
     _small_steps: Option<crate::driver::GrowableBuffer>,
     kernels: Kernels,
+    /// The most rows one launch of a weight product reads on this card ([`product_slab_rows`]).
+    slab_rows: Option<u32>,
     layers: Vec<Layer>,
     embedding_codes: DeviceBuffer,
     embedding_scales: DeviceBuffer,
@@ -1032,6 +1063,7 @@ impl NvidiaEncoderEngine {
             _small_steps: small_steps,
             _class_accounts: class_accounts,
             kernels,
+            slab_rows: product_slab_rows(crate::engine::target_of(card)?),
             layers,
             embedding_codes,
             embedding_scales,
@@ -1189,8 +1221,8 @@ impl NvidiaEncoderEngine {
         out: &DeviceBuffer,
         rows: u32,
     ) -> R<()> {
-        let (g, product) = match q8_gemm::small_launch_config(w.k, w.n, rows) {
-            Some(g) => (g, &integer.product_small),
+        let (g, product, tile) = match q8_gemm::small_launch_config(w.k, w.n, rows) {
+            Some(g) => (g, &integer.product_small, q8_gemm::S8_SMALL_TOKENS),
             None => {
                 let tokens = q8_gemm::encoder_token_tile(w.n, rows, integer.multiprocessors);
                 let at = q8_gemm::S8_ENCODER_TILES
@@ -1199,25 +1231,38 @@ impl NvidiaEncoderEngine {
                     .ok_or("s8 product tile")?;
                 let g = q8_gemm::tiled_tokens_launch_config(w.k, w.n, rows, tokens)
                     .ok_or("s8 product launch")?;
-                (g, &integer.products[at])
+                (g, &integer.products[at], tokens)
             }
         };
-        product.launch(
-            g.grid,
-            g.block,
-            g.dynamic_shared_bytes,
-            &[
-                Arg::Ptr(&w.data),
-                Arg::Ptr(&w.scale),
-                Arg::Ptr(&integer.codes),
-                Arg::Ptr(&integer.scales),
-                Arg::Ptr(out),
-                Arg::U32(w.k),
-                Arg::U32(w.n),
-                Arg::U32(rows),
-            ],
-            None,
-        )?;
+        // the kernel and its tile are the pass's; the launch is cut into slabs of rows ([`product_slab_rows`])
+        let (k, n) = (w.k as usize, w.n as usize);
+        for (first, slab) in product_slabs(rows, tile, self.slab_rows) {
+            let (at, len) = (first as usize, slab as usize);
+            let codes = integer.codes.view(at * k, len * k).map_err(fail)?;
+            let scales = integer
+                .scales
+                .view(at * (k / 8), len * (k / 8))
+                .map_err(fail)?;
+            let out = out.view(at * n * 4, len * n * 4).map_err(fail)?;
+            let mut grid = g.grid;
+            grid[0] = slab.div_ceil(tile);
+            product.launch(
+                grid,
+                g.block,
+                g.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&w.data),
+                    Arg::Ptr(&w.scale),
+                    Arg::View(&codes),
+                    Arg::View(&scales),
+                    Arg::View(&out),
+                    Arg::U32(w.k),
+                    Arg::U32(w.n),
+                    Arg::U32(slab),
+                ],
+                None,
+            )?;
+        }
         Ok(())
     }
 
@@ -1261,51 +1306,73 @@ impl NvidiaEncoderEngine {
         let g = small_launch
             .or_else(|| q8_gemm_f16::f16_launch_config(w.k, w.n, rows))
             .ok_or("q8 half product launch")?;
-        if let Some(bias) = &w.bias {
-            let affine = if small {
-                &self.kernels.affine_product_small
+        // the kernel is the pass's; the launch is cut into slabs of rows ([`product_slab_rows`]). The small kernels run
+        // at most `F16_SMALL_LIMIT` rows, one launch
+        let limit = if small { None } else { self.slab_rows };
+        let (k, n) = (w.k as usize, w.n as usize);
+        for (first, slab) in product_slabs(rows, q8_gemm_f16::F16_TILE_TOKENS, limit) {
+            let (at, len) = (first as usize, slab as usize);
+            let input = self
+                .scratch
+                .input_half
+                .view(at * k * 2, len * k * 2)
+                .map_err(fail)?;
+            let out = out.view(at * n * 4, len * n * 4).map_err(fail)?;
+            let mut grid = g.grid;
+            if limit.is_some() {
+                grid[0] = slab.div_ceil(q8_gemm_f16::F16_TILE_TOKENS);
+            }
+            if let Some(bias) = &w.bias {
+                let affine = if small {
+                    &self.kernels.affine_product_small
+                } else {
+                    &self.kernels.affine_product
+                };
+                let sums = self
+                    .scratch
+                    .input_sums
+                    .view(at * (k / 8), len * (k / 8))
+                    .map_err(fail)?;
+                affine.launch(
+                    grid,
+                    g.block,
+                    0,
+                    &[
+                        Arg::Ptr(&w.data),
+                        Arg::Ptr(&w.scale),
+                        Arg::Ptr(bias),
+                        Arg::View(&input),
+                        Arg::View(&sums),
+                        Arg::View(&out),
+                        Arg::U32(w.k),
+                        Arg::U32(w.n),
+                        Arg::U32(slab),
+                    ],
+                    None,
+                )?;
+                continue;
+            }
+            let product = if small {
+                &self.kernels.product_small
             } else {
-                &self.kernels.affine_product
+                &self.kernels.product
             };
-            affine.launch(
-                g.grid,
+            product.launch(
+                grid,
                 g.block,
                 0,
                 &[
                     Arg::Ptr(&w.data),
                     Arg::Ptr(&w.scale),
-                    Arg::Ptr(bias),
-                    Arg::Ptr(&self.scratch.input_half),
-                    Arg::Ptr(&self.scratch.input_sums),
-                    Arg::Ptr(out),
+                    Arg::View(&input),
+                    Arg::View(&out),
                     Arg::U32(w.k),
                     Arg::U32(w.n),
-                    Arg::U32(rows),
+                    Arg::U32(slab),
                 ],
                 None,
             )?;
-            return Ok(());
         }
-        let product = if small {
-            &self.kernels.product_small
-        } else {
-            &self.kernels.product
-        };
-        product.launch(
-            g.grid,
-            g.block,
-            0,
-            &[
-                Arg::Ptr(&w.data),
-                Arg::Ptr(&w.scale),
-                Arg::Ptr(&self.scratch.input_half),
-                Arg::Ptr(out),
-                Arg::U32(w.k),
-                Arg::U32(w.n),
-                Arg::U32(rows),
-            ],
-            None,
-        )?;
         Ok(())
     }
 
@@ -1770,6 +1837,17 @@ impl NvidiaEncoderEngine {
                 (started.elapsed() - enqueued).as_secs_f64() * 1e3
             );
         }
+        // `--diagnostics nvidia-kernel-profile`: the time of each kernel of this pass, by name (diagnostic, to stderr)
+        if crate::diagnostics::kernel_profile_on() {
+            if let Ok(report) = crate::driver::profile::report() {
+                for (name, launches, ms) in report.iter().take(16) {
+                    eprintln!(
+                        "encoder profile inputs {batch} rows {rows} {name}: {launches} launches, {ms:.3} ms"
+                    );
+                }
+            }
+            crate::driver::profile::reset();
+        }
         synchronized
     }
 
@@ -1946,4 +2024,67 @@ fn rotary_table_divided(
         }
     }
     (cos, sin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Target, product_slab_rows, product_slabs};
+
+    /// **A product's slabs cover every row once, in order, each a whole number of tiles but the last, none past the
+    /// limit rounded up to a tile, and as few as the limit allows**; with no limit, or rows within it, one launch of
+    /// all the rows.
+    ///
+    /// **Mutations.** Start a slab at `index * limit` (rows between two slabs are skipped or read twice); drop the
+    /// rounding to whole tiles (a slab of the 8103-row pass starts inside a tile). On the card, a slab's output written
+    /// one row early fails `tests/encoder_batch_invariance` (an input's last state in a call of two).
+    #[test]
+    fn a_products_slabs_cover_its_rows_once_on_whole_tiles() {
+        for tile in [16u32, 40, 48, 56, 64] {
+            for limit in [None, Some(64), Some(1000), Some(2560)] {
+                for rows in [
+                    1u32, 15, 64, 999, 1000, 1001, 2518, 2560, 2561, 5120, 7816, 8103, 8192,
+                ] {
+                    let slabs: Vec<(u32, u32)> = product_slabs(rows, tile, limit).collect();
+                    let mut next = 0;
+                    for (index, &(first, length)) in slabs.iter().enumerate() {
+                        assert_eq!(first, next, "rows {rows} tile {tile} {limit:?}");
+                        assert!(length > 0);
+                        if index + 1 < slabs.len() {
+                            assert_eq!(length % tile, 0, "rows {rows} tile {tile} {limit:?}");
+                        }
+                        if let Some(limit) = limit {
+                            assert!(
+                                slabs.len() == 1 && rows <= limit
+                                    || length <= limit.next_multiple_of(tile),
+                                "rows {rows} tile {tile} {limit:?}: a slab of {length}"
+                            );
+                        }
+                        next = first + length;
+                    }
+                    assert_eq!(next, rows, "rows {rows} tile {tile} {limit:?}");
+                    match limit {
+                        Some(limit) if rows > limit => {
+                            assert!(slabs.len() as u32 <= rows.div_ceil(limit));
+                            assert!(slabs.len() > 1);
+                        }
+                        _ => assert_eq!(slabs, vec![(0, rows)]),
+                    }
+                }
+            }
+        }
+        // the passes of the note: 10 documents in one launch, 32 documents in four
+        assert_eq!(product_slabs(2518, 64, Some(2560)).count(), 1);
+        assert_eq!(
+            product_slabs(8103, 64, Some(2560)).collect::<Vec<_>>(),
+            vec![(0, 2048), (2048, 2048), (4096, 2048), (6144, 1959)]
+        );
+    }
+
+    /// The cut is the GB10's alone until another target measures it.
+    #[test]
+    fn only_the_gb10_cuts_a_product() {
+        assert_eq!(product_slab_rows(Target::Sm121a), Some(2560));
+        assert_eq!(product_slab_rows(Target::Sm86), None);
+        assert_eq!(product_slab_rows(Target::Sm89), None);
+    }
 }

@@ -100,9 +100,9 @@ pub use nms::{
 pub use normalise::{ChannelOrder, InputElement, NormaliseSpec, normalise};
 pub use ocr::{Crop, REC_CANVAS, REC_HEIGHT, REC_INPUT_BYTES, crop_quad, recognition_input};
 pub use profile::{
-    Answer, DecoderKind, GraphPort, PPOCR_DET, PortElement, PortSpec, Prepared, Profile, SCRFD,
-    Thresholds, YOLO_FACE, YOLO_POSE, YOLOX, YOLOX_PERSONS, YOLOX_PERSONS_PROFILE, YOLOX_VEHICLES,
-    YOLOX_VEHICLES_PROFILE, YUNET,
+    Answer, DecoderKind, GraphPort, HSEMOTION, HSEMOTION_CLASSES, PPOCR_DET, PortElement, PortSpec,
+    Prepared, Profile, SCRFD, Thresholds, YOLO_FACE, YOLO_POSE, YOLOX, YOLOX_PERSONS,
+    YOLOX_PERSONS_PROFILE, YOLOX_VEHICLES, YOLOX_VEHICLES_PROFILE, YUNET,
 };
 pub use refusal::{PortMismatch, TensorProcessorRefusal};
 pub use resize::{resize_q8, resize_q8_at};

@@ -1796,6 +1796,7 @@ fn the_listed_detectors_with_a_byte_input_are_the_files_their_profiles_pin() {
         ("yolo-face-v1", "yolov11n-face/model.onnx"),
         ("yolo-pose-v1", "yolov8n-pose/model.onnx"),
         ("yolox-v1", "yolox-tiny/yolox_tiny.onnx"),
+        ("hsemotion-v1", "hsemotion/enet_b0_8_best_afew.onnx"),
     ] {
         let profile = tenta_serving::graph::DETECTION_PROFILES
             .iter()
