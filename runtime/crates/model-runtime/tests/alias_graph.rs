@@ -269,3 +269,109 @@ fn an_operator_below_its_entrys_opset_builds_the_entrys_head() {
     let refused = at(8).expect_err("opset 8 is refused");
     assert!(refused.contains("UnregisteredVersion"), "{refused}");
 }
+
+/// The parts of two heads a backend reads: equal when two documents are one graph to it.
+fn same_head(x: &Built, y: &Built) -> bool {
+    x.profile_version == y.profile_version
+        && x.head.operations == y.head.operations
+        && x.head.records == y.head.records
+        && x.head.nodes == y.head.nodes
+        && x.head.values == y.head.values
+        && x.head.signature == y.head.signature
+        && x.head.schema_table == y.head.schema_table
+}
+
+fn ints(name: &str, values: &[i64]) -> Vec<u8> {
+    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    initializer(name, &[values.len() as u64], DTYPE_I64, &raw)
+}
+
+/// **A Flatten is the Reshape to the two extents its axis cuts the shape into** (ADR-0045 amendment of 2026-11-30, Flatten and the opset
+/// 11 Split): at every axis of a `[2, 3, 4]` operand, at opset 11 and 13, it builds the head of the Reshape to that shape, and an axis
+/// past the rank is refused.
+/// **Mutation caught:** the cut taken one axis late; the Flatten written with its `axis` in the record; the row taken out of
+/// `head_equivalent`.
+#[test]
+fn a_flatten_builds_the_head_of_its_reshape() {
+    let flatten = |opset: u64, axis: i64, out: &[u64]| {
+        build(&model(
+            &[node(
+                "Flatten",
+                &["x"],
+                &["y"],
+                &[int_attribute("axis", axis)],
+            )],
+            &[],
+            &[value_info("x", &[2, 3, 4])],
+            &value_info("y", out),
+            opset,
+        ))
+    };
+    for (axis, out) in [
+        (0, [1_u64, 24]),
+        (1, [2, 12]),
+        (2, [6, 4]),
+        (3, [24, 1]),
+        (-1, [6, 4]),
+        (-3, [1, 24]),
+    ] {
+        let shape = [out[0] as i64, out[1] as i64];
+        let reshape = build(&model(
+            &[node("Reshape", &["x", "shape"], &["y"], &[])],
+            &[ints("shape", &shape)],
+            &[value_info("x", &[2, 3, 4])],
+            &value_info("y", &out),
+            11,
+        ))
+        .expect("the Reshape builds");
+        for opset in [11, 13] {
+            let flat = flatten(opset, axis, &out).unwrap_or_else(|e| panic!("axis {axis}: {e}"));
+            assert!(same_head(&flat, &reshape), "axis {axis} at opset {opset}");
+        }
+    }
+    for axis in [4, -4] {
+        let refused = flatten(11, axis, &[1, 24]).expect_err("an axis past the rank");
+        assert!(refused.contains("axis"), "{refused}");
+    }
+}
+
+/// **A Split-11 is the Split-13 of the same sizes**: its `split` attribute, or equal parts where it names none, builds the head of the
+/// opset 13 node that takes the sizes as an operand.
+/// **Mutation caught:** the attribute not read (the sizes `[1, 3]` become equal parts and the node is refused or differs); the row
+/// taken out of `head_equivalent`.
+#[test]
+fn a_split_11_builds_the_head_of_the_split_13() {
+    let graph = |opset: u64, split: Vec<Vec<u8>>, operand: Option<&[i64]>| {
+        let mut inputs = vec!["x"];
+        let mut initializers = Vec::new();
+        if let Some(sizes) = operand {
+            inputs.push("sizes");
+            initializers.push(ints("sizes", sizes));
+        }
+        let mut attributes = vec![int_attribute("axis", 1)];
+        attributes.extend(split);
+        build(&model(
+            &[
+                node("Split", &inputs, &["a", "b"], &attributes),
+                node("Concat", &["b", "a"], &["y"], &[int_attribute("axis", 1)]),
+            ],
+            &initializers,
+            &[value_info("x", &[1, 4])],
+            &value_info("y", &[1, 4]),
+            opset,
+        ))
+    };
+    for sizes in [[1_i64, 3], [3, 1], [2, 2]] {
+        let later = graph(13, Vec::new(), Some(&sizes)).expect("the Split-13 builds");
+        let earlier = graph(11, vec![ints_attribute("split", &sizes)], None)
+            .unwrap_or_else(|e| panic!("sizes {sizes:?}: {e}"));
+        assert!(same_head(&earlier, &later), "sizes {sizes:?}");
+    }
+    // no sizes named: equal parts at both
+    let later = graph(13, Vec::new(), None).expect("the Split-13 builds");
+    let earlier = graph(11, Vec::new(), None).expect("the Split-11 builds");
+    assert!(same_head(&earlier, &later));
+    // sizes that do not fill the axis are refused
+    let refused = graph(11, vec![ints_attribute("split", &[1, 2])], None).expect_err("refused");
+    assert!(refused.contains("split"), "{refused}");
+}

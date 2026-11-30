@@ -909,6 +909,9 @@ fn broadcast_shapes(a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
     Some(out)
 }
 
+/// The resolved list a Flatten's rule leaves for its record: the shape of the Reshape it is.
+const FLATTEN_SHAPE: &str = "shape";
+
 /// A node's inferred result shape and its record's resolved lists.
 type NodeInference = (Vec<u64>, BTreeMap<&'static str, Vec<i64>>);
 
@@ -935,6 +938,28 @@ fn infer(
         | OnnxOperator::Constant => Ok((x, resolved)),
         // handled by the caller, which owns a node's several results
         OnnxOperator::Split => Err(Rule::ResultRank),
+        // the two extents `axis` cuts the shape into (an empty side is 1): the record is a Reshape's with that shape
+        OnnxOperator::Flatten => {
+            let rank = i64::try_from(x.len()).unwrap_or(0);
+            let axis = record_int(schema, "axis").unwrap_or(1);
+            let axis = if axis < 0 { axis + rank } else { axis };
+            let Some((first, second)) = usize::try_from(axis)
+                .ok()
+                .and_then(|cut| x.split_at_checked(cut))
+            else {
+                return Err(Rule::AttributeShape("axis"));
+            };
+            let extent = |side: &[u64]| {
+                side.iter()
+                    .try_fold(1_u64, |product, d| product.checked_mul(*d))
+                    .filter(|product| *product > 0)
+                    .and_then(|product| i64::try_from(product).ok())
+                    .ok_or(Rule::ResultExtent)
+            };
+            let (rows, columns) = (extent(first)?, extent(second)?);
+            resolved.insert(FLATTEN_SHAPE, vec![rows, columns]);
+            Ok((vec![rows.unsigned_abs(), columns.unsigned_abs()], resolved))
+        }
         // a float fill of the folded shape (the integer ones folded before)
         OnnxOperator::ConstantOfShape => {
             let Some(Folded::Ints(target)) = folded.get("shape") else {
@@ -1686,6 +1711,14 @@ fn fields_of(
     folded: &BTreeMap<&'static str, Folded>,
 ) -> Vec<OnnxGraphField> {
     let entry = schema.entry();
+    // a Flatten's record is the Reshape's its head names: the shape the rule computed, and no `axis`
+    if entry.operator == OnnxOperator::Flatten {
+        return resolved
+            .get(FLATTEN_SHAPE)
+            .map(|shape| OnnxGraphField::Ints(shape.clone()))
+            .into_iter()
+            .collect();
+    }
     let mut fields = Vec::new();
     for (attribute, value) in entry.attributes.iter().zip(schema.record().values()) {
         if let Some(values) = resolved.get(attribute.name) {
@@ -3124,6 +3157,7 @@ where
                 Some(Folded::Ints(values)) => values.len(),
                 _ => 0,
             },
+            OnnxOperator::Flatten => 2,
             _ => x_rank,
         };
         let (m3, c3) = infer_constants(operator);
@@ -3235,8 +3269,13 @@ where
                 return Err(refuse(target, node_refusal(Rule::AttributeShape("axis"))));
             };
             let count = node.outputs().len() as u64;
-            let sizes: Vec<i64> = match folded.get("split") {
-                Some(Folded::Ints(values)) => values.clone(),
+            // Split-11 carries the sizes as an attribute
+            let sizes: Vec<i64> = match folded
+                .get("split")
+                .cloned()
+                .or_else(|| record_ints(&schema, "split").map(Folded::Ints))
+            {
+                Some(Folded::Ints(values)) => values,
                 _ => match record_int(&schema, "num_outputs") {
                     Some(parts) => {
                         let parts = u64::try_from(parts).unwrap_or(0);

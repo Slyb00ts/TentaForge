@@ -182,6 +182,9 @@ pub enum OnnxOperator {
     ReduceSum,
     ArgMax,
     ReduceMax,
+    /// A compile-only operator (ADR-0045 amendment of 2026-11-30): Flatten gives its operand's elements under two extents, which is
+    /// a Reshape to a shape the load knows, and a head names that Reshape.
+    Flatten,
 }
 
 /// One entry of the schema table: `(ai.onnx, op_type, since_version)` and everything B2 needs to
@@ -1563,7 +1566,51 @@ pub static ONNX_SCHEMA_TABLE: [OnnxSchemaEntry; 52] = [
 /// and a head names *those* ([`head_equivalent`]): the entries belong to the compile table ([`ONNX_COMPILE_PROFILE_FOLD`]) only, no head
 /// names them and no backend declares them, and every backend that runs Squeeze-11 and Unsqueeze-11 (version 4) runs the opset 13 forms.
 /// Squeeze-13's `axes` is optional (absent: every extent of 1); the load computes the list from the shape.
-pub static ONNX_SCHEMA_TABLE_COMPILE_ONLY: [OnnxSchemaEntry; 2] = [
+///
+/// **Flatten-11 and Split-11** (ADR-0045 amendment of 2026-11-30, "Flatten and the opset 11 Split"): Flatten is a Reshape to the two
+/// extents its `axis` cuts the operand's shape into, which the load computes, so its record is Reshape-5's with that shape; Split-11
+/// carries its sizes as the attribute `split` where Split-13 takes them as an operand, so its record (the axis and the sizes) is
+/// Split-13's. A head names Reshape-5 and Split-13, and every backend that runs those runs these.
+pub static ONNX_SCHEMA_TABLE_COMPILE_ONLY: [OnnxSchemaEntry; 4] = [
+    OnnxSchemaEntry {
+        operator: OnnxOperator::Flatten,
+        op_type: "Flatten",
+        since: 11,
+        versions: &[1, 9, 11, 13, 21],
+        inputs: &[operand("input", "T")],
+        outputs: &[operand("output", "T")],
+        types: &[OnnxTypeConstraint {
+            variable: "T",
+            members: T_ALL,
+        }],
+        attributes: &[attribute("axis", Kind::Int, Default_::Int(1))],
+        admitted: "flatten-11-s11-v1",
+        inference: "flatten-11-v1",
+        admission_name_width: Some(4),
+        profile: ONNX_COMPILE_PROFILE_FOLD,
+        admission_cost: 2,
+    },
+    OnnxSchemaEntry {
+        operator: OnnxOperator::Split,
+        op_type: "Split",
+        since: 11,
+        versions: &[1, 2, 11, 13, 18],
+        inputs: &[operand("input", "T")],
+        outputs: &[variadic("outputs", "T")],
+        types: &[OnnxTypeConstraint {
+            variable: "T",
+            members: T_ALL,
+        }],
+        attributes: &[
+            attribute("axis", Kind::Int, Default_::Int(0)),
+            ints_attribute("split", Default_::Prose, 64),
+        ],
+        admitted: "split-11-s11-v1",
+        inference: "split-11-v1",
+        admission_name_width: Some(5),
+        profile: ONNX_COMPILE_PROFILE_FOLD,
+        admission_cost: 3,
+    },
     OnnxSchemaEntry {
         operator: OnnxOperator::Squeeze,
         op_type: "Squeeze",
@@ -1602,13 +1649,16 @@ pub static ONNX_SCHEMA_TABLE_COMPILE_ONLY: [OnnxSchemaEntry; 2] = [
     },
 ];
 
-/// The version 4 entry a compile-only Squeeze-13 or Unsqueeze-13 stands for in a head (the record is the same once `axes` is folded), or
-/// `None` for any other entry.
+/// The entry a compile-only entry stands for in a head, or `None` for any other entry: the version 4 entry of a Squeeze-13 or an
+/// Unsqueeze-13 (the record is the same once `axes` is folded), Reshape-5 for a Flatten-11 (the record is the shape the load computed)
+/// and Split-13 for a Split-11 (the record is the axis and the sizes).
 #[must_use]
 pub fn head_equivalent(entry: &OnnxSchemaEntry) -> Option<&'static OnnxSchemaEntry> {
     let admitted = match entry.admitted {
         "squeeze-13-s13-v1" => "squeeze-11-s11-v1",
         "unsqueeze-13-s13-v1" => "unsqueeze-11-s11-v1",
+        "flatten-11-s11-v1" => "reshape-5-s1-v1",
+        "split-11-s11-v1" => "split-13-s13-v1",
         _ => return None,
     };
     ONNX_SCHEMA_TABLE
@@ -1887,7 +1937,7 @@ pub fn resolve(
 /// and one at opset 11 with the same graph build the same head. The alias list is not part of any profile's `schema_ref`.
 ///
 /// Each row: the later specification's text for the operator, as the evidence lists it.
-pub const ONNX_VERSION_ALIASES: [(&str, u64); 42] = [
+pub const ONNX_VERSION_ALIASES: [(&str, u64); 44] = [
     // Add, Sub, Mul, Div 13: bfloat16; 14: integer types in the type list, broadcasting unchanged
     ("Add", 13),
     ("Add", 14),
@@ -1941,6 +1991,9 @@ pub const ONNX_VERSION_ALIASES: [(&str, u64); 42] = [
     ("ArgMax", 13),
     ("ReduceMax", 12),
     ("ReduceMax", 13),
+    // Flatten 13: bfloat16; 21: more element types
+    ("Flatten", 13),
+    ("Flatten", 21),
 ];
 
 /// **The attributes a later version adds, which a node may state at their default** (ADR-0045 amendment of 2026-11-01): the integer
@@ -2414,6 +2467,7 @@ fn value_rules(entry: &OnnxSchemaEntry, record: &OnnxNormalizedRecord) -> Option
         | OnnxOperator::Sqrt
         | OnnxOperator::Squeeze
         | OnnxOperator::Split
+        | OnnxOperator::Flatten
         | OnnxOperator::Erf
         | OnnxOperator::Tanh
         | OnnxOperator::Sin
@@ -2722,6 +2776,7 @@ fn subset_rules(
         | OnnxOperator::Sqrt
         | OnnxOperator::Squeeze
         | OnnxOperator::Split
+        | OnnxOperator::Flatten
         | OnnxOperator::Erf
         | OnnxOperator::Tanh
         | OnnxOperator::Sin
@@ -2854,6 +2909,7 @@ pub fn declared_output_shape(
         | OnnxOperator::Shape
         | OnnxOperator::Unsqueeze
         | OnnxOperator::Split
+        | OnnxOperator::Flatten
         | OnnxOperator::ConstantOfShape
         | OnnxOperator::Expand
         | OnnxOperator::Tile
@@ -3171,6 +3227,55 @@ mod tests {
                 "{op_type}-{version} is a later-version alias too"
             );
         }
+    }
+
+    /// **Flatten and the opset 11 Split are compile-only entries** (ADR-0045 amendment of 2026-11-30): the compile table resolves them, no head
+    /// profile holds them, and a head names Reshape-5 and Split-13 in their place.
+    ///
+    /// **Mutation.** Take a row out of `head_equivalent`, or give an entry a head profile: an assertion below fails.
+    #[test]
+    fn flatten_and_the_opset_11_split_are_compile_only() {
+        for (op_type, imports, since, named) in [
+            ("Flatten", [11, 12, 13, 17, 21], 11, ("Reshape", 5)),
+            ("Split", [11, 12, 11, 12, 11], 11, ("Split", 13)),
+        ] {
+            for import in imports {
+                let entry = resolve(ONNX_COMPILE_PROFILE_FOLD, 10, "", Some(import), op_type)
+                    .unwrap_or_else(|refusal| panic!("{op_type} at opset {import}: {refusal:?}"));
+                assert_eq!(entry.since, since, "{op_type} at opset {import}");
+                assert_eq!(entry.profile, ONNX_COMPILE_PROFILE_FOLD);
+                let head = head_equivalent(entry).expect("a head entry");
+                assert_eq!((head.op_type, head.since), named);
+                assert!(head.profile <= ONNX_PROFILE, "a head profile holds it");
+            }
+        }
+        // the later Splits are their own entries, and a Flatten below 11 has no row
+        for (import, since) in [(13, 13), (17, 13), (18, 18)] {
+            assert_eq!(
+                resolve(ONNX_COMPILE_PROFILE_FOLD, 10, "", Some(import), "Split")
+                    .map(|entry| entry.since),
+                Ok(since)
+            );
+        }
+        assert_eq!(
+            resolve(ONNX_COMPILE_PROFILE_FOLD, 10, "", Some(10), "Flatten"),
+            Err(OnnxResolveRefusal::UnregisteredVersion {
+                since: 9,
+                import: 10
+            })
+        );
+        // no head profile resolves them
+        assert_eq!(
+            resolve(ONNX_PROFILE, 10, "", Some(11), "Flatten"),
+            Err(OnnxResolveRefusal::UnregisteredOperator)
+        );
+        assert_eq!(
+            resolve(ONNX_PROFILE, 10, "", Some(11), "Split"),
+            Err(OnnxResolveRefusal::UnregisteredVersion {
+                since: 11,
+                import: 11
+            })
+        );
     }
 
     /// **ReduceMax resolves at the opsets 11 to 17 and is refused from 18** (the 18 text takes `axes` as an input), and ArgMax resolves at every import
@@ -3503,7 +3608,7 @@ mod version_two_tests {
             "c658e4c6e3488c52018ea8ef58b00054eb8eb120a8abb669831fe81864e14c16"
         );
         let compile = schema_table(ONNX_COMPILE_PROFILE_FOLD);
-        assert_eq!(compile.len(), 55);
+        assert_eq!(compile.len(), 57);
         assert!(
             compile
                 .iter()
@@ -3550,7 +3655,7 @@ mod version_two_tests {
             "385e0990379724daa11cc63a6a2f6749f4090e3e484be97d7c86b4a9b740d07b"
         );
         // the compile table holds every real entry beside the two fold-only ones
-        assert_eq!(schema_table(ONNX_COMPILE_PROFILE_FOLD).len(), 55);
+        assert_eq!(schema_table(ONNX_COMPILE_PROFILE_FOLD).len(), 57);
     }
 
     /// **Version 5 is version 4 plus exactly three entries**, with the digest the device crate carries
@@ -3626,8 +3731,8 @@ mod version_two_tests {
             hex(&schema_table_digest(6)),
             "f545e57d95da84ee4e9a0ae5b97cf918a588d79fd8179ffc4d0b282765b96091"
         );
-        assert_eq!(schema_table(ONNX_COMPILE_PROFILE_FOLD).len(), 55);
-        // Pad-19 is what an export at opset 19 resolves to; opsets 13 to 18 resolve to the version Pad-18 and earlier, which the table does not hold
+        assert_eq!(schema_table(ONNX_COMPILE_PROFILE_FOLD).len(), 57);
+        // Pad-19 is what an export at opset 19 resolves to; opsets 11 to 18 reach it as its earlier-version aliases
         assert_eq!(
             resolve(ONNX_PROFILE, 9, "", Some(19), "Pad").map(|e| e.since),
             Ok(19)
