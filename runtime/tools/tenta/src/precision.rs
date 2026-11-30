@@ -779,18 +779,26 @@ pub(crate) fn plan_fields(answer: &[Role]) -> String {
         .join(" ")
 }
 
-/// The graph models whose detections and text held against the exact `f32` convolutions with `f16` operand pairs (the accuracy
-/// guard of `evidence/TF-P02-104/graph-conv-tensor-core-sm86-20261104.md`): these run their convolutions on the matrix unit where
-/// nothing is written. Every other graph model (a voice, a file not measured) keeps the exact kernels.
-const SIXTEEN_BIT_CONV_GRAPHS: &[&str] = &["yolox", "ppocr-v5-detection"];
+/// The detection profiles whose detections and text held against the exact `f32` convolutions with `f16` operand pairs (the accuracy
+/// guard of `evidence/TF-P02-104/graph-conv-tensor-core-sm86-20261104.md`): a file one of them lists runs its convolutions on the
+/// matrix unit where nothing is written. Every other graph (a voice, a file no profile lists or not measured) keeps the exact kernels.
+const SIXTEEN_BIT_CONV_PROFILES: &[&str] = &["yolox-v1", "ppocr-det-v1"];
 
 /// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, as the
-/// two activation roles. An operator's `--precision exact` requires `f32`; otherwise the model's own default is preferred:
-/// half precision for a graph in [`SIXTEEN_BIT_CONV_GRAPHS`], `f32` for any other. The backend's answer names what ran.
-pub(crate) fn graph_plan(model: &str, options: &Options) -> Vec<Role> {
+/// two activation roles. An operator's `--precision exact` requires `f32`; otherwise the graph's own default is preferred:
+/// half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] lists, `f32` for any other. `bytes` are the file the load
+/// is given (the bytes its seats are chosen by): the plan follows what the graph is, never the name an operator serves it under.
+/// The backend's answer names what ran.
+pub(crate) fn graph_plan(bytes: &[u8], options: &Options) -> Vec<Role> {
+    graph_plan_of(tenta_serving::graph::detection_profile_name(bytes), options)
+}
+
+/// [`graph_plan`] for a file the detection profile `profile` lists, or none does.
+fn graph_plan_of(profile: Option<&str>, options: &Options) -> Vec<Role> {
+    let sixteen = profile.is_some_and(|name| SIXTEEN_BIT_CONV_PROFILES.contains(&name));
     let (requirement, encoding) = if options.umbrella == Some(Umbrella::Exact) {
         (Role::REQUIRED, F32_ACTIVATION)
-    } else if SIXTEEN_BIT_CONV_GRAPHS.contains(&model) {
+    } else if sixteen {
         (Role::PREFERRED, FP16)
     } else {
         (Role::PREFERRED, F32_ACTIVATION)
@@ -2312,6 +2320,57 @@ mod tests {
                 &plan[..]
             );
         }
+    }
+
+    /// **A graph's plan is its file's, whatever name it is served under**: the plan is a function of the detection profile that
+    /// lists the file and the operator's precision alone (it is given no served name), half precision for the YOLOX and PP-OCR
+    /// detection profiles and `f32` for every other detector and for a file no profile lists; `--precision exact` requires `f32`
+    /// for all of them.
+    ///
+    /// **Mutation.** Key the plan by a served name again, list a profile no accuracy guard measured, or prefer half precision under
+    /// `--precision exact`: an assertion below fails.
+    #[test]
+    fn a_graph_plan_is_keyed_by_the_file_not_by_its_served_name() {
+        let encodings = |plan: &[Role]| -> Vec<(u32, u32)> {
+            plan.iter()
+                .map(|entry| (entry.requirement, entry.encoding))
+                .collect()
+        };
+        let preferred = |encoding| vec![(Role::PREFERRED, encoding); 2];
+        let default = Options::default();
+        let exact = Options {
+            umbrella: Some(Umbrella::Exact),
+            ..Options::default()
+        };
+        let mut half = 0;
+        for profile in tenta_serving::graph::DETECTION_PROFILES {
+            let sixteen = matches!(profile.name, "yolox-v1" | "ppocr-det-v1");
+            assert_eq!(
+                encodings(&super::graph_plan_of(Some(profile.name), &default)),
+                preferred(if sixteen { FP16 } else { F32_ACTIVATION }),
+                "{}",
+                profile.name
+            );
+            assert_eq!(
+                encodings(&super::graph_plan_of(Some(profile.name), &exact)),
+                vec![(Role::REQUIRED, F32_ACTIVATION); 2],
+                "{}",
+                profile.name
+            );
+            half += usize::from(sixteen);
+        }
+        assert_eq!(half, 2, "both measured profiles are detection profiles");
+        assert_eq!(
+            encodings(&super::graph_plan_of(None, &default)),
+            preferred(F32_ACTIVATION)
+        );
+        // the file's bytes decide: a file no profile lists is `f32`, and a served name is no argument of the plan
+        let unlisted = b"a graph file no detection profile lists";
+        assert_eq!(tenta_serving::graph::detection_profile_name(unlisted), None);
+        assert_eq!(
+            encodings(&super::graph_plan(unlisted, &default)),
+            preferred(F32_ACTIVATION)
+        );
     }
 
     /// **Only the NVIDIA realization is sent a graph plan**, so the configuration pin of a graph on the CPU, AMD or Apple backend is untouched.

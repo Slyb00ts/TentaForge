@@ -220,7 +220,7 @@ fn run_shapes(card: &Arc<Card>) -> R<Vec<u64>> {
     let module: Arc<LoadedModule> = card.load_ptx(kernel.image.text())?;
     let function: Function = module.function(&kernel.descriptor.name)?;
     let exact =
-        conv_f32(target_of(card.info().compute_capability)).map_err(|e| format!("{e:?}"))?;
+        conv_f32(target_of(card.info().compute_capability), None).map_err(|e| format!("{e:?}"))?;
     let exact_module: Arc<LoadedModule> = card.load_ptx(exact.image.text())?;
     let exact_function: Function = exact_module.function(&exact.descriptor.name)?;
     let mut digests = Vec::new();

@@ -517,14 +517,14 @@ impl Kernels {
         Ok(Self {
             mul: load(kernels::mul_f32(target))?,
             concat_copy: load(kernels::concat_copy_f32(target))?,
-            conv: load(kernels::conv_f32(target))?,
-            conv_pointwise: load(kernels::conv_pointwise_f32(target))?,
-            conv_pointwise_narrow: load(kernels::conv_pointwise_narrow_f32(target))?,
-            conv_pointwise_half: load(kernels::conv_pointwise_half_f32(target))?,
+            conv: load(kernels::conv_f32(target, None))?,
+            conv_pointwise: load(kernels::conv_pointwise_f32(target, None))?,
+            conv_pointwise_narrow: load(kernels::conv_pointwise_narrow_f32(target, None))?,
+            conv_pointwise_half: load(kernels::conv_pointwise_half_f32(target, None))?,
             conv_row: load(kernels::conv_row_f32(target))?,
             conv_depthwise3: load(kernels::conv_depthwise3_f32(target, None))?,
-            conv_dense: load(kernels::conv_dense_f32(target))?,
-            conv_direct3: load(kernels::conv_direct3_f32(target))?,
+            conv_dense: load(kernels::conv_dense_f32(target, None))?,
+            conv_direct3: load(kernels::conv_direct3_f32(target, None))?,
             conv_mma: matrix_unit_conv
                 .then(|| load(conv_mma::conv_mma(target, None)).map(Arc::new))
                 .transpose()?,
@@ -800,12 +800,21 @@ fn tail_class(words: [u32; 3], total: u64, filters: u64, hw: u64) -> Option<conv
     }
 }
 
-/// The filters, the pixels an image and the outputs of `conv` when it is a kernel that runs a tail: the matrix-unit Conv, the depthwise Conv and the
-/// ConvTranspose.
+/// The filters, the pixels an image and the outputs of `conv` when it is a kernel that runs a tail: the matrix-unit Conv, the `f32` Conv kernels
+/// but the row one, and the ConvTranspose.
 fn tail_geometry(conv: &Launch) -> Option<(u64, u64, u64)> {
     let word = |at: usize| conv.words.get(at).copied().map(u64::from);
     match conv.kernel {
-        Which::ConvMma | Which::ConvDepthwise3 if conv.words.len() == 18 => {
+        Which::ConvMma
+        | Which::ConvDepthwise3
+        | Which::Conv
+        | Which::ConvDense
+        | Which::ConvDirect3
+        | Which::ConvPointwise
+        | Which::ConvPointwiseNarrow
+        | Which::ConvPointwiseHalf
+            if conv.words.len() == 18 =>
+        {
             Some((word(3)?, word(8)? * word(9)?, word(15)?))
         }
         Which::ConvTranspose if conv.words.len() == 10 => {
@@ -815,7 +824,35 @@ fn tail_geometry(conv: &Launch) -> Option<(u64, u64, u64)> {
     }
 }
 
-/// Whether the chain dispatch `chain`, which follows the matrix-unit Conv `conv`, can run in the Conv's epilogue (`later` are the dispatches after the
+/// The steps of a dispatch a Conv's epilogue may run and the words of each of its inputs: a fused chain's own, or the one step of a lone activation
+/// (a Relu, a Sigmoid or a hard sigmoid over its whole operand), which no chain kernel is built for.
+fn tail_steps(chain: &Launch) -> Option<(Vec<kernels::ChainStep>, Vec<[u32; 3]>)> {
+    if matches!(chain.kernel, Which::Chain) {
+        if chain.words.len() != 3 * chain.reads.len() + 1 || chain.steps.is_empty() {
+            return None;
+        }
+        return Some((chain.steps.clone(), chain.words.as_chunks::<3>().0.to_vec()));
+    }
+    let ew = chain.ew.as_ref()?;
+    let unary = matches!(
+        ew.op,
+        kernels::ChainOp::Relu | kernels::ChainOp::Sigmoid | kernels::ChainOp::HardSigmoid { .. }
+    );
+    if !unary || chain.reads.len() != 1 || !ew.operands.is_empty() {
+        return None;
+    }
+    let source = kernels::ChainSrc::In(0);
+    Some((
+        vec![kernels::ChainStep {
+            op: ew.op,
+            lhs: source,
+            rhs: source,
+        }],
+        vec![[1, u32::try_from(chain.total).ok()?, u32::MAX]],
+    ))
+}
+
+/// Whether the dispatch `chain` (a fused chain or a lone activation, [`tail_steps`]), which follows the Conv `conv`, can run in the Conv's epilogue (`later` are the dispatches after the
 /// chain): it reads the Conv's result whole and in order and nothing else does before its bytes are written again (the result is never written); its other
 /// inputs are of a shape the tail kernel indexes (the output's own, one a filter, or one value); it has no `erf` (its long body would be repeated for each of the 32 elements a thread holds).
 fn plan_conv_tail(
@@ -824,28 +861,21 @@ fn plan_conv_tail(
     later: &[Launch],
     arena_end: u64,
 ) -> Option<ConvTailPlan> {
-    if !matches!(chain.kernel, Which::Chain)
-        || conv.reads.len() != 3
-        || chain.words.len() != 3 * chain.reads.len() + 1
-        || chain.steps.is_empty()
-    {
+    if conv.reads.len() != 3 {
         return None;
     }
     let (filters, hw, total) = tail_geometry(conv)?;
+    let (steps, chain_words) = tail_steps(chain)?;
     let conv_out = conv.write;
     if chain.total != total
         || !matches!(conv_out.0, Place::Seat(o) if o.saturating_add(conv_out.1) <= arena_end)
-        || chain
-            .steps
-            .iter()
-            .any(|step| step.op == kernels::ChainOp::Erf)
+        || steps.iter().any(|step| step.op == kernels::ChainOp::Erf)
     {
         return None;
     }
     let mut classes = Vec::with_capacity(chain.reads.len());
     let mut inputs = Vec::new();
-    for (read, words) in chain.reads.iter().zip(chain.words.as_chunks::<3>().0) {
-        let words = *words;
+    for (read, words) in chain.reads.iter().zip(chain_words) {
         let class = tail_class(words, total, filters, hw);
         if *read == conv_out {
             if class != Some(conv_mma::TailInput::Element) {
@@ -879,7 +909,7 @@ fn plan_conv_tail(
         tail: conv_mma::ConvTail {
             name: String::new(),
             inputs: classes,
-            steps: chain.steps.clone(),
+            steps,
         },
         inputs,
     })
@@ -1123,6 +1153,32 @@ fn fuse_conv_tails(
                     Which::ConvTranspose => {
                         plan.tail.name = format!("graph_convtranspose_f32_tail_{}", built.len());
                         kernels::convtranspose_f32(target, Some(&plan.tail))
+                    }
+                    Which::Conv => {
+                        plan.tail.name = format!("graph_conv_f32_tail_{}", built.len());
+                        kernels::conv_f32(target, Some(&plan.tail))
+                    }
+                    Which::ConvDense => {
+                        plan.tail.name = format!("graph_conv_dense_f32_tail_{}", built.len());
+                        kernels::conv_dense_f32(target, Some(&plan.tail))
+                    }
+                    Which::ConvDirect3 => {
+                        plan.tail.name = format!("graph_conv_direct3_f32_tail_{}", built.len());
+                        kernels::conv_direct3_f32(target, Some(&plan.tail))
+                    }
+                    Which::ConvPointwise => {
+                        plan.tail.name = format!("graph_conv_pointwise_f32_tail_{}", built.len());
+                        kernels::conv_pointwise_f32(target, Some(&plan.tail))
+                    }
+                    Which::ConvPointwiseNarrow => {
+                        plan.tail.name =
+                            format!("graph_conv_pointwise_narrow_f32_tail_{}", built.len());
+                        kernels::conv_pointwise_narrow_f32(target, Some(&plan.tail))
+                    }
+                    Which::ConvPointwiseHalf => {
+                        plan.tail.name =
+                            format!("graph_conv_pointwise_half_f32_tail_{}", built.len());
+                        kernels::conv_pointwise_half_f32(target, Some(&plan.tail))
                     }
                     _ => {
                         plan.tail.name = format!("graph_conv_mma_f16x3_tail_{}", built.len());
@@ -2843,10 +2899,18 @@ fn prepare(
                     GraphOp::Relu => {
                         launch.kernel = Which::Relu;
                         launch.words = vec![word(total)?];
+                        launch.ew = Some(Ew {
+                            op: kernels::ChainOp::Relu,
+                            operands: Vec::new(),
+                        });
                     }
                     GraphOp::Sigmoid => {
                         launch.kernel = Which::Sigmoid;
                         launch.words = vec![word(total)?];
+                        launch.ew = Some(Ew {
+                            op: kernels::ChainOp::Sigmoid,
+                            operands: Vec::new(),
+                        });
                     }
                     GraphOp::HardSigmoid { alpha, beta } => {
                         launch.kernel = Which::HardSigmoid;
@@ -4007,10 +4071,12 @@ mod tests {
         assert_eq!(chain.last, 2);
     }
 
-    /// **The bias, scale and offset after a matrix-unit Conv run in the Conv's epilogue**; a chain that reads the Conv's result any other way, that a later
-    /// dispatch still reads, whose operand the tail kernel cannot index, or that has an `erf`, does not.
+    /// **The bias, scale and offset after a matrix-unit Conv run in the Conv's epilogue**, as does a lone Relu or Sigmoid, after any Conv kernel but the
+    /// row one; a chain that reads the Conv's result any other way, that a later dispatch still reads, whose operand the tail kernel cannot index, or
+    /// that has an `erf`, does not.
     ///
-    /// **Mutation.** Take any of those chains for a tail, or classify the per-filter operand as a tensor of the output's shape: an assertion below fails.
+    /// **Mutation.** Take any of those chains for a tail, a lone sum for an activation, the row Conv for a kernel with a tail, or classify the per-filter
+    /// operand as a tensor of the output's shape: an assertion below fails.
     #[test]
     fn a_chain_after_a_conv_joins_its_epilogue_only_when_the_tail_kernel_can_run_it() {
         let (filters, ho, wo) = (64_u32, 10_u32, 10_u32);
@@ -4088,9 +4154,67 @@ mod tests {
         assert!(
             plan_conv_tail(&transposed, &chain(steps.clone(), channel), &[], arena_end).is_none()
         );
-        let mut general = conv_launch(filters, ho, wo, one, zero);
-        general.kernel = Which::Conv;
-        assert!(plan_conv_tail(&general, &chain(steps.clone(), channel), &[], arena_end).is_none());
+        // every `f32` Conv kernel but the row one runs a tail
+        for kernel in [
+            Which::Conv,
+            Which::ConvDense,
+            Which::ConvDirect3,
+            Which::ConvPointwise,
+            Which::ConvPointwiseNarrow,
+            Which::ConvPointwiseHalf,
+        ] {
+            let mut exact = conv_launch(filters, ho, wo, one, zero);
+            exact.kernel = kernel;
+            assert!(
+                plan_conv_tail(&exact, &chain(steps.clone(), channel), &[], arena_end).is_some(),
+                "{kernel:?}"
+            );
+        }
+        let mut row = conv_launch(filters, ho, wo, one, zero);
+        row.kernel = Which::ConvRow;
+        assert!(plan_conv_tail(&row, &chain(steps.clone(), channel), &[], arena_end).is_none());
+        // a lone activation over the Conv's result is a tail of one step; a lone sum is not (it is no chain and no activation)
+        let lone = |kernel, op| Launch {
+            kernel,
+            words: vec![u32::try_from(total).unwrap()],
+            reads: vec![zero],
+            write: two,
+            tables: Vec::new(),
+            total,
+            shared: 0,
+            ew: Some(Ew {
+                op,
+                operands: Vec::new(),
+            }),
+            block: 0,
+            function: None,
+            steps: Vec::new(),
+        };
+        for (kernel, op) in [
+            (Which::Relu, kernels::ChainOp::Relu),
+            (Which::Sigmoid, kernels::ChainOp::Sigmoid),
+        ] {
+            let plan = plan_conv_tail(&conv, &lone(kernel, op), &[], arena_end)
+                .expect("a lone activation is a tail");
+            assert_eq!(plan.tail.inputs, [conv_mma::TailInput::Conv]);
+            assert_eq!(
+                plan.tail.steps,
+                [step(op, kernels::ChainSrc::In(0), kernels::ChainSrc::In(0))]
+            );
+            assert!(plan.inputs.is_empty());
+        }
+        assert!(
+            plan_conv_tail(
+                &conv,
+                &lone(Which::Add, kernels::ChainOp::Add),
+                &[],
+                arena_end
+            )
+            .is_none()
+        );
+        let mut elsewhere = lone(Which::Relu, kernels::ChainOp::Relu);
+        elsewhere.reads = vec![one];
+        assert!(plan_conv_tail(&conv, &elsewhere, &[], arena_end).is_none());
         // an operand the tail kernel cannot index (a period that is no filter count)
         assert!(
             plan_conv_tail(

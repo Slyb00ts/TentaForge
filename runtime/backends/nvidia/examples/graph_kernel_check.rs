@@ -52,12 +52,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let f = module.function(&k.descriptor.name)?;
             Ok((module, f))
         };
-    let (_m0, conv) = load(g::conv_f32(target).map_err(e)?)?;
-    let (_mpw, conv_pw) = load(g::conv_pointwise_f32(target).map_err(e)?)?;
-    let (_mpn, conv_pn) = load(g::conv_pointwise_narrow_f32(target).map_err(e)?)?;
+    let (_m0, conv) = load(g::conv_f32(target, None).map_err(e)?)?;
+    let (_mpw, conv_pw) = load(g::conv_pointwise_f32(target, None).map_err(e)?)?;
+    let (_mpn, conv_pn) = load(g::conv_pointwise_narrow_f32(target, None).map_err(e)?)?;
     let (_mrw, conv_rw) = load(g::conv_row_f32(target).map_err(e)?)?;
-    let (_mx3, conv_x3) = load(g::conv_direct3_f32(target).map_err(e)?)?;
-    let (_mdn, conv_dn) = load(g::conv_dense_f32(target).map_err(e)?)?;
+    let (_mx3, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
+    let (_mdn, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
     let (_mdw, conv_dw) = load(g::conv_depthwise3_f32(target, None).map_err(e)?)?;
     let (_m1, pool) = load(g::maxpool_f32(target).map_err(e)?)?;
     let (_m2, relu) = load(g::relu_f32(target).map_err(e)?)?;

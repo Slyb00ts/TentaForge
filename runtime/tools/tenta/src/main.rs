@@ -19820,7 +19820,7 @@ fn load_graph_at<'d, 'l>(
     })?;
     // only the NVIDIA backend reads a graph load's plan (the other backends compute their one path)
     if precision::sends_graph_plan(realization) {
-        session.set_precision_plan(precision::graph_plan(&declared.name, precision));
+        session.set_precision_plan(precision::graph_plan(&bytes, precision));
     }
     let graph = {
         let source = loan

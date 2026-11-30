@@ -20,8 +20,11 @@ use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
     CONV_MMA_BLOCK, ConvTail, TailInput, conv_mma, conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
-    ChainOp, ChainSrc, ChainStep, chain_f32, conv_depthwise3_f32, conv_depthwise3_threads,
-    convtranspose_f32, convtranspose_threads, launch_config,
+    ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK, chain_f32, conv_dense_f32,
+    conv_depthwise3_f32, conv_depthwise3_threads, conv_direct3_f32, conv_f32, conv_pointwise_f32,
+    conv_pointwise_half_f32, conv_pointwise_narrow_f32, conv_threads, convtranspose_f32,
+    convtranspose_threads, launch_config, pointwise_half_block, pointwise_half_threads,
+    pointwise_narrow_threads, sigmoid_f32,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -76,6 +79,33 @@ fn load(
     keep.push(module);
     Ok(function)
 }
+
+/// What the plain sigmoid kernel writes for the `count` elements of `values`.
+#[allow(clippy::cast_possible_truncation)]
+fn plain_sigmoid(card: &Arc<Card>, values: &DeviceBuffer, count: u64) -> R<Vec<u32>> {
+    let mut keep = Vec::new();
+    let target = target_of(card.info().compute_capability);
+    let kernel = load(
+        card,
+        sigmoid_f32(target).map_err(|e| format!("{e:?}"))?,
+        &mut keep,
+    )?;
+    let out = card.alloc(count as usize * 4)?;
+    let cfg = launch_config(count)?;
+    kernel.launch(
+        cfg.grid,
+        cfg.block,
+        0,
+        &[Arg::Ptr(values), Arg::Ptr(&out), Arg::U32(count as u32)],
+        None,
+    )?;
+    card.synchronize()?;
+    download(&out, count as usize)
+}
+
+/// The mark and the length of the band a fused kernel's result buffer carries past its last element.
+const GUARD: f32 = -123_456.79;
+const GUARD_BAND: usize = 4096;
 
 /// One Conv of the served models: `(n, c, h, w, m, kernel, pad)`; pixel and filter counts that leave partial 64 x 64 tiles.
 const SHAPES: [(u64, u64, u64, u64, u64, u64, u64); 5] = [
@@ -138,12 +168,40 @@ fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
                 step(ChainOp::Add, ChainSrc::Acc, ChainSrc::In(5)),
             ],
         ),
+        (
+            "a lone relu",
+            vec![Conv],
+            vec![step(ChainOp::Relu, ChainSrc::In(0), ChainSrc::In(0))],
+        ),
+        (
+            "relu then a residual",
+            vec![Conv, Element],
+            vec![
+                step(ChainOp::Relu, ChainSrc::In(0), ChainSrc::In(0)),
+                step(ChainOp::Add, ChainSrc::Acc, ChainSrc::In(1)),
+            ],
+        ),
+        (
+            "a lone sigmoid",
+            vec![Conv],
+            vec![step(ChainOp::Sigmoid, ChainSrc::In(0), ChainSrc::In(0))],
+        ),
+        (
+            "silu",
+            vec![Conv],
+            vec![
+                step(ChainOp::Sigmoid, ChainSrc::In(0), ChainSrc::In(0)),
+                step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
+            ],
+        ),
     ]
 }
 
 /// The chain evaluated on the host, each step one rounded IEEE operation (the hard sigmoid is the oracle's `max(0, min(1, (alpha * x) + beta))`),
 /// for the inputs of one element: an independent reading of what the kernels' steps mean, including a step that reads an earlier step's result.
-fn host_chain(steps: &[ChainStep], inputs: &[f32]) -> f32 {
+/// A sigmoid step reads the Conv's result (input 0) and answers `sigmoid_of_conv`, what the plain sigmoid kernel wrote for that element: the host
+/// has no second definition of the card's exponential, so the step is held to the kernel it replaces.
+fn host_chain(steps: &[ChainStep], inputs: &[f32], sigmoid_of_conv: f32) -> f32 {
     let mut results: Vec<f32> = Vec::new();
     for step in steps {
         let get = |src: ChainSrc| match src {
@@ -167,6 +225,17 @@ fn host_chain(steps: &[ChainStep], inputs: &[f32]) -> f32 {
                 } else {
                     0.0
                 }
+            }
+            ChainOp::Relu => {
+                if a.is_nan() || a > 0.0 {
+                    a
+                } else {
+                    0.0
+                }
+            }
+            ChainOp::Sigmoid => {
+                assert_eq!(step.lhs, ChainSrc::In(0), "a sigmoid of the Conv's result");
+                sigmoid_of_conv
             }
             ChainOp::Erf => unreachable!("no erf in a tail"),
         });
@@ -296,6 +365,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
             card.synchronize()?;
             let conv_bits = download(&conv_out, total as usize)?;
             let chain_bits = download(&chain_out, total as usize)?;
+            let sigmoid_bits = plain_sigmoid(card, &conv_out, total)?;
             for at in 0..total as usize {
                 let mut inputs = Vec::new();
                 let mut scalar_at = 0;
@@ -310,7 +380,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
                         }
                     });
                 }
-                let expected = host_chain(&steps, &inputs);
+                let expected = host_chain(&steps, &inputs, f32::from_bits(sigmoid_bits[at]));
                 assert!(
                     chain_bits[at] == expected.to_bits()
                         || (expected.is_nan() && f32::from_bits(chain_bits[at]).is_nan()),
@@ -374,7 +444,7 @@ fn check_tail_kernel(
     label: &str,
     plain: &Function,
     build: &dyn Fn(&ConvTail) -> PtxKernel,
-    threads: u64,
+    (threads, block): (u64, u32),
     heads: &[&DeviceBuffer],
     words: &[u32],
     outputs: u64,
@@ -384,7 +454,11 @@ fn check_tail_kernel(
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
     let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ outputs);
-    let cfg = launch_config(threads)?;
+    let cfg = LaunchConfig {
+        grid: [threads.div_ceil(u64::from(block)) as u32, 1, 1],
+        block: [block, 1, 1],
+        dynamic_shared_bytes: 0,
+    };
     let channel: Vec<f32> = (0..filters).map(|_| rng.unit() * 2.0 + 3.0).collect();
     let residual: Vec<f32> = (0..outputs).map(|_| rng.unit() * 2.0).collect();
     let scalars = [0.1666667_f32, 0.5, 1.25, -0.3];
@@ -400,6 +474,7 @@ fn check_tail_kernel(
     plain.launch(cfg.grid, cfg.block, 0, &args, None)?;
     card.synchronize()?;
     let conv_bits = download(&conv_out, outputs as usize)?;
+    let sigmoid_bits = plain_sigmoid(card, &conv_out, outputs)?;
     for (name, classes, steps) in chains() {
         let tail = ConvTail {
             name: format!("graph_tail_test_{}", classes.len()),
@@ -448,7 +523,8 @@ fn check_tail_kernel(
         chain_args.push(Arg::U32(outputs as u32));
         let chain_cfg = launch_config(outputs)?;
         chain_kernel.launch(chain_cfg.grid, chain_cfg.block, 0, &chain_args, None)?;
-        let fused_out = card.alloc(outputs as usize * 4)?;
+        // a band past the result holds a mark: a store past the last element (a partial tile's sum with no guard) lands in it
+        let fused_out = upload(card, &vec![GUARD; outputs as usize + GUARD_BAND])?;
         let mut fused_args: Vec<Arg<'_>> = heads.iter().map(|b| Arg::Ptr(b)).collect();
         fused_args.push(Arg::Ptr(&fused_out));
         fused_args.extend(fused_extra.iter().map(|b| Arg::Ptr(b)));
@@ -456,8 +532,14 @@ fn check_tail_kernel(
         fused.launch(cfg.grid, cfg.block, 0, &fused_args, None)?;
         card.synchronize()?;
         let (fused_bits, chain_bits) = (
-            download(&fused_out, outputs as usize)?,
+            download(&fused_out, outputs as usize + GUARD_BAND)?,
             download(&chain_out, outputs as usize)?,
+        );
+        assert!(
+            fused_bits[outputs as usize..]
+                .iter()
+                .all(|bits| *bits == GUARD.to_bits()),
+            "{label} {name}: a store past the last element"
         );
         for at in 0..outputs as usize {
             let mut inputs = Vec::new();
@@ -473,7 +555,7 @@ fn check_tail_kernel(
                     }
                 });
             }
-            let expected = host_chain(&steps, &inputs).to_bits();
+            let expected = host_chain(&steps, &inputs, f32::from_bits(sigmoid_bits[at])).to_bits();
             let same = |a: u32, b: u32| {
                 a == b || (f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan())
             };
@@ -538,7 +620,7 @@ fn the_depthwise_tail_answers_the_conv_then_the_chain() {
             &format!("depthwise {n}x{c}x{h}x{w} stride {stride}"),
             &plain,
             &|tail| conv_depthwise3_f32(target, Some(tail)).unwrap(),
-            conv_depthwise3_threads(n * c, ho, wo),
+            (conv_depthwise3_threads(n * c, ho, wo), GRAPH_KERNEL_BLOCK),
             &[&xb, &wb, &bb],
             &words,
             outputs,
@@ -589,7 +671,7 @@ fn the_convtranspose_tail_answers_the_conv_then_the_chain() {
             &format!("convtranspose {n}x{c}x{h}x{w} -> {m} {kh}x{kw}"),
             &plain,
             &|tail| convtranspose_f32(target, Some(tail)).unwrap(),
-            convtranspose_threads(outputs, kh * kw),
+            (convtranspose_threads(outputs, kh * kw), GRAPH_KERNEL_BLOCK),
             &[&xb, &wb, &bb],
             &words,
             outputs,
@@ -598,4 +680,185 @@ fn the_convtranspose_tail_answers_the_conv_then_the_chain() {
         )
         .unwrap();
     }
+}
+
+/// One `f32` Conv kernel with a tail against its plain self over `shapes`, each `(n, c, h, w, m, group, kernel, stride, pad)`, with a bias and
+/// without one.
+#[allow(clippy::cast_possible_truncation, clippy::type_complexity)]
+fn check_f32_conv(
+    label: &str,
+    build: &dyn Fn(Target, Option<&ConvTail>) -> PtxKernel,
+    threads: &dyn Fn(u64, u64) -> (u64, u32),
+    shapes: &[(u64, u64, u64, u64, u64, u64, u64, u64, u64)],
+) {
+    let card = Driver::load().unwrap().open(0).unwrap();
+    let target = target_of(card.info().compute_capability);
+    let mut keep = Vec::new();
+    let plain = load(&card, build(target, None), &mut keep).unwrap();
+    for (&(n, c, h, w, m, group, k, stride, pad), has_bias) in
+        shapes.iter().flat_map(|shape| [(shape, 1_u64), (shape, 0)])
+    {
+        let (ho, wo) = (
+            (h + 2 * pad - k) / stride + 1,
+            (w + 2 * pad - k) / stride + 1,
+        );
+        let cg = c / group;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (c * 131 + h * 7 + m));
+        let x: Vec<f32> = (0..n * c * h * w).map(|_| rng.unit() * 3.0).collect();
+        let wt: Vec<f32> = (0..m * cg * k * k).map(|_| rng.unit() * 0.2).collect();
+        let bias: Vec<f32> = (0..m).map(|_| rng.unit()).collect();
+        let (xb, wb, bb) = (
+            upload(&card, &x).unwrap(),
+            upload(&card, &wt).unwrap(),
+            upload(&card, &bias).unwrap(),
+        );
+        let outputs = n * m * ho * wo;
+        let words: Vec<u32> = [
+            c,
+            h,
+            w,
+            m,
+            cg,
+            m / group,
+            k,
+            k,
+            ho,
+            wo,
+            pad,
+            pad,
+            stride,
+            stride,
+            has_bias,
+            outputs,
+            1,
+            1,
+        ]
+        .iter()
+        .map(|v| *v as u32)
+        .collect();
+        check_tail_kernel(
+            &card,
+            &format!("{label} {n}x{c}x{h}x{w} -> {m} k{k} s{stride} g{group} bias {has_bias}"),
+            &plain,
+            &|tail| build(target, Some(tail)),
+            threads(outputs, m),
+            &[&xb, &wb, &bb],
+            &words,
+            outputs,
+            ho * wo,
+            m,
+        )
+        .unwrap();
+    }
+}
+
+/// **The direct 3x3 Conv with a chain in its epilogue answers the plain kernel then the chain bit for bit**, over strides, groups and batches,
+/// for a lone Relu, a SiLU and every chain of [`chains`].
+///
+/// **Mutation.** Store the sum instead of the tail's result, read a per-filter input at the element index, or emit the tail's sigmoid with one
+/// constant changed: a comparison fails.
+#[test]
+#[ignore = "opens card 0"]
+fn the_direct3_tail_answers_the_conv_then_the_chain() {
+    check_f32_conv(
+        "direct3",
+        &|target, tail| conv_direct3_f32(target, tail).unwrap(),
+        &|outputs, m| {
+            (
+                conv_threads(ConvVariant::Direct3, outputs, m),
+                GRAPH_KERNEL_BLOCK,
+            )
+        },
+        &[
+            (1, 32, 20, 23, 33, 1, 3, 1, 1),
+            (2, 48, 14, 14, 70, 1, 3, 2, 1),
+            (1, 64, 9, 31, 16, 2, 3, 1, 0),
+        ],
+    );
+}
+
+/// **The general Conv with a chain in its epilogue answers the plain kernel then the chain bit for bit**, over kernels, strides, groups and batches.
+///
+/// **Mutation.** As the direct kernel's.
+#[test]
+#[ignore = "opens card 0"]
+fn the_general_tail_answers_the_conv_then_the_chain() {
+    check_f32_conv(
+        "general",
+        &|target, tail| conv_f32(target, tail).unwrap(),
+        &|outputs, m| {
+            (
+                conv_threads(ConvVariant::General, outputs, m),
+                GRAPH_KERNEL_BLOCK,
+            )
+        },
+        &[
+            (1, 40, 17, 19, 24, 1, 5, 1, 2),
+            (2, 36, 12, 12, 18, 3, 2, 2, 0),
+        ],
+    );
+}
+
+/// **The dense Conv with a chain in its epilogue answers the plain kernel then the chain bit for bit**, over filter counts that leave a thread
+/// fewer than eight filters.
+///
+/// **Mutation.** Drop the branch past a filter the thread does not have (the memory checker sees the tail's load), or read a per-filter input at
+/// the thread's first filter: a comparison fails.
+#[test]
+#[ignore = "opens card 0"]
+fn the_dense_tail_answers_the_conv_then_the_chain() {
+    check_f32_conv(
+        "dense",
+        &|target, tail| conv_dense_f32(target, tail).unwrap(),
+        &|outputs, m| {
+            (
+                conv_threads(ConvVariant::Dense, outputs, m),
+                GRAPH_KERNEL_BLOCK,
+            )
+        },
+        &[
+            (1, 3, 33, 33, 16, 1, 3, 2, 1),
+            (2, 3, 20, 23, 13, 1, 3, 1, 1),
+            (1, 5, 11, 9, 67, 1, 5, 1, 2),
+        ],
+    );
+}
+
+/// **Each pointwise tile with a chain in its epilogue answers its plain kernel then the chain bit for bit**, over pixel and filter counts that
+/// leave partial tiles, channel counts that leave a partial chunk, and batches.
+///
+/// **Mutation.** Drop the branch past a sum outside the tensor, read a per-filter input at the tile's first filter, or run the tail before the
+/// bias: a comparison fails.
+#[test]
+#[ignore = "opens card 0"]
+fn the_pointwise_tails_answer_the_conv_then_the_chain() {
+    let shapes = [
+        (1, 96, 26, 26, 96, 1, 1, 1, 0),
+        (2, 37, 13, 7, 70, 1, 1, 1, 0),
+        (1, 16, 5, 5, 3, 1, 1, 1, 0),
+        (3, 130, 9, 11, 33, 1, 1, 1, 0),
+    ];
+    check_f32_conv(
+        "pointwise",
+        &|target, tail| conv_pointwise_f32(target, tail).unwrap(),
+        &|outputs, m| {
+            (
+                conv_threads(ConvVariant::Pointwise, outputs, m),
+                GRAPH_KERNEL_BLOCK,
+            )
+        },
+        &shapes,
+    );
+    check_f32_conv(
+        "pointwise narrow",
+        &|target, tail| conv_pointwise_narrow_f32(target, tail).unwrap(),
+        &|outputs, m| (pointwise_narrow_threads(outputs, m), GRAPH_KERNEL_BLOCK),
+        &shapes,
+    );
+    check_f32_conv(
+        "pointwise half",
+        &|target, tail| conv_pointwise_half_f32(target, tail).unwrap(),
+        &|outputs, m| (pointwise_half_threads(outputs, m), pointwise_half_block()),
+        &shapes,
+    );
 }

@@ -891,6 +891,23 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
     ),
 ];
 
+/// **The name of the detection profile that lists the graph file `bytes`** by its SHA-256 ([`DETECTION_PROFILES`]), or none: what a
+/// file is, whatever name an operator serves it under. A caller that chooses by the graph (the host's precision plan of a graph
+/// load) asks this, never the served name.
+#[must_use]
+pub fn detection_profile_name(bytes: &[u8]) -> Option<&'static str> {
+    use sha2::Digest as _;
+    detection_profile_of_digest(&sha2::Sha256::digest(bytes).into())
+}
+
+/// [`detection_profile_name`] for a file whose SHA-256 is `digest`.
+fn detection_profile_of_digest(digest: &[u8; 32]) -> Option<&'static str> {
+    DETECTION_PROFILES
+        .iter()
+        .find(|profile| profile.applies_to(digest))
+        .map(|profile| profile.name)
+}
+
 /// The bindings a load of `bytes` gets from the detector profile that lists its file, if any.
 fn profile_bindings(bytes: &[u8]) -> Vec<(String, u64)> {
     use sha2::Digest as _;
@@ -3042,6 +3059,34 @@ mod tests {
         let answer = shifted.into_bytes(10);
         assert_eq!(answer, (3..13).collect::<Vec<u8>>());
         assert_eq!(Aligned::zeroed(16).into_bytes(0), Vec::<u8>::new());
+    }
+
+    /// **A graph file is known by its SHA-256**: every fingerprint a detection profile lists names that profile, and a digest none
+    /// lists, like a file's bytes none lists, names no profile.
+    ///
+    /// **Mutation.** Answer the first profile for any digest, compare a prefix of the digest, or hash anything but the file's
+    /// bytes: an assertion below fails.
+    #[test]
+    fn a_graph_file_names_its_detection_profile_by_its_digest() {
+        let mut listed = 0;
+        for profile in super::DETECTION_PROFILES {
+            for digest in profile.fingerprints {
+                assert_eq!(
+                    super::detection_profile_of_digest(digest),
+                    Some(profile.name)
+                );
+                let mut other = *digest;
+                other[31] ^= 1;
+                assert_eq!(super::detection_profile_of_digest(&other), None);
+                listed += 1;
+            }
+        }
+        assert!(listed >= super::DETECTION_PROFILES.len());
+        assert_eq!(super::detection_profile_of_digest(&[7; 32]), None);
+        assert_eq!(
+            super::detection_profile_name(b"a graph file no profile lists"),
+            None
+        );
     }
 
     /// YuNet's pinned staging (one seat) plus its geometry blocks: the host part without a queue.

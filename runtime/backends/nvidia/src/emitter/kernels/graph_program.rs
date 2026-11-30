@@ -108,6 +108,35 @@ fn setup(
     Ok(k)
 }
 
+/// A Conv kernel's builder: named `plain`, or as its `tail` says; pointers `x w bias out`, then `tin{k}` for each tail input that is not the
+/// Conv's result; words [`CONV_WORDS`].
+fn conv_setup(
+    plain: &str,
+    target: Target,
+    tail: Option<&ConvTail>,
+) -> Result<KernelBuilder, EmitError> {
+    let mut pointers = vec![
+        "x".to_owned(),
+        "w".to_owned(),
+        "bias".to_owned(),
+        "out".to_owned(),
+    ];
+    if let Some(tail) = tail {
+        for (which, class) in tail.inputs.iter().enumerate() {
+            if *class != TailInput::Conv {
+                pointers.push(format!("tin{which}"));
+            }
+        }
+    }
+    let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
+    setup(
+        tail.map_or(plain, |tail| tail.name.as_str()),
+        target,
+        &pointer_refs,
+        &CONV_WORDS,
+    )
+}
+
 /// The global output index of a thread; `ret` past `total`.
 fn thread_index(k: &mut KernelBuilder, total: Reg) -> Reg {
     let (tid, idx, past) = (r32(k), r32(k), pred(k));
@@ -152,18 +181,14 @@ pub const CONV_WORDS: [&str; 18] = [
 
 /// Builds `graph_conv_f32` (NCHW, weights `[M][C/group][kh][kw]`, bias `[M]` read when `has_bias` is nonzero):
 /// pointers `x w bias out`, words [`CONV_WORDS`] (`per_channels` the weights' second extent `C/group`, `per_group`
-/// the output channels of a group `M/group`); launch [`launch_config`] over `N · M · out_h · out_w`.
+/// the output channels of a group `M/group`); launch [`launch_config`] over `N · M · out_h · out_w`. With a `tail` the kernel also runs that
+/// chain on the result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn conv_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(
-        "graph_conv_f32",
-        target,
-        &["x", "w", "bias", "out"],
-        &CONV_WORDS,
-    )?;
+pub fn conv_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
+    let mut k = conv_setup("graph_conv_f32", target, tail)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -303,8 +328,12 @@ pub fn conv_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.f32 {b}, [{bp}];"));
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
+    let result = match tail {
+        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m)?,
+        None => acc,
+    };
     let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {acc};"));
+    k.line(format!("st.global.f32 [{op}], {result};"));
     k.line("ret;");
     k.finish()
 }
@@ -396,19 +425,15 @@ pub fn conv_threads(variant: ConvVariant, total: u64, filters: u64) -> u64 {
 /// A thread owns one output pixel and [`POINTWISE_TILE`] consecutive filters, so each input element it loads serves eight
 /// sums; every filter's sum is still `acc + f32(x * w)` over the channels, kernel rows and kernel columns in that order,
 /// from `+0.0`, with a padding tap the product `+0.0 * w` and the bias last: the reference's bits. Launch
-/// [`launch_config`] over [`conv_threads`].
+/// [`launch_config`] over [`conv_threads`]. With a `tail` the kernel also runs that chain on each result before its store (see [`ConvTail`]);
+/// its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn conv_dense_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_dense_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
     let tile = POINTWISE_TILE as usize;
-    let mut k = setup(
-        "graph_conv_dense_f32",
-        target,
-        &["x", "w", "bias", "out"],
-        &CONV_WORDS,
-    )?;
+    let mut k = conv_setup("graph_conv_dense_f32", target, tail)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -583,7 +608,16 @@ pub fn conv_dense_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mad.lo.u32 {oi}, {n}, {filters}, {mm};"));
         k.line(format!("mad.lo.u32 {oi}, {oi}, {oplane}, {pix};"));
         k.line(format!("mad.wide.u32 {op}, {oi}, 4, {out};"));
-        k.line(format!("@{} st.global.f32 [{op}], {};", valid[t], acc[t]));
+        if let Some(tail) = tail {
+            // a filter past the last one has no element: its tail loads nothing and stores nothing
+            let past = format!("NT{t}");
+            k.line(format!("@!{} bra {past};", valid[t]));
+            let result = emit_thread_tail(&mut k, tail, acc[t], oi, mm)?;
+            k.line(format!("st.global.f32 [{op}], {result};"));
+            k.label(&past)?;
+        } else {
+            k.line(format!("@{} st.global.f32 [{op}], {};", valid[t], acc[t]));
+        }
     }
     k.line("ret;");
     k.finish()
@@ -593,18 +627,14 @@ pub fn conv_dense_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// (as the general kernel's); the row and column bounds of its nine taps are evaluated once, and each channel loads its nine
 /// weights and nine inputs together before the nine products are summed in the reference's order (row, then column), from
 /// `+0.0`, a padding tap the product `+0.0 * w`, the bias last. The long serial chain of a many-channel 3x3 convolution is
-/// latency-bound, so eighteen loads in flight a channel is what the unrolling buys. Launch [`launch_config`] over the outputs.
+/// latency-bound, so eighteen loads in flight a channel is what the unrolling buys. Launch [`launch_config`] over the outputs. With a `tail` the kernel also runs that
+/// chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn conv_direct3_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = setup(
-        "graph_conv_direct3_f32",
-        target,
-        &["x", "w", "bias", "out"],
-        &CONV_WORDS,
-    )?;
+pub fn conv_direct3_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
+    let mut k = conv_setup("graph_conv_direct3_f32", target, tail)?;
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -728,8 +758,12 @@ pub fn conv_direct3_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.f32 {bv}, [{bp}];"));
     k.line(format!("add.rn.f32 {acc}, {acc}, {bv};"));
     k.label("STORE")?;
+    let result = match tail {
+        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m)?,
+        None => acc,
+    };
     let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {acc};"));
+    k.line(format!("st.global.f32 [{op}], {result};"));
     k.line("ret;");
     k.finish()
 }
@@ -755,19 +789,21 @@ pub fn pointwise_threads(total: u64, filters: u64) -> u64 {
 /// stride 1. **A block of 256 threads computes 64 filters of 32 pixels** (a thread 4 filters by 2 pixels, eight sums), staging 16 channels of the
 /// weights and of the input in shared memory at a time. Every output is still `acc + f32(x * w)` over the channels in order, from `+0.0`, the bias
 /// last, each product and sum rounded on its own: the bits of the reference, with the loads of the weights and the
-/// input shared by the threads of the block instead of repeated by each. Launch [`pointwise_threads`] threads (the grid is the tile count).
+/// input shared by the threads of the block instead of repeated by each. Launch [`pointwise_threads`] threads (the grid is the tile count). With a `tail` the kernel also runs that
+/// chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn conv_pointwise_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_pointwise_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
-        "graph_conv_pointwise_f32",
+        tail.map_or("graph_conv_pointwise_f32", |tail| tail.name.as_str()),
         2,
         false,
         false,
         (16, 16),
+        tail,
     )
 }
 
@@ -789,14 +825,18 @@ pub fn pointwise_narrow_threads(total: u64, filters: u64) -> u64 {
 ///
 /// # Errors
 /// Only a builder error.
-pub fn conv_pointwise_narrow_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_pointwise_narrow_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
-        "graph_conv_pointwise_narrow_f32",
+        tail.map_or("graph_conv_pointwise_narrow_f32", |tail| tail.name.as_str()),
         1,
         false,
         false,
         (16, 16),
+        tail,
     )
 }
 
@@ -828,14 +868,18 @@ pub fn pointwise_half_threads(total: u64, filters: u64) -> u64 {
 ///
 /// # Errors
 /// Only a builder error.
-pub fn conv_pointwise_half_f32(target: Target) -> Result<PtxKernel, EmitError> {
+pub fn conv_pointwise_half_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
-        "graph_conv_pointwise_half_f32",
+        tail.map_or("graph_conv_pointwise_half_f32", |tail| tail.name.as_str()),
         2,
         false,
         false,
         POINTWISE_SMALL_SHAPE,
+        tail,
     )
 }
 
@@ -853,6 +897,7 @@ pub fn matmul_tiled_f32(target: Target) -> Result<PtxKernel, EmitError> {
         false,
         true,
         POINTWISE_SMALL_SHAPE,
+        None,
     )
 }
 
@@ -870,7 +915,7 @@ pub fn matmul_tiled_blocks(m: u64, n: u64, batches: u64) -> u64 {
 /// # Errors
 /// Only a builder error.
 pub fn conv_row_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    conv_pointwise_shaped(target, "graph_conv_row_f32", 2, true, false, (16, 16))
+    conv_pointwise_shaped(target, "graph_conv_row_f32", 2, true, false, (16, 16), None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -881,6 +926,7 @@ fn conv_pointwise_shaped(
     rowconv: bool,
     matmul: bool,
     (groups, pairs): (u32, u32),
+    tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
     let tp = per_thread_pixels;
     // a block is `groups` groups of four filters by `pairs` groups of `tp` pixels: 64 filters by 32 pixels with 16 x 16 threads (256), 32 by 32 with 8 x 16
@@ -904,6 +950,12 @@ fn conv_pointwise_shaped(
     };
     for pointer in pointers {
         k.param(pointer, ArgKind::Ptr)?;
+    }
+    // the inputs of a tail other than the Conv's result follow `out`
+    for (which, class) in tail.iter().flat_map(|tail| tail.inputs.iter().enumerate()) {
+        if *class != TailInput::Conv {
+            k.param(&format!("tin{which}"), ArgKind::Ptr)?;
+        }
     }
     let words: &[&str] = if matmul {
         &["m", "n", "k", "batch0", "a1", "a0", "b1", "b0", "total"]
@@ -1299,7 +1351,16 @@ fn conv_pointwise_shaped(
             k.line(format!("mad.lo.u32 {oi}, {n2}, {filters}, {m};"));
             k.line(format!("mad.lo.u32 {oi}, {oi}, {plane}, {pix2};"));
             k.line(format!("mad.wide.u32 {op}, {oi}, 4, {out};"));
-            k.line(format!("@{valid} st.global.f32 [{op}], {a};"));
+            if let Some(tail) = tail {
+                // a sum past the last filter or pixel has no element: its tail loads nothing and stores nothing
+                let past = format!("NT{i}{j}");
+                k.line(format!("@!{valid} bra {past};"));
+                let result = emit_thread_tail(&mut k, tail, *a, oi, m)?;
+                k.line(format!("st.global.f32 [{op}], {result};"));
+                k.label(&past)?;
+            } else {
+                k.line(format!("@{valid} st.global.f32 [{op}], {a};"));
+            }
         }
     }
     k.line("ret;");
@@ -1672,16 +1733,23 @@ pub fn relu_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = setup("graph_relu_f32", target, &["x", "out"], &["total"])?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
-    let (v, y, keep) = (f32r(&mut k), f32r(&mut k), pred(&mut k));
+    let (v, y) = (f32r(&mut k), f32r(&mut k));
     let xp = element_address(&mut k, x, idx);
     k.line(format!("ld.global.f32 {v}, [{xp}];"));
-    // `gtu`: greater than or unordered, so a NaN passes and `-0.0` becomes `+0.0`
-    k.line(format!("setp.gtu.f32 {keep}, {v}, 0f00000000;"));
-    k.line(format!("selp.f32 {y}, {v}, 0f00000000, {keep};"));
+    emit_relu_f32(&mut k, v, y);
     let op = element_address(&mut k, out, idx);
     k.line(format!("st.global.f32 [{op}], {y};"));
     k.line("ret;");
     k.finish()
+}
+
+/// Emits `y = max(0, v)` as [`relu_f32`] computes it; the kernel and a chain's [`ChainOp::Relu`] step both emit this, so
+/// the two cannot differ in a bit.
+fn emit_relu_f32(k: &mut KernelBuilder, v: Reg, y: Reg) {
+    let keep = pred(k);
+    // `gtu`: greater than or unordered, so a NaN passes and `-0.0` becomes `+0.0`
+    k.line(format!("setp.gtu.f32 {keep}, {v}, 0f00000000;"));
+    k.line(format!("selp.f32 {y}, {v}, 0f00000000, {keep};"));
 }
 
 /// `ln 2` in two parts: the high part has trailing zero bits, so `n · LN2_HI` is exact for `|n| < 2¹¹`.
@@ -1697,28 +1765,31 @@ pub fn sigmoid_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = setup("graph_sigmoid_f32", target, &["x", "out"], &["total"])?;
     let (x, out, total) = (k.ld_param("x")?, k.ld_param("out")?, k.ld_param("total")?);
     let idx = thread_index(&mut k, total);
-    let (v, s, t, nf, r, p, e, d, y) = (
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-        f32r(&mut k),
-    );
-    let (ni, half, rest, bits1, bits2) = (
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-    );
-    let (f1, f2) = (f32r(&mut k), f32r(&mut k));
-    let is_nan = pred(&mut k);
+    let (v, y) = (f32r(&mut k), f32r(&mut k));
     let xp = element_address(&mut k, x, idx);
     k.line(format!("ld.global.f32 {v}, [{xp}];"));
+    emit_sigmoid_f32(&mut k, v, y);
+    let op = element_address(&mut k, out, idx);
+    k.line(format!("st.global.f32 [{op}], {y};"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// Emits `y = 1 / (1 + exp(-v))` as [`sigmoid_f32`] computes it; the kernel and a chain's [`ChainOp::Sigmoid`] step both
+/// emit this, so the two cannot differ in a bit.
+fn emit_sigmoid_f32(k: &mut KernelBuilder, v: Reg, y: Reg) {
+    let (s, t, nf, r, p, e, d) = (
+        f32r(k),
+        f32r(k),
+        f32r(k),
+        f32r(k),
+        f32r(k),
+        f32r(k),
+        f32r(k),
+    );
+    let (ni, half, rest, bits1, bits2) = (r32(k), r32(k), r32(k), r32(k), r32(k));
+    let (f1, f2) = (f32r(k), f32r(k));
+    let is_nan = pred(k);
     // s = -x held to [-104, 89]: sigmoid is exactly 1 or 0 in binary32 past it (a NaN is handled at the end)
     k.line(format!("neg.f32 {s}, {v};"));
     k.line(format!("min.f32 {s}, {s}, 0f42B20000;"));
@@ -1758,10 +1829,6 @@ pub fn sigmoid_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("div.rn.f32 {y}, 0f3F800000, {d};"));
     k.line(format!("setp.nan.f32 {is_nan}, {v}, {v};"));
     k.line(format!("selp.f32 {y}, {v}, {y}, {is_nan};"));
-    let op = element_address(&mut k, out, idx);
-    k.line(format!("st.global.f32 [{op}], {y};"));
-    k.line("ret;");
-    k.finish()
 }
 
 const TABLES: [&str; 4] = ["t0", "t1", "t2", "t3"];
@@ -1939,6 +2006,10 @@ pub enum ChainOp {
     Mul,
     Div,
     Erf,
+    /// `max(0, x)` ([`emit_relu_f32`]).
+    Relu,
+    /// `1 / (1 + exp(-x))` ([`emit_sigmoid_f32`]).
+    Sigmoid,
     /// `max(0, min(1, alpha * x + beta))` ([`emit_hardsigmoid_f32`]); the two constants are the bits of the `f32` attributes.
     HardSigmoid {
         alpha: u32,
@@ -1954,7 +2025,7 @@ pub enum ChainSrc {
     In(usize),
 }
 
-/// One step of a fused chain: `acc = op(lhs, rhs)` (`Erf` and `HardSigmoid` read `lhs` alone).
+/// One step of a fused chain: `acc = op(lhs, rhs)` (`Erf`, `Relu`, `Sigmoid` and `HardSigmoid` read `lhs` alone).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChainStep {
     pub op: ChainOp,
@@ -1979,8 +2050,10 @@ pub(crate) fn emit_chain_steps(
     let mut results: Vec<Reg> = Vec::with_capacity(steps.len());
     for (n, step) in steps.iter().enumerate() {
         let mut operands = Vec::with_capacity(2);
-        let sources: &[ChainSrc] = if matches!(step.op, ChainOp::Erf | ChainOp::HardSigmoid { .. })
-        {
+        let sources: &[ChainSrc] = if matches!(
+            step.op,
+            ChainOp::Erf | ChainOp::Relu | ChainOp::Sigmoid | ChainOp::HardSigmoid { .. }
+        ) {
             &[step.lhs]
         } else {
             &[step.lhs, step.rhs]
@@ -2016,6 +2089,10 @@ pub(crate) fn emit_chain_steps(
         let result = f32r(k);
         if step.op == ChainOp::Erf {
             emit_erf_f32(k, operands[0], result, &format!("{tag}{n}"))?;
+        } else if step.op == ChainOp::Relu {
+            emit_relu_f32(k, operands[0], result);
+        } else if step.op == ChainOp::Sigmoid {
+            emit_sigmoid_f32(k, operands[0], result);
         } else if let ChainOp::HardSigmoid { alpha, beta } = step.op {
             let (a, b) = (f32r(k), f32r(k));
             k.line(format!("mov.b32 {a}, 0x{alpha:08X};"));
@@ -5022,7 +5099,7 @@ mod tests {
     fn every_kernel_builds_for_both_targets() {
         for target in [Target::Sm86, Target::Sm121a] {
             let kernels = [
-                (conv_f32(target).unwrap(), 4 + CONV_WORDS.len()),
+                (conv_f32(target, None).unwrap(), 4 + CONV_WORDS.len()),
                 (maxpool_f32(target).unwrap(), 2 + POOL_WORDS.len()),
                 (relu_f32(target).unwrap(), 3),
                 (sigmoid_f32(target).unwrap(), 3),
@@ -5048,7 +5125,11 @@ mod tests {
     /// **Mutation caught:** an `fma` in the conv loop.
     #[test]
     fn conv_rounds_the_product_before_the_sum() {
-        let text = conv_f32(Target::Sm86).unwrap().image.text().to_string();
+        let text = conv_f32(Target::Sm86, None)
+            .unwrap()
+            .image
+            .text()
+            .to_string();
         assert!(text.contains("mul.rn.f32") && text.contains("add.rn.f32"));
         assert!(!text.contains("fma"));
         assert!(!text.contains(".ftz"));
@@ -5170,6 +5251,68 @@ mod tests {
         assert_eq!(conv_variant(2, [3, 3], [1; 4], [1, 1], 8, 8), Direct3);
         assert_eq!(conv_variant(2, [2, 3], [0, 1, 2, 0], [1, 2], 4, 6), General);
         assert_eq!(conv_threads(Dense, 1_638_400, 16), 1_638_400 / 16 * 2);
-        assert!(conv_dense_f32(Target::Sm86).is_ok());
+        assert!(conv_dense_f32(Target::Sm86, None).is_ok());
+    }
+
+    /// **Every `f32` Conv kernel builds with a tail under the tail's name, takes the tail's inputs after `out`, and runs a Relu and a Sigmoid step
+    /// with the instructions of the plain kernels.**
+    ///
+    /// **Mutation.** Drop a tail input's pointer, keep the plain name, or emit a chain's Relu with `setp.gt` for `setp.gtu`: an assertion fails.
+    #[test]
+    fn the_f32_conv_kernels_take_a_tail() {
+        let tail = ConvTail {
+            name: "graph_conv_tail_probe".to_owned(),
+            inputs: vec![TailInput::Conv, TailInput::Channel, TailInput::Scalar],
+            steps: vec![
+                ChainStep {
+                    op: ChainOp::Sigmoid,
+                    lhs: ChainSrc::In(0),
+                    rhs: ChainSrc::In(0),
+                },
+                ChainStep {
+                    op: ChainOp::Mul,
+                    lhs: ChainSrc::In(0),
+                    rhs: ChainSrc::Acc,
+                },
+                ChainStep {
+                    op: ChainOp::Add,
+                    lhs: ChainSrc::Acc,
+                    rhs: ChainSrc::In(1),
+                },
+                ChainStep {
+                    op: ChainOp::Relu,
+                    lhs: ChainSrc::Acc,
+                    rhs: ChainSrc::Acc,
+                },
+                ChainStep {
+                    op: ChainOp::Mul,
+                    lhs: ChainSrc::Acc,
+                    rhs: ChainSrc::In(2),
+                },
+            ],
+        };
+        type Build = fn(Target, Option<&ConvTail>) -> Result<PtxKernel, EmitError>;
+        let builders: [Build; 6] = [
+            conv_f32,
+            conv_dense_f32,
+            conv_direct3_f32,
+            conv_pointwise_f32,
+            conv_pointwise_narrow_f32,
+            conv_pointwise_half_f32,
+        ];
+        for target in [Target::Sm86, Target::Sm121a] {
+            for build in builders {
+                let plain = build(target, None).unwrap();
+                let fused = build(target, Some(&tail)).unwrap();
+                assert_eq!(fused.descriptor.name, "graph_conv_tail_probe");
+                assert_ne!(plain.descriptor.name, fused.descriptor.name);
+                let (plain_text, text) = (plain.image.text(), fused.image.text());
+                assert!(!plain_text.contains("tin1") && !plain_text.contains("setp.gtu.f32"));
+                assert!(!text.contains("tin0"), "the Conv's result is no pointer");
+                assert!(text.contains("tin1") && text.contains("tin2"));
+                assert!(text.contains("setp.gtu.f32"), "the Relu of relu_f32");
+                assert!(text.contains(LN2_HI), "the Sigmoid of sigmoid_f32");
+            }
+        }
     }
 }
