@@ -495,15 +495,22 @@ pub(crate) fn tap_filters(
                 continue;
             }
         } else {
-            let (Some(wd), Some(wo), Some(pad_left)) = (
+            // A row of fixed extents is judged by the run's own rule. A row whose width a request
+            // binds may meet the rule at one width and not at another: its filter is copied, so no
+            // request names a filter the load lacks.
+            let fixed = (
                 reads.first().and_then(|x| extent(*x, 3)),
                 extent(*write, 3),
                 pads.get(1).and_then(|pad| u32::try_from(*pad).ok()),
-            ) else {
-                continue;
-            };
-            if !row_on_the_matrix_units(pad_left, wd, wo) {
-                continue;
+            );
+            match fixed {
+                (Some(wd), Some(wo), Some(pad_left)) => {
+                    if !row_on_the_matrix_units(pad_left, wd, wo) {
+                        continue;
+                    }
+                }
+                _ if program.max_dims(*write).is_some() => {}
+                _ => continue,
             }
         }
         let offset = *weight_offsets.get(index)?;

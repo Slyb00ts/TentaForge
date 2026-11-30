@@ -130,6 +130,23 @@ pub(crate) fn conv_strided_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
         && wo >= MATRIX_STRIDED_COLUMNS
 }
 
+/// The most cells a block of a cell's sum (a tap's eight input channels) at which a matrix-unit
+/// convolution splits each cell's sum over a threadgroup. Measured on the M5-class device, one
+/// convolution on the card: a 1x1 of 384 > 384 at 13x13 (264 cells of 48 blocks, 5.5 a block) is
+/// 1.27 times faster split, a 3x3 of 64 > 64 at 40x40 (480 cells of 72 blocks, 6.7 a block) 1.17
+/// times slower.
+pub(crate) const MATRIX_SPLIT_CELLS_A_BLOCK: u64 = 6;
+
+/// **Whether a matrix-unit convolution splits each cell's sum over a threadgroup's eight SIMD
+/// groups** (`g_conv_mu_split`, `g_conv_mu_s2_split`): a function of the convolution's shape
+/// alone, the `cells` of one batch element against the `blocks` of a cell's sum (taps by input
+/// channels over eight). A convolution of few cells and long sums leaves the device idle with a
+/// SIMD group a cell; split, a cell is a threadgroup and an element is its eight partial sums in
+/// the order of the groups. One of many cells and short sums keeps a SIMD group a cell.
+pub(crate) const fn conv_cells_are_split(cells: u64, blocks: u64) -> bool {
+    cells <= MATRIX_SPLIT_CELLS_A_BLOCK * blocks
+}
+
 /// The parameter word of a `g_conv_mu` step that names where its filter's copy with the taps
 /// outermost lies in the load's tap weights (bytes).
 pub(crate) const TAP_WORD: usize = 29;
@@ -187,6 +204,10 @@ pub(crate) struct GraphEngine {
     conv_matrix_chained: MetalPipeline,
     conv_strided: MetalPipeline,
     conv_strided_chained: MetalPipeline,
+    conv_split: MetalPipeline,
+    conv_split_chained: MetalPipeline,
+    conv_strided_split: MetalPipeline,
+    conv_strided_split_chained: MetalPipeline,
     maxpool: MetalPipeline,
     map: MetalPipeline,
     unary: MetalPipeline,
@@ -462,6 +483,10 @@ impl GraphEngine {
             conv_matrix_chained: device.pipeline(&library, "g_conv_mu_chained")?,
             conv_strided: device.pipeline(&library, "g_conv_mu_s2")?,
             conv_strided_chained: device.pipeline(&library, "g_conv_mu_s2_chained")?,
+            conv_split: device.pipeline(&library, "g_conv_mu_split")?,
+            conv_split_chained: device.pipeline(&library, "g_conv_mu_split_chained")?,
+            conv_strided_split: device.pipeline(&library, "g_conv_mu_s2_split")?,
+            conv_strided_split_chained: device.pipeline(&library, "g_conv_mu_s2_split_chained")?,
             maxpool: device.pipeline(&library, "g_maxpool")?,
             map: device.pipeline(&library, "g_map")?,
             unary: device.pipeline(&library, "g_unary")?,
@@ -498,6 +523,12 @@ impl GraphEngine {
         }
         if std::ptr::eq(pipeline, &self.conv_strided) {
             return Some(&self.conv_strided_chained);
+        }
+        if std::ptr::eq(pipeline, &self.conv_split) {
+            return Some(&self.conv_split_chained);
+        }
+        if std::ptr::eq(pipeline, &self.conv_strided_split) {
+            return Some(&self.conv_strided_split_chained);
         }
         if std::ptr::eq(pipeline, &self.conv_matrix) {
             return Some(&self.conv_matrix_chained);
@@ -564,42 +595,55 @@ impl GraphEngine {
         // A 1x1 or 3x3 convolution of one group at stride 1 the two rules above refuse (extents
         // that do not tile, a 2-D kernel): the matrix units over cells of 16 output channels by 16
         // columns of a row. A 1x1 kernel reads its positions as one row.
-        if conv_on_the_matrix_units(&words) {
-            let (rows, columns) = if kh == 1 { (1, ho * wo) } else { (ho, wo) };
-            if kh == 1 {
-                words[11] = 1;
-                words[12] = word(columns)?;
-                words[17] = 1;
-                words[18] = word(columns)?;
-            }
-            let cells_x = columns.div_ceil(16);
-            let cells_m = m.div_ceil(16);
-            words[27] = word(cells_x)?;
-            words[28] = word(cells_m)?;
-            return Ok(Step {
-                pipeline: &self.conv_matrix,
-                words,
-                threads: usize::try_from(n * cells_m * rows * cells_x)
-                    .map_err(|_| invalid("a cell count"))?
-                    * 32,
-            });
-        }
-        // A 3x3 convolution of one group at stride 2: the matrix units over the same cells, each
-        // block's columns gathered (every second one of the input).
-        if conv_strided_on_the_matrix_units(&words) {
-            let cells_x = wo.div_ceil(16);
-            let cells_m = m.div_ceil(16);
-            words[27] = word(cells_x)?;
-            words[28] = word(cells_m)?;
-            return Ok(Step {
-                pipeline: &self.conv_strided,
-                words,
-                threads: usize::try_from(n * cells_m * ho * cells_x)
-                    .map_err(|_| invalid("a cell count"))?
-                    * 32,
-            });
+        if let Some(step) = self.conv_matrix_step(words, None)? {
+            return Ok(step);
         }
         self.conv_tiled_step(words)
+    }
+
+    /// The matrix-unit step of a convolution [`conv_on_the_matrix_units`] or
+    /// [`conv_strided_on_the_matrix_units`] takes, `None` for any other: cells of 16 output
+    /// channels by 16 columns of a row (a 1x1 kernel reads its positions as one row). `split`
+    /// names the kernel form; `None` is the engine's own choice, [`conv_cells_are_split`] over the
+    /// cells of one batch element (a batch only counts more cells of the same sums).
+    pub(crate) fn conv_matrix_step(
+        &self,
+        mut words: [u32; WORDS],
+        split: Option<bool>,
+    ) -> Result<Option<Step<'_>>, MetalError> {
+        let [n, c, m, kh, kw, ho, wo] =
+            [9, 10, 13, 15, 16, 17, 18].map(|slot| u64::from(words[slot]));
+        let strided = conv_strided_on_the_matrix_units(&words);
+        if !strided && !conv_on_the_matrix_units(&words) {
+            return Ok(None);
+        }
+        let (rows, columns) = if kh == 1 { (1, ho * wo) } else { (ho, wo) };
+        if kh == 1 {
+            words[11] = 1;
+            words[12] = word(columns)?;
+            words[17] = 1;
+            words[18] = word(columns)?;
+        }
+        let cells_x = columns.div_ceil(16);
+        let cells_m = m.div_ceil(16);
+        words[27] = word(cells_x)?;
+        words[28] = word(cells_m)?;
+        let cells = cells_m * rows * cells_x;
+        let split = split.unwrap_or_else(|| conv_cells_are_split(cells, kh * kw * c / 8));
+        let pipeline = match (strided, split) {
+            (false, false) => &self.conv_matrix,
+            (false, true) => &self.conv_split,
+            (true, false) => &self.conv_strided,
+            (true, true) => &self.conv_strided_split,
+        };
+        // A cell is a SIMD group of 32 threads, or a whole threadgroup where its sum is split.
+        let threads_a_cell = if split { GROUP_THREADS } else { 32 };
+        Ok(Some(Step {
+            pipeline,
+            words,
+            threads: usize::try_from(n * cells).map_err(|_| invalid("a cell count"))?
+                * threads_a_cell,
+        }))
     }
 
     /// The register-tiled convolution step for `words`, on the largest tile the extents allow and
@@ -1118,6 +1162,10 @@ impl GraphEngine {
             || std::ptr::eq(pipeline, &self.conv_matrix_chained)
             || std::ptr::eq(pipeline, &self.conv_strided)
             || std::ptr::eq(pipeline, &self.conv_strided_chained)
+            || std::ptr::eq(pipeline, &self.conv_split)
+            || std::ptr::eq(pipeline, &self.conv_split_chained)
+            || std::ptr::eq(pipeline, &self.conv_strided_split)
+            || std::ptr::eq(pipeline, &self.conv_strided_split_chained)
     }
 
     /// Every kernel a dispatch list may name, in one fixed order: a kept list names a kernel by
@@ -1136,6 +1184,10 @@ impl GraphEngine {
             &self.conv_matrix_chained,
             &self.conv_strided,
             &self.conv_strided_chained,
+            &self.conv_split,
+            &self.conv_split_chained,
+            &self.conv_strided_split,
+            &self.conv_strided_split_chained,
             &self.maxpool,
             &self.map,
             &self.unary,

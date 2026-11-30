@@ -826,6 +826,270 @@ kernel void g_conv_mu_s2(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
 template [[host_name("g_conv_mu_s2")]] kernel void g_conv_mu_s2<false>(GRAPH_ARGS_TYPES, device const uchar *);
 template [[host_name("g_conv_mu_s2_chained")]] kernel void g_conv_mu_s2<true>(GRAPH_ARGS_TYPES, device const uchar *);
 
+// g_conv_mu for a convolution of few cells and long sums (`conv_cells_are_split`, the shape alone): a
+// SIMD group a cell leaves the device idle there, so a threadgroup answers ONE cell and its eight SIMD
+// groups each sum an eighth of the blocks (a tap's eight input channels), block t = tap * blocks + block
+// going to group t % 8. The partial sums meet in the threadgroup's memory and an element's value is the
+// inside pass's eight partials in the order of the groups, then the left pass's, then the right pass's,
+// then the bias (and the chain of words 31..63 in `g_conv_mu_split_chained`). Held to Conv's dot bound,
+// as g_conv_mu. Words as g_conv_mu.
+template <bool CHAINED>
+kernel void g_conv_mu_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
+    threadgroup float sums[8][3][256];
+    const uint part = (id % 256) / 32;
+    const uint cell = id / 256;
+    const uint c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13];
+    const uint kh = g.w[15], kw = g.w[16], ho = g.w[17], wo = g.w[18];
+    const uint pad_top = g.w[21], pad_left = g.w[22];
+    const uint cells_x = g.w[27], cells_m = g.w[28];
+    const uint cx = cell % cells_x;
+    const uint oy = (cell / cells_x) % ho;
+    const uint cm = (cell / (cells_x * ho)) % cells_m;
+    const uint batch = cell / (cells_x * ho * cells_m);
+    if (batch >= g.w[9]) {
+        return;
+    }
+    const uint depth = kh * kw * c;
+    const uint plane = h * width;
+    const uint blocks = c / 8;
+    const uint co_cell = cm * 16, ox_cell = cx * 16;
+    const uint co_tile[2] = {min(co_cell, m - 8), min(co_cell + 8, m - 8)};
+    const uint ox_tile[2] = {min(ox_cell, wo - 8), min(ox_cell + 8, wo - 8)};
+    device const float *x = SRC(2, 3) + ulong(batch) * c * plane;
+    device const float *wt = kh * kw == 1 ? SRC(4, 5) : (device const float *)(taps + g.w[29]);
+    const bool has_left = ox_tile[0] < pad_left;
+    const bool has_right = ox_tile[1] + kw - 1 + 8 > width + pad_left;
+    for (uint pass = 0; pass < 3; ++pass) {
+        simdgroup_float8x8 acc[2][2];
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) {
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+        if (!((pass == 1 && !has_left) || (pass == 2 && !has_right))) {
+            const int inward = pass == 1 ? 1 : (pass == 2 ? -1 : 0);
+            for (uint ky = 0; ky < kh; ++ky) {
+                const int iy = int(oy + ky) - int(pad_top);
+                if (iy < 0 || iy >= int(h)) {
+                    continue;
+                }
+                for (uint kx = 0; kx < kw; ++kx) {
+                    const uint of_tap = ox_tile[0] + kx < pad_left ? 1u
+                        : (ox_tile[1] + kx + 8 > width + pad_left ? 2u : 0u);
+                    if (of_tap != pass) {
+                        continue;
+                    }
+                    const uint tap = ky * kw + kx;
+                    device const float *wk = wt + tap * c;
+                    device const float *row = x + uint(iy) * width + kx - pad_left + inward;
+                    // this group's blocks of the tap: t = tap * blocks + block, t % 8 == part
+                    const uint first = (part + 8 - (tap * blocks) % 8) % 8;
+                    for (uint block = first; block < blocks; block += 8) {
+                        const uint c0 = block * 8;
+                        simdgroup_float8x8 a[2], b[2];
+                        simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                        simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                        simdgroup_load(b[0], row + ulong(c0) * plane + ox_tile[0], plane);
+                        simdgroup_load(b[1], row + ulong(c0) * plane + ox_tile[1], plane);
+                        for (uint i = 0; i < 2; ++i) {
+                            for (uint j = 0; j < 2; ++j) {
+                                simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) {
+                simdgroup_store(acc[i][j], &sums[part][pass][128 * i + 8 * j], 16);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *out = DST(0, 1) + ulong(batch) * m * ho * wo;
+    device const float *bias = SRC(6, 7);
+    // Thread e of the threadgroup holds element e of the 16 by 16: row e / 16, column e % 16.
+    const uint e = id % 256;
+    const uint r = e / 16;
+    const uint i = r / 8, j = (e % 16) / 8;
+    const uint co = co_tile[i] + r % 8;
+    const uint ox = ox_tile[j] + e % 8;
+    if (ox < ox_cell + 8 * j || co < co_cell + 8 * i) {
+        return;
+    }
+    const uint none = 16;
+    uint from_left = none, from_right = none;
+    if (has_left && ox >= 1) {
+        from_left = ox - 1 >= ox_tile[1] ? 8 + (ox - 1 - ox_tile[1]) : ox - 1 - ox_tile[0];
+    }
+    if (has_right && ox + 1 < wo) {
+        from_right = ox + 1 >= ox_tile[1] ? 8 + (ox + 1 - ox_tile[1]) : ox + 1 - ox_tile[0];
+    }
+    uint on_padding = 0;
+    for (uint ky = 0; ky < kh; ++ky) {
+        const int iy = int(oy + ky) - int(pad_top);
+        for (uint kx = 0; kx < kw; ++kx) {
+            const int ix = int(ox + kx) - int(pad_left);
+            if (iy < 0 || iy >= int(h) || ix < 0 || ix >= int(width)) {
+                on_padding |= 1u << (ky * kw + kx);
+            }
+        }
+    }
+    device const uint *not_finite = (device const uint *)(wt + ulong(m) * depth);
+    float v = 0.0f;
+    for (uint p = 0; p < 8; ++p) {
+        v = v + sums[p][0][e];
+    }
+    if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+        v = as_type<float>(0x7FC00000u);
+    }
+    if (from_left != none) {
+        for (uint p = 0; p < 8; ++p) {
+            v = v + sums[p][1][r * 16 + from_left];
+        }
+    }
+    if (from_right != none) {
+        for (uint p = 0; p < 8; ++p) {
+            v = v + sums[p][2][r * 16 + from_right];
+        }
+    }
+    if (g.w[8] != 0) {
+        v = v + bias[co];
+    }
+    const uint at = (co * ho + oy) * wo + ox;
+    if (CHAINED) {
+        const ChainSpan span{batch * m * ho * wo + at, 0, co, 0, 1, ho * wo, m};
+        chain_values<1, 1>(g, 31, &v, span, arena, outputs, weights, inputs);
+    }
+    out[at] = v;
+}
+
+template [[host_name("g_conv_mu_split")]] kernel void g_conv_mu_split<false>(GRAPH_ARGS_TYPES, device const uchar *);
+template [[host_name("g_conv_mu_split_chained")]] kernel void g_conv_mu_split<true>(GRAPH_ARGS_TYPES, device const uchar *);
+
+// g_conv_mu_s2 for a convolution of few cells, split as g_conv_mu_split: a threadgroup answers one cell
+// and SIMD group `part` gathers and sums the blocks t = tap * blocks + block with t % 8 == part; an
+// element's value is the eight partial sums in the order of the groups, then the bias.
+template <bool CHAINED>
+kernel void g_conv_mu_s2_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
+    threadgroup float sums[8][256];
+    threadgroup float gathered[8][128];
+    const uint part = (id % 256) / 32;
+    const uint lane = id % 32;
+    const uint cell = id / 256;
+    const uint c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13];
+    const uint kh = g.w[15], kw = g.w[16], ho = g.w[17], wo = g.w[18];
+    const uint sy = g.w[19], sx = g.w[20];
+    const uint pad_top = g.w[21], pad_left = g.w[22];
+    const uint cells_x = g.w[27], cells_m = g.w[28];
+    const uint cx = cell % cells_x;
+    const uint oy = (cell / cells_x) % ho;
+    const uint cm = (cell / (cells_x * ho)) % cells_m;
+    const uint batch = cell / (cells_x * ho * cells_m);
+    if (batch >= g.w[9]) {
+        return;
+    }
+    const uint depth = kh * kw * c;
+    const uint plane = h * width;
+    const uint blocks = c / 8;
+    const uint co_cell = cm * 16, ox_cell = cx * 16;
+    const uint co_tile[2] = {min(co_cell, m - 8), min(co_cell + 8, m - 8)};
+    const uint ox_tile[2] = {min(ox_cell, wo - 8), min(ox_cell + 8, wo - 8)};
+    device const float *x = SRC(2, 3) + ulong(batch) * c * plane;
+    device const float *wt = (device const float *)(taps + g.w[29]);
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint ky = 0; ky < kh; ++ky) {
+        const int iy = int(oy * sy + ky) - int(pad_top);
+        if (iy < 0 || iy >= int(h)) {
+            continue;
+        }
+        for (uint kx = 0; kx < kw; ++kx) {
+            const uint tap = ky * kw + kx;
+            device const float *wk = wt + tap * c;
+            const uint first = (part + 8 - (tap * blocks) % 8) % 8;
+            for (uint block = first; block < blocks; block += 8) {
+                const uint c0 = block * 8;
+                for (uint n = 0; n < 4; ++n) {
+                    const uint e = lane + 32 * n;
+                    const uint q = e % 16;
+                    const uint ox = ox_tile[q / 8] + q % 8;
+                    const int ix = int(ox * sx + kx) - int(pad_left);
+                    float v = 0.0f;
+                    if (ix >= 0 && ix < int(width)) {
+                        v = x[ulong(c0 + e / 16) * plane + uint(iy) * width + uint(ix)];
+                    }
+                    gathered[part][e] = v;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_float8x8 a[2], b[2];
+                simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                simdgroup_load(b[0], &gathered[part][0], 16);
+                simdgroup_load(b[1], &gathered[part][8], 16);
+                for (uint i = 0; i < 2; ++i) {
+                    for (uint j = 0; j < 2; ++j) {
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            simdgroup_store(acc[i][j], &sums[part][128 * i + 8 * j], 16);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *out = DST(0, 1) + ulong(batch) * m * ho * wo;
+    device const float *bias = SRC(6, 7);
+    // Thread e of the threadgroup holds element e of the 16 by 16: row e / 16, column e % 16.
+    const uint e = id % 256;
+    const uint r = e / 16;
+    const uint i = r / 8, j = (e % 16) / 8;
+    const uint co = co_tile[i] + r % 8;
+    const uint ox = ox_tile[j] + e % 8;
+    if (ox < ox_cell + 8 * j || co < co_cell + 8 * i) {
+        return;
+    }
+    uint on_padding = 0;
+    for (uint ky = 0; ky < kh; ++ky) {
+        const int iy = int(oy * sy + ky) - int(pad_top);
+        for (uint kx = 0; kx < kw; ++kx) {
+            const int ix = int(ox * sx + kx) - int(pad_left);
+            if (iy < 0 || iy >= int(h) || ix < 0 || ix >= int(width)) {
+                on_padding |= 1u << (ky * kw + kx);
+            }
+        }
+    }
+    device const uint *not_finite = (device const uint *)(wt + ulong(m) * depth);
+    float v = 0.0f;
+    for (uint p = 0; p < 8; ++p) {
+        v = v + sums[p][e];
+    }
+    if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+        v = as_type<float>(0x7FC00000u);
+    }
+    if (g.w[8] != 0) {
+        v = v + bias[co];
+    }
+    const uint at = (co * ho + oy) * wo + ox;
+    if (CHAINED) {
+        const ChainSpan span{batch * m * ho * wo + at, 0, co, 0, 1, ho * wo, m};
+        chain_values<1, 1>(g, 31, &v, span, arena, outputs, weights, inputs);
+    }
+    out[at] = v;
+}
+
+template [[host_name("g_conv_mu_s2_split")]] kernel void g_conv_mu_s2_split<false>(GRAPH_ARGS_TYPES, device const uchar *);
+template [[host_name("g_conv_mu_s2_split_chained")]] kernel void g_conv_mu_s2_split<true>(GRAPH_ARGS_TYPES, device const uchar *);
+
 // MaxPool-8 on NCHW f32 (a NaN in the window gives NaN). w: 0/1 destination, 2/3 x, 4 planes (n * c),
 // 5 h, 6 w, 7 ho, 8 wo, 9 kh, 10 kw, 11 sh, 12 sw, 13 pad top, 14 pad left, 15 total.
 kernel void g_maxpool(GRAPH_ARGS) {

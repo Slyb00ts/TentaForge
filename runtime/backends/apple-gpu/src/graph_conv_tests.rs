@@ -196,7 +196,7 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
             );
             assert!(
                 !STRIDED_MATRIX_UNIT.contains(shape)
-                    || chosen.pipeline.function() == "g_conv_mu_s2",
+                    || chosen.pipeline.function().starts_with("g_conv_mu_s2"),
                 "shape #{index} {shape:?} left the strided matrix units for {}",
                 chosen.pipeline.function()
             );
@@ -220,36 +220,47 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                 // to a random-walk dot-product bound, 8 * 2^-23 * (sqrt(K) * max|x| * max|w| + max|bias|)
                 // over the finite inputs (K = the terms of one dot product), well under the linear
                 // K bound a half-operand regression would still slip below.
-                let engine_run = run(chosen.pipeline, chosen.words, chosen.threads);
-                let terms = (cg * kh * kw) as f32;
-                let finite_max = |values: &[f32]| {
-                    values
-                        .iter()
-                        .filter(|v| v.is_finite())
-                        .fold(0.0_f32, |a, v| a.max(v.abs()))
-                };
-                let max_b = if bias { 4.0 } else { 0.0 };
-                let bound = 8.0
-                    * (-23.0_f32).exp2()
-                    * (terms.sqrt() * finite_max(&x) * finite_max(&filter) + max_b);
-                for (at, (r, e)) in reference.iter().zip(&engine_run).enumerate() {
-                    let (rf, ef) = (f32::from_bits(*r), f32::from_bits(*e));
-                    if !rf.is_finite() || !ef.is_finite() {
-                        assert!(
-                            same_value(*r, *e),
-                            "shape #{index} {shape:?} bias {bias}: matrix step {} at {at}: {ef} vs reference {rf} (non-finite must match)",
-                            chosen.pipeline.function()
-                        );
-                        continue;
-                    }
-                    let error = (rf - ef).abs();
-                    assert!(
-                        error <= bound,
-                        "shape #{index} {shape:?} bias {bias}: matrix step {} at {at}: {ef} vs reference {rf}, bound {bound}",
-                        chosen.pipeline.function()
+                // The form the engine picked, then a cell's sum whole and split, whichever it picked.
+                let mut forms = vec![chosen];
+                for split in [false, true] {
+                    forms.extend(
+                        engine
+                            .conv_matrix_step(words, Some(split))
+                            .expect("a matrix step"),
                     );
-                    if bound > 0.0 {
-                        worst_ratio = worst_ratio.max(error / bound);
+                }
+                for form in &forms {
+                    let engine_run = run(form.pipeline, form.words, form.threads);
+                    let terms = (cg * kh * kw) as f32;
+                    let finite_max = |values: &[f32]| {
+                        values
+                            .iter()
+                            .filter(|v| v.is_finite())
+                            .fold(0.0_f32, |a, v| a.max(v.abs()))
+                    };
+                    let max_b = if bias { 4.0 } else { 0.0 };
+                    let bound = 8.0
+                        * (-23.0_f32).exp2()
+                        * (terms.sqrt() * finite_max(&x) * finite_max(&filter) + max_b);
+                    for (at, (r, e)) in reference.iter().zip(&engine_run).enumerate() {
+                        let (rf, ef) = (f32::from_bits(*r), f32::from_bits(*e));
+                        if !rf.is_finite() || !ef.is_finite() {
+                            assert!(
+                                same_value(*r, *e),
+                                "shape #{index} {shape:?} bias {bias}: matrix step {} at {at}: {ef} vs reference {rf} (non-finite must match)",
+                                form.pipeline.function()
+                            );
+                            continue;
+                        }
+                        let error = (rf - ef).abs();
+                        assert!(
+                            error <= bound,
+                            "shape #{index} {shape:?} bias {bias}: matrix step {} at {at}: {ef} vs reference {rf}, bound {bound}",
+                            form.pipeline.function()
+                        );
+                        if bound > 0.0 {
+                            worst_ratio = worst_ratio.max(error / bound);
+                        }
                     }
                 }
                 picked_matrix += 1;
@@ -315,7 +326,8 @@ fn conv_bits(
 /// **A row of a matrix-unit convolution is the same bits alone and inside a batch**: the kernel a
 /// convolution takes and the order of an element's sum are functions of the convolution's shape,
 /// and a batch is more cells of the same sums. Every shape named for `g_conv_mu` and for
-/// `g_conv_mu_s2`, with a bias, run as a batch of three rows and each row alone.
+/// `g_conv_mu_s2`, with a bias, run as a batch of three rows and each row alone, a cell's sum whole
+/// and split over its threadgroup (`conv_cells_are_split` picks one of the two by the shape).
 #[test]
 fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() {
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -346,34 +358,49 @@ fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() 
         words[6] = 2;
         words[7] = bias_at as u32;
         words[8] = 1;
-        let step_of = |rows: usize| {
+        let words_of = |rows: usize| {
             let mut words = words;
             words[9] = rows as u32;
             words[26] = (rows * row_out) as u32;
-            engine.conv_step(words).expect("a step")
+            words
         };
-        let (together, alone) = (step_of(ROWS), step_of(1));
+        let (together, alone) = (
+            engine.conv_step(words_of(ROWS)).expect("a step"),
+            engine.conv_step(words_of(1)).expect("a step"),
+        );
         assert!(
-            together.pipeline.function() == kernel && alone.pipeline.function() == kernel,
+            together.pipeline.function() == alone.pipeline.function()
+                && alone.pipeline.function().starts_with(kernel),
             "shape #{index} {shape:?}: the kernel follows the batch ({} alone, {} together)",
             alone.pipeline.function(),
             together.pipeline.function()
         );
-        let batch = conv_bits(&device, &engine, &together, &weights, &x, ROWS * row_out);
-        for row in 0..ROWS {
-            let solo = conv_bits(
-                &device,
-                &engine,
-                &alone,
-                &weights,
-                &x[row * row_in..(row + 1) * row_in],
-                row_out,
-            );
-            assert!(
-                solo == batch[row * row_out..(row + 1) * row_out],
-                "shape #{index} {shape:?}: row {row} differs alone and in a batch of {ROWS} at {:?}",
-                first_difference(&solo, &batch[row * row_out..(row + 1) * row_out])
-            );
+        // The form the engine picks and the other one: a cell's sum whole and split.
+        for split in [false, true] {
+            let form = |rows: usize| {
+                engine
+                    .conv_matrix_step(words_of(rows), Some(split))
+                    .expect("a step")
+                    .expect("a matrix-unit shape")
+            };
+            let (together, alone) = (form(ROWS), form(1));
+            let batch = conv_bits(&device, &engine, &together, &weights, &x, ROWS * row_out);
+            for row in 0..ROWS {
+                let solo = conv_bits(
+                    &device,
+                    &engine,
+                    &alone,
+                    &weights,
+                    &x[row * row_in..(row + 1) * row_in],
+                    row_out,
+                );
+                assert!(
+                    solo == batch[row * row_out..(row + 1) * row_out],
+                    "shape #{index} {shape:?} on {}: row {row} differs alone and in a batch of {ROWS} at {:?}",
+                    alone.pipeline.function(),
+                    first_difference(&solo, &batch[row * row_out..(row + 1) * row_out])
+                );
+            }
         }
     }
 }
@@ -434,7 +461,21 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
     let engine = GraphEngine::new(&device).expect("the graph kernels");
     // (name, c, h, w, m, k, pad, stride): one group. A stride-2 case is timed on the kernel the
     // engine picks and on the register tiles it left.
-    let cases: [RateCase; 16] = [
+    let cases: [RateCase; 30] = [
+        ("3x3 96>96 at 13x13 (78)", 96, 13, 13, 96, 3, 1, 1),
+        ("3x3 192>192 at 13x13 (156)", 192, 13, 13, 192, 3, 1, 1),
+        ("3x3 96>96 at 26x26 (312)", 96, 26, 26, 96, 3, 1, 1),
+        ("3x3 128>128 at 20x20 (320)", 128, 20, 20, 128, 3, 1, 1),
+        ("3x3 64>64 at 40x40 (480)", 64, 40, 40, 64, 3, 1, 1),
+        ("3x3 48>48 at 52x52 (624)", 48, 52, 52, 48, 3, 1, 1),
+        ("3x3 96>96 at 52x52 (1248)", 96, 52, 52, 96, 3, 1, 1),
+        ("3x3 256>256 at 20x20 (640)", 256, 20, 20, 256, 3, 1, 1),
+        ("3x3 16>16 at 80x80 (400)", 16, 80, 80, 16, 3, 1, 1),
+        ("1x1 384>192 at 13x13 (132)", 384, 13, 13, 192, 1, 0, 1),
+        ("1x1 192>96 at 26x26 (258)", 192, 26, 26, 96, 1, 0, 1),
+        ("1x1 96>96 at 26x26 (258)", 96, 26, 26, 96, 1, 0, 1),
+        ("1x1 384>384 at 13x13 (264)", 384, 13, 13, 384, 1, 0, 1),
+        ("1x1 96>48 at 52x52 (507)", 96, 52, 52, 48, 1, 0, 1),
         ("3x3 96>96 at 26x26", 96, 26, 26, 96, 3, 1, 1),
         ("the same products pointwise", 864, 26, 32, 96, 1, 0, 1),
         ("3x3 64>64 at 80x80", 64, 80, 80, 64, 3, 1, 1),
@@ -474,6 +515,11 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
         let mut steps = vec![picked];
         if stride > 1 {
             steps.push(engine.conv_tiled_step(words).expect("a tiled step"));
+        }
+        for split in [false, true] {
+            if let Some(step) = engine.conv_matrix_step(words, Some(split)).expect("a step") {
+                steps.push(step);
+            }
         }
         let mut set = vec![
             device.allocate(16).expect("arena"),
