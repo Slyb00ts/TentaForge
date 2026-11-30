@@ -4027,6 +4027,311 @@ pub fn plan_stated_steps(
     plan_owned(program, before, &inside, &kept)
 }
 
+/// What a dispatch is to [`group_steps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupRole {
+    /// One elementwise operation: each element of its result is a function of the elements of its
+    /// operands at that index (after broadcast), so a program that holds an operand's element in a
+    /// register computes it there.
+    Elementwise,
+    /// A dispatch whose program can run elementwise operations on each element of its result before
+    /// it stores it (a convolution with an epilogue).
+    Head,
+    /// Anything else: a member of no group.
+    Other,
+}
+
+/// One dispatch of the list a backend runs, as [`group_steps`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupStep {
+    /// The dispatch as the plan reads it. An [`GroupRole::Elementwise`] dispatch states its
+    /// operands in its operation's order.
+    pub step: PlacedStep,
+    /// The value it computes, also where it stores it outside the plan (an output port's staging).
+    pub result: Option<u32>,
+    pub role: GroupRole,
+}
+
+/// Where a member of a group takes an operand from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSource {
+    /// A value in memory.
+    Value(u32),
+    /// The result of the group's member at this index, which the group never stores.
+    Member(usize),
+}
+
+/// One dispatch of a group and its operands in the dispatch's own order (a head's are its reads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    /// Its index in the list.
+    pub step: usize,
+    pub operands: Vec<GroupSource>,
+}
+
+/// What [`group_steps`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepGrouping {
+    /// The groups, by their first dispatch: each runs as one dispatch at its last member's place,
+    /// reads every [`GroupSource::Value`] of its members and writes its last member's result.
+    pub groups: Vec<Vec<GroupMember>>,
+    /// The plan of the list with every group one dispatch.
+    pub arena: ArenaPlan,
+}
+
+/// **Which dispatches run as one**: elementwise operations that follow one another, and those that
+/// follow a dispatch whose program runs them as its epilogue. The rule is the planner's and one for
+/// every backend; a backend says only what its programs run (`takes`) and how far a group may grow
+/// (`most` members).
+///
+/// A group starts at a [`GroupRole::Head`] or [`GroupRole::Elementwise`] dispatch and takes, again
+/// and again, the first later dispatch that reads its last member's result (the stream), where that
+/// is an elementwise operation whose result has the stream's dimensions. Members need not be
+/// neighbours in the list. Of the prefixes so grown, the longest is taken that is whole and that
+/// the backend takes. A prefix is whole where every result but the last is read by members alone
+/// (through every view), is written once, is stored in the plan as its own bytes and is no output
+/// port, and no dispatch between a member and the last member writes a value that member reads
+/// (the group runs at its last member's place, and the plan keeps every value to its last reader).
+///
+/// **The values are the list's.** A group computes on each element what its members computed, in
+/// their order, on the operands at their positions; the results it no longer stores are read by
+/// nothing else. Which bits a program computes for an operation in a register is the backend's to
+/// hold, as it was for its own chains.
+///
+/// **The plan.** The grouped list is planned as stated ([`plan_stated_steps`]): a group reads what
+/// all its members read, so its result takes none of those bytes. Where that plan is larger than
+/// `before`, groups are taken one by one, from the one whose reads hold the fewest bytes up, each
+/// kept only where the plan stays within `before`; with no group the plan is `before` itself.
+///
+/// # Errors
+/// [`GraphRefusal::PlanCap`] as [`plan_stated_steps`].
+pub fn group_steps<F>(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    steps: &[GroupStep],
+    most: usize,
+    takes: F,
+) -> Result<StepGrouping, GraphRefusal>
+where
+    F: Fn(&[GroupMember]) -> bool,
+{
+    let root_of = |value: u32| {
+        let mut owner = value;
+        let mut hops = 0;
+        while let Some(of) = views.get(&owner) {
+            owner = *of;
+            hops += 1;
+            if hops > views.len() {
+                break;
+            }
+        }
+        owner
+    };
+    let ports: std::collections::BTreeSet<u32> =
+        program.outputs.iter().map(|v| root_of(*v)).collect();
+    let mut readers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut writers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        let read: std::collections::BTreeSet<u32> =
+            step.step.reads.iter().map(|v| root_of(*v)).collect();
+        for value in read {
+            readers.entry(value).or_default().push(index);
+        }
+        if let Some(value) = step.step.write.or(step.result) {
+            writers.entry(root_of(value)).or_default().push(index);
+        }
+    }
+    let whole = |members: &[GroupMember]| -> bool {
+        let Some((last, earlier)) = members.split_last() else {
+            return false;
+        };
+        let inside = |index: usize| members.iter().any(|member| member.step == index);
+        earlier.iter().all(|member| {
+            let Some(step) = steps.get(member.step) else {
+                return false;
+            };
+            let Some(value) = step.result else {
+                return false;
+            };
+            step.step.write == Some(value)
+                && root_of(value) == value
+                && !ports.contains(&value)
+                && writers.get(&value).is_some_and(|by| by.len() == 1)
+                && readers
+                    .get(&value)
+                    .is_none_or(|by| by.iter().all(|reader| inside(*reader)))
+                // it runs at the last member's place: nothing in between writes what it reads
+                && member.operands.iter().all(|operand| match operand {
+                    GroupSource::Member(_) => true,
+                    GroupSource::Value(read) => {
+                        writers.get(&root_of(*read)).is_none_or(|by| {
+                            by.iter()
+                                .all(|writer| *writer <= member.step || *writer >= last.step)
+                        })
+                    }
+                })
+        })
+    };
+    let mut taken = vec![false; steps.len()];
+    let mut groups: Vec<Vec<GroupMember>> = Vec::new();
+    for (first, head) in steps.iter().enumerate() {
+        if taken.get(first) != Some(&false) || head.role == GroupRole::Other {
+            continue;
+        }
+        let mut members = vec![GroupMember {
+            step: first,
+            operands: head
+                .step
+                .reads
+                .iter()
+                .map(|value| GroupSource::Value(*value))
+                .collect(),
+        }];
+        let mut best = 1;
+        while members.len() < most {
+            let Some(last) = members.last().and_then(|member| steps.get(member.step)) else {
+                break;
+            };
+            let at = members.last().map_or(first, |member| member.step);
+            let Some(stream) = last.result else { break };
+            let Some(next) = readers
+                .get(&stream)
+                .and_then(|by| by.iter().copied().find(|reader| *reader > at))
+            else {
+                break;
+            };
+            let Some(candidate) = steps.get(next) else {
+                break;
+            };
+            let Some(result) = candidate.result else {
+                break;
+            };
+            if taken.get(next) != Some(&false)
+                || candidate.role != GroupRole::Elementwise
+                || program.dims.get(result as usize) != program.dims.get(stream as usize)
+            {
+                break;
+            }
+            let operands = candidate
+                .step
+                .reads
+                .iter()
+                .map(|read| {
+                    let root = root_of(*read);
+                    members
+                        .iter()
+                        .position(|member| {
+                            steps.get(member.step).and_then(|step| step.result) == Some(root)
+                        })
+                        .map_or(GroupSource::Value(*read), GroupSource::Member)
+                })
+                .collect();
+            members.push(GroupMember {
+                step: next,
+                operands,
+            });
+            if whole(&members) && takes(&members) {
+                best = members.len();
+            }
+        }
+        if best >= 2 {
+            members.truncate(best);
+            for member in &members {
+                if let Some(slot) = taken.get_mut(member.step) {
+                    *slot = true;
+                }
+            }
+            groups.push(members);
+        }
+    }
+    // the list with each chosen group one dispatch at its last member's place
+    let reads_of = |members: &[GroupMember]| -> Vec<u32> {
+        let mut reads = Vec::new();
+        for source in members.iter().flat_map(|member| &member.operands) {
+            if let GroupSource::Value(value) = source
+                && !reads.contains(value)
+            {
+                reads.push(*value);
+            }
+        }
+        reads
+    };
+    let stated = |chosen: &[bool]| -> Vec<PlacedStep> {
+        let mut group_of: BTreeMap<usize, usize> = BTreeMap::new();
+        for (index, members) in groups.iter().enumerate() {
+            if chosen.get(index) == Some(&true) {
+                for member in members {
+                    group_of.insert(member.step, index);
+                }
+            }
+        }
+        steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| {
+                let Some(members) = group_of.get(&index).and_then(|group| groups.get(*group))
+                else {
+                    return Some(step.step.clone());
+                };
+                (members.last().map(|member| member.step) == Some(index)).then(|| PlacedStep {
+                    reads: reads_of(members),
+                    write: step.step.write,
+                    copy: PlacedCopy::None,
+                })
+            })
+            .collect()
+    };
+    let within = |chosen: &[bool]| -> Result<Option<ArenaPlan>, GraphRefusal> {
+        Ok(plan_stated_steps(program, before, views, &stated(chosen))?
+            .filter(|plan| plan.arena_bytes_per_seat <= before.arena_bytes_per_seat))
+    };
+    let mut chosen = vec![true; groups.len()];
+    let mut arena = if groups.is_empty() {
+        None
+    } else {
+        within(&chosen)?
+    };
+    if arena.is_none() {
+        let held = |members: &[GroupMember]| -> u64 {
+            reads_of(members)
+                .iter()
+                .filter_map(|value| program.bytes_with(root_of(*value), &program.symbol_bounds))
+                .fold(0_u64, u64::saturating_add)
+        };
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|index| {
+            (
+                groups.get(*index).map_or(0, |members| held(members)),
+                *index,
+            )
+        });
+        chosen = vec![false; groups.len()];
+        for index in order {
+            if let Some(slot) = chosen.get_mut(index) {
+                *slot = true;
+            }
+            match within(&chosen)? {
+                Some(plan) => arena = Some(plan),
+                None => {
+                    if let Some(slot) = chosen.get_mut(index) {
+                        *slot = false;
+                    }
+                }
+            }
+        }
+    }
+    let groups = groups
+        .into_iter()
+        .zip(chosen)
+        .filter_map(|(members, kept)| kept.then_some(members))
+        .collect();
+    Ok(StepGrouping {
+        groups,
+        arena: arena.unwrap_or_else(|| before.clone()),
+    })
+}
+
 /// The plan v1 rule over the values that own bytes (`inside`: each value that lives in another, its
 /// owner and offset), for the dispatches `kept`, with the answer's own check ([`place_copies`]).
 fn plan_owned(

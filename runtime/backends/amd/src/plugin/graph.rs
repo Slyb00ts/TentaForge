@@ -121,8 +121,9 @@ use tenta_execution_artifact::{
 };
 use tenta_schedule::graph::{
     ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep, GPU_F32_REALIZATIONS,
-    GraphOp, GraphProgram, GraphRefusal, PlacedCopy, PlacedStep, Space, StagingLayout,
-    ValueLocation, admit, dispatch_access, dispatch_order, fuse, fuse_views, place_copies,
+    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep,
+    PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation, admit,
+    dispatch_access, dispatch_order, fuse, fuse_views, group_steps, place_copies,
     program_geometry_bytes, program_host_staging_bytes, slice_run, step_dispatches,
     step_geometry_bytes,
 };
@@ -334,7 +335,7 @@ enum CardOp {
         /// The padding reads the nearest element inside (a folded Pad of mode `edge`; the depthwise
         /// program only).
         edge: bool,
-        /// The SiLU epilogue ([`silu_steps`]), `Some(sigmoid_first)`: the Sigmoid and Mul the chain
+        /// The SiLU epilogue ([`silu_of`]), `Some(sigmoid_first)`: the Sigmoid and Mul the chain
         /// program ran after the Conv, in the Mul's operand order.
         silu: Option<bool>,
     },
@@ -438,7 +439,7 @@ enum CardOp {
     /// **An elementwise chain** (TF-P02-082 performance slice): consecutive Add, Mul, Sub and Div
     /// dispatches, each reading the previous one's result, as one dispatch of the chain program;
     /// operation `j` is `(kind, the stream is its second operand)`, the step reads the head's two
-    /// operands and then one operand a later operation ([`chain_steps`]).
+    /// operands and then one operand a later operation ([`chain_of`]).
     Chain {
         ops: Vec<(ChainKind, bool)>,
     },
@@ -1386,374 +1387,321 @@ fn hardswish_chains() -> bool {
 /// A chain's operands and operations, in order.
 type ChainParts = (Vec<u32>, Vec<(ChainKind, bool)>);
 
-/// **A HardSwish between two elementwise runs in one chain** (TF-P02-080, the PP-OCR detector's PP-LCNet
-/// blocks: the affine `(x + b) · s + a`, a HardSigmoid of it, then `t · h · s + a`, three dispatches a
-/// block): where an elementwise step `A` (a chain, or one Add-program dispatch) writes `t`, the next
-/// dispatch is the Unary program's HardSigmoid of `t` alone (`h`), and the one after it is a Mul of `t` and
-/// `h` in either order (a plain Mul, or a chain whose head is that Mul), the three become one chain: `A`'s
-/// operations, then [`ChainKind::HardSwish`] (the Unary program's HardSigmoid sequence on the stream, then
-/// the Mul's instruction in its order), then the rest of the last chain's operations with their operands.
+/// **A group of elementwise dispatches as the chain program takes it**: the first member's two
+/// operands (a unary operation's operand twice, the slot the program reads anyway), then one operand
+/// an operation. Each later member reads the member before it (the stream) once, a binary one beside
+/// a value in memory, at the position the flag keeps. A HardSigmoid of the stream followed by the Mul
+/// of the stream before it and that HardSigmoid, in either order, is [`ChainKind::HardSwish`] (the
+/// Unary program's HardSigmoid sequence on the stream, then the Mul's instruction in its order), the
+/// one place the program holds an earlier value (never right behind a lone unary operation, which
+/// no card test has run). `None` for anything else.
+fn chain_of(steps: &[CardStep], members: &[GroupMember]) -> Option<ChainParts> {
+    let step_of = |member: &GroupMember| steps.get(member.step);
+    let first = step_of(members.first()?)?;
+    let head = chain_kind(first)?;
+    let mut reads = first.reads.clone();
+    if head.is_unary() {
+        reads.push(*reads.first()?);
+    }
+    // with the HardSwish fold held off (a test's control), a HardSigmoid whose input the next member
+    // reads again stays its own dispatch
+    if !hardswish_chains()
+        && members.windows(2).any(|pair| {
+            step_of(&pair[0]).is_some_and(|step| {
+                matches!(step.op, CardOp::Unary(UnaryOperation::HardSigmoid { .. }))
+            }) && pair[0]
+                .operands
+                .first()
+                .is_some_and(|input| pair[1].operands.contains(input))
+        })
+    {
+        return None;
+    }
+    let mut ops = vec![(head, false)];
+    let mut at = 1;
+    while let Some(member) = members.get(at) {
+        let step = step_of(member)?;
+        let stream = GroupSource::Member(at - 1);
+        if let CardOp::Unary(UnaryOperation::HardSigmoid { alpha, beta }) = step.op
+            && hardswish_chains()
+            && (at > 1 || !head.is_unary())
+            && member.operands == [stream]
+            && let Some(mul) = members.get(at + 1)
+            && matches!(step_of(mul)?.op, CardOp::Mul)
+        {
+            let own = GroupSource::Member(at);
+            let hardsigmoid_first = match mul.operands.as_slice() {
+                [a, b] if *a == stream && *b == own => false,
+                [a, b] if *a == own && *b == stream => true,
+                _ => return None,
+            };
+            reads.push(*reads.first()?);
+            ops.push((
+                ChainKind::HardSwish {
+                    alpha,
+                    beta,
+                    hardsigmoid_first,
+                },
+                false,
+            ));
+            at += 2;
+            continue;
+        }
+        let kind = chain_kind(step)?;
+        if kind.is_unary() {
+            if member.operands != [stream] {
+                return None;
+            }
+            reads.push(*reads.first()?);
+            ops.push((kind, false));
+        } else {
+            match member.operands.as_slice() {
+                [a, GroupSource::Value(other)] if *a == stream => {
+                    reads.push(*other);
+                    ops.push((kind, false));
+                }
+                [GroupSource::Value(other), b] if *b == stream => {
+                    reads.push(*other);
+                    ops.push((kind, true));
+                }
+                _ => return None,
+            }
+        }
+        at += 1;
+    }
+    Some((reads, ops))
+}
+
+/// **A Conv with its SiLU as the Conv programs take it**: the Conv (no Relu, on a program with the
+/// epilogue), the Sigmoid of its result and the Mul of the result with that Sigmoid, in either
+/// order. Answers the epilogue's order (`sigmoid_first`).
+fn silu_of(steps: &[CardStep], members: &[GroupMember]) -> Option<bool> {
+    let [conv, sigmoid, mul] = members else {
+        return None;
+    };
+    let (conv_step, sigmoid_step, mul_step) = (
+        steps.get(conv.step)?,
+        steps.get(sigmoid.step)?,
+        steps.get(mul.step)?,
+    );
+    if !takes_silu(conv_step)
+        || !matches!(sigmoid_step.op, CardOp::Unary(UnaryOperation::Sigmoid))
+        || chain_kind(sigmoid_step).is_none()
+        || !matches!(mul_step.op, CardOp::Mul)
+        || chain_kind(mul_step).is_none()
+        || sigmoid.operands != [GroupSource::Member(0)]
+    {
+        return None;
+    }
+    match mul.operands.as_slice() {
+        [GroupSource::Member(0), GroupSource::Member(1)] => Some(false),
+        [GroupSource::Member(1), GroupSource::Member(0)] => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether a Conv dispatch runs the SiLU epilogue: no Relu of its own, a program that has it.
+fn takes_silu(step: &CardStep) -> bool {
+    silu_epilogues()
+        && matches!(
+            step.op,
+            CardOp::Conv {
+                relu: false,
+                silu: None,
+                ..
+            }
+        )
+        && matches!(step.target, CardTarget::Value(_))
+        && matches!(
+            step.kernel,
+            GraphKernel::ConvPointwise
+                | GraphKernel::ConvDepthwise3
+                | GraphKernel::ConvDirect
+                | GraphKernel::ConvDepthwise
+                | GraphKernel::ConvPointwiseTile
+                | GraphKernel::ConvDirectTile
+        )
+}
+
+/// A dispatch as the planner's [`place_copies`] and [`group_steps`] read it: the values whose bytes
+/// it reads, the value it writes in the plan, and whether it is a copy of one run of bytes.
+fn placed_of(program: &GraphProgram, step: &CardStep) -> PlacedStep {
+    PlacedStep {
+        reads: step
+            .reads
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| reads_bytes_at(step, *position))
+            .map(|(_, value)| *value)
+            .collect(),
+        write: match step.target {
+            CardTarget::Value(value) => Some(value),
+            CardTarget::Port { .. } | CardTarget::Patches { .. } => None,
+        },
+        copy: slice_window(program, step)
+            .map(|(source, at)| PlacedCopy::Window { source, at })
+            .or_else(|| {
+                concat_part_run(program, step).map(|(operand, at)| PlacedCopy::Part { operand, at })
+            })
+            .unwrap_or(PlacedCopy::None),
+    }
+}
+
+/// **The dispatches that run as one** (the ADR-0045 amendment of 2026-11-30, grouped steps): the
+/// planner's [`group_steps`] decides which elementwise dispatches run as one chain and which follow
+/// a Conv as its epilogue, by the one rule every backend's list is read by (a result is no longer
+/// stored where members alone read it; members need not be neighbours), and plans the arena over
+/// the grouped list. This function states the list and says what AMD's programs take:
 ///
-/// **The same bits.** `t` and `h` were stored and read back, which moves bits; the chain runs on each
-/// element the same instructions on the same values in the same order ([`chain_steps`]' reasoning, and
-/// the HardSigmoid is the shared `hardsigmoid` sequence the Unary program runs with the same `alpha` and
-/// `beta`).
+/// - **the chain program** ([`chain_of`]; TF-P02-082, the HardSwish of TF-P02-080): at most seven
+///   operations over eight operands, every result below the chain's element limit, its records in
+///   the members' geometry slots (the run's where they are adjacent, else one member's);
+/// - **the Conv programs' SiLU epilogue** ([`silu_of`]; TF-P02-080, YOLOX: `x · σ(x)` after 74 of
+///   its Convs).
 ///
-/// Taken where `t` is read by the HardSigmoid and the Mul's head alone and `h` by that head alone (through
-/// every elided view; a later operation of the Mul's chain reading `t` again refuses, since the fold no
-/// longer stores it), each written once and neither an output port; `t`, `h` and the result have one shape;
-/// the result shares bytes with an operand only where that operand is read element for element at the
-/// same place; the three geometry slots are adjacent and hold the chain's records; and the chain builds at
-/// the max bounds (at most seven operations over eight operands, rank four after coalescing).
-fn hardswish_steps(
+/// **The same bits.** A chain runs on each element each operation's own instruction on the same
+/// operands in the same order (the HardSigmoid and the Sigmoid are the Unary program's sequences,
+/// `graph_common` in the generator); the epilogue runs the very same instructions on the Conv's
+/// value after its bias, the operands of the product placed in the Mul's order by two exact
+/// selects. A store and a load move bits, so every output, NaN payloads included, is the separate
+/// dispatches'. The card tests hold each against its dispatches ([`ChainedSilu`],
+/// [`ChainedHardSwish`], the separate HardSigmoids).
+///
+/// A group's dispatch stands at its last member's place and carries any member's barrier; a Conv
+/// that took its SiLU keeps its own geometry slot, and the lowering after this pass keeps its
+/// epilogue ([`patch_steps`]).
+fn group_card_steps(
     program: &GraphProgram,
-    fused: &FusedProgram,
+    fused: &mut FusedProgram,
     steps: Vec<CardStep>,
 ) -> Vec<CardStep> {
     let facts = CopyFacts::of(program, &steps);
-    let span = |value: u32| arena_span(program, fused, value);
-    // A's operands and operations, as a chain's
-    let as_chain = |step: &CardStep| -> Option<ChainParts> {
-        match &step.op {
-            CardOp::Chain { ops } => Some((step.reads.clone(), ops.clone())),
-            _ => {
-                let kind = chain_kind(step)?;
-                if kind.is_unary() {
-                    return None;
-                }
-                Some((step.reads.clone(), vec![(kind, false)]))
-            }
-        }
-    };
-    let fold = |a: &CardStep, u: &CardStep, b: &CardStep| -> Option<CardStep> {
-        let CardOp::Unary(UnaryOperation::HardSigmoid { alpha, beta }) = u.op else {
-            return None;
-        };
-        let (CardTarget::Value(t), CardTarget::Value(h), CardTarget::Value(result)) =
-            (a.target, u.target, b.target)
-        else {
-            return None;
-        };
-        if u.reads != [t] {
-            return None;
-        }
-        let (head_reads, rest_ops): (&[u32], Vec<(ChainKind, bool)>) = match &b.op {
-            CardOp::Chain { ops } if ops.first() == Some(&(ChainKind::Mul, false)) => {
-                (b.reads.get(..2)?, ops[1..].to_vec())
-            }
-            CardOp::Mul => (b.reads.as_slice(), Vec::new()),
-            _ => return None,
-        };
-        let hardsigmoid_first = match head_reads {
-            [x, y] if *x == t && *y == h => false,
-            [x, y] if *x == h && *y == t => true,
-            _ => return None,
-        };
-        let sole = |value: u32, readers: usize| {
-            facts.root_of(value) == value
-                && facts.readers.get(&value) == Some(&readers)
-                && facts.writers.get(&value) == Some(&1)
-                && !facts.ports.contains(&value)
-        };
-        // t is read by the HardSigmoid and the Mul (two steps), h by the Mul, and the chain's later
-        // operations read neither (a chain reads each value of its step once in the facts' count, and
-        // the folded chain never stores t or h)
-        let tail = b.reads.get(2..).unwrap_or(&[]);
-        if !sole(t, 2)
-            || !sole(h, 1)
-            || tail
-                .iter()
-                .any(|read| [t, h].contains(&facts.root_of(*read)))
-        {
-            return None;
-        }
-        let dims = |value: u32| program.dims.get(value as usize);
-        if dims(t) != dims(h) || dims(t) != dims(result) {
-            return None;
-        }
-        let (mut reads, mut ops) = as_chain(a)?;
-        reads.push(reads[0]);
-        ops.push((
-            ChainKind::HardSwish {
-                alpha,
-                beta,
-                hardsigmoid_first,
-            },
-            false,
-        ));
-        reads.extend_from_slice(b.reads.get(2..).unwrap_or(&[]));
-        ops.extend(rest_ops);
-        // the result shares bytes with an operand only where it is read element for element in place
-        let (at, bytes) = span(result)?;
-        let in_place = reads.iter().all(|&read| match span(read) {
-            Some((from, length)) if from < at + bytes && at < from + length => {
-                from == at && dims(read) == dims(result)
-            }
-            _ => true,
-        });
-        let run = [a, u, b];
-        let adjacent = run
-            .windows(2)
-            .all(|pair| pair[0].geometry.0 + pair[0].geometry.1 == pair[1].geometry.0);
-        let slots: u64 = run.iter().map(|step| step.geometry.1).sum();
-        let out_dims = program.max_dims(result)?;
-        let operand_dims = reads
-            .iter()
-            .map(|read| program.max_dims(*read))
-            .collect::<Option<Vec<_>>>()?;
-        let operands: Vec<(u64, &[u64])> = operand_dims.iter().map(|d| (0, d.as_slice())).collect();
-        let builds = slots >= u64::from(GRAPH_CHAIN_RANK) * u64::from(GRAPH_CHAIN_RECORD_BYTES)
-            && ChainArguments::new(0, 0, &out_dims, &operands, &ops).is_ok();
-        if !in_place || !adjacent || !builds {
-            return None;
-        }
-        Some(CardStep {
-            node: a.node,
-            kernel: GraphKernel::Chain,
-            op: CardOp::Chain { ops },
-            reads,
-            target: b.target,
-            barrier: run.iter().any(|step| step.barrier),
-            geometry: (a.geometry.0, slots),
-        })
-    };
-    let mut out: Vec<CardStep> = Vec::with_capacity(steps.len());
-    let mut index = 0;
-    while index < steps.len() {
-        if index + 2 < steps.len()
-            && let Some(step) = fold(&steps[index], &steps[index + 1], &steps[index + 2])
-        {
-            out.push(step);
-            index += 3;
-            continue;
-        }
-        out.push(steps[index].clone());
-        index += 1;
-    }
-    out
-}
-
-/// **Elementwise chains in one dispatch** (TF-P02-082 performance slice; the Metal engine's `g_chain`
-/// of 2026-11-02 on AMD): a run of consecutive Add-program dispatches, each but the first reading the
-/// previous one's result as one of its two operands, becomes one dispatch of the chain program, which
-/// runs each element's operations in order with each operation's own instruction on the same operands
-/// in the same order, so every bit is the one the dispatches wrote. A link is taken only when the
-/// previous result is read by that dispatch alone (through every elided view of it too), written by no
-/// other, no output port, and of the same dimensions as the next result (so the stream is read element
-/// for element); the run's result may share bytes with an operand only where that operand is read
-/// element for element at the same place. The chain's barrier is any of its dispatches' (every producer
-/// of its operands precedes its first), and its geometry slot is the run's slots, which are adjacent.
-fn chain_steps(
-    program: &GraphProgram,
-    fused: &FusedProgram,
-    steps: Vec<CardStep>,
-) -> Vec<CardStep> {
-    let most = GRAPH_CHAIN_OPERANDS as usize - 1;
-    let written: std::collections::BTreeSet<u32> = steps
-        .iter()
-        .map(|step| match step.target {
-            CardTarget::Value(value)
-            | CardTarget::Port { value, .. }
-            | CardTarget::Patches { value } => value,
-        })
-        .collect();
-    // each elided view's result -> the value whose bytes it is (as `fuse_views` places it)
-    let mut root: BTreeMap<u32, u32> = BTreeMap::new();
-    for node in &program.nodes {
-        let view = matches!(
-            node.op,
-            GraphOp::Reshape
-                | GraphOp::Squeeze { .. }
-                | GraphOp::Unsqueeze { .. }
-                | GraphOp::Identity
-        );
-        if view
-            && !written.contains(&node.result)
-            && let [source] = node.operands.as_slice()
-        {
-            let bytes = *root.get(source).unwrap_or(source);
-            root.insert(node.result, bytes);
-        }
-    }
-    let root_of = |value: u32| *root.get(&value).unwrap_or(&value);
-    let mut readers: BTreeMap<u32, usize> = BTreeMap::new();
-    for step in &steps {
-        for value in &step.reads {
-            *readers.entry(root_of(*value)).or_default() += 1;
-        }
-    }
-    let mut writers: BTreeMap<u32, usize> = BTreeMap::new();
-    for step in &steps {
-        let value = match step.target {
-            CardTarget::Value(value)
-            | CardTarget::Port { value, .. }
-            | CardTarget::Patches { value } => value,
-        };
-        *writers.entry(root_of(value)).or_default() += 1;
-    }
-    let ports: std::collections::BTreeSet<u32> = program
-        .outputs
-        .iter()
-        .map(|value| root_of(*value))
-        .collect();
-    let target_of = |step: &CardStep| match step.target {
-        CardTarget::Value(value)
-        | CardTarget::Port { value, .. }
-        | CardTarget::Patches { value } => value,
-    };
-    // the bytes a value may occupy in the arena, at the max bounds
-    let span = |value: u32| -> Option<(u64, u64)> {
-        match fused.arena.locations.get(value as usize)? {
-            ValueLocation::Arena(offset) => {
-                Some((*offset, program.bytes_with(value, &program.symbol_bounds)?))
-            }
-            _ => None,
-        }
-    };
     let small = |value: u32| {
         program.max_dims(value).is_some_and(|dims| {
             dims.len() <= 8 && dims.iter().product::<u64>() < GRAPH_CHAIN_ELEMENT_LIMIT
         })
     };
-    // whether a run's last write may share bytes with an operand: never, but where the operand is
-    // read element for element at the very same place
-    let safe = |run: &[CardStep]| -> bool {
-        let Some(last) = run.last() else { return false };
-        let CardTarget::Value(result) = last.target else {
-            return true;
-        };
-        let Some((at, bytes)) = span(result) else {
-            return false;
-        };
-        run.iter()
-            .flat_map(|step| step.reads.iter())
-            .all(|&read| match span(read) {
-                Some((from, length)) if from < at + bytes && at < from + length => {
-                    from == at
-                        && program.dims.get(read as usize) == program.dims.get(result as usize)
-                }
-                _ => true,
-            })
-    };
-    // the run's dispatch as the chain program takes it: operands and operations in order
-    // (a unary operation's operand slot repeats operand 0, which the chain reads anyway)
-    let merged = |run: &[CardStep]| -> (Vec<u32>, Vec<(ChainKind, bool)>) {
-        let mut reads = run[0].reads.clone();
-        let head = chain_kind(&run[0]).unwrap_or(ChainKind::Add);
-        if head.is_unary() {
-            reads.push(reads[0]);
-        }
-        let mut ops = vec![(head, false)];
-        for pair in run.windows(2) {
-            let kind = chain_kind(&pair[1]).unwrap_or(ChainKind::Add);
-            if kind.is_unary() {
-                reads.push(reads[0]);
-                ops.push((kind, false));
-                continue;
+    let stated: Vec<GroupStep> = steps
+        .iter()
+        .map(|step| {
+            let hardsigmoid = hardswish_chains()
+                && matches!(step.op, CardOp::Unary(UnaryOperation::HardSigmoid { .. }))
+                && step.kernel == GraphKernel::Unary
+                && step.reads.len() == 1;
+            let role = if takes_silu(step) {
+                GroupRole::Head
+            } else if (chain_kind(step).is_some() || hardsigmoid) && small(step.target.value()) {
+                GroupRole::Elementwise
+            } else {
+                GroupRole::Other
+            };
+            GroupStep {
+                step: placed_of(program, step),
+                result: (!matches!(step.target, CardTarget::Patches { .. }))
+                    .then(|| step.target.value()),
+                role,
             }
-            let stream = target_of(&pair[0]);
-            let position = pair[1]
-                .reads
-                .iter()
-                .position(|read| root_of(*read) == stream)
-                .unwrap_or(0);
-            reads.push(pair[1].reads[1 - position]);
-            ops.push((kind, position == 1));
+        })
+        .collect();
+    // the geometry slots a chain's records go into: the members' run where their slots are
+    // adjacent, else the largest one of them
+    let slots_of = |members: &[GroupMember]| -> Option<(u64, u64)> {
+        let slots: Vec<(u64, u64)> = members
+            .iter()
+            .map(|member| steps.get(member.step).map(|step| step.geometry))
+            .collect::<Option<_>>()?;
+        if slots
+            .windows(2)
+            .all(|pair| pair[0].0 + pair[0].1 == pair[1].0)
+        {
+            let (first, last) = (slots.first()?, slots.last()?);
+            return Some((first.0, last.0 + last.1 - first.0));
         }
-        (reads, ops)
+        slots.into_iter().max_by_key(|(at, bytes)| (*bytes, *at))
     };
-    // whether the chain program takes the run at the max bounds (rank four after coalescing, the
-    // counts below 2^24), as the load's own build will ask
-    let fits = |run: &[CardStep]| -> bool {
-        let (reads, ops) = merged(run);
-        let Some(out_dims) = run
-            .last()
-            .and_then(|last| program.max_dims(target_of(last)))
-        else {
-            return false;
-        };
-        let Some(dims) = reads
+    let chain_builds = |members: &[GroupMember]| -> Option<(ChainParts, (u64, u64))> {
+        let (reads, ops) = chain_of(&steps, members)?;
+        let result = steps.get(members.last()?.step)?.target.value();
+        let out_dims = program.max_dims(result)?;
+        let dims = reads
             .iter()
             .map(|read| program.max_dims(*read))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
+            .collect::<Option<Vec<_>>>()?;
         let operands: Vec<(u64, &[u64])> = dims.iter().map(|d| (0, d.as_slice())).collect();
-        // the chain's records go into the run's geometry slots (a unary dispatch has none), at most
-        // four records whatever the bounds
-        let slots: u64 = run.iter().map(|step| step.geometry.1).sum();
-        slots >= u64::from(GRAPH_CHAIN_RANK) * u64::from(GRAPH_CHAIN_RECORD_BYTES)
-            && ChainArguments::new(0, 0, &out_dims, &operands, &ops).is_ok()
+        let slots = slots_of(members)?;
+        (slots.1 >= u64::from(GRAPH_CHAIN_RANK) * u64::from(GRAPH_CHAIN_RECORD_BYTES)
+            && ChainArguments::new(0, 0, &out_dims, &operands, &ops).is_ok())
+        .then_some(((reads, ops), slots))
     };
-    let mut out: Vec<CardStep> = Vec::with_capacity(steps.len());
-    let mut index = 0;
-    while index < steps.len() {
-        let head = &steps[index];
-        let mut end = index + 1;
-        if chain_kind(head).is_some() && small(target_of(head)) {
-            while end < steps.len() && end - index < most {
-                let (previous, next) = (&steps[end - 1], &steps[end]);
-                let CardTarget::Value(stream) = previous.target else {
-                    break;
-                };
-                // a HardSigmoid whose input the next step reads again is a HardSwish's
-                // (`hardswish_steps` folds the three steps into the chain before it): no link
-                let hardswish = matches!(
-                    previous.op,
-                    CardOp::Unary(UnaryOperation::HardSigmoid { .. })
-                ) && previous.reads.first().is_some_and(|input| {
-                    next.reads
-                        .iter()
-                        .any(|read| root_of(*read) == root_of(*input))
-                });
-                let link = !hardswish
-                    && chain_kind(next).is_some()
-                    && next
-                        .reads
-                        .iter()
-                        .filter(|read| root_of(**read) == stream)
-                        .count()
-                        == 1
-                    && root_of(stream) == stream
-                    && readers.get(&stream) == Some(&1)
-                    && writers.get(&stream) == Some(&1)
-                    && !ports.contains(&stream)
-                    && program.dims.get(stream as usize)
-                        == program.dims.get(target_of(next) as usize)
-                    && small(target_of(next))
-                    && safe(&steps[index..=end])
-                    && fits(&steps[index..=end])
-                    && previous.geometry.0 + previous.geometry.1 == next.geometry.0;
-                if !link {
-                    break;
-                }
-                end += 1;
-            }
-        }
-        if end - index < 2 {
-            out.push(steps[index].clone());
-            index += 1;
-            continue;
-        }
-        let run = &steps[index..end];
-        let (reads, ops) = merged(run);
-        let last = &run[run.len() - 1];
-        out.push(CardStep {
-            node: run[0].node,
-            kernel: GraphKernel::Chain,
-            op: CardOp::Chain { ops },
-            reads,
-            target: last.target,
-            barrier: run.iter().any(|step| step.barrier),
-            geometry: (
-                run[0].geometry.0,
-                last.geometry.0 + last.geometry.1 - run[0].geometry.0,
-            ),
-        });
-        index = end;
+    let Ok(StepGrouping { groups, arena }) = group_steps(
+        program,
+        &fused.arena,
+        &facts.root,
+        &stated,
+        GRAPH_CHAIN_OPERANDS as usize,
+        |members| silu_of(&steps, members).is_some() || chain_builds(members).is_some(),
+    ) else {
+        return steps;
+    };
+    if groups.is_empty() {
+        return steps;
     }
-    out
+    // each group's dispatch, at its last member's place
+    let mut dispatch: BTreeMap<usize, Option<CardStep>> = BTreeMap::new();
+    for members in &groups {
+        let Some(last) = members.last().and_then(|member| steps.get(member.step)) else {
+            return steps;
+        };
+        let Some(first) = members.first().and_then(|member| steps.get(member.step)) else {
+            return steps;
+        };
+        let barrier = members
+            .iter()
+            .filter_map(|member| steps.get(member.step))
+            .any(|step| step.barrier);
+        let step = if let Some(sigmoid_first) = silu_of(&steps, members) {
+            let mut op = first.op.clone();
+            if let CardOp::Conv { silu, .. } = &mut op {
+                *silu = Some(sigmoid_first);
+            }
+            CardStep {
+                node: first.node,
+                kernel: first.kernel,
+                op,
+                reads: first.reads.clone(),
+                target: last.target,
+                barrier,
+                geometry: first.geometry,
+            }
+        } else if let Some(((reads, ops), geometry)) = chain_builds(members) {
+            CardStep {
+                node: first.node,
+                kernel: GraphKernel::Chain,
+                op: CardOp::Chain { ops },
+                reads,
+                target: last.target,
+                barrier,
+                geometry,
+            }
+        } else {
+            return steps;
+        };
+        for member in members {
+            dispatch.insert(member.step, None);
+        }
+        if let Some(member) = members.last() {
+            dispatch.insert(member.step, Some(step));
+        }
+    }
+    fused.arena = arena;
+    steps
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, step)| match dispatch.remove(&index) {
+            None => Some(step),
+            Some(grouped) => grouped,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1787,164 +1735,6 @@ fn silu_epilogues() -> bool {
     #[cfg(not(test))]
     let answer = true;
     answer
-}
-
-/// **A Conv's SiLU as its epilogue** (TF-P02-080, YOLOX: `x · σ(x)` after 74 of its Convs): a Conv
-/// dispatch followed at once by the chain `σ(c)` then `Mul` of that stream with `c` itself, `c` the
-/// Conv's result, becomes the Conv with the SiLU epilogue writing the chain's result.
-///
-/// **The same bits.** The chain reads `c` back as the Conv stored it (a store and a load move bits),
-/// runs the Unary program's Sigmoid sequence on it (`graph_common::sigmoid` in the generator) and
-/// multiplies with one `v_mul_f32`, its operands in the Mul's order; the epilogue runs the very same
-/// instructions on the Conv's value after its bias, the operands of the product placed in the same
-/// order by two exact selects. Both programs keep single-precision denormals (`compute_pgm_rsrc1`
-/// `0xe00f_00NN`). So every output, NaN payloads included, is the chain's.
-///
-/// Taken only where `c` is read by that chain alone (through every elided view too), written once, no
-/// output port, of the chain result's dimensions, the Conv has no Relu and runs on a program with the
-/// epilogue, and the chain's result does not share bytes with any value the Conv reads (it now lands
-/// while the Conv still reads them). The Conv takes the chain's barrier too (the chain's result may
-/// reuse bytes an earlier dispatch still reads).
-fn silu_steps(program: &GraphProgram, fused: &FusedProgram, steps: Vec<CardStep>) -> Vec<CardStep> {
-    let target_of = |step: &CardStep| match step.target {
-        CardTarget::Value(value)
-        | CardTarget::Port { value, .. }
-        | CardTarget::Patches { value } => value,
-    };
-    let written: std::collections::BTreeSet<u32> = steps.iter().map(target_of).collect();
-    // each elided view's result -> the value whose bytes it is (as `fuse_views` places it)
-    let mut root: BTreeMap<u32, u32> = BTreeMap::new();
-    for node in &program.nodes {
-        let view = matches!(
-            node.op,
-            GraphOp::Reshape
-                | GraphOp::Squeeze { .. }
-                | GraphOp::Unsqueeze { .. }
-                | GraphOp::Identity
-        );
-        if view
-            && !written.contains(&node.result)
-            && let [source] = node.operands.as_slice()
-        {
-            let bytes = *root.get(source).unwrap_or(source);
-            root.insert(node.result, bytes);
-        }
-    }
-    let root_of = |value: u32| *root.get(&value).unwrap_or(&value);
-    // the dispatches that read a value's bytes, and those that write them
-    let mut readers: BTreeMap<u32, usize> = BTreeMap::new();
-    for step in &steps {
-        let read: std::collections::BTreeSet<u32> =
-            step.reads.iter().map(|value| root_of(*value)).collect();
-        for value in read {
-            *readers.entry(value).or_default() += 1;
-        }
-    }
-    // (a lowered Conv's patch matrix lands in the patch region, not on its result's bytes)
-    let mut writers: BTreeMap<u32, usize> = BTreeMap::new();
-    for step in &steps {
-        if !matches!(step.target, CardTarget::Patches { .. }) {
-            *writers.entry(root_of(target_of(step))).or_default() += 1;
-        }
-    }
-    let ports: std::collections::BTreeSet<u32> = program
-        .outputs
-        .iter()
-        .map(|value| root_of(*value))
-        .collect();
-    let span = |value: u32| -> Option<(u64, u64)> {
-        match fused.arena.locations.get(value as usize)? {
-            ValueLocation::Arena(offset) => {
-                Some((*offset, program.bytes_with(value, &program.symbol_bounds)?))
-            }
-            _ => None,
-        }
-    };
-    let fold = |conv: &CardStep, chain: &CardStep| -> Option<CardStep> {
-        // the reads the Conv's own dispatch makes: a lowered Conv's product reads the patch region,
-        // its weights and its bias, not `x` (its patch matrix's dispatch read `x`, and the product
-        // carries a barrier behind it)
-        let own_reads = match &conv.op {
-            CardOp::Conv {
-                relu: false,
-                silu: None,
-                ..
-            } if matches!(
-                conv.kernel,
-                GraphKernel::ConvPointwise
-                    | GraphKernel::ConvDepthwise3
-                    | GraphKernel::ConvDirect
-                    | GraphKernel::ConvDepthwise
-                    | GraphKernel::ConvPointwiseTile
-                    | GraphKernel::ConvDirectTile
-            ) =>
-            {
-                &conv.reads[..]
-            }
-            CardOp::PatchedConv {
-                relu: false,
-                silu: None,
-                ..
-            } if conv.barrier => conv.reads.get(1..)?,
-            _ => return None,
-        };
-        let (CardTarget::Value(c), CardTarget::Value(result)) = (conv.target, chain.target) else {
-            return None;
-        };
-        let CardOp::Chain { ops } = &chain.op else {
-            return None;
-        };
-        let [
-            (ChainKind::Unary(UnaryOperation::Sigmoid), false),
-            (ChainKind::Mul, stream_right),
-        ] = ops.as_slice()
-        else {
-            return None;
-        };
-        if chain.reads != [c, c, c]
-            || root_of(c) != c
-            || readers.get(&c) != Some(&1)
-            || writers.get(&c) != Some(&1)
-            || ports.contains(&c)
-            || program.dims.get(c as usize) != program.dims.get(result as usize)
-        {
-            return None;
-        }
-        // the chain's result never lands on the bytes of a value the Conv's dispatch reads
-        let (from, length) = span(result)?;
-        if own_reads.iter().any(|read| {
-            span(*read).is_some_and(|(at, bytes)| from < at + bytes && at < from + length)
-        }) {
-            return None;
-        }
-        let mut op = conv.op.clone();
-        if let CardOp::Conv { silu, .. } | CardOp::PatchedConv { silu, .. } = &mut op {
-            *silu = Some(!*stream_right);
-        }
-        Some(CardStep {
-            node: conv.node,
-            kernel: conv.kernel,
-            op,
-            reads: conv.reads.clone(),
-            target: chain.target,
-            barrier: conv.barrier || chain.barrier,
-            geometry: conv.geometry,
-        })
-    };
-    let mut out: Vec<CardStep> = Vec::with_capacity(steps.len());
-    let mut index = 0;
-    while index < steps.len() {
-        if let Some(chain) = steps.get(index + 1)
-            && let Some(folded) = fold(&steps[index], chain)
-        {
-            out.push(folded);
-            index += 2;
-            continue;
-        }
-        out.push(steps[index].clone());
-        index += 1;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2532,29 +2322,7 @@ fn place_steps(
     steps: Vec<CardStep>,
 ) -> Vec<CardStep> {
     let facts = CopyFacts::of(program, &steps);
-    let placed: Vec<PlacedStep> = steps
-        .iter()
-        .map(|step| PlacedStep {
-            reads: step
-                .reads
-                .iter()
-                .enumerate()
-                .filter(|(position, _)| reads_bytes_at(step, *position))
-                .map(|(_, value)| *value)
-                .collect(),
-            write: match step.target {
-                CardTarget::Value(value) => Some(value),
-                CardTarget::Port { .. } | CardTarget::Patches { .. } => None,
-            },
-            copy: slice_window(program, step)
-                .map(|(source, at)| PlacedCopy::Window { source, at })
-                .or_else(|| {
-                    concat_part_run(program, step)
-                        .map(|(operand, at)| PlacedCopy::Part { operand, at })
-                })
-                .unwrap_or(PlacedCopy::None),
-        })
-        .collect();
+    let placed: Vec<PlacedStep> = steps.iter().map(|step| placed_of(program, step)).collect();
     let Ok(Some(CopyPlacement { elided, arena, .. })) =
         place_copies(program, &fused.arena, &facts.root, &placed)
     else {
@@ -3125,11 +2893,10 @@ pub(crate) fn card_plan(
     if fused_variant {
         steps = pad_steps(program, &fused, steps);
     }
+    // the elementwise chains and the Convs' SiLU epilogues, by the planner's rule; the arena is the
+    // grouped list's from here on
     if fused_variant {
-        steps = chain_steps(program, &fused, steps);
-        if hardswish_chains() {
-            steps = hardswish_steps(program, &fused, steps);
-        }
+        steps = group_card_steps(program, &mut fused, steps);
     }
     let input_half = page(layout.input_bytes).ok_or(CardGraphError::Unsupported("staging"))?;
     let seat_staging = page(layout.output_bytes)
@@ -3152,11 +2919,6 @@ pub(crate) fn card_plan(
     (steps, patches_bytes) = patch_steps(program, steps, room);
     // the Convs the lowering left on the direct program, where the tiled direct walk takes them
     steps = direct_tile_steps(program, steps);
-    // after the lowering: a lowered Conv's product reads the patch region, not the bytes of `x` its
-    // SiLU's result may take
-    if fused_variant && silu_epilogues() {
-        steps = silu_steps(program, &fused, steps);
-    }
     if fused_variant && merged_copies() {
         steps = view_steps(program, &fused, steps);
         steps = nested_concat_steps(program, &fused, steps);

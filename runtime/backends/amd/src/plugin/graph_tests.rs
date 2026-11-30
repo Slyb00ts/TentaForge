@@ -768,8 +768,8 @@ pub(super) fn gate_graph() -> Vec<u8> {
 
 /// **A squeeze-excitation gate's HardSigmoid rides the chain of its producer**: in [`gate_graph`] the three
 /// elementwise steps and the HardSigmoid are one chain (one dispatch fewer than with every HardSigmoid its own,
-/// `graph::SeparateHardSigmoids`), and [`hardswish_graph`] keeps its HardSwish folds (a HardSigmoid whose input the
-/// next step reads again is not chained); no pair of either plan is left unordered.
+/// `graph::SeparateHardSigmoids`; the gate's Mul and Add are a chain of their own), and [`hardswish_graph`] leaves
+/// no HardSigmoid its own dispatch; no pair of either plan is left unordered.
 #[test]
 fn a_gates_hardsigmoid_rides_the_chain_before_it() {
     let lock = crate::plugin::executor::plugin_lock();
@@ -790,13 +790,14 @@ fn a_gates_hardsigmoid_rides_the_chain_before_it() {
     assert_eq!(plan.unordered_hazards(&program), Vec::new());
     let (program, offsets) = onnx_program(&hardswish_graph(), &[]);
     let swish = graph::card_plan(&program, offsets, 1, true).expect("planned");
-    assert_eq!(count_of(&swish, GraphKernel::Unary), 1);
+    assert_eq!(count_of(&swish, GraphKernel::Unary), 0);
 }
 
 /// **A HardSigmoid and its Mul ride the chain before them**: in [`hardswish_graph`] the first two branches
-/// fold (two dispatches fewer each), the third (a third reader of `t`) keeps its HardSigmoid; the plan with
-/// the fold held off (`graph::ChainedHardSwish`) has every HardSigmoid as its own Unary dispatch; no pair of
-/// either plan is left unordered.
+/// fold into the chain before them, and the third (a third reader of `t`, which stays stored) is a chain of
+/// its own that reads `t` from memory (the HardSigmoid, the Mul and the Add): four chains in all with the
+/// sum; the plan with the fold held off (`graph::ChainedHardSwish`) has every HardSigmoid as its own Unary
+/// dispatch; no pair of either plan is left unordered.
 #[test]
 fn a_hardswish_rides_the_chain_before_it() {
     let lock = crate::plugin::executor::plugin_lock();
@@ -812,8 +813,8 @@ fn a_hardswish_rides_the_chain_before_it() {
         chained.kernels()
     );
     assert_eq!(count_of(&chained, GraphKernel::Unary), 3);
-    assert_eq!(count_of(&plan, GraphKernel::Unary), 1);
-    assert_eq!(plan.dispatches(), chained.dispatches() - 4);
+    assert_eq!(count_of(&plan, GraphKernel::Unary), 0);
+    assert_eq!(plan.kernels(), [GraphKernel::Chain; 4]);
     assert_eq!(plan.unordered_hazards(&program), Vec::new());
     assert_eq!(chained.unordered_hazards(&program), Vec::new());
 }
@@ -1024,6 +1025,15 @@ fn detector_plan(path: &str, bindings: &[(&str, u64)]) -> Option<graph::CardPlan
     Some(plan)
 }
 
+/// The plan's dispatches by operation name, for a test's printed line.
+fn histogram(plan: &graph::CardPlan) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for operation in plan.operations() {
+        *counts.entry(operation.to_string()).or_default() += 1;
+    }
+    counts
+}
+
 fn count_of(plan: &graph::CardPlan, kernel: GraphKernel) -> usize {
     plan.kernels().iter().filter(|k| **k == kernel).count()
 }
@@ -1031,14 +1041,14 @@ fn count_of(plan: &graph::CardPlan, kernel: GraphKernel) -> usize {
 /// **YOLOX-tiny's plan** (`yolox_tiny.onnx`, SHA-256 `427cc366…`): its 31 group-one 3x3 Convs, each of
 /// at least 108 patch rows, run as the patch matrix and the tiled product: 31 more dispatches than the
 /// direct plan's 221, no direct Conv left, and one patch region of the largest matrix (the stem's
-/// `12 · 9 = 108` rows of `208²` pixels). Of its 67 SiLU chains right behind a Conv, 58 are that Conv's
-/// epilogue; the other 9 (1x1 Convs whose SiLU's result takes the bytes of the Conv's input) and 7
-/// other chains stay: 252 − 58 = 194 dispatches, 16 chains. Its Focus (eight Slices and four Concat
-/// parts) is one strided view (−11), and the `26²` and `13²` levels of its head write their three
-/// Concat parts straight into the `[1, 85, 3549]` Concat, whose own parts for them go (−2; the `52²`
-/// level's result shares bytes with values the later levels use, so it keeps its part): 181 dispatches,
-/// 39 copies. The 31 parts of its other Concats each land as one run of their result, so the dispatch
-/// that computes the operand writes it there (`place_steps`, −31): 150 dispatches, 8 copies.
+/// `12 · 9 = 108` rows of `208²` pixels). Every one of its 74 SiLUs is its Conv's epilogue (the planner
+/// plans the grouped list, so a SiLU's result never takes the bytes of its Conv's input); the 7 that run
+/// on into an Add leave that Add a dispatch, so 67 dispatches go and no chain is left: 252 − 67 = 185.
+/// Its Focus (eight Slices and four Concat parts) is one strided view (−11); one level of its head
+/// writes its three Concat parts straight into the `[1, 85, 3549]` Concat, whose own part for it goes
+/// (−1; the other levels' results share bytes with values still in use and keep their parts); 32 parts
+/// of its Concats each land as one run of their result, so the dispatch that computes the operand
+/// writes it there (`place_steps`, −32): 141 dispatches, 8 copies.
 #[test]
 fn the_yolox_plan_lowers_every_direct_conv() {
     let Some(plan) = detector_plan(
@@ -1047,16 +1057,22 @@ fn the_yolox_plan_lowers_every_direct_conv() {
     ) else {
         return;
     };
+    println!(
+        "yolox plan dispatches={} {:?}",
+        plan.dispatches(),
+        histogram(&plan)
+    );
     assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 31);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 0);
-    assert_eq!(count_of(&plan, GraphKernel::Chain), 16);
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 0);
     let operations = plan.operations();
     let named = |name: &str| operations.iter().filter(|op| *op == name).count();
     assert_eq!(named("StridedView"), 1);
     assert_eq!(named("Slice"), 0);
-    assert_eq!(named("ConcatInto"), 6);
-    assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 2 - 31);
-    assert_eq!(plan.dispatches(), 221 + 31 - 58 - 11 - 2 - 31);
+    assert_eq!(named("ConcatInto"), 3);
+    assert_eq!(named("Add"), 7);
+    assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 1 - 32);
+    assert_eq!(plan.dispatches(), 221 + 31 - 67 - 11 - 1 - 32);
     assert_eq!(plan.patches_bytes(), 108 * 208 * 208 * 4);
 }
 
@@ -1077,13 +1093,21 @@ fn the_ppocr_detector_plan_lowers_its_wide_convs() {
     ) else {
         return;
     };
+    println!(
+        "ppocr-det plan dispatches={} {:?}",
+        plan.dispatches(),
+        histogram(&plan)
+    );
     assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 3);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirectTile), 2);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 1);
-    // the 24 PP-LCNet blocks' HardSigmoid and Mul ride the chain before them (`hardswish_steps`), and four of the ten
-    // squeeze-excitation gates' HardSigmoids the chain of their producer (the other six follow a lone Add)
-    // and four Concat parts are written where their result lies (`place_steps`)
-    assert_eq!(plan.dispatches(), 213 + 3 - 2 * 24 - 4 - 4);
+    // the 24 PP-LCNet blocks' HardSigmoid and Mul ride the chain before them (`chain_of`), eight of the ten
+    // squeeze-excitation gates' HardSigmoids the chain of their producer (a lone Add's too, its records in
+    // the Add's own geometry slot), and four Concat parts are written where their result lies
+    // (`place_steps`): 57 chains, 2 HardSigmoids of their own
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 57);
+    assert_eq!(count_of(&plan, GraphKernel::Unary), 2);
+    assert_eq!(plan.dispatches(), 152);
     assert_eq!(plan.patches_bytes(), 864 * 120 * 120 * 4);
 }
 
@@ -1174,8 +1198,8 @@ pub(super) fn silu_graph(weight: impl Fn(usize) -> f32) -> Vec<u8> {
 /// **A Conv's SiLU runs as its epilogue**: in [`silu_graph`], each of the six Convs' `Sigmoid` and `Mul`
 /// chain is gone into the Conv's dispatch (every program that has the epilogue: the lane and the tiled
 /// pointwise, the lowered product, both depthwise programs and the direct one), and the last SiLU, whose
-/// chain runs on into an Add of the Conv's result, keeps its chain. Each fused Conv carries the barrier
-/// its chain carried; the staging stays the host's figure.
+/// chain runs on into an Add of the Conv's result, keeps its chain; the branches' sum is one chain. Each
+/// fused Conv carries the barrier its chain carried; the staging stays the host's figure.
 ///
 /// **Mutation.** Fuse a SiLU whose Conv result has another reader, drop the fused Conv's barrier, or let
 /// the lowered Conv's product keep its chain: a figure below changes.
@@ -1205,21 +1229,23 @@ fn a_convs_silu_runs_as_its_epilogue() {
         ]
     );
     assert_eq!(count_of(&plan, GraphKernel::Chain), 2);
-    // the sum of the branches: a chain of Adds, and the last Add
-    assert_eq!(kernels[9..], [GraphKernel::Chain, GraphKernel::Add]);
+    // the sum of the branches: one chain of Adds
+    assert_eq!(kernels[9..], [GraphKernel::Chain]);
     let barriers = plan.barriers();
     assert!((0..9).all(|index| barriers.contains(&index)));
     assert_eq!(
         Some(plan.staging_bytes()),
         program_host_staging_bytes(&program, 1, true)
     );
-    // the chained plan: one chain a SiLU, the Convs as before
+    // the chained plan: one chain a SiLU, the Convs as before; the first branch's chain runs on into
+    // the Adds of the sum (members need not be neighbours), so one chain fewer than SiLUs and sums
     let chained = {
         let _switch = graph::ChainedSilu::for_a_test(&_lock);
         graph::card_plan(&program, offsets, 1, true).expect("planned")
     };
-    assert_eq!(count_of(&chained, GraphKernel::Chain), 2 + 6);
-    assert_eq!(chained.dispatches(), plan.dispatches() + 6);
+    println!("silu-chained plan kernels={:?}", chained.kernels());
+    assert_eq!(count_of(&chained, GraphKernel::Chain), 2 + 6 - 1);
+    assert_eq!(chained.dispatches(), plan.dispatches() + 5);
 }
 
 // ---- merged copies (TF-P02-080, YOLOX's Focus and head) ----------------------------------------

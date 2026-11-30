@@ -2558,9 +2558,10 @@ fn plans_answer_the_same_bytes(
 }
 
 /// **A Conv's SiLU as its epilogue answers the chain's bytes** (TF-P02-080): the written graph of every
-/// Conv program with its SiLU in both Mul orders (`graph_tests::silu_graph`, six SiLUs fused), YOLOX-tiny
-/// (58 fused), the PP-OCR detector at 960 and YuNet (none: no SiLU), each with every SiLU left in its
-/// chain dispatch and fused ([`both_plans_answer_the_same_bytes`]).
+/// Conv program with its SiLU in both Mul orders (`graph_tests::silu_graph`, six SiLUs fused, five
+/// dispatches fewer: the first branch's chain ran on into the sum), YOLOX-tiny (all 74 fused, 69
+/// dispatches fewer), the PP-OCR detector at 960 and YuNet (none: no SiLU), each with every SiLU left in
+/// its chain dispatch and fused ([`both_plans_answer_the_same_bytes`]).
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_silu_epilogue_answers_the_chains_bytes() {
@@ -2570,8 +2571,8 @@ fn the_silu_epilogue_answers_the_chains_bytes() {
     });
     both_plans_answer_the_same_bytes(
         "silu-epilogue",
-        (written, &[&[1, 8, 16, 16], &[1, 64, 16, 16]], 6),
-        [58, 0, 0],
+        (written, &[&[1, 8, 16, 16], &[1, 64, 16, 16]], 5),
+        [69, 0, 0],
         &|lock| Box::new(graph::ChainedSilu::for_a_test(lock)),
     );
 }
@@ -2618,7 +2619,8 @@ fn the_direct_tile_answers_the_direct_programs_bytes() {
 
 /// **A HardSwish between two elementwise runs answers the bytes of its three dispatches** (TF-P02-080):
 /// [`super::graph_tests::hardswish_graph`] (both Mul orders, a chain tail and a plain Mul tail, and one
-/// HardSigmoid whose input has another reader, which stays apart) and the real detectors (PP-OCR det's 24
+/// HardSigmoid whose input has another reader, a chain of its own that reads that input from memory;
+/// four chains against thirteen dispatches) and the real detectors (PP-OCR det's 24
 /// PP-LCNet blocks fold, 48 dispatches fewer; YOLOX-tiny and YuNet have no HardSigmoid), each loaded with
 /// every HardSigmoid and its Mul their own dispatches and folded ([`both_plans_answer_the_same_bytes`],
 /// planted specials on the written graph: NaN payloads, infinities, signed zeros, subnormals).
@@ -2627,14 +2629,14 @@ fn the_direct_tile_answers_the_direct_programs_bytes() {
 fn the_hardswish_chain_answers_its_dispatches_bytes() {
     both_plans_answer_the_same_bytes(
         "hardswish",
-        (super::graph_tests::hardswish_graph(), &[&[1, 8, 16, 16]], 4),
+        (super::graph_tests::hardswish_graph(), &[&[1, 8, 16, 16]], 9),
         [0, 48, 0],
         &|lock| Box::new(graph::ChainedHardSwish::for_a_test(lock)),
     );
 }
 
 /// **A gate's HardSigmoid in a chain answers its own dispatch's bytes** (TF-P02-080): [`super::graph_tests::gate_graph`]
-/// and the real detectors (PP-OCR det: four squeeze-excitation gates chain, four dispatches fewer; YOLOX-tiny and YuNet have
+/// and the real detectors (PP-OCR det: eight squeeze-excitation gates chain, ten dispatches fewer; YOLOX-tiny and YuNet have
 /// no HardSigmoid), each loaded with every HardSigmoid its own Unary dispatch and chained
 /// ([`both_plans_answer_the_same_bytes`], planted specials on the written graph).
 #[test]
@@ -2647,7 +2649,7 @@ fn the_chained_hardsigmoid_answers_its_dispatchs_bytes() {
             &[&[1, 8, 16, 16], &[1, 8, 1, 1]],
             1,
         ),
-        [0, 4, 0],
+        [0, 10, 0],
         &|lock| Box::new(graph::SeparateHardSigmoids::for_a_test(lock)),
     );
 }
@@ -2672,7 +2674,7 @@ fn the_reviewed_rewrites_answer_the_unrewritten_bytes() {
             &[&[1, 32, 16, 16]],
             2,
         ),
-        [58, 0, 0],
+        [69, 0, 0],
         &|lock| Box::new(graph::ChainedSilu::for_a_test(lock)),
     );
     both_plans_answer_the_same_bytes(
@@ -2682,7 +2684,7 @@ fn the_reviewed_rewrites_answer_the_unrewritten_bytes() {
             &[&[1, 8, 16, 16]],
             0,
         ),
-        [58, 0, 0],
+        [69, 0, 0],
         &|lock| Box::new(graph::ChainedSilu::for_a_test(lock)),
     );
     both_plans_answer_the_same_bytes(
@@ -2706,8 +2708,8 @@ fn the_reviewed_rewrites_answer_the_unrewritten_bytes() {
 /// **The placed copies answer the copy dispatches' bytes** (the ADR-0045 amendment of 2026-11-30, placed
 /// copies): [`super::graph_tests::placed_graph`] (a split and its Concat, values read again after they
 /// were joined, an input operand and an operand of two Concats, which stay copies; six dispatches fewer,
-/// planted specials) and the real detectors (YOLOX-tiny 31 fewer, the PP-OCR detector at 960 four, YuNet
-/// none, YOLO pose 62 and YOLO face 71: the halves of their split blocks and the Concats that join them),
+/// planted specials) and the real detectors (YOLOX-tiny 32 fewer, the PP-OCR detector at 960 four, YuNet
+/// none, YOLO pose 64 and YOLO face 71: the halves of their split blocks and the Concats that join them),
 /// each loaded with every Slice and Concat part a copy dispatch and with the contiguous ones placed
 /// ([`plans_answer_the_same_bytes`]).
 ///
@@ -2721,7 +2723,7 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
             tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
             &[],
             [1, 3, 416, 416],
-            31,
+            32,
         ),
         (
             tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
@@ -2739,7 +2741,7 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
             tenta_test_models::path("onnx/yolov8n-pose/model.onnx"),
             &[],
             [1, 3, 640, 640],
-            62,
+            64,
         ),
         (
             tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
