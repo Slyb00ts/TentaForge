@@ -235,8 +235,7 @@ kernel void g_conv_ref(GRAPH_ARGS) {
 // dispatches it only when the CO channels of a tile share a group (outputs per group % CO == 0).
 // Same words as g_conv_ref; the thread count is n * (m / CO) * ho * ceil(wo / PX).
 // The `_chained` instantiation (CHAINED) runs the chain of words 31..63 (chain_values) on the tile's values
-// before it stores them; the plain one is the kernel without it. The 32-value tile (8 by 4) has none: with the
-// chain's held-back values beside them it ran slower than the plain tile and the chain's own dispatch (yunet).
+// before it stores them; the plain one is the kernel without it. Every tile has both.
 template <uint CO, uint PX, bool CHAINED>
 kernel void g_conv_tiled(GRAPH_ARGS) {
     const uint c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13], cg = g.w[14];
@@ -335,6 +334,7 @@ kernel void g_conv_tiled(GRAPH_ARGS) {
     device uchar *, device uchar *, device const uchar *, device const uchar *, device const uint *, \
     constant G &, uint
 template [[host_name("g_conv_c8p4")]] kernel void g_conv_tiled<8, 4, false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_c8p4_chained")]] kernel void g_conv_tiled<8, 4, true>(GRAPH_ARGS_TYPES);
 template [[host_name("g_conv_c8p2")]] kernel void g_conv_tiled<8, 2, false>(GRAPH_ARGS_TYPES);
 template [[host_name("g_conv_c8p2_chained")]] kernel void g_conv_tiled<8, 2, true>(GRAPH_ARGS_TYPES);
 template [[host_name("g_conv_c4p4")]] kernel void g_conv_tiled<4, 4, false>(GRAPH_ARGS_TYPES);

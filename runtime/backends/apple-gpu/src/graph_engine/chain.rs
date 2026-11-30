@@ -19,8 +19,8 @@
 //! the convolution holds, its bias added as before, is the chain's stream, and only the chain's
 //! final result is stored. The convolution's sum is untouched, so its bits are the plain kernel's,
 //! and every chain operation is the chain kernel's own. The tile a convolution takes follows its
-//! total output count (`conv_tile`), so a batch can move a convolution from a tile with an epilogue to
-//! the 32-value tile without one, whose chain then runs on its own; the bits are equal either way
+//! total output count (`conv_tile`), so a batch can move a convolution from one tile to another, each
+//! with its epilogue; the bits are equal either way
 //! because every tile's sum is the same bits (the tile tests of `device_tests.rs`), every epilogue is
 //! that sum then the chain's operations (`graph_chain_tests.rs`, each tile and each element of a
 //! batch) and the separate chain kernel is those operations too (same file).

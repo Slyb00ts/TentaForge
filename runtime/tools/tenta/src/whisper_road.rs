@@ -86,7 +86,11 @@ pub(crate) fn execute_whisper(
     let seats = if arguments.command == Command::Serve
         && matches!(arguments.backend.as_str(), "amd" | "nvidia" | "apple-gpu")
     {
-        let most = whisper_seats(arguments.backend.as_str(), speech.seat_bytes().0);
+        let backend = arguments.backend.as_str();
+        let card = (backend == "nvidia")
+            .then(crate::backend::nvidia_compute_capability)
+            .flatten();
+        let most = whisper_seats(backend, card, speech.seat_bytes().0);
         fit_under_the_ceiling(arguments, &host, &artifact, most)?
     } else {
         1
@@ -309,16 +313,23 @@ fn serve_speech(arguments: &Arguments, model: &mut ExecutorSpeechModel) -> io::R
 /// **AMD R9700: 4.** Summed aggregate over the 18 cells against whisper.cpp at 2, 4, 8, 16 and 32 in flight: 6322, 7044,
 /// 7720, 7990 and 8259 with 18, 18, 17, 17 and 17 cells won; 4 is the largest value that wins every cell on all three
 /// metrics, at -9 to -14 % aggregate at 8 clients and -20 to -30 % at 32 clients against the earlier 32 seats, for a better
-/// median (`evidence/TF-P02-104/amd-whisper-cells-rerun-20261105.md`). Every other backend keeps 4 until its own ladder.
-fn seats_in_flight(backend: &str) -> u64 {
-    match backend {
-        "amd" => 4,
+/// median (`evidence/TF-P02-104/amd-whisper-cells-rerun-20261105.md`).
+/// **NVIDIA GB10 (sm_121a, compute capability 12.x): 8**, a row keyed by target, since a long recording's pieces take
+/// seats (ADR-0060 amendment of 2026-11-30). Against 4, alternated, with the pieces in flight: large-v3-turbo on a
+/// two-minute file 171.0 -> 197.4 audio seconds a second at one client and 195.9 -> 244.5 at eight, small 189.0 -> 231.4
+/// and 230.7 -> 295.0, an 11 s clip at eight clients 153.7 -> 171.9 and 280.9 -> 337.3, the median request shorter in
+/// every cell (`evidence/TF-P02-104/gb10-whisper-independent-windows-20261130.md`, section 3). sm_86 and sm_89 keep 4
+/// until those cards measure their own cells. Every other backend keeps 4 until its own ladder.
+/// `card` is the NVIDIA card's compute capability, where the backend is NVIDIA's and the driver names one.
+fn seats_in_flight(backend: &str, card: Option<(u32, u32)>) -> u64 {
+    match (backend, card) {
+        ("nvidia", Some((12, _))) => 8,
         _ => 4,
     }
 }
 
 /// **Requests in flight in the speech decoder: at most [`seats_in_flight`] (4, half of the eight rows a
-/// decoder pass takes)**, fewer where the cross regions would not fit the backend's addressing. A fixed rule, never a
+/// decoder pass takes, or the GB10's 8)**, fewer where the cross regions would not fit the backend's addressing. A fixed rule, never a
 /// numerics switch and never a kernel or tile choice: a request's rows are computed by kernels that read neither the
 /// seat count nor which seats share a pass (every backend's batched-step test holds each seat's row to its solo
 /// row), so the transcripts are the same at every count. Why 4: with 8 seats in flight one batched pass finishes all
@@ -337,7 +348,7 @@ fn seats_in_flight(backend: &str) -> u64 {
 /// gives up first is its own timeout; this note makes no claim about the server's read deadlines for
 /// connections the loop has not yet taken. The M5 sweep at 32 clients on 4 seats completed every
 /// request (`evidence/TF-P02-104/whisper-seat-cap-m5-20261105.md`).
-fn whisper_seats(backend: &str, cross_bytes: u64) -> u32 {
+fn whisper_seats(backend: &str, card: Option<(u32, u32)>, cross_bytes: u64) -> u32 {
     let addressable = match backend {
         "nvidia" => (1_u64 << 33) - 1,
         // every cache of a seat is a buffer of its own: only the width of one batched pass bounds the count
@@ -345,7 +356,7 @@ fn whisper_seats(backend: &str, cross_bytes: u64) -> u32 {
         _ => (1_u64 << 32) - 1,
     };
     let fits = addressable / cross_bytes.max(1);
-    u32::try_from(seats_in_flight(backend).min(fits).max(1)).unwrap_or(1)
+    u32::try_from(seats_in_flight(backend, card).min(fits).max(1)).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -403,22 +414,35 @@ mod tests {
         );
     }
 
+    /// **Four requests are in flight where the memory admits them, eight on the GB10**: the cap is a row a backend,
+    /// and NVIDIA's is keyed by the card's target (compute capability 12.x is sm_121a); a 3090 (8.6), a 4090 (8.9) and
+    /// an NVIDIA backend whose driver names no card keep four.
+    ///
+    /// **Mutation.** Give every NVIDIA card eight: the 3090's row answers 8. Key the row by the capability alone: AMD
+    /// with a capability of 12 answers 8.
     #[test]
-    fn four_requests_are_in_flight_where_the_memory_admits_them() {
-        assert_eq!(seats_in_flight("amd"), 4);
-        assert_eq!(seats_in_flight("nvidia"), 4);
-        assert_eq!(seats_in_flight("apple-gpu"), 4);
-        assert_eq!(whisper_seats("apple-gpu", 400_000_000), 4);
-        assert_eq!(whisper_seats("amd", 100_000_000), 4);
-        assert_eq!(whisper_seats("nvidia", 1_000_000_000), 4);
+    fn four_requests_are_in_flight_where_the_memory_admits_them_and_eight_on_the_gb10() {
+        assert_eq!(seats_in_flight("amd", None), 4);
+        assert_eq!(seats_in_flight("apple-gpu", None), 4);
+        assert_eq!(seats_in_flight("nvidia", Some((8, 6))), 4);
+        assert_eq!(seats_in_flight("nvidia", Some((8, 9))), 4);
+        assert_eq!(seats_in_flight("nvidia", None), 4);
+        assert_eq!(seats_in_flight("nvidia", Some((12, 1))), 8);
+        assert_eq!(seats_in_flight("amd", Some((12, 1))), 4);
+        assert_eq!(whisper_seats("apple-gpu", None, 400_000_000), 4);
+        assert_eq!(whisper_seats("amd", None, 100_000_000), 4);
+        assert_eq!(whisper_seats("nvidia", Some((8, 6)), 1_000_000_000), 4);
+        assert_eq!(whisper_seats("nvidia", Some((12, 1)), 1_000_000_000), 8);
     }
 
     #[test]
     fn fewer_are_in_flight_where_the_addressing_admits_fewer() {
         // AMD: 4 GiB of byte offsets; NVIDIA: 8 GiB
-        assert_eq!(whisper_seats("amd", 2_000_000_000), 2);
-        assert_eq!(whisper_seats("amd", 5_000_000_000), 1);
-        assert_eq!(whisper_seats("nvidia", 3_000_000_000), 2);
-        assert_eq!(whisper_seats("apple-gpu", u64::MAX), 1);
+        assert_eq!(whisper_seats("amd", None, 2_000_000_000), 2);
+        assert_eq!(whisper_seats("amd", None, 5_000_000_000), 1);
+        assert_eq!(whisper_seats("nvidia", Some((8, 6)), 3_000_000_000), 2);
+        assert_eq!(whisper_seats("nvidia", Some((12, 1)), 3_000_000_000), 2);
+        assert_eq!(whisper_seats("nvidia", Some((12, 1)), 1_500_000_000), 5);
+        assert_eq!(whisper_seats("apple-gpu", None, u64::MAX), 1);
     }
 }

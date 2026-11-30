@@ -365,10 +365,10 @@ fn a_convolution_epilogue_chain_gives_the_plain_kernel_and_the_chain_bits_alone_
             }
             steps.push(engine.conv_step(words).expect("engine step"));
             for step in steps {
-                // The 32-value tile has no epilogue kernel (the engine runs its chain on its own).
-                let Some(epilogue) = engine.chained(step.pipeline) else {
-                    continue;
-                };
+                // Every convolution kernel but the 1-D tap product has its epilogue form.
+                let epilogue = engine
+                    .chained(step.pipeline)
+                    .expect("a convolution kernel with an epilogue");
                 let plain = run(
                     &device,
                     step.pipeline,

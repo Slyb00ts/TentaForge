@@ -44,10 +44,6 @@ pub(crate) const CONV_TILES: [(u32, u32); 12] = [
     (1, 2),
     (1, 1),
 ];
-/// The largest register tile (output channels times columns) with an epilogue-chain kernel: the
-/// 32-value tile, holding the chain's held-back values beside its sums, ran slower than the plain tile and
-/// the chain's own dispatch (the first YuNet convolution, M5 Max).
-const EPILOGUE_TILE_VALUES: u32 = 16;
 /// The dispatch after which a graph run commits what it has encoded, and the stride after that.
 const FIRST_FLUSH: usize = 48;
 const FLUSH_EVERY: usize = 192;
@@ -222,9 +218,9 @@ pub(crate) struct GraphEngine {
     /// The one-thread-per-output reference convolution, run by the tests beside the tiled ones.
     #[cfg(test)]
     pub(crate) conv_reference: MetalPipeline,
-    /// The register tiles: (output channels, columns, pipeline, the pipeline with an epilogue chain
-    /// where the tile has one), largest first.
-    conv_tiles: Vec<(u32, u32, MetalPipeline, Option<MetalPipeline>)>,
+    /// The register tiles: (output channels, columns, the pipeline, its pipeline with an epilogue
+    /// chain), largest first.
+    conv_tiles: Vec<(u32, u32, MetalPipeline, MetalPipeline)>,
     conv_pointwise: MetalPipeline,
     conv_pointwise_chained: MetalPipeline,
     conv_tap: MetalPipeline,
@@ -497,11 +493,7 @@ impl GraphEngine {
                         *co,
                         *px,
                         device.pipeline(&library, &format!("g_conv_c{co}p{px}"))?,
-                        if co * px <= EPILOGUE_TILE_VALUES {
-                            Some(device.pipeline(&library, &format!("g_conv_c{co}p{px}_chained"))?)
-                        } else {
-                            None
-                        },
+                        device.pipeline(&library, &format!("g_conv_c{co}p{px}_chained"))?,
                     ))
                 })
                 .collect::<Result<_, MetalError>>()?,
@@ -566,7 +558,7 @@ impl GraphEngine {
         self.conv_tiles
             .iter()
             .find(|(_, _, plain, _)| std::ptr::eq(pipeline, plain))
-            .and_then(|(_, _, _, chained)| chained.as_ref())
+            .map(|(_, _, _, chained)| chained)
     }
 
     /// The dispatch of one Conv node, from its parameter words (g_conv_ref's layout): the matrix
@@ -1206,7 +1198,7 @@ impl GraphEngine {
         let mut all: Vec<&MetalPipeline> = Vec::new();
         for (_, _, plain, chained) in &self.conv_tiles {
             all.push(plain);
-            all.extend(chained.as_ref());
+            all.push(chained);
         }
         all.extend([
             &self.conv_pointwise,

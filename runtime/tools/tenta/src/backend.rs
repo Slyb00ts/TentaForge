@@ -1532,14 +1532,14 @@ const fn backend_names_cache_encodings(backend: Backend) -> bool {
 
 /// The compute capability of the card the NVIDIA backend serves on, read without opening it.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-fn nvidia_compute_capability() -> Option<(u32, u32)> {
+pub(crate) fn nvidia_compute_capability() -> Option<(u32, u32)> {
     tenta_backend_nvidia::driver::Driver::load()
         .and_then(|driver| driver.compute_capability(0))
         .ok()
 }
 
 #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
-fn nvidia_compute_capability() -> Option<(u32, u32)> {
+pub(crate) fn nvidia_compute_capability() -> Option<(u32, u32)> {
     None
 }
 
