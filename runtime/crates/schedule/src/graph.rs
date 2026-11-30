@@ -4172,6 +4172,102 @@ fn plan_owned(
     }))
 }
 
+/// A value's dimensions where every one is static (whatever the symbols bind), else `None`.
+fn static_dims(program: &GraphProgram, value: u32) -> Option<Vec<u64>> {
+    let dims = program.dims.get(usize::try_from(value).ok()?)?;
+    dims.iter()
+        .all(|dim| matches!(dim, Dim::Static(_)))
+        .then(|| program.max_dims(value))
+        .flatten()
+}
+
+/// **The run of its source's bytes a Slice takes**, as its byte offset in `source`: what a backend
+/// states as a [`PlacedCopy::Window`]. `selection` is the dispatch's `(axis, start, end, step)` list
+/// in order (a later entry cuts what the earlier ones left, so a backend that merged two Slices
+/// states both). A run where every step is one, at most one axis is cut, every axis before it has
+/// extent one and every axis after it is whole, all over static dimensions, and the selection gives
+/// `result`'s dimensions; `None` otherwise (the Slice stays a copy). The clamps are the
+/// specification's ([`slice_extent`]). Tensors are row-major on every backend, so this is the
+/// planner's to say, not a backend's.
+#[must_use]
+pub fn slice_run(
+    program: &GraphProgram,
+    source: u32,
+    result: u32,
+    selection: &[(i64, i64, i64, i64)],
+) -> Option<u64> {
+    let dims = static_dims(program, source)?;
+    let rank = i64::try_from(dims.len()).ok()?;
+    let mut extents = dims.clone();
+    let mut first = 0_u64;
+    for &(axis, start, end, step) in selection {
+        let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()?;
+        if step != 1 {
+            return None;
+        }
+        let extent = i64::try_from(*extents.get(axis)?).ok()?;
+        let length = slice_extent(extent, start, end, 1);
+        if length == 0 {
+            return None;
+        }
+        let wrapped = if start < 0 {
+            start.saturating_add(extent)
+        } else {
+            start
+        };
+        let at = u64::try_from(wrapped.clamp(0, extent)).ok()?;
+        let stride: u64 = dims.get(axis + 1..)?.iter().product();
+        first = at.checked_mul(stride)?.checked_add(first)?;
+        *extents.get_mut(axis)? = length;
+    }
+    if Some(&extents) != static_dims(program, result).as_ref() {
+        return None;
+    }
+    let mut cut = dims
+        .iter()
+        .zip(&extents)
+        .enumerate()
+        .filter(|(_, (whole, kept))| whole != kept)
+        .map(|(axis, _)| axis);
+    if let Some(axis) = cut.next()
+        && (cut.next().is_some() || dims.get(..axis)?.iter().any(|extent| *extent != 1))
+    {
+        return None;
+    }
+    let count: u64 = dims.iter().product();
+    let width = program
+        .bytes_with(source, &program.symbol_bounds)?
+        .checked_div(count)?;
+    first.checked_mul(width)
+}
+
+/// **The run of the result's bytes operand `operand` of a Concat lands on**, as its byte offset in
+/// `result`: what a backend states as a [`PlacedCopy::Part`]. A run where the result's axes before
+/// the Concat's all have extent one, over static dimensions of the result, the operand and every
+/// operand before it; `None` otherwise (the part stays a copy).
+#[must_use]
+pub fn concat_part_run(
+    program: &GraphProgram,
+    result: u32,
+    axis: i64,
+    operands: &[u32],
+    operand: usize,
+) -> Option<u64> {
+    let out = static_dims(program, result)?;
+    let rank = i64::try_from(out.len()).ok()?;
+    let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()?;
+    if out.get(..axis)?.iter().any(|extent| *extent != 1) {
+        return None;
+    }
+    let mut at = 0_u64;
+    for earlier in operands.get(..operand)? {
+        static_dims(program, *earlier)?;
+        at = at.checked_add(program.bytes_with(*earlier, &program.symbol_bounds)?)?;
+    }
+    static_dims(program, *operands.get(operand)?)?;
+    Some(at)
+}
+
 /// The memory a dispatch addresses: the input staging, the weights span (read only), the seat's
 /// arena, or the output staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

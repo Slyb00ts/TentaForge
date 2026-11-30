@@ -3,14 +3,15 @@
 // Description: `place_copies`, device-free: which Slice and Concat dispatches of a backend's list
 //              go, where the values that stay live, and that no dispatch of the answer writes a byte
 //              another value still holds (the ADR-0045 amendment of 2026-11-30, placed copies); and
-//              `plan_stated_steps`, the same plan over a list with nothing elided.
+//              `plan_stated_steps`, the same plan over a list with nothing elided; and `slice_run`
+//              and `concat_part_run`, which say when a Slice or a Concat operand is one run of bytes.
 // Example: cargo test -p tenta-schedule --test placed_copies
 // =============================================================================
 
 use std::collections::BTreeMap;
 use tenta_schedule::graph::{
     ArenaPlan, CopyPlacement, Dim, GraphProgram, PlacedCopy, PlacedStep, ValueLocation,
-    place_copies, plan_stated_steps,
+    concat_part_run, place_copies, plan_stated_steps, slice_run,
 };
 
 /// A program of `f32` values with these dimensions: value 0 an input port, the last value the one
@@ -603,4 +604,65 @@ fn a_stated_list_is_planned_as_stated() {
         plan_stated_steps(&program, &before, &cycle, &through).expect("planned"),
         None
     );
+}
+
+/// **Which copies are one run of bytes** (`slice_run`, `concat_part_run`): a Slice of step one that
+/// cuts one axis behind axes of extent one, with the specification's wraps and clamps and through
+/// two cuts of one axis; a Concat operand behind axes of extent one. Everything else is `None`.
+///
+/// **Mutations.** Leave a negative start unwrapped in `slice_run`: the selection from `-6` answers
+/// offset zero and the second expectation fails. Let a second cut axis pass: the rows and columns
+/// cut together answer an offset.
+#[test]
+fn runs_of_bytes_are_named() {
+    let (program, _) = program_of(&[
+        &[1, 8, 4, 4], // 0
+        &[1, 2, 4, 4], // 1
+        &[1, 8, 2, 4], // 2
+        &[2, 8, 4, 4], // 3
+        &[1, 6, 4, 4], // 4
+        &[1, 8, 4, 4], // 5
+        &[1, 1, 8, 4], // 6
+        &[1, 1, 2, 4], // 7
+        &[1, 1, 6, 4], // 8
+        &[1, 1, 2, 2], // 9
+        &[2, 2, 4, 4], // 10
+        &[1, 8, 4, 4], // 11, the port
+    ]);
+    // channels 2 and 3 of eight: two planes of sixteen f32 in
+    assert_eq!(slice_run(&program, 0, 1, &[(1, 2, 4, 1)]), Some(128));
+    assert_eq!(slice_run(&program, 0, 1, &[(-3, -6, -4, 1)]), Some(128));
+    // an end past the axis is clamped; the tail of six channels
+    assert_eq!(slice_run(&program, 0, 4, &[(1, 2, i64::MAX, 1)]), Some(128));
+    // two cuts of one axis: channels 2.., then 1..3 of those
+    assert_eq!(
+        slice_run(&program, 0, 1, &[(1, 2, 8, 1), (1, 1, 3, 1)]),
+        Some(192)
+    );
+    // the first axis of a batch of two is a run too
+    assert_eq!(slice_run(&program, 3, 5, &[(0, 1, 2, 1)]), Some(512));
+    // the whole value
+    assert_eq!(slice_run(&program, 0, 5, &[(1, 0, 8, 1)]), Some(0));
+    // a row cut behind one channel is a run; behind eight it is not
+    assert_eq!(slice_run(&program, 6, 7, &[(2, 3, 5, 1)]), Some(48));
+    assert_eq!(slice_run(&program, 0, 2, &[(2, 1, 3, 1)]), None);
+    // a step, a channel cut behind a batch of two, two axes cut, another result's dimensions, nothing
+    assert_eq!(slice_run(&program, 0, 1, &[(1, 2, 6, 2)]), None);
+    assert_eq!(slice_run(&program, 3, 10, &[(1, 2, 4, 1)]), None);
+    assert_eq!(
+        slice_run(&program, 6, 9, &[(2, 3, 5, 1), (3, 0, 2, 1)]),
+        None
+    );
+    assert_eq!(slice_run(&program, 0, 4, &[(1, 2, 4, 1)]), None);
+    assert_eq!(slice_run(&program, 0, 1, &[(1, 4, 4, 1)]), None);
+
+    // [1, 2, 4, 4] then [1, 6, 4, 4] joined on the channels
+    assert_eq!(concat_part_run(&program, 5, 1, &[1, 4], 0), Some(0));
+    assert_eq!(concat_part_run(&program, 5, 1, &[1, 4], 1), Some(128));
+    assert_eq!(concat_part_run(&program, 5, -3, &[1, 4], 1), Some(128));
+    // rows joined behind one channel are runs; rows joined behind eight are not
+    assert_eq!(concat_part_run(&program, 6, 2, &[7, 8], 1), Some(32));
+    assert_eq!(concat_part_run(&program, 0, 2, &[2, 2], 1), None);
+    // no such operand
+    assert_eq!(concat_part_run(&program, 5, 1, &[1, 4], 2), None);
 }

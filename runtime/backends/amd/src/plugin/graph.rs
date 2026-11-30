@@ -123,7 +123,8 @@ use tenta_schedule::graph::{
     ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep, GPU_F32_REALIZATIONS,
     GraphOp, GraphProgram, GraphRefusal, PlacedCopy, PlacedStep, Space, StagingLayout,
     ValueLocation, admit, dispatch_access, dispatch_order, fuse, fuse_views, place_copies,
-    program_geometry_bytes, program_host_staging_bytes, step_dispatches, step_geometry_bytes,
+    program_geometry_bytes, program_host_staging_bytes, slice_run, step_dispatches,
+    step_geometry_bytes,
 };
 
 #[cfg(test)]
@@ -2496,72 +2497,26 @@ fn placed_copies() -> bool {
     answer
 }
 
-/// The run of its source's bytes a Slice dispatch copies, `(source, byte offset)`: every step of the
-/// selection is one, at most one axis is cut, every axis before it has extent one and every axis
-/// after it is whole, all over static dimensions.
+/// The run of its source's bytes a Slice dispatch copies, `(source, byte offset)`: the planner's
+/// [`slice_run`] over the dispatch's selection.
 fn slice_window(program: &GraphProgram, step: &CardStep) -> Option<(u32, u64)> {
     let (CardOp::Slice { selection }, CardTarget::Value(result), [source]) =
         (&step.op, step.target, step.reads.as_slice())
     else {
         return None;
     };
-    let dims = static_dims(program, *source)?;
-    let rank = i64::try_from(dims.len()).ok()?;
-    let strides = row_major_strides(&dims);
-    let mut extents = dims.clone();
-    let mut first = 0_u64;
-    for &(axis, start, end, by) in selection {
-        let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()?;
-        if by != 1 {
-            return None;
-        }
-        let (at, len) = slice_axis(i64::try_from(*extents.get(axis)?).ok()?, start, end, by);
-        if len == 0 {
-            return None;
-        }
-        first = u64::try_from(at)
-            .ok()?
-            .checked_mul(*strides.get(axis)?)?
-            .checked_add(first)?;
-        extents[axis] = len;
-    }
-    if Some(&extents) != static_dims(program, result).as_ref() {
-        return None;
-    }
-    let mut cut = (0..dims.len()).filter(|axis| extents[*axis] != dims[*axis]);
-    if let Some(axis) = cut.next()
-        && (cut.next().is_some() || dims[..axis].iter().any(|extent| *extent != 1))
-    {
-        return None;
-    }
-    let count: u64 = dims.iter().product();
-    let width = program
-        .bytes_with(*source, &program.symbol_bounds)?
-        .checked_div(count)?;
-    Some((*source, first.checked_mul(width)?))
+    Some((*source, slice_run(program, *source, result, selection)?))
 }
 
-/// The run of the result's bytes a Concat part writes, `(operand, byte offset)`: the result's axes
-/// before the Concat's all have extent one, over static dimensions.
+/// The run of the result's bytes a Concat part writes, `(operand, byte offset)`: the planner's
+/// `concat_part_run` over the part's operands.
 fn concat_part_run(program: &GraphProgram, step: &CardStep) -> Option<(u32, u64)> {
     let (CardOp::ConcatPart { axis, operand }, CardTarget::Value(result)) = (&step.op, step.target)
     else {
         return None;
     };
-    let out = static_dims(program, result)?;
-    let rank = i64::try_from(out.len()).ok()?;
-    let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis }).ok()?;
-    if out.get(..axis)?.iter().any(|extent| *extent != 1) {
-        return None;
-    }
-    let mut at = 0_u64;
-    for earlier in step.reads.get(..*operand)? {
-        static_dims(program, *earlier)?;
-        at = at.checked_add(program.bytes_with(*earlier, &program.symbol_bounds)?)?;
-    }
-    let value = *step.reads.get(*operand)?;
-    static_dims(program, value)?;
-    Some((value, at))
+    let at = tenta_schedule::graph::concat_part_run(program, result, *axis, &step.reads, *operand)?;
+    Some((*step.reads.get(*operand)?, at))
 }
 
 /// **The copies that are one run of bytes go** (the ADR-0045 amendment of 2026-11-30, placed copies;
