@@ -12,11 +12,11 @@
 //! derived from it.
 
 use crate::ctc::{PICK_IDS_PORT, PICK_VALUES_PORT};
+use crate::onnx_edit::{
+    GRAPH_NODE, MODEL_GRAPH, default_opset, fields, length_delimited, varint_field,
+};
 use crate::refusal::TensorProcessorRefusal;
 
-const MODEL_GRAPH: u64 = 7;
-const MODEL_OPSET_IMPORT: u64 = 8;
-const GRAPH_NODE: u64 = 1;
 const GRAPH_OUTPUT: u64 = 12;
 const PICK_VALUES_ELEMENT: u64 = 1;
 const PICK_IDS_ELEMENT: u64 = 7;
@@ -26,115 +26,6 @@ const PICK_IDS_ELEMENT: u64 = 7;
 /// registry resolves both operators at 11 to 17 (`since` 11, aliases 12 and 13, 14 to 17 the 13 text); the pick is appended at 11 to 13, the range the
 /// recognizer is tested at, and a model outside it is refused here, by name, and not built into a graph the registry reads differently.
 pub const PICK_OPSETS: core::ops::RangeInclusive<u64> = 11..=13;
-
-/// The version of the model's default-domain (`""` or `ai.onnx`) operator set import: `None` for none, for more than one (the model says two
-/// things), and for an import that does not parse.
-fn default_opset(model: &[Field<'_>]) -> Option<u64> {
-    let mut found = None;
-    for import in model
-        .iter()
-        .filter(|f| f.number == MODEL_OPSET_IMPORT && f.wire == 2)
-    {
-        let parts = fields(import.bytes)?;
-        let domain = parts.iter().find(|f| f.number == 1 && f.wire == 2);
-        if domain.is_some_and(|d| !d.bytes.is_empty() && d.bytes != b"ai.onnx") {
-            continue;
-        }
-        let version = parts.iter().find(|f| f.number == 2 && f.wire == 0)?;
-        let mut at = 0;
-        read_varint(version.whole, &mut at)?;
-        let version = read_varint(version.whole, &mut at)?;
-        if found.replace(version).is_some() {
-            return None;
-        }
-    }
-    found
-}
-
-fn varint(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0_u64;
-    for shift in (0..70).step_by(7) {
-        let byte = *bytes.get(*at)?;
-        *at += 1;
-        let part = u64::from(byte & 0x7f);
-        if shift == 63 && part > 1 {
-            return None;
-        }
-        value |= part.checked_shl(shift)?;
-        if byte < 0x80 {
-            return Some(value);
-        }
-    }
-    None
-}
-
-/// One protobuf field: its number, wire type, payload (a length-delimited field's bytes) and its whole encoding.
-struct Field<'a> {
-    number: u64,
-    wire: u64,
-    bytes: &'a [u8],
-    whole: &'a [u8],
-}
-
-fn fields(bytes: &[u8]) -> Option<Vec<Field<'_>>> {
-    let mut at = 0;
-    let mut out = Vec::new();
-    while at < bytes.len() {
-        let start = at;
-        let key = read_varint(bytes, &mut at)?;
-        let (number, wire) = (key >> 3, key & 7);
-        let mut payload: &[u8] = &[];
-        match wire {
-            0 => {
-                read_varint(bytes, &mut at)?;
-            }
-            1 => {
-                payload = bytes.get(at..at.checked_add(8)?)?;
-                at += 8;
-            }
-            2 => {
-                let length = usize::try_from(read_varint(bytes, &mut at)?).ok()?;
-                payload = bytes.get(at..at.checked_add(length)?)?;
-                at += length;
-            }
-            5 => {
-                payload = bytes.get(at..at.checked_add(4)?)?;
-                at += 4;
-            }
-            _ => return None,
-        }
-        out.push(Field {
-            number,
-            wire,
-            bytes: payload,
-            whole: bytes.get(start..at)?,
-        });
-    }
-    Some(out)
-}
-
-fn length_delimited(number: u64, payload: &[u8], out: &mut Vec<u8>) {
-    varint(number << 3 | 2, out);
-    varint(payload.len() as u64, out);
-    out.extend_from_slice(payload);
-}
-
-fn varint_field(number: u64, value: u64, out: &mut Vec<u8>) {
-    varint(number << 3, out);
-    varint(value, out);
-}
 
 fn attribute(name: &str, value: u64, ints: bool) -> Vec<u8> {
     let mut out = Vec::new();

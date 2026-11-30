@@ -1181,7 +1181,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
 - `tenta-tensor-parallel` — 20
-- `tenta-tensor-processors` — 27
+- `tenta-tensor-processors` — 25
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57
 - `tenta-tts` — 3

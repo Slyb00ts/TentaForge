@@ -2774,3 +2774,226 @@ fn graph_loads_reclaim_released_ones_and_sixty_four_live_ones_refuse_the_next_in
             .expect("a live load still aborts");
     });
 }
+
+/// **A graph given a byte input answers the float graph's bytes, on the CPU plugin in both hosting modes** (ADR-0045 amendment of 2026-11-30, the
+/// byte input): YuNet's graph as the file has it, fed the profile stage's normalised tensor of a canvas, and the same graph edited by
+/// `with_byte_input`, fed the canvas's bytes as three planes. The constants are PP-OCR detection's (a divisor, a mean and a standard deviation
+/// a channel), so every one of the four added nodes changes the values. The outputs are equal bit for bit for two canvases, which differ from one
+/// another. The edited graph's port is the byte (dtype 100); a table that takes no byte port refuses it by the port (`PortDtype`), the CPU's admits it.
+///
+/// **Mutation.** Give the CPU's `Cast` the bool's answer (0 or 1) for a byte, swap the mean and the standard deviation in the edit, or admit a
+/// byte port on the shared GPU table: an assertion fails.
+#[test]
+fn a_byte_input_graph_answers_the_float_graphs_bytes_in_both_modes() {
+    use tenta_backend_cpu::graph::CPU_GRAPH_REALIZATIONS;
+    use tenta_schedule::graph::{GPU_F32_REALIZATIONS, GraphRefusal, admit};
+    use tenta_tensor_processors::byte_graph::with_byte_input;
+    use tenta_tensor_processors::normalise::{ChannelOrder, NormaliseSpec, normalise};
+    let spec = NormaliseSpec {
+        divisor: 255.0,
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+        order: ChannelOrder::Rgb,
+    };
+    let plain = yunet();
+    let edited = with_byte_input(&plain, &spec).expect("YuNet takes a byte input");
+    // admission by the port's dtype
+    let mut construction = prepare_onnx_graph(&edited, Vec::new(), &OnnxGraphAllowance::DEFAULT)
+        .expect("the edited source admits");
+    build_onnx_graph(&mut construction).expect("B3 builds");
+    let artifact = construction.result().expect("the completed artifact");
+    let version = artifact.profile().version;
+    let (head, _) = decode_onnx_graph_head(
+        artifact.head(),
+        artifact.profile(),
+        &OnnxGraphParseLimits::FIXED,
+    )
+    .expect("the head decodes");
+    assert_eq!(
+        admit(version, &head, &GPU_F32_REALIZATIONS, 1).err(),
+        Some(GraphRefusal::PortDtype { port: 0 }),
+        "a table that takes no byte port refuses the graph by its port"
+    );
+    assert!(admit(version, &head, &CPU_GRAPH_REALIZATIONS, 1).is_ok());
+    let side = 640_usize;
+    let canvases: Vec<Vec<u8>> = [11_u64, 12]
+        .iter()
+        .map(|seed| {
+            splitmix(*seed, side * side * 3)
+                .into_iter()
+                .map(|z| (z >> 56) as u8)
+                .collect()
+        })
+        .collect();
+    both_graph_modes(|hosted, mode| {
+        let loan = hosted.source();
+        let source = loan.current().expect("the original operation");
+        let charges = Arc::new(GraphCharges::new(AMPLE));
+        let mut session = hosted.session(Arc::clone(&charges));
+        let mut answers: Vec<Vec<Vec<HostTensor>>> = Vec::new();
+        for (bytes, byte_input) in [(&plain, false), (&edited, true)] {
+            let graph = session
+                .load_onnx(&source, bytes, Vec::new(), 1, 1)
+                .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause));
+            let port = graph.inputs()[0];
+            assert_eq!(port.dtype, if byte_input { 100 } else { 66 }, "{mode}");
+            let dims: Vec<u64> = port.max[..port.rank as usize].to_vec();
+            assert_eq!(dims, [1, 3, side as u64, side as u64], "{mode}");
+            let mut of_graph = Vec::new();
+            for canvas in &canvases {
+                let tensor = if byte_input {
+                    // three planes of the canvas's bytes, in the canvas's own channel order
+                    (0..3)
+                        .flat_map(|c| canvas.iter().skip(c).step_by(3).copied())
+                        .collect()
+                } else {
+                    normalise(canvas, ChannelOrder::Rgb, side, side, &spec).expect("a canvas")
+                };
+                let inputs = [HostTensor {
+                    dtype: port.dtype,
+                    dims: dims.clone(),
+                    bytes: tensor,
+                }];
+                of_graph.push(
+                    session
+                        .run_host(&source, &graph, 0, &inputs)
+                        .unwrap_or_else(|r| panic!("{mode}: {r:?}")),
+                );
+            }
+            session
+                .release(&source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+            answers.push(of_graph);
+        }
+        let bytes_of = |outputs: &[HostTensor]| -> Vec<(u32, Vec<u64>, Vec<u8>)> {
+            outputs
+                .iter()
+                .map(|o| (o.dtype, o.dims.clone(), o.bytes.clone()))
+                .collect()
+        };
+        for (canvas, (float, byte)) in answers[0].iter().zip(&answers[1]).enumerate() {
+            assert!(!float.is_empty(), "{mode}");
+            assert_eq!(
+                bytes_of(byte),
+                bytes_of(float),
+                "{mode} canvas {canvas}: the byte input answers the float input's bytes"
+            );
+        }
+        assert_eq!(answers[0].len(), canvases.len(), "{mode}");
+        assert_eq!(answers[1].len(), canvases.len(), "{mode}");
+        assert_ne!(
+            bytes_of(&answers[0][0]),
+            bytes_of(&answers[0][1]),
+            "{mode}: the canvases answer differently"
+        );
+        assert_eq!(charges.charged(), 0, "{mode}: every charge came back");
+        assert!(loan.settle().is_ok(), "the original loan settles");
+    });
+}
+
+/// **A byte is read from an input port alone, and the port rule is about the ports a node reads** (ADR-0045 amendment of 2026-11-30, the byte
+/// input, decisions 5 and 6). A weight of bytes read by a `Cast` is refused by the head builder, as it was before a port of bytes was taken; a
+/// graph with an input port of another dtype that no node reads is admitted on the shared GPU table, as it was before the table named its ports.
+///
+/// **Mutation.** Take a byte operand of `Cast` from any value in the head builder, or hold every port to the table's dtypes in the admission:
+/// an assertion fails.
+#[test]
+fn a_byte_is_an_input_ports_alone_and_an_unread_port_is_not_held_to_the_table() {
+    use tenta_schedule::graph::{GPU_F32_REALIZATIONS, admit};
+    let (float, int32, uint8) = (1_u64, 6_u64, 2_u64);
+    let node = |op: &str, inputs: &[&str], output: &str, attributes: &[Vec<u8>]| {
+        let mut body: Vec<u8> = inputs
+            .iter()
+            .flat_map(|name| pick_ld(1, name.as_bytes()))
+            .collect();
+        body.extend(pick_ld(2, output.as_bytes()));
+        body.extend(pick_ld(3, output.as_bytes()));
+        body.extend(pick_ld(4, op.as_bytes()));
+        body.extend(attributes.iter().flat_map(|a| pick_ld(5, a)));
+        body
+    };
+    let model = |nodes: &[Vec<u8>], weights: &[Vec<u8>], inputs: &[Vec<u8>]| {
+        let mut graph: Vec<u8> = nodes.iter().flat_map(|n| pick_ld(1, n)).collect();
+        graph.extend(pick_ld(2, b"g"));
+        graph.extend(weights.iter().flat_map(|w| pick_ld(5, w)));
+        graph.extend(inputs.iter().flat_map(|i| pick_ld(11, i)));
+        graph.extend(pick_ld(12, &pick_value_info("y", float, &[1, 4])));
+        [
+            pick_vi(1, 6),
+            pick_ld(8, &[pick_ld(1, b""), pick_vi(2, 11)].concat()),
+            pick_ld(7, &graph),
+        ]
+        .concat()
+    };
+    let to_float = [pick_ld(1, b"to"), pick_vi(3, 1), pick_vi(20, 2)].concat();
+    // a weight of four bytes, cast and added to the input
+    let bytes_weight = [
+        pick_vi(1, 1),
+        pick_vi(1, 4),
+        pick_vi(2, uint8),
+        pick_ld(8, b"b"),
+        pick_ld(9, &[1, 2, 3, 4]),
+    ]
+    .concat();
+    let weight_cast = model(
+        &[
+            node("Cast", &["b"], "bf", std::slice::from_ref(&to_float)),
+            node("Add", &["x", "bf"], "y", &[]),
+        ],
+        &[bytes_weight],
+        &[pick_value_info("x", float, &[1, 4])],
+    );
+    let refusal = match prepare_onnx_graph(&weight_cast, Vec::new(), &OnnxGraphAllowance::DEFAULT) {
+        Err(refusal) => format!("{refusal:?}"),
+        Ok(mut construction) => {
+            build_onnx_graph(&mut construction).expect_err("a weight of bytes has no reader");
+            format!("{:?}", construction.cause())
+        }
+    };
+    assert!(refusal.contains("ElementType"), "{refusal}");
+    // the same graph with the bytes as an input port builds: the refusal above is the weight's
+    let port_cast = model(
+        &[
+            node("Cast", &["b"], "bf", std::slice::from_ref(&to_float)),
+            node("Add", &["x", "bf"], "y", &[]),
+        ],
+        &[],
+        &[
+            pick_value_info("x", float, &[1, 4]),
+            pick_value_info("b", uint8, &[1, 4]),
+        ],
+    );
+    let admitted_on_gpu = |bytes: &[u8]| {
+        let mut construction = prepare_onnx_graph(bytes, Vec::new(), &OnnxGraphAllowance::DEFAULT)
+            .expect("the source admits");
+        build_onnx_graph(&mut construction).expect("B3 builds");
+        let artifact = construction.result().expect("the completed artifact");
+        let (head, _) = decode_onnx_graph_head(
+            artifact.head(),
+            artifact.profile(),
+            &OnnxGraphParseLimits::FIXED,
+        )
+        .expect("the head decodes");
+        admit(artifact.profile().version, &head, &GPU_F32_REALIZATIONS, 1).map(|_| ())
+    };
+    assert_eq!(
+        admitted_on_gpu(&port_cast).err(),
+        Some(tenta_schedule::graph::GraphRefusal::PortDtype { port: 1 }),
+        "a port of bytes a node reads is refused by its port"
+    );
+    // an input port of another dtype that no node reads
+    let unread = model(
+        &[node("Relu", &["x"], "y", &[])],
+        &[],
+        &[
+            pick_value_info("x", float, &[1, 4]),
+            pick_value_info("lengths", int32, &[1, 4]),
+        ],
+    );
+    assert!(
+        admitted_on_gpu(&unread).is_ok(),
+        "a port no node reads is not held to the table: {:?}",
+        admitted_on_gpu(&unread)
+    );
+}

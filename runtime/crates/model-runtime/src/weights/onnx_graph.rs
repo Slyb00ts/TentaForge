@@ -83,6 +83,8 @@ const ONNX_FLOAT: u32 = 1;
 const ONNX_INT64: u32 = 7;
 /// A bool exists only inside a graph (ADR-0045 amendment of 2026-11-01): one byte 0 or 1 under the uint8 code, never a port or a weight.
 const ONNX_BOOL: u32 = 9;
+/// A byte exists only as an input port a `Cast` to float reads (ADR-0045 amendment of 2026-11-30, the byte input): an image's bytes.
+const ONNX_UINT8: u32 = 2;
 
 /// An ONNX element type's ADR-0045 tensor dtype code and width (contract §3.2).
 /// The ADR-0045 code and width of an internal value: [`adr45_dtype`] and the bool byte.
@@ -3212,10 +3214,16 @@ where
             let accepted = |dtype: u32| match (operator, *position) {
                 (OnnxOperator::Where, 0) => dtype == ONNX_BOOL,
                 (OnnxOperator::Gather, 1) => dtype == ONNX_INT64,
-                (OnnxOperator::Cast, _) => matches!(dtype, ONNX_FLOAT | ONNX_BOOL),
+                (OnnxOperator::Cast, _) => matches!(dtype, ONNX_FLOAT | ONNX_BOOL | ONNX_UINT8),
                 _ => dtype == ONNX_FLOAT,
             };
-            if env.get(name).is_none_or(|v| !accepted(v.dtype)) {
+            // a byte is an input port's alone: a weight or a result of bytes has no reader
+            let byte_elsewhere =
+                |v: &Value| v.dtype == ONNX_UINT8 && !matches!(v.key, ValueKey::Input(_));
+            if env
+                .get(name)
+                .is_none_or(|v| !accepted(v.dtype) || byte_elsewhere(v))
+            {
                 let operand = operand_name(operator, *position);
                 return Err(refuse(
                     target,

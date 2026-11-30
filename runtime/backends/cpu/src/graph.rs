@@ -141,6 +141,7 @@ pub const CPU_GRAPH_REALIZATIONS: RealizationTable = RealizationTable {
         ("Resize", &[66, 80, 98, 100], 1),
     ],
     weight_dtypes: &[66, 80, 98, 100],
+    port_dtypes: &[66, 80, 98, 100],
     profile: 7,
 };
 

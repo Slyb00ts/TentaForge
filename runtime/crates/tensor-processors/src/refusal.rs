@@ -44,6 +44,10 @@ pub enum TensorProcessorRefusal {
     PickGraph,
     /// The model imports an operator set the device pick cannot be appended in (see [`crate::pick_graph::PICK_OPSETS`]).
     PickGraphOpset,
+    /// The graph is not one a byte input can be given to (a malformed model, not exactly one image input, or a name of the edit already taken).
+    ByteGraph,
+    /// The model imports an operator set the byte input cannot be given in (see [`crate::byte_graph::BYTE_INPUT_OPSETS`]).
+    ByteGraphOpset,
     /// The dictionary is not UTF-8.
     DictionaryEncoding,
     /// The dictionary file exceeds 1 MiB.
@@ -69,6 +73,8 @@ impl TensorProcessorRefusal {
             Self::CtcExtent => "CtcExtent",
             Self::PickGraph => "PickGraph",
             Self::PickGraphOpset => "PickGraphOpset",
+            Self::ByteGraph => "ByteGraph",
+            Self::ByteGraphOpset => "ByteGraphOpset",
             Self::DictionaryEncoding => "DictionaryEncoding",
             Self::DictionaryExtent => "DictionaryExtent",
             Self::Override => "Override",

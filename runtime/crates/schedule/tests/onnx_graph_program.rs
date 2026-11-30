@@ -37,6 +37,7 @@ const CPU: RealizationTable = RealizationTable {
         ("Resize", &[66, 80, 98, 100], 1),
     ],
     weight_dtypes: &[66, 80, 98, 100],
+    port_dtypes: &[66, 80, 98, 100],
     profile: 7,
 };
 
@@ -146,6 +147,7 @@ fn outcome(refusal: GraphRefusal) -> String {
         } => format!("node {node}"),
         GraphRefusal::WorkCap { node: None, .. } => "outputs".into(),
         GraphRefusal::WeightEncoding { weight } => format!("weight {weight}"),
+        GraphRefusal::PortDtype { port } => format!("port {port}"),
         GraphRefusal::PlanCap => "plan".into(),
     };
     format!("{status} {} at {at}", refusal.rule())

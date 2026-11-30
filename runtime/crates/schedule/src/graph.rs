@@ -456,9 +456,9 @@ pub const ONNX_SCHEMA_DIGESTS: [(&str, u32, [u8; 32], u32); 53] = [
         "Cast",
         19,
         [
-            0xd6, 0xc4, 0xbb, 0x73, 0x20, 0x16, 0x88, 0x8a, 0xc3, 0x6a, 0x4d, 0xf9, 0xf8, 0xf9,
-            0xbd, 0xe4, 0x58, 0xd9, 0xae, 0xa8, 0x21, 0x82, 0x86, 0xe1, 0xab, 0x5c, 0xd1, 0x08,
-            0xac, 0x7b, 0x49, 0x40,
+            0x16, 0x10, 0x58, 0x55, 0xe9, 0x0e, 0x0a, 0x04, 0xce, 0xd6, 0x0d, 0xd1, 0x56, 0x19,
+            0x70, 0xe5, 0x83, 0xad, 0x4f, 0x70, 0x0a, 0x39, 0x93, 0x92, 0x09, 0xf9, 0x25, 0x18,
+            0xaa, 0xc1, 0x73, 0x82,
         ],
         6,
     ),
@@ -595,12 +595,14 @@ pub fn is_schema_entry(profile: u32, name: &str, version: u32, digest: &[u8; 32]
 const CUBIC_DEFAULT: u32 = 0xBF40_0000;
 
 /// What a backend computes: per entry the tensor dtypes it realizes and the first `onnx-graph` profile version that
-/// admits it, and the weight value dtypes whose encodings it can load (contract 2.2). `profile` is the profile version the
-/// table answers for: an entry of a later version is not realized.
+/// admits it, the weight value dtypes whose encodings it can load (contract 2.2), and the dtypes of the input ports its
+/// nodes read (the byte, code 100, is an image's bytes a `Cast` to float reads: ADR-0045 amendment of 2026-11-30, the byte
+/// input). `profile` is the profile version the table answers for: an entry of a later version is not realized.
 #[derive(Clone, Copy, Debug)]
 pub struct RealizationTable {
     pub entries: &'static [(&'static str, &'static [u32], u32)],
     pub weight_dtypes: &'static [u32],
+    pub port_dtypes: &'static [u32],
     pub profile: u32,
 }
 
@@ -667,6 +669,10 @@ pub enum GraphRefusal {
     WeightEncoding {
         weight: usize,
     },
+    /// An input port a node reads, of a dtype the backend takes no port in.
+    PortDtype {
+        port: usize,
+    },
     PlanCap,
 }
 
@@ -684,6 +690,7 @@ impl GraphRefusal {
                 | Self::SymbolicShape { .. }
                 | Self::WorkCap { .. }
                 | Self::WeightEncoding { .. }
+                | Self::PortDtype { .. }
                 | Self::PlanCap
         )
     }
@@ -706,6 +713,7 @@ impl GraphRefusal {
             Self::SymbolicShape { .. } => "SymbolicShape",
             Self::WorkCap { .. } => "WorkCap",
             Self::WeightEncoding { .. } => "WeightEncoding",
+            Self::PortDtype { .. } => "PortDtype",
             Self::PlanCap => "PlanCap",
         }
     }
@@ -3154,6 +3162,26 @@ pub fn admit(
             });
         }
     }
+    // W2: the dtypes of the input ports a node reads (a port no node reads is moved by its width and computed by nothing).
+    for port in 0..head.input_count {
+        if !program
+            .nodes
+            .iter()
+            .any(|node| node.operands.contains(&port))
+        {
+            continue;
+        }
+        let dtype = usize::try_from(port)
+            .ok()
+            .and_then(|i| program.dtypes.get(i))
+            .copied()
+            .unwrap_or(0);
+        if !table.port_dtypes.contains(&dtype) {
+            return Err(GraphRefusal::PortDtype {
+                port: usize::try_from(port).unwrap_or(usize::MAX),
+            });
+        }
+    }
     // P2: the per-call bound.
     if total
         .checked_mul(u64::from(max_requests))
@@ -3369,6 +3397,7 @@ pub const GPU_F32_REALIZATIONS: RealizationTable = RealizationTable {
         ("Where", &[66], 6),
     ],
     weight_dtypes: &[66],
+    port_dtypes: &[66, 98],
     profile: 7,
 };
 

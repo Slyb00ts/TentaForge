@@ -54,6 +54,7 @@
 //! - [`vision_patches`]: `qwen-vl-patches` v1, an `rgb8` frame to the Qwen vision tower's patch rows (ADR-0065).
 
 pub mod answer;
+pub mod byte_graph;
 pub mod colour;
 pub mod ctc;
 pub mod db;
@@ -65,6 +66,7 @@ pub mod jpeg;
 pub mod nms;
 pub mod normalise;
 pub mod ocr;
+mod onnx_edit;
 pub mod pick_graph;
 mod prepare;
 pub mod profile;

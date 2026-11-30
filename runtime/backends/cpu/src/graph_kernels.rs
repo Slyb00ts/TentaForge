@@ -1918,7 +1918,8 @@ pub fn where_f32_range(
     }
 }
 
-/// Cast-19 between f32 (ADR code 66) and the bool byte (100): to bool, `x != 0` (a NaN is true); to f32, 0.0 or 1.0; the same type is a copy.
+/// Cast-19 between f32 (ADR code 66) and the byte (100; a bool is the byte 0 or 1): to bool, `x != 0` (a NaN is true); to f32, the byte's
+/// value (0.0 or 1.0 for a bool, 0.0 to 255.0 for an image's byte); the same type is a copy.
 pub fn cast_f32_u8(x: &[u8], from: u32, to: u32, out: &mut [u8], count: usize) {
     for i in 0..count {
         match (from, to) {
@@ -1927,10 +1928,8 @@ pub fn cast_f32_u8(x: &[u8], from: u32, to: u32, out: &mut [u8], count: usize) {
                     *slot = u8::from(load_f32(x, i) != 0.0);
                 }
             }
-            (100, 66) => {
-                let on = x.get(i).copied().unwrap_or(0) != 0;
-                store_f32(out, i, if on { 1.0 } else { 0.0 });
-            }
+            // the byte's value: a bool byte is 0 or 1, an image's byte is itself (ADR-0045 amendment of 2026-11-30)
+            (100, 66) => store_f32(out, i, f32::from(x.get(i).copied().unwrap_or(0))),
             (66, 66) => store_f32(out, i, load_f32(x, i)),
             _ => {
                 if let Some(slot) = out.get_mut(i) {
@@ -2687,8 +2686,9 @@ mod version_six_tests {
         assert_eq!(floats(&out), [1.0, 2.0, 1.0, 2.0, 1.0, 2.0]);
         cast_f32_u8(&x, 66, 100, &mut flags, 6);
         assert_eq!(flags, [1, 1, 0, 1, 1, 1], "a NaN is true");
-        cast_f32_u8(&[1, 0, 2], 100, 66, &mut out, 3);
-        assert_eq!(&floats(&out)[..3], &[1.0, 0.0, 1.0]);
+        // a byte gives its value: a bool's 0 or 1, an image's 0 to 255
+        cast_f32_u8(&[1, 0, 2, 255], 100, 66, &mut out, 4);
+        assert_eq!(&floats(&out)[..4], &[1.0, 0.0, 2.0, 255.0]);
     }
 
     /// **A dilated Conv reads every `dilation`-th input position** and its output extent counts the dilated window.

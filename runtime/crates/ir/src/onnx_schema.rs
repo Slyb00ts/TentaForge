@@ -1281,10 +1281,11 @@ pub static ONNX_SCHEMA_TABLE: [OnnxSchemaEntry; 52] = [
         versions: &[1, 6, 9, 13, 19, 21],
         inputs: &[operand("input", "T1")],
         outputs: &[operand("output", "T2")],
+        // a byte is read only from an input port, as an image's bytes (ADR-0045 amendment of 2026-11-30, the byte input)
         types: &[
             OnnxTypeConstraint {
                 variable: "T1",
-                members: "bool,float",
+                members: "bool,float,uint8",
             },
             OnnxTypeConstraint {
                 variable: "T2",
@@ -3725,11 +3726,11 @@ mod version_two_tests {
         );
         assert_eq!(
             hex(&schema_table_digest(ONNX_PROFILE)),
-            "eb8eec65681859772d4da2a08e4dd670e9804ebec49de3f60ff45bbd028c582b"
+            "950c671dee320e7f0dff5c8e1cad148e5a9762a61789cb3d54162f98fd526754"
         );
         assert_eq!(
             hex(&schema_table_digest(6)),
-            "f545e57d95da84ee4e9a0ae5b97cf918a588d79fd8179ffc4d0b282765b96091"
+            "a6f861d332f2da8ddc2edf56d32108a66d92868b07ba7998c2298f48a43c96fe"
         );
         assert_eq!(schema_table(ONNX_COMPILE_PROFILE_FOLD).len(), 57);
         // Pad-19 is what an export at opset 19 resolves to; opsets 11 to 18 reach it as its earlier-version aliases
@@ -3789,7 +3790,7 @@ mod version_two_tests {
         );
         assert_eq!(
             hex(&schema_table_digest(6)),
-            "f545e57d95da84ee4e9a0ae5b97cf918a588d79fd8179ffc4d0b282765b96091"
+            "a6f861d332f2da8ddc2edf56d32108a66d92868b07ba7998c2298f48a43c96fe"
         );
         // the version 1 digest and the version 5 digest did not move
         assert_eq!(
