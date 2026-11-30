@@ -1338,10 +1338,11 @@ kernel void g_chain(GRAPH_ARGS) {
 }
 
 // The byte input (ADR-0045 amendment of 2026-11-30, decision 7): a tensor of bytes [N, C, H, W] through a
-// table of 256 f32 a channel the host computed, `table[c * 256 + byte]` for the byte of channel c.
-// BYTE_RUN consecutive elements a thread (`graph_engine::BYTE_RUN`), the channel divided once a thread and
-// counted along them. w: 0/1 destination, 2/3 the bytes, 4/5 the table, 6 channels, 7 the plane H * W,
-// 8 the element count.
+// table of 256 f32 a channel the host computed, `table[c * 256 + byte]` for the byte of channel c. The
+// table is the load's, among the geometry words (f32 bits). BYTE_RUN consecutive elements a thread
+// (`graph_engine::BYTE_RUN`), the channel divided once a thread and counted along them. w: 0/1
+// destination, 2/3 the bytes, 4 the table's first geometry word, 6 channels, 7 the plane H * W, 8 the
+// element count.
 #define BYTE_RUN 8u
 kernel void g_byte_table(GRAPH_ARGS) {
     const uint channels = g.w[6], plane = g.w[7], total = g.w[8], at = id * BYTE_RUN;
@@ -1349,12 +1350,12 @@ kernel void g_byte_table(GRAPH_ARGS) {
         return;
     }
     const device uchar *bytes = (const device uchar *)SRC(2, 3);
-    device const float *table = SRC(4, 5);
+    device const uint *table = geometry + g.w[4];
     device float *out = DST(0, 1);
     const uint live = min(BYTE_RUN, total - at);
     uint inner = at % plane, channel = (at / plane) % channels;
     for (uint p = 0; p < live; ++p) {
-        out[at + p] = table[channel * 256u + bytes[at + p]];
+        out[at + p] = as_type<float>(table[channel * 256u + bytes[at + p]]);
         if (++inner == plane) {
             inner = 0;
             channel = channel + 1 == channels ? 0 : channel + 1;

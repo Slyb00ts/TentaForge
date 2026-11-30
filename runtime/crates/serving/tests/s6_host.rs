@@ -304,9 +304,9 @@ fn a_two_tier_load_of_an_integer_head_is_refused_before_the_begin() {
 }
 
 /// **A port of bytes the planner does not fold is refused on a two-tier load before the begin** (ADR-0045 amendment of
-/// 2026-11-30, the byte input): AMD's table takes a port of bytes, and the host folds the admitted program as the backend
-/// does, so a port two nodes read is refused by the port with no `begin_graph_load`; the shared GPU table (`apple-gpu`)
-/// refuses the same head at the admission. A port that folds passes both and reaches the begin.
+/// 2026-11-30, the byte input): AMD's table and the Apple GPU's take a port of bytes, and the host folds the admitted program
+/// as the backend does, so a port two nodes read is refused by the port with no `begin_graph_load` (the shared GPU table's
+/// refusal of any port of bytes is `tenta-schedule`'s `a_backend_takes_a_port_of_bytes_by_its_own_row`). A port that folds passes both and reaches the begin.
 ///
 /// **Mutation.** Take the fold out of the host's admission: the head reaches the begin.
 #[test]
@@ -401,20 +401,17 @@ fn a_two_tier_load_of_a_port_of_bytes_that_does_not_fold_is_refused_before_the_b
                 "{mode} {backend}"
             );
             drop(refused);
-            // the port that folds: AMD's table and the fold pass it to the begin, the shared table refuses it
+            // the port that folds: a table with the byte row and the fold pass it to the begin
             match session.load_onnx(&source, &once, Vec::new(), 1, 1) {
                 Ok(graph) => {
-                    assert_eq!(backend, "amd-gfx1201", "{mode}");
                     session
                         .release(&source, graph)
                         .map_err(|(_, refusal)| refusal)
                         .expect("released");
                 }
                 Err(refused) => {
-                    let begun = refused.steps.contains(&GraphStep::Begin);
-                    assert_eq!(
-                        begun,
-                        backend == "amd-gfx1201",
+                    assert!(
+                        refused.steps.contains(&GraphStep::Begin),
                         "{mode} {backend}: {:?}",
                         refused.cause
                     );

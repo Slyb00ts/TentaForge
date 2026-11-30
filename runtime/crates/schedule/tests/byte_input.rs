@@ -307,19 +307,21 @@ fn a_table_holds_the_nodes_arithmetic_for_every_byte_of_every_channel() {
 }
 
 /// **A backend's table takes a port of bytes where the backend has the lookup kernel, and nowhere else** (decision 6): AMD's
-/// row adds the byte to the ports of the shared GPU table and changes nothing else of it; every other backend admits by the
-/// shared table, which refuses the port.
+/// row and the Apple GPU's add the byte to the ports of the shared GPU table and change nothing else of it; every other
+/// backend admits by the shared table, which refuses the port.
 ///
-/// **Mutation.** Give every backend the row, or take AMD's away: an assertion fails.
+/// **Mutation.** Give every backend the row, or take AMD's or the Apple GPU's away: an assertion fails.
 #[test]
 fn a_backend_takes_a_port_of_bytes_by_its_own_row() {
     use tenta_schedule::graph::{AMD_QUEUE_BACKEND_ID, GPU_F32_REALIZATIONS, backend_realizations};
-    let amd = backend_realizations(AMD_QUEUE_BACKEND_ID);
-    assert_eq!(amd.port_dtypes, [66, 98, 100]);
-    assert_eq!(amd.weight_dtypes, GPU_F32_REALIZATIONS.weight_dtypes);
-    assert_eq!(amd.entries.len(), GPU_F32_REALIZATIONS.entries.len());
-    assert_eq!(amd.profile, GPU_F32_REALIZATIONS.profile);
-    for other in ["nvidia-sm86", "apple-gpu", "cpu", ""] {
+    for takes in [AMD_QUEUE_BACKEND_ID, "apple-gpu"] {
+        let row = backend_realizations(takes);
+        assert_eq!(row.port_dtypes, [66, 98, 100], "{takes}");
+        assert_eq!(row.weight_dtypes, GPU_F32_REALIZATIONS.weight_dtypes);
+        assert_eq!(row.entries.len(), GPU_F32_REALIZATIONS.entries.len());
+        assert_eq!(row.profile, GPU_F32_REALIZATIONS.profile);
+    }
+    for other in ["nvidia-sm86", "cpu", ""] {
         assert_eq!(
             backend_realizations(other).port_dtypes,
             GPU_F32_REALIZATIONS.port_dtypes,

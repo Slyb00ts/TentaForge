@@ -112,6 +112,7 @@ fn the_s3_cases_on_the_metal_programs() {
             groups: &[],
             symbols: &symbols,
             weight_offsets: &offsets,
+            bytes: &[],
         };
         let input_refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
         // what a load makes at its seal: the tap weights and one seat's buffers

@@ -411,6 +411,7 @@ mod imp {
             groups: &[Vec<tenta_schedule::graph::GroupMember>],
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
+            bytes: &[crate::graph_host::ByteInput],
             kept: &mut PlatformKeptRun,
             arenas: &mut [&mut PlatformBuffer],
             weights: &mut PlatformBuffer,
@@ -429,6 +430,7 @@ mod imp {
                 groups,
                 symbols,
                 weight_offsets,
+                bytes,
             };
             {
                 let mut arenas: Vec<&mut MetalBuffer> =
@@ -2997,6 +2999,7 @@ mod imp {
             _groups: &[Vec<tenta_schedule::graph::GroupMember>],
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
+            _bytes: &[crate::graph_host::ByteInput],
             _kept: &mut PlatformKeptRun,
             _arenas: &mut [&mut PlatformBuffer],
             _weights: &mut PlatformBuffer,

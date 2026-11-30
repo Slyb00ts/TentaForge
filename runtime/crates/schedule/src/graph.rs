@@ -3402,12 +3402,12 @@ pub const GPU_F32_REALIZATIONS: RealizationTable = RealizationTable {
 };
 
 /// **The table a GPU backend admits by** (ADR-0045 amendment of 2026-11-30, the byte input, decision 6): the shared table, and
-/// a row a backend for what its kernels add. AMD takes an input port of bytes (the byte, code 100): it has the kernel that
-/// reads a byte's value from the planner's table ([`crate::byte_input`]). The host admits a head by the same table before a
+/// a row a backend for what its kernels add. AMD and the Apple GPU take an input port of bytes (the byte, code 100): each
+/// has the kernel that reads a byte's value from the planner's table ([`crate::byte_input`]). The host admits a head by the same table before a
 /// load begins, so a head a backend would refuse is refused before the device is asked.
 #[must_use]
 pub fn backend_realizations(backend_id: &str) -> RealizationTable {
-    if backend_id == AMD_QUEUE_BACKEND_ID {
+    if backend_id == AMD_QUEUE_BACKEND_ID || backend_id == APPLE_GRAPH_BACKEND_ID {
         RealizationTable {
             port_dtypes: &[66, 98, 100],
             ..GPU_F32_REALIZATIONS
@@ -5102,6 +5102,8 @@ pub fn program_geometry_bytes(program: &GraphProgram, fused: bool) -> Option<u64
 
 /// The AMD plugin's registration id (the IR's `AMD_BACKEND_ID`; a test pins the two together).
 pub const AMD_QUEUE_BACKEND_ID: &str = "amd-gfx1201";
+/// The Apple GPU plugin's registration id (the IR's `APPLE_GPU_BACKEND_ID`; a test pins the two together).
+pub const APPLE_GRAPH_BACKEND_ID: &str = "apple-gpu";
 /// The ring of one AMD graph queue (`QueueRing`, GTT: host memory), shared by the graph loads of
 /// one security envelope on a card ([`backend_queue_shared_per_envelope`]).
 pub const AMD_QUEUE_RING_BYTES: u64 = 8 << 20;
@@ -5146,6 +5148,10 @@ mod s6_tests {
         assert_eq!(
             AMD_QUEUE_BACKEND_ID,
             tenta_ir::onnx_registry::AMD_BACKEND_ID
+        );
+        assert_eq!(
+            APPLE_GRAPH_BACKEND_ID,
+            tenta_ir::onnx_registry::APPLE_GPU_BACKEND_ID
         );
         assert_eq!(
             backend_queue_host_bytes(tenta_ir::onnx_registry::AMD_BACKEND_ID),

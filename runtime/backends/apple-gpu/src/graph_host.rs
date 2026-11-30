@@ -194,6 +194,67 @@ pub(crate) const fn page_charged(bytes: u64, page: u64) -> Option<u64> {
     }
 }
 
+/// **The tables of a load's folded ports of bytes** (`tenta_schedule::byte_input::byte_table`), each from the
+/// chain's constants read out of the load's weights span `span` (a weight's bytes at its offset of
+/// `weight_offsets`, `f32` of static dimensions). `None` where a constant does not lie in the span.
+pub(crate) fn byte_inputs(
+    program: &GraphProgram,
+    ports: &[tenta_schedule::byte_input::BytePort],
+    weight_offsets: &[u64],
+    span: &[u8],
+) -> Option<Vec<ByteInput>> {
+    let constant = |value: u32| -> Option<Vec<f32>> {
+        let weight = value.checked_sub(program.input_count)?;
+        let at = usize::try_from(*weight_offsets.get(weight as usize)?).ok()?;
+        let count = program
+            .dims
+            .get(value as usize)?
+            .iter()
+            .try_fold(1_usize, |count, dim| match dim {
+                tenta_schedule::graph::Dim::Static(extent) => {
+                    count.checked_mul(usize::try_from(*extent).ok()?)
+                }
+                _ => None,
+            })?;
+        let bytes = span.get(at..at.checked_add(count.checked_mul(4)?)?)?;
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect(),
+        )
+    };
+    ports
+        .iter()
+        .map(|port| {
+            let table = tenta_schedule::byte_input::byte_table(port, constant)?;
+            Some(ByteInput {
+                port: usize::try_from(port.port).ok()?,
+                channels: u32::try_from(port.channels).ok()?,
+                table: table.iter().map(|value| value.to_bits()).collect(),
+            })
+        })
+        .collect()
+}
+
+/// One folded port of bytes of a load (`tenta_schedule::byte_input`): the port, its channels and
+/// its table's `channels * 256` values as bits, computed from the load's weights at its seal.
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code, reason = "read by the Metal engine, which this build lacks")
+)]
+pub(crate) struct ByteInput {
+    pub(crate) port: usize,
+    pub(crate) channels: u32,
+    pub(crate) table: Vec<u32>,
+}
+
 /// One graph load, from `begin_graph_load` to the release of both its handles.
 pub(crate) struct MetalGraphLoad {
     pub(crate) device: u64,
@@ -201,7 +262,13 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) incarnation: u64,
     pub(crate) workspace: u64,
     pub(crate) model: Option<u64>,
+    /// The program the load plans and runs: the admitted one with its ports of bytes folded.
     pub(crate) program: Arc<GraphProgram>,
+    /// The admitted program, whose ports are the request's as it is carried (a port of bytes a byte an element).
+    pub(crate) admitted: Arc<GraphProgram>,
+    /// The folded ports of bytes, and their tables once the load is sealed.
+    pub(crate) byte_ports: Vec<tenta_schedule::byte_input::BytePort>,
+    pub(crate) byte_inputs: Arc<Vec<ByteInput>>,
     pub(crate) fused: Arc<FusedProgram>,
     /// The dispatches the load's placement took out of the list (`plan_graph_list`).
     pub(crate) elided: Arc<Vec<(usize, usize)>>,

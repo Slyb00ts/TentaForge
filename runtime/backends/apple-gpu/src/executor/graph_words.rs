@@ -30,7 +30,7 @@ use tenta_execution_artifact::{
     ExecutionManifest, LeafLedger, OnnxGraphParseLimits, decode_onnx_graph_head,
     onnx_graph_dtype_width, onnx_graph_identity,
 };
-use tenta_schedule::graph::{GPU_F32_REALIZATIONS, admit, fuse_views};
+use tenta_schedule::graph::{APPLE_GRAPH_BACKEND_ID, admit, backend_realizations, fuse_views};
 
 type GraphResult<T> = Result<T, MetalGraphError>;
 
@@ -127,8 +127,28 @@ impl AppleBackend {
             return Err(MetalGraphError::Invalid("signature"));
         }
         // 6. Admission, 7. the plan (one dispatch a node).
-        let program = admit(version, &head, &GPU_F32_REALIZATIONS, load.max_requests)
+        let admitted = admit(
+            version,
+            &head,
+            &backend_realizations(APPLE_GRAPH_BACKEND_ID),
+            load.max_requests,
+        )
+        .map_err(MetalGraphError::Admission)?;
+        // A port of bytes is its table (ADR-0045 amendment of 2026-11-30, the byte input): the planner's fold
+        // gives the program this load plans and runs, in which such a port holds `f32`.
+        let tenta_schedule::byte_input::ByteFold {
+            program,
+            ports: byte_ports,
+        } = tenta_schedule::byte_input::fold_byte_ports(&admitted)
             .map_err(MetalGraphError::Admission)?;
+        if byte_ports
+            .iter()
+            .any(|byte| program.outputs.contains(&byte.port))
+        {
+            return Err(MetalGraphError::Unsupported(
+                "an output port that is a port of bytes' table",
+            ));
+        }
         // Reshape, Squeeze, Unsqueeze and Identity give their operand's bytes under another shape: no dispatch.
         let mut fused = fuse_views(&program).map_err(MetalGraphError::Admission)?;
         // Which dispatches run as one, and which Slice or Concat operand that is one run of bytes is placed,
@@ -171,8 +191,24 @@ impl AppleBackend {
                 total.checked_add(bytes.checked_next_multiple_of(16)?)
             })
         };
-        let seat_buffers = [&head_inputs, &head_outputs]
-            .map(|ports| port_bytes(ports).and_then(|bytes| page_charged(bytes.max(16), page)));
+        // a folded port's table values lie behind the outputs in a seat's outputs buffer, 4 bytes an element
+        let folded_bytes = byte_ports.iter().try_fold(0_u64, |total, byte| {
+            let port = head_inputs.get(byte.port as usize)?;
+            let bytes = port
+                .max
+                .get(..port.rank as usize)?
+                .iter()
+                .try_fold(4_u64, |bytes, extent| bytes.checked_mul(*extent))?;
+            total.checked_add(bytes.checked_next_multiple_of(16)?)
+        });
+        let seat_buffers = [&head_inputs, &head_outputs].map(|ports| port_bytes(ports));
+        let seat_buffers = [
+            seat_buffers[0],
+            seat_buffers[1]
+                .zip(folded_bytes)
+                .and_then(|(a, b)| a.checked_add(b)),
+        ]
+        .map(|bytes| bytes.and_then(|bytes| page_charged(bytes.max(16), page)));
         let [Some(seat_inputs), Some(seat_outputs)] = seat_buffers else {
             return Err(MetalGraphError::Unsupported("budget"));
         };
@@ -243,6 +279,9 @@ impl AppleBackend {
                 workspace,
                 model: None,
                 program: Arc::new(program),
+                admitted: Arc::new(admitted),
+                byte_ports,
+                byte_inputs: Arc::new(Vec::new()),
                 fused: Arc::new(fused),
                 elided: Arc::new(elided),
                 groups: Arc::new(groups),
@@ -464,6 +503,21 @@ impl AppleBackend {
         let seats = record.slots.len();
         let seal_bytes = record.seat_bytes.saturating_mul(seats as u64);
         let filters = record.tap_filters.clone();
+        // A folded port's table, from the chain's constants as the span holds them (whole at the seal).
+        let byte_inputs = {
+            let span = span
+                .lock()
+                .map_err(|_| MetalGraphError::Busy("the span is poisoned"))?;
+            crate::graph_host::byte_inputs(
+                &record.program,
+                &record.byte_ports,
+                &record.weight_offsets,
+                span.bytes(),
+            )
+            .ok_or(MetalGraphError::Invalid(
+                "a port of bytes whose constants do not lie in the weights",
+            ))?
+        };
         // Everything the seal makes is taken off what the load's begin promised: the seats' arenas, their buffers
         // and stand-ins, the tap weights. Nothing between here and the end returns without settling the promise.
         let mut promise = self
@@ -520,6 +574,7 @@ impl AppleBackend {
             .ok_or(MetalGraphError::Invalid("load handle"))?;
         record.slots = arenas;
         record.kept = kept;
+        record.byte_inputs = Arc::new(byte_inputs);
         // the begin promised the span, the seats and the tap weights and the seal took the last of them: nothing of
         // the promise is left to go back
         #[cfg(all(
@@ -683,9 +738,11 @@ impl AppleBackend {
         let fused = Arc::clone(&record.fused);
         let elided = Arc::clone(&record.elided);
         let groups = Arc::clone(&record.groups);
+        let byte_inputs = Arc::clone(&record.byte_inputs);
         let mut symbols_of = Vec::with_capacity(requests.len());
         for request in requests.iter() {
-            symbols_of.push(check_request(&program, request)?);
+            // a request is the admitted program's: a port of bytes carries a byte an element
+            symbols_of.push(check_request(&record.admitted, request)?);
         }
         let device = &self
             .devices
@@ -786,6 +843,7 @@ impl AppleBackend {
                     &groups,
                     symbols,
                     &record.weight_offsets,
+                    &byte_inputs,
                     &mut record.kept,
                     &mut arenas,
                     &mut weights,

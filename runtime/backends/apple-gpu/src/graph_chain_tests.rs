@@ -183,14 +183,43 @@ pub(crate) fn run(
     inputs: &[u8],
     out_len: usize,
 ) -> Vec<u32> {
+    run_with_geometry(
+        device,
+        pipeline,
+        words,
+        threads,
+        [weights, inputs],
+        &[],
+        out_len,
+    )
+}
+
+/// [`run`] with the geometry words a kernel reads.
+pub(crate) fn run_with_geometry(
+    device: &MetalDevice,
+    pipeline: &MetalPipeline,
+    words: [u32; WORDS],
+    threads: usize,
+    [weights, inputs]: [&[u8]; 2],
+    geometry: &[u32],
+    out_len: usize,
+) -> Vec<u32> {
     let guard = 64_usize;
     let mut set = vec![
         device.allocate(16).expect("arena"),
         device.allocate(out_len * 4 + guard).expect("outputs"),
         device.allocate(weights.len().max(16)).expect("weights"),
         device.allocate(inputs.len().max(16)).expect("inputs"),
-        device.allocate(16).expect("geometry"),
+        device
+            .allocate((geometry.len() * 4).max(16))
+            .expect("geometry"),
     ];
+    for (word, chunk) in geometry
+        .iter()
+        .zip(set[4].as_bytes_mut().as_chunks_mut::<4>().0)
+    {
+        *chunk = word.to_le_bytes();
+    }
     // `g_conv_mu` reads a 2-D filter with the taps outermost, as a load keeps it.
     let [filter_at, m, cg, taps] =
         [words[5], words[13], words[14], words[15] * words[16]].map(|word| word as usize);

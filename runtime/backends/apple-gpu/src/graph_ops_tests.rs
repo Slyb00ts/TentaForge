@@ -137,7 +137,7 @@ pub(crate) fn tensor_attribute(name: &str, tensor_body: &[u8]) -> Vec<u8> {
 }
 
 /// A value-info of `dtype`.
-fn typed_info(name: &str, dtype: u64, dims: &[u64]) -> Vec<u8> {
+pub(crate) fn typed_info(name: &str, dtype: u64, dims: &[u64]) -> Vec<u8> {
     let shape: Vec<u8> = dims.iter().flat_map(|d| ld(1, &vi(1, *d))).collect();
     let tensor_type = [vi(1, dtype), ld(2, &shape)].concat();
     [ld(1, name.as_bytes()), ld(2, &ld(1, &tensor_type))].concat()

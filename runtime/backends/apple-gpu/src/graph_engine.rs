@@ -20,7 +20,7 @@ mod chain;
 use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
 use crate::error::MetalError;
 pub(crate) use crate::graph_host::{
-    MATRIX_CONV_CHANNELS, MATRIX_ODD_CHANNELS, MATRIX_STRIDED_COLUMNS, TapFilter,
+    ByteInput, MATRIX_CONV_CHANNELS, MATRIX_ODD_CHANNELS, MATRIX_STRIDED_COLUMNS, TapFilter,
     row_on_the_matrix_units, tap_filter_bytes, tap_weight_bytes,
 };
 use std::collections::BTreeMap;
@@ -271,6 +271,9 @@ pub(crate) struct GraphJob<'a> {
     pub(crate) groups: &'a [Vec<GroupMember>],
     pub(crate) symbols: &'a BTreeMap<u32, (u64, u64)>,
     pub(crate) weight_offsets: &'a [u64],
+    /// The program's folded ports of bytes (`tenta_schedule::byte_input`), each with its table: a
+    /// request brings such a port's bytes and the nodes read the table's values.
+    pub(crate) bytes: &'a [ByteInput],
 }
 
 /// The memory a run works in: what its load keeps between runs, an arena for each request of the
@@ -553,31 +556,18 @@ impl GraphEngine {
     }
 
     /// **The one dispatch of a byte input** (ADR-0045 amendment of 2026-11-30, decision 7): `total`
-    /// bytes `[N, C, H, W]` at `bytes` through the table of `channels * 256` f32 at `table` (each a
-    /// space and a byte offset), written as f32 at `destination`; `plane` is `H * W`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "named by the plan's fold of a byte port, which lands with the shared planner's"
-        )
-    )]
+    /// bytes `[N, C, H, W]` at `bytes` through the table of `channels * 256` f32 whose bits start at
+    /// geometry word `table`, written as f32 at `destination` (each of the two a space and a byte
+    /// offset); `plane` is `H * W`.
     pub(crate) fn byte_table_step(
         &self,
         destination: [u32; 2],
         bytes: [u32; 2],
-        table: [u32; 2],
+        table: u32,
         [channels, plane, total]: [u32; 3],
     ) -> Step<'_> {
         let mut words = [0_u32; WORDS];
-        words[..6].copy_from_slice(&[
-            destination[0],
-            destination[1],
-            bytes[0],
-            bytes[1],
-            table[0],
-            table[1],
-        ]);
+        words[..5].copy_from_slice(&[destination[0], destination[1], bytes[0], bytes[1], table]);
         words[6..9].copy_from_slice(&[channels, plane, total]);
         Step {
             pipeline: &self.byte_table,
@@ -848,6 +838,16 @@ impl GraphEngine {
         }) {
             return Err(invalid("an output buffer shorter than its port"));
         }
+        // A folded port of bytes: its table's values lie behind the outputs in the seat's outputs
+        // buffer (4 bytes an element), written there by the lookup before any node runs.
+        let mut folded = Vec::with_capacity(job.bytes.len());
+        for byte in job.bytes {
+            let count = *input_lengths
+                .get(byte.port)
+                .ok_or_else(|| invalid("a port of bytes the request lacks"))?;
+            folded.push((byte.port, total));
+            total += (count * 4).next_multiple_of(16);
+        }
         for held in kept.outputs.iter_mut().take(requests) {
             KeptRun::seat_buffer(held, total)?;
         }
@@ -877,6 +877,7 @@ impl GraphEngine {
             let homes = Homes {
                 fused: job.fused,
                 inputs: &input_offsets,
+                folded: &folded,
                 outputs: &output_offsets,
                 weights: job.weight_offsets,
                 in_a_group: std::cell::Cell::new(false),
@@ -884,6 +885,31 @@ impl GraphEngine {
             let mut geometry: Vec<u32> = vec![0];
             let mut steps: Vec<Step<'_>> = Vec::new();
             let mut labels: Vec<String> = Vec::new();
+            for (byte, (port, place)) in job.bytes.iter().zip(&folded) {
+                let dims = program
+                    .dims_with(word(*port as u64)?, job.symbols)
+                    .ok_or_else(|| invalid("a dimension that cannot be evaluated"))?;
+                let total = product(&dims);
+                let plane = product(dims.get(2..).unwrap_or(&[]));
+                if dims.get(1) != Some(&u64::from(byte.channels))
+                    || byte.table.len() != byte.channels as usize * 256
+                    || input_lengths.get(*port).map(|bytes| *bytes as u64) != Some(total)
+                    || plane == 0
+                {
+                    return Err(invalid("a port of bytes that is not its table's"));
+                }
+                let table = word(geometry.len() as u64)?;
+                geometry.extend_from_slice(&byte.table);
+                steps.push(self.byte_table_step(
+                    [1, word(*place as u64)?],
+                    [3, word(input_offsets[*port] as u64)?],
+                    table,
+                    [byte.channels, word(plane)?, word(total)?],
+                ));
+                if profile {
+                    labels.push("ByteTable".to_owned());
+                }
+            }
             // each group's place by its members' steps, and the members' dispatches as they are made
             let mut member_of: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
             for (group, members) in job.groups.iter().enumerate() {
@@ -2164,6 +2190,8 @@ impl GraphEngine {
 struct Homes<'a> {
     fused: &'a FusedProgram,
     inputs: &'a [usize],
+    /// The folded ports of bytes: `(port, where its table's values lie in the outputs buffer)`.
+    folded: &'a [(usize, usize)],
     outputs: &'a [usize],
     weights: &'a [u64],
     /// The dispatch being made is a member of a group: a value the plan gives no place is one the
@@ -2181,13 +2209,16 @@ impl Homes<'_> {
             .copied()
             .ok_or_else(|| invalid("a value with no location"))?;
         let (space, offset) = match location {
-            ValueLocation::Input(port) => (
-                3,
-                *self
-                    .inputs
-                    .get(port)
-                    .ok_or_else(|| invalid("an input port"))? as u64,
-            ),
+            ValueLocation::Input(port) => match self.folded.iter().find(|(of, _)| *of == port) {
+                Some((_, place)) => (1, *place as u64),
+                None => (
+                    3,
+                    *self
+                        .inputs
+                        .get(port)
+                        .ok_or_else(|| invalid("an input port"))? as u64,
+                ),
+            },
             ValueLocation::Weight(index) => (
                 2,
                 *self.weights.get(index).ok_or_else(|| invalid("a weight"))?,
