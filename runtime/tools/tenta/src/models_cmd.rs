@@ -373,8 +373,8 @@ pub(crate) fn resolve_declared(
     }
 }
 
-/// **What a model still to be fetched will be to detection**, for the backend is chosen before the fetch; `None` for any other path. A voice of the catalogue
-/// is one before its files are there, as it is after.
+/// **What a model still to be fetched will be to detection**, for the backend is chosen before the fetch; `None` for any other path. A voice and a graph of the
+/// catalogue are an `.onnx` model before their files are there, as they are after.
 pub(crate) fn pending_kind(path: &Path) -> Option<crate::backend::DetectedModel> {
     use crate::backend::DetectedModel;
     let id = path.to_str()?.strip_prefix(PENDING)?;
@@ -385,8 +385,7 @@ pub(crate) fn pending_kind(path: &Path) -> Option<crate::backend::DetectedModel>
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"));
     Some(match (entry.family, graph) {
-        ("piper", _) => DetectedModel::Voice,
-        (_, true) => DetectedModel::Graph,
+        ("piper", _) | (_, true) => DetectedModel::Onnx,
         (_, false) => DetectedModel::Other,
     })
 }
@@ -1082,17 +1081,17 @@ mod tests {
         );
     }
 
-    /// **A model still to be fetched is known for what it will be**: a Piper voice is a voice before its files are there, a Whisper model is neither a voice nor
-    /// a graph; a path that is no placeholder has no such answer.
+    /// **A model still to be fetched is known for what it will be**: a Piper voice and a graph are an `.onnx` model before their files are there, a Whisper model
+    /// is not; a path that is no placeholder has no such answer.
     #[test]
     fn a_pending_id_is_known_for_what_it_will_be() {
         use crate::backend::DetectedModel;
         let pending = |id: &str| std::path::PathBuf::from(format!("{PENDING}{id}"));
         assert_eq!(
             pending_kind(&pending("piper-pl_pl-darkman-medium")),
-            Some(DetectedModel::Voice)
+            Some(DetectedModel::Onnx)
         );
-        assert_eq!(pending_kind(&pending("yunet")), Some(DetectedModel::Graph));
+        assert_eq!(pending_kind(&pending("yunet")), Some(DetectedModel::Onnx));
         assert_eq!(
             pending_kind(&pending("whisper-tiny")),
             Some(DetectedModel::Other)

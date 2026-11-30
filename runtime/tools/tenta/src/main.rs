@@ -80,9 +80,9 @@ tenta --model <path> gate-device --prompt <tokens> [--predict <n>] [--repeat <n>
 tenta --model <path> gate --prompt <tokens>
                      [--max-output-tokens <n>]
                      [--reference-clean <llama-bench> --reference-tuned <llama-bench>]
-tenta --model <name>=<file.onnx> [--model ...] serve [--backend cpu] [--bind <addr>] [--requests <n>] [--ui-bin <path>] [--ui-bind <addr>] [--no-ui]
-tenta --model <name>=<file.onnx> run --backend cpu --tensors <in.frame> --out <out.frame>
-tenta --model <name>=<file.onnx> run --backend cpu --image <photo.jpg|png> [--out <answer.json>]
+tenta --model <name>=<file.onnx> [--model ...] serve [--backend <b>] [--bind <addr>] [--requests <n>] [--ui-bin <path>] [--ui-bind <addr>] [--no-ui]
+tenta --model <name>=<file.onnx> run [--backend <b>] --tensors <in.frame> --out <out.frame>
+tenta --model <name>=<file.onnx> run [--backend <b>] --image <photo.jpg|png> [--out <answer.json>]
 tenta --model <name>=<voice> run --speech <text> --out <answer.wav> [--seed <n>] [--voice <style>]
 tenta placement [--backend <amd|cpu|apple-gpu>]
 tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name[=n],..>]
@@ -100,11 +100,11 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      `@<budget>,<host-budget>` (or `@,<host-budget>`) also caps what the model
                      puts in host memory, weights, prefix store and cache together, as
                      `--host-budget` does for one model
-  --backend <b>      the backend this command registers; optional, detected when omitted: `cpu`
-                     when every model is an `.onnx` file, else `apple-gpu` on a macOS aarch64
-                     build, else `amd` (the card `--devices` names) on a Linux machine with an
-                     RDNA4 card, else `nvidia` where the NVIDIA driver lists a card, else a
-                     refusal (the backends are default features, each inert off its own
+  --backend <b>      the backend this command registers; optional, detected when omitted:
+                     `apple-gpu` on a macOS aarch64 build, else `amd` (the card `--devices` names)
+                     on a Linux machine with an RDNA4 card, else `nvidia` where the NVIDIA driver
+                     lists a card, else `cpu` when every model is an `.onnx` graph or a voice,
+                     else a refusal (the backends are default features, each inert off its own
                      platform). `placement` with no model
                      keeps `amd` and also takes `cpu` (this machine's memory)
   --cpu-simd-level <l>  the CPU backend's highest instruction set: `scalar`, `avx2`, `avx512`
@@ -164,13 +164,13 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      a temperature in it would be compared against an answer to another question
   --bind <addr>      what `serve` listens on (default 127.0.0.1:8080). Port 0 takes one the host
                      chooses and the chosen one is printed
-  --tensors <file>   `run` on an ONNX graph model (`--backend cpu`): one canonical tensor frame
+  --tensors <file>   `run` on an ONNX graph model: one canonical tensor frame
                      (ADR-0047), answered through the serving entry; needs --out
-  --image <file>     `run` on an ONNX graph model with a detector profile (`--backend cpu`): one
+  --image <file>     `run` on an ONNX graph model with a detector profile: one
                      JPEG or PNG photograph, decoded and detected through the serving entry exactly
                      as `/v1/vision/detect` answers it; the JSON answer goes to stdout or --out
-  --ocr <det>,<rec>  `run --image` on two ONNX graph models, a PP-OCR detector and recognizer
-                     (`--backend cpu`): the photograph is detected, each line cropped and
+  --ocr <det>,<rec>  `run --image` on two ONNX graph models, a PP-OCR detector and
+                     recognizer: the photograph is detected, each line cropped and
                      recognized, as `/v1/vision/ocr` answers it
   --out <file>       where `run --tensors` writes the answer frame, or `run --image` its JSON
   --devices <list>   the AMD card a model runs on, by index in PCI order (`1`: the second card;
@@ -18923,17 +18923,15 @@ fn is_graph_model(path: &std::path::Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("onnx"))
 }
 
-/// **What a declared model is to backend detection.** A voice is asked first: its file is named
-/// `.onnx` as a graph's is, and what tells them apart is the `.onnx.json` beside it. A model still
-/// to be fetched is what its catalogue entry will be.
+/// **What a declared model is to backend detection.** A tensor graph and a voice are both files
+/// named `.onnx` and take one road there. A model still to be fetched is what its catalogue entry
+/// will be.
 fn detected_model(path: &std::path::Path) -> backend::DetectedModel {
     if let Some(pending) = models_cmd::pending_kind(path) {
         return pending;
     }
-    if piper_road::is_piper_voice(path) {
-        backend::DetectedModel::Voice
-    } else if is_graph_model(path) {
-        backend::DetectedModel::Graph
+    if is_graph_model(path) {
+        backend::DetectedModel::Onnx
     } else {
         backend::DetectedModel::Other
     }
@@ -19002,8 +19000,8 @@ fn execute_graphs(
     }
     // **A backend that declares the tensor graph group absent is refused here, before anything
     // is opened** (TF-P02-080 S6 packet §10): read off its declared capabilities, not off a
-    // registration or a device. Each GPU backend flips the group in its own slice once its YuNet
-    // closure passes on its hardware (decision S6-13).
+    // registration or a device (decision S6-13: a GPU backend declares the group once its YuNet
+    // closure passed on its hardware; all of them have).
     if !backend::serves_tensor_graphs(arguments.backend) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -19783,8 +19781,15 @@ fn load_graph_at<'d, 'l>(
         session
             .load_onnx_beside(&source, &bytes, symbols, seats, width, beside)
             .map_err(|failure| {
+                // the marker says which phase stopped; the construction's first cause says why (the
+                // operator and version a schema refusal names, the node an inference refusal stands at)
+                let named = failure
+                    .construction
+                    .as_deref()
+                    .and_then(|construction| construction.cause())
+                    .map_or_else(String::new, |cause| format!(": {cause:?}"));
                 io::Error::other(format!(
-                    "graph model `{}` was not loaded: {:?}",
+                    "graph model `{}` was not loaded: {:?}{named}",
                     declared.name, failure.cause
                 ))
             })?
@@ -20712,11 +20717,12 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 
 #[cfg(test)]
 mod tests {
-    /// **A voice's `.onnx` is a voice, not a graph**: the same file name without its
-    /// `.onnx.json` is a graph, and a file of another kind is neither. Fails if the graph is asked
-    /// before the voice (a cached voice would be sent to the CPU beside a card).
+    /// **A voice's `.onnx` and a graph's are one kind to detection**, with or without the
+    /// `.onnx.json` beside it, and a file of another kind is not that kind. Fails if either is
+    /// read as a model of another kind (a line of them would be refused on a machine with no
+    /// card).
     #[test]
-    fn a_cached_voice_is_told_from_a_graph_by_the_file_beside_it() {
+    fn a_voice_and_a_graph_are_one_kind_to_detection() {
         let directory =
             std::env::temp_dir().join(format!("tenta-detected-model-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("a directory");
@@ -20739,8 +20745,8 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                super::backend::DetectedModel::Voice,
-                super::backend::DetectedModel::Graph,
+                super::backend::DetectedModel::Onnx,
+                super::backend::DetectedModel::Onnx,
                 super::backend::DetectedModel::Other
             ]
         );
@@ -33507,7 +33513,7 @@ fn one_budget_applies(",
         }
     }
 
-    /// **A graph `run` is one frame and one answer file, on the CPU** (TF-P02-080 S4d E6): `run
+    /// **A graph `run` is one frame and one answer file** (TF-P02-080 S4d E6): `run
     /// --tensors <f> --out <f> --backend cpu` parses with no prompt; either flag alone, either flag
     /// on another command, and a prompt or text beside the frame are refused by name. The graph
     /// road is chosen by the `.onnx` name, in any case.
@@ -33590,7 +33596,7 @@ fn one_budget_applies(",
         }
     }
 
-    /// **A detection `run` is one photograph, on the CPU** (TF-P02-080 S4d step 4): `run --image
+    /// **A detection `run` is one photograph** (TF-P02-080 S4d step 4): `run --image
     /// <f> --backend cpu` parses with no prompt and no answer file (the JSON goes to standard
     /// output), and with `--out`; `--image` beside `--tensors`, beside a prompt, or on another
     /// command is refused by name.
