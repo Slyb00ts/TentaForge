@@ -708,7 +708,7 @@ pub(crate) enum UnaryOperation {
     CastCopy,
     /// f32 to the bool byte: `x != 0` (a NaN is true).
     CastToBool,
-    /// The bool byte to f32: `0.0` or `1.0`.
+    /// A byte to f32: the byte's value, so `0.0` or `1.0` for a bool.
     CastFromBool,
     /// The bool byte to the bool byte, normalised to 0 or 1.
     CastBool,
@@ -716,6 +716,11 @@ pub(crate) enum UnaryOperation {
     /// source unread.
     Fill {
         value: u32,
+    },
+    /// A byte to its table's value (ADR-0045 amendment of 2026-11-30, the byte input): `table[byte]`,
+    /// 256 f32 the host computed at the address `table`.
+    ByteTable {
+        table: u64,
     },
 }
 
@@ -736,6 +741,7 @@ impl UnaryOperation {
             Self::CastFromBool => GRAPH_UNARY_CAST_FROM_BOOL,
             Self::CastBool => GRAPH_UNARY_CAST_BOOL,
             Self::Fill { .. } => GRAPH_UNARY_FILL,
+            Self::ByteTable { .. } => GRAPH_UNARY_BYTE_TABLE,
         }
     }
 
@@ -747,6 +753,8 @@ impl UnaryOperation {
         match self {
             Self::HardSigmoid { alpha, beta } => [alpha, beta],
             Self::Fill { value } => [value, 0],
+            // the table's address, low word then high
+            Self::ByteTable { table } => [table as u32, (table >> 32) as u32],
             Self::Clip { lo, hi } => [
                 match lo {
                     Some(bits) => bits,
@@ -774,7 +782,7 @@ impl UnaryOperation {
     pub const fn widths(self) -> (u64, u64) {
         match self {
             Self::CastToBool => (4, 1),
-            Self::CastFromBool => (1, 4),
+            Self::CastFromBool | Self::ByteTable { .. } => (1, 4),
             Self::CastBool => (1, 1),
             _ => (4, 4),
         }
@@ -802,6 +810,8 @@ pub(crate) const GRAPH_UNARY_CAST_FROM_BOOL: u32 = 9;
 pub(crate) const GRAPH_UNARY_CAST_BOOL: u32 = 10;
 /// The unary selector word for the float fill (profile version 7); bound to the generator.
 pub(crate) const GRAPH_UNARY_FILL: u32 = 11;
+/// The unary selector word for a byte's value in a table (the byte input); bound to the generator.
+pub(crate) const GRAPH_UNARY_BYTE_TABLE: u32 = 12;
 
 /// `GraphKernel::Unary` over `count` contiguous f32 elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

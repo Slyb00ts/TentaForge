@@ -2722,6 +2722,24 @@ fn unary_bytes_on_card(
     Ok(out)
 }
 
+/// The unary program's byte table: every byte of `x` to `table[byte]`.
+fn byte_table_on_card(card: &mut Card, x: &[u8], table: &[f32]) -> io::Result<Vec<u8>> {
+    let src = card.upload(x)?;
+    let table = card.upload(&bytes_of(table))?;
+    let dst = card.output(x.len() * 4)?;
+    let operation = UnaryOperation::ByteTable { table: table.va };
+    let arguments = UnaryArguments::new(dst.va, src.va, x.len() as u64, operation)
+        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    card.run(
+        GraphKernel::Unary,
+        arguments.workgroups(),
+        &arguments.kernarg(),
+    )?;
+    let out = card.read(dst)?;
+    card.release();
+    Ok(out)
+}
+
 fn equal_on_card(
     card: &mut Card,
     a: &[f32],
@@ -3030,6 +3048,23 @@ fn version_six_programs_are_bit_equal_to_the_cpu_oracle() {
         let got = unary_bytes_on_card(&mut card, &raw, count, UnaryOperation::CastBool)
             .expect("Cast bool");
         bytes_equal("cast_bool_to_bool", GraphKernel::Unary, &got, &want);
+        // a byte's value in a table of 256 f32 the host computed (the byte input): every byte, a
+        // count past one wave and one workgroup, the table's bits as they are (a NaN's payload too)
+        let image: Vec<u8> = (0..count)
+            .map(|k| (k as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3] ^ (k as u8))
+            .collect();
+        let mut table: Vec<f32> = (0..=u8::MAX)
+            .map(|byte| ((f32::from(byte) / 255.0) - 0.485) / 0.229)
+            .collect();
+        table[7] = f32::from_bits(0x7fc1_2345);
+        table[200] = -0.0;
+        let want: Vec<u8> = image
+            .iter()
+            .flat_map(|byte| table[usize::from(*byte)].to_le_bytes())
+            .collect();
+        assert!((0..=u8::MAX).all(|byte| image.contains(&byte)));
+        let got = byte_table_on_card(&mut card, &image, &table).expect("a byte table");
+        bit_for_bit("byte_table", GraphKernel::Unary, &floats(&got), &want, true);
     }
     // ---- PRelu and Equal (the Add program's flags) ----
     for (shape, a_dims, b_dims) in [

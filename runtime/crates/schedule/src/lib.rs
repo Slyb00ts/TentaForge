@@ -27,6 +27,7 @@
 /// at a position that is not a multiple of this changes about half of the rows and the whole state).
 pub const DELTA_GROUP_TOKENS: usize = 16;
 
+pub mod byte_input;
 pub mod dense;
 pub mod fold;
 pub mod geometry;

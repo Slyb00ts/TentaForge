@@ -800,15 +800,21 @@ pub const MAX_GRAPH_SEATS: u32 = tenta_device::plugin::graph::GRAPH_MAX_REQUESTS
 /// **The widest load the admission allows of `(seats, max_requests)`** (G1): both are cut to
 /// `GRAPH_WORK_CAP / work_per_request`, at least one. A graph the shared admission does not
 /// plan (an operation outside its table) is left as asked and the backend admits or refuses it as
-/// before. A caller that asks for one seat and one request is never touched.
-fn admitted_width(head: &OnnxGraphHead, seats: u32, max_requests: u32) -> (u32, u32) {
+/// before. A caller that asks for one seat and one request is never touched. The table is the
+/// backend's ([`tenta_schedule::graph::backend_realizations`]).
+fn admitted_width(
+    head: &OnnxGraphHead,
+    seats: u32,
+    max_requests: u32,
+    backend_id: &str,
+) -> (u32, u32) {
     if seats <= 1 && max_requests <= 1 {
         return (seats, max_requests);
     }
     let Ok(program) = tenta_schedule::graph::admit(
         head_profile_version(head),
         head,
-        &tenta_schedule::graph::GPU_F32_REALIZATIONS,
+        &tenta_schedule::graph::backend_realizations(backend_id),
         1,
     ) else {
         return (seats, max_requests);
@@ -1472,7 +1478,8 @@ impl<'t> GraphSession<'t> {
         // **The seats and the call width are upper bounds** (G1): a call over `n` requests must keep
         // the plan's work, `n` times a request's, within `GRAPH_WORK_CAP` (rule P2, contract 5.3), so the
         // load asks for the most that the admission result allows of what the caller wanted.
-        let (seats, max_requests) = admitted_width(&head, seats, max_requests);
+        let (seats, max_requests) =
+            admitted_width(&head, seats, max_requests, self.backend.as_str());
         // The plugin steps write the head and the weights from the construction's own bytes (S4d
         // construction review): the weights are borrowed from the document or materialized once
         // by B3, never copied again here.
@@ -1752,10 +1759,14 @@ impl<'t> GraphSession<'t> {
             let program = tenta_schedule::graph::admit(
                 version,
                 head,
-                &tenta_schedule::graph::GPU_F32_REALIZATIONS,
+                &tenta_schedule::graph::backend_realizations(self.backend.as_str()),
                 max_requests,
             )
             .map_err(|refusal| Box::new((GraphSessionRefusal::Admission(refusal), None)))?;
+            // A backend whose table takes a port of bytes runs it folded (ADR-0045 amendment of 2026-11-30,
+            // the byte input): a port the planner does not fold is refused here, as that backend refuses it.
+            tenta_schedule::byte_input::fold_byte_ports(&program)
+                .map_err(|refusal| Box::new((GraphSessionRefusal::Admission(refusal), None)))?;
             // The GPUs run the fused dispatch list (packet §3); the kernarg page counts it. The
             // geometry blocks the backend builds on the host for its gather dispatches before they
             // reach the device (decision (4) of S6-AMD-2) are this side's too, held with the load.
@@ -3206,16 +3217,16 @@ mod tests {
             .unwrap_or(u32::MAX)
             .max(1);
         assert_eq!(
-            super::admitted_width(&head, 1, 1),
+            super::admitted_width(&head, 1, 1, "any"),
             (1, 1),
             "one is never touched"
         );
         assert_eq!(
-            super::admitted_width(&head, 4, 4),
+            super::admitted_width(&head, 4, 4, "any"),
             (4.min(most), 4.min(most))
         );
         assert_eq!(
-            super::admitted_width(&head, u32::MAX, 2),
+            super::admitted_width(&head, u32::MAX, 2, "any"),
             (most, 2.min(most)),
             "the seats and the width are cut separately"
         );

@@ -318,18 +318,24 @@ fn serve_speech(arguments: &Arguments, model: &mut ExecutorSpeechModel) -> io::R
 /// seats (ADR-0060 amendment of 2026-11-30). Against 4, alternated, with the pieces in flight: large-v3-turbo on a
 /// two-minute file 171.0 -> 197.4 audio seconds a second at one client and 195.9 -> 244.5 at eight, small 189.0 -> 231.4
 /// and 230.7 -> 295.0, an 11 s clip at eight clients 153.7 -> 171.9 and 280.9 -> 337.3, the median request shorter in
-/// every cell (`evidence/TF-P02-104/gb10-whisper-independent-windows-20261130.md`, section 3). sm_86 and sm_89 keep 4
-/// until those cards measure their own cells. Every other backend keeps 4 until its own ladder.
+/// every cell (`evidence/TF-P02-104/gb10-whisper-independent-windows-20261130.md`, section 3).
+/// **NVIDIA sm_86 (the 3090, compute capability 8.6): 8**, on its own cells against 4, alternated, with the pieces in
+/// flight: large-v3-turbo on the two-minute file 206.5 -> 235.8 audio seconds a second at one client and 244.8 -> 287.2
+/// at eight, small 234.7 -> 295.7 and 308.1 -> 396.6, an 11 s clip at eight clients 167.4 -> 172.1 and 363.3 -> 427.5.
+/// On the long file one client's request is 13 to 21 % shorter and the 95th percentile at eight clients 14 to 23 %
+/// shorter; the median request at eight clients is 10 to 29 % longer in every cell, the price of serving all eight at
+/// once, beside 152 and 266 MiB more on the card (`evidence/TF-P02-104/sm86-whisper-eight-seats-20261130.md`). sm_89
+/// keeps 4 until that card measures its own cells. Every other backend keeps 4 until its own ladder.
 /// `card` is the NVIDIA card's compute capability, where the backend is NVIDIA's and the driver names one.
 fn seats_in_flight(backend: &str, card: Option<(u32, u32)>) -> u64 {
     match (backend, card) {
-        ("nvidia", Some((12, _))) => 8,
+        ("nvidia", Some((12, _) | (8, 6))) => 8,
         _ => 4,
     }
 }
 
 /// **Requests in flight in the speech decoder: at most [`seats_in_flight`] (4, half of the eight rows a
-/// decoder pass takes, or the GB10's 8)**, fewer where the cross regions would not fit the backend's addressing. A fixed rule, never a
+/// decoder pass takes, or the 8 of the GB10 and of sm_86)**, fewer where the cross regions would not fit the backend's addressing. A fixed rule, never a
 /// numerics switch and never a kernel or tile choice: a request's rows are computed by kernels that read neither the
 /// seat count nor which seats share a pass (every backend's batched-step test holds each seat's row to its solo
 /// row), so the transcripts are the same at every count. Why 4: with 8 seats in flight one batched pass finishes all
@@ -414,24 +420,28 @@ mod tests {
         );
     }
 
-    /// **Four requests are in flight where the memory admits them, eight on the GB10**: the cap is a row a backend,
-    /// and NVIDIA's is keyed by the card's target (compute capability 12.x is sm_121a); a 3090 (8.6), a 4090 (8.9) and
-    /// an NVIDIA backend whose driver names no card keep four.
+    /// **Four requests are in flight where the memory admits them, eight on the GB10 and on sm_86**: the cap is a row
+    /// a backend, and NVIDIA's is keyed by the card's target (compute capability 12.x is sm_121a, 8.6 is sm_86, the
+    /// 3090); a 4090 (8.9), an sm_80 card (8.0) and an NVIDIA backend whose driver names no card keep four.
     ///
-    /// **Mutation.** Give every NVIDIA card eight: the 3090's row answers 8. Key the row by the capability alone: AMD
-    /// with a capability of 12 answers 8.
+    /// **Mutation.** Give every NVIDIA card eight: the 4090's row answers 8. Key sm_86's row by the major alone: the
+    /// 4090 and the 8.0 card answer 8. Key a row by the capability alone: AMD with a capability of 12 or of 8.6 answers
+    /// 8.
     #[test]
-    fn four_requests_are_in_flight_where_the_memory_admits_them_and_eight_on_the_gb10() {
+    fn four_requests_are_in_flight_where_the_memory_admits_them_and_eight_on_the_gb10_and_sm_86() {
         assert_eq!(seats_in_flight("amd", None), 4);
         assert_eq!(seats_in_flight("apple-gpu", None), 4);
-        assert_eq!(seats_in_flight("nvidia", Some((8, 6))), 4);
+        assert_eq!(seats_in_flight("nvidia", Some((8, 6))), 8);
         assert_eq!(seats_in_flight("nvidia", Some((8, 9))), 4);
+        assert_eq!(seats_in_flight("nvidia", Some((8, 0))), 4);
+        assert_eq!(seats_in_flight("amd", Some((8, 6))), 4);
         assert_eq!(seats_in_flight("nvidia", None), 4);
         assert_eq!(seats_in_flight("nvidia", Some((12, 1))), 8);
         assert_eq!(seats_in_flight("amd", Some((12, 1))), 4);
         assert_eq!(whisper_seats("apple-gpu", None, 400_000_000), 4);
         assert_eq!(whisper_seats("amd", None, 100_000_000), 4);
-        assert_eq!(whisper_seats("nvidia", Some((8, 6)), 1_000_000_000), 4);
+        assert_eq!(whisper_seats("nvidia", Some((8, 6)), 1_000_000_000), 8);
+        assert_eq!(whisper_seats("nvidia", Some((8, 9)), 1_000_000_000), 4);
         assert_eq!(whisper_seats("nvidia", Some((12, 1)), 1_000_000_000), 8);
     }
 

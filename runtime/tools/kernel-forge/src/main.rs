@@ -3451,6 +3451,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GRAPH_UNARY_CAST_BOOL",
         },
         HostConstant {
+            generated: u64::from(kernels::graph_unary::BYTE_TABLE),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_UNARY_BYTE_TABLE",
+        },
+        HostConstant {
             generated: u64::from(kernels::graph_gather::ADD_PRELU),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_ADD_PRELU",

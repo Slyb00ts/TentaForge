@@ -29,26 +29,32 @@ pub const CLIP: u32 = 6;
 pub const CAST_COPY: u32 = 7;
 /// The selector word: Cast-19 f32 to the bool byte (profile version 6): `x != 0`, a NaN is true.
 pub const CAST_TO_BOOL: u32 = 8;
-/// The selector word: Cast-19 the bool byte to f32 (profile version 6): `0.0` or `1.0`.
+/// The selector word: Cast-19 a byte to f32 (profile version 6): the byte's value, so `0.0` or `1.0` for a bool
+/// (ADR-0045 amendment of 2026-11-30, the byte input, decision 5).
 pub const CAST_FROM_BOOL: u32 = 9;
 /// The selector word: Cast-19 the bool byte to the bool byte (profile version 6): `x != 0` as 0 or 1.
 pub const CAST_BOOL: u32 = 10;
 /// The selector word: the float ConstantOfShape-9 (profile version 7), every element `alpha` (f32 bits), the source unread.
 pub const FILL: u32 = 11;
+/// The selector word: a byte to its table's value (ADR-0045 amendment of 2026-11-30, the byte input): `table[byte]`, a table
+/// of 256 f32 the host computed, its address in the `alpha` (low) and `beta` (high) words.
+pub const BYTE_TABLE: u32 = 12;
 
 /// Kernarg block (32 bytes): `dst` (8), `src` (8), `count` (4), `operation` (4: [`RELU`],
 /// [`SIGMOID`], [`HARDSIGMOID`], [`SQRT`], [`SQUARE`], [`RECIPROCAL`], [`CLIP`], one of the four
-/// casts or [`FILL`]), `alpha` and `beta` (f32 bits, read by HardSigmoid and Clip only). The casts that read or
-/// write the bool byte address one byte an element.
+/// casts, [`FILL`] or [`BYTE_TABLE`]), `alpha` and `beta` (f32 bits, read by HardSigmoid and Clip; the table's address for
+/// [`BYTE_TABLE`]). The casts that read or write the bool byte and the table's source address one byte an element.
 pub fn write() -> String {
     let mut out = Source::new(
         "graph_unary_gfx1201_v1.s",
-        "Project-owned gfx1201 tensor-graph unary pass: Relu-6 as a NaN-keeping select, Sigmoid-6 as the S6 packet's exact hi/lo exp2 sequence with one Newton step, HardSigmoid-6 as a rounded product, a rounded sum and two selects, Sqrt-6 correctly rounded, Pow-7 (exponent 2) as one rounded product, Reciprocal-13 correctly rounded, Clip-13 as two selects, Cast-19 between f32 and the bool byte and the float ConstantOfShape-9 fill, one element a thread, single-precision denormals kept.",
+        "Project-owned gfx1201 tensor-graph unary pass: Relu-6 as a NaN-keeping select, Sigmoid-6 as the S6 packet's exact hi/lo exp2 sequence with one Newton step, HardSigmoid-6 as a rounded product, a rounded sum and two selects, Sqrt-6 correctly rounded, Pow-7 (exponent 2) as one rounded product, Reciprocal-13 correctly rounded, Clip-13 as two selects, Cast-19 between f32 and the bool byte, the float ConstantOfShape-9 fill and a byte's value in a table of 256 f32, one element a thread, single-precision denormals kept.",
     );
     out.comment(
-        "s[4:5] dst, s[6:7] src, s8 count, s9 operation (0 Relu, 1 Sigmoid, 2 HardSigmoid, 3 Sqrt, 4 x*x, 5 1/x, 6 Clip, 7-10 Cast, 11 fill)",
+        "s[4:5] dst, s[6:7] src, s8 count, s9 operation (0 Relu, 1 Sigmoid, 2 HardSigmoid, 3 Sqrt, 4 x*x, 5 1/x, 6 Clip, 7-10 Cast, 11 fill, 12 byte table)",
     );
-    out.comment("s10 alpha, s11 beta (HardSigmoid; Clip's lower and upper bound)");
+    out.comment(
+        "s10 alpha, s11 beta (HardSigmoid; Clip's lower and upper bound; s[10:11] the byte table)",
+    );
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
     out.line("s_waitcnt lgkmcnt(0)");
@@ -60,6 +66,8 @@ pub fn write() -> String {
     out.line("s_cbranch_scc1 .Lfrom_bool");
     out.line(&format!("s_cmp_eq_u32 s9, {CAST_BOOL}"));
     out.line("s_cbranch_scc1 .Lbool");
+    out.line(&format!("s_cmp_eq_u32 s9, {BYTE_TABLE}"));
+    out.line("s_cbranch_scc1 .Lbyte_table");
     out.line(&format!("s_cmp_eq_u32 s9, {FILL}"));
     out.line("s_cbranch_scc1 .Lfill");
     out.line("v_lshlrev_b32 v2, 2, v1");
@@ -127,11 +135,20 @@ pub fn write() -> String {
     out.line("global_store_byte v1, v3, s[4:5]");
     out.line("s_branch .Ldone");
     out.label(".Lfrom_bool");
-    out.comment("Cast bool to f32: a nonzero byte is 1.0, zero is +0.0");
+    out.comment("Cast a byte to f32: the byte's value, exact (a bool's 0 or 1 is +0.0 or 1.0)");
     out.line("global_load_ubyte v3, v1, s[6:7]");
     out.line("s_waitcnt vmcnt(0)");
-    out.line("v_cmp_ne_u32 vcc_lo, 0, v3");
-    out.line("v_cndmask_b32_e64 v3, 0, 1.0, vcc_lo");
+    out.line("v_cvt_f32_u32 v3, v3");
+    out.line("v_lshlrev_b32 v2, 2, v1");
+    out.line("global_store_dword v2, v3, s[4:5]");
+    out.line("s_branch .Ldone");
+    out.label(".Lbyte_table");
+    out.comment("a byte to its table's value: table[byte], the bits the host computed");
+    out.line("global_load_ubyte v3, v1, s[6:7]");
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("v_lshlrev_b32 v3, 2, v3");
+    out.line("global_load_dword v3, v3, s[10:11]");
+    out.line("s_waitcnt vmcnt(0)");
     out.line("v_lshlrev_b32 v2, 2, v1");
     out.line("global_store_dword v2, v3, s[4:5]");
     out.line("s_branch .Ldone");

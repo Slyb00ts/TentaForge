@@ -3401,6 +3401,22 @@ pub const GPU_F32_REALIZATIONS: RealizationTable = RealizationTable {
     profile: 7,
 };
 
+/// **The table a GPU backend admits by** (ADR-0045 amendment of 2026-11-30, the byte input, decision 6): the shared table, and
+/// a row a backend for what its kernels add. AMD takes an input port of bytes (the byte, code 100): it has the kernel that
+/// reads a byte's value from the planner's table ([`crate::byte_input`]). The host admits a head by the same table before a
+/// load begins, so a head a backend would refuse is refused before the device is asked.
+#[must_use]
+pub fn backend_realizations(backend_id: &str) -> RealizationTable {
+    if backend_id == AMD_QUEUE_BACKEND_ID {
+        RealizationTable {
+            port_dtypes: &[66, 98, 100],
+            ..GPU_F32_REALIZATIONS
+        }
+    } else {
+        GPU_F32_REALIZATIONS
+    }
+}
+
 impl GraphOp {
     /// The entry's ONNX operation name.
     #[must_use]

@@ -303,6 +303,138 @@ fn a_two_tier_load_of_an_integer_head_is_refused_before_the_begin() {
     });
 }
 
+/// **A port of bytes the planner does not fold is refused on a two-tier load before the begin** (ADR-0045 amendment of
+/// 2026-11-30, the byte input): AMD's table takes a port of bytes, and the host folds the admitted program as the backend
+/// does, so a port two nodes read is refused by the port with no `begin_graph_load`; the shared GPU table (`apple-gpu`)
+/// refuses the same head at the admission. A port that folds passes both and reaches the begin.
+///
+/// **Mutation.** Take the fold out of the host's admission: the head reaches the begin.
+#[test]
+fn a_two_tier_load_of_a_port_of_bytes_that_does_not_fold_is_refused_before_the_begin() {
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn ld(number: u64, payload: &[u8]) -> Vec<u8> {
+        [
+            varint(number << 3 | 2),
+            varint(payload.len() as u64),
+            payload.to_vec(),
+        ]
+        .concat()
+    }
+    fn vi(number: u64, value: u64) -> Vec<u8> {
+        [varint(number << 3), varint(value)].concat()
+    }
+    let value_info = |name: &str, element: u64| {
+        let shape: Vec<u8> = [1_u64, 3, 4, 4]
+            .iter()
+            .flat_map(|d| ld(1, &vi(1, *d)))
+            .collect();
+        let tensor = [vi(1, element), ld(2, &shape)].concat();
+        [ld(1, name.as_bytes()), ld(2, &ld(1, &tensor))].concat()
+    };
+    let node = |op: &str, inputs: &[&str], output: &str, to_float: bool| {
+        let mut body: Vec<u8> = inputs
+            .iter()
+            .flat_map(|name| ld(1, name.as_bytes()))
+            .collect();
+        body.extend(ld(2, output.as_bytes()));
+        body.extend(ld(3, output.as_bytes()));
+        body.extend(ld(4, op.as_bytes()));
+        if to_float {
+            body.extend(ld(5, &[ld(1, b"to"), vi(3, 1), vi(20, 2)].concat()));
+        }
+        body
+    };
+    let model = |nodes: &[Vec<u8>]| {
+        let mut graph: Vec<u8> = nodes.iter().flat_map(|n| ld(1, n)).collect();
+        graph.extend(ld(2, b"g"));
+        graph.extend(ld(11, &value_info("image", 2)));
+        graph.extend(ld(12, &value_info("y", 1)));
+        [
+            vi(1, 8),
+            ld(8, &[ld(1, b""), vi(2, 19)].concat()),
+            ld(7, &graph),
+        ]
+        .concat()
+    };
+    // the port read by two casts: no table holds it
+    let twice = model(&[
+        node("Cast", &["image"], "a", true),
+        node("Cast", &["image"], "b", true),
+        node("Add", &["a", "b"], "y", false),
+    ]);
+    // the port read by one cast, whose result two nodes read: a table of the byte's value
+    let once = model(&[
+        node("Cast", &["image"], "a", true),
+        node("Add", &["a", "a"], "y", false),
+    ]);
+    let port = tenta_schedule::graph::GraphRefusal::PortDtype { port: 0 };
+    both_modes(|hosted, mode| {
+        let loan = hosted.source();
+        let source = loan.current().expect("the original operation");
+        for backend in ["amd-gfx1201", "apple-gpu"] {
+            let charges = Arc::new(GraphCharges::of_limits(GraphAccountLimits {
+                host: AMPLE,
+                device: Some(AMPLE),
+            }));
+            let mut session = open_session(hosted, backend, Arc::clone(&charges));
+            let refused = session
+                .load_onnx(&source, &twice, Vec::new(), 1, 1)
+                .expect_err("refused");
+            assert!(
+                matches!(&refused.cause, GraphSessionRefusal::Admission(refusal) if *refusal == port),
+                "{mode} {backend}: {:?}",
+                refused.cause
+            );
+            assert!(
+                !refused.steps.contains(&GraphStep::Begin),
+                "{mode} {backend}"
+            );
+            drop(refused);
+            // the port that folds: AMD's table and the fold pass it to the begin, the shared table refuses it
+            match session.load_onnx(&source, &once, Vec::new(), 1, 1) {
+                Ok(graph) => {
+                    assert_eq!(backend, "amd-gfx1201", "{mode}");
+                    session
+                        .release(&source, graph)
+                        .map_err(|(_, refusal)| refusal)
+                        .expect("released");
+                }
+                Err(refused) => {
+                    let begun = refused.steps.contains(&GraphStep::Begin);
+                    assert_eq!(
+                        begun,
+                        backend == "amd-gfx1201",
+                        "{mode} {backend}: {:?}",
+                        refused.cause
+                    );
+                }
+            }
+            drop(session);
+            assert_eq!(
+                (
+                    charges.charged(),
+                    charges.transient(),
+                    charges.device_charged()
+                ),
+                (0, 0, 0),
+                "{mode} {backend}"
+            );
+        }
+        assert!(loan.settle().is_ok(), "{mode}: the original loan settles");
+    });
+}
+
 /// **The pinned reservation is refused by the host tier, before the begin** (packet §8 rule 3): a
 /// two-tier account whose host limit is one byte below YuNet's host part refuses the reservation
 /// by the host tier, naming the 5,476,800-byte demand (pinned staging and geometry) and the

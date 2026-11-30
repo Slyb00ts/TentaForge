@@ -2193,3 +2193,169 @@ fn yoloxs_copies_merge_over_a_batch_of_two() {
     assert_eq!(plan.dispatches(), separate.dispatches() - 13);
     assert_eq!(plan.unordered_hazards(&program), Vec::new());
 }
+
+// ---- an input port of bytes (the ADR-0045 amendment of 2026-11-30, the byte input) ---------------
+
+/// A model fed an image: `[batch, 3, 40, 40]` through a 3x3 convolution, summed with a second, float port. With `bytes`
+/// the image is a port of bytes behind which `Cast`, `Div`, `Sub` and `Div` stand; without, it is the float port `x`.
+fn image_graph(batch: u64, bytes: bool) -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{
+        floats, int_attribute, model, node, value_info, value_info_of,
+    };
+    let values =
+        |count: usize| -> Vec<f32> { (0..count).map(|k| (k % 7) as f32 / 5.0 - 0.6).collect() };
+    let mut nodes = Vec::new();
+    let mut weights = vec![
+        floats("w", &[4, 3, 3, 3], &values(108)),
+        floats("b", &[4], &values(4)),
+    ];
+    let image = if bytes {
+        nodes.extend([
+            node("Cast", &["image"], &["values"], &[int_attribute("to", 1)]),
+            node("Div", &["values", "divisor"], &["scaled"], &[]),
+            node("Sub", &["scaled", "mean"], &["centred"], &[]),
+            node("Div", &["centred", "std"], &["x"], &[]),
+        ]);
+        weights.extend([
+            floats("divisor", &[1, 1, 1, 1], &[255.0]),
+            floats("mean", &[1, 3, 1, 1], &[0.485, 0.456, 0.406]),
+            floats("std", &[1, 3, 1, 1], &[0.229, 0.224, 0.225]),
+        ]);
+        value_info_of("image", &[batch, 3, 40, 40], 2)
+    } else {
+        value_info("x", &[batch, 3, 40, 40])
+    };
+    nodes.extend([
+        node("Conv", &["x", "w", "b"], &["h"], &conv2d(3, 1, 1, 1)),
+        node("Add", &["h", "shift"], &["y"], &[]),
+    ]);
+    model(
+        &nodes,
+        &weights,
+        &[image, value_info("shift", &[1, 4, 1, 1])],
+        &value_info("y", &[batch, 4, 40, 40]),
+    )
+}
+
+/// An ONNX file's program as AMD's table admits it, and its weights' offsets.
+fn amd_program(file: &[u8]) -> (GraphProgram, Vec<u64>) {
+    use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
+    use tenta_schedule::graph::{AMD_QUEUE_BACKEND_ID, backend_realizations};
+    let mut construction =
+        prepare_onnx_graph(file, Vec::new(), &OnnxGraphAllowance::DEFAULT).expect("a graph");
+    build_onnx_graph(&mut construction).expect("built");
+    let artifact = construction.result().expect("an artifact");
+    let profile = artifact.profile().clone();
+    let (head, _) = decode_onnx_graph_head(artifact.head(), &profile, &OnnxGraphParseLimits::FIXED)
+        .expect("a head");
+    let table = backend_realizations(AMD_QUEUE_BACKEND_ID);
+    let program = admit(profile.version, &head, &table, 1).expect("admitted");
+    (program, weight_offsets(&head))
+}
+
+/// **A port of bytes plans as its table and a lookup a channel, inside what the host charged** (ADR-0045 amendment of
+/// 2026-11-30, the byte input). The plan of the byte graph runs the float graph's dispatches and no other (the four nodes
+/// behind the port are no dispatch); the request's staging is the admitted program's, a byte an element, the float port
+/// behind the bytes; the pinned staging and the geometry are the host's figures of the admitted program; a seat's device
+/// buffer is the float graph's and one page more, the table (256 `f32` a channel) and the lookups' argument blocks, which
+/// lie past the copies' tails. A batch whose lookups pass the cap is refused, and the shared GPU table refuses the port.
+///
+/// **Mutation.** Plan the staging by the folded program, lay a request out by it, lay the table over the copies' tails,
+/// count a lookup a port, take any batch, or plan a table as an output: an assertion fails.
+#[test]
+fn a_port_of_bytes_plans_its_table_and_lookups_inside_the_hosts_figures() {
+    let (float_program, float_offsets) = amd_program(&image_graph(1, false));
+    let float = graph::card_plan(&float_program, float_offsets, 2, true).expect("the float plan");
+    let (admitted, offsets) = amd_program(&image_graph(1, true));
+    assert_eq!(admitted.dtypes[0], 100, "the admitted port is a byte");
+    let (folded, plan) =
+        graph::card_plan_of(&admitted, offsets.clone(), 2, true).expect("the byte plan");
+    assert_eq!(
+        folded.dtypes[0], 66,
+        "the folded port holds the table's values"
+    );
+    assert_eq!(folded.nodes.len(), admitted.nodes.len() - 4);
+    assert_eq!(plan.kernels(), float.kernels());
+    assert_eq!(plan.operations(), float.operations());
+    assert_eq!(plan.arena(), float.arena());
+    // the request: 4,800 bytes of image, then the float port on its own alignment
+    let wire = StagingLayout::of(&admitted).expect("the wire layout");
+    assert_eq!(plan.wire_inputs(), [(100, 0), (66, wire.inputs[1])]);
+    assert!(wire.inputs[1] >= 4_800 && wire.inputs[1] < 4 * 4_800);
+    assert_eq!(
+        Some(plan.staging_bytes()),
+        program_host_staging_bytes(&admitted, 2, true)
+    );
+    assert_eq!(
+        Some(plan.geometry_bytes()),
+        tenta_schedule::graph::program_geometry_bytes(&admitted, true)
+    );
+    // the card: the float graph's seat, and a page of the table and the three lookups' blocks
+    let [(port, lookups, table_at, blocks_at)] = plan.byte_lookups()[..] else {
+        panic!("one port of bytes");
+    };
+    assert_eq!((port, lookups), (0, 3));
+    assert_eq!(blocks_at, table_at + 3 * 1_024);
+    assert_eq!(table_at % 4_096, 0);
+    assert_eq!(plan.seat_device_bytes(), float.seat_device_bytes() + 4_096);
+    assert_eq!(table_at + 4_096, plan.seat_device_bytes());
+    // a batch of six images is eighteen lookups: past the cap
+    let (wide, wide_offsets) = amd_program(&image_graph(6, true));
+    assert!(matches!(
+        graph::card_plan_of(&wide, wide_offsets, 1, true),
+        Err(CardGraphError::Unsupported(
+            "a port of bytes past its lookups"
+        ))
+    ));
+    let (five, five_offsets) = amd_program(&image_graph(5, true));
+    let (_, five) = graph::card_plan_of(&five, five_offsets, 1, true).expect("fifteen lookups");
+    assert_eq!(five.byte_lookups()[0].1, 15);
+    // a table that is the model's answer has no place an output is read from
+    let cast_alone = {
+        use super::graph_card_tests::onnx_writer::{
+            int_attribute, model, node, value_info, value_info_of,
+        };
+        model(
+            &[node("Cast", &["image"], &["y"], &[int_attribute("to", 1)])],
+            &[],
+            &[value_info_of("image", &[1, 3, 40, 40], 2)],
+            &value_info("y", &[1, 3, 40, 40]),
+        )
+    };
+    let (alone, alone_offsets) = amd_program(&cast_alone);
+    assert!(matches!(
+        graph::card_plan_of(&alone, alone_offsets, 1, true),
+        Err(CardGraphError::Unsupported(
+            "an output port that is a port of bytes' table"
+        ))
+    ));
+    // a float program is its own fold
+    let (same, plain) = graph::card_plan_of(
+        &float_program,
+        amd_program(&image_graph(1, false)).1,
+        2,
+        true,
+    )
+    .expect("no port of bytes");
+    assert_eq!(same, float_program);
+    assert_eq!(plain.byte_lookups(), []);
+    assert_eq!(plain.seat_device_bytes(), float.seat_device_bytes());
+    // every other GPU backend's table refuses the port until its kernel lands
+    let refused = {
+        use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
+        let file = image_graph(1, true);
+        let mut construction =
+            prepare_onnx_graph(&file, Vec::new(), &OnnxGraphAllowance::DEFAULT).expect("a graph");
+        build_onnx_graph(&mut construction).expect("built");
+        let artifact = construction.result().expect("an artifact");
+        let profile = artifact.profile().clone();
+        let (head, _) =
+            decode_onnx_graph_head(artifact.head(), &profile, &OnnxGraphParseLimits::FIXED)
+                .expect("a head");
+        admit(profile.version, &head, &GPU_F32_REALIZATIONS, 1)
+    };
+    assert_eq!(
+        refused,
+        Err(tenta_schedule::graph::GraphRefusal::PortDtype { port: 0 })
+    );
+}

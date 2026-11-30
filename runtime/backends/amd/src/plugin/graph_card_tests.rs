@@ -4537,3 +4537,197 @@ fn the_picks_run_through_the_executor_and_follow_the_rule() {
         });
     }
 }
+
+// ---- an input port of bytes (the ADR-0045 amendment of 2026-11-30, the byte input) ---------------
+
+/// **A graph fed an image's bytes answers the bits it answers fed the host's normalised tensor**, on the card in both hosting
+/// modes: one model twice, with a float port and with a port of bytes behind which `Cast`, `Div`, `Sub` and `Div` stand (a
+/// divisor, a mean and a standard deviation a channel), then a 3x3 convolution, a Relu and the sum with a second, float
+/// port (it lies past the bytes in the request, at an odd offset since the image is 5,883 bytes and the staging is
+/// packed, and past the table's values on the card). The float graph is fed
+/// `((b / 255) - mean[c]) / std[c]` computed by the host in `f32`; the byte graph is fed `b`. The planner folds the four nodes
+/// into a table the host computes and the card looks every byte up, so the outputs are equal bit for bit: three images, a
+/// plane that is no multiple of a wave or a workgroup, both seats, and a call of two requests at once. The byte graph runs
+/// no `Cast`, `Div` or `Sub` dispatch.
+///
+/// **Mutation.** Read the table of channel 0 for every channel, write a lookup's plane at the first plane's place, stage the
+/// bytes at the float layout's offset, or build the table with the mean and the standard deviation swapped: an output differs.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_port_of_bytes_answers_the_float_ports_bits_on_the_card() {
+    use onnx_writer::{
+        floats as initializer, int_attribute, ints_attribute, model, node, value_info,
+        value_info_of,
+    };
+    const DTYPE_BYTE: u32 = 100;
+    let (height, width, out_channels) = (37_u64, 53_u64, 8_u64);
+    let plane = (height * width) as usize;
+    let (mean, std) = ([0.485_f32, 0.456, 0.406], [0.229_f32, 0.224, 0.225]);
+    let weight = uniform(1, (out_channels * 3 * 9) as usize, 0.4);
+    let bias = uniform(2, out_channels as usize, 0.2);
+    let body = [
+        node(
+            "Conv",
+            &["x", "w", "b"],
+            &["h"],
+            &[
+                ints_attribute("kernel_shape", &[3, 3]),
+                ints_attribute("pads", &[1, 1, 1, 1]),
+            ],
+        ),
+        node("Relu", &["h"], &["r"], &[]),
+        node("Add", &["r", "shift"], &["y"], &[]),
+    ];
+    let weights = [
+        initializer("w", &[out_channels, 3, 3, 3], &weight),
+        initializer("b", &[out_channels], &bias),
+    ];
+    let output = value_info("y", &[1, out_channels, height, width]);
+    let float_model = model(
+        &body,
+        &weights,
+        &[
+            value_info("x", &[1, 3, height, width]),
+            value_info("shift", &[1, out_channels, 1, 1]),
+        ],
+        &output,
+    );
+    let mut nodes = vec![
+        node("Cast", &["image"], &["values"], &[int_attribute("to", 1)]),
+        node("Div", &["values", "divisor"], &["scaled"], &[]),
+        node("Sub", &["scaled", "mean"], &["centred"], &[]),
+        node("Div", &["centred", "std"], &["x"], &[]),
+    ];
+    nodes.extend(body.iter().cloned());
+    let mut constants = weights.to_vec();
+    constants.extend([
+        initializer("divisor", &[1, 1, 1, 1], &[255.0]),
+        initializer("mean", &[1, 3, 1, 1], &mean),
+        initializer("std", &[1, 3, 1, 1], &std),
+    ]);
+    let byte_model = model(
+        &nodes,
+        &constants,
+        &[
+            value_info_of("image", &[1, 3, height, width], 2),
+            value_info("shift", &[1, out_channels, 1, 1]),
+        ],
+        &output,
+    );
+    let shift = HostTensor {
+        dtype: DTYPE_F32,
+        dims: vec![1, out_channels, 1, 1],
+        bytes: bytes_of(&uniform(3, out_channels as usize, 0.5)),
+    };
+    let images: Vec<Vec<u8>> = (0..3_u64)
+        .map(|seed| {
+            splitmix(40 + seed, 3 * plane)
+                .into_iter()
+                .map(|z| (z >> 56) as u8)
+                .collect()
+        })
+        .collect();
+    let normalised = |image: &[u8]| -> Vec<u8> {
+        image
+            .iter()
+            .enumerate()
+            .flat_map(|(at, byte)| {
+                let channel = at / plane;
+                (((f32::from(*byte) / 255.0) - mean[channel]) / std[channel]).to_le_bytes()
+            })
+            .collect()
+    };
+    both_modes(|hosted, mode| {
+        let loan = hosted.source();
+        let source = loan.current().expect("the operation");
+        let charges = Arc::new(GraphCharges::of_limits(GraphAccountLimits {
+            host: UNREACHED_LIMIT,
+            device: Some(UNREACHED_LIMIT),
+        }));
+        let mut session = hosted.session(Arc::clone(&charges));
+        let float_graph = session
+            .load_onnx(&source, &float_model, Vec::new(), 2, 2)
+            .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause));
+        let byte_graph = session
+            .load_onnx(&source, &byte_model, Vec::new(), 2, 2)
+            .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause));
+        assert_eq!(byte_graph.inputs()[0].dtype, DTYPE_BYTE, "{mode}");
+        let dims = vec![1, 3, height, width];
+        let float_of = |image: &[u8]| HostTensor {
+            dtype: DTYPE_F32,
+            dims: dims.clone(),
+            bytes: normalised(image),
+        };
+        let byte_of = |image: &[u8]| HostTensor {
+            dtype: DTYPE_BYTE,
+            dims: dims.clone(),
+            bytes: image.to_vec(),
+        };
+        let mut answers = Vec::new();
+        for image in &images {
+            let want = run_host(
+                &mut session,
+                &source,
+                &float_graph,
+                0,
+                &[float_of(image), shift.clone()],
+            )
+            .expect("the float graph");
+            assert!(
+                floats(&want[0].bytes).iter().any(|value| *value > 0.0),
+                "{mode}: the answer is not all zeros"
+            );
+            for seat in 0..2 {
+                let got = run_host(
+                    &mut session,
+                    &source,
+                    &byte_graph,
+                    seat,
+                    &[byte_of(image), shift.clone()],
+                )
+                .expect("the byte graph");
+                assert_eq!(got, want, "{mode} seat {seat}: bit for bit");
+            }
+            answers.push(want);
+        }
+        assert_ne!(
+            answers[0], answers[1],
+            "{mode}: the images answer differently"
+        );
+        // two requests of one call, at once on the load's two seats
+        let pair = [byte_of(&images[2]), byte_of(&images[0])];
+        let (first, second) = (
+            [pair[0].view(0), shift.view(1)],
+            [pair[1].view(0), shift.view(1)],
+        );
+        let both = session
+            .run_many_on(
+                &source,
+                &byte_graph,
+                0,
+                &[(&first[..], None), (&second[..], None)],
+            )
+            .expect("a call of two");
+        assert_eq!(
+            both[0].outputs, answers[2],
+            "{mode}: the call's first request"
+        );
+        assert_eq!(
+            both[1].outputs, answers[0],
+            "{mode}: the call's second request"
+        );
+        drop(both);
+        for graph in [float_graph, byte_graph] {
+            session
+                .release(&source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+        }
+        assert_eq!(
+            (charges.charged(), charges.device_charged()),
+            (0, 0),
+            "{mode}"
+        );
+        assert!(loan.settle().is_ok(), "{mode}");
+    });
+}

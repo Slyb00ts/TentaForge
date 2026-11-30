@@ -119,12 +119,13 @@ use tenta_execution_artifact::{
     ExecutionManifest, LeafLedger, LeafRefusal, OnnxGraphParseLimits, ProfileDescriptor,
     decode_onnx_graph_head, onnx_graph_body_hash, onnx_graph_dtype_width, onnx_graph_identity,
 };
+use tenta_schedule::byte_input::{BYTE_VALUES, BytePort, byte_table, fold_byte_ports};
 use tenta_schedule::graph::{
-    ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep, GPU_F32_REALIZATIONS,
+    AMD_QUEUE_BACKEND_ID, ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep,
     GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep,
     PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation, admit,
-    dispatch_access, dispatch_order, fuse, fuse_views, group_steps, place_copies,
-    program_geometry_bytes, program_host_staging_bytes, slice_run, step_dispatches,
+    backend_realizations, dispatch_access, dispatch_order, fuse, fuse_views, group_steps,
+    place_copies, program_geometry_bytes, program_host_staging_bytes, slice_run, step_dispatches,
     step_geometry_bytes,
 };
 
@@ -555,7 +556,36 @@ pub(crate) struct CardPlan {
     patches_at: u64,
     patches_bytes: u64,
     seat_device_bytes: u64,
+    /// Per input port, the dtype a request carries it in and its offset in a seat's input staging: the admitted
+    /// program's, where a port of bytes is a byte (the program this plan runs reads it as `f32`, [`fold_byte_ports`]).
+    wire_inputs: Vec<(u32, u64)>,
+    /// **The folded ports of bytes** (ADR-0045 amendment of 2026-11-30, the byte input): each one's table and its
+    /// lookups' kernel-argument blocks lie in a seat's device buffer at `byte_tails_at`, after the copies' tails.
+    byte_ports: Vec<CardBytePort>,
 }
+
+impl CardPlan {
+    /// The most packets that bring one seat's inputs onto the card: a copy a port, a port of bytes its lookups.
+    fn input_packets(&self) -> usize {
+        self.byte_ports.iter().fold(
+            self.wire_inputs.len().saturating_sub(self.byte_ports.len()),
+            |packets, byte| packets.saturating_add(byte.lookups as usize),
+        )
+    }
+}
+
+/// One folded port of bytes in a seat's device buffer: its table of `channels * 256` f32 at `table_at`, then a
+/// kernel-argument block a lookup at `blocks_at`, `lookups` of them at the max bounds (one a batch element and channel).
+#[derive(Clone, Debug)]
+struct CardBytePort {
+    fold: BytePort,
+    table_at: u64,
+    blocks_at: u64,
+    lookups: u64,
+}
+
+/// The lookups one port of bytes may take: a batch element and a channel each.
+const BYTE_LOOKUP_CAP: u64 = 16;
 
 /// Bytes each input port's copy takes at the end of a seat's device buffer: its kernel-argument
 /// block, then its geometry block (one 32-byte axis record, in a 256-byte slot).
@@ -621,6 +651,22 @@ impl CardPlan {
     #[must_use]
     pub(crate) const fn geometry_bytes(&self) -> u64 {
         self.geometry_bytes
+    }
+
+    /// Per input port, the dtype a request carries and its offset in a seat's input staging.
+    #[must_use]
+    pub(crate) fn wire_inputs(&self) -> &[(u32, u64)] {
+        &self.wire_inputs
+    }
+
+    /// Per folded port of bytes: the port, its lookups at the max bounds, and its table's and its blocks' places
+    /// in a seat's device buffer.
+    #[must_use]
+    pub(crate) fn byte_lookups(&self) -> Vec<(u32, u64, u64, u64)> {
+        self.byte_ports
+            .iter()
+            .map(|byte| (byte.fold.port, byte.lookups, byte.table_at, byte.blocks_at))
+            .collect()
     }
 
     /// Each dispatch's operation, by name (`Conv`, `StridedView`, `ConcatInto`, ...), in order.
@@ -2770,8 +2816,56 @@ fn order_card_steps(
 /// # Errors
 /// The plan's own refusal; `UNSUPPORTED` for a dispatch past the programs' limits or a batch past
 /// [`MAX_GRAPH_DISPATCHES`].
+#[cfg(test)]
 pub(crate) fn card_plan(
     program: &GraphProgram,
+    weight_offsets: Vec<u64>,
+    seats: u32,
+    fused_variant: bool,
+) -> Result<CardPlan, CardGraphError> {
+    plan_folded(program, program, &[], weight_offsets, seats, fused_variant)
+}
+
+/// **The plan of an admitted program whose ports of bytes are folded** (ADR-0045 amendment of 2026-11-30, the byte
+/// input): the planner's fold ([`fold_byte_ports`]), then [`card_plan`]'s plan of the folded program, in which a port
+/// of bytes is an `f32` port its lookups fill. Answers the folded program, which is the one every dispatch is built from.
+///
+/// # Errors
+/// What [`card_plan`] refuses; a port of bytes that does not fold, by the planner's refusal.
+pub(crate) fn card_plan_of(
+    admitted: &GraphProgram,
+    weight_offsets: Vec<u64>,
+    seats: u32,
+    fused_variant: bool,
+) -> Result<(GraphProgram, CardPlan), CardGraphError> {
+    let fold = fold_byte_ports(admitted).map_err(CardGraphError::Admission)?;
+    // a table's values live in the seat's copy of the inputs, which no output is read from
+    if fold
+        .ports
+        .iter()
+        .any(|byte| fold.program.outputs.contains(&byte.port))
+    {
+        return Err(CardGraphError::Unsupported(
+            "an output port that is a port of bytes' table",
+        ));
+    }
+    let plan = plan_folded(
+        &fold.program,
+        admitted,
+        &fold.ports,
+        weight_offsets,
+        seats,
+        fused_variant,
+    )?;
+    Ok((fold.program, plan))
+}
+
+/// [`card_plan`] over `program`, the fold of `admitted` with the ports `byte_ports`: the staging a request is written to
+/// and the figures the host charged are the admitted program's, everything a dispatch reads and writes the folded one's.
+fn plan_folded(
+    program: &GraphProgram,
+    admitted: &GraphProgram,
+    byte_ports: &[BytePort],
     weight_offsets: Vec<u64>,
     seats: u32,
     fused_variant: bool,
@@ -2799,7 +2893,33 @@ pub(crate) fn card_plan(
             "a graph past the dispatches one batch carries",
         ));
     }
+    // the host charged the admitted program's figures and knows no fold: the folded list lies within them
+    if !byte_ports.is_empty() {
+        let blocks = |of: &GraphProgram| {
+            fuse(of, fused_variant)
+                .ok()?
+                .steps
+                .iter()
+                .try_fold(0_usize, |total, step| {
+                    total.checked_add(step_dispatches(of, step)?)
+                })
+        };
+        let within = blocks(program)
+            .zip(blocks(admitted))
+            .is_some_and(|(folded, charged)| folded <= charged)
+            && program_geometry_bytes(program, fused_variant)
+                .zip(program_geometry_bytes(admitted, fused_variant))
+                .is_some_and(|(folded, charged)| folded <= charged);
+        if !within {
+            return Err(CardGraphError::Unsupported(
+                "a folded port of bytes past the host's figures",
+            ));
+        }
+    }
     let layout = StagingLayout::of(program).ok_or(CardGraphError::Unsupported("staging size"))?;
+    // what a request is written to: the admitted program's input staging (a port of bytes a byte an element)
+    let wire_layout =
+        StagingLayout::of(admitted).ok_or(CardGraphError::Unsupported("staging size"))?;
     let access = dispatch_access(program, &layout, &fused)
         .ok_or(CardGraphError::Invalid("a dispatch has no location"))?;
     let barriers: std::collections::BTreeSet<usize> = dispatch_order(&access)
@@ -3193,14 +3313,15 @@ pub(crate) fn card_plan(
     if fused_variant {
         steps = group_card_steps(program, &mut fused, steps);
     }
-    let input_half = page(layout.input_bytes).ok_or(CardGraphError::Unsupported("staging"))?;
+    let input_half = page(wire_layout.input_bytes).ok_or(CardGraphError::Unsupported("staging"))?;
     let seat_staging = page(layout.output_bytes)
         .and_then(|output| output.checked_add(input_half))
         .ok_or(CardGraphError::Unsupported("staging"))?;
     let kernarg_offset = seat_staging
         .checked_mul(u64::from(seats))
         .ok_or(CardGraphError::Unsupported("staging"))?;
-    let staging_bytes = program_host_staging_bytes(program, seats, fused_variant)
+    // the host's figure is the admitted program's (it knows no fold)
+    let staging_bytes = program_host_staging_bytes(admitted, seats, fused_variant)
         .ok_or(CardGraphError::Unsupported("staging"))?;
     // One seat's argument block of the figure; the lowered Convs take the blocks it still holds.
     let kernarg_seat_bytes = staging_bytes.saturating_sub(kernarg_offset)
@@ -3228,7 +3349,7 @@ pub(crate) fn card_plan(
     order_card_steps(program, &fused, &layout, &mut steps, patches_bytes);
     // The host charges the figures of `fuse(program, fused_variant)`; the views-elided list runs only where its own are no
     // larger, so the load holds the charged buffers and uses at most them.
-    let geometry_bytes = program_geometry_bytes(program, fused_variant)
+    let geometry_bytes = program_geometry_bytes(admitted, fused_variant)
         .ok_or(CardGraphError::Unsupported("geometry size"))?;
     if geometry_at > geometry_bytes {
         return Err(CardGraphError::Invalid(
@@ -3252,14 +3373,52 @@ pub(crate) fn card_plan(
     }
     let arena = fused.arena.arena_bytes_per_seat;
     let input_copy_at = page(arena).ok_or(CardGraphError::Unsupported("arena"))?;
-    let copy_tail_at = input_copy_at
-        .checked_add(input_half)
+    // the seat's device copy of the inputs is the folded program's: a port of bytes holds its table's `f32` there
+    let copy_tail_at = page(layout.input_bytes)
+        .and_then(|inputs| inputs.checked_add(input_copy_at))
         .ok_or(CardGraphError::Unsupported("arena"))?;
-    let patches_at = (program.input_count as u64)
+    let byte_tails_at = (program.input_count as u64)
         .checked_mul(COPY_TAIL_BYTES)
         .and_then(page)
         .and_then(|tail| tail.checked_add(copy_tail_at))
         .ok_or(CardGraphError::Unsupported("arena"))?;
+    let mut byte_tails = 0_u64;
+    let mut card_byte_ports = Vec::with_capacity(byte_ports.len());
+    for fold in byte_ports {
+        let unsupported = CardGraphError::Unsupported("a port of bytes past its lookups");
+        let dims = program.max_dims(fold.port).ok_or(unsupported.clone())?;
+        let lookups = dims
+            .first()
+            .and_then(|batch| batch.checked_mul(fold.channels))
+            .filter(|lookups| (1..=BYTE_LOOKUP_CAP).contains(lookups))
+            .ok_or(unsupported.clone())?;
+        let table = fold
+            .channels
+            .checked_mul(BYTE_TABLE_BYTES)
+            .ok_or(unsupported.clone())?;
+        let table_at = byte_tails_at
+            .checked_add(byte_tails)
+            .ok_or(unsupported.clone())?;
+        let blocks_at = table_at.checked_add(table).ok_or(unsupported.clone())?;
+        byte_tails = lookups
+            .checked_mul(KERNARG_BLOCK)
+            .and_then(|blocks| blocks.checked_add(table))
+            .and_then(|bytes| bytes.checked_add(byte_tails))
+            .ok_or(unsupported)?;
+        card_byte_ports.push(CardBytePort {
+            fold: fold.clone(),
+            table_at,
+            blocks_at,
+            lookups,
+        });
+    }
+    let patches_at = page(byte_tails)
+        .and_then(|tails| tails.checked_add(byte_tails_at))
+        .ok_or(CardGraphError::Unsupported("arena"))?;
+    let wire_inputs = (0..admitted.input_count as usize)
+        .map(|port| Some((*admitted.dtypes.get(port)?, *wire_layout.inputs.get(port)?)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(CardGraphError::Invalid("an input port has no place"))?;
     let seat_device_bytes = page(patches_bytes)
         .and_then(|patches| patches.checked_add(patches_at))
         .ok_or(CardGraphError::Unsupported("arena"))?;
@@ -3280,6 +3439,8 @@ pub(crate) fn card_plan(
         patches_at,
         patches_bytes,
         seat_device_bytes,
+        wire_inputs,
+        byte_ports: card_byte_ports,
     };
     // Every dispatch built once at the max bounds, on no buffer: a program's limits refuse here.
     let addresses = Addresses::nowhere(&plan);
@@ -3287,7 +3448,14 @@ pub(crate) fn card_plan(
         build_step(&plan, program, &program.symbol_bounds, step, &addresses, 0)?;
     }
     for port in 0..program.input_count {
-        build_input_copy(&plan, program, &program.symbol_bounds, port, &addresses, 0)?;
+        match plan.byte_ports.iter().find(|byte| byte.fold.port == port) {
+            Some(byte) => {
+                build_byte_lookups(&plan, program, &program.symbol_bounds, byte, &addresses, 0)?;
+            }
+            None => {
+                build_input_copy(&plan, program, &program.symbol_bounds, port, &addresses, 0)?;
+            }
+        }
     }
     Ok(plan)
 }
@@ -4305,8 +4473,11 @@ pub(crate) struct CardRun {
     workgroups: Vec<u32>,
     /// Per seat, the binding its argument block holds.
     prepared: Vec<Option<Symbols>>,
-    /// Per seat and input port, the copy's workgroups and kernel-argument address in the seat's buffer.
-    copies: Vec<Vec<(u32, u64)>>,
+    /// Per seat, the dispatches that bring its inputs onto the card, in port order: a strided copy a port, or a port
+    /// of bytes' lookups; each one's program, workgroups and kernel-argument address in the seat's buffer.
+    copies: Vec<Vec<(GraphKernel, u32, u64)>>,
+    /// Per folded port of bytes, its table's bytes ([`byte_table`]), computed from the weights when the load is sealed.
+    byte_tables: Vec<Vec<u8>>,
 }
 
 /// One graph load, from `begin_graph_load` to the release of both its handles.
@@ -4858,8 +5029,13 @@ pub(crate) fn begin(
     }
     // 6. Admission with the host's own table (PM decision (5)), 7. the plan of what this backend
     // runs: the fused program and its own arena (erratum E6-1).
-    let program = admit(version, &head, &GPU_F32_REALIZATIONS, load.max_requests)
-        .map_err(CardGraphError::Admission)?;
+    let admitted = admit(
+        version,
+        &head,
+        &backend_realizations(AMD_QUEUE_BACKEND_ID),
+        load.max_requests,
+    )
+    .map_err(CardGraphError::Admission)?;
     let manifest = ExecutionManifest::decode(&head.manifest)
         .map_err(|_| CardGraphError::Invalid("manifest"))?;
     let ledger =
@@ -4870,7 +5046,8 @@ pub(crate) fn begin(
         .find(|span| span.ordinal == 0)
         .map(|span| span.hash.clone());
     let offsets = weight_offsets(&head, &manifest)?;
-    let plan = card_plan(&program, offsets, load.seats, fused_variant())?;
+    // a port of bytes folds into its table; the folded program is the one this load runs
+    let (program, plan) = card_plan_of(&admitted, offsets, load.seats, fused_variant())?;
     // 8. Memory, charged before it is taken. A load the cap can never hold is refused before the
     // card is opened: its demand with the executor of an empty context-save area (the card reports
     // the real size) is a lower bound.
@@ -5340,6 +5517,7 @@ fn open_run(context: &NativeContext, plan: &CardPlan, seats: u32) -> std::io::Re
         workgroups: Vec::new(),
         prepared: vec![None; seats as usize],
         copies: vec![Vec::new(); seats as usize],
+        byte_tables: Vec::new(),
     })
 }
 
@@ -5381,8 +5559,9 @@ pub(crate) fn seal(
     let card = backend
         .graph_context()
         .map_err(|refusal| CardGraphError::backend(&refusal))?;
-    let run = open_run(&card, &plan, seats)
+    let mut run = open_run(&card, &plan, seats)
         .map_err(|_| CardGraphError::Busy("the card could not give the load its run state"))?;
+    run.byte_tables = byte_tables_of(backend.graphs(), raw, &plan)?;
     // The card's executor, made lazily by the first seal: the queue and code every load shares.
     if backend.graphs().queues.needs_executor(queue) {
         let executor = open_executor(&card)
@@ -5403,6 +5582,47 @@ pub(crate) fn seal(
     graphs.staging_allocated = graphs.staging_allocated.saturating_add(plan.staging_bytes);
     graphs.models.insert(model, raw);
     Ok(ModelHandle::new(model, generation))
+}
+
+/// **The tables of a load's folded ports of bytes** (ADR-0045 amendment of 2026-11-30, the byte input): the planner's
+/// [`byte_table`] over the chain's constants, read back from the load's weights span, which is whole at the seal (its own
+/// leaves written, or a sealed load's it shares). The host computes them, so a table's bits are the host's on every card.
+fn byte_tables_of(
+    graphs: &CardGraphs,
+    raw: u64,
+    plan: &CardPlan,
+) -> Result<Vec<Vec<u8>>, CardGraphError> {
+    if plan.byte_ports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let record = graphs
+        .loads
+        .get(&raw)
+        .ok_or(CardGraphError::Invalid("load handle"))?;
+    let program = &record.program;
+    let span = record.span.and_then(|span| graphs.spans.get(&span));
+    let constant = |value: u32| -> Option<Vec<f32>> {
+        let weight = usize::try_from(value.checked_sub(program.input_count)?).ok()?;
+        let offset = usize::try_from(*plan.weight_offsets.get(weight)?).ok()?;
+        let bytes = count(&program.max_dims(value)?).checked_mul(4)?;
+        let mut raw = vec![0_u8; usize::try_from(bytes).ok()?];
+        span?.buffer.read(offset, &mut raw).ok()?;
+        Some(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect(),
+        )
+    };
+    plan.byte_ports
+        .iter()
+        .map(|byte| {
+            let table = byte_table(&byte.fold, constant)
+                .ok_or(CardGraphError::Invalid("a port of bytes' constants"))?;
+            Ok(table.iter().flat_map(|value| value.to_le_bytes()).collect())
+        })
+        .collect()
 }
 
 /// `abort_model_load` for a graph load: the weights span released and the reservation refunded.
@@ -5856,14 +6076,14 @@ pub(crate) fn run(
     let program = Arc::clone(&claim.program);
     let mut symbols_of = Vec::with_capacity(requests.len());
     for request in requests.iter() {
-        symbols_of.push(check_request(&program, request)?);
+        symbols_of.push(check_request(&claim.plan, &program, request)?);
     }
     let seats = claim.run.as_ref().map_or(0, |run| run.arenas.len());
     let packets = claim
         .plan
         .steps
         .len()
-        .saturating_add(program.input_count as usize);
+        .saturating_add(claim.plan.input_packets());
     if let [first, rest @ ..] = symbols_of.as_slice()
         && !rest.is_empty()
         && requests.len() <= seats
@@ -5889,6 +6109,7 @@ pub(crate) fn run(
 }
 
 fn check_request(
+    plan: &CardPlan,
     program: &GraphProgram,
     request: &CardRequestIo<'_>,
 ) -> Result<Symbols, CardGraphError> {
@@ -5900,7 +6121,8 @@ fn check_request(
     }
     let mut shapes: Vec<&[u64]> = Vec::with_capacity(request.inputs.len());
     for (port, (tensor, bytes)) in request.inputs.iter().enumerate() {
-        let dtype = *program.dtypes.get(port).ok_or(invalid.clone())?;
+        // the dtype a request carries: a folded port of bytes is a byte on the wire
+        let (dtype, _) = *plan.wire_inputs.get(port).ok_or(invalid.clone())?;
         let rank = program.dims.get(port).map_or(0, Vec::len);
         if tensor.port as usize != port
             || tensor.dtype != dtype
@@ -6029,6 +6251,33 @@ fn prepare(
         .map_err(|error| device(&error))?;
     let mut copies = Vec::with_capacity(program.input_count as usize);
     for port in 0..program.input_count {
+        if let Some((index, byte)) = plan
+            .byte_ports
+            .iter()
+            .enumerate()
+            .find(|(_, byte)| byte.fold.port == port)
+        {
+            let table = run
+                .byte_tables
+                .get(index)
+                .ok_or(CardGraphError::Invalid("a port of bytes has no table"))?;
+            let seat = run
+                .arenas
+                .get_mut(slot as usize)
+                .ok_or(CardGraphError::Invalid("slot past the seats"))?;
+            let place = |at: u64| {
+                usize::try_from(at).map_err(|_| CardGraphError::Invalid("a port of bytes"))
+            };
+            seat.write(place(byte.table_at)?, table)
+                .map_err(|error| device(&error))?;
+            for (args, block) in build_byte_lookups(plan, program, symbols, byte, &addresses, slot)?
+            {
+                seat.write(place(block)?, &args.kernarg())
+                    .map_err(|error| device(&error))?;
+                copies.push((GraphKernel::Unary, args.workgroups(), arena + block));
+            }
+            continue;
+        }
         let (args, geometry, tail) =
             build_input_copy(plan, program, symbols, port, &addresses, slot)?;
         let seat = run
@@ -6045,7 +6294,7 @@ fn prepare(
             geometry_at += piece.len();
             Ok(())
         })?;
-        copies.push((args.workgroups(), arena + tail));
+        copies.push((GraphKernel::CopyStrided, args.workgroups(), arena + tail));
     }
     *run.copies
         .get_mut(slot as usize)
@@ -6150,12 +6399,12 @@ fn batch_packets(
         .into_iter()
         .map(|place| match place {
             BatchPlace::Copy { seat, port } => {
-                let (workgroups, address) = *run
+                let (kernel, workgroups, address) = *run
                     .copies
                     .get(slot_of(seat)? as usize)
                     .and_then(|copies| copies.get(port))
                     .ok_or(CardGraphError::Invalid("an input copy"))?;
-                Ok((GraphKernel::CopyStrided, workgroups, address, false))
+                Ok((kernel, workgroups, address, false))
             }
             BatchPlace::Dispatch {
                 seat,
@@ -6320,11 +6569,14 @@ fn build_input_copy(
         .checked_mul(COPY_TAIL_BYTES)
         .and_then(|at| at.checked_add(plan.copy_tail_at))
         .ok_or(invalid.clone())?;
+    // the staging is laid out as the request is carried, the seat's copy as the nodes read it: the two differ past a
+    // port of bytes, whose table's values are four bytes where the request held one
+    let (_, staged) = *plan.wire_inputs.get(port as usize).ok_or(invalid.clone())?;
     let source = addresses
         .seat_staging
         .checked_mul(u64::from(slot))
         .and_then(|at| at.checked_add(addresses.staging))
-        .and_then(|at| at.checked_add(offset))
+        .and_then(|at| at.checked_add(staged))
         .ok_or(invalid.clone())?;
     let destination = addresses
         .arena
@@ -6352,6 +6604,74 @@ fn build_input_copy(
         ));
     }
     Ok((args, geometry, tail))
+}
+
+/// One table's bytes in a seat's device buffer: 256 `f32` a channel.
+const BYTE_TABLE_BYTES: u64 = 4 * BYTE_VALUES as u64;
+
+/// **The lookups that fill a folded port of bytes** (ADR-0045 amendment of 2026-11-30, the byte input), in place of its
+/// input copy: one dispatch of the unary program a batch element and channel, each reading that plane's bytes from the
+/// seat's input staging and writing `table[byte]` where the nodes read the port, in the seat's device copy of the inputs.
+/// The planes are disjoint, so no barrier stands between them. Each lookup with its block's offset in the seat's buffer.
+fn build_byte_lookups(
+    plan: &CardPlan,
+    program: &GraphProgram,
+    symbols: &Symbols,
+    byte: &CardBytePort,
+    addresses: &Addresses,
+    slot: u32,
+) -> Result<Vec<(UnaryArguments, u64)>, CardGraphError> {
+    let invalid = CardGraphError::Invalid("a port of bytes");
+    let port = byte.fold.port;
+    let dims = program.dims_with(port, symbols).ok_or(invalid.clone())?;
+    let (Some(batch), Some(channels)) = (dims.first().copied(), dims.get(1).copied()) else {
+        return Err(invalid);
+    };
+    let lookups = batch.checked_mul(channels).ok_or(invalid.clone())?;
+    if channels != byte.fold.channels || lookups > byte.lookups {
+        return Err(invalid);
+    }
+    let plane = count(dims.get(2..).ok_or(invalid.clone())?);
+    let (_, staged) = *plan.wire_inputs.get(port as usize).ok_or(invalid.clone())?;
+    let source = addresses
+        .seat_staging
+        .checked_mul(u64::from(slot))
+        .and_then(|at| at.checked_add(addresses.staging))
+        .and_then(|at| at.checked_add(staged))
+        .ok_or(invalid.clone())?;
+    let destination = plan
+        .layout
+        .inputs
+        .get(port as usize)
+        .and_then(|offset| offset.checked_add(plan.input_copy_at))
+        .and_then(|at| at.checked_add(addresses.arena))
+        .ok_or(invalid.clone())?;
+    let table = addresses
+        .arena
+        .checked_add(byte.table_at)
+        .ok_or(invalid.clone())?;
+    (0..lookups)
+        .map(|lookup| {
+            let first = lookup.checked_mul(plane).ok_or(invalid.clone())?;
+            let operation = UnaryOperation::ByteTable {
+                table: table + (lookup % channels) * BYTE_TABLE_BYTES,
+            };
+            let args = UnaryArguments::new(
+                destination
+                    .checked_add(first.checked_mul(4).ok_or(invalid.clone())?)
+                    .ok_or(invalid.clone())?,
+                source.checked_add(first).ok_or(invalid.clone())?,
+                plane,
+                operation,
+            )?;
+            if args.workgroups() == 0 || args.workgroups().checked_mul(GRAPH_THREADS).is_none() {
+                return Err(CardGraphError::Unsupported(
+                    "a grid past the dispatch packet's 32-bit size",
+                ));
+            }
+            Ok((args, byte.blocks_at + lookup * KERNARG_BLOCK))
+        })
+        .collect()
 }
 
 /// **Runs `requests` at once, request `i` on seat `slots[i]`, as one batch** (all of one binding):
@@ -6385,10 +6705,9 @@ fn execute_on(
         let seat = seat_of(*slot)?;
         for (port, (_, bytes)) in request.inputs.iter().enumerate() {
             let at = plan
-                .layout
-                .inputs
+                .wire_inputs
                 .get(port)
-                .and_then(|offset| seat.checked_add(*offset))
+                .and_then(|(_, offset)| seat.checked_add(*offset))
                 .and_then(|at| usize::try_from(at).ok())
                 .ok_or(CardGraphError::Invalid("input"))?;
             run.staging
