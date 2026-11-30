@@ -507,14 +507,11 @@ impl GraphEngine {
                             write: Some(range(*write)?),
                         };
                         if made.len() != 1 {
-                            // Several dispatches share the node: unknown order inside, so the
-                            // node is read-everything and covers nothing.
-                            own.reads.push(chain::Range {
-                                space: 0,
-                                offset: 0,
-                                bytes: u64::MAX / 4,
-                            });
-                            own.write = None;
+                            // Several dispatches share the node, each reading some of the node's
+                            // operands and writing a part of its result (which a later one of
+                            // them may read): every one of them is held to read all of both and
+                            // to cover nothing.
+                            own.reads.extend(own.write.take());
                         }
                         access.extend(std::iter::repeat_n(own, made.len()));
                         steps.extend(made);

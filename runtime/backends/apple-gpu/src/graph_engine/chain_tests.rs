@@ -147,15 +147,13 @@ impl Program {
         self
     }
 
-    /// A node of several dispatches: read-everything, covering nothing.
-    fn several_dispatches(&mut self) -> &mut Self {
+    /// A node of several dispatches, as `GraphEngine::run` describes each of them: it reads the
+    /// node's operands and the node's result, and covers nothing.
+    fn several_dispatches(&mut self, mut reads: Vec<Range>, write: Range) -> &mut Self {
+        reads.push(write);
         self.access.push(Access {
             exact: false,
-            reads: vec![Range {
-                space: 0,
-                offset: 0,
-                bytes: u64::MAX / 4,
-            }],
+            reads,
             write: None,
         });
         self.classes.push(None);
@@ -269,13 +267,64 @@ fn an_intermediate_an_output_port_reads_is_written() {
         .port_copy(arena(0));
     assert_eq!(q.shape(), [(0, None), (1, Some(2)), (3, None)]);
 
-    // A node of several dispatches reads the whole arena: no arena intermediate may be dropped.
+    // A node of several dispatches reads its operands and its own result, nothing else: an
+    // intermediate it reads is written, one it does not read is dropped.
     let mut r = Program::default();
     r.elem(binary(ADD, same(x()), same(weight(1)), arena(0)))
         .elem(unary(RELU_CODE, arena(0), arena(1)))
         .elem(binary(MUL, same(arena(1)), scalar(0), out(0)))
-        .several_dispatches();
-    assert_eq!(r.shape(), [(0, None), (1, None), (2, None), (3, None)]);
+        .several_dispatches(vec![arena(1)], arena(2));
+    assert_eq!(r.shape(), [(0, Some(2)), (2, None), (3, None)]);
+    let mut t = Program::default();
+    t.elem(binary(ADD, same(x()), same(weight(1)), arena(0)))
+        .elem(unary(RELU_CODE, arena(0), arena(1)))
+        .elem(binary(MUL, same(arena(1)), scalar(0), out(0)))
+        .several_dispatches(vec![arena(3)], arena(2));
+    assert_eq!(t.shape(), [(0, Some(3)), (3, None)]);
+    // Its result is held to be read too (one of its dispatches may read what another wrote), so
+    // an intermediate under it is written.
+    let mut u = Program::default();
+    u.elem(binary(ADD, same(x()), same(weight(1)), arena(0)))
+        .elem(unary(RELU_CODE, arena(0), arena(1)))
+        .elem(binary(MUL, same(arena(1)), scalar(0), out(0)))
+        .several_dispatches(vec![arena(3)], arena(1));
+    assert_eq!(u.shape(), [(0, Some(2)), (2, None), (3, None)]);
+}
+
+#[test]
+fn an_intermediate_is_dead_once_later_steps_wrote_every_byte_a_reader_touches() {
+    // The arena gives a dead value's bytes to later values piece by piece. a0 (slot 0) is an
+    // intermediate; step 3 writes a value over its first half and step 4 reads that value: the
+    // read touches bytes of slot 0, all of them written again, so a0 is dead and the chain is whole.
+    let half = |slot: u64, second: bool| Range {
+        space: 0,
+        offset: slot * BYTES + if second { BYTES / 2 } else { 0 },
+        bytes: BYTES / 2,
+    };
+    let narrow = |src: Range, dst: Range| Elem {
+        dst,
+        total: N / 2,
+        kind: Kind::Unary {
+            code: RELU_CODE,
+            src: same(src),
+            params: [0, 0],
+        },
+    };
+    let mut p = Program::default();
+    p.elem(binary(ADD, same(x()), same(weight(1)), arena(0)))
+        .elem(unary(RELU_CODE, arena(0), arena(1)))
+        .elem(binary(MUL, same(arena(1)), scalar(0), out(0)))
+        .elem(narrow(half(4, false), half(0, false)))
+        .elem(narrow(half(0, false), half(5, false)));
+    assert_eq!(p.shape()[0], (0, Some(3)));
+    // Control: the later reader touches the half of slot 0 nothing wrote again, so a0 is written.
+    let mut q = Program::default();
+    q.elem(binary(ADD, same(x()), same(weight(1)), arena(0)))
+        .elem(unary(RELU_CODE, arena(0), arena(1)))
+        .elem(binary(MUL, same(arena(1)), scalar(0), out(0)))
+        .elem(narrow(half(4, false), half(0, false)))
+        .elem(narrow(half(0, true), half(5, false)));
+    assert_eq!(q.shape()[0], (0, None));
 }
 
 #[test]

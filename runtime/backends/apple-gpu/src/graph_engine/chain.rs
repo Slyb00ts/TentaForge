@@ -368,11 +368,34 @@ impl Grow {
             return false;
         };
         let after = self.first + length;
+        // A result is dead when no later step reads a byte of it that no step in between wrote
+        // again: what is left of it shrinks by every later write (an arena gives a dead value's
+        // bytes to the next ones piece by piece), and a read counts only on what is left.
         let dead = |range: Range| {
-            access[after..]
-                .iter()
-                .take_while(|later| !later.write.is_some_and(|w| w.covers(range)))
-                .all(|later| !later.reads.iter().any(|r| r.overlaps(range)))
+            let mut left = vec![(range.offset, range.offset + range.bytes)];
+            for later in &access[after..] {
+                let reads_what_is_left = later.reads.iter().any(|read| {
+                    read.space == range.space
+                        && left
+                            .iter()
+                            .any(|(from, to)| read.offset < *to && *from < read.offset + read.bytes)
+                });
+                if reads_what_is_left {
+                    return false;
+                }
+                if let Some(write) = later.write.filter(|w| w.space == range.space) {
+                    let (cut_from, cut_to) = (write.offset, write.offset + write.bytes);
+                    left = left
+                        .into_iter()
+                        .flat_map(|(from, to)| [(from, to.min(cut_from)), (from.max(cut_to), to)])
+                        .filter(|(from, to)| from < to)
+                        .collect();
+                    if left.is_empty() {
+                        return true;
+                    }
+                }
+            }
+            true
         };
         let intermediates_dead = self.regs[..length]
             .iter()
