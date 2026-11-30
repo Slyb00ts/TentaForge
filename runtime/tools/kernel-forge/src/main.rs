@@ -3556,6 +3556,76 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GRAPH_CONV_SILU_SIGMOID_FIRST",
         },
         HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_OPERATIONS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_OPERATIONS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_FIELD_BITS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_FIELD_BITS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_A_CHANNEL),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_A_CHANNEL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_ADD),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_ADD",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_MUL),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_MUL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_ADD_RIGHT),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_ADD_RIGHT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_MUL_RIGHT),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_MUL_RIGHT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_RELU),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_RELU",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_HARDSIGMOID),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_HARDSIGMOID",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_HARDSWISH),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_HARDSWISH",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_HARDSWISH_SWAPPED),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_HARDSWISH_SWAPPED",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_AT),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_AT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_OPERANDS_AT),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_OPERANDS_AT",
+        },
+        HostConstant {
             generated: u64::from(kernels::graph_conv::DIRECT_TILE_CHANNELS),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_DIRECT_TILE_CHANNELS",

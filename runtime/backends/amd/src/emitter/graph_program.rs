@@ -215,6 +215,23 @@ impl GraphKernel {
         Self::ConvDirectTileStridedNarrow,
     ];
 
+    /// Whether the program runs a Conv's tail ([`GRAPH_CONV_TAIL`]): the pointwise wave, the direct
+    /// family and the tiled direct walks.
+    #[must_use]
+    pub const fn runs_a_tail(self) -> bool {
+        matches!(
+            self,
+            Self::ConvPointwise
+                | Self::ConvDepthwise3
+                | Self::ConvDirect
+                | Self::ConvDepthwise
+                | Self::ConvDirectTile
+                | Self::ConvDirectTileNarrow
+                | Self::ConvDirectTileStrided
+                | Self::ConvDirectTileStridedNarrow
+        )
+    }
+
     /// A tiled direct walk's output channels a wave and its stride (`None`: no such program).
     #[must_use]
     pub const fn direct_tile(self) -> Option<(u32, u64)> {
@@ -2220,6 +2237,73 @@ pub(crate) const GRAPH_CONV_SILU: u32 = 16;
 /// With [`GRAPH_CONV_SILU`]: the product is `σ(x) · x` (the Mul's operands in the chain's order);
 /// bound to the generator (`graph_conv::SILU_SIGMOID_FIRST`).
 pub(crate) const GRAPH_CONV_SILU_SIGMOID_FIRST: u32 = 32;
+/// The Conv flag for **the tail**: operations of the chain program run on each output after the bias
+/// and the Relu, their own operands one value a channel or one for all ([`ConvArguments::with_tail`]);
+/// bound to the generator (`graph_conv::TAIL`). Read by the programs of
+/// [`GraphKernel::runs_a_tail`]. Never beside [`GRAPH_CONV_SILU`].
+pub(crate) const GRAPH_CONV_TAIL: u32 = 64;
+/// Operations a Conv's tail holds at most; bound to the generator.
+pub(crate) const GRAPH_CONV_TAIL_OPERATIONS: u32 = 6;
+/// Bits of one operation's field in the tail's word (its code in the low four, then
+/// [`GRAPH_CONV_TAIL_A_CHANNEL`]; a field of zero ends the tail); bound to the generator.
+pub(crate) const GRAPH_CONV_TAIL_FIELD_BITS: u32 = 5;
+/// The field bit of a binary operation whose own operand is one value an output channel; bound to
+/// the generator.
+pub(crate) const GRAPH_CONV_TAIL_A_CHANNEL: u32 = 16;
+/// The tail's operation codes: Add and Mul with the stream first, the same with the stream second,
+/// then the operations on the stream alone; bound to the generator.
+pub(crate) const GRAPH_CONV_TAIL_ADD: u32 = 1;
+pub(crate) const GRAPH_CONV_TAIL_MUL: u32 = 2;
+pub(crate) const GRAPH_CONV_TAIL_ADD_RIGHT: u32 = 3;
+pub(crate) const GRAPH_CONV_TAIL_MUL_RIGHT: u32 = 4;
+pub(crate) const GRAPH_CONV_TAIL_RELU: u32 = 5;
+pub(crate) const GRAPH_CONV_TAIL_HARDSIGMOID: u32 = 6;
+pub(crate) const GRAPH_CONV_TAIL_HARDSWISH: u32 = 7;
+pub(crate) const GRAPH_CONV_TAIL_HARDSWISH_SWAPPED: u32 = 8;
+/// Where the tail's word with the HardSigmoid's `alpha` and `beta`, and the address of its
+/// operands' addresses, lie in the Conv's block; bound to the generator.
+pub(crate) const GRAPH_CONV_TAIL_AT: u32 = 144;
+pub(crate) const GRAPH_CONV_TAIL_OPERANDS_AT: u32 = 160;
+
+/// The one pair of `alpha` and `beta` a block holds: `pair`, unless another is held already.
+fn one_pair(held: Option<[u32; 2]>, pair: [u32; 2]) -> Result<[u32; 2], GraphArgumentError> {
+    if held.is_some_and(|held| held != pair) {
+        return Err(GraphArgumentError::Program(
+            "a tail holds one HardSwish's or HardSigmoid's alpha and beta",
+        ));
+    }
+    Ok(pair)
+}
+
+/// **The bytes a channel of a tail operation's own operand**: 4 where the operand is one value an
+/// output channel of the Conv (`[.., M, 1, 1]` with ones before), 0 where it is one value for all
+/// (every extent one); `None` for any other shape (the lanes would each read their own element,
+/// which the chain program does).
+#[must_use]
+pub(crate) fn conv_tail_operand_bytes(dims: &[u64], outputs: u64) -> Option<u32> {
+    if dims.len() > 4 {
+        return None;
+    }
+    if dims.iter().all(|extent| *extent == 1) {
+        return Some(0);
+    }
+    let channel = dims.len().checked_sub(3)?;
+    dims.iter()
+        .enumerate()
+        .all(|(axis, extent)| *extent == if axis == channel { outputs } else { 1 })
+        .then_some(4)
+}
+
+/// A Conv's tail: the operations' word, one pair of `alpha` and `beta`, where the list of its
+/// operands' addresses lies and the list itself (`operands` of them real).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TailWords {
+    word: u32,
+    hardsigmoid: [u32; 2],
+    list: u64,
+    addresses: [u64; GRAPH_CONV_TAIL_OPERATIONS as usize],
+    operands: usize,
+}
 
 /// Conv-11's admitted parameters (B3: `auto_pad = NOTSET`, dilations 1), `[top, left, bottom,
 /// right]` pads.
@@ -2296,10 +2380,12 @@ pub(crate) struct ConvArguments {
     /// The 28 words from `0x20`, in the program's order (see `graph_conv.rs`): the last two are the
     /// dilations (profile version 6).
     words: [u32; 28],
+    /// The tail ([`Self::with_tail`]; no operation without it).
+    tail: TailWords,
 }
 
 impl ConvArguments {
-    pub const BYTES: usize = 144;
+    pub const BYTES: usize = 168;
 
     /// # Errors
     /// A program that does not admit the shape, ranks other than four, a zero extent (the batch
@@ -2453,6 +2539,7 @@ impl ConvArguments {
                 positive(dh, range)?,
                 positive(dw, range)?,
             ],
+            tail: TailWords::default(),
         })
     }
 
@@ -2466,6 +2553,15 @@ impl ConvArguments {
         for (k, word) in self.words.iter().enumerate() {
             put_u32(&mut block, 0x20 + 4 * k, *word);
         }
+        let at = GRAPH_CONV_TAIL_AT as usize;
+        put_u32(&mut block, at, self.tail.word);
+        put_u32(&mut block, at + 4, self.tail.hardsigmoid[0]);
+        put_u32(&mut block, at + 8, self.tail.hardsigmoid[1]);
+        put_u64(
+            &mut block,
+            GRAPH_CONV_TAIL_OPERANDS_AT as usize,
+            self.tail.list,
+        );
         block
     }
 
@@ -2527,10 +2623,10 @@ impl ConvArguments {
                 | GraphKernel::ConvDirectTileNarrow
                 | GraphKernel::ConvDirectTileStrided
                 | GraphKernel::ConvDirectTileStridedNarrow
-        ) || self.words[25] & GRAPH_CONV_RELU != 0
+        ) || self.words[25] & (GRAPH_CONV_RELU | GRAPH_CONV_TAIL) != 0
         {
             return Err(GraphArgumentError::Program(
-                "the SiLU epilogue is a Conv program's, never beside the Relu",
+                "the SiLU epilogue is a Conv program's, never beside the Relu or a tail",
             ));
         }
         self.words[25] |= GRAPH_CONV_SILU;
@@ -2538,6 +2634,115 @@ impl ConvArguments {
             self.words[25] |= GRAPH_CONV_SILU_SIGMOID_FIRST;
         }
         Ok(self)
+    }
+
+    /// **The tail** ([`GRAPH_CONV_TAIL`]): operation `j` of `ops` is the chain's `(kind, stream_right)`
+    /// on the Conv's value after its bias and Relu (the stream), `operands[j]` its own operand's
+    /// address and dimensions, `None` for an operation on the stream alone. The addresses of the
+    /// operands lie at `list` ([`Self::tail_list`] is what the caller writes there).
+    ///
+    /// # Errors
+    /// A program without the tail, a Conv with the SiLU epilogue, no operation or more than
+    /// [`GRAPH_CONV_TAIL_OPERATIONS`], a kind the tail does not run (it runs Add, Mul, Relu,
+    /// HardSigmoid and HardSwish), a binary operation without an operand or with one that is neither
+    /// one value a channel nor one for all ([`conv_tail_operand_bytes`]), an operation on the stream
+    /// alone with an operand or marked as taking the stream on the right, two pairs of `alpha` and
+    /// `beta`.
+    pub fn with_tail(
+        mut self,
+        program: GraphKernel,
+        list: u64,
+        ops: &[(ChainKind, bool)],
+        operands: &[Option<(u64, &[u64])>],
+    ) -> Result<Self, GraphArgumentError> {
+        if !program.runs_a_tail() || self.words[25] & GRAPH_CONV_SILU != 0 {
+            return Err(GraphArgumentError::Program(
+                "the tail is a Conv program's, never beside the SiLU epilogue",
+            ));
+        }
+        if ops.is_empty()
+            || ops.len() > GRAPH_CONV_TAIL_OPERATIONS as usize
+            || operands.len() != ops.len()
+        {
+            return Err(GraphArgumentError::Program(
+                "a tail is one to six operations, an operand slot each",
+            ));
+        }
+        let mut tail = TailWords {
+            list,
+            ..TailWords::default()
+        };
+        let mut hardsigmoid: Option<[u32; 2]> = None;
+        for (position, ((kind, right), operand)) in ops.iter().zip(operands).enumerate() {
+            let unary = match kind {
+                ChainKind::Add | ChainKind::Mul => None,
+                ChainKind::Unary(UnaryOperation::Relu) => Some(GRAPH_CONV_TAIL_RELU),
+                ChainKind::HardSwish {
+                    alpha,
+                    beta,
+                    hardsigmoid_first,
+                } => {
+                    hardsigmoid = Some(one_pair(hardsigmoid, [*alpha, *beta])?);
+                    Some(if *hardsigmoid_first {
+                        GRAPH_CONV_TAIL_HARDSWISH_SWAPPED
+                    } else {
+                        GRAPH_CONV_TAIL_HARDSWISH
+                    })
+                }
+                ChainKind::Unary(UnaryOperation::HardSigmoid { alpha, beta }) => {
+                    hardsigmoid = Some(one_pair(hardsigmoid, [*alpha, *beta])?);
+                    Some(GRAPH_CONV_TAIL_HARDSIGMOID)
+                }
+                _ => {
+                    return Err(GraphArgumentError::Program(
+                        "a tail runs Add, Mul, Relu, HardSigmoid and HardSwish",
+                    ));
+                }
+            };
+            let field = match (unary, operand, right) {
+                (Some(code), None, false) => code,
+                (None, Some((address, dims)), right) => {
+                    let bytes = conv_tail_operand_bytes(dims, self.out_dims[1]).ok_or(
+                        GraphArgumentError::Shape(
+                            "a tail's operand is one value a channel or one for all",
+                        ),
+                    )?;
+                    tail.addresses[tail.operands] = *address;
+                    tail.operands += 1;
+                    let code = match (kind, right) {
+                        (ChainKind::Add, false) => GRAPH_CONV_TAIL_ADD,
+                        (ChainKind::Add, true) => GRAPH_CONV_TAIL_ADD_RIGHT,
+                        (_, false) => GRAPH_CONV_TAIL_MUL,
+                        (_, true) => GRAPH_CONV_TAIL_MUL_RIGHT,
+                    };
+                    code | if bytes == 0 {
+                        0
+                    } else {
+                        GRAPH_CONV_TAIL_A_CHANNEL
+                    }
+                }
+                _ => {
+                    return Err(GraphArgumentError::Program(
+                        "a tail's binary operation has an operand, one on the stream alone none",
+                    ));
+                }
+            };
+            tail.word |= field << (GRAPH_CONV_TAIL_FIELD_BITS * position as u32);
+        }
+        tail.hardsigmoid = hardsigmoid.unwrap_or([0; 2]);
+        self.tail = tail;
+        self.words[25] |= GRAPH_CONV_TAIL;
+        Ok(self)
+    }
+
+    /// The bytes at a tail's list: the address of each binary operation's own operand, in the
+    /// operations' order (empty without one).
+    #[must_use]
+    pub fn tail_list(&self) -> Vec<u8> {
+        self.tail.addresses[..self.tail.operands]
+            .iter()
+            .flat_map(|address| address.to_le_bytes())
+            .collect()
     }
 
     /// **A MatMul-9 as the tiled product** (TF-P02-082 performance slice): `C = A · B` with `A`

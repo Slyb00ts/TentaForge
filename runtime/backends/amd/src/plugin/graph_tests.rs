@@ -1051,10 +1051,11 @@ fn detector_plan(path: &str, bindings: &[(&str, u64)]) -> Option<graph::CardPlan
         *counts.entry(format!("{kernel:?}")).or_insert(0) += 1;
     }
     println!(
-        "detector-plan {path} dispatches={} barriers={} patches_bytes={} seat_device_bytes={} staging={} counts={counts:?}",
+        "detector-plan {path} dispatches={} barriers={} patches_bytes={} arena={} seat_device_bytes={} staging={} counts={counts:?}",
         plan.dispatches(),
         plan.barriers().len(),
         plan.patches_bytes(),
+        plan.arena(),
         plan.seat_device_bytes(),
         plan.staging_bytes()
     );
@@ -1147,14 +1148,418 @@ fn the_ppocr_detector_plan_walks_its_3x3_convs() {
     assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileNarrow), 3);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileStrided), 1);
     assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 0);
-    // the 24 PP-LCNet blocks' HardSigmoid and Mul ride the chain before them (`chain_of`), eight of the ten
-    // squeeze-excitation gates' HardSigmoids the chain of their producer (a lone Add's too, its records in
-    // the Add's own geometry slot), and four Concat parts are written where their result lies
-    // (`place_steps`): 57 chains, 2 HardSigmoids of their own
-    assert_eq!(count_of(&plan, GraphKernel::Chain), 57);
+    // 48 of the 57 chains a Conv was followed by are its tail (`tail_of`): the 24 PP-LCNet blocks'
+    // bias, scale, HardSwish and scale again, the squeeze-excitation gates' Add and Relu and their
+    // Add and HardSigmoid, the scales behind the head's Convs. Nine chains are left (behind a
+    // ConvTranspose, a BatchNorm or a sum of two tensors), and 2 HardSigmoids of their own
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 9);
     assert_eq!(count_of(&plan, GraphKernel::Unary), 2);
-    assert_eq!(plan.dispatches(), 149);
+    assert_eq!(plan.dispatches(), 97);
+    {
+        let lock = crate::plugin::executor::plugin_lock();
+        let _switch = graph::ChainedTails::for_a_test(&lock);
+        let file = std::fs::read(tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"))
+            .expect("the model was read once already");
+        let (program, offsets) = onnx_program(
+            &file,
+            &[
+                ("DynamicDimension.0", 1),
+                ("DynamicDimension.1", 960),
+                ("DynamicDimension.2", 960),
+            ],
+        );
+        let chained = graph::card_plan(&program, offsets, 1, true).expect("planned");
+        assert_eq!(count_of(&chained, GraphKernel::Chain), 57);
+        assert_eq!(chained.dispatches(), 149);
+        println!(
+            "ppocr-det arena tails={} chained={}",
+            plan.arena(),
+            chained.arena()
+        );
+    }
     assert_eq!(plan.patches_bytes(), 0);
+}
+
+// ---- a Conv's tail (TF-P02-104, the PP-OCR detector) -------------------------------------------
+
+/// **A written graph of every Conv program that runs a tail, each followed by elementwise
+/// operations a chain dispatch ran** (TF-P02-104), three branches summed into `y` `[1, 6, 50, 50]`:
+/// - `xa` `[1, 6, 400, 400]`: a 3x3 Conv of stride two (the wide strided walk, `200²`) then `· s`
+///   (one value) `+ b` (a value a channel); a 3x3 Conv (the wide walk) then `+ b`, a HardSigmoid and
+///   the Mul naming it first; a MaxPool down to `50²`;
+/// - `xb` `[1, 6, 100, 100]`: a 3x3 Conv of stride two (the narrow strided walk) then `b +` (the
+///   stream the second operand) and a HardSigmoid; a 3x3 Conv (the narrow walk) then the PP-OCR
+///   blocks' six operations: `+ b`, `s ·`, `+ a`, a HardSwish, `s2 ·`, `+ a2`;
+/// - `xc` `[1, 6, 50, 50]`: a pointwise Conv `6 → 11` (a ragged last tile of the wave) then `s ·`
+///   (a value a channel, the stream second) and `+ a`; a 3x3 depthwise Conv with a bias then `+ b`
+///   and a Relu; a 5x5 depthwise Conv then a HardSigmoid alone (a tail with no operand); a
+///   pointwise Conv `11 → 6` with a bias and its Relu, then `+ a`, `· m` and `a2 +`.
+///
+/// **Both operands a NaN, in each of the four binary forms**: an operand holds a NaN of its own
+/// payload in one channel where the stream is a NaN of another already (the narrow walk's `s2 ·` in
+/// channel 4 behind `+ b`, its `+ a2` in channel 5 behind `s2 ·`; the last Conv's `· m` in channel 2
+/// behind `+ a`, its `a2 +` in channel 3 behind `· m`), so those four channels of `y` are a NaN
+/// whose payload is the instruction's choice between its two operands; channels 0 and 1 stay
+/// numbers.
+///
+/// Eight tails. Without them seven dispatches more: each tail is a chain, an Add or a HardSigmoid of
+/// its own, but the six operations behind the narrow walk run on into the two sums as one chain,
+/// which the tail (six operations at most) leaves a chain of the two sums.
+pub(super) fn tail_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{
+        float_attribute, floats, ints_attribute, model, node, value_info,
+    };
+    let values = |count: usize, salt: usize, scale: f32| -> Vec<f32> {
+        (0..count)
+            .map(|k| (((k * 13 + salt) % 29) as f32 / 14.0 - 1.0) * scale)
+            .collect()
+    };
+    let hard = || {
+        vec![
+            float_attribute("alpha", 1.0 / 6.0),
+            float_attribute("beta", 0.5),
+        ]
+    };
+    // an operand of six channels, one of them a NaN of the payload given
+    let with_nan = |salt: usize, channel: usize, payload: u32| -> Vec<f32> {
+        let mut operand = values(6, salt, 1.0);
+        operand[channel] = f32::from_bits(0x7fc0_0000 | payload);
+        operand
+    };
+    let pool = vec![
+        ints_attribute("kernel_shape", &[4, 4]),
+        ints_attribute("strides", &[4, 4]),
+    ];
+    let nodes = vec![
+        // xa: the wide walks
+        node("Conv", &["xa", "w0"], &["c0"], &conv2d(3, 1, 2, 1)),
+        node("Mul", &["c0", "s0"], &["c0m"], &[]),
+        node("Add", &["c0m", "b0"], &["c0t"], &[]),
+        node("Conv", &["c0t", "w1"], &["c1"], &conv2d(3, 1, 1, 1)),
+        node("Add", &["c1", "b1"], &["c1a"], &[]),
+        node("HardSigmoid", &["c1a"], &["c1h"], &hard()),
+        node("Mul", &["c1h", "c1a"], &["c1t"], &[]),
+        node("MaxPool", &["c1t"], &["a"], &pool),
+        // xb: the narrow walks
+        node("Conv", &["xb", "w3"], &["c3"], &conv2d(3, 1, 2, 1)),
+        node("Add", &["b3", "c3"], &["c3a"], &[]),
+        node("HardSigmoid", &["c3a"], &["c3t"], &hard()),
+        node("Conv", &["c3t", "w4"], &["c4"], &conv2d(3, 1, 1, 1)),
+        node("Add", &["c4", "b4"], &["c4a"], &[]),
+        node("Mul", &["s4", "c4a"], &["c4b"], &[]),
+        node("Add", &["c4b", "a4"], &["c4c"], &[]),
+        node("HardSigmoid", &["c4c"], &["c4h"], &hard()),
+        node("Mul", &["c4c", "c4h"], &["c4d"], &[]),
+        node("Mul", &["s42", "c4d"], &["c4e"], &[]),
+        node("Add", &["c4e", "a42"], &["b"], &[]),
+        // xc: the wave and the depthwise programs
+        node("Conv", &["xc", "wp"], &["p"], &conv2d(1, 0, 1, 1)),
+        node("Mul", &["sp", "p"], &["pm"], &[]),
+        node("Add", &["pm", "ap"], &["pt"], &[]),
+        node("Conv", &["pt", "wd3", "bd3"], &["d3"], &conv2d(3, 1, 1, 11)),
+        node("Add", &["d3", "b5"], &["d3a"], &[]),
+        node("Relu", &["d3a"], &["d3t"], &[]),
+        node("Conv", &["d3t", "wd5"], &["d5"], &conv2d(5, 2, 1, 11)),
+        node("HardSigmoid", &["d5"], &["d5t"], &hard()),
+        node("Conv", &["d5t", "wq", "bq"], &["q"], &conv2d(1, 0, 1, 1)),
+        node("Relu", &["q"], &["qr"], &[]),
+        node("Add", &["qr", "aq"], &["qa"], &[]),
+        node("Mul", &["qa", "mq"], &["qm"], &[]),
+        node("Add", &["aq2", "qm"], &["c"], &[]),
+        node("Add", &["a", "b"], &["ab"], &[]),
+        node("Add", &["ab", "c"], &["y"], &[]),
+    ];
+    let initializers = vec![
+        floats("w0", &[6, 6, 3, 3], &values(324, 1, 1.0 / 64.0)),
+        floats("s0", &[1], &[0.25]),
+        floats("b0", &[1, 6, 1, 1], &values(6, 2, 1.0)),
+        floats("w1", &[6, 6, 3, 3], &values(324, 3, 0.25)),
+        floats("b1", &[1, 6, 1, 1], &values(6, 4, 1.0)),
+        floats("w3", &[6, 6, 3, 3], &values(324, 5, 1.0 / 256.0)),
+        floats("b3", &[1, 6, 1, 1], &values(6, 6, 1.0)),
+        floats("w4", &[6, 6, 3, 3], &values(324, 7, 1.0)),
+        floats("b4", &[1, 6, 1, 1], &with_nan(8, 4, 0x1111)),
+        floats("s4", &[1], &[0.75]),
+        floats("a4", &[1], &[-0.125]),
+        floats("s42", &[1, 6, 1, 1], &{
+            let mut operand = with_nan(17, 4, 0x2222);
+            operand[5] = f32::from_bits(0x7fc0_3333);
+            operand
+        }),
+        floats("a42", &[1, 6, 1, 1], &with_nan(18, 5, 0x4444)),
+        floats("wp", &[11, 6, 1, 1], &values(66, 9, 1.0 / 64.0)),
+        floats("sp", &[1, 11, 1, 1], &values(11, 10, 1.0)),
+        floats("ap", &[1], &[0.5]),
+        floats("wd3", &[11, 1, 3, 3], &values(99, 11, 0.5)),
+        floats("bd3", &[11], &values(11, 12, 1.0)),
+        floats("b5", &[1, 11, 1, 1], &values(11, 13, 1.0)),
+        floats("wd5", &[11, 1, 5, 5], &values(275, 14, 0.5)),
+        floats("wq", &[6, 11, 1, 1], &values(66, 15, 1.0)),
+        floats("bq", &[6], &values(6, 16, 1.0)),
+        floats("aq", &[1, 6, 1, 1], &with_nan(19, 2, 0x5555)),
+        floats("mq", &[1, 6, 1, 1], &{
+            let mut operand = with_nan(20, 2, 0x6666);
+            operand[3] = f32::from_bits(0x7fc0_7777);
+            operand
+        }),
+        floats("aq2", &[1, 6, 1, 1], &with_nan(21, 3, 0x8888)),
+    ];
+    model(
+        &nodes,
+        &initializers,
+        &[
+            value_info("xa", &[1, 6, 400, 400]),
+            value_info("xb", &[1, 6, 100, 100]),
+            value_info("xc", &[1, 6, 50, 50]),
+        ],
+        &value_info("y", &[1, 6, 50, 50]),
+    )
+}
+
+/// **A written graph of the two Convs on the direct program that a tail is decided for**: `x`
+/// `[1, 8, 24, 24]` into a 3x3 Conv `8 → 8` (72 patch rows: a walk, and with the walks held off the
+/// lowering's) and into a 5x5 Conv `8 → 8` (200 patch rows, no walk: always lowered), each followed by
+/// `+ b` (a value a channel); the two are summed into `y`.
+pub(super) fn tail_lowering_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    let values = |count: usize, salt: usize| -> Vec<f32> {
+        (0..count)
+            .map(|k| ((k * 11 + salt) % 31) as f32 / 15.0 - 1.0)
+            .collect()
+    };
+    model(
+        &[
+            node("Conv", &["x", "w3"], &["c3"], &conv2d(3, 1, 1, 1)),
+            node("Add", &["c3", "b3"], &["t3"], &[]),
+            node("Conv", &["x", "w5"], &["c5"], &conv2d(5, 2, 1, 1)),
+            node("Add", &["c5", "b5"], &["t5"], &[]),
+            node("Add", &["t3", "t5"], &["y"], &[]),
+        ],
+        &[
+            floats("w3", &[8, 8, 3, 3], &values(576, 1)),
+            floats("b3", &[1, 8, 1, 1], &values(8, 2)),
+            floats("w5", &[8, 8, 5, 5], &values(1600, 3)),
+            floats("b5", &[1, 8, 1, 1], &values(8, 4)),
+        ],
+        &[value_info("x", &[1, 8, 24, 24])],
+        &value_info("y", &[1, 8, 24, 24]),
+    )
+}
+
+/// **A written graph of a Conv followed by an operand a seat computes**: `x` `[1, 8, 24, 24]` into
+/// a 3x3 Conv `8 → 8` and into a GlobalAveragePool (`[1, 8, 1, 1]`, one value a channel, of the
+/// seat's arena); `y` is the Conv's result plus the pool's.
+pub(super) fn tail_computed_operand_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    let weights: Vec<f32> = (0..576)
+        .map(|k| ((k * 5) % 19) as f32 / 9.0 - 1.0)
+        .collect();
+    model(
+        &[
+            node("GlobalAveragePool", &["x"], &["g"], &[]),
+            node("Conv", &["x", "w"], &["c"], &conv2d(3, 1, 1, 1)),
+            node("Add", &["c", "g"], &["y"], &[]),
+        ],
+        &[floats("w", &[8, 8, 3, 3], &weights)],
+        &[value_info("x", &[1, 8, 24, 24])],
+        &value_info("y", &[1, 8, 24, 24]),
+    )
+}
+
+/// **A Conv takes the chain behind it as its tail**: the eight Convs of [`tail_graph`] run their
+/// programs (the four walks, the wave twice, both depthwise programs) and the one chain left is the
+/// two sums; with the tails held off (`graph::ChainedTails`) the plan has seven dispatches more. On
+/// the direct program a tail is taken only by a Conv a walk runs ([`tail_lowering_graph`]): a Conv
+/// that is lowered to its patch matrix keeps its chain, and with the walks held off a Conv that took
+/// a tail stays the direct program's, never lowered (the lowered Conv's product carries no tail). An
+/// operand a seat computes ([`tail_computed_operand_graph`]) is no tail's, only a weight is: the
+/// operands' addresses lie in the geometry buffer every seat reads. A tail's operand that is neither
+/// one value a channel nor one for all is refused by the block, and so are a seventh operation and
+/// a kind the tail has not.
+#[test]
+fn convs_take_their_tails() {
+    use crate::emitter::graph_program::{
+        ChainKind, ConvArguments, GraphConvShape, conv_tail_operand_bytes,
+    };
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&tail_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let chained = {
+        let _switch = graph::ChainedTails::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "tail plan kernels={:?} operations={:?}\nchained kernels={:?}",
+        plan.kernels(),
+        plan.operations(),
+        chained.kernels()
+    );
+    for (kernel, count) in [
+        (GraphKernel::ConvDirectTileStrided, 1),
+        (GraphKernel::ConvDirectTile, 1),
+        (GraphKernel::ConvDirectTileStridedNarrow, 1),
+        (GraphKernel::ConvDirectTileNarrow, 1),
+        (GraphKernel::ConvPointwise, 2),
+        (GraphKernel::ConvDepthwise3, 1),
+        (GraphKernel::ConvDepthwise, 1),
+        (GraphKernel::Chain, 1),
+        (GraphKernel::Unary, 0),
+    ] {
+        assert_eq!(count_of(&plan, kernel), count, "{kernel:?}");
+        if !matches!(kernel, GraphKernel::Chain | GraphKernel::Unary) {
+            assert_eq!(count_of(&chained, kernel), count, "chained {kernel:?}");
+        }
+    }
+    // the eight Convs, the MaxPool and the two sums' chain
+    assert_eq!(plan.dispatches(), 10);
+    assert_eq!(count_of(&chained, GraphKernel::Chain), 7);
+    assert_eq!(count_of(&chained, GraphKernel::Unary), 1);
+    assert_eq!(chained.dispatches(), 17);
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+    assert_eq!(chained.unordered_hazards(&program), Vec::new());
+
+    let (program, offsets) = onnx_program(&tail_lowering_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let direct = {
+        let _switch = graph::DirectWalks::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "tail lowering kernels={:?} direct={:?}",
+        plan.kernels(),
+        direct.kernels()
+    );
+    // the walk with its tail; the 5x5 Conv's patch matrix, its product and the chain of the two sums
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileNarrow), 1);
+    assert_eq!(count_of(&plan, GraphKernel::ConvPatches), 1);
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 1);
+    assert_eq!(plan.dispatches(), 4);
+    // the walks held off: the Conv that took the tail is the direct program's, the other is lowered
+    assert_eq!(count_of(&direct, GraphKernel::ConvDirect), 1);
+    assert_eq!(count_of(&direct, GraphKernel::ConvPatches), 1);
+    assert_eq!(direct.dispatches(), 4);
+
+    // an operand of the tail's shape that a seat computes is no tail's: the operands' addresses
+    // lie in the geometry buffer every seat reads
+    let (program, offsets) = onnx_program(&tail_computed_operand_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets, 1, true).expect("planned");
+    println!("tail computed operand kernels={:?}", plan.kernels());
+    assert_eq!(count_of(&plan, GraphKernel::ConvDirectTileNarrow), 1);
+    assert_eq!(plan.dispatches(), 3);
+
+    assert_eq!(conv_tail_operand_bytes(&[1, 6, 1, 1], 6), Some(4));
+    assert_eq!(conv_tail_operand_bytes(&[6, 1, 1], 6), Some(4));
+    assert_eq!(conv_tail_operand_bytes(&[1], 6), Some(0));
+    assert_eq!(conv_tail_operand_bytes(&[], 6), Some(0));
+    assert_eq!(conv_tail_operand_bytes(&[1, 1, 1, 1], 6), Some(0));
+    assert_eq!(conv_tail_operand_bytes(&[6], 6), None);
+    assert_eq!(conv_tail_operand_bytes(&[1, 6, 1, 50], 6), None);
+    assert_eq!(conv_tail_operand_bytes(&[2, 6, 1, 1], 6), None);
+    assert_eq!(conv_tail_operand_bytes(&[1, 3, 1, 1], 6), None);
+    let conv = || {
+        ConvArguments::new(
+            GraphKernel::ConvPointwise,
+            0,
+            0,
+            0,
+            None,
+            false,
+            &[1, 6, 8, 8],
+            &[6, 6, 1, 1],
+            GraphConvShape {
+                group: 1,
+                kernel: [1, 1],
+                pads: [0; 4],
+                strides: [1, 1],
+                dilations: [1, 1],
+            },
+        )
+        .expect("a pointwise Conv")
+    };
+    let a_channel: &[u64] = &[1, 6, 1, 1];
+    let add = (ChainKind::Add, false);
+    assert!(
+        conv()
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[add],
+                &[Some((0, a_channel))]
+            )
+            .is_ok()
+    );
+    assert!(
+        conv()
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[add; 6],
+                &[Some((0, a_channel)); 6]
+            )
+            .is_ok()
+    );
+    assert!(
+        conv()
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[add; 7],
+                &[Some((0, a_channel)); 7]
+            )
+            .is_err()
+    );
+    assert!(
+        conv()
+            .with_tail(GraphKernel::ConvPointwise, 0, &[], &[])
+            .is_err()
+    );
+    assert!(
+        conv()
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[add],
+                &[Some((0, &[1, 6, 8, 8]))]
+            )
+            .is_err()
+    );
+    assert!(
+        conv()
+            .with_tail(GraphKernel::ConvPointwise, 0, &[add], &[None])
+            .is_err()
+    );
+    assert!(
+        conv()
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[(ChainKind::Sub, false)],
+                &[Some((0, a_channel))]
+            )
+            .is_err()
+    );
+    assert!(
+        conv()
+            .with_tail(
+                GraphKernel::ConvPointwiseTile,
+                0,
+                &[add],
+                &[Some((0, a_channel))]
+            )
+            .is_err()
+    );
+    assert!(
+        conv()
+            .with_silu(GraphKernel::ConvPointwise, false)
+            .expect("a SiLU")
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[add],
+                &[Some((0, a_channel))]
+            )
+            .is_err()
+    );
 }
 
 // ---- the SiLU epilogue (TF-P02-080, YOLOX) ------------------------------------------------------

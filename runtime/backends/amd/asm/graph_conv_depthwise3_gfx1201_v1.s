@@ -5,7 +5,7 @@
 // =============================================================================
 
         .text
-        // the 144-byte block: pointers, shapes, divisors, flags and dilations (see graph_conv.rs)
+        // the block: pointers, shapes, divisors, flags and dilations (see graph_conv.rs)
         s_load_dwordx16 s[4:19], s[0:1], 0x0
         s_load_dwordx16 s[20:35], s[0:1], 0x40
         s_load_dwordx2 s[36:37], s[0:1], 0x80
@@ -288,6 +288,99 @@
         v_cmp_nge_f32 vcc_lo, 0, v6
         v_cndmask_b32 v6, 0, v6, vcc_lo
 .Lunrectified:
+        // the tail: the chain's operations on every output, their operands the tile's scalars
+        s_bitcmp1_b32 s37, 6
+        s_cbranch_scc0 .Lafter_done
+        s_load_dwordx4 s[60:63], s[0:1], 0x90
+        s_load_dwordx2 s[66:67], s[0:1], 0xa0
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+.Lafter_operation:
+        s_and_b32 s63, s60, 15
+        s_cmp_ge_u32 s63, 5
+        s_cbranch_scc1 .Lafter_unary
+        s_load_dwordx2 s[64:65], s[66:67], 0x0
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+        s_add_u32 s66, s66, 8
+        s_addc_u32 s67, s67, 0
+        s_and_b32 s68, s60, 16
+        s_lshr_b32 s68, s68, 2
+        s_min_u32 s69, 0, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s76, s[64:65], s69
+        s_wait_kmcnt 0x0
+        s_cmp_eq_u32 s63, 2
+        s_cbranch_scc1 .Lafter_mul
+        s_cmp_eq_u32 s63, 3
+        s_cbranch_scc1 .Lafter_add_right
+        s_cmp_eq_u32 s63, 4
+        s_cbranch_scc1 .Lafter_mul_right
+        v_mov_b32 v22, s76
+        v_add_f32 v6, v6, v22
+        s_branch .Lafter_next
+.Lafter_mul:
+        v_mov_b32 v22, s76
+        v_mul_f32 v6, v6, v22
+        s_branch .Lafter_next
+.Lafter_add_right:
+        v_add_f32 v6, s76, v6
+        s_branch .Lafter_next
+.Lafter_mul_right:
+        v_mul_f32 v6, s76, v6
+        s_branch .Lafter_next
+.Lafter_unary:
+        s_cmp_eq_u32 s63, 6
+        s_cbranch_scc1 .Lafter_hardsigmoid
+        s_cmp_eq_u32 s63, 7
+        s_cbranch_scc1 .Lafter_hardswish
+        s_cmp_eq_u32 s63, 8
+        s_cbranch_scc1 .Lafter_hardswish_swapped
+        v_cmp_nge_f32 vcc_lo, 0, v6
+        v_cndmask_b32 v6, 0, v6, vcc_lo
+        s_branch .Lafter_next
+.Lafter_hardsigmoid:
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v6, s61, v6
+        v_add_f32 v6, s62, v6
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v6
+        v_cndmask_b32 v6, 1.0, v6, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v6
+        v_cndmask_b32 v6, 0, v6, vcc_lo
+        s_branch .Lafter_next
+.Lafter_hardswish:
+        v_mov_b32 v23, v6
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v6, v6, v23
+        s_branch .Lafter_next
+.Lafter_hardswish_swapped:
+        v_mov_b32 v23, v6
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v6, v23, v6
+.Lafter_next:
+        s_lshr_b32 s60, s60, 5
+        s_cmp_lg_u32 s60, 0
+        s_cbranch_scc1 .Lafter_operation
+.Lafter_done:
         // the SiLU epilogue: x * sigmoid(x), the chain's Sigmoid and Mul on the same value
         s_bitcmp1_b32 s37, 4
         s_cbranch_scc0 .Lstore

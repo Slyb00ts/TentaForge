@@ -4,7 +4,7 @@
 // Example: kernel-forge graph-conv-direct backends/amd/asm/graph_conv_direct_gfx1201_v1.s
 // =============================================================================
 
-//! **The kernarg block the four share** (144 bytes; the backend's `graph_program::ConvArguments`):
+//! **The kernarg block the four share** (168 bytes; the backend's `graph_program::ConvArguments`):
 //!
 //! | offset | word |
 //! | --- | --- |
@@ -17,6 +17,8 @@
 //! | `0x60` | pixel blocks and their multiplier and shift, channel tiles a group and theirs |
 //! | `0x78` | `g` and its multiplier and shift, then the flags ([`RELU`], [`BIAS`]) |
 //! | `0x88` | the dilations `dh`, `dw` (profile version 6; read by the direct and the depthwise program) |
+//! | `0x90` | the tail ([`TAIL`]): its operations' word ([`TAIL_OPERATIONS`] fields of [`TAIL_FIELD_BITS`] bits, the first lowest), the HardSigmoid's `alpha` and `beta`, a word of zero |
+//! | `0xa0` | the tail's operands (8): where the addresses of its binary operations' own operands lie, 8 bytes each, in the operations' order |
 //!
 //! A workgroup is `((n · g + group) · tiles + tile) · blocks + block`: 256 output pixels of one
 //! plane, for a tile of [`TILE`] output channels of one group (one channel for the depthwise). The
@@ -38,8 +40,10 @@
 //! one VALU instruction a product, on programs bound by memory and launches.
 
 use super::graph_common::{
-    SIGMOID_SCRATCH, THREADS_SHIFT, divide_scalar, divide_vector, flat_prologue, relu, sigmoid,
+    SIGMOID_SCRATCH, THREADS_SHIFT, divide_scalar, divide_vector, flat_prologue, hardsigmoid, relu,
+    sigmoid,
 };
+
 use crate::asm::Source;
 
 /// Output channels one work-item accumulates.
@@ -116,6 +120,187 @@ impl Shape {
             Self::Depthwise3 | Self::Depthwise => 1,
         }
     }
+}
+
+/// Bit 6 of the flags word: **the tail** (TF-P02-104, the PP-OCR detector's Convs, each followed by a
+/// chain dispatch of a bias, a scale, a HardSwish and a scale again): up to [`TAIL_OPERATIONS`]
+/// operations of the chain program run on each output after the bias and the Relu, in the chain's
+/// order, each the chain's own instruction on the same two operands in the same order. An operation's
+/// own operand is one value an output channel or one value for all, so it is the wave's or the
+/// workgroup's scalar and no lane reads it. Never beside [`SILU`].
+pub const TAIL: u32 = 64;
+/// Operations a tail holds at most.
+pub const TAIL_OPERATIONS: u32 = 6;
+/// Bits of one operation's field in the tail's word: its code in the low four, then
+/// [`TAIL_A_CHANNEL`]. A field of zero ends the tail.
+pub const TAIL_FIELD_BITS: u32 = 5;
+/// The field bit of a binary operation whose own operand is one value an output channel (clear: one
+/// value for all).
+pub const TAIL_A_CHANNEL: u32 = 16;
+/// The tail's operation codes: the chain's Add and Mul with the stream the first operand, the same
+/// with the stream the second, then the operations on the stream alone.
+pub const TAIL_ADD: u32 = 1;
+pub const TAIL_MUL: u32 = 2;
+pub const TAIL_ADD_RIGHT: u32 = 3;
+pub const TAIL_MUL_RIGHT: u32 = 4;
+pub const TAIL_RELU: u32 = 5;
+pub const TAIL_HARDSIGMOID: u32 = 6;
+pub const TAIL_HARDSWISH: u32 = 7;
+pub const TAIL_HARDSWISH_SWAPPED: u32 = 8;
+/// Where the tail's word, `alpha` and `beta` lie in the block, and the address of its operands.
+pub const TAIL_AT: u32 = 0x90;
+pub const TAIL_OPERANDS_AT: u32 = 0xa0;
+
+/// The registers [`tail`] runs in.
+struct TailRegisters<'a> {
+    /// The VGPRs of each channel's values, a channel of the tile an entry.
+    values: &'a [Vec<u32>],
+    /// Two VGPRs: an operand for every lane, and a value's HardSigmoid.
+    vector: [u32; 2],
+    /// Four SGPRs from a multiple of four: the operations' word, `alpha`, `beta` and the
+    /// operation's code.
+    head: u32,
+    /// Four SGPRs from a multiple of four: the operand's address, and where the next one lies.
+    record: u32,
+    /// One SGPR a channel of the tile: the operation's operand.
+    operands: u32,
+    /// The operand's bytes a channel, and a work word.
+    bytes: u32,
+    work: u32,
+    /// The flags word.
+    flags: u32,
+}
+
+/// **The tail of a Conv** ([`TAIL`]): the operations' word is read from the block (`s[0:1]`, which
+/// the program must still hold), a binary operation's operand is found through the block's list of
+/// addresses and loaded once a channel (`channel` writes channel `t`'s index among the Conv's
+/// outputs, clamped to the last real one, into the SGPR it is given), and the operation runs on
+/// every value with the chain program's instruction: `v_add_f32` or `v_mul_f32` with the stream
+/// first (the operand moved to a register every lane reads) or second (the operand the scalar first
+/// operand), the Relu select, the HardSigmoid sequence, and for a HardSwish the HardSigmoid of a
+/// copy and the one product in the Mul's order. Skipped to `done` without the flag.
+fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, u32), done: &str) {
+    let (ops, alpha, beta, code) = (r.head, r.head + 1, r.head + 2, r.head + 3);
+    let (address, list) = (r.record, r.record + 2);
+    let [operand, held] = r.vector;
+    out.comment(
+        "the tail: the chain's operations on every output, their operands the tile's scalars",
+    );
+    out.line(&format!(
+        "s_bitcmp1_b32 s{}, {}",
+        r.flags,
+        TAIL.trailing_zeros()
+    ));
+    out.line(&format!("s_cbranch_scc0 {done}"));
+    out.line(&format!(
+        "s_load_dwordx4 s[{}:{}], s[0:1], {TAIL_AT:#x}",
+        r.head,
+        r.head + 3
+    ));
+    out.line(&format!(
+        "s_load_dwordx2 s[{list}:{}], s[0:1], {TAIL_OPERANDS_AT:#x}",
+        list + 1
+    ));
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.label(".Lafter_operation");
+    out.line(&format!("s_and_b32 s{code}, s{ops}, 15"));
+    out.line(&format!("s_cmp_ge_u32 s{code}, {TAIL_RELU}"));
+    out.line("s_cbranch_scc1 .Lafter_unary");
+    out.line(&format!(
+        "s_load_dwordx2 s[{address}:{}], s[{list}:{}], 0x0",
+        address + 1,
+        list + 1
+    ));
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line(&format!("s_add_u32 s{list}, s{list}, 8"));
+    out.line(&format!("s_addc_u32 s{}, s{}, 0", list + 1, list + 1));
+    out.line(&format!("s_and_b32 s{}, s{ops}, {TAIL_A_CHANNEL}", r.bytes));
+    out.line(&format!(
+        "s_lshr_b32 s{}, s{}, {}",
+        r.bytes,
+        r.bytes,
+        TAIL_A_CHANNEL.trailing_zeros() - 2
+    ));
+    for t in 0..r.values.len() as u32 {
+        channel(out, t, r.work);
+        out.line(&format!("s_mul_i32 s{}, s{}, s{}", r.work, r.work, r.bytes));
+        out.line(&format!(
+            "s_load_dword s{}, s[{address}:{}], s{}",
+            r.operands + t,
+            address + 1,
+            r.work
+        ));
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    for (kind, name) in [
+        (TAIL_MUL, "mul"),
+        (TAIL_ADD_RIGHT, "add_right"),
+        (TAIL_MUL_RIGHT, "mul_right"),
+    ] {
+        out.line(&format!("s_cmp_eq_u32 s{code}, {kind}"));
+        out.line(&format!("s_cbranch_scc1 .Lafter_{name}"));
+    }
+    for (name, instruction, stream_first) in [
+        ("add", "v_add_f32", true),
+        ("mul", "v_mul_f32", true),
+        ("add_right", "v_add_f32", false),
+        ("mul_right", "v_mul_f32", false),
+    ] {
+        if name != "add" {
+            out.label(&format!(".Lafter_{name}"));
+        }
+        for (t, values) in r.values.iter().enumerate() {
+            let scalar = r.operands + t as u32;
+            if stream_first {
+                out.line(&format!("v_mov_b32 v{operand}, s{scalar}"));
+            }
+            for value in values {
+                if stream_first {
+                    out.line(&format!("{instruction} v{value}, v{value}, v{operand}"));
+                } else {
+                    out.line(&format!("{instruction} v{value}, s{scalar}, v{value}"));
+                }
+            }
+        }
+        out.line("s_branch .Lafter_next");
+    }
+    out.label(".Lafter_unary");
+    for (unary, name) in [
+        (TAIL_HARDSIGMOID, "hardsigmoid"),
+        (TAIL_HARDSWISH, "hardswish"),
+        (TAIL_HARDSWISH_SWAPPED, "hardswish_swapped"),
+    ] {
+        out.line(&format!("s_cmp_eq_u32 s{code}, {unary}"));
+        out.line(&format!("s_cbranch_scc1 .Lafter_{name}"));
+    }
+    for value in r.values.iter().flatten() {
+        relu(out, *value);
+    }
+    out.line("s_branch .Lafter_next");
+    out.label(".Lafter_hardsigmoid");
+    for value in r.values.iter().flatten() {
+        hardsigmoid(out, *value, alpha, beta);
+    }
+    out.line("s_branch .Lafter_next");
+    for (name, value_first) in [("hardswish", true), ("hardswish_swapped", false)] {
+        out.label(&format!(".Lafter_{name}"));
+        for value in r.values.iter().flatten() {
+            out.line(&format!("v_mov_b32 v{held}, v{value}"));
+            hardsigmoid(out, held, alpha, beta);
+            if value_first {
+                out.line(&format!("v_mul_f32 v{value}, v{value}, v{held}"));
+            } else {
+                out.line(&format!("v_mul_f32 v{value}, v{held}, v{value}"));
+            }
+        }
+        if value_first {
+            out.line("s_branch .Lafter_next");
+        }
+    }
+    out.label(".Lafter_next");
+    out.line(&format!("s_lshr_b32 s{ops}, s{ops}, {TAIL_FIELD_BITS}"));
+    out.line(&format!("s_cmp_lg_u32 s{ops}, 0"));
+    out.line("s_cbranch_scc1 .Lafter_operation");
 }
 
 // The scalar registers, named once.
@@ -232,9 +417,7 @@ pub fn direct() -> String {
 fn write(shape: Shape, file: &str, description: &str) -> String {
     let tile = shape.tile();
     let mut out = Source::new(file, description);
-    out.comment(
-        "the 144-byte block: pointers, shapes, divisors, flags and dilations (see graph_conv.rs)",
-    );
+    out.comment("the block: pointers, shapes, divisors, flags and dilations (see graph_conv.rs)");
     out.line("s_load_dwordx16 s[4:19], s[0:1], 0x0");
     out.line("s_load_dwordx16 s[20:35], s[0:1], 0x40");
     out.line("s_load_dwordx2 s[36:37], s[0:1], 0x80");
@@ -578,6 +761,27 @@ fn epilogue(out: &mut Source, tile: u32) {
         relu(out, ACCUMULATORS + t);
     }
     out.label(".Lunrectified");
+    // the offsets and the weights are spent after the bias: the tail's scalars
+    let channels: Vec<Vec<u32>> = (0..tile).map(|t| vec![ACCUMULATORS + t]).collect();
+    tail(
+        out,
+        &TailRegisters {
+            values: &channels,
+            vector: [IN_ROW, ROW_OFFSET],
+            head: OFFSETS,
+            record: OFFSETS + 4,
+            operands: WEIGHTS,
+            bytes: OFFSETS + 8,
+            work: OFFSETS + 9,
+            flags: FLAGS,
+        },
+        &|out, t, into| {
+            out.line(&format!("s_min_u32 s{into}, {t}, s{LAST}"));
+            out.line(&format!("s_add_u32 s{into}, s{into}, s{FIRST_OUTPUT}"));
+        },
+        ".Lafter_done",
+    );
+    out.label(".Lafter_done");
     // the window's registers v22 to v30 are spent after the walk; v31 is the last of the 32
     const { assert!(SILU_VALUE == SILU_SCRATCH + SIGMOID_SCRATCH && SILU_VALUE < 32) };
     let values: Vec<u32> = (0..tile).map(|t| ACCUMULATORS + t).collect();
@@ -619,7 +823,7 @@ fn epilogue(out: &mut Source, tile: u32) {
 /// channels, kernel rows, kernel columns ascending, a padding tap a product with `+0`), so the two answer
 /// the same bits; this program only moves values (a load and a store, no arithmetic on them).
 ///
-/// It reads the Conv's own 144-byte block (see the table above) with the channel tiles set to `C`: a
+/// It reads the Conv's own block (see the table above; its first 144 bytes) with the channel tiles set to `C`: a
 /// workgroup is `(n · C + c) · blocks + block`, 256 output pixels of one input channel, and a lane writes
 /// its pixel's `kh · kw` patch rows, `Ho · Wo` elements apart.
 pub fn patches() -> String {
@@ -1936,7 +2140,7 @@ const DIRECT_TILE_AHEAD: u32 = 2;
 /// pairs add the `+0` the products start as to the `+0` accumulators): a pair reads its input value
 /// in register bank 0 or 1, a product in bank 2 and an accumulator in bank 3.
 ///
-/// It reads the Conv's 144-byte block (see the table above), the channel tiles a group counted in
+/// It reads the Conv's block (see the table above), the channel tiles a group counted in
 /// the program's output channels a wave and the pixel blocks in 128 pixels.
 pub fn direct_tile() -> String {
     direct_tile_walk(
@@ -2036,7 +2240,9 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
         .flat_map(|t| (0..pixels).map(move |p| (t, p)))
         .collect();
 
-    out.comment("the 144-byte block (see graph_conv.rs): s4.. dst, x, w, bias, C, H, W, C/g, M/g, M, kh, kw");
+    out.comment(
+        "the block (see graph_conv.rs): s4.. dst, x, w, bias, C, H, W, C/g, M/g, M, kh, kw",
+    );
     out.line("s_load_dwordx16 s[4:19], s[0:1], 0x0");
     out.line("s_load_dwordx16 s[20:35], s[0:1], 0x40");
     out.line("s_load_dwordx2 s[36:37], s[0:1], 0x80");
@@ -2274,6 +2480,29 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
         relu(&mut out, acc(t, p));
     }
     out.label(".Lunrectified");
+    // the weights are spent after the walk: the tail's scalars (its operands where the biases were)
+    let tiled: Vec<Vec<u32>> = (0..channels)
+        .map(|t| (0..pixels).map(|p| acc(t, p)).collect())
+        .collect();
+    tail(
+        &mut out,
+        &TailRegisters {
+            values: &tiled,
+            vector: [V_SIGMOID, V_SIGMOID + 1],
+            head: 48,
+            record: 52,
+            operands: S_BIASES,
+            bytes: 56,
+            work: S_WORK,
+            flags: FLAGS,
+        },
+        &|out, t, into| {
+            out.line(&format!("s_add_u32 s{into}, s{S_FIRST_OUTPUT}, {t}"));
+            out.line(&format!("s_min_u32 s{into}, s{into}, s{S_LAST}"));
+        },
+        ".Lafter_done",
+    );
+    out.label(".Lafter_done");
     let results: Vec<u32> = outputs.iter().map(|&(t, p)| acc(t, p)).collect();
     silu(
         &mut out,
@@ -2375,7 +2604,7 @@ const POINTWISE_WAVE_AHEAD: u32 = 3;
 /// add the `+0` the products start as to the `+0` accumulators): the pair reads its input value in
 /// register bank 0 or 1, a product in bank 2 and an accumulator in bank 3.
 ///
-/// It reads the Conv's 144-byte block (see the table above), the channel tiles counted in
+/// It reads the Conv's block (see the table above), the channel tiles counted in
 /// [`POINTWISE_WAVE_CHANNELS`] and the pixel blocks in 64 pixels. The tile is the fastest index of the
 /// workgroup, so the waves that read one block of pixels are launched together.
 pub fn pointwise() -> String {
@@ -2384,7 +2613,8 @@ pub fn pointwise() -> String {
         "Project-owned gfx1201 tensor-graph Conv-11, 1x1 pointwise, NCHW f32, as a wave product: a wave is eight output channels by 64 pixels, two pixels and all eight channels a lane, the weights of four input channels an output channel in scalars, the input values read from the tensor three chunks ahead, no local memory; input channels ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept.",
     );
     // the scalars the walk keeps: everything below s12 and above s91, the weights' registers between
-    const S_FLAGS: u32 = 0;
+    // s2, not s0: the block's address stays in s[0:1] for the tail's records
+    const S_FLAGS: u32 = 2;
     const S_WEIGHT_OFFSET: u32 = 92;
     const S_ENTRY: u32 = 93;
     const S_SECOND: u32 = 94;
@@ -2432,7 +2662,7 @@ pub fn pointwise() -> String {
         .flat_map(|i| (0..pixels).map(move |j| (i, j)))
         .collect();
 
-    out.comment("the 144-byte block (see graph_conv.rs)");
+    out.comment("the block (see graph_conv.rs)");
     out.line("s_load_dwordx16 s[4:19], s[0:1], 0x0");
     out.line("s_load_dwordx16 s[20:35], s[0:1], 0x40");
     out.line("s_load_dwordx2 s[36:37], s[0:1], 0x80");
@@ -2699,6 +2929,29 @@ pub fn pointwise() -> String {
         relu(&mut out, acc(i, j));
     }
     out.label(".Lunrectified");
+    // the second weight set and the row pointers are spent after the walk: the tail's scalars
+    let tiled: Vec<Vec<u32>> = (0..channels)
+        .map(|i| (0..pixels).map(|j| acc(i, j)).collect())
+        .collect();
+    tail(
+        &mut out,
+        &TailRegisters {
+            values: &tiled,
+            vector: [V_SIGMOID, V_SIGMOID + 1],
+            head: 52,
+            record: 56,
+            operands: 44,
+            bytes: 60,
+            work: S_WORK,
+            flags: S_FLAGS,
+        },
+        &|out, i, into| {
+            out.line(&format!("s_add_u32 s{into}, s{S_FIRST_OUTPUT}, {i}"));
+            out.line(&format!("s_min_u32 s{into}, s{into}, s{S_LAST}"));
+        },
+        ".Lafter_done",
+    );
+    out.label(".Lafter_done");
     let results: Vec<u32> = outputs.iter().map(|&(i, j)| acc(i, j)).collect();
     silu(
         &mut out,

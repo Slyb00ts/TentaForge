@@ -338,6 +338,10 @@ enum CardOp {
         /// The SiLU epilogue ([`silu_of`]), `Some(sigmoid_first)`: the Sigmoid and Mul the chain
         /// program ran after the Conv, in the Mul's operand order.
         silu: Option<bool>,
+        /// The tail ([`tail_of`]): the chain operations the Conv's own dispatch runs on its
+        /// outputs, `(kind, stream_right)` each; a binary operation's own operand is one of the
+        /// step's last reads, in order ([`conv_reads`]).
+        tail: Vec<(ChainKind, bool)>,
     },
     Pool {
         shape: GraphPoolShape,
@@ -1001,6 +1005,7 @@ fn pad_steps(program: &GraphProgram, fused: &FusedProgram, steps: Vec<CardStep>)
             rows: false,
             edge: false,
             silu: None,
+            tail,
         } = &conv.op
         else {
             return None;
@@ -1079,6 +1084,7 @@ fn pad_steps(program: &GraphProgram, fused: &FusedProgram, steps: Vec<CardStep>)
                 rows: true,
                 edge: *edge,
                 silu: None,
+                tail: tail.clone(),
             },
             reads,
             target: conv.target,
@@ -1189,6 +1195,7 @@ fn patch_steps(
             rows: false,
             edge: false,
             silu,
+            tail,
         } = &step.op
         else {
             return None;
@@ -1196,7 +1203,9 @@ fn patch_steps(
         let CardTarget::Value(result) = step.target else {
             return None;
         };
-        if step.kernel != GraphKernel::ConvDirect || shape.group != 1 {
+        // a Conv that runs a tail keeps its own program: the product over a patch matrix is the
+        // lowered Conv's operation, which carries none
+        if step.kernel != GraphKernel::ConvDirect || shape.group != 1 || !tail.is_empty() {
             return None;
         }
         let x = program.max_dims(*step.reads.first()?)?;
@@ -1483,28 +1492,40 @@ fn chain_of(steps: &[CardStep], members: &[GroupMember]) -> Option<ChainParts> {
     if head.is_unary() {
         reads.push(*reads.first()?);
     }
-    // with the HardSwish fold held off (a test's control), a HardSigmoid whose input the next member
-    // reads again stays its own dispatch
-    if !hardswish_chains()
-        && members.windows(2).any(|pair| {
-            step_of(&pair[0]).is_some_and(|step| {
-                matches!(step.op, CardOp::Unary(UnaryOperation::HardSigmoid { .. }))
-            }) && pair[0]
-                .operands
-                .first()
-                .is_some_and(|input| pair[1].operands.contains(input))
-        })
-    {
+    if holds_an_unfolded_hardswish(steps, members) {
         return None;
     }
     let mut ops = vec![(head, false)];
+    for (kind, right, operand) in stream_ops(steps, members, !head.is_unary())? {
+        reads.push(match operand {
+            Some(other) => other,
+            None => *reads.first()?,
+        });
+        ops.push((kind, right));
+    }
+    Some((reads, ops))
+}
+
+/// **The operations a group's members run on the stream after its first member**, each
+/// `(kind, stream_right, its own operand)`: a member reads the member before it (the stream) once,
+/// a binary one beside a value in memory at the position the flag keeps, a unary one alone. A
+/// HardSigmoid of the stream followed by the Mul of the stream before it and that HardSigmoid, in
+/// either order, is one [`ChainKind::HardSwish`] (right behind the first member only where
+/// `fold_at_first`). `None` for anything else.
+fn stream_ops(
+    steps: &[CardStep],
+    members: &[GroupMember],
+    fold_at_first: bool,
+) -> Option<Vec<(ChainKind, bool, Option<u32>)>> {
+    let step_of = |member: &GroupMember| steps.get(member.step);
+    let mut ops = Vec::new();
     let mut at = 1;
     while let Some(member) = members.get(at) {
         let step = step_of(member)?;
         let stream = GroupSource::Member(at - 1);
         if let CardOp::Unary(UnaryOperation::HardSigmoid { alpha, beta }) = step.op
             && hardswish_chains()
-            && (at > 1 || !head.is_unary())
+            && (at > 1 || fold_at_first)
             && member.operands == [stream]
             && let Some(mul) = members.get(at + 1)
             && matches!(step_of(mul)?.op, CardOp::Mul)
@@ -1515,7 +1536,6 @@ fn chain_of(steps: &[CardStep], members: &[GroupMember]) -> Option<ChainParts> {
                 [a, b] if *a == own && *b == stream => true,
                 _ => return None,
             };
-            reads.push(*reads.first()?);
             ops.push((
                 ChainKind::HardSwish {
                     alpha,
@@ -1523,6 +1543,7 @@ fn chain_of(steps: &[CardStep], members: &[GroupMember]) -> Option<ChainParts> {
                     hardsigmoid_first,
                 },
                 false,
+                None,
             ));
             at += 2;
             continue;
@@ -1532,24 +1553,176 @@ fn chain_of(steps: &[CardStep], members: &[GroupMember]) -> Option<ChainParts> {
             if member.operands != [stream] {
                 return None;
             }
-            reads.push(*reads.first()?);
-            ops.push((kind, false));
+            ops.push((kind, false, None));
         } else {
             match member.operands.as_slice() {
                 [a, GroupSource::Value(other)] if *a == stream => {
-                    reads.push(*other);
-                    ops.push((kind, false));
+                    ops.push((kind, false, Some(*other)));
                 }
                 [GroupSource::Value(other), b] if *b == stream => {
-                    reads.push(*other);
-                    ops.push((kind, true));
+                    ops.push((kind, true, Some(*other)));
                 }
                 _ => return None,
             }
         }
         at += 1;
     }
-    Some((reads, ops))
+    Some(ops)
+}
+
+/// With the HardSwish fold held off (a test's control), whether a group holds a HardSigmoid whose
+/// input the next member reads again: it stays its own dispatch then.
+fn holds_an_unfolded_hardswish(steps: &[CardStep], members: &[GroupMember]) -> bool {
+    !hardswish_chains()
+        && members.windows(2).any(|pair| {
+            steps.get(pair[0].step).is_some_and(|step| {
+                matches!(step.op, CardOp::Unary(UnaryOperation::HardSigmoid { .. }))
+            }) && pair[0]
+                .operands
+                .first()
+                .is_some_and(|input| pair[1].operands.contains(input))
+        })
+}
+
+/// A Conv's reads past its input and weights: its bias, and the own operands of its tail's binary
+/// operations (the step's last reads). `None` where the reads before the tail's are neither two
+/// nor three.
+fn conv_reads(step: &CardStep) -> Option<(Option<u32>, &[u32])> {
+    let own = match &step.op {
+        CardOp::Conv { tail, .. } => tail.iter().filter(|(kind, _)| !kind.is_unary()).count(),
+        _ => 0,
+    };
+    let (conv, tail) = step
+        .reads
+        .split_at_checked(step.reads.len().checked_sub(own)?)?;
+    match conv {
+        [_, _] => Some((None, tail)),
+        [_, _, bias] => Some((Some(*bias), tail)),
+        _ => None,
+    }
+}
+
+/// A tail's own operands and operations, in order.
+type TailParts = (Vec<u32>, Vec<(ChainKind, bool)>);
+
+/// **A Conv and the elementwise dispatches after it as the Conv's tail** (TF-P02-104; the PP-OCR
+/// detector's Convs, each followed by a bias, a scale, a HardSwish and a scale again as a chain
+/// dispatch): the first member a Conv whose program runs a tail ([`takes_tail`]), every later one
+/// an operation on the stream ([`stream_ops`]) the tail has, its own operand one value a channel
+/// or one for all, so the Conv's block takes it ([`ConvArguments::with_tail`] decides), **and a
+/// weight** (`is_weight`): the operands' addresses lie in the load's geometry buffer, which every
+/// seat reads, so an operand a seat computes (a value of its arena, an input) stays a chain's,
+/// whose block holds its addresses a seat. `None` for anything else.
+fn tail_of(
+    program: &GraphProgram,
+    steps: &[CardStep],
+    members: &[GroupMember],
+    is_weight: &dyn Fn(u32) -> bool,
+) -> Option<TailParts> {
+    let conv = steps.get(members.first()?.step)?;
+    if members.len() < 2
+        || !takes_tail(program, conv)
+        || holds_an_unfolded_hardswish(steps, members)
+    {
+        return None;
+    }
+    let CardOp::Conv { shape, relu, .. } = &conv.op else {
+        return None;
+    };
+    let x = program.max_dims(*conv.reads.first()?)?;
+    let w = program.max_dims(*conv.reads.get(1)?)?;
+    let args = ConvArguments::new(conv.kernel, 0, 0, 0, None, *relu, &x, &w, *shape).ok()?;
+    let ops = stream_ops(steps, members, true)?;
+    if !ops
+        .iter()
+        .filter_map(|(_, _, operand)| *operand)
+        .all(is_weight)
+    {
+        return None;
+    }
+    let dims = ops
+        .iter()
+        .map(|(_, _, operand)| match operand {
+            Some(value) => program.max_dims(*value).map(Some),
+            None => Some(None),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let operands: Vec<Option<(u64, &[u64])>> = dims
+        .iter()
+        .map(|dims| dims.as_ref().map(|dims| (0, dims.as_slice())))
+        .collect();
+    let kinds: Vec<(ChainKind, bool)> =
+        ops.iter().map(|(kind, right, _)| (*kind, *right)).collect();
+    args.with_tail(conv.kernel, 0, &kinds, &operands).ok()?;
+    Some((
+        ops.iter().filter_map(|(_, _, operand)| *operand).collect(),
+        kinds,
+    ))
+}
+
+#[cfg(test)]
+static CHAINED_TAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// **Every Conv's tail left in its chain dispatch while the guard lives** (the A/B of the tail's
+/// bit-identity controls), in this test process; dropping the guard, on a panic too, fuses them
+/// again. Taken under [`crate::plugin::executor::plugin_lock`], as [`DirectConvs`] is.
+#[cfg(test)]
+pub(crate) struct ChainedTails(());
+
+#[cfg(test)]
+impl ChainedTails {
+    pub(crate) fn for_a_test(_lock: &std::sync::MutexGuard<'static, ()>) -> Self {
+        CHAINED_TAILS.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ChainedTails {
+    fn drop(&mut self) {
+        CHAINED_TAILS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether a Conv dispatch runs a tail: a Conv with no SiLU and no tail yet, on a program that has
+/// it. The direct program takes one only where a tiled direct walk will run the Conv
+/// ([`direct_tile_of`]): any other Conv on it is lowered to its patch matrix and the product,
+/// which is worth more than the chain's dispatch.
+fn takes_tail(program: &GraphProgram, step: &CardStep) -> bool {
+    #[cfg(test)]
+    if CHAINED_TAILS.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let CardOp::Conv {
+        shape,
+        rows: false,
+        silu: None,
+        tail,
+        ..
+    } = &step.op
+    else {
+        return false;
+    };
+    if !tail.is_empty() || !matches!(step.target, CardTarget::Value(_)) {
+        return false;
+    }
+    match step.kernel {
+        GraphKernel::ConvPointwise | GraphKernel::ConvDepthwise3 | GraphKernel::ConvDepthwise => {
+            true
+        }
+        GraphKernel::ConvDirect => {
+            let dims = |position: usize| {
+                step.reads
+                    .get(position)
+                    .and_then(|value| program.max_dims(*value))
+            };
+            matches!(
+                (dims(0), dims(1)),
+                (Some(x), Some(w)) if direct_tile_of(shape, &x, &w).is_some()
+            )
+        }
+        _ => false,
+    }
 }
 
 /// **A Conv with its SiLU as the Conv programs take it**: the Conv (no Relu, on a program with the
@@ -1671,7 +1844,7 @@ fn group_card_steps(
                 && matches!(step.op, CardOp::Unary(UnaryOperation::HardSigmoid { .. }))
                 && step.kernel == GraphKernel::Unary
                 && step.reads.len() == 1;
-            let role = if takes_silu(step) {
+            let role = if takes_silu(step) || takes_tail(program, step) {
                 GroupRole::Head
             } else if (chain_kind(step).is_some() || hardsigmoid) && small(step.target.value()) {
                 GroupRole::Elementwise
@@ -1716,13 +1889,35 @@ fn group_card_steps(
             && ChainArguments::new(0, 0, &out_dims, &operands, &ops).is_ok())
         .then_some(((reads, ops), slots))
     };
+    // a tail's operands are weights (one address for every seat); their addresses go into the
+    // slots of the members after the Conv
+    let weights: Vec<bool> = fused
+        .arena
+        .locations
+        .iter()
+        .map(|location| matches!(location, ValueLocation::Weight(_)))
+        .collect();
+    let is_weight = |value: u32| weights.get(value as usize).copied().unwrap_or(false);
+    let tail_builds = |members: &[GroupMember]| -> Option<(TailParts, (u64, u64))> {
+        let (own, ops) = tail_of(program, &steps, members, &is_weight)?;
+        let slot = if own.is_empty() {
+            steps.get(members.first()?.step)?.geometry
+        } else {
+            slots_of(members.get(1..)?).filter(|slot| slot.1 >= 8 * own.len() as u64)?
+        };
+        Some(((own, ops), slot))
+    };
     let Ok(StepGrouping { groups, arena }) = group_steps(
         program,
         &fused.arena,
         &facts.root,
         &stated,
         GRAPH_CHAIN_OPERANDS as usize,
-        |members| silu_of(&steps, members).is_some() || chain_builds(members).is_some(),
+        |members| {
+            silu_of(&steps, members).is_some()
+                || tail_builds(members).is_some()
+                || chain_builds(members).is_some()
+        },
     ) else {
         return steps;
     };
@@ -1755,6 +1950,22 @@ fn group_card_steps(
                 target: last.target,
                 barrier,
                 geometry: first.geometry,
+            }
+        } else if let Some(((own, ops), geometry)) = tail_builds(members) {
+            let mut op = first.op.clone();
+            if let CardOp::Conv { tail, .. } = &mut op {
+                *tail = ops;
+            }
+            let mut reads = first.reads.clone();
+            reads.extend(own);
+            CardStep {
+                node: first.node,
+                kernel: first.kernel,
+                op,
+                reads,
+                target: last.target,
+                barrier,
+                geometry,
             }
         } else if let Some(((reads, ops), geometry)) = chain_builds(members) {
             CardStep {
@@ -2662,6 +2873,7 @@ pub(crate) fn card_plan(
                                 rows: false,
                                 edge: false,
                                 silu: None,
+                                tail: Vec::new(),
                             },
                         )
                     }
@@ -3353,9 +3565,12 @@ fn build_step(
             rows,
             edge,
             silu,
+            tail,
         } => {
             let (x, w) = (read(0)?, read(1)?);
-            let bias = step.reads.get(2).copied();
+            let (bias, own) = conv_reads(step).ok_or(CardGraphError::Invalid(
+                "a Conv's reads are not its operands and its tail's",
+            ))?;
             let mut x_dims = dims(x)?;
             if *rows {
                 if x_dims.len() != 3 {
@@ -3388,12 +3603,52 @@ fn build_step(
                 Some(sigmoid_first) => args.with_silu(step.kernel, *sigmoid_first)?,
                 None => args,
             };
+            let args = if tail.is_empty() {
+                args
+            } else {
+                let mut own = own.iter();
+                let mut operands = Vec::with_capacity(tail.len());
+                for (kind, _) in tail {
+                    operands.push(if kind.is_unary() {
+                        None
+                    } else {
+                        let value = *own
+                            .next()
+                            .ok_or(CardGraphError::Invalid("a tail's operation has no operand"))?;
+                        // the list of these addresses is every seat's (the geometry buffer)
+                        if !matches!(
+                            plan.fused.arena.locations.get(value as usize),
+                            Some(ValueLocation::Weight(_))
+                        ) {
+                            return Err(CardGraphError::Invalid(
+                                "a tail's operand is not a weight",
+                            ));
+                        }
+                        Some((at(value)?, dims(value)?))
+                    });
+                }
+                let borrowed: Vec<Option<(u64, &[u64])>> = operands
+                    .iter()
+                    .map(|operand| operand.as_ref().map(|(at, dims)| (*at, dims.as_slice())))
+                    .collect();
+                args.with_tail(step.kernel, geometry_address, tail, &borrowed)?
+            };
             if args.out_dims().as_slice() != out_dims.as_slice() {
                 return Err(CardGraphError::Invalid(
                     "a Conv's result is not its value's",
                 ));
             }
-            (CardArgs::Conv(args), None)
+            // the addresses of a tail's operands lie in the step's geometry slot
+            let list = args.tail_list();
+            if list.len() as u64 > step.geometry.1 {
+                return Err(CardGraphError::Invalid(
+                    "a tail's operands are past the step's slot",
+                ));
+            }
+            (
+                CardArgs::Conv(args),
+                (!list.is_empty()).then_some(StepBlock::Bytes(list)),
+            )
         }
         CardOp::Patches { shape } => {
             let args = patches_of(read(0)?, read(1)?, *shape)?;

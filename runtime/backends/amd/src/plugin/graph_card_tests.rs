@@ -2659,6 +2659,105 @@ fn the_direct_tile_answers_the_direct_programs_bytes() {
     );
 }
 
+/// **A Conv's tail answers the bytes of the chain dispatch it replaces** (TF-P02-104):
+/// [`super::graph_tests::tail_graph`] (every program that runs a tail: the four walks, the wave with a
+/// ragged last tile, both depthwise programs; every operation of the tail, the stream on either side, an
+/// operand a channel and one for all, a tail with no operand, a tail behind a bias and a Relu) and the
+/// real detectors, each loaded with every tail left in its chain dispatch (`graph::ChainedTails`) and
+/// with the tails ([`both_plans_answer_the_same_bytes`], planted specials on the written graph: NaN
+/// payloads, infinities, signed zeros, subnormals). PP-OCR det loses 52 dispatches of 149; the YOLO
+/// detectors and YuNet have no chain behind a Conv (their SiLU is the epilogue) and lose none.
+///
+/// **Mutations** of the generator's `graph_conv::tail`, each failing this test on the written graph
+/// (`evidence/TF-P02-104/amd-graph-conv-tail-20261130.md`): the tail skipped; a neighbour channel's
+/// operand; the first channel's operand for every channel; every second operation skipped; the
+/// second operand read where the first lies; `alpha` and `beta` swapped in the HardSwish and in the
+/// HardSigmoid; the Relu dropped; each of the four binary forms with its operands in the other
+/// order (the planted NaN operands: the payload is the instruction's first NaN operand's); a Mul run
+/// as an Add; a HardSigmoid run as a HardSwish; a later tile reading the first tile's operands, in
+/// the direct family, the walks and the wave. The HardSwish's product in the other order moves no
+/// bit and no test: its HardSigmoid is never a NaN, so the two orders are one answer.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_conv_tail_answers_its_chains_bytes() {
+    let real: [RealModel; 5] = [
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            PPOCR_DET_960,
+            [1, 3, 960, 960],
+            52,
+        ),
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+            [1, 3, 416, 416],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov8n-pose/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+    ];
+    plans_answer_the_same_bytes(
+        "conv-tail",
+        (
+            super::graph_tests::tail_graph(),
+            &[&[1, 6, 400, 400], &[1, 6, 100, 100], &[1, 6, 50, 50]],
+            7,
+        ),
+        &real,
+        &|lock| Box::new(graph::ChainedTails::for_a_test(lock)),
+    );
+}
+
+/// **The direct program's tail answers the walks' bytes** (TF-P02-104): the written graphs of
+/// [`super::graph_tests::tail_graph`] and [`super::graph_tests::tail_lowering_graph`], each loaded with
+/// the walks held off (`graph::DirectWalks`: a 3x3 Conv that took a tail runs the direct program with
+/// it, never a patch matrix) and on the walks; the dispatch counts are equal, only the program
+/// changes. With [`the_conv_tail_answers_its_chains_bytes`] this holds the direct program's tail
+/// to the chain's bytes for a Conv of group one, which the plan runs on a walk.
+///
+/// **Mutation.** The direct family's tail reads the first channel's operand for every channel of a
+/// tile (`s_min_u32 s{into}, 0, s{LAST}` in the generator): both graphs' outputs differ.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_direct_programs_tail_answers_the_walks_bytes() {
+    plans_answer_the_same_bytes(
+        "direct-tail",
+        (
+            super::graph_tests::tail_graph(),
+            &[&[1, 6, 400, 400], &[1, 6, 100, 100], &[1, 6, 50, 50]],
+            0,
+        ),
+        &[],
+        &|lock| Box::new(graph::DirectWalks::for_a_test(lock)),
+    );
+    plans_answer_the_same_bytes(
+        "direct-tail-lowering",
+        (
+            super::graph_tests::tail_lowering_graph(),
+            &[&[1, 8, 24, 24]],
+            0,
+        ),
+        &[],
+        &|lock| Box::new(graph::DirectWalks::for_a_test(lock)),
+    );
+}
+
 /// **A HardSwish between two elementwise runs answers the bytes of its three dispatches** (TF-P02-080):
 /// [`super::graph_tests::hardswish_graph`] (both Mul orders, a chain tail and a plain Mul tail, and one
 /// HardSigmoid whose input has another reader, a chain of its own that reads that input from memory;
@@ -2805,9 +2904,11 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
 /// with its SiLU epilogue; planted specials) and the real detectors (YOLOX-tiny, the PP-OCR detector at
 /// 960, YuNet, YOLO pose and YOLO face), each loaded with every pointwise Conv and every product over a
 /// patch matrix on the tiled product or the direct program ([`graph::TiledProducts`]) and on the
-/// pointwise program, the wave product ([`plans_answer_the_same_bytes`]; the dispatch counts are equal,
-/// only the program changes, and `graph_tests::a_convs_silu_runs_as_its_epilogue` holds that the
-/// switch changes it).
+/// pointwise program, the wave product ([`plans_answer_the_same_bytes`]; only the program changes, and
+/// `graph_tests::a_convs_silu_runs_as_its_epilogue` holds that the switch changes it). The dispatch
+/// counts are equal but the PP-OCR detector's: the tiled product runs no tail
+/// ([`the_conv_tail_answers_its_chains_bytes`]), so the chains behind 38 of its pointwise Convs stay
+/// their own dispatches there.
 ///
 /// **Mutation.** The wave's walk multiplies an input channel by its neighbour's weight
 /// (`weight(body % 2, i) + (u ^ 1)` in the generator): every model's outputs differ.
@@ -2825,7 +2926,7 @@ fn the_wave_product_answers_the_tiled_products_bytes() {
             tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
             PPOCR_DET_960,
             [1, 3, 960, 960],
-            0,
+            38,
         ),
         (
             tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),

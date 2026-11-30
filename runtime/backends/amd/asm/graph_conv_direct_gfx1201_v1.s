@@ -5,7 +5,7 @@
 // =============================================================================
 
         .text
-        // the 144-byte block: pointers, shapes, divisors, flags and dilations (see graph_conv.rs)
+        // the block: pointers, shapes, divisors, flags and dilations (see graph_conv.rs)
         s_load_dwordx16 s[4:19], s[0:1], 0x0
         s_load_dwordx16 s[20:35], s[0:1], 0x40
         s_load_dwordx2 s[36:37], s[0:1], 0x80
@@ -323,6 +323,744 @@
         v_cmp_nge_f32 vcc_lo, 0, v21
         v_cndmask_b32 v21, 0, v21, vcc_lo
 .Lunrectified:
+        // the tail: the chain's operations on every output, their operands the tile's scalars
+        s_bitcmp1_b32 s37, 6
+        s_cbranch_scc0 .Lafter_done
+        s_load_dwordx4 s[60:63], s[0:1], 0x90
+        s_load_dwordx2 s[66:67], s[0:1], 0xa0
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+.Lafter_operation:
+        s_and_b32 s63, s60, 15
+        s_cmp_ge_u32 s63, 5
+        s_cbranch_scc1 .Lafter_unary
+        s_load_dwordx2 s[64:65], s[66:67], 0x0
+        s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
+        s_add_u32 s66, s66, 8
+        s_addc_u32 s67, s67, 0
+        s_and_b32 s68, s60, 16
+        s_lshr_b32 s68, s68, 2
+        s_min_u32 s69, 0, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s76, s[64:65], s69
+        s_min_u32 s69, 1, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s77, s[64:65], s69
+        s_min_u32 s69, 2, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s78, s[64:65], s69
+        s_min_u32 s69, 3, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s79, s[64:65], s69
+        s_min_u32 s69, 4, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s80, s[64:65], s69
+        s_min_u32 s69, 5, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s81, s[64:65], s69
+        s_min_u32 s69, 6, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s82, s[64:65], s69
+        s_min_u32 s69, 7, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s83, s[64:65], s69
+        s_min_u32 s69, 8, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s84, s[64:65], s69
+        s_min_u32 s69, 9, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s85, s[64:65], s69
+        s_min_u32 s69, 10, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s86, s[64:65], s69
+        s_min_u32 s69, 11, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s87, s[64:65], s69
+        s_min_u32 s69, 12, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s88, s[64:65], s69
+        s_min_u32 s69, 13, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s89, s[64:65], s69
+        s_min_u32 s69, 14, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s90, s[64:65], s69
+        s_min_u32 s69, 15, s57
+        s_add_u32 s69, s69, s45
+        s_mul_i32 s69, s69, s68
+        s_load_dword s91, s[64:65], s69
+        s_wait_kmcnt 0x0
+        s_cmp_eq_u32 s63, 2
+        s_cbranch_scc1 .Lafter_mul
+        s_cmp_eq_u32 s63, 3
+        s_cbranch_scc1 .Lafter_add_right
+        s_cmp_eq_u32 s63, 4
+        s_cbranch_scc1 .Lafter_mul_right
+        v_mov_b32 v22, s76
+        v_add_f32 v6, v6, v22
+        v_mov_b32 v22, s77
+        v_add_f32 v7, v7, v22
+        v_mov_b32 v22, s78
+        v_add_f32 v8, v8, v22
+        v_mov_b32 v22, s79
+        v_add_f32 v9, v9, v22
+        v_mov_b32 v22, s80
+        v_add_f32 v10, v10, v22
+        v_mov_b32 v22, s81
+        v_add_f32 v11, v11, v22
+        v_mov_b32 v22, s82
+        v_add_f32 v12, v12, v22
+        v_mov_b32 v22, s83
+        v_add_f32 v13, v13, v22
+        v_mov_b32 v22, s84
+        v_add_f32 v14, v14, v22
+        v_mov_b32 v22, s85
+        v_add_f32 v15, v15, v22
+        v_mov_b32 v22, s86
+        v_add_f32 v16, v16, v22
+        v_mov_b32 v22, s87
+        v_add_f32 v17, v17, v22
+        v_mov_b32 v22, s88
+        v_add_f32 v18, v18, v22
+        v_mov_b32 v22, s89
+        v_add_f32 v19, v19, v22
+        v_mov_b32 v22, s90
+        v_add_f32 v20, v20, v22
+        v_mov_b32 v22, s91
+        v_add_f32 v21, v21, v22
+        s_branch .Lafter_next
+.Lafter_mul:
+        v_mov_b32 v22, s76
+        v_mul_f32 v6, v6, v22
+        v_mov_b32 v22, s77
+        v_mul_f32 v7, v7, v22
+        v_mov_b32 v22, s78
+        v_mul_f32 v8, v8, v22
+        v_mov_b32 v22, s79
+        v_mul_f32 v9, v9, v22
+        v_mov_b32 v22, s80
+        v_mul_f32 v10, v10, v22
+        v_mov_b32 v22, s81
+        v_mul_f32 v11, v11, v22
+        v_mov_b32 v22, s82
+        v_mul_f32 v12, v12, v22
+        v_mov_b32 v22, s83
+        v_mul_f32 v13, v13, v22
+        v_mov_b32 v22, s84
+        v_mul_f32 v14, v14, v22
+        v_mov_b32 v22, s85
+        v_mul_f32 v15, v15, v22
+        v_mov_b32 v22, s86
+        v_mul_f32 v16, v16, v22
+        v_mov_b32 v22, s87
+        v_mul_f32 v17, v17, v22
+        v_mov_b32 v22, s88
+        v_mul_f32 v18, v18, v22
+        v_mov_b32 v22, s89
+        v_mul_f32 v19, v19, v22
+        v_mov_b32 v22, s90
+        v_mul_f32 v20, v20, v22
+        v_mov_b32 v22, s91
+        v_mul_f32 v21, v21, v22
+        s_branch .Lafter_next
+.Lafter_add_right:
+        v_add_f32 v6, s76, v6
+        v_add_f32 v7, s77, v7
+        v_add_f32 v8, s78, v8
+        v_add_f32 v9, s79, v9
+        v_add_f32 v10, s80, v10
+        v_add_f32 v11, s81, v11
+        v_add_f32 v12, s82, v12
+        v_add_f32 v13, s83, v13
+        v_add_f32 v14, s84, v14
+        v_add_f32 v15, s85, v15
+        v_add_f32 v16, s86, v16
+        v_add_f32 v17, s87, v17
+        v_add_f32 v18, s88, v18
+        v_add_f32 v19, s89, v19
+        v_add_f32 v20, s90, v20
+        v_add_f32 v21, s91, v21
+        s_branch .Lafter_next
+.Lafter_mul_right:
+        v_mul_f32 v6, s76, v6
+        v_mul_f32 v7, s77, v7
+        v_mul_f32 v8, s78, v8
+        v_mul_f32 v9, s79, v9
+        v_mul_f32 v10, s80, v10
+        v_mul_f32 v11, s81, v11
+        v_mul_f32 v12, s82, v12
+        v_mul_f32 v13, s83, v13
+        v_mul_f32 v14, s84, v14
+        v_mul_f32 v15, s85, v15
+        v_mul_f32 v16, s86, v16
+        v_mul_f32 v17, s87, v17
+        v_mul_f32 v18, s88, v18
+        v_mul_f32 v19, s89, v19
+        v_mul_f32 v20, s90, v20
+        v_mul_f32 v21, s91, v21
+        s_branch .Lafter_next
+.Lafter_unary:
+        s_cmp_eq_u32 s63, 6
+        s_cbranch_scc1 .Lafter_hardsigmoid
+        s_cmp_eq_u32 s63, 7
+        s_cbranch_scc1 .Lafter_hardswish
+        s_cmp_eq_u32 s63, 8
+        s_cbranch_scc1 .Lafter_hardswish_swapped
+        v_cmp_nge_f32 vcc_lo, 0, v6
+        v_cndmask_b32 v6, 0, v6, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v7
+        v_cndmask_b32 v7, 0, v7, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v8
+        v_cndmask_b32 v8, 0, v8, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v9
+        v_cndmask_b32 v9, 0, v9, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v10
+        v_cndmask_b32 v10, 0, v10, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v11
+        v_cndmask_b32 v11, 0, v11, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v12
+        v_cndmask_b32 v12, 0, v12, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v13
+        v_cndmask_b32 v13, 0, v13, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v14
+        v_cndmask_b32 v14, 0, v14, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v15
+        v_cndmask_b32 v15, 0, v15, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v16
+        v_cndmask_b32 v16, 0, v16, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v17
+        v_cndmask_b32 v17, 0, v17, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v18
+        v_cndmask_b32 v18, 0, v18, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v19
+        v_cndmask_b32 v19, 0, v19, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v20
+        v_cndmask_b32 v20, 0, v20, vcc_lo
+        v_cmp_nge_f32 vcc_lo, 0, v21
+        v_cndmask_b32 v21, 0, v21, vcc_lo
+        s_branch .Lafter_next
+.Lafter_hardsigmoid:
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v6, s61, v6
+        v_add_f32 v6, s62, v6
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v6
+        v_cndmask_b32 v6, 1.0, v6, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v6
+        v_cndmask_b32 v6, 0, v6, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v7, s61, v7
+        v_add_f32 v7, s62, v7
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v7
+        v_cndmask_b32 v7, 1.0, v7, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v7
+        v_cndmask_b32 v7, 0, v7, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v8, s61, v8
+        v_add_f32 v8, s62, v8
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v8
+        v_cndmask_b32 v8, 1.0, v8, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v8
+        v_cndmask_b32 v8, 0, v8, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v9, s61, v9
+        v_add_f32 v9, s62, v9
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v9
+        v_cndmask_b32 v9, 1.0, v9, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v9
+        v_cndmask_b32 v9, 0, v9, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v10, s61, v10
+        v_add_f32 v10, s62, v10
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v10
+        v_cndmask_b32 v10, 1.0, v10, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v10
+        v_cndmask_b32 v10, 0, v10, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v11, s61, v11
+        v_add_f32 v11, s62, v11
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v11
+        v_cndmask_b32 v11, 1.0, v11, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v11
+        v_cndmask_b32 v11, 0, v11, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v12, s61, v12
+        v_add_f32 v12, s62, v12
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v12
+        v_cndmask_b32 v12, 1.0, v12, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v12
+        v_cndmask_b32 v12, 0, v12, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v13, s61, v13
+        v_add_f32 v13, s62, v13
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v13
+        v_cndmask_b32 v13, 1.0, v13, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v13
+        v_cndmask_b32 v13, 0, v13, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v14, s61, v14
+        v_add_f32 v14, s62, v14
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v14
+        v_cndmask_b32 v14, 1.0, v14, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v14
+        v_cndmask_b32 v14, 0, v14, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v15, s61, v15
+        v_add_f32 v15, s62, v15
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v15
+        v_cndmask_b32 v15, 1.0, v15, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v15
+        v_cndmask_b32 v15, 0, v15, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v16, s61, v16
+        v_add_f32 v16, s62, v16
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v16
+        v_cndmask_b32 v16, 1.0, v16, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v16
+        v_cndmask_b32 v16, 0, v16, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v17, s61, v17
+        v_add_f32 v17, s62, v17
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v17
+        v_cndmask_b32 v17, 1.0, v17, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v17
+        v_cndmask_b32 v17, 0, v17, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v18, s61, v18
+        v_add_f32 v18, s62, v18
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v18
+        v_cndmask_b32 v18, 1.0, v18, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v18
+        v_cndmask_b32 v18, 0, v18, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v19, s61, v19
+        v_add_f32 v19, s62, v19
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v19
+        v_cndmask_b32 v19, 1.0, v19, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v19
+        v_cndmask_b32 v19, 0, v19, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v20, s61, v20
+        v_add_f32 v20, s62, v20
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v20
+        v_cndmask_b32 v20, 1.0, v20, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v20
+        v_cndmask_b32 v20, 0, v20, vcc_lo
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v21, s61, v21
+        v_add_f32 v21, s62, v21
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v21
+        v_cndmask_b32 v21, 1.0, v21, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v21
+        v_cndmask_b32 v21, 0, v21, vcc_lo
+        s_branch .Lafter_next
+.Lafter_hardswish:
+        v_mov_b32 v23, v6
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v6, v6, v23
+        v_mov_b32 v23, v7
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v7, v7, v23
+        v_mov_b32 v23, v8
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v8, v8, v23
+        v_mov_b32 v23, v9
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v9, v9, v23
+        v_mov_b32 v23, v10
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v10, v10, v23
+        v_mov_b32 v23, v11
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v11, v11, v23
+        v_mov_b32 v23, v12
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v12, v12, v23
+        v_mov_b32 v23, v13
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v13, v13, v23
+        v_mov_b32 v23, v14
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v14, v14, v23
+        v_mov_b32 v23, v15
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v15, v15, v23
+        v_mov_b32 v23, v16
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v16, v16, v23
+        v_mov_b32 v23, v17
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v17, v17, v23
+        v_mov_b32 v23, v18
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v18, v18, v23
+        v_mov_b32 v23, v19
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v19, v19, v23
+        v_mov_b32 v23, v20
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v20, v20, v23
+        v_mov_b32 v23, v21
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v21, v21, v23
+        s_branch .Lafter_next
+.Lafter_hardswish_swapped:
+        v_mov_b32 v23, v6
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v6, v23, v6
+        v_mov_b32 v23, v7
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v7, v23, v7
+        v_mov_b32 v23, v8
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v8, v23, v8
+        v_mov_b32 v23, v9
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v9, v23, v9
+        v_mov_b32 v23, v10
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v10, v23, v10
+        v_mov_b32 v23, v11
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v11, v23, v11
+        v_mov_b32 v23, v12
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v12, v23, v12
+        v_mov_b32 v23, v13
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v13, v23, v13
+        v_mov_b32 v23, v14
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v14, v23, v14
+        v_mov_b32 v23, v15
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v15, v23, v15
+        v_mov_b32 v23, v16
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v16, v23, v16
+        v_mov_b32 v23, v17
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v17, v23, v17
+        v_mov_b32 v23, v18
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v18, v23, v18
+        v_mov_b32 v23, v19
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v19, v23, v19
+        v_mov_b32 v23, v20
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v20, v23, v20
+        v_mov_b32 v23, v21
+        // hardsigmoid: v = (alpha * x) + beta, each rounded
+        v_mul_f32 v23, s61, v23
+        v_add_f32 v23, s62, v23
+        // t = v <= 1 ? v : 1 (a NaN fails the compare and becomes 1)
+        v_cmp_ge_f32 vcc_lo, 1.0, v23
+        v_cndmask_b32 v23, 1.0, v23, vcc_lo
+        // y = t > 0 ? t : +0
+        v_cmp_lt_f32 vcc_lo, 0, v23
+        v_cndmask_b32 v23, 0, v23, vcc_lo
+        v_mul_f32 v21, v23, v21
+.Lafter_next:
+        s_lshr_b32 s60, s60, 5
+        s_cmp_lg_u32 s60, 0
+        s_cbranch_scc1 .Lafter_operation
+.Lafter_done:
         // the SiLU epilogue: x * sigmoid(x), the chain's Sigmoid and Mul on the same value
         s_bitcmp1_b32 s37, 4
         s_cbranch_scc0 .Lstore
