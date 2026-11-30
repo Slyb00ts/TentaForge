@@ -3977,13 +3977,72 @@ pub fn place_copies(
     else {
         return Ok(None);
     };
-    let owner_of = |value: u32| inside.get(&value).map_or(value, |(owner, _)| *owner);
     let kept: Vec<&PlacedStep> = steps
         .iter()
         .enumerate()
         .filter(|(index, _)| !elided.contains(index))
         .map(|(_, step)| step)
         .collect();
+    Ok(
+        plan_owned(program, before, &inside, &kept)?.map(|arena| CopyPlacement {
+            elided: elided.into_iter().collect(),
+            arena,
+            inside,
+        }),
+    )
+}
+
+/// **The arena plan of a dispatch list as its backend states it, nothing elided**: the plan
+/// [`place_copies`] makes, for a backend whose list is not the fused list the plan it holds was made
+/// for (a dispatch that will run with the next one as its epilogue is stated as one step that reads
+/// what both read and writes what the second writes). `steps` are the dispatches in order, `before`
+/// says which values are arena values and `views` which values are another's bytes at offset zero.
+/// `None` where the list cannot be planned (a value read before anything wrote its bytes, a dispatch
+/// whose write would meet one of its reads): the caller keeps the plan it had.
+///
+/// # Errors
+/// [`GraphRefusal::PlanCap`] past [`GRAPH_PLAN_CAP`] steps or on an overflowing size.
+pub fn plan_stated_steps(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    steps: &[PlacedStep],
+) -> Result<Option<ArenaPlan>, GraphRefusal> {
+    // each view resolved to the value that owns its bytes (a chain of views ends at one; a cycle
+    // plans nothing)
+    let mut inside = BTreeMap::new();
+    for view in views.keys() {
+        let mut owner = *view;
+        let mut hops = 0;
+        while let Some(of) = views.get(&owner) {
+            owner = *of;
+            hops += 1;
+            if hops > views.len() {
+                return Ok(None);
+            }
+        }
+        inside.insert(*view, (owner, 0));
+    }
+    let kept: Vec<&PlacedStep> = steps.iter().collect();
+    plan_owned(program, before, &inside, &kept)
+}
+
+/// The plan v1 rule over the values that own bytes (`inside`: each value that lives in another, its
+/// owner and offset), for the dispatches `kept`, with the answer's own check ([`place_copies`]).
+fn plan_owned(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    inside: &BTreeMap<u32, (u32, u64)>,
+    kept: &[&PlacedStep],
+) -> Result<Option<ArenaPlan>, GraphRefusal> {
+    let in_arena = |value: u32| {
+        matches!(
+            before.locations.get(value as usize),
+            Some(ValueLocation::Arena(_))
+        )
+    };
+    let bytes = |value: u32| program.bytes_with(value, &program.symbol_bounds);
+    let owner_of = |value: u32| inside.get(&value).map_or(value, |(owner, _)| *owner);
     // the last dispatch that reads or writes a value inside each owner
     let mut last: BTreeMap<u32, usize> = BTreeMap::new();
     for (index, step) in kept.iter().enumerate() {
@@ -4056,7 +4115,7 @@ pub fn place_copies(
             *slot = ValueLocation::Arena(*offset);
         }
     }
-    for (value, (owner, offset)) in &inside {
+    for (value, (owner, offset)) in inside {
         let place = match locations.get(*owner as usize) {
             Some(ValueLocation::Arena(at)) => match at.checked_add(*offset) {
                 Some(at) => ValueLocation::Arena(at),
@@ -4077,7 +4136,7 @@ pub fn place_copies(
         Some(ValueLocation::Arena(at)) => Some((*at, at.checked_add(bytes(value)?)?)),
         _ => None,
     };
-    for step in &kept {
+    for step in kept.iter().copied() {
         let Some(write) = step.write else { continue };
         let Some((start, end)) = span(write) else {
             if in_arena(write) {
@@ -4105,15 +4164,11 @@ pub fn place_copies(
             return Ok(None);
         }
     }
-    Ok(Some(CopyPlacement {
-        elided: elided.into_iter().collect(),
-        arena: ArenaPlan {
-            arena_bytes_per_seat: peak.max(GRAPH_ARENA_ALIGN),
-            steps: counted,
-            locations,
-            copies: before.copies.clone(),
-        },
-        inside,
+    Ok(Some(ArenaPlan {
+        arena_bytes_per_seat: peak.max(GRAPH_ARENA_ALIGN),
+        steps: counted,
+        locations,
+        copies: before.copies.clone(),
     }))
 }
 

@@ -2,14 +2,15 @@
 // File: placed_copies.rs
 // Description: `place_copies`, device-free: which Slice and Concat dispatches of a backend's list
 //              go, where the values that stay live, and that no dispatch of the answer writes a byte
-//              another value still holds (the ADR-0045 amendment of 2026-11-30, placed copies).
+//              another value still holds (the ADR-0045 amendment of 2026-11-30, placed copies); and
+//              `plan_stated_steps`, the same plan over a list with nothing elided.
 // Example: cargo test -p tenta-schedule --test placed_copies
 // =============================================================================
 
 use std::collections::BTreeMap;
 use tenta_schedule::graph::{
     ArenaPlan, CopyPlacement, Dim, GraphProgram, PlacedCopy, PlacedStep, ValueLocation,
-    place_copies,
+    place_copies, plan_stated_steps,
 };
 
 /// A program of `f32` values with these dimensions: value 0 an input port, the last value the one
@@ -523,4 +524,83 @@ fn random_lists_keep_every_values_bytes() {
         }
     }
     assert!(placed_lists > 200, "{placed_lists} lists placed");
+}
+
+/// **A list planned as its backend states it** (`plan_stated_steps`): a product `y = f(x)` followed
+/// by `z = g(y)` frees `x` at the product, so `z` takes `x`'s bytes; a backend that will run the two
+/// as one dispatch states the second as reading `x` too, and `z` then lies on neither. Views are
+/// their sources' bytes, through a chain of them, and a list that reads a value nothing wrote plans
+/// nothing.
+///
+/// **Mutation.** Release a dispatch's reads before its write is placed: the joined step's write lands on
+/// `x`, the answer's own check refuses the plan and the second expectation fails (as the random lists do).
+#[test]
+fn a_stated_list_is_planned_as_stated() {
+    let plane: &[u64] = &[1, 16, 8, 8];
+    let (program, before) = program_of(&[plane, plane, plane, plane, plane, plane]);
+    // 0 input, 1 x, 2 y = f(x), 3 z = g(y), 4 w = h(z), 5 the port
+    let apart = vec![
+        compute(&[0], 1),
+        compute(&[1], 2),
+        compute(&[2], 3),
+        compute(&[3], 4),
+        compute(&[4], 5),
+    ];
+    let place = |plan: &ArenaPlan, value: usize| match plan.locations[value] {
+        ValueLocation::Arena(at) => at,
+        other => panic!("value {value} is {other:?}"),
+    };
+    let checked = |steps: &[PlacedStep], views: &BTreeMap<u32, u32>, arena: ArenaPlan| {
+        let placement = CopyPlacement {
+            elided: Vec::new(),
+            arena,
+            inside: views.iter().map(|(view, of)| (*view, (*of, 0))).collect(),
+        };
+        check_lifetimes(&program, steps, &placement);
+        check_tags(&program, views, steps, &placement);
+        placement.arena
+    };
+    let none = BTreeMap::new();
+    let plan = plan_stated_steps(&program, &before, &none, &apart)
+        .expect("planned")
+        .expect("a plan");
+    let plan = checked(&apart, &none, plan);
+    assert_eq!(place(&plan, 3), place(&plan, 1), "z takes x's bytes");
+    assert_eq!(plan.arena_bytes_per_seat, 2 * 4096);
+    assert_eq!(plan.locations[5], ValueLocation::Output(0));
+
+    let mut joined = apart.clone();
+    joined[2] = compute(&[2, 1], 3);
+    let plan = plan_stated_steps(&program, &before, &none, &joined)
+        .expect("planned")
+        .expect("a plan");
+    let plan = checked(&joined, &none, plan);
+    assert_ne!(place(&plan, 3), place(&plan, 1));
+    assert_ne!(place(&plan, 3), place(&plan, 2));
+    assert_eq!(plan.arena_bytes_per_seat, 3 * 4096);
+
+    // 2 a view of x and 3 a view of that view: both are x's bytes, and x lives while they are read
+    let views = BTreeMap::from([(2, 1), (3, 2)]);
+    let through = vec![compute(&[0], 1), compute(&[3], 4), compute(&[4], 5)];
+    let plan = plan_stated_steps(&program, &before, &views, &through)
+        .expect("planned")
+        .expect("a plan");
+    assert_eq!(
+        [1, 2, 3].map(|value| place(&plan, value)),
+        [place(&plan, 1); 3]
+    );
+    assert_ne!(place(&plan, 4), place(&plan, 1));
+
+    // a value nothing wrote
+    let unwritten = vec![compute(&[0], 1), compute(&[2], 3), compute(&[3], 5)];
+    assert_eq!(
+        plan_stated_steps(&program, &before, &none, &unwritten).expect("planned"),
+        None
+    );
+    // views that name each other own no bytes
+    let cycle = BTreeMap::from([(2, 3), (3, 2)]);
+    assert_eq!(
+        plan_stated_steps(&program, &before, &cycle, &through).expect("planned"),
+        None
+    );
 }
