@@ -130,7 +130,14 @@ impl AppleBackend {
         let program = admit(version, &head, &GPU_F32_REALIZATIONS, load.max_requests)
             .map_err(MetalGraphError::Admission)?;
         // Reshape, Squeeze, Unsqueeze and Identity give their operand's bytes under another shape: no dispatch.
-        let fused = fuse_views(&program).map_err(MetalGraphError::Admission)?;
+        let mut fused = fuse_views(&program).map_err(MetalGraphError::Admission)?;
+        // A Slice or a Concat operand that is one run of bytes is placed, not copied: before the plan is priced.
+        let elided = if placing_copies() {
+            crate::graph_host::place_graph_copies(&program, &mut fused)
+        } else {
+            Vec::new()
+        };
+        note_placed(elided.len());
         let manifest = ExecutionManifest::decode(&head.manifest)
             .map_err(|_| MetalGraphError::Invalid("manifest"))?;
         let ledger =
@@ -235,6 +242,7 @@ impl AppleBackend {
                 model: None,
                 program: Arc::new(program),
                 fused: Arc::new(fused),
+                elided: Arc::new(elided),
                 seats: load.seats,
                 max_requests: load.max_requests,
                 arena,
@@ -670,6 +678,7 @@ impl AppleBackend {
         }
         let program = Arc::clone(&record.program);
         let fused = Arc::clone(&record.fused);
+        let elided = Arc::clone(&record.elided);
         let mut symbols_of = Vec::with_capacity(requests.len());
         for request in requests.iter() {
             symbols_of.push(check_request(&program, request)?);
@@ -769,6 +778,7 @@ impl AppleBackend {
                 .run_graph(
                     &program,
                     &fused,
+                    &elided,
                     symbols,
                     &record.weight_offsets,
                     &mut record.kept,
@@ -898,6 +908,83 @@ static OVERLAPPED_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 ))]
 pub(crate) fn overlapped_calls() -> u64 {
     OVERLAPPED_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static PLACING_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static LAST_PLACED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a load places its copies: always, but in the card control that loads a graph both ways.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+fn placing_copies() -> bool {
+    PLACING_COPIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+)))]
+const fn placing_copies() -> bool {
+    true
+}
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+fn note_placed(dispatches: usize) {
+    LAST_PLACED.store(dispatches, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+)))]
+const fn note_placed(_dispatches: usize) {}
+
+/// The control's switch: the loads that follow keep every Slice and Concat part a copy dispatch
+/// (`false`) or place the contiguous ones (`true`, what every load outside the control does).
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn place_copies_at_loads(on: bool) {
+    PLACING_COPIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The dispatches the last begun load's placement took out of its list.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn last_load_placed() -> usize {
+    LAST_PLACED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

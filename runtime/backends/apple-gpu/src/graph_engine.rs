@@ -187,6 +187,8 @@ pub(crate) struct GraphEngine {
 pub(crate) struct GraphJob<'a> {
     pub(crate) program: &'a GraphProgram,
     pub(crate) fused: &'a FusedProgram,
+    /// The dispatches the load's placement took out: `(the step of fused.steps, its dispatch)`, ascending.
+    pub(crate) elided: &'a [(usize, usize)],
     pub(crate) symbols: &'a BTreeMap<u32, (u64, u64)>,
     pub(crate) weight_offsets: &'a [u64],
 }
@@ -729,19 +731,29 @@ impl GraphEngine {
                         .ok_or_else(|| invalid("a value size that cannot be evaluated"))?,
                 })
             };
-            for step in &job.fused.steps {
+            for (step_index, step) in job.fused.steps.iter().enumerate() {
                 match step {
                     FusedStep::Node {
                         node, reads, write, ..
                     } => {
-                        let made =
+                        let mut made =
                             self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
+                        // A dispatch the load placed is not run: its bytes already lie where it would copy them.
+                        let all = made.len();
+                        let mut part = 0;
+                        made.retain(|_| {
+                            part += 1;
+                            job.elided.binary_search(&(step_index, part - 1)).is_err()
+                        });
+                        if made.is_empty() {
+                            continue;
+                        }
                         let mut own = chain::Access {
-                            exact: made.len() == 1,
+                            exact: all == 1,
                             reads: reads.iter().map(|r| range(*r)).collect::<Result<_, _>>()?,
                             write: Some(range(*write)?),
                         };
-                        if made.len() != 1 {
+                        if all != 1 {
                             // Several dispatches share the node, each reading some of the node's
                             // operands and writing a part of its result (which a later one of
                             // them may read): every one of them is held to read all of both and

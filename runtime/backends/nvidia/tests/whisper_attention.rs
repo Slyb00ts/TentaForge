@@ -1,17 +1,19 @@
 // =============================================================================
-// File: sm86_whisper_attention.rs
-// Description: `kv_scores_f16` followed by `kv_attend_f16` (the keys spread over blocks, the values through a `cp.async`
-//              ring) against the fused `kv_attention_f16`: every output bit for bit, for position counts around the
-//              128-key and 64-position tile boundaries, several rows over several seats and heads, rows of different
-//              lengths. Ignored by default (a GPU process on card 0); run by name with `--ignored`.
-// Example: CUDA_DEVICE_ORDER=PCI_BUS_ID cargo test -p tenta-backend-nvidia --test sm86_whisper_attention -- --ignored --nocapture
+// File: whisper_attention.rs
+// Description: The decode step's two attention roads against the fused definition `kv_attention_f16`, on the card the
+//              test opens (any target): `kv_scores_f16` followed by `kv_attend_f16` (the keys spread over blocks, the
+//              values through a `cp.async` ring) and `kv_attention_ring_f16` (the same in one launch, each thread
+//              scoring its own positions). Every output bit for bit, for position counts around the 128-key and
+//              64-position tile boundaries, several rows over several seats and heads, rows of different lengths.
+//              Ignored by default (a GPU process on card 0); run by name with `--ignored`.
+// Example: CUDA_DEVICE_ORDER=PCI_BUS_ID cargo test -p tenta-backend-nvidia --test whisper_attention -- --ignored --nocapture
 // =============================================================================
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use tenta_backend_nvidia::driver::{Arg, Driver, ModuleMap};
 use tenta_backend_nvidia::emitter::kernels::whisper_kernels::{
     kv_attend_f16, kv_attend_launch_config, kv_attention_f16, kv_attention_launch_config,
-    kv_scores_f16, kv_scores_launch_config,
+    kv_attention_ring_f16, kv_scores_f16, kv_scores_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -46,18 +48,23 @@ fn u32s(values: &[u32]) -> Vec<u8> {
 
 #[test]
 #[ignore = "opens card 0"]
-fn the_split_attention_is_the_fused_kernels_bits() {
+fn the_split_and_the_one_launch_attention_are_the_fused_kernels_bits() {
     let driver = Driver::load().expect("libcuda loads");
     let card = driver.open(0).expect("open");
-    assert_eq!(card.info().compute_capability, (8, 6));
+    let target = if card.info().compute_capability.0 >= 12 {
+        Target::Sm121a
+    } else {
+        Target::Sm86
+    };
     let map = ModuleMap::new();
     let load = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         map.load(&card, &kernel.descriptor, &kernel.image)
             .expect("loads")
     };
-    let fused = load(kv_attention_f16(Target::Sm86, 64).unwrap());
-    let scores_kernel = load(kv_scores_f16(Target::Sm86).unwrap());
-    let attend = load(kv_attend_f16(Target::Sm86).unwrap());
+    let fused = load(kv_attention_f16(target, 64).unwrap());
+    let scores_kernel = load(kv_scores_f16(target).unwrap());
+    let attend = load(kv_attend_f16(target).unwrap());
+    let ring = load(kv_attention_ring_f16(target).unwrap());
     let mut rng = Rng(0x1f83_d9ab_fb41_bd6b);
     let (heads, seats, positions) = (3usize, 3usize, 2048usize);
     let width = heads * 64;
@@ -89,12 +96,14 @@ fn the_split_attention_is_the_fused_kernels_bits() {
     sd.write(&u32s(&slots)).unwrap();
     ld.write(&u32s(&lens)).unwrap();
     let scores = card.alloc(rows * heads * positions * 4).unwrap();
-    let (want, got) = (
+    let (want, got, got_ring) = (
+        card.alloc(rows * width * 2).unwrap(),
         card.alloc(rows * width * 2).unwrap(),
         card.alloc(rows * width * 2).unwrap(),
     );
     want.fill(0xff).unwrap();
     got.fill(0x7f).unwrap();
+    got_ring.fill(0x3f).unwrap();
     let scale = 0.125_f32;
     let (h, ss, st) = (heads as u32, slot_stride as u32, positions as u32);
     let c = kv_attention_launch_config(rows as u32, h).unwrap();
@@ -150,16 +159,42 @@ fn the_split_attention_is_the_fused_kernels_bits() {
             None,
         )
         .expect("attend");
+    let c = kv_attention_launch_config(rows as u32, h).unwrap();
+    ring.launch(
+        &c,
+        &[
+            Arg::Ptr(&qd),
+            Arg::Ptr(&kd),
+            Arg::Ptr(&vd),
+            Arg::Ptr(&sd),
+            Arg::Ptr(&ld),
+            Arg::Ptr(&got_ring),
+            Arg::U32(h),
+            Arg::U32(ss),
+            Arg::U32(scale.to_bits()),
+        ],
+        None,
+    )
+    .expect("ring");
     card.synchronize().unwrap();
     let read = |buffer: &tenta_backend_nvidia::driver::DeviceBuffer| {
         let mut bytes = vec![0u8; rows * width * 2];
         buffer.read(&mut bytes).unwrap();
         bytes
     };
-    let (want, got) = (read(&want), read(&got));
+    let (want, got, got_ring) = (read(&want), read(&got), read(&got_ring));
     for (r, length) in lengths.iter().enumerate() {
         let span = r * width * 2..(r + 1) * width * 2;
-        assert_eq!(want[span.clone()], got[span], "row {r}, {length} positions");
+        assert_eq!(
+            want[span.clone()],
+            got[span.clone()],
+            "the split pair, row {r}, {length} positions"
+        );
+        assert_eq!(
+            want[span.clone()],
+            got_ring[span],
+            "the one launch, row {r}, {length} positions"
+        );
     }
     eprintln!("{rows} rows of {heads} heads over {lengths:?} positions: bit-identical");
 }

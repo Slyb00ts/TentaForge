@@ -319,6 +319,41 @@ fn whisper_base_transcribes_the_jfk_clip_through_the_speech_words() {
     let other = transcribe(&mut served, 1, 40);
     assert_ne!(other, first, "seat 1 reads its own region");
     println!("seat 1 (shifted window): {other:?}");
+
+    // **a decode row is the same bits alone and beside another seat's row, in either order** (the solo-versus-N rule
+    // of the family): each seat steps again a token it already holds at its position, alone, then the two in one step
+    {
+        assert!(other.len() > 2, "seat 1 decoded at least three tokens");
+        let at = |tokens: &[u32], slot: u32, index: usize| StepRow {
+            slot,
+            token: tokens[index],
+            position: (PROMPT.len() + index) as u32,
+        };
+        let (row0, row1) = (at(&first, 0, 3), at(&other, 1, 2));
+        let engine = served.engine_mut();
+        let mut bits = |rows: &[StepRow]| -> Vec<Vec<u32>> {
+            engine.step(rows, 1).expect("a decode step");
+            (0..rows.len())
+                .map(|row| {
+                    let logits = engine.logits(row).expect("the row's logits");
+                    logits.iter().map(|value| value.to_bits()).collect()
+                })
+                .collect()
+        };
+        let alone0 = bits(&[row0]).remove(0);
+        let alone1 = bits(&[row1]).remove(0);
+        assert_ne!(alone0, alone1, "the two seats answer different rows");
+        let together = bits(&[row0, row1]);
+        assert!(
+            together[0] == alone0 && together[1] == alone1,
+            "a row beside another seat's is not its bits alone"
+        );
+        let reversed = bits(&[row1, row0]);
+        assert!(
+            reversed[0] == alone1 && reversed[1] == alone0,
+            "a row's bits depend on its place in the step"
+        );
+    }
     assert!(
         served.encode_features(0, bins, 3000, &mel).is_err(),
         "a seat that holds positions is refused"

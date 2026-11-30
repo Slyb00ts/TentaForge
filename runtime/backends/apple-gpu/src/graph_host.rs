@@ -25,7 +25,8 @@ use tenta_execution_artifact::{
     onnx_graph_body_hash, onnx_graph_dtype_width,
 };
 use tenta_schedule::graph::{
-    FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, ValueLocation,
+    CopyPlacement, Dim, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, PlacedCopy,
+    PlacedStep, ValueLocation, place_copies,
 };
 
 /// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
@@ -201,6 +202,8 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) model: Option<u64>,
     pub(crate) program: Arc<GraphProgram>,
     pub(crate) fused: Arc<FusedProgram>,
+    /// The dispatches the load's placement took out of the list (`place_graph_copies`).
+    pub(crate) elided: Arc<Vec<(usize, usize)>>,
     pub(crate) seats: u32,
     pub(crate) max_requests: u32,
     /// One seat's arena in bytes (the plan's, page-charged). The answered `arena_bytes_per_seat`
@@ -506,4 +509,202 @@ pub(crate) fn tap_filter_bytes(filters: &[TapFilter]) -> usize {
         .iter()
         .map(|(_, m, c, taps)| tap_weight_bytes(*m as usize, *c as usize, *taps as usize))
         .sum()
+}
+
+/// A value's extents where every one is static.
+fn static_dims(program: &GraphProgram, value: u32) -> Option<Vec<u64>> {
+    let dims = program.dims.get(value as usize)?;
+    dims.iter()
+        .all(|dim| matches!(dim, Dim::Static(_)))
+        .then(|| program.max_dims(value))
+        .flatten()
+}
+
+/// **A Slice that is one run of its source's bytes**: `(the source, the run's first byte)`. Every
+/// step is one, the extents are static, and at most one axis is cut, with nothing but extents of
+/// one before it. The first index of an axis is the one the engine's Slice dispatch reads.
+fn slice_window(
+    program: &GraphProgram,
+    node: usize,
+    reads: &[u32],
+    write: u32,
+) -> Option<(u32, u64)> {
+    let GraphOp::Slice {
+        starts,
+        axes,
+        steps,
+        ..
+    } = &program.nodes.get(node)?.op
+    else {
+        return None;
+    };
+    let [source] = reads else { return None };
+    let dims = static_dims(program, *source)?;
+    let out = static_dims(program, write)?;
+    if out.len() != dims.len() {
+        return None;
+    }
+    let rank = i64::try_from(dims.len()).ok()?;
+    let mut first = vec![0_u64; dims.len()];
+    for (k, axis) in axes.iter().enumerate() {
+        let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis }).ok()?;
+        let extent = i64::try_from(*dims.get(axis)?).ok()?;
+        if *steps.get(k)? != 1 {
+            return None;
+        }
+        let start = *starts.get(k)?;
+        let start = if start < 0 { start + extent } else { start };
+        first[axis] = u64::try_from(start.clamp(0, extent)).ok()?;
+    }
+    let mut at = 0_u64;
+    let mut stride = 1_u64;
+    let mut cut = None;
+    for axis in (0..dims.len()).rev() {
+        if first[axis].checked_add(out[axis])? > dims[axis] || out[axis] == 0 {
+            return None;
+        }
+        if out[axis] != dims[axis] {
+            if cut.is_some() {
+                return None;
+            }
+            cut = Some(axis);
+        }
+        at = at.checked_add(first[axis].checked_mul(stride)?)?;
+        stride = stride.checked_mul(dims[axis])?;
+    }
+    if let Some(axis) = cut
+        && dims[..axis].iter().any(|extent| *extent != 1)
+    {
+        return None;
+    }
+    let count: u64 = dims.iter().product();
+    let width = program
+        .bytes_with(*source, &program.symbol_bounds)?
+        .checked_div(count)?;
+    Some((*source, at.checked_mul(width)?))
+}
+
+/// **The part of a Concat that is one run of the result's bytes**: the byte it lands at. The
+/// extents are static and nothing but extents of one lies before the axis, so operand `part` lands
+/// whole after the operands before it.
+fn concat_part_run(
+    program: &GraphProgram,
+    node: usize,
+    reads: &[u32],
+    write: u32,
+    part: usize,
+) -> Option<u64> {
+    let GraphOp::Concat { axis } = &program.nodes.get(node)?.op else {
+        return None;
+    };
+    let out = static_dims(program, write)?;
+    let rank = i64::try_from(out.len()).ok()?;
+    let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis }).ok()?;
+    if out.get(..axis)?.iter().any(|extent| *extent != 1) {
+        return None;
+    }
+    let mut at = 0_u64;
+    for earlier in reads.get(..part)? {
+        static_dims(program, *earlier)?;
+        at = at.checked_add(program.bytes_with(*earlier, &program.symbol_bounds)?)?;
+    }
+    static_dims(program, *reads.get(part)?)?;
+    Some(at)
+}
+
+/// **Places the copies a run need not make** (`tenta_schedule::graph::place_copies`, the ADR-0045
+/// amendment of 2026-11-30): a Slice that is one run of its source's bytes is those bytes, and an
+/// operand of a Concat that lands as one run of the result is written there by the dispatch that
+/// computes it. `fused` takes the plan without them; the answer names the dispatches that go as
+/// `(the step of fused.steps, the dispatch of that step)`, ascending: a Concat is a dispatch an
+/// operand, every other node one. A program with nothing to place keeps its plan and answers none.
+///
+/// The views are `fuse_views`'s: a Reshape, Squeeze, Unsqueeze or Identity of one operand that is
+/// no output port and that the fused list does not run.
+pub(crate) fn place_graph_copies(
+    program: &GraphProgram,
+    fused: &mut FusedProgram,
+) -> Vec<(usize, usize)> {
+    let run: std::collections::BTreeSet<usize> = fused
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            FusedStep::Node { node, .. } => Some(*node),
+            FusedStep::PortCopy { .. } => None,
+        })
+        .collect();
+    let mut views: BTreeMap<u32, u32> = BTreeMap::new();
+    for (index, node) in program.nodes.iter().enumerate() {
+        let view = matches!(
+            node.op,
+            GraphOp::Reshape
+                | GraphOp::Squeeze { .. }
+                | GraphOp::Unsqueeze { .. }
+                | GraphOp::Identity
+        );
+        if view
+            && !run.contains(&index)
+            && let [source] = node.operands.as_slice()
+        {
+            let bytes = *views.get(source).unwrap_or(source);
+            views.insert(node.result, bytes);
+        }
+    }
+    let mut placed = Vec::new();
+    let mut names = Vec::new();
+    for (index, step) in fused.steps.iter().enumerate() {
+        match step {
+            FusedStep::Node {
+                node, reads, write, ..
+            } => {
+                if matches!(
+                    program.nodes.get(*node).map(|n| &n.op),
+                    Some(GraphOp::Concat { .. })
+                ) {
+                    for (part, operand) in reads.iter().enumerate() {
+                        placed.push(PlacedStep {
+                            reads: vec![*operand],
+                            write: Some(*write),
+                            copy: concat_part_run(program, *node, reads, *write, part).map_or(
+                                PlacedCopy::None,
+                                |at| PlacedCopy::Part {
+                                    operand: *operand,
+                                    at,
+                                },
+                            ),
+                        });
+                        names.push((index, part));
+                    }
+                    continue;
+                }
+                placed.push(PlacedStep {
+                    reads: reads.clone(),
+                    write: Some(*write),
+                    copy: slice_window(program, *node, reads, *write).map_or(
+                        PlacedCopy::None,
+                        |(source, at)| PlacedCopy::Window { source, at },
+                    ),
+                });
+                names.push((index, 0));
+            }
+            FusedStep::PortCopy { value, .. } => {
+                placed.push(PlacedStep {
+                    reads: vec![*value],
+                    write: None,
+                    copy: PlacedCopy::None,
+                });
+                names.push((index, 0));
+            }
+        }
+    }
+    let Ok(Some(CopyPlacement { elided, arena, .. })) =
+        place_copies(program, &fused.arena, &views, &placed)
+    else {
+        return Vec::new();
+    };
+    fused.arena = arena;
+    elided
+        .into_iter()
+        .filter_map(|at| names.get(at).copied())
+        .collect()
 }

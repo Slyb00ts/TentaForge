@@ -407,6 +407,7 @@ mod imp {
             &self,
             program: &tenta_schedule::graph::GraphProgram,
             fused: &tenta_schedule::graph::FusedProgram,
+            elided: &[(usize, usize)],
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
             kept: &mut PlatformKeptRun,
@@ -423,6 +424,7 @@ mod imp {
             let job = crate::graph_engine::GraphJob {
                 program,
                 fused,
+                elided,
                 symbols,
                 weight_offsets,
             };
@@ -2989,6 +2991,7 @@ mod imp {
             &self,
             _program: &tenta_schedule::graph::GraphProgram,
             _fused: &tenta_schedule::graph::FusedProgram,
+            _elided: &[(usize, usize)],
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
             _kept: &mut PlatformKeptRun,

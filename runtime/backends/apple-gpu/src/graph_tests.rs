@@ -108,6 +108,7 @@ fn the_s3_cases_on_the_metal_programs() {
         let job = GraphJob {
             program: &program,
             fused: &fused,
+            elided: &[],
             symbols: &symbols,
             weight_offsets: &offsets,
         };

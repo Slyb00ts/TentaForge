@@ -602,6 +602,154 @@ fn every_request_of_a_call_answers_the_bytes_it_answers_alone() {
     });
 }
 
+/// A graph of the placed-copies control: its name, its document, its input's extents and the
+/// dispatches its placement takes out.
+type PlacedCase = (&'static str, Vec<u8>, [u64; 4], usize);
+
+/// A split block written by hand: a computed value cut in two halves, one of them computed on twice,
+/// the four joined, the join computed on, and two of the joined values read again afterwards into
+/// the output's own Concat (a port's parts stay copies). Placed, the two halves are the bytes of
+/// the value they cut and all four operands are written where the join lies: six dispatches go.
+fn split_block_document() -> Vec<u8> {
+    use crate::graph_ops_tests::{int_attribute, int64s, model, node, value_info};
+    model(
+        &[
+            node("Relu", &["x"], &["x0"], &[]),
+            node(
+                "Split",
+                &["x0", "sizes"],
+                &["a", "b"],
+                &[int_attribute("axis", 1)],
+            ),
+            node("Relu", &["b"], &["c"], &[]),
+            node("Sigmoid", &["c"], &["d"], &[]),
+            node(
+                "Concat",
+                &["a", "b", "c", "d"],
+                &["j"],
+                &[int_attribute("axis", 1)],
+            ),
+            node("Relu", &["j"], &["k"], &[]),
+            node("Add", &["c", "d"], &["e"], &[]),
+            node("Concat", &["k", "e"], &["y"], &[int_attribute("axis", 1)]),
+        ],
+        &[int64s("sizes", &[16, 16])],
+        &[value_info("x", &[1, 32, 8, 8])],
+        &value_info("y", &[1, 80, 8, 8]),
+        13,
+    )
+}
+
+/// **The placed copies answer the copy dispatches' bytes** (the ADR-0045 amendment of 2026-11-30,
+/// `place_graph_copies` over the shared `place_copies`). A written split block and the five
+/// detectors are each loaded with every Slice and Concat part a copy dispatch, then with the
+/// contiguous ones placed, and answer two inputs each: every output byte is equal. The placed
+/// load of the split block and of each YOLO graph runs fewer dispatches, and its promise closes at
+/// its seal as the other's does.
+///
+/// **Mutation.** `place_graph_copies` keeps the arena plan it had (the dispatches go, the values
+/// stay where they lay): the split block's and every YOLO's outputs differ.
+#[test]
+#[ignore = "runs a written graph and the five detectors on the Metal device through the plugin words"]
+fn the_placed_copies_answer_the_copy_dispatches_bytes() {
+    struct Placing;
+    impl Drop for Placing {
+        fn drop(&mut self) {
+            crate::executor::graph_words::place_copies_at_loads(true);
+        }
+    }
+    let file = |relative: &str| std::fs::read(tenta_test_models::cached(relative)).ok();
+    // (name, the document, the input's extents, the dispatches its placement takes out)
+    let mut graphs: Vec<PlacedCase> =
+        vec![("the split block", split_block_document(), [1, 32, 8, 8], 6)];
+    for (name, relative, dims, placed) in [
+        (
+            "yunet",
+            "yunet/face_detection_yunet_2023mar.onnx",
+            [1, 3, 640, 640],
+            0,
+        ),
+        ("scrfd", "scrfd/det_500m.onnx", [1, 3, 640, 640], 0),
+        ("yolox-tiny", "yolox/yolox_tiny.onnx", [1, 3, 416, 416], 36),
+        (
+            "yolov8n-pose",
+            "yolov8n-pose/onnx/model.onnx",
+            [1, 3, 640, 640],
+            66,
+        ),
+        (
+            "yolo11n-face",
+            "yolo11n-face/model.onnx",
+            [1, 3, 640, 640],
+            73,
+        ),
+    ] {
+        match file(relative) {
+            Some(bytes) => graphs.push((name, bytes, dims, placed)),
+            None => eprintln!("SKIPPED in part: {name} is not cached"),
+        }
+    }
+    with_session(|session, source, _charges| {
+        let _restore = Placing;
+        for (name, document, dims, want) in &graphs {
+            let inputs: Vec<HostTensor> = [9100_u64, 9113]
+                .iter()
+                .map(|seed| HostTensor {
+                    dtype: tenta_reference::onnx::DTYPE_F32,
+                    bytes: pixels(*seed, dims.iter().product::<u64>() as usize),
+                    dims: dims.to_vec(),
+                })
+                .collect();
+            let mut answers = Vec::new();
+            let mut taken = [0_usize; 2];
+            for (k, placing) in [false, true].into_iter().enumerate() {
+                crate::executor::graph_words::place_copies_at_loads(placing);
+                let graph = session
+                    .load_onnx(source, document, Vec::new(), 1, 1)
+                    .unwrap_or_else(|f| panic!("{name}: {:?}", f.cause));
+                taken[k] = crate::executor::graph_words::last_load_placed();
+                assert_eq!(
+                    crate::executor::graph_words::seal_promise_left(),
+                    0,
+                    "{name}: the load's promise closes at its seal (placing {placing})"
+                );
+                let bytes: Vec<Vec<Vec<u8>>> = inputs
+                    .iter()
+                    .map(|input| {
+                        session
+                            .run_many_on(source, &graph, 0, &[(&[input.view(0)], None)])
+                            .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                            .remove(0)
+                            .outputs
+                            .into_iter()
+                            .map(|o| o.bytes)
+                            .collect()
+                    })
+                    .collect();
+                session
+                    .release(source, graph)
+                    .map_err(|(_, r)| r)
+                    .expect("released");
+                answers.push(bytes);
+            }
+            assert_eq!(
+                taken[0], 0,
+                "{name}: the unplaced load takes no dispatch out"
+            );
+            assert_eq!(taken[1], *want, "{name}: dispatches placed");
+            assert!(
+                answers[0][0] != answers[0][1],
+                "{name}: the two inputs answer differently"
+            );
+            assert!(
+                answers[0] == answers[1],
+                "{name}: the placed load's bytes differ from the copy dispatches'"
+            );
+            eprintln!("{name}: {} dispatches placed, bytes equal", taken[1]);
+        }
+    });
+}
+
 fn splitmix(seed: u64, count: usize) -> Vec<u64> {
     let mut state = seed;
     (0..count)

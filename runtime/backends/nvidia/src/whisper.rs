@@ -172,6 +172,17 @@ pub(crate) struct Weights<'a> {
     pub(crate) n: u32,
 }
 
+/// **Whether the cross-attention of a decode step is one launch (`kv_attention_ring_f16`) or the split pair
+/// (`kv_scores_f16`, then `kv_attend_f16`), a table keyed by target.** The two roads and the fused definition
+/// (`kv_attention_f16`) answer the same bits (`tests/whisper_attention.rs` holds all three together on the card it
+/// opens), so the choice is time alone: on the GB10 the one launch took 22 % (large-v3-turbo) and 22 % (small) less
+/// than the pair over the 1500 positions of a window (`evidence/TF-P02-104/gb10-whisper-step-20261130.md`); the other
+/// targets keep the pair until they measure it. The self-attention, at most the text context's positions, is the one
+/// launch everywhere.
+const fn cross_in_one_launch(target: Target) -> bool {
+    matches!(target, Target::Sm121a)
+}
+
 /// The product of `rows` rows of `x` (half precision, `w.k` columns) with `w`, into `out` as the flags say (see `f16_gemm`):
 /// `segments.0` rows of the product to a segment, segments `segments.1` values apart. Which kernel runs is a function of the
 /// shape alone.
@@ -297,7 +308,9 @@ struct Kernels {
     im2col: Function,
     gather: Function,
     flash: Function,
-    attention: Function,
+    /// The attention of one launch (`kv_attention_ring_f16`).
+    ring: Function,
+    /// The split pair, where [`cross_in_one_launch`] keeps it.
     scores: Function,
     attend: Function,
     kv_store: Function,
@@ -351,6 +364,8 @@ pub struct NvidiaWhisperEngine {
     stream: Stream,
     /// The decode steps recorded as graphs, by row count.
     graph_set: DecodeGraphSet,
+    /// [`cross_in_one_launch`] of the card's target.
+    cross_ring: bool,
     shape: NvidiaWhisperShape,
     seats: usize,
     max_rows: usize,
@@ -692,9 +707,9 @@ impl NvidiaWhisperEngine {
                 e(encoder_flash::encoder_flash_attention_f16_half_out(t, 64))?,
                 &mut keep,
             )?,
-            attention: load_kernel(
+            ring: load_kernel(
                 card,
-                e(whisper_kernels::kv_attention_f16(t, 64))?,
+                e(whisper_kernels::kv_attention_ring_f16(t))?,
                 &mut keep,
             )?,
             scores: load_kernel(card, e(whisper_kernels::kv_scores_f16(t))?, &mut keep)?,
@@ -915,6 +930,7 @@ impl NvidiaWhisperEngine {
                 .create_stream(crate::driver::StreamKind::blocking())
                 .map_err(fail)?,
             graph_set: DecodeGraphSet::new(usize::MAX),
+            cross_ring: cross_in_one_launch(t),
             shape,
             seats,
             max_rows,
@@ -1507,7 +1523,7 @@ impl NvidiaWhisperEngine {
             )?;
             let c =
                 whisper_kernels::kv_attention_launch_config(m, heads).ok_or("attention launch")?;
-            self.kernels.attention.launch(
+            self.kernels.ring.launch(
                 c.grid,
                 c.block,
                 0,
@@ -1550,43 +1566,63 @@ impl NvidiaWhisperEngine {
                 .cross
                 .view((l * 2 + 1) * plane, self.cross.len() - (l * 2 + 1) * plane)
                 .map_err(fail)?;
-            let keys_scored = whisper_kernels::kv_scores_launch_config(m, heads, audio_context)
-                .ok_or("scores launch")?;
-            self.kernels.scores.launch(
-                keys_scored.grid,
-                keys_scored.block,
-                0,
-                &[
-                    Arg::Ptr(&s.q),
-                    Arg::View(&keys),
-                    Arg::Ptr(&s.slots),
-                    Arg::Ptr(&s.cross_lens),
-                    Arg::Ptr(&s.scores),
-                    Arg::U32(heads),
-                    Arg::U32(cross_stride),
-                    Arg::U32(audio_context),
-                    f(scale),
-                ],
-                Some(&self.stream),
-            )?;
             let attended =
                 whisper_kernels::kv_attend_launch_config(m, heads).ok_or("attention launch")?;
-            self.kernels.attend.launch(
-                attended.grid,
-                attended.block,
-                0,
-                &[
-                    Arg::View(&values),
-                    Arg::Ptr(&s.slots),
-                    Arg::Ptr(&s.cross_lens),
-                    Arg::Ptr(&s.scores),
-                    Arg::Ptr(&s.attended),
-                    Arg::U32(heads),
-                    Arg::U32(cross_stride),
-                    Arg::U32(audio_context),
-                ],
-                Some(&self.stream),
-            )?;
+            if self.cross_ring {
+                self.kernels.ring.launch(
+                    attended.grid,
+                    attended.block,
+                    0,
+                    &[
+                        Arg::Ptr(&s.q),
+                        Arg::View(&keys),
+                        Arg::View(&values),
+                        Arg::Ptr(&s.slots),
+                        Arg::Ptr(&s.cross_lens),
+                        Arg::Ptr(&s.attended),
+                        Arg::U32(heads),
+                        Arg::U32(cross_stride),
+                        f(scale),
+                    ],
+                    Some(&self.stream),
+                )?;
+            } else {
+                let keys_scored = whisper_kernels::kv_scores_launch_config(m, heads, audio_context)
+                    .ok_or("scores launch")?;
+                self.kernels.scores.launch(
+                    keys_scored.grid,
+                    keys_scored.block,
+                    0,
+                    &[
+                        Arg::Ptr(&s.q),
+                        Arg::View(&keys),
+                        Arg::Ptr(&s.slots),
+                        Arg::Ptr(&s.cross_lens),
+                        Arg::Ptr(&s.scores),
+                        Arg::U32(heads),
+                        Arg::U32(cross_stride),
+                        Arg::U32(audio_context),
+                        f(scale),
+                    ],
+                    Some(&self.stream),
+                )?;
+                self.kernels.attend.launch(
+                    attended.grid,
+                    attended.block,
+                    0,
+                    &[
+                        Arg::View(&values),
+                        Arg::Ptr(&s.slots),
+                        Arg::Ptr(&s.cross_lens),
+                        Arg::Ptr(&s.scores),
+                        Arg::Ptr(&s.attended),
+                        Arg::U32(heads),
+                        Arg::U32(cross_stride),
+                        Arg::U32(audio_context),
+                    ],
+                    Some(&self.stream),
+                )?;
+            }
             self.gemm(
                 &s.attended,
                 &layer.cross.out,

@@ -870,31 +870,66 @@ pub fn kv_scores_launch_config(rows: u32, heads: u32, max_len: u32) -> Option<La
 ///
 /// # Errors
 /// Only a builder error.
-#[allow(clippy::too_many_lines)]
 pub fn kv_attend_f16(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "kv_attend_f16")?;
+    attend_kernel(target, false)
+}
+
+/// Builds `kv_attention_ring_f16`: [`kv_attention_f16`] in one launch with the loads of the split pair. Each thread
+/// scores its positions `t, t + 128, ...` as `kv_scores_f16` does (the query's 64 values in registers, a key's 64 halves
+/// in eight 16-byte loads, fused multiply-adds in ascending `i`, times `scale`), and the rest is `kv_attend_f16`'s (the
+/// same reductions, the values through the `cp.async` ring in ascending position), so the output bits are the fused
+/// kernel's. Parameters `q`, `k`, `v`, `row_slot`, `row_len`, `out`, `heads`, `slot_stride`, `scale`, as
+/// [`kv_attention_f16`]'s; block `(128, 1, 1)`, launch [`kv_attention_launch_config`]. `row_len` at most
+/// [`WHISPER_MAX_KEYS`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn kv_attention_ring_f16(target: Target) -> Result<PtxKernel, EmitError> {
+    attend_kernel(target, true)
+}
+
+/// [`kv_attend_f16`] (`own_scores` false: the scores are read from the buffer `kv_scores_f16` wrote) or
+/// [`kv_attention_ring_f16`] (`own_scores` true: every thread computes the scores of its own positions).
+#[allow(clippy::too_many_lines)]
+fn attend_kernel(target: Target, own_scores: bool) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(
+        target,
+        if own_scores {
+            "kv_attention_ring_f16"
+        } else {
+            "kv_attend_f16"
+        },
+    )?;
     k.exact_block([128, 1, 1])?;
     // the probabilities, the warp partials of a reduction, the value tiles
     let tiles_at = 4 * WHISPER_MAX_KEYS + 64;
     k.shared(tiles_at + VALUE_STAGES * VALUE_TILE_BYTES, 0);
-    for name in ["v", "row_slot", "row_len", "scores", "out"] {
+    let pointers: &[&str] = if own_scores {
+        &["q", "k", "v", "row_slot", "row_len", "out"]
+    } else {
+        &["v", "row_slot", "row_len", "scores", "out"]
+    };
+    for name in pointers {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["heads", "slot_stride", "stride"] {
+    let words: &[&str] = if own_scores {
+        &["heads", "slot_stride"]
+    } else {
+        &["heads", "slot_stride", "stride"]
+    };
+    for name in words {
         k.param(name, ArgKind::U32)?;
     }
-    let (vp, row_slot, row_len, scores, out) = (
+    if own_scores {
+        k.param("scale", ArgKind::F32)?;
+    }
+    let (vp, row_slot, row_len, out) = (
         k.ld_param("v")?,
         k.ld_param("row_slot")?,
         k.ld_param("row_len")?,
-        k.ld_param("scores")?,
         k.ld_param("out")?,
     );
-    let (heads, slot_stride, stride) = (
-        k.ld_param("heads")?,
-        k.ld_param("slot_stride")?,
-        k.ld_param("stride")?,
-    );
+    let (heads, slot_stride) = (k.ld_param("heads")?, k.ld_param("slot_stride")?);
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -977,16 +1012,75 @@ pub fn kv_attend_f16(target: Target) -> Result<PtxKernel, EmitError> {
     }
 
     // the scores into shared memory and the maximum: thread t takes positions t, t + 128, ...
-    k.line(format!("mad.lo.u32 {tmp}, {row}, {heads}, {head};"));
-    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {stride};"));
-    k.line(format!("mad.wide.u32 {sc_addr}, {tmp}, 4, {scores};"));
     k.line(format!("mov.u32 {pos}, {tid};"));
     k.line(format!("mov.b32 {maxv}, 0fFF800000;"));
-    k.label("score_loop")?;
-    k.line(format!("setp.ge.u32 {more}, {pos}, {len};"));
-    k.line(format!("@{more} bra score_done;"));
-    k.line(format!("mad.wide.u32 {addr}, {pos}, 4, {sc_addr};"));
-    k.line(format!("ld.global.f32 {score}, [{addr}];"));
+    if own_scores {
+        let (q, kp, scale) = (k.ld_param("q")?, k.ld_param("k")?, k.ld_param("scale")?);
+        let (qbase, kbase, kaddr) = (rd(&mut k), rd(&mut k), rd(&mut k));
+        // the query's 64 values in registers
+        k.line(format!("mul.lo.u32 {tmp}, {row}, {width};"));
+        k.line(format!("mad.lo.u32 {tmp}, {head}, 64, {tmp};"));
+        k.line(format!("mad.wide.u32 {qbase}, {tmp}, 4, {q};"));
+        let qv: Vec<Reg> = (0..64).map(|_| f(&mut k)).collect();
+        for c in 0..16usize {
+            k.line(format!(
+                "ld.global.nc.v4.f32 {{{},{},{},{}}}, [{qbase}+{}];",
+                qv[4 * c],
+                qv[4 * c + 1],
+                qv[4 * c + 2],
+                qv[4 * c + 3],
+                16 * c
+            ));
+        }
+        // the head's keys of the seat: ((slot * slot_stride + head * 64) + pos * width) * 2
+        k.line(format!("mul.lo.u32 {tmp}, {slot}, {slot_stride};"));
+        k.line(format!("mad.lo.u32 {tmp}, {head}, 64, {tmp};"));
+        k.line(format!("mad.wide.u32 {kbase}, {tmp}, 2, {kp};"));
+        let key_words: Vec<Reg> = (0..4).map(|_| r(&mut k)).collect();
+        let key_halves = [k.reg(RegClass::B16), k.reg(RegClass::B16)];
+        let key_values = [f(&mut k), f(&mut k)];
+        k.label("score_loop")?;
+        k.line(format!("setp.ge.u32 {more}, {pos}, {len};"));
+        k.line(format!("@{more} bra score_done;"));
+        k.line(format!("mul.lo.u32 {tmp}, {pos}, {width};"));
+        k.line(format!("mad.wide.u32 {kaddr}, {tmp}, 2, {kbase};"));
+        k.line(format!("mov.b32 {score}, 0f00000000;"));
+        for c in 0..8usize {
+            k.line(format!(
+                "ld.global.v4.u32 {{{},{},{},{}}}, [{kaddr}+{}];",
+                key_words[0],
+                key_words[1],
+                key_words[2],
+                key_words[3],
+                16 * c
+            ));
+            for (w, word) in key_words.iter().enumerate() {
+                k.line(format!(
+                    "mov.b32 {{{}, {}}}, {word};",
+                    key_halves[0], key_halves[1]
+                ));
+                for (h, half) in key_halves.iter().enumerate() {
+                    k.line(format!("cvt.f32.f16 {}, {half};", key_values[h]));
+                    k.line(format!(
+                        "fma.rn.f32 {score}, {}, {}, {score};",
+                        qv[8 * c + 2 * w + h],
+                        key_values[h]
+                    ));
+                }
+            }
+        }
+        k.line(format!("mul.rn.f32 {score}, {score}, {scale};"));
+    } else {
+        let (scores, stride) = (k.ld_param("scores")?, k.ld_param("stride")?);
+        k.line(format!("mad.lo.u32 {tmp}, {row}, {heads}, {head};"));
+        k.line(format!("mul.lo.u32 {tmp}, {tmp}, {stride};"));
+        k.line(format!("mad.wide.u32 {sc_addr}, {tmp}, 4, {scores};"));
+        k.label("score_loop")?;
+        k.line(format!("setp.ge.u32 {more}, {pos}, {len};"));
+        k.line(format!("@{more} bra score_done;"));
+        k.line(format!("mad.wide.u32 {addr}, {pos}, 4, {sc_addr};"));
+        k.line(format!("ld.global.f32 {score}, [{addr}];"));
+    }
     k.line(format!("shl.b32 {tmp}, {pos}, 2;"));
     k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
     k.line(format!("st.shared.f32 [{tmp}], {score};"));
