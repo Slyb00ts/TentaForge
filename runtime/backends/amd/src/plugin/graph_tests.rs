@@ -1037,7 +1037,8 @@ fn count_of(plan: &graph::CardPlan, kernel: GraphKernel) -> usize {
 /// parts) is one strided view (−11), and the `26²` and `13²` levels of its head write their three
 /// Concat parts straight into the `[1, 85, 3549]` Concat, whose own parts for them go (−2; the `52²`
 /// level's result shares bytes with values the later levels use, so it keeps its part): 181 dispatches,
-/// 39 copies.
+/// 39 copies. The 31 parts of its other Concats each land as one run of their result, so the dispatch
+/// that computes the operand writes it there (`place_steps`, −31): 150 dispatches, 8 copies.
 #[test]
 fn the_yolox_plan_lowers_every_direct_conv() {
     let Some(plan) = detector_plan(
@@ -1054,8 +1055,8 @@ fn the_yolox_plan_lowers_every_direct_conv() {
     assert_eq!(named("StridedView"), 1);
     assert_eq!(named("Slice"), 0);
     assert_eq!(named("ConcatInto"), 6);
-    assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 2);
-    assert_eq!(plan.dispatches(), 221 + 31 - 58 - 11 - 2);
+    assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 2 - 31);
+    assert_eq!(plan.dispatches(), 221 + 31 - 58 - 11 - 2 - 31);
     assert_eq!(plan.patches_bytes(), 108 * 208 * 208 * 4);
 }
 
@@ -1081,7 +1082,8 @@ fn the_ppocr_detector_plan_lowers_its_wide_convs() {
     assert_eq!(count_of(&plan, GraphKernel::ConvDirect), 1);
     // the 24 PP-LCNet blocks' HardSigmoid and Mul ride the chain before them (`hardswish_steps`), and four of the ten
     // squeeze-excitation gates' HardSigmoids the chain of their producer (the other six follow a lone Add)
-    assert_eq!(plan.dispatches(), 213 + 3 - 2 * 24 - 4);
+    // and four Concat parts are written where their result lies (`place_steps`)
+    assert_eq!(plan.dispatches(), 213 + 3 - 2 * 24 - 4 - 4);
     assert_eq!(plan.patches_bytes(), 864 * 120 * 120 * 4);
 }
 
@@ -1305,6 +1307,103 @@ pub(super) fn copies_graph_of(batch: u64) -> Vec<u8> {
     )
 }
 
+/// **A split block as the YOLO detectors write it**, with what keeps a copy a copy: `y = Sigmoid(x)`
+/// over `[1, 32, 8, 8]`, its two halves `a` and `b` (Slices on the channel axis), `c = Sigmoid(b)`,
+/// `r = Concat(a, b, c)`; then `d = Mul(b, c)`, which reads both after they were joined, and
+/// `s = Concat(x, d, c)`, whose first operand is the input port and whose last already lies in `r`; the
+/// output is `Concat(MaxPool(r), MaxPool(s))`, `[1, 112, 4, 4]`.
+pub(super) fn placed_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{
+        int_attribute, int64s, ints_attribute, model, node, value_info,
+    };
+    let mut nodes = Vec::new();
+    let mut constants = Vec::new();
+    let mut slice = |nodes: &mut Vec<Vec<u8>>, output: &str, start: i64, end: i64| {
+        let names = [
+            format!("{output}_starts"),
+            format!("{output}_ends"),
+            format!("{output}_axes"),
+            format!("{output}_steps"),
+        ];
+        for (name, value) in names.iter().zip([start, end, 1, 1]) {
+            constants.push(int64s(name, &[1], &[value]));
+        }
+        nodes.push(node(
+            "Slice",
+            &["y", &names[0], &names[1], &names[2], &names[3]],
+            &[output],
+            &[],
+        ));
+    };
+    nodes.push(node("Sigmoid", &["x"], &["y"], &[]));
+    slice(&mut nodes, "a", 0, 16);
+    slice(&mut nodes, "b", 16, 32);
+    let axis = || vec![int_attribute("axis", 1)];
+    let pool = || {
+        vec![
+            ints_attribute("kernel_shape", &[2, 2]),
+            ints_attribute("strides", &[2, 2]),
+        ]
+    };
+    nodes.push(node("Sigmoid", &["b"], &["c"], &[]));
+    nodes.push(node("Concat", &["a", "b", "c"], &["r"], &axis()));
+    nodes.push(node("Mul", &["b", "c"], &["d"], &[]));
+    nodes.push(node("Concat", &["x", "d", "c"], &["s"], &axis()));
+    nodes.push(node("MaxPool", &["r"], &["t"], &pool()));
+    nodes.push(node("MaxPool", &["s"], &["u"], &pool()));
+    nodes.push(node("Concat", &["t", "u"], &["out"], &axis()));
+    model(
+        &nodes,
+        &constants,
+        &[value_info("x", &[1, 32, 8, 8])],
+        &value_info("out", &[1, 112, 4, 4]),
+    )
+}
+
+/// **The copies that are one run of bytes go** in [`placed_graph`] (`place_steps` over the shared
+/// `place_copies`): both Slices and the three parts of `r` (`y` is written where `r` lies and `c`
+/// behind it), and `d`'s part of `s`; the input's part of `s` and `c`'s (it lies in `r`) stay copies,
+/// as the output port's two parts do. The arena holds `r`, `s` and the two pooled values at most, where
+/// the unplaced plan held `y`, `a`, `b` and `c` beside them.
+///
+/// **Mutation.** Place a part whose operand is the input port, or one whose owner lies in another
+/// result already: a figure below changes (and the card control's bytes do).
+#[test]
+fn contiguous_copies_are_placed() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&placed_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let unplaced = {
+        let _switch = graph::UnplacedCopies::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "placed-copies plan operations={:?} barriers={:?} unplaced={:?} arena={} unplaced_arena={}",
+        plan.operations(),
+        plan.barriers(),
+        unplaced.operations(),
+        plan.arena_bytes(),
+        unplaced.arena_bytes()
+    );
+    let named = |list: &[String], name: &str| list.iter().filter(|op| *op == name).count();
+    assert_eq!(named(&unplaced.operations(), "Slice"), 2);
+    assert_eq!(named(&unplaced.operations(), "ConcatPart"), 8);
+    assert_eq!(named(&plan.operations(), "Slice"), 0);
+    assert_eq!(named(&plan.operations(), "ConcatPart"), 4);
+    assert_eq!(plan.dispatches(), unplaced.dispatches() - 6);
+    assert!(plan.arena_bytes() < unplaced.arena_bytes());
+    // a list with no such copy keeps its plan: YuNet's arena is the figure of every earlier control
+    let (head, yunet) = yunet_program();
+    let plan = graph::card_plan(&yunet, weight_offsets(&head), 1, true).expect("planned");
+    let unplaced = {
+        let _switch = graph::UnplacedCopies::for_a_test(&lock);
+        graph::card_plan(&yunet, weight_offsets(&head), 1, true).expect("planned")
+    };
+    assert_eq!(plan.operations(), unplaced.operations());
+    assert_eq!(plan.barriers(), unplaced.barriers());
+    assert_eq!(plan.arena_bytes(), unplaced.arena_bytes());
+}
+
 /// **YOLOX's copies merged** in [`copies_graph`]: the Focus's eight Slices and four Concat parts are
 /// one strided view of `x` (the Concat axis split into the quarter's column and row: firsts `0, 8, 1,
 /// 9`), and each head level's two Concat parts write straight into the `[1, 24, 20]` Concat, whose own
@@ -1318,8 +1417,11 @@ fn yoloxs_copies_merge() {
     let lock = crate::plugin::executor::plugin_lock();
     let (program, offsets) = onnx_program(&copies_graph(), &[]);
     let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    // the separate plan with every copy a dispatch: `place_steps` takes eight of them otherwise (and
+    // none of the merged plan's, whose copies are strided or scattered)
     let separate = {
         let _switch = graph::SeparateCopies::for_a_test(&lock);
+        let _unplaced = graph::UnplacedCopies::for_a_test(&lock);
         graph::card_plan(&program, offsets, 1, true).expect("planned")
     };
     println!(

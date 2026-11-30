@@ -758,17 +758,14 @@ fn yunet_on_the_card() {
             graph.charged_device(),
             before.saturating_sub(loaded)
         );
-        // Host part: the pinned staging of two seats, the geometry blocks (decision (4)) and the
+        // Host part: the pinned staging of two seats (each its inputs, its outputs and its own kernel
+        // arguments: the ADR-0045 note of 2026-11-30), the geometry blocks (decision (4)) and the
         // envelope's queue (its 8 MiB ring, descriptor and signal: `backend_queue_host_bytes`),
         // which this load, the envelope's only one on the card, holds (a later load of the same
         // envelope joins it and is charged without it: ADR-0039 amendment of 2026-11-02).
         assert_eq!(
             graph.charged(),
-            5_472_256
-                + 4_915_200
-                + 540_672
-                + 4_544
-                + tenta_schedule::graph::backend_queue_host_bytes(REALIZATION),
+            2 * 5_472_256 + 4_544 + tenta_schedule::graph::backend_queue_host_bytes(REALIZATION),
             "{mode}: the host part"
         );
         assert!(
@@ -780,7 +777,7 @@ fn yunet_on_the_card() {
             let graphs = backend.graphs();
             assert_eq!(
                 graphs.staging_allocated(),
-                5_472_256 + 4_915_200 + 540_672,
+                2 * 5_472_256,
                 "C35: the backend's pinned staging is the host's figure"
             );
             assert_eq!(
@@ -2384,6 +2381,52 @@ fn both_plans_answer_the_same_bytes(
     removed: [usize; 3],
     without: &dyn Fn(&std::sync::MutexGuard<'static, ()>) -> Box<dyn std::any::Any>,
 ) {
+    let real: [RealModel; 3] = [
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+            [1, 3, 416, 416],
+            removed[0],
+        ),
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            PPOCR_DET_960,
+            [1, 3, 960, 960],
+            removed[1],
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            removed[2],
+        ),
+    ];
+    plans_answer_the_same_bytes(label, written, &real, without);
+}
+
+/// The PP-OCR detector's bindings at its served 960 canvas.
+const PPOCR_DET_960: &[(&str, u64)] = &[
+    ("DynamicDimension.0", 1),
+    ("DynamicDimension.1", 960),
+    ("DynamicDimension.2", 960),
+];
+
+/// A real model of [`plans_answer_the_same_bytes`]: its file, its bindings, its one input's dimensions
+/// and the dispatches the rewrite removes there.
+type RealModel = (
+    &'static str,
+    &'static [(&'static str, u64)],
+    [u64; 4],
+    usize,
+);
+
+/// [`both_plans_answer_the_same_bytes`] over the real models the caller names.
+fn plans_answer_the_same_bytes(
+    label: &str,
+    written: (Vec<u8>, &[&[u64]], usize),
+    real: &[RealModel],
+    without: &dyn Fn(&std::sync::MutexGuard<'static, ()>) -> Box<dyn std::any::Any>,
+) {
     fn median(mut values: Vec<Duration>) -> Duration {
         values.sort();
         values[values.len() / 2]
@@ -2421,30 +2464,7 @@ fn both_plans_answer_the_same_bytes(
         ],
         written_removed,
     )];
-    for ((path, bindings, dims), fused) in [
-        (
-            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
-            &[][..],
-            [1_u64, 3, 416, 416],
-        ),
-        (
-            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
-            &[
-                ("DynamicDimension.0", 1),
-                ("DynamicDimension.1", 960),
-                ("DynamicDimension.2", 960),
-            ][..],
-            [1, 3, 960, 960],
-        ),
-        (
-            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
-            &[][..],
-            [1, 3, 640, 640],
-        ),
-    ]
-    .into_iter()
-    .zip(removed)
-    {
+    for &(path, bindings, dims, fused) in real {
         let Ok(bytes) = std::fs::read(path) else {
             println!("{path} is not on this machine; skipped");
             continue;
@@ -2557,16 +2577,19 @@ fn the_silu_epilogue_answers_the_chains_bytes() {
 }
 
 /// **YOLOX's merged copies answer the separate copies' bytes** (TF-P02-080): the written Focus and head
-/// (`graph_tests::copies_graph`, 13 dispatches fewer), YOLOX-tiny (13 fewer: the Focus as one strided
-/// view, two head levels written into the outer Concat), the PP-OCR detector at 960 and YuNet (none),
-/// each with every Slice and Concat part its own copy and merged ([`both_plans_answer_the_same_bytes`]).
+/// (`graph_tests::copies_graph`), YOLOX-tiny (the Focus as one strided view, two head levels written
+/// into the outer Concat), the PP-OCR detector at 960 and YuNet (none), each with every Slice and Concat
+/// part its own copy and merged ([`both_plans_answer_the_same_bytes`]). The merges take 13 dispatches
+/// of each list; both passes place their contiguous copies after (`place_steps`), which takes eight of
+/// the written graph's separate parts and five more of YOLOX-tiny's than of its merged list, so the
+/// passes differ by 5 and 8 dispatches.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_merged_copies_answer_the_separate_copies_bytes() {
     both_plans_answer_the_same_bytes(
         "merged-copies",
-        (super::graph_tests::copies_graph(), &[&[1, 3, 8, 8]], 13),
-        [13, 0, 0],
+        (super::graph_tests::copies_graph(), &[&[1, 3, 8, 8]], 5),
+        [8, 0, 0],
         &|lock| Box::new(graph::SeparateCopies::for_a_test(lock)),
     );
 }
@@ -2636,7 +2659,8 @@ fn the_chained_hardsigmoid_answers_its_dispatchs_bytes() {
 /// chained on both plans), [`super::graph_tests::copies_graph_of`] over a batch of two with every copy
 /// separate and merged, and [`super::graph_tests::repeated_inner_concat_graph`] (an inner Concat named
 /// twice: nothing is scattered, both halves of the outer result are written); each with the real
-/// detectors ([`both_plans_answer_the_same_bytes`]). A race is a matter of timing, so equal bytes here
+/// detectors ([`both_plans_answer_the_same_bytes`]; YOLOX-tiny's separate and merged lists differ by
+/// eight dispatches once both placed their contiguous copies, and a batch of two has none to place). A race is a matter of timing, so equal bytes here
 /// do not prove a barrier; the host control `the_barriers_follow_the_rewritten_list` does.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
@@ -2664,7 +2688,7 @@ fn the_reviewed_rewrites_answer_the_unrewritten_bytes() {
     both_plans_answer_the_same_bytes(
         "merged-copies-batch-two",
         (super::graph_tests::copies_graph_of(2), &[&[2, 3, 8, 8]], 13),
-        [13, 0, 0],
+        [8, 0, 0],
         &|lock| Box::new(graph::SeparateCopies::for_a_test(lock)),
     );
     both_plans_answer_the_same_bytes(
@@ -2674,8 +2698,61 @@ fn the_reviewed_rewrites_answer_the_unrewritten_bytes() {
             &[&[1, 1, 4], &[1, 1, 4]],
             0,
         ),
-        [13, 0, 0],
+        [8, 0, 0],
         &|lock| Box::new(graph::SeparateCopies::for_a_test(lock)),
+    );
+}
+
+/// **The placed copies answer the copy dispatches' bytes** (the ADR-0045 amendment of 2026-11-30, placed
+/// copies): [`super::graph_tests::placed_graph`] (a split and its Concat, values read again after they
+/// were joined, an input operand and an operand of two Concats, which stay copies; six dispatches fewer,
+/// planted specials) and the real detectors (YOLOX-tiny 31 fewer, the PP-OCR detector at 960 four, YuNet
+/// none, YOLO pose 62 and YOLO face 71: the halves of their split blocks and the Concats that join them),
+/// each loaded with every Slice and Concat part a copy dispatch and with the contiguous ones placed
+/// ([`plans_answer_the_same_bytes`]).
+///
+/// **Mutation.** `place_steps` keeps the arena plan it had (the dispatches go, the values stay where
+/// they lay): the written graph's and every YOLO's outputs differ.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_placed_copies_answer_the_copy_dispatches_bytes() {
+    let real: [RealModel; 5] = [
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+            [1, 3, 416, 416],
+            31,
+        ),
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            PPOCR_DET_960,
+            [1, 3, 960, 960],
+            4,
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov8n-pose/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            62,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            71,
+        ),
+    ];
+    plans_answer_the_same_bytes(
+        "placed-copies",
+        (super::graph_tests::placed_graph(), &[&[1, 32, 8, 8]], 6),
+        &real,
+        &|lock| Box::new(graph::UnplacedCopies::for_a_test(lock)),
     );
 }
 

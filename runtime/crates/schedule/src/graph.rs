@@ -3783,6 +3783,340 @@ pub fn fuse_views(program: &GraphProgram) -> Result<FusedProgram, GraphRefusal> 
     })
 }
 
+/// What a dispatch of a backend's own list is to [`place_copies`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacedCopy {
+    /// Any dispatch that computes.
+    None,
+    /// The dispatch's whole effect is `write = source[at .. at + bytes(write)]`: a Slice whose
+    /// selection is one run of the source's bytes.
+    Window { source: u32, at: u64 },
+    /// The dispatch's whole effect is `write[at .. at + bytes(operand)] = operand`: one operand of a
+    /// Concat whose parts are each one run of the result's bytes.
+    Part { operand: u32, at: u64 },
+}
+
+/// One dispatch of the list a backend runs, as [`place_copies`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacedStep {
+    /// Every value whose bytes it reads (a value it takes only extents from is none).
+    pub reads: Vec<u32>,
+    /// The value it writes, where that is a value of the plan (`None`: an output port's staging by a
+    /// copy, or memory outside the plan).
+    pub write: Option<u32>,
+    pub copy: PlacedCopy,
+}
+
+/// What [`place_copies`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyPlacement {
+    /// The dispatches that go, ascending.
+    pub elided: Vec<usize>,
+    /// The plan of the dispatches that stay.
+    pub arena: ArenaPlan,
+    /// Each value that lives inside another: `(the value whose bytes hold it, the byte offset)`,
+    /// resolved to the value that owns the bytes.
+    pub inside: BTreeMap<u32, (u32, u64)>,
+}
+
+/// **The copies a list need not run, and the arena plan without them** (the ADR-0045 amendment of
+/// 2026-11-30, placed copies). A Slice that takes one run of its source's bytes is those bytes: its
+/// result is placed inside the source and the dispatch goes. An operand of a Concat that lands as one
+/// run of the result's bytes is written there in the first place: the value that owns the operand's
+/// bytes is placed inside the result, at the part's offset, and the part's dispatch goes. Every
+/// dispatch that computes stays as it is and writes the same elements; only where they lie changes,
+/// so every value's bits are the list's own.
+///
+/// `steps` is the list a backend runs after its own rewrites, `before` the plan it ran with (which
+/// values are arena values) and `views` the values that already are another's bytes at offset zero
+/// (an elided Reshape). A copy goes only where:
+///
+/// - the values it names have static dimensions and live in the arena (no input, weight or port);
+/// - its offset and its length are whole [`GRAPH_ARENA_ALIGN`] slots, so a kernel that writes its
+///   slot to the end writes nothing of a neighbour;
+/// - a Slice's result has that one writer;
+/// - a Concat's operand is the whole of the value that owns its bytes (or consecutive parts are
+///   consecutive windows of one such value, covering it), and that value is in no other result yet.
+///
+/// The plan is the plan v1 rule over the values that own bytes: such a value is placed at the first
+/// dispatch that writes any value inside it and released after the last dispatch that reads or
+/// writes one, so no dispatch's write shares a byte with a value another dispatch still reads. The
+/// answer is checked before it is given: a dispatch whose write would meet one of its reads gives
+/// `None`, as a list with nothing to elide does, and the caller keeps its plan.
+///
+/// # Errors
+/// [`GraphRefusal::PlanCap`] past [`GRAPH_PLAN_CAP`] steps or on an overflowing size.
+pub fn place_copies(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    steps: &[PlacedStep],
+) -> Result<Option<CopyPlacement>, GraphRefusal> {
+    let in_arena = |value: u32| {
+        matches!(
+            before.locations.get(value as usize),
+            Some(ValueLocation::Arena(_))
+        )
+    };
+    let fixed = |value: u32| {
+        program
+            .dims
+            .get(value as usize)
+            .is_some_and(|dims| dims.iter().all(|dim| matches!(dim, Dim::Static(_))))
+    };
+    let bytes = |value: u32| program.bytes_with(value, &program.symbol_bounds);
+    let whole = |length: u64| length.is_multiple_of(GRAPH_ARENA_ALIGN);
+    let mut parent: BTreeMap<u32, (u32, u64)> =
+        views.iter().map(|(view, of)| (*view, (*of, 0))).collect();
+    // the value that owns `value`'s bytes and the offset inside it (`None`: a cycle or an overflow)
+    let resolve = |parent: &BTreeMap<u32, (u32, u64)>, value: u32| -> Option<(u32, u64)> {
+        let (mut at, mut offset) = (value, 0_u64);
+        for _ in 0..=parent.len() {
+            match parent.get(&at) {
+                Some((of, inside)) => {
+                    offset = offset.checked_add(*inside)?;
+                    at = *of;
+                }
+                None => return Some((at, offset)),
+            }
+        }
+        None
+    };
+    let mut writers: BTreeMap<u32, usize> = BTreeMap::new();
+    for step in steps {
+        if let Some(value) = step.write {
+            *writers.entry(value).or_default() += 1;
+        }
+    }
+    let mut elided = std::collections::BTreeSet::new();
+    let mut index = 0;
+    while let Some(step) = steps.get(index) {
+        match (step.copy, step.write) {
+            (PlacedCopy::Window { source, at }, Some(result)) => {
+                let placed = (|| {
+                    let length = bytes(result)?;
+                    let (owner, inside) = resolve(&parent, source)?;
+                    let fits = at.checked_add(length)? <= bytes(source)?;
+                    (in_arena(result)
+                        && in_arena(owner)
+                        && owner != result
+                        && fixed(result)
+                        && fixed(source)
+                        && fixed(owner)
+                        && writers.get(&result) == Some(&1)
+                        && !parent.contains_key(&result)
+                        && whole(at)
+                        && whole(inside)
+                        && fits)
+                        .then_some(())
+                })();
+                if placed.is_some() {
+                    parent.insert(result, (source, at));
+                    elided.insert(index);
+                }
+                index += 1;
+            }
+            (PlacedCopy::Part { operand, at }, Some(result)) => {
+                // the run of consecutive parts of this result whose operands are consecutive windows
+                // of one value, covering it; one part where the operand is that whole value
+                let run = (|| {
+                    // (an operand that starts inside its owner begins no run: the walk below refuses it)
+                    let (owner, _) = resolve(&parent, operand)?;
+                    let (result_owner, _) = resolve(&parent, result)?;
+                    if !in_arena(result)
+                        || !in_arena(owner)
+                        || owner == result_owner
+                        || !fixed(result)
+                        || !fixed(owner)
+                        || !whole(at)
+                        || !whole(bytes(owner)?)
+                        || at.checked_add(bytes(owner)?)? > bytes(result)?
+                    {
+                        return None;
+                    }
+                    let mut covered = 0_u64;
+                    let mut length = 0_usize;
+                    while covered < bytes(owner)? {
+                        let next = steps.get(index + length)?;
+                        let (PlacedCopy::Part { operand, at: lands }, Some(into)) =
+                            (next.copy, next.write)
+                        else {
+                            return None;
+                        };
+                        if into != result
+                            || !fixed(operand)
+                            || resolve(&parent, operand)? != (owner, covered)
+                            || lands != at.checked_add(covered)?
+                        {
+                            return None;
+                        }
+                        covered = covered.checked_add(bytes(operand)?)?;
+                        length += 1;
+                    }
+                    (covered == bytes(owner)?).then_some((owner, length))
+                })();
+                match run {
+                    Some((owner, length)) => {
+                        parent.insert(owner, (result, at));
+                        elided.extend(index..index + length);
+                        index += length;
+                    }
+                    None => index += 1,
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    if elided.is_empty() {
+        return Ok(None);
+    }
+    let Some(inside) = parent
+        .keys()
+        .map(|value| resolve(&parent, *value).map(|at| (*value, at)))
+        .collect::<Option<BTreeMap<u32, (u32, u64)>>>()
+    else {
+        return Ok(None);
+    };
+    let owner_of = |value: u32| inside.get(&value).map_or(value, |(owner, _)| *owner);
+    let kept: Vec<&PlacedStep> = steps
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !elided.contains(index))
+        .map(|(_, step)| step)
+        .collect();
+    // the last dispatch that reads or writes a value inside each owner
+    let mut last: BTreeMap<u32, usize> = BTreeMap::new();
+    for (index, step) in kept.iter().enumerate() {
+        for value in step.reads.iter().chain(&step.write) {
+            let owner = owner_of(*value);
+            if in_arena(owner) {
+                last.insert(owner, index);
+            }
+        }
+    }
+    let round = |length: u64| {
+        length
+            .checked_add(GRAPH_ARENA_ALIGN - 1)
+            .map(|b| b / GRAPH_ARENA_ALIGN * GRAPH_ARENA_ALIGN)
+    };
+    let mut locations: Vec<ValueLocation> = before
+        .locations
+        .iter()
+        .map(|location| match location {
+            ValueLocation::Arena(_) => ValueLocation::Absorbed,
+            other => *other,
+        })
+        .collect();
+    // live slots: (offset, end, owner)
+    let mut live: Vec<(u64, u64, u32)> = Vec::new();
+    let mut placed_at: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut peak = 0_u64;
+    let mut counted = 0_u64;
+    for (index, step) in kept.iter().enumerate() {
+        counted = counted.saturating_add(1);
+        let owner = step.write.map(owner_of).filter(|owner| in_arena(*owner));
+        if let Some(owner) = owner
+            && !live.iter().any(|(_, _, held)| *held == owner)
+        {
+            if placed_at.contains_key(&owner) {
+                // written again after its last use: the bytes are no longer its own
+                return Ok(None);
+            }
+            let size = bytes(owner).and_then(round).ok_or(GraphRefusal::PlanCap)?;
+            counted = counted.saturating_add(1 + live.len() as u64);
+            live.sort_unstable();
+            let mut offset = 0_u64;
+            for (start, end, _) in &live {
+                if offset.checked_add(size).is_some_and(|e| e <= *start) {
+                    break;
+                }
+                offset = offset.max(*end);
+            }
+            let end = offset.checked_add(size).ok_or(GraphRefusal::PlanCap)?;
+            live.push((offset, end, owner));
+            placed_at.insert(owner, offset);
+            peak = peak.max(end);
+        }
+        // a value read before any dispatch wrote its bytes has no place
+        if step
+            .reads
+            .iter()
+            .map(|value| owner_of(*value))
+            .any(|owner| in_arena(owner) && !placed_at.contains_key(&owner))
+        {
+            return Ok(None);
+        }
+        live.retain(|(_, _, held)| last.get(held) != Some(&index));
+        if counted > GRAPH_PLAN_CAP {
+            return Err(GraphRefusal::PlanCap);
+        }
+    }
+    for (owner, offset) in &placed_at {
+        if let Some(slot) = locations.get_mut(*owner as usize) {
+            *slot = ValueLocation::Arena(*offset);
+        }
+    }
+    for (value, (owner, offset)) in &inside {
+        let place = match locations.get(*owner as usize) {
+            Some(ValueLocation::Arena(at)) => match at.checked_add(*offset) {
+                Some(at) => ValueLocation::Arena(at),
+                None => return Err(GraphRefusal::PlanCap),
+            },
+            Some(other) if *offset == 0 => *other,
+            // inside a value no dispatch that stays reads or writes
+            Some(ValueLocation::Absorbed) => ValueLocation::Absorbed,
+            _ => return Ok(None),
+        };
+        if let Some(slot) = locations.get_mut(*value as usize) {
+            *slot = place;
+        }
+    }
+    // the answer's own check: no dispatch writes a byte it reads. A part that stays writes its own
+    // run of the result and reads its operand's bytes alone (the others give it their extents).
+    let span = |value: u32| match locations.get(value as usize) {
+        Some(ValueLocation::Arena(at)) => Some((*at, at.checked_add(bytes(value)?)?)),
+        _ => None,
+    };
+    for step in &kept {
+        let Some(write) = step.write else { continue };
+        let Some((start, end)) = span(write) else {
+            if in_arena(write) {
+                return Ok(None);
+            }
+            continue;
+        };
+        let (start, end, reads): (u64, u64, &[u32]) = match &step.copy {
+            PlacedCopy::Part { operand, at } => {
+                let Some(length) = bytes(*operand) else {
+                    return Ok(None);
+                };
+                let from = start.saturating_add(*at);
+                (
+                    from,
+                    from.saturating_add(length).min(end),
+                    std::slice::from_ref(operand),
+                )
+            }
+            _ => (start, end, &step.reads),
+        };
+        if reads.iter().any(|read| {
+            *read != write && span(*read).is_some_and(|(from, to)| from < end && start < to)
+        }) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(CopyPlacement {
+        elided: elided.into_iter().collect(),
+        arena: ArenaPlan {
+            arena_bytes_per_seat: peak.max(GRAPH_ARENA_ALIGN),
+            steps: counted,
+            locations,
+            copies: before.copies.clone(),
+        },
+        inside,
+    }))
+}
+
 /// The memory a dispatch addresses: the input staging, the weights span (read only), the seat's
 /// arena, or the output staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

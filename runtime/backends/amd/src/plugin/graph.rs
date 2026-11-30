@@ -120,10 +120,10 @@ use tenta_execution_artifact::{
     decode_onnx_graph_head, onnx_graph_body_hash, onnx_graph_dtype_width, onnx_graph_identity,
 };
 use tenta_schedule::graph::{
-    ByteRange, Dim, Epilogue, FusedProgram, FusedStep, GPU_F32_REALIZATIONS, GraphOp, GraphProgram,
-    GraphRefusal, Space, StagingLayout, ValueLocation, admit, dispatch_access, dispatch_order,
-    fuse, fuse_views, program_geometry_bytes, program_host_staging_bytes, step_dispatches,
-    step_geometry_bytes,
+    ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep, GPU_F32_REALIZATIONS,
+    GraphOp, GraphProgram, GraphRefusal, PlacedCopy, PlacedStep, Space, StagingLayout,
+    ValueLocation, admit, dispatch_access, dispatch_order, fuse, fuse_views, place_copies,
+    program_geometry_bytes, program_host_staging_bytes, step_dispatches, step_geometry_bytes,
 };
 
 #[cfg(test)]
@@ -564,6 +564,12 @@ impl CardPlan {
         &self.fused.sites
     }
 
+    /// The arena a seat holds, in bytes (a test's figure).
+    #[cfg(test)]
+    pub(crate) const fn arena_bytes(&self) -> u64 {
+        self.fused.arena.arena_bytes_per_seat
+    }
+
     /// The dispatches a request publishes.
     #[must_use]
     pub(crate) fn dispatches(&self) -> usize {
@@ -822,7 +828,7 @@ fn dispatch_list(
     fused_variant: bool,
 ) -> Result<FusedProgram, CardGraphError> {
     let fused = fuse(program, fused_variant).map_err(CardGraphError::Admission)?;
-    if !fused_variant || false {
+    if !fused_variant {
         return Ok(fused);
     }
     let views = fuse_views(program).map_err(CardGraphError::Admission)?;
@@ -2457,14 +2463,182 @@ fn nested_concat_steps(
     out
 }
 
+#[cfg(test)]
+static UNPLACED_COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// **Every Slice and Concat part a copy dispatch while the guard lives** (the A/B of the placed
+/// copies' control), in this test process; dropping the guard, on a panic too, places them again.
+/// Taken under [`crate::plugin::executor::plugin_lock`], as [`SeparateCopies`] is.
+#[cfg(test)]
+pub(crate) struct UnplacedCopies(());
+
+#[cfg(test)]
+impl UnplacedCopies {
+    pub(crate) fn for_a_test(_lock: &std::sync::MutexGuard<'static, ()>) -> Self {
+        UNPLACED_COPIES.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnplacedCopies {
+    fn drop(&mut self) {
+        UNPLACED_COPIES.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether the copies that are one run of bytes are placed (a test may keep them dispatches).
+fn placed_copies() -> bool {
+    #[cfg(test)]
+    let answer = !UNPLACED_COPIES.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let answer = true;
+    answer
+}
+
+/// The run of its source's bytes a Slice dispatch copies, `(source, byte offset)`: every step of the
+/// selection is one, at most one axis is cut, every axis before it has extent one and every axis
+/// after it is whole, all over static dimensions.
+fn slice_window(program: &GraphProgram, step: &CardStep) -> Option<(u32, u64)> {
+    let (CardOp::Slice { selection }, CardTarget::Value(result), [source]) =
+        (&step.op, step.target, step.reads.as_slice())
+    else {
+        return None;
+    };
+    let dims = static_dims(program, *source)?;
+    let rank = i64::try_from(dims.len()).ok()?;
+    let strides = row_major_strides(&dims);
+    let mut extents = dims.clone();
+    let mut first = 0_u64;
+    for &(axis, start, end, by) in selection {
+        let axis = usize::try_from(if axis < 0 { axis + rank } else { axis }).ok()?;
+        if by != 1 {
+            return None;
+        }
+        let (at, len) = slice_axis(i64::try_from(*extents.get(axis)?).ok()?, start, end, by);
+        if len == 0 {
+            return None;
+        }
+        first = u64::try_from(at)
+            .ok()?
+            .checked_mul(*strides.get(axis)?)?
+            .checked_add(first)?;
+        extents[axis] = len;
+    }
+    if Some(&extents) != static_dims(program, result).as_ref() {
+        return None;
+    }
+    let mut cut = (0..dims.len()).filter(|axis| extents[*axis] != dims[*axis]);
+    if let Some(axis) = cut.next()
+        && (cut.next().is_some() || dims[..axis].iter().any(|extent| *extent != 1))
+    {
+        return None;
+    }
+    let count: u64 = dims.iter().product();
+    let width = program
+        .bytes_with(*source, &program.symbol_bounds)?
+        .checked_div(count)?;
+    Some((*source, first.checked_mul(width)?))
+}
+
+/// The run of the result's bytes a Concat part writes, `(operand, byte offset)`: the result's axes
+/// before the Concat's all have extent one, over static dimensions.
+fn concat_part_run(program: &GraphProgram, step: &CardStep) -> Option<(u32, u64)> {
+    let (CardOp::ConcatPart { axis, operand }, CardTarget::Value(result)) = (&step.op, step.target)
+    else {
+        return None;
+    };
+    let out = static_dims(program, result)?;
+    let rank = i64::try_from(out.len()).ok()?;
+    let axis = usize::try_from(if *axis < 0 { axis + rank } else { *axis }).ok()?;
+    if out.get(..axis)?.iter().any(|extent| *extent != 1) {
+        return None;
+    }
+    let mut at = 0_u64;
+    for earlier in step.reads.get(..*operand)? {
+        static_dims(program, *earlier)?;
+        at = at.checked_add(program.bytes_with(*earlier, &program.symbol_bounds)?)?;
+    }
+    let value = *step.reads.get(*operand)?;
+    static_dims(program, value)?;
+    Some((value, at))
+}
+
+/// **The copies that are one run of bytes go** (the ADR-0045 amendment of 2026-11-30, placed copies;
+/// the shared [`place_copies`]): a Slice that takes one run of its source is placed inside it, and a
+/// Concat operand that lands as one run of the result is written there by the dispatch that computes
+/// it. The arena plan becomes the shared plan over the dispatches that stay, and the load holds that
+/// arena. Every dispatch that stays computes what it computed, so every value's bits are the list's
+/// own. A dispatch that goes hands its barrier to the next one; the order is derived again after.
+/// Where the shared rule places nothing the list and its plan are untouched.
+fn place_steps(
+    program: &GraphProgram,
+    fused: &mut FusedProgram,
+    steps: Vec<CardStep>,
+) -> Vec<CardStep> {
+    let facts = CopyFacts::of(program, &steps);
+    let placed: Vec<PlacedStep> = steps
+        .iter()
+        .map(|step| PlacedStep {
+            reads: step
+                .reads
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| reads_bytes_at(step, *position))
+                .map(|(_, value)| *value)
+                .collect(),
+            write: match step.target {
+                CardTarget::Value(value) => Some(value),
+                CardTarget::Port { .. } | CardTarget::Patches { .. } => None,
+            },
+            copy: slice_window(program, step)
+                .map(|(source, at)| PlacedCopy::Window { source, at })
+                .or_else(|| {
+                    concat_part_run(program, step)
+                        .map(|(operand, at)| PlacedCopy::Part { operand, at })
+                })
+                .unwrap_or(PlacedCopy::None),
+        })
+        .collect();
+    let Ok(Some(CopyPlacement { elided, arena, .. })) =
+        place_copies(program, &fused.arena, &facts.root, &placed)
+    else {
+        return steps;
+    };
+    fused.arena = arena;
+    let mut out = Vec::with_capacity(steps.len() - elided.len());
+    let mut carried = false;
+    for (index, mut step) in steps.into_iter().enumerate() {
+        if elided.binary_search(&index).is_ok() {
+            carried |= step.barrier;
+            continue;
+        }
+        step.barrier |= std::mem::take(&mut carried);
+        out.push(step);
+    }
+    out
+}
+
 /// Where [`order_card_steps`] places the seat's patch region: an arena offset no value reaches, so
 /// the region meets nothing but itself.
 const PATCH_REGION_ORDER_AT: u64 = 1 << 62;
 
+/// Whether a dispatch reads the bytes of its `position`-th read: a Concat part reads its own
+/// operand's and takes the other operands' extents alone.
+fn reads_bytes_at(step: &CardStep, position: usize) -> bool {
+    match step.op {
+        CardOp::ConcatPart { operand, .. } | CardOp::ConcatInto { operand, .. } => {
+            position == operand
+        }
+        _ => true,
+    }
+}
+
 /// What one dispatch of the list that runs reads and writes, as byte ranges of the staging layout
 /// and the fused program's arena plan (the patch region at [`PATCH_REGION_ORDER_AT`]): a lowered
 /// Conv's product reads the patch region in place of `x`. `None` where a value it names has no
-/// location.
+/// location. A Concat part's reads are its own operand's bytes
+/// ([`reads_bytes_at`]).
 fn card_step_access(
     program: &GraphProgram,
     fused: &FusedProgram,
@@ -2496,6 +2670,7 @@ fn card_step_access(
         .reads
         .iter()
         .enumerate()
+        .filter(|(position, _)| reads_bytes_at(step, *position))
         .map(|(position, value)| match step.op {
             CardOp::PatchedConv { .. } if position == 0 => Some(patches),
             _ => range(*value),
@@ -2584,7 +2759,7 @@ pub(crate) fn card_plan(
     seats: u32,
     fused_variant: bool,
 ) -> Result<CardPlan, CardGraphError> {
-    let fused = dispatch_list(program, fused_variant)?;
+    let mut fused = dispatch_list(program, fused_variant)?;
     if program
         .dtypes
         .iter()
@@ -3030,6 +3205,10 @@ pub(crate) fn card_plan(
     if fused_variant && merged_copies() {
         steps = view_steps(program, &fused, steps);
         steps = nested_concat_steps(program, &fused, steps);
+    }
+    // last: the copies that are one run of bytes go, and the arena is planned over what stays
+    if fused_variant && placed_copies() {
+        steps = place_steps(program, &mut fused, steps);
     }
     // The rewrites above change what a dispatch reads and writes (a Conv that takes its SiLU reads
     // `x` and writes the chain's result; a view or a scatter reads and writes other values), so the
@@ -6273,7 +6452,12 @@ pub(crate) fn run_one_dispatch(
             }
         }
     };
-    for (value, bytes) in step.reads.iter().zip(reads) {
+    // only the values whose bytes the dispatch reads: a Concat part's other operands give it their
+    // extents, and a placed plan gives them no location
+    for (position, (value, bytes)) in step.reads.iter().zip(reads).enumerate() {
+        if !reads_bytes_at(&step, position) {
+            continue;
+        }
         let location = plan.fused.arena.locations[*value as usize];
         place(run, location, bytes)?;
     }

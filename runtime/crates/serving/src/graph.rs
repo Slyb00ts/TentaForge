@@ -828,8 +828,11 @@ fn admitted_width(head: &OnnxGraphHead, seats: u32, max_requests: u32) -> (u32, 
 /// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
 /// per request; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
 /// a request on the three YOLO graphs and nothing or a loss on the others, whose dispatches are the
-/// card's whole width or too short to share it). The CPU and Apple GPU backends run a call's requests
-/// one after another, so seats beyond one buy nothing there and are not taken. The recognition
+/// card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
+/// the seats side by side in one command buffer, on its five detectors of one frame size). The CPU
+/// backend runs a call's requests one after another, so seats beyond one buy nothing there and are
+/// not taken; the PP-OCR detector keeps one seat on the Apple GPU, where four of its seats do not fit
+/// the graph account beside the other models. The recognition
 /// family, whose lines are many small requests where the per-call host overhead dominates, is given a
 /// call of eight everywhere and eight seats on NVIDIA. What a seat or a wider call costs is whatever
 /// the backend's load charges the graph account (`tenta graph ... charged=`); no figure is kept here.
@@ -864,7 +867,7 @@ fn family_of_digest(digest: &[u8; 32], realization: &str) -> (u32, u32) {
 /// **The detectors a backend loads with several seats and a call as wide**, by the backend's own
 /// measurement: `(realization, seats and requests a call, profile names)`, a row a width. A backend
 /// that is not here, and a detector no row of its names, keep one seat and a call of one.
-const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 2] = [
+const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
     (
         NVIDIA_REALIZATION_ID,
         4,
@@ -874,6 +877,17 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 2] = [
         AMD_REALIZATION_ID,
         4,
         &["yolox-v1", "yolo-pose-v1", "yolo-face-v1"],
+    ),
+    (
+        APPLE_GPU_REALIZATION_ID,
+        4,
+        &[
+            "yunet-v1",
+            "scrfd-v1",
+            "yolox-v1",
+            "yolo-pose-v1",
+            "yolo-face-v1",
+        ],
     ),
 ];
 
@@ -3050,9 +3064,9 @@ mod tests {
     }
 
     /// **A graph family loads with its table's seats and call width, cut to what the admission
-    /// allows** (G1): NVIDIA takes the measured table (recognition 8, detection 2, YOLOX and YuNet
-    /// 4); the CPU, AMD and Apple GPU keep one seat and widen only the recognition call; a file no
-    /// family lists keeps one of each. The table is an upper bound: a request for more seats than
+    /// allows** (G1): NVIDIA, AMD and the Apple GPU take their rows of the measured table (and
+    /// NVIDIA recognition at 8 seats); the CPU keeps one seat and widens only the recognition
+    /// call; a file no family lists keeps one of each. The table is an upper bound: a request for more seats than
     /// `GRAPH_WORK_CAP / work_per_request` is cut to that figure, a request for one is left alone,
     /// and a head the shared admission does not plan keeps what was asked.
     ///
@@ -3080,6 +3094,21 @@ mod tests {
         };
         assert_eq!(wide(nvidia), ["yunet-v1", "yolox-v1", "ppocr-det-v1"]);
         assert_eq!(wide(amd), ["yolox-v1", "yolo-face-v1", "yolo-pose-v1"]);
+        let apple = super::APPLE_GPU_REALIZATION_ID;
+        assert_eq!(
+            wide(apple),
+            [
+                "yunet-v1",
+                "yolox-v1",
+                "scrfd-v1",
+                "yolo-face-v1",
+                "yolo-pose-v1"
+            ]
+        );
+        assert_eq!(
+            super::family_of_digest(&PPOCR_REC_PICK_SOURCE, apple),
+            (1, 8)
+        );
         for (index, (realization, width, names)) in super::OVERLAPPED_DETECTORS.iter().enumerate() {
             assert!((2..=8).contains(width), "{realization}");
             for name in *names {
@@ -3098,31 +3127,24 @@ mod tests {
                 );
             }
         }
+        let cpu = super::CPU_REALIZATION_ID;
         for profile in super::DETECTION_PROFILES {
-            for other in [super::CPU_REALIZATION_ID, super::APPLE_GPU_REALIZATION_ID] {
-                assert_eq!(
-                    super::family_of_digest(&profile.fingerprints[0], other),
-                    (1, 1),
-                    "{} {other}",
-                    profile.name
-                );
-            }
+            assert_eq!(
+                super::family_of_digest(&profile.fingerprints[0], cpu),
+                (1, 1),
+                "{}",
+                profile.name
+            );
         }
-        for realization in [nvidia, amd] {
+        assert_eq!(
+            super::family_of_digest(&super::PPOCR_DET.fingerprints[0], apple),
+            (1, 1)
+        );
+        for realization in [nvidia, amd, apple] {
             assert_eq!(super::family_of_digest(&[7; 32], realization), (1, 1));
         }
-        for other in [super::CPU_REALIZATION_ID, super::APPLE_GPU_REALIZATION_ID] {
-            assert_eq!(
-                super::family_of_digest(&PPOCR_REC_PICK_SOURCE, other),
-                (1, 8),
-                "{other}"
-            );
-            assert_eq!(
-                super::family_of_digest(&YUNET.fingerprints[0], other),
-                (1, 1),
-                "{other}"
-            );
-        }
+        assert_eq!(super::family_of_digest(&PPOCR_REC_PICK_SOURCE, cpu), (1, 8));
+        assert_eq!(super::family_of_digest(&YUNET.fingerprints[0], cpu), (1, 1));
         // the cut, on the YuNet head
         let bytes = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
