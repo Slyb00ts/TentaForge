@@ -541,6 +541,163 @@ kernel void g_conv_tap(GRAPH_ARGS) {
     }
 }
 
+// A Conv-11 of one group at stride 1 and dilation 1 as a matrix product on the matrix units, its operands
+// loaded where they lie: out[co][oy][ox] = sum over (tap, c) of wt[co][tap][c] * x[c][oy + ky - pad top]
+// [ox + kx - pad left] + bias[co]. `wt` is the filter with the taps outermost, [m][kh * kw][c] (word 29
+// of the tap weights, buffer 6; a 1x1 kernel's filter is that already and is read at word 4/5), so eight
+// channels of one tap are eight neighbours in it, and
+// eight channels of the input at eight neighbouring columns of one row are a strided tile of x. c is a
+// multiple of 8; m and wo are any extents the host's rule admits (`conv_on_the_matrix_units`).
+//
+// A SIMD group answers one cell: 16 output channels by 16 columns of one output row, as two by two tiles
+// of eight. A tile that would pass the last channel or the last column starts eight before it instead,
+// and a thread stores only the elements of its cell's own 16 by 16: every element is stored once, by the
+// cell it lies in.
+//
+// A tap whose row lies on the padding is skipped. A tap whose columns pass a row's end by one (the
+// padding's column) is summed apart, in a pass of its own that reads both tiles one column inward: a
+// cell runs up to three passes over the same accumulators (the taps inside the row, those past its left
+// end, those past its right end), and an element's value is the first pass's sum, then the left pass's
+// one column apart, then the right pass's, then the bias (and the chain of words 31..63 in
+// `g_conv_mu_chained`). The order of an element's sum is a function of the convolution's shape and the
+// element's column alone. It is not the reference's order: held to Conv's dot bound, not to the bit.
+// w as g_conv, 27: cells a row, 28: cells over co.
+template <bool CHAINED>
+kernel void g_conv_mu(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
+    threadgroup float sums[8][3][256];
+    const uint simd = (id % 256) / 32;
+    const uint lane = id % 32;
+    const uint cell = id / 32;
+    const uint c = g.w[10], h = g.w[11], width = g.w[12], m = g.w[13];
+    const uint kh = g.w[15], kw = g.w[16], ho = g.w[17], wo = g.w[18];
+    const uint pad_top = g.w[21], pad_left = g.w[22];
+    const uint cells_x = g.w[27], cells_m = g.w[28];
+    const uint cx = cell % cells_x;
+    const uint oy = (cell / cells_x) % ho;
+    const uint cm = (cell / (cells_x * ho)) % cells_m;
+    const uint batch = cell / (cells_x * ho * cells_m);
+    if (batch >= g.w[9]) {
+        return;
+    }
+    const uint depth = kh * kw * c;
+    const uint plane = h * width;
+    const uint co_cell = cm * 16, ox_cell = cx * 16;
+    const uint co_tile[2] = {min(co_cell, m - 8), min(co_cell + 8, m - 8)};
+    const uint ox_tile[2] = {min(ox_cell, wo - 8), min(ox_cell + 8, wo - 8)};
+    device const float *x = SRC(2, 3) + ulong(batch) * c * plane;
+    device const float *wt = kh * kw == 1 ? SRC(4, 5) : (device const float *)(taps + g.w[29]);
+    // The pass a tap is summed in: 0 inside the row, 1 past its left end, 2 past its right end.
+    const bool has_left = ox_tile[0] < pad_left;
+    const bool has_right = ox_tile[1] + kw - 1 + 8 > width + pad_left;
+    for (uint pass = 0; pass < 3; ++pass) {
+        if ((pass == 1 && !has_left) || (pass == 2 && !has_right)) {
+            continue;
+        }
+        const int inward = pass == 1 ? 1 : (pass == 2 ? -1 : 0);
+        simdgroup_float8x8 acc[2][2];
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) {
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+        for (uint ky = 0; ky < kh; ++ky) {
+            const int iy = int(oy + ky) - int(pad_top);
+            if (iy < 0 || iy >= int(h)) {
+                continue;
+            }
+            for (uint kx = 0; kx < kw; ++kx) {
+                const uint of_tap = ox_tile[0] + kx < pad_left ? 1u
+                    : (ox_tile[1] + kx + 8 > width + pad_left ? 2u : 0u);
+                if (of_tap != pass) {
+                    continue;
+                }
+                device const float *wk = wt + (ky * kw + kx) * c;
+                device const float *row = x + uint(iy) * width + kx - pad_left + inward;
+                for (uint c0 = 0; c0 < c; c0 += 8) {
+                    simdgroup_float8x8 a[2], b[2];
+                    simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                    simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                    simdgroup_load(b[0], row + ulong(c0) * plane + ox_tile[0], plane);
+                    simdgroup_load(b[1], row + ulong(c0) * plane + ox_tile[1], plane);
+                    for (uint i = 0; i < 2; ++i) {
+                        for (uint j = 0; j < 2; ++j) {
+                            simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                        }
+                    }
+                }
+            }
+        }
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 2; ++j) {
+                simdgroup_store(acc[i][j], &sums[simd][pass][128 * i + 8 * j], 16);
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device float *out = DST(0, 1) + ulong(batch) * m * ho * wo;
+    device const float *bias = SRC(6, 7);
+    // Lane l holds the elements l + 32 n (n < 8) of the 16 by 16: row (l + 32 n) / 16, column l % 16.
+    const uint j = (lane % 16) / 8;
+    const uint ox = ox_tile[j] + lane % 8;
+    if (ox < ox_cell + 8 * j) {
+        return;
+    }
+    // Where the side passes hold this column: the left pass's tiles lie one output column to the right
+    // of the cell's, the right pass's one to the left; the column a row's end leaves out has none.
+    const uint none = 16;
+    uint from_left = none, from_right = none;
+    if (has_left && ox >= 1) {
+        from_left = ox - 1 >= ox_tile[1] ? 8 + (ox - 1 - ox_tile[1]) : ox - 1 - ox_tile[0];
+    }
+    if (has_right && ox + 1 < wo) {
+        from_right = ox + 1 >= ox_tile[1] ? 8 + (ox + 1 - ox_tile[1]) : ox + 1 - ox_tile[0];
+    }
+    // The taps this element's window has on the padding (a 2-D kernel alone has any): the reference
+    // multiplies the padding's zeros by the filter, so a filter value that is not finite there makes
+    // the output a NaN. The word after a filter's tap weights names such taps for each output channel.
+    uint on_padding = 0;
+    for (uint ky = 0; ky < kh; ++ky) {
+        const int iy = int(oy + ky) - int(pad_top);
+        for (uint kx = 0; kx < kw; ++kx) {
+            const int ix = int(ox + kx) - int(pad_left);
+            if (iy < 0 || iy >= int(h) || ix < 0 || ix >= int(width)) {
+                on_padding |= 1u << (ky * kw + kx);
+            }
+        }
+    }
+    device const uint *not_finite = (device const uint *)(wt + ulong(m) * depth);
+    for (uint n = 0; n < 8; ++n) {
+        const uint r = (lane + 32 * n) / 16;
+        const uint i = r / 8;
+        const uint co = co_tile[i] + r % 8;
+        if (co < co_cell + 8 * i) {
+            continue;
+        }
+        float v = sums[simd][0][lane + 32 * n];
+        if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+            v = as_type<float>(0x7FC00000u);
+        }
+        if (from_left != none) {
+            v = v + sums[simd][1][r * 16 + from_left];
+        }
+        if (from_right != none) {
+            v = v + sums[simd][2][r * 16 + from_right];
+        }
+        if (g.w[8] != 0) {
+            v = v + bias[co];
+        }
+        const uint at = (co * ho + oy) * wo + ox;
+        if (CHAINED) {
+            const ChainSpan span{batch * m * ho * wo + at, 0, co, 0, 1, ho * wo, m};
+            chain_values<1, 1>(g, 31, &v, span, arena, outputs, weights, inputs);
+        }
+        out[at] = v;
+    }
+}
+
+template [[host_name("g_conv_mu")]] kernel void g_conv_mu<false>(GRAPH_ARGS_TYPES, device const uchar *);
+template [[host_name("g_conv_mu_chained")]] kernel void g_conv_mu<true>(GRAPH_ARGS_TYPES, device const uchar *);
+
 // MaxPool-8 on NCHW f32 (a NaN in the window gives NaN). w: 0/1 destination, 2/3 x, 4 planes (n * c),
 // 5 h, 6 w, 7 ho, 8 wo, 9 kh, 10 kw, 11 sh, 12 sw, 13 pad top, 14 pad left, 15 total.
 kernel void g_maxpool(GRAPH_ARGS) {

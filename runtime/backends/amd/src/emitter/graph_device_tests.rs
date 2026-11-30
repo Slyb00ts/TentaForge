@@ -3771,7 +3771,8 @@ fn version_seven_programs_are_bit_equal_to_the_cpu_oracle() {
 /// performance slice): every shape the four graphs give the tiled program (the estimator's 2048 → 512
 /// and 512 → 2048 on two rows of 160 pixels, the vocoder's on 960, the text encoder's and the duration
 /// predictor's), and edge shapes (channels not a multiple of the chunk, outputs and pixels not a
-/// multiple of the tile, planted specials, with and without bias and the F1 Relu), against the CPU
+/// multiple of the tile, planes of 13 x 13, 26 x 26 and 3 x 5 whose chunks change road, planted
+/// specials, with and without bias and the F1 Relu), against the CPU
 /// oracle (`tenta_backend_cpu::graph_kernels::conv_f32`, the Relu as the F1 select) NaN-aware bit for
 /// bit; then the card time of one dispatch (200 back to back) on each Supertonic shape.
 #[test]
@@ -3803,7 +3804,7 @@ fn the_tiled_pointwise_conv_is_bit_equal_and_timed_on_supertonic_shapes() {
         bool,
         bool,
     );
-    let cases: [PointwiseCase; 14] = [
+    let cases: [PointwiseCase; 17] = [
         (
             "estimator_2048_512",
             2,
@@ -3972,6 +3973,45 @@ fn the_tiled_pointwise_conv_is_bit_equal_and_timed_on_supertonic_shapes() {
             true,
             false,
         ),
+        // planes whose pixel count is no multiple of four and whose last block passes the plane: every
+        // whole chunk stages through the 16-byte loads and the general road takes over once (a detector's
+        // 3x3 convolution on 13 x 13 as its patch matrix, a narrow 1x1 on 26 x 26, a plane under a tile)
+        (
+            "plane_c1728_m192_13x13",
+            1,
+            1728,
+            192,
+            13,
+            13,
+            true,
+            false,
+            false,
+            true,
+        ),
+        (
+            "plane_c24_m40_26x26",
+            2,
+            24,
+            40,
+            26,
+            26,
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            "plane_c50_m7_3x5",
+            3,
+            50,
+            7,
+            3,
+            5,
+            false,
+            false,
+            false,
+            false,
+        ),
     ];
     // the pointwise cases, then the row convolutions the same program runs over `C · kw` virtual
     // channels (TF-P02-082 performance slice): (name, n, c, m, w, kw, [pl, pr], dw, bias, relu, planted, timed)
@@ -3989,7 +4029,7 @@ fn the_tiled_pointwise_conv_is_bit_equal_and_timed_on_supertonic_shapes() {
         bool,
         bool,
     );
-    let rows: [RowCase; 9] = [
+    let rows: [RowCase; 10] = [
         (
             "vocoder_dense_512_2048_k3",
             1,
@@ -4072,6 +4112,22 @@ fn the_tiled_pointwise_conv_is_bit_equal_and_timed_on_supertonic_shapes() {
             true,
             true,
             true,
+            false,
+        ),
+        // one tap and padding on the right alone: the result is wider than the row, so it is a row
+        // convolution although its kernel and its left padding say a pointwise one
+        (
+            "row_c64_m40_k1_pad_right",
+            2,
+            64,
+            40,
+            70,
+            1,
+            [0, 3],
+            1,
+            true,
+            false,
+            false,
             false,
         ),
         (

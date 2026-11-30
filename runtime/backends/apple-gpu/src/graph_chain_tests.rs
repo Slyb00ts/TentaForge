@@ -189,6 +189,21 @@ fn run(
         device.allocate(inputs.len().max(16)).expect("inputs"),
         device.allocate(16).expect("geometry"),
     ];
+    // `g_conv_mu` reads a 2-D filter with the taps outermost, as a load keeps it.
+    let [filter_at, m, cg, taps] =
+        [words[5], words[13], words[14], words[15] * words[16]].map(|word| word as usize);
+    let tap_copy = if pipeline.function().starts_with("g_conv_mu") && taps > 1 {
+        crate::graph_engine::tap_weights(
+            &weights[filter_at..filter_at + m * cg * taps * 4],
+            m,
+            cg,
+            taps,
+        )
+    } else {
+        vec![0_u8; 16]
+    };
+    set.push(device.allocate(tap_copy.len()).expect("tap weights"));
+    set[5].as_bytes_mut().copy_from_slice(&tap_copy);
     set[1].as_bytes_mut().fill(0xa5);
     set[2].as_bytes_mut()[..weights.len()].copy_from_slice(weights);
     set[3].as_bytes_mut()[..inputs.len()].copy_from_slice(inputs);
@@ -225,8 +240,11 @@ fn engine_or_skip(device: &MetalDevice) -> Option<GraphEngine> {
 }
 
 /// (n, c, h, w, m, cg, kh, kw, stride, pad): a depthwise 3x3 with partial column tiles, a strided
-/// dense 3x3 and two pointwise convolutions the matrix units take (one with a partial position tile).
-const CONVOLUTIONS: [[u32; 10]; 4] = [
+/// dense 3x3, two pointwise convolutions the matrix units take (one with a partial position tile), and
+/// a dense 3x3 and a pointwise convolution of odd extents `g_conv_mu` takes.
+const CONVOLUTIONS: [[u32; 10]; 6] = [
+    [1, 16, 13, 13, 24, 16, 3, 3, 1, 1],
+    [1, 24, 13, 13, 40, 24, 1, 1, 1, 0],
     [1, 16, 37, 37, 16, 1, 3, 3, 1, 1],
     [1, 8, 20, 20, 16, 8, 3, 3, 2, 1],
     [1, 32, 16, 16, 64, 32, 1, 1, 1, 0],

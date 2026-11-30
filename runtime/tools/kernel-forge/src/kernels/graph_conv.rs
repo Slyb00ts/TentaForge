@@ -1013,10 +1013,14 @@ const FAST_X_OFFSET: [u32; 2] = [68, 69];
 const FAST_W_OFFSET: [u32; 2] = [72, 73];
 const FAST_X_STORE: u32 = 76;
 const FAST_W_STORE: u32 = 77;
-/// `s57` is zero when the workgroup stages through the fast road; `s59` is a chunk's step of the input
-/// offsets (`16 · P · 4` bytes).
+/// `s57` is zero when the chunk last loaded staged through the fast road (its stores read it); `s59` is
+/// a chunk's step of the input offsets (`16 · P · 4` bytes).
 const FAST_FLAG: u32 = 57;
 const FAST_X_STEP: u32 = 59;
+/// `s68` is the fast road's limit: a chunk whose `c0 + 16` is at most it stages through the fast road.
+const FAST_LIMIT: u32 = 68;
+/// The lanes whose output channel is real, one mask a pass of the fast weight loads.
+const FAST_W_MASK: [u32; 2] = [72, 73];
 
 impl PointwiseTile {
     /// Passes of the fast staging: 16-byte reads of four pixels (or four input channels of one output
@@ -1038,7 +1042,7 @@ impl PointwiseTile {
 /// dilation `dw` and left padding `pl`; the pointwise program runs it as a product over `K = C · kw`
 /// virtual input channels `v = c · kw + t`, the oracle's channel-then-tap order). `s60` is the input
 /// plane `H · W` (equal to the output plane `P` for a pointwise Conv), `s61` is `K`, `s62` is nonzero
-/// for a row convolution (`(kw − 1) | pl`), `s63` the bytes a virtual channel's input row moves when
+/// for a row convolution (`(kw − 1) | pl | (Wo ^ W)`: more than one tap, or padding on either side), `s63` the bytes a virtual channel's input row moves when
 /// its tap wraps to the next channel (`(W − kw · dw) · 4`), `s64`/`s65` the tap and the bytes sixteen
 /// virtual channels move (`16 mod kw`; `(⌊16 / kw⌋ · W + (16 mod kw) · dw) · 4`), `s66`/`s67` the same
 /// for two, and `s100`/`s101` the dilations.
@@ -1152,17 +1156,49 @@ fn row_setup(out: &mut Source) {
     out.label(".Lrow_setup_done");
 }
 
-/// **Whether the workgroup stages through the fast road**, and its offsets when it does: an interior
-/// tile (`p0 + side ≤ P`, `m0 + side ≤ M`) of a Conv whose `P` is a multiple of 4 and `K` of 16 (and, for
-/// a row convolution, whose every tap reads inside the row: `p0 ≥ pl` and
-/// `p0 + side + (kw − 1) · dw ≤ W + pl`) reads each chunk with 16-byte loads at offsets that step by a constant a chunk, with no lane
-/// masked off; any other workgroup keeps the general road (one masked 4-byte load a value). Both roads
-/// stage the same values at the same places of local memory, so the walk does not know which one ran.
-/// A row convolution's 16-byte input loads are four consecutive columns of one row, aligned to 4 bytes
-/// only.
+/// **Which chunks of the workgroup stage through the fast road**, and its offsets where any does. The
+/// fast road reads a chunk with 16-byte loads at offsets that step by a constant a chunk (four
+/// consecutive pixels of one input channel, four consecutive input channels of one output channel,
+/// aligned to 4 bytes only); the general road reads one masked 4-byte load a value. A chunk takes the
+/// fast road while every byte it reads lies in the tensors, which [`FAST_LIMIT`] says in channels:
+///
+/// - a pointwise product: every whole chunk (`c0 + 16 ≤ K`) of a pixel block inside the plane. A block
+///   that passes the plane (`p0 + side > P`) reads, in the lanes past `P`, the first pixels of the
+///   channels that follow (the next one, or the next `side − 1` at most where the plane is narrower
+///   than a tile), values no real output takes, so only the chunks that hold the plane's last channel
+///   (its last `side − 1` channels on such a plane) are the general road's. The lanes of an output
+///   channel past `M` load no weights and stage zeros ([`FAST_W_MASK`]);
+/// - a row convolution: all chunks or none, an interior tile (`p0 + side ≤ P`, `m0 + side ≤ M`) of a
+///   Conv whose `P` is a multiple of 4 and `K` of 16 and whose every tap reads inside the row
+///   (`p0 ≥ pl` and `p0 + side + (kw − 1) · dw ≤ W + pl`).
+///
+/// The fast chunks are the first ones, so the offsets step from the start and the general road, which
+/// reads from the chunk's channel, takes over once. Both roads stage the same values at the same
+/// places of local memory wherever a real output reads them, so the walk does not know which one ran.
+///
+/// Measured on the R9700 (YOLOX-tiny, 2026-11-30): a 13 x 13 plane has no pixel count of four, so every
+/// chunk of its convolutions took the general road, sixteen loads and sixteen stores a lane.
 fn pointwise_fast_setup(out: &mut Source, tile: PointwiseTile) {
     let side = tile.side;
-    out.comment("s57 = 0 when the tile stages through the fast road: P % 4, K % 16, interior");
+    out.comment(&format!(
+        "s{FAST_LIMIT} = the fast road's limit: a chunk with c0 + 16 <= s{FAST_LIMIT} stages through 16-byte loads"
+    ));
+    out.line(&format!("s_cmp_lg_u32 s{TILE_ROW}, 0"));
+    out.line("s_cbranch_scc1 .Lfast_limit_row");
+    out.line(&format!("s_mov_b32 s{FAST_LIMIT}, s{TILE_K}"));
+    out.line(&format!("s_add_u32 s59, s45, {side}"));
+    out.line("s_cmp_gt_u32 s59, s44");
+    out.line("s_cbranch_scc0 .Lfast_limit_done");
+    out.comment(
+        "the block passes the plane: the chunks of the last channel (the last side - 1 of a plane under a tile) are the general road's",
+    );
+    out.line(&format!("s_cmp_ge_u32 s44, {side}"));
+    out.line(&format!("s_cselect_b32 s59, 1, {}", side - 1));
+    out.line(&format!("s_min_u32 s59, s59, s{TILE_K}"));
+    out.line(&format!("s_sub_u32 s{FAST_LIMIT}, s{TILE_K}, s59"));
+    out.line("s_branch .Lfast_limit_done");
+    out.label(".Lfast_limit_row");
+    out.comment("a row convolution: P % 4, K % 16, an interior tile, taps inside the row");
     out.line("s_and_b32 s58, s44, 3");
     out.line(&format!("s_and_b32 s59, s{TILE_K}, 15"));
     out.line("s_or_b32 s58, s58, s59");
@@ -1174,11 +1210,6 @@ fn pointwise_fast_setup(out: &mut Source, tile: PointwiseTile) {
     out.line(&format!("s_cmp_gt_u32 s59, s{OUTPUTS}"));
     out.line("s_cselect_b32 s59, 1, 0");
     out.line(&format!("s_or_b32 s{FAST_FLAG}, s58, s59"));
-    out.line(&format!("s_cmp_eq_u32 s{TILE_ROW}, 0"));
-    out.line("s_cbranch_scc1 .Lfast_condition_done");
-    out.comment(
-        "a row convolution's taps read inside the row: p0 >= pl, p0 + side + (kw - 1) dw <= W + pl",
-    );
     out.line(&format!("s_cmp_lt_u32 s45, s{PAD_LEFT}"));
     out.line("s_cselect_b32 s59, 1, 0");
     out.line(&format!("s_or_b32 s{FAST_FLAG}, s{FAST_FLAG}, s59"));
@@ -1190,8 +1221,12 @@ fn pointwise_fast_setup(out: &mut Source, tile: PointwiseTile) {
     out.line("s_cmp_gt_u32 s58, s59");
     out.line("s_cselect_b32 s59, 1, 0");
     out.line(&format!("s_or_b32 s{FAST_FLAG}, s{FAST_FLAG}, s59"));
-    out.label(".Lfast_condition_done");
-    out.line(&format!("s_cmp_lg_u32 s{FAST_FLAG}, 0"));
+    out.line(&format!("s_cmp_eq_u32 s{FAST_FLAG}, 0"));
+    out.line(&format!("s_cselect_b32 s{FAST_LIMIT}, s{TILE_K}, 0"));
+    out.label(".Lfast_limit_done");
+    out.line(&format!(
+        "s_cmp_lt_u32 s{FAST_LIMIT}, {POINTWISE_TILE_CHUNK}"
+    ));
     out.line("s_cbranch_scc1 .Lfast_setup_done");
     let groups = side / 4;
     let (group_shift, rows) = (groups.trailing_zeros(), tile.lanes() / groups);
@@ -1243,6 +1278,17 @@ fn pointwise_fast_setup(out: &mut Source, tile: PointwiseTile) {
     ));
     out.line("v_lshrrev_b32 v15, 2, v0");
     out.line("v_add_nc_u32 v15, s46, v15");
+    for pass in 0..tile.fast_passes() {
+        out.line(&format!("v_add_nc_u32 v16, {}, v15", outputs * pass));
+        out.line(&format!(
+            "v_cmp_gt_u32_e64 s{}, s{OUTPUTS}, v16",
+            FAST_W_MASK[pass as usize]
+        ));
+    }
+    out.comment("a lane past M loads nothing: its weights stay the zeros written here");
+    for value in tile.staging().1 {
+        out.line(&format!("v_mov_b32 v{value}, 0"));
+    }
     out.line(&format!("v_mul_lo_u32 v15, v15, s{TILE_K}"));
     out.line("v_and_b32 v16, 3, v0");
     out.line("v_lshlrev_b32 v16, 2, v16");
@@ -1271,9 +1317,13 @@ fn pointwise_fast_setup(out: &mut Source, tile: PointwiseTile) {
     out.label(".Lfast_setup_done");
 }
 
-/// The chunk's loads through the road the workgroup takes (`site` names the labels).
+/// The chunk's loads through the road its channels take (`site` names the labels): the fast road while
+/// `c0 + 16` is within [`FAST_LIMIT`], the general one after.
 fn pointwise_stage_loads(out: &mut Source, rows: &mut Source, tile: PointwiseTile, site: &str) {
-    out.line(&format!("s_cmp_lg_u32 s{FAST_FLAG}, 0"));
+    out.comment("the chunk's road: fast while c0 + 16 is within the limit");
+    out.line(&format!("s_add_u32 s58, s47, {POINTWISE_TILE_CHUNK}"));
+    out.line(&format!("s_cmp_gt_u32 s58, s{FAST_LIMIT}"));
+    out.line(&format!("s_cselect_b32 s{FAST_FLAG}, 1, 0"));
     out.line(&format!("s_cbranch_scc1 .Lgeneral_loads_{site}"));
     out.comment("the fast road: 16-byte loads, then each offset steps one chunk");
     let (inputs, weights) = tile.fast_staging();
@@ -1286,12 +1336,14 @@ fn pointwise_stage_loads(out: &mut Source, rows: &mut Source, tile: PointwiseTil
         ));
     }
     for (pass, value) in weights.iter().enumerate() {
+        out.line(&format!("s_and_saveexec_b32 s54, s{}", FAST_W_MASK[pass]));
         out.line(&format!(
             "global_load_b128 v[{value}:{}], v{}, s[{W}:{}]",
             value + 3,
             FAST_W_OFFSET[pass],
             W + 1
         ));
+        out.line("s_mov_b32 exec_lo, s54");
     }
     let passes = tile.fast_passes() as usize;
     for offset in &FAST_W_OFFSET[..passes] {
@@ -1325,7 +1377,7 @@ fn pointwise_stage_loads(out: &mut Source, rows: &mut Source, tile: PointwiseTil
     out.label(&format!(".Lloads_done_{site}"));
 }
 
-/// The chunk's stores into local memory through the road the workgroup takes.
+/// The chunk's stores into local memory through the road its loads took.
 fn pointwise_stage_stores(out: &mut Source, tile: PointwiseTile) {
     let (lanes, weights_at) = (tile.lanes(), tile.weights_at());
     out.line(&format!("s_cmp_lg_u32 s{FAST_FLAG}, 0"));
@@ -1571,8 +1623,8 @@ fn pointwise_read(out: &mut Source, set: u32, offset: u32, tile: PointwiseTile) 
 /// tile of [`POINTWISE_TILE`] output channels by [`POINTWISE_TILE`] pixels, four channels by four pixels a
 /// lane in sixteen accumulators. The input channels are taken [`POINTWISE_TILE_CHUNK`] at a time: the
 /// lanes stage the chunk's input rows and weight columns in local memory (16-byte loads at offsets that
-/// step a chunk on an interior tile of a Conv whose `P` is a multiple of 4 and `C` of 16, one masked
-/// load a value elsewhere; the next chunk's loads are issued before the current one is walked), then
+/// step a chunk for every whole chunk whose reads lie in the tensors, one masked load a value for the
+/// rest, [`pointwise_fast_setup`]; the next chunk's loads are issued before the current one is walked), then
 /// every lane walks the chunk's channels in ascending order and takes `acc = f32(acc + f32(x · w))`
 /// sixteen times a channel (never fused; a channel's products issue beside the previous channel's sums
 /// as dual-issue pairs that read four different register banks, and a whole chunk is one software
@@ -1591,7 +1643,7 @@ pub fn pointwise_tiled() -> String {
     pointwise_tiled_program(
         PointwiseTile::TILE,
         "graph_conv_pointwise_tile_gfx1201_v1.s",
-        "Project-owned gfx1201 tensor-graph Conv-11 (1x1 pointwise, and a row convolution of one input row and a kernel of one row over the virtual channels c * kw + t) and MatMul-9 as a tiled product: 32 output channels by 32 pixels a workgroup of 64 lanes, 4 by 4 a lane, input channels staged 16 at a time in local memory (16-byte loads on an interior tile; the next chunk loaded while the current one is walked) and walked in ascending order with one rounded product and one rounded sum each (dual-issue pairs reading four register banks), then the bias and the F1 Relu select or the SiLU epilogue (the chain's Sigmoid and Mul); single-precision denormals kept.",
+        "Project-owned gfx1201 tensor-graph Conv-11 (1x1 pointwise, and a row convolution of one input row and a kernel of one row over the virtual channels c * kw + t) and MatMul-9 as a tiled product: 32 output channels by 32 pixels a workgroup of 64 lanes, 4 by 4 a lane, input channels staged 16 at a time in local memory (16-byte loads for every whole chunk whose reads lie in the tensors; the next chunk loaded while the current one is walked) and walked in ascending order with one rounded product and one rounded sum each (dual-issue pairs reading four register banks), then the bias and the F1 Relu select or the SiLU epilogue (the chain's Sigmoid and Mul); single-precision denormals kept.",
     )
 }
 
@@ -1625,7 +1677,7 @@ fn pointwise_tiled_program(geometry: PointwiseTile, file: &str, description: &st
     out.line(&format!("s_mul_i32 s45, s39, {tile}"));
     out.line(&format!("s_mul_i32 s46, s41, {tile}"));
     out.comment(
-        "s60 = H * W, s61 = K = C * kw (the virtual input channels), s62 = (kw - 1) | pl: a row convolution",
+        "s60 = H * W, s61 = K = C * kw (the virtual input channels), s62 = (kw - 1) | pl | (Wo ^ W): a row convolution",
     );
     out.line(&format!("s_mul_i32 s{TILE_PLANE_IN}, s{HEIGHT}, s{WIDTH}"));
     out.line(&format!(
@@ -1633,6 +1685,9 @@ fn pointwise_tiled_program(geometry: PointwiseTile, file: &str, description: &st
     ));
     out.line(&format!("s_sub_u32 s{TILE_ROW}, s{KERNEL_COLUMNS}, 1"));
     out.line(&format!("s_or_b32 s{TILE_ROW}, s{TILE_ROW}, s{PAD_LEFT}"));
+    out.comment("one tap and padding on the right alone is a row convolution too: its result is wider than its row");
+    out.line(&format!("s_xor_b32 s49, s{OUT_WIDTH}, s{WIDTH}"));
+    out.line(&format!("s_or_b32 s{TILE_ROW}, s{TILE_ROW}, s49"));
     out.comment("x and dst move to this batch: n * C * H * W and n * M * P elements");
     out.line(&format!("s_mul_i32 s49, s42, s{CHANNELS}"));
     out.line(&format!("s_mul_i32 s49, s49, s{TILE_PLANE_IN}"));

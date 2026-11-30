@@ -1,6 +1,6 @@
 // =============================================================================
 // File: graph_conv_pointwise_tile_gfx1201_v1.s
-// Description: Project-owned gfx1201 tensor-graph Conv-11 (1x1 pointwise, and a row convolution of one input row and a kernel of one row over the virtual channels c * kw + t) and MatMul-9 as a tiled product: 32 output channels by 32 pixels a workgroup of 64 lanes, 4 by 4 a lane, input channels staged 16 at a time in local memory (16-byte loads on an interior tile; the next chunk loaded while the current one is walked) and walked in ascending order with one rounded product and one rounded sum each (dual-issue pairs reading four register banks), then the bias and the F1 Relu select or the SiLU epilogue (the chain's Sigmoid and Mul); single-precision denormals kept.
+// Description: Project-owned gfx1201 tensor-graph Conv-11 (1x1 pointwise, and a row convolution of one input row and a kernel of one row over the virtual channels c * kw + t) and MatMul-9 as a tiled product: 32 output channels by 32 pixels a workgroup of 64 lanes, 4 by 4 a lane, input channels staged 16 at a time in local memory (16-byte loads for every whole chunk whose reads lie in the tensors; the next chunk loaded while the current one is walked) and walked in ascending order with one rounded product and one rounded sum each (dual-issue pairs reading four register banks), then the bias and the F1 Relu select or the SiLU epilogue (the chain's Sigmoid and Mul); single-precision denormals kept.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj graph_conv_pointwise_tile_gfx1201_v1.s
 // =============================================================================
 
@@ -29,11 +29,14 @@
         s_mul_i32 s44, s24, s25
         s_mul_i32 s45, s39, 32
         s_mul_i32 s46, s41, 32
-        // s60 = H * W, s61 = K = C * kw (the virtual input channels), s62 = (kw - 1) | pl: a row convolution
+        // s60 = H * W, s61 = K = C * kw (the virtual input channels), s62 = (kw - 1) | pl | (Wo ^ W): a row convolution
         s_mul_i32 s60, s13, s14
         s_mul_i32 s61, s12, s19
         s_sub_u32 s62, s19, 1
         s_or_b32 s62, s62, s23
+        // one tap and padding on the right alone is a row convolution too: its result is wider than its row
+        s_xor_b32 s49, s25, s14
+        s_or_b32 s62, s62, s49
         // x and dst move to this batch: n * C * H * W and n * M * P elements
         s_mul_i32 s49, s42, s12
         s_mul_i32 s49, s49, s60
@@ -141,7 +144,21 @@
         v_subrev_nc_u32 v92, s23, v3
         v_lshlrev_b32 v93, 2, v92
 .Lrow_setup_done:
-        // s57 = 0 when the tile stages through the fast road: P % 4, K % 16, interior
+        // s68 = the fast road's limit: a chunk with c0 + 16 <= s68 stages through 16-byte loads
+        s_cmp_lg_u32 s62, 0
+        s_cbranch_scc1 .Lfast_limit_row
+        s_mov_b32 s68, s61
+        s_add_u32 s59, s45, 32
+        s_cmp_gt_u32 s59, s44
+        s_cbranch_scc0 .Lfast_limit_done
+        // the block passes the plane: the chunks of the last channel (the last side - 1 of a plane under a tile) are the general road's
+        s_cmp_ge_u32 s44, 32
+        s_cselect_b32 s59, 1, 31
+        s_min_u32 s59, s59, s61
+        s_sub_u32 s68, s61, s59
+        s_branch .Lfast_limit_done
+.Lfast_limit_row:
+        // a row convolution: P % 4, K % 16, an interior tile, taps inside the row
         s_and_b32 s58, s44, 3
         s_and_b32 s59, s61, 15
         s_or_b32 s58, s58, s59
@@ -153,9 +170,6 @@
         s_cmp_gt_u32 s59, s17
         s_cselect_b32 s59, 1, 0
         s_or_b32 s57, s58, s59
-        s_cmp_eq_u32 s62, 0
-        s_cbranch_scc1 .Lfast_condition_done
-        // a row convolution's taps read inside the row: p0 >= pl, p0 + side + (kw - 1) dw <= W + pl
         s_cmp_lt_u32 s45, s23
         s_cselect_b32 s59, 1, 0
         s_or_b32 s57, s57, s59
@@ -167,8 +181,10 @@
         s_cmp_gt_u32 s58, s59
         s_cselect_b32 s59, 1, 0
         s_or_b32 s57, s57, s59
-.Lfast_condition_done:
-        s_cmp_lg_u32 s57, 0
+        s_cmp_eq_u32 s57, 0
+        s_cselect_b32 s68, s61, 0
+.Lfast_limit_done:
+        s_cmp_lt_u32 s68, 16
         s_cbranch_scc1 .Lfast_setup_done
         // inputs: row lane >> 3 (+ 8 a pass), pixels p0 + 4 (lane & 7) .. + 3
         v_and_b32 v16, 7, v0
@@ -221,6 +237,19 @@
         // weights: output m0 + (lane >> 2) (+ 16 a pass), inputs c0 + 4 (lane & 3) .. + 3
         v_lshrrev_b32 v15, 2, v0
         v_add_nc_u32 v15, s46, v15
+        v_add_nc_u32 v16, 0, v15
+        v_cmp_gt_u32_e64 s72, s17, v16
+        v_add_nc_u32 v16, 16, v15
+        v_cmp_gt_u32_e64 s73, s17, v16
+        // a lane past M loads nothing: its weights stay the zeros written here
+        v_mov_b32 v24, 0
+        v_mov_b32 v25, 0
+        v_mov_b32 v26, 0
+        v_mov_b32 v27, 0
+        v_mov_b32 v28, 0
+        v_mov_b32 v29, 0
+        v_mov_b32 v30, 0
+        v_mov_b32 v31, 0
         v_mul_lo_u32 v15, v15, s61
         v_and_b32 v16, 3, v0
         v_lshlrev_b32 v16, 2, v16
@@ -238,13 +267,20 @@
 .Lfast_setup_done:
         // s47 = c0, the chunk's first virtual input channel; the first chunk's loads
         s_mov_b32 s47, 0
-        s_cmp_lg_u32 s57, 0
+        // the chunk's road: fast while c0 + 16 is within the limit
+        s_add_u32 s58, s47, 16
+        s_cmp_gt_u32 s58, s68
+        s_cselect_b32 s57, 1, 0
         s_cbranch_scc1 .Lgeneral_loads_first
         // the fast road: 16-byte loads, then each offset steps one chunk
         global_load_b128 v[7:10], v68, s[6:7]
         global_load_b128 v[11:14], v69, s[6:7]
+        s_and_saveexec_b32 s54, s72
         global_load_b128 v[24:27], v72, s[8:9]
+        s_mov_b32 exec_lo, s54
+        s_and_saveexec_b32 s54, s73
         global_load_b128 v[28:31], v73, s[8:9]
+        s_mov_b32 exec_lo, s54
         v_add_nc_u32 v72, 64, v72
         v_add_nc_u32 v73, 64, v73
         s_cmp_lg_u32 s62, 0
@@ -469,13 +505,20 @@
         s_add_u32 s47, s47, 16
         s_cmp_lt_u32 s47, s61
         s_cbranch_scc0 .Lwalk
-        s_cmp_lg_u32 s57, 0
+        // the chunk's road: fast while c0 + 16 is within the limit
+        s_add_u32 s58, s47, 16
+        s_cmp_gt_u32 s58, s68
+        s_cselect_b32 s57, 1, 0
         s_cbranch_scc1 .Lgeneral_loads_next
         // the fast road: 16-byte loads, then each offset steps one chunk
         global_load_b128 v[7:10], v68, s[6:7]
         global_load_b128 v[11:14], v69, s[6:7]
+        s_and_saveexec_b32 s54, s72
         global_load_b128 v[24:27], v72, s[8:9]
+        s_mov_b32 exec_lo, s54
+        s_and_saveexec_b32 s54, s73
         global_load_b128 v[28:31], v73, s[8:9]
+        s_mov_b32 exec_lo, s54
         v_add_nc_u32 v72, 64, v72
         v_add_nc_u32 v73, 64, v73
         s_cmp_lg_u32 s62, 0

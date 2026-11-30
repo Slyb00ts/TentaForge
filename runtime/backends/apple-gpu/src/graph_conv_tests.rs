@@ -16,14 +16,14 @@
 //! written, and a second pass puts an infinity and a NaN in the input and the filter.
 //!
 //! The bit-identity claim is for the register-tiled kernels (`g_conv_tiled`) only: the matrix-unit
-//! kernels `g_conv_pw` and `g_conv_tap` sum in another order by design and are held to the bound
+//! kernels `g_conv_pw`, `g_conv_tap` and `g_conv_mu` sum in another order by design and are held to the bound
 //! `8 * 2^-23 * (sqrt(K) * max|x| * max|w| + max|bias|)` over the finite inputs, K being the terms of
 //! one dot product, and to the reference's NaNs and infinities exactly.
 
 use crate::device::MetalDevice;
 use crate::device_tests::DEVICE;
 use crate::graph_engine::{
-    CONV_TILES, GROUP_THREADS, GraphEngine, WORDS, step_block, step_dispatch,
+    CONV_TILES, GROUP_THREADS, GraphEngine, WORDS, step_block, step_dispatch, tap_weights,
 };
 use std::sync::PoisonError;
 
@@ -78,7 +78,12 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
             return;
         }
     };
-    let shapes: Vec<&Shape> = RECORDED.iter().chain(EDGES.iter()).collect();
+    let shapes: Vec<&Shape> = RECORDED
+        .iter()
+        .chain(EDGES.iter())
+        .chain(MATRIX_UNIT.iter())
+        .chain(KEPT_ON_TILES.iter())
+        .collect();
     let (mut runs, mut tile_runs, mut picked_tiled, mut picked_matrix, mut elements) =
         (0, 0, 0, 0, 0_usize);
     let mut worst_ratio = 0.0_f32;
@@ -102,6 +107,13 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                     x[x_len / 2] = f32::NAN;
                 }
                 filter[w_len / 2] = f32::NEG_INFINITY;
+                // And where the kernel has taps: an infinity at the last tap of the last output
+                // channel and a NaN at the third tap of the second, so the padding at a row's
+                // right end and below the last row meets a filter value that is not finite.
+                if kh * kw > 2 && m > 1 {
+                    filter[w_len - 1] = f32::INFINITY;
+                    filter[cg * kh * kw + 2] = f32::NAN;
+                }
             }
             let mut weights = bytes_of(&filter);
             weights.resize(weights.len().next_multiple_of(16), 0);
@@ -126,6 +138,14 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                     device.allocate((x_len * 4).max(16)).expect("inputs"),
                     device.allocate(16).expect("geometry"),
                 ];
+                // `g_conv_mu` reads a 2-D filter with the taps outermost, as a load keeps it.
+                let taps = if engine.reads_tap_weights(pipeline) && kh * kw > 1 {
+                    tap_weights(&weights[..w_len * 4], m, cg, kh * kw)
+                } else {
+                    vec![0_u8; 16]
+                };
+                set.push(device.allocate(taps.len()).expect("tap weights"));
+                set[5].as_bytes_mut().copy_from_slice(&taps);
                 set[1].as_bytes_mut().fill(0xa5);
                 set[2].as_bytes_mut()[..weights.len()].copy_from_slice(&weights);
                 set[3].as_bytes_mut()[..x_len * 4].copy_from_slice(&bytes_of(&x));
@@ -166,6 +186,19 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                 tile_runs += 1;
             }
             let chosen = engine.conv_step(words).expect("engine step");
+            // The shapes named for the matrix units run on them, the ones named beside them do not.
+            let on_matrix_units = chosen.pipeline.function().starts_with("g_conv_mu");
+            assert!(
+                !MATRIX_UNIT.contains(shape) || on_matrix_units,
+                "shape #{index} {shape:?} left the matrix units for {}",
+                chosen.pipeline.function()
+            );
+            assert!(
+                !KEPT_ON_TILES.contains(shape)
+                    || chosen.pipeline.function().starts_with("g_conv_c"),
+                "shape #{index} {shape:?} left the register tiles for {}",
+                chosen.pipeline.function()
+            );
             if chosen.pipeline.function().starts_with("g_conv_c") {
                 let engine_run = run(chosen.pipeline, chosen.words, chosen.threads);
                 assert!(
@@ -219,11 +252,154 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
         }
     }
     eprintln!(
-        "graph conv: {} shapes ({} recorded, {} edge), {runs} runs with and without bias and with infinities and a NaN, {tile_runs} tile launches (every tile each shape admits) compared with the reference, {elements} outputs per kernel, engine picked tiled {picked_tiled}, matrix-unit {picked_matrix} (worst finite error {worst_ratio:.3} of its bound); the tiled kernels equal the reference to_bits (NaN by NaN-ness)",
+        "graph conv: {} shapes ({} recorded, {} edge, {} named for the matrix units, {} beside them kept on tiles), {runs} runs with and without bias and with infinities and a NaN, {tile_runs} tile launches (every tile each shape admits) compared with the reference, {elements} outputs per kernel, engine picked tiled {picked_tiled}, matrix-unit {picked_matrix} (worst finite error {worst_ratio:.3} of its bound); the tiled kernels equal the reference to_bits (NaN by NaN-ness)",
         shapes.len(),
         RECORDED.len(),
-        EDGES.len()
+        EDGES.len(),
+        MATRIX_UNIT.len(),
+        KEPT_ON_TILES.len()
     );
+}
+
+/// One convolution step on the device: `weights` in the weights' space (the filter first, `w_len`
+/// floats), `x` in the inputs', the result's bits.
+fn conv_bits(
+    device: &MetalDevice,
+    engine: &GraphEngine,
+    step: &crate::graph_engine::Step<'_>,
+    weights: &[u8],
+    x: &[f32],
+    out_len: usize,
+) -> Vec<u32> {
+    let [m, cg, kh, kw] = [13, 14, 15, 16].map(|slot| step.words[slot] as usize);
+    let taps = if engine.reads_tap_weights(step.pipeline) && kh * kw > 1 {
+        tap_weights(&weights[..m * cg * kh * kw * 4], m, cg, kh * kw)
+    } else {
+        vec![0_u8; 16]
+    };
+    let mut set = vec![
+        device.allocate(16).expect("arena"),
+        device.allocate(out_len * 4).expect("outputs"),
+        device.allocate(weights.len()).expect("weights"),
+        device.allocate(x.len() * 4).expect("inputs"),
+        device.allocate(16).expect("geometry"),
+        device.allocate(taps.len()).expect("tap weights"),
+    ];
+    set[2].as_bytes_mut().copy_from_slice(weights);
+    set[3].as_bytes_mut().copy_from_slice(&bytes_of(x));
+    set[5].as_bytes_mut().copy_from_slice(&taps);
+    let block = step_block(&step.words);
+    let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
+    let pipeline = step.pipeline;
+    let mut batch = device.batch(&mut set).expect("batch");
+    batch
+        .encode(move |set| step_dispatch(set, pipeline, block, groups))
+        .expect("encode");
+    batch.finish().expect("finish");
+    set[1].as_bytes()[..out_len * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
+/// **A row of a matrix-unit convolution is the same bits alone and inside a batch**: the kernel a
+/// convolution takes and the order of an element's sum are functions of the convolution's shape,
+/// and a batch is more cells of the same sums. Every shape named for `g_conv_mu`, with a bias, run
+/// as a batch of three rows and each row alone.
+#[test]
+fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() {
+    let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(device) = MetalDevice::open_default() else {
+        eprintln!("SKIPPED: no Metal device");
+        return;
+    };
+    let engine = GraphEngine::new(&device).expect("the graph kernels");
+    const ROWS: usize = 3;
+    for (index, shape) in MATRIX_UNIT.iter().enumerate() {
+        let mut words = [0_u32; WORDS];
+        words[9..26].copy_from_slice(&shape[1..18]);
+        let [c, h, wd, m, cg, kh, kw, ho, wo] =
+            [10, 11, 12, 13, 14, 15, 16, 17, 18].map(|slot| words[slot] as usize);
+        let (row_in, row_out, w_len) = (c * h * wd, m * ho * wo, m * cg * kh * kw);
+        let x = fill(index as u32 + 11, ROWS * row_in);
+        let mut weights = bytes_of(&fill(index as u32 + 12, w_len));
+        let bias_at = weights.len();
+        weights.extend(bytes_of(&fill(index as u32 + 13, m)));
+        words[0] = 1;
+        words[2] = 3;
+        words[4] = 2;
+        words[6] = 2;
+        words[7] = bias_at as u32;
+        words[8] = 1;
+        let step_of = |rows: usize| {
+            let mut words = words;
+            words[9] = rows as u32;
+            words[26] = (rows * row_out) as u32;
+            engine.conv_step(words).expect("a step")
+        };
+        let (together, alone) = (step_of(ROWS), step_of(1));
+        assert!(
+            together.pipeline.function() == "g_conv_mu" && alone.pipeline.function() == "g_conv_mu",
+            "shape #{index} {shape:?}: the kernel follows the batch ({} alone, {} together)",
+            alone.pipeline.function(),
+            together.pipeline.function()
+        );
+        let batch = conv_bits(&device, &engine, &together, &weights, &x, ROWS * row_out);
+        for row in 0..ROWS {
+            let solo = conv_bits(
+                &device,
+                &engine,
+                &alone,
+                &weights,
+                &x[row * row_in..(row + 1) * row_in],
+                row_out,
+            );
+            assert!(
+                solo == batch[row * row_out..(row + 1) * row_out],
+                "shape #{index} {shape:?}: row {row} differs alone and in a batch of {ROWS} at {:?}",
+                first_difference(&solo, &batch[row * row_out..(row + 1) * row_out])
+            );
+        }
+    }
+}
+
+/// The filter with the taps outermost holds the filter's own values, and names for each output
+/// channel the taps where a value is not finite.
+#[test]
+fn tap_weights_are_the_filters_values_with_the_taps_outermost() {
+    let (m, c, taps) = (3, 8, 9);
+    let mut filter: Vec<f32> = (0..m * c * taps).map(|i| i as f32).collect();
+    filter[(c + 2) * taps + 4] = f32::INFINITY;
+    filter[((2 * c) + 5) * taps + 8] = f32::NAN;
+    let out = tap_weights(&bytes_of(&filter), m, c, taps);
+    let word = |at: usize| {
+        u32::from_le_bytes([
+            out[at * 4],
+            out[at * 4 + 1],
+            out[at * 4 + 2],
+            out[at * 4 + 3],
+        ])
+    };
+    for co in 0..m {
+        for channel in 0..c {
+            for tap in 0..taps {
+                let from = filter[(co * c + channel) * taps + tap].to_bits();
+                assert_eq!(
+                    word((co * taps + tap) * c + channel),
+                    from,
+                    "{co} {channel} {tap}"
+                );
+            }
+        }
+    }
+    let flags = m * c * taps;
+    assert_eq!(
+        [word(flags), word(flags + 1), word(flags + 2)],
+        [0, 1 << 4, 1 << 8]
+    );
+    assert_eq!(out.len(), (flags + m) * 4);
 }
 
 /// **A timing, not a check**: the device's rate on the convolutions the detectors spend their time
@@ -274,6 +450,11 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
             device.allocate(16).expect("geometry"),
         ];
         set[2]
+            .as_bytes_mut()
+            .copy_from_slice(&bytes_of(&fill(2, w_len)));
+        // the tap weights' place: a timing reads any values there
+        set.push(device.allocate(w_len * 4).expect("tap weights"));
+        set[5]
             .as_bytes_mut()
             .copy_from_slice(&bytes_of(&fill(2, w_len)));
         set[3]

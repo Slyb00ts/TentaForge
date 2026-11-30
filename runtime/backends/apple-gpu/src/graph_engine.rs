@@ -79,6 +79,85 @@ fn conv_tile(m: u32, per_group: u32, wo: u32, outputs: u64) -> (u32, u32) {
     (channels, columns.max(if channels == 8 { 2 } else { 1 }))
 }
 
+/// **Which convolutions the matrix-unit kernel `g_conv_mu` takes: a function of the convolution's
+/// own shape and of where its filter lies, nothing else** (never of a batch, a seat, a client
+/// count, the load or an entry point; a larger batch runs more cells of the same sums). One group,
+/// stride 1, dilation 1, input channels a multiple of eight (a padded channel would turn an
+/// infinity into a NaN), at least [`MATRIX_CONV_CHANNELS`] output channels, and either
+///
+/// - a 1x1 kernel with no padding and at least eight positions, or
+/// - a 3x3 kernel whose filter is a weight of the load (the kernel reads the load's copy of it with
+///   the taps outermost, [`tap_weights`]), at most one column of padding at each end of a row and
+///   at least [`MATRIX_CONV_COLUMNS`] output columns (so no tile lies at both ends of a row).
+///
+/// Stride 2, depthwise and grouped convolutions keep the register tiles and the reference's order.
+pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
+    let [c, h, wd, m, cg, kh, kw, ho, wo] =
+        [10, 11, 12, 13, 14, 15, 16, 17, 18].map(|slot| words[slot]);
+    let one_group = words[25] == m && c == cg;
+    let unit_steps = words[19] == 1 && words[20] == 1 && words[23] == 1 && words[24] == 1;
+    let shape = match (kh, kw) {
+        (1, 1) => (ho, wo) == (h, wd) && words[21] == 0 && words[22] == 0 && h * wd >= 8,
+        (3, 3) => {
+            let pad_left = words[22];
+            // the columns the kernel passes the row's right end by
+            let past = (wo + 2).saturating_sub(pad_left + wd);
+            words[4] == 2
+                && pad_left <= 1
+                && past <= 1
+                && wo + 2 >= pad_left + wd
+                && wo >= MATRIX_CONV_COLUMNS
+        }
+        _ => false,
+    };
+    one_group && unit_steps && shape && c.is_multiple_of(8) && m >= MATRIX_CONV_CHANNELS
+}
+
+/// The fewest output channels and, under a 3x3 kernel, the fewest output columns the matrix-unit
+/// convolution takes.
+const MATRIX_CONV_CHANNELS: u32 = 16;
+const MATRIX_CONV_COLUMNS: u32 = 10;
+
+/// The parameter word of a `g_conv_mu` step that names where its filter's copy with the taps
+/// outermost lies in the load's tap weights (bytes).
+pub(crate) const TAP_WORD: usize = 29;
+
+/// **A filter `[m][c][kh][kw]` with the taps outermost, `[m][kh * kw][c]`**: eight channels of one
+/// tap are eight neighbours, which is what a matrix unit loads. The values are the filter's own.
+/// After them, a word an output channel: bit `t` set where the channel's filter holds a value that
+/// is not finite at tap `t`. The reference multiplies the padding's zeros by the filter, so such a
+/// tap on the padding makes the output a NaN; `g_conv_mu` sums no padding and reads the word.
+pub(crate) fn tap_weights(filter: &[u8], m: usize, c: usize, taps: usize) -> Vec<u8> {
+    let values = m * c * taps * 4;
+    let mut out = vec![0_u8; tap_weight_bytes(m, c, taps)];
+    for co in 0..m {
+        let mut not_finite = 0_u32;
+        for channel in 0..c {
+            for tap in 0..taps {
+                let from = ((co * c + channel) * taps + tap) * 4;
+                let to = ((co * taps + tap) * c + channel) * 4;
+                let value: [u8; 4] = [
+                    filter[from],
+                    filter[from + 1],
+                    filter[from + 2],
+                    filter[from + 3],
+                ];
+                if !f32::from_le_bytes(value).is_finite() {
+                    not_finite |= 1 << tap;
+                }
+                out[to..to + 4].copy_from_slice(&value);
+            }
+        }
+        out[values + co * 4..values + co * 4 + 4].copy_from_slice(&not_finite.to_le_bytes());
+    }
+    out
+}
+
+/// The bytes of a filter's [`tap_weights`]: its values and a word an output channel.
+pub(crate) const fn tap_weight_bytes(m: usize, c: usize, taps: usize) -> usize {
+    (m * c * taps + m) * 4
+}
+
 fn invalid(reason: impl Into<String>) -> MetalError {
     MetalError::InvalidShape {
         kernel: "graph",
@@ -97,6 +176,8 @@ pub(crate) struct GraphEngine {
     conv_pointwise: MetalPipeline,
     conv_pointwise_chained: MetalPipeline,
     conv_tap: MetalPipeline,
+    conv_matrix: MetalPipeline,
+    conv_matrix_chained: MetalPipeline,
     maxpool: MetalPipeline,
     map: MetalPipeline,
     unary: MetalPipeline,
@@ -156,9 +237,67 @@ pub(crate) struct KeptRun {
     output: Option<MetalBuffer>,
     geometry: Option<MetalBuffer>,
     stand_ins: Vec<MetalBuffer>,
+    /// The load's filters with the taps outermost ([`tap_weights`]), one after another, for the
+    /// convolutions `g_conv_mu` runs: where each lies and the buffer that holds them. They are a
+    /// function of the load's weights, written once and added to when a request shape brings a
+    /// convolution the earlier shapes did not.
+    tap_homes: Vec<(TapFilter, usize)>,
+    tap_bytes: usize,
+    taps: Option<MetalBuffer>,
+    /// How many of `tap_homes` the buffer holds.
+    taps_held: usize,
 }
 
+/// A filter of the load's weights: its byte offset there, output channels, input channels, taps.
+type TapFilter = (u32, u32, u32, u32);
+
 impl KeptRun {
+    /// Names every `g_conv_mu` step of `steps` with a 2-D kernel the home of its filter's tap
+    /// weights ([`TAP_WORD`]), and writes the copies the buffer does not hold yet.
+    fn place_tap_weights(
+        &mut self,
+        engine: &GraphEngine,
+        device: &MetalDevice,
+        weights: &MetalBuffer,
+        steps: &mut [Step<'_>],
+    ) -> Result<(), MetalError> {
+        for step in steps.iter_mut() {
+            let [m, c, kh, kw] = [13, 10, 15, 16].map(|slot| step.words[slot]);
+            if !engine.reads_tap_weights(step.pipeline) || kh * kw == 1 {
+                continue;
+            }
+            let filter = (step.words[5], m, c, kh * kw);
+            let home = match self.tap_homes.iter().find(|(known, _)| *known == filter) {
+                Some((_, home)) => *home,
+                None => {
+                    let home = self.tap_bytes;
+                    self.tap_bytes += tap_weight_bytes(m as usize, c as usize, (kh * kw) as usize);
+                    self.tap_homes.push((filter, home));
+                    home
+                }
+            };
+            step.words[TAP_WORD] = word(home as u64)?;
+        }
+        // Decided on what the buffer holds, not on what this call named: a run that failed
+        // after naming a filter leaves its home without its bytes.
+        if self.taps_held == self.tap_homes.len() && self.taps.is_some() {
+            return Ok(());
+        }
+        let mut buffer = device.allocate(self.tap_bytes.max(16))?;
+        let source = weights.as_bytes();
+        for ((offset, m, c, taps), home) in &self.tap_homes {
+            let (m, c, taps) = (*m as usize, *c as usize, *taps as usize);
+            let filter = source
+                .get(*offset as usize..*offset as usize + m * c * taps * 4)
+                .ok_or_else(|| invalid("a filter outside the weights"))?;
+            buffer.as_bytes_mut()[*home..*home + tap_weight_bytes(m, c, taps)]
+                .copy_from_slice(&tap_weights(filter, m, c, taps));
+        }
+        self.taps = Some(buffer);
+        self.taps_held = self.tap_homes.len();
+        Ok(())
+    }
+
     /// The lists kept a load: a detector has one request shape, a graph with free extents (a page
     /// of text) a few.
     const LISTS: usize = 8;
@@ -265,6 +404,8 @@ impl GraphEngine {
             conv_pointwise: device.pipeline(&library, "g_conv_pw")?,
             conv_pointwise_chained: device.pipeline(&library, "g_conv_pw_chained")?,
             conv_tap: device.pipeline(&library, "g_conv_tap")?,
+            conv_matrix: device.pipeline(&library, "g_conv_mu")?,
+            conv_matrix_chained: device.pipeline(&library, "g_conv_mu_chained")?,
             maxpool: device.pipeline(&library, "g_maxpool")?,
             map: device.pipeline(&library, "g_map")?,
             unary: device.pipeline(&library, "g_unary")?,
@@ -293,10 +434,14 @@ impl GraphEngine {
     }
 
     /// The kernel that runs `pipeline`'s convolution with the chain of words 31..63 in its epilogue,
-    /// for the register tiles and the pointwise matrix-unit kernel; `None` for any other pipeline.
+    /// for the register tiles and the matrix-unit kernels `g_conv_pw` and `g_conv_mu`; `None` for any
+    /// other pipeline.
     pub(crate) fn chained(&self, pipeline: &MetalPipeline) -> Option<&MetalPipeline> {
         if std::ptr::eq(pipeline, &self.conv_pointwise) {
             return Some(&self.conv_pointwise_chained);
+        }
+        if std::ptr::eq(pipeline, &self.conv_matrix) {
+            return Some(&self.conv_matrix_chained);
         }
         self.conv_tiles
             .iter()
@@ -305,8 +450,10 @@ impl GraphEngine {
     }
 
     /// The dispatch of one Conv node, from its parameter words (g_conv_ref's layout): the matrix
-    /// units for a pointwise or 1-D tap convolution whose extents tile (Conv is held to its dot
-    /// bound there, so the order of the sum is free), the register-tiled kernel otherwise.
+    /// units for a pointwise or 1-D tap convolution whose extents tile and for the 1x1 and 3x3
+    /// shapes of [`conv_on_the_matrix_units`] (Conv is held to its dot bound there, so the order
+    /// of the sum is free), the register-tiled kernel otherwise. The choice is a function of
+    /// the convolution's shape; the batch only counts the cells.
     pub(crate) fn conv_step(&self, mut words: [u32; WORDS]) -> Result<Step<'_>, MetalError> {
         let [n, c, h, wd, m, cg, kh, kw, ho, wo] =
             [9, 10, 11, 12, 13, 14, 15, 16, 17, 18].map(|slot| u64::from(words[slot]));
@@ -353,6 +500,29 @@ impl GraphEngine {
                 threads: usize::try_from(n * tiles_p * tiles_m)
                     .map_err(|_| invalid("a tile count"))?
                     * GROUP_THREADS,
+            });
+        }
+        // A 1x1 or 3x3 convolution of one group at stride 1 the two rules above refuse (extents
+        // that do not tile, a 2-D kernel): the matrix units over cells of 16 output channels by 16
+        // columns of a row. A 1x1 kernel reads its positions as one row.
+        if conv_on_the_matrix_units(&words) {
+            let (rows, columns) = if kh == 1 { (1, ho * wo) } else { (ho, wo) };
+            if kh == 1 {
+                words[11] = 1;
+                words[12] = word(columns)?;
+                words[17] = 1;
+                words[18] = word(columns)?;
+            }
+            let cells_x = columns.div_ceil(16);
+            let cells_m = m.div_ceil(16);
+            words[27] = word(cells_x)?;
+            words[28] = word(cells_m)?;
+            return Ok(Step {
+                pipeline: &self.conv_matrix,
+                words,
+                threads: usize::try_from(n * cells_m * rows * cells_x)
+                    .map_err(|_| invalid("a cell count"))?
+                    * 32,
             });
         }
         self.conv_tiled_step(words)
@@ -551,7 +721,8 @@ impl GraphEngine {
             if profile {
                 labels.resize(steps.len(), String::new());
             }
-            let (steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
+            let (mut steps, labels) = chain::fuse_elementwise(self, steps, access, labels);
+            kept.place_tap_weights(self, device, weights, &mut steps)?;
             if !profile {
                 let mut list = Vec::with_capacity(steps.len());
                 for step in &steps {
@@ -574,19 +745,33 @@ impl GraphEngine {
         {
             *chunk = word.to_le_bytes();
         }
-        // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry.
+        // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, 5 the tap weights.
         // Both stand-ins are in hand before the arena or the span leaves its place.
         let mut stand_in = || match kept.stand_ins.pop() {
             Some(buffer) => Ok(buffer),
             None => device.allocate(16),
         };
         let (for_arena, for_weights) = (stand_in()?, stand_in()?);
+        let tap_buffer = match kept.taps.take() {
+            Some(buffer) => buffer,
+            None if kept.tap_homes.is_empty() => device.allocate(16)?,
+            None => {
+                // The filters' copies are gone while lists still name them: nothing kept is
+                // used again, and the next run builds its list and its copies anew.
+                kept.lists.clear();
+                kept.tap_homes.clear();
+                kept.tap_bytes = 0;
+                kept.taps_held = 0;
+                return Err(invalid("the tap weights of a kept dispatch list were lost"));
+            }
+        };
         let mut set = vec![
             std::mem::replace(arena, for_arena),
             output_buffer,
             std::mem::replace(weights, for_weights),
             input_buffer,
             geometry_buffer,
+            tap_buffer,
         ];
         let prepared = std::time::Instant::now();
         let outcome = (|| -> Result<f64, MetalError> {
@@ -602,14 +787,24 @@ impl GraphEngine {
                     .zip(labels.iter().chain(std::iter::repeat(&String::new())))
                     .map(|(step, label)| {
                         let function = step.pipeline.function();
-                        if function.starts_with("g_conv_c") {
+                        if function.starts_with("g_conv_c") || function.starts_with("g_conv_mu") {
                             format!(
-                                "g_conv m={} cg={} k={} d={} wo={}",
+                                "{} m={} cg={} k={} s={} wo={}{}",
+                                if function.starts_with("g_conv_mu") {
+                                    "g_conv_mu"
+                                } else {
+                                    "g_conv"
+                                },
                                 step.words[13],
                                 step.words[14],
                                 step.words[16],
-                                step.words[24],
-                                step.words[18]
+                                step.words[20],
+                                step.words[18],
+                                if function.ends_with("_chained") {
+                                    " +chain"
+                                } else {
+                                    ""
+                                }
                             )
                         } else if function == "g_matmul" {
                             format!(
@@ -724,6 +919,7 @@ impl GraphEngine {
         }
         kept.input = taken.next();
         kept.geometry = taken.next();
+        kept.taps = taken.next();
         let seconds = outcome?;
         let produced = produced.ok_or_else(|| invalid("the outputs buffer was lost"))?;
         for (port, destination) in outputs.iter_mut().enumerate() {
@@ -741,6 +937,12 @@ impl GraphEngine {
         Ok(seconds)
     }
 
+    /// Whether a step runs `g_conv_mu` (either form), which takes the tap weights as a sixth buffer.
+    pub(crate) fn reads_tap_weights(&self, pipeline: &MetalPipeline) -> bool {
+        std::ptr::eq(pipeline, &self.conv_matrix)
+            || std::ptr::eq(pipeline, &self.conv_matrix_chained)
+    }
+
     /// Every kernel a dispatch list may name, in one fixed order: a kept list names a kernel by
     /// its place here.
     fn pipelines(&self) -> Vec<&MetalPipeline> {
@@ -753,6 +955,8 @@ impl GraphEngine {
             &self.conv_pointwise,
             &self.conv_pointwise_chained,
             &self.conv_tap,
+            &self.conv_matrix,
+            &self.conv_matrix_chained,
             &self.maxpool,
             &self.map,
             &self.unary,
@@ -1688,24 +1892,31 @@ pub(crate) fn step_block(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-/// One step's dispatch over the five slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry.
+/// One step's dispatch over the slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, and for
+/// `g_conv_mu` 5 the tap weights (the one kernel with a sixth buffer, after its parameter block).
 pub(crate) fn step_dispatch<'c, 's>(
     set: crate::device::BatchSet<'c, 's>,
     pipeline: &'c MetalPipeline,
     block: Vec<u8>,
     groups: usize,
 ) -> Result<MetalDispatch<'c>, MetalError> {
-    let ([weights, inputs, geometry], [arena, outputs]) = set.slots([2, 3, 4], [0, 1])?;
+    let with_taps = pipeline.function().starts_with("g_conv_mu");
+    let ([weights, inputs, geometry, taps], [arena, outputs]) =
+        set.slots([2, 3, 4, if with_taps { 5 } else { 2 }], [0, 1])?;
+    let mut bindings = vec![
+        MetalBinding::Write(arena),
+        MetalBinding::Write(outputs),
+        MetalBinding::Read(weights),
+        MetalBinding::Read(inputs),
+        MetalBinding::Read(geometry),
+        MetalBinding::Inline(block),
+    ];
+    if with_taps {
+        bindings.push(MetalBinding::Read(taps));
+    }
     Ok(MetalDispatch::checked(
         pipeline,
-        vec![
-            MetalBinding::Write(arena),
-            MetalBinding::Write(outputs),
-            MetalBinding::Read(weights),
-            MetalBinding::Read(inputs),
-            MetalBinding::Read(geometry),
-            MetalBinding::Inline(block),
-        ],
+        bindings,
         [groups, 1, 1],
         [GROUP_THREADS, 1, 1],
     ))
