@@ -59,7 +59,7 @@ use crate::server::{
 use crate::tensor_frame::{MAX_FRAME_PREFIX_BYTES, TensorFrame};
 use crate::wire::WireDialect;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufReader, Write as _};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -931,8 +931,12 @@ impl HttpServer {
             stall: slots.limits.queue_stall,
             hard: slots.limits.queue_hard,
         };
+        // Device work set aside while a call gathered its own: answered next, in its order.
+        let mut backlog: VecDeque<ToLoop> = VecDeque::new();
         loop {
-            let received = if queue.is_empty() {
+            let received = if let Some(message) = backlog.pop_front() {
+                Some(message)
+            } else if queue.is_empty() {
                 match from_readers.recv() {
                     Ok(message) => Some(message),
                     Err(_) => break,
@@ -945,10 +949,10 @@ impl HttpServer {
                 }
             };
             if let Some(message) = received {
-                // A detection run, or a raw tensor request, takes the requests already waiting for
-                // the same graph with it, as one plugin call; whatever else is waiting is answered
-                // after it, in order. Nothing waits for more to arrive.
-                let mut others = Vec::new();
+                // A detection run, or a raw tensor request, reads everything that is waiting before
+                // its plugin call ([`read_the_waiting`]): the requests waiting for the same graph
+                // ride the call, what runs nothing on a device is answered at once, and other
+                // device work is answered after it, in order. Nothing waits for more to arrive.
                 let message = match message {
                     ToLoop::Run {
                         index,
@@ -961,18 +965,32 @@ impl HttpServer {
                             .map_or(1, |graph| graph.run_width())
                             .max(1);
                         let mut group = vec![(prepared, reply)];
-                        while group.len() < width {
-                            match from_readers.try_recv() {
-                                Ok(ToLoop::Run {
+                        read_the_waiting(
+                            &mut backlog,
+                            from_readers.try_iter(),
+                            ToLoop::runs_nothing,
+                            |message| match message {
+                                ToLoop::Run {
                                     index: other,
                                     prepared,
                                     reply,
-                                }) if other == index && !reply.gone() => {
+                                } if other == index && group.len() < width && !reply.gone() => {
                                     group.push((prepared, reply));
+                                    None
                                 }
-                                Ok(other) => others.push(other),
-                                Err(_) => break,
-                            }
+                                other => Some(other),
+                            },
+                            |message| {
+                                self.handle(
+                                    message, entry, ports, graphs, clock, audit, slots, &mut queue,
+                                    report,
+                                );
+                            },
+                        );
+                        if !queue.is_empty() {
+                            pump_queue(
+                                &mut queue, entry, ports, graphs, slots, clock, audit, bounds,
+                            );
                         }
                         run_together(entry, graphs, clock, audit, index, group);
                         None
@@ -993,25 +1011,39 @@ impl HttpServer {
                             .max(1);
                         let mut work = vec![TensorWork::of(message)];
                         let mut total = work.first().map_or(0, |item| item.requests.len());
-                        while total < width {
-                            match from_readers.try_recv() {
-                                Ok(
-                                    message @ (ToLoop::Tensors { .. } | ToLoop::TensorsMany { .. }),
-                                ) if message.same_graph(index) && !message.unwaited() => {
+                        read_the_waiting(
+                            &mut backlog,
+                            from_readers.try_iter(),
+                            ToLoop::runs_nothing,
+                            |message| {
+                                if total < width && message.same_graph(index) && !message.unwaited()
+                                {
                                     let more = TensorWork::of(message);
                                     total += more.requests.len();
                                     work.push(more);
+                                    None
+                                } else {
+                                    Some(message)
                                 }
-                                Ok(other) => others.push(other),
-                                Err(_) => break,
-                            }
+                            },
+                            |message| {
+                                self.handle(
+                                    message, entry, ports, graphs, clock, audit, slots, &mut queue,
+                                    report,
+                                );
+                            },
+                        );
+                        if !queue.is_empty() {
+                            pump_queue(
+                                &mut queue, entry, ports, graphs, slots, clock, audit, bounds,
+                            );
                         }
                         serve_tensors_together(entry, ports, graphs, clock, audit, index, work);
                         None
                     }
                     message => Some(message),
                 };
-                for message in message.into_iter().chain(others) {
+                if let Some(message) = message {
                     self.handle(
                         message, entry, ports, graphs, clock, audit, slots, &mut queue, report,
                     );
@@ -1237,7 +1269,56 @@ fn run_together(
     }
 }
 
+/// **Everything waiting when a plugin call is about to start, read before it.** A message `join`
+/// takes rides the call (it hands back the ones it does not take): first the ones set aside in
+/// `backlog`, which are older, then `waiting` in its order. A waiting message that runs nothing on a device is answered at once, in its own
+/// order, so its reader reads and prepares its request while the device runs this call instead of
+/// standing behind every run queued before it. Any other device work is kept in `backlog`, behind
+/// what was already there.
+///
+/// Each state this reaches the arrival order already reached (a grant or an admission that
+/// arrived just ahead of a run was answered before it); what changes is how often: under load a
+/// call now regularly starts with the waiting grants' bodies reserved.
+fn read_the_waiting<M>(
+    backlog: &mut VecDeque<M>,
+    waiting: impl Iterator<Item = M>,
+    runs_nothing: impl Fn(&M) -> bool,
+    mut join: impl FnMut(M) -> Option<M>,
+    mut answer: impl FnMut(M),
+) {
+    for message in std::mem::take(backlog) {
+        if let Some(message) = join(message) {
+            backlog.push_back(message);
+        }
+    }
+    for message in waiting {
+        if runs_nothing(&message) {
+            answer(message);
+        } else if let Some(message) = join(message) {
+            backlog.push_back(message);
+        }
+    }
+}
+
 impl ToLoop {
+    /// Whether answering this message runs nothing on a device, so it may be answered before
+    /// device work that arrived ahead of it: every arm is named, a new message is placed here.
+    const fn runs_nothing(&self) -> bool {
+        match self {
+            Self::Grant { .. }
+            | Self::Freed
+            | Self::Name { .. }
+            | Self::Recogniser { .. }
+            | Self::Admit { .. }
+            | Self::Stopped { .. }
+            | Self::Done(_) => true,
+            Self::Tensors { .. }
+            | Self::TensorsMany { .. }
+            | Self::Run { .. }
+            | Self::Text { .. } => false,
+        }
+    }
+
     /// Whether this is a raw tensor message for graph `index`.
     fn same_graph(&self, wanted: usize) -> bool {
         matches!(
@@ -2648,6 +2729,125 @@ mod keep_alive_tests {
             assert_eq!(unlimited.claim(), Claim::Granted { last: false });
         }
         assert!(!unlimited.spent());
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::{Reply, ToLoop, read_the_waiting};
+    use crate::error::ServingRefusal;
+    use crate::http::{HttpLimits, HttpRequest};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::mpsc::channel;
+
+    /// **Only a message that runs nothing on a device is answered ahead of device work**: a freed
+    /// reader and a finished connection are; requests of a graph and a JSON route are not.
+    ///
+    /// Mutations: class `TensorsMany` or `Text` as running nothing: its row fails.
+    #[test]
+    fn device_work_is_never_answered_ahead_of_its_turn() {
+        let waiting = Arc::new(());
+        assert!(ToLoop::Freed.runs_nothing());
+        assert!(
+            ToLoop::Done(Err(ServingRefusal::PortNotInstalled { port: "a test" })).runs_nothing()
+        );
+        let (sender, _answers) = channel();
+        let many = ToLoop::TensorsMany {
+            requests: Vec::new(),
+            index: 0,
+            reply: Reply {
+                sender,
+                waiting: Arc::downgrade(&waiting),
+            },
+        };
+        assert!(!many.runs_nothing(), "requests of a graph are device work");
+        let http = HttpRequest::read_from(
+            &mut &b"GET /v1/models HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+            &HttpLimits::strict(),
+        )
+        .expect("a request");
+        let (sender, _answers) = channel();
+        let text = ToLoop::Text {
+            http,
+            reply: Reply {
+                sender,
+                waiting: Arc::downgrade(&waiting),
+            },
+        };
+        assert!(!text.runs_nothing(), "a JSON route may run a model");
+    }
+
+    /// A message of the test: a run of a graph, an admission, or other device work.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Message {
+        Run(char, u32),
+        Admission(u32),
+        Text(u32),
+    }
+
+    /// **Before a call, what runs nothing is answered at once, the same graph's runs ride the
+    /// call oldest first up to its width, and other device work keeps its order behind it.**
+    ///
+    /// The call is graph `a`'s, of width three, with one run already in it. Set aside earlier: a
+    /// text, a run of `a`, a run of `b`. Waiting: an admission, a run of `a`, a text, an
+    /// admission, a run of `a` past the width, a run of `b`.
+    ///
+    /// Mutations: keep an admission for after the call (it is not in `answered`); leave the
+    /// backlog unread (the call takes the younger run and the older one is lost); put kept work
+    /// ahead of the backlog's (the order differs).
+    #[test]
+    fn what_waits_before_a_call_is_answered_joined_or_kept_in_order() {
+        use Message::{Admission, Run, Text};
+        let mut backlog: VecDeque<Message> = [Text(1), Run('a', 2), Run('b', 3)].into();
+        let waiting = [
+            Admission(4),
+            Run('a', 5),
+            Text(6),
+            Admission(7),
+            Run('a', 8),
+            Run('b', 9),
+        ];
+        let width = 3;
+        let mut group = vec![Run('a', 0)];
+        let mut answered = Vec::new();
+        read_the_waiting(
+            &mut backlog,
+            waiting.into_iter(),
+            |message| matches!(message, Admission(_)),
+            |message| match message {
+                Run('a', _) if group.len() < width => {
+                    group.push(message);
+                    None
+                }
+                other => Some(other),
+            },
+            |message| answered.push(message),
+        );
+        assert_eq!(answered, [Admission(4), Admission(7)]);
+        assert_eq!(group, [Run('a', 0), Run('a', 2), Run('a', 5)]);
+        assert_eq!(
+            Vec::from(backlog),
+            [Text(1), Run('b', 3), Text(6), Run('a', 8), Run('b', 9)]
+        );
+    }
+
+    /// **Nothing waiting and nothing set aside changes nothing.**
+    #[test]
+    fn an_empty_wait_leaves_the_call_alone() {
+        let mut backlog: VecDeque<u32> = VecDeque::new();
+        let (mut joined, mut answered) = (0, 0);
+        read_the_waiting(
+            &mut backlog,
+            std::iter::empty(),
+            |_| true,
+            |_| {
+                joined += 1;
+                None
+            },
+            |_| answered += 1,
+        );
+        assert_eq!((joined, answered, backlog.len()), (0, 0, 0));
     }
 }
 

@@ -416,7 +416,25 @@ mod device {
                 Spec::Binary(SUB, From::Member(2), From::Stream),
             ]
         };
-        let cases: [([usize; 8], Members, (bool, usize)); 10] = [
+        // every binary form with the stream on either side, over inputs that hold NaNs of their own
+        // payloads (the stream's, each side's, and elements where two or all three are NaN): the
+        // operand order decides which payload a product of two NaNs carries, so this case is
+        // compared bit for bit, NaNs included (each form reads the side the member before it did not, so
+        // where both sides are NaN its two operands hold different payloads)
+        let nan_forms: Members = |side0, side1, _| {
+            vec![
+                Spec::Binary(ADD, From::Stream, From::Weights(side0, 1)),
+                Spec::Binary(ADD, From::Weights(side1, 1), From::Stream),
+                Spec::Binary(SUB, From::Stream, From::Weights(side0, 1)),
+                Spec::Binary(SUB, From::Weights(side0, 1), From::Stream),
+                Spec::Binary(MUL, From::Stream, From::Weights(side1, 1)),
+                Spec::Binary(MUL, From::Weights(side1, 1), From::Stream),
+                Spec::Binary(DIV, From::Stream, From::Weights(side0, 1)),
+                Spec::Binary(DIV, From::Weights(side0, 1), From::Stream),
+            ]
+        };
+        const NAN_CASE: usize = 10;
+        let cases: [([usize; 8], Members, (bool, usize)); 11] = [
             ([0, 1, 40, 160, 0, 0, 0, 0], fourteen, (false, 14)),
             ([1, 16, 20, 20, 16, 1, 3, 1], eight, (true, 8)),
             ([1, 32, 16, 16, 64, 32, 1, 0], eight, (true, 8)),
@@ -437,6 +455,7 @@ mod device {
             ([1, 32, 16, 16, 64, 32, 1, 0], silu_stream_first, (true, 2)),
             ([1, 16, 20, 20, 16, 1, 3, 1], silu, (true, 2)),
             ([1, 8, 40, 48, 8, 8, 3, 1], silu_stream_first, (true, 2)),
+            ([0, 1, 40, 160, 0, 0, 0, 0], nan_forms, (false, 8)),
         ];
         for (index, ([n, c, h, wd, m, cg, k, pad], members, wanted)) in
             cases.into_iter().enumerate()
@@ -448,7 +467,7 @@ mod device {
             } else {
                 c * h * wd
             };
-            let inputs_f = fill(
+            let mut inputs_f = fill(
                 10 + index as u32,
                 if has_convolution {
                     n * c * h * wd
@@ -466,6 +485,19 @@ mod device {
             weights_f.extend(fill(50 + index as u32, total));
             let scalars = weights_f.len();
             weights_f.extend([1.25_f32, -0.375, 0.625, -2.5]);
+            if index == NAN_CASE {
+                for at in 0..total {
+                    if at % 7 == 3 {
+                        inputs_f[at] = f32::from_bits(0x7fc0_0123);
+                    }
+                    if at % 5 == 2 {
+                        weights_f[side0 + at] = f32::from_bits(0xffc0_0456);
+                    }
+                    if at % 3 == 1 {
+                        weights_f[side1 + at] = f32::from_bits(0x7fc0_0789);
+                    }
+                }
+            }
             let specs = members((side0 * 4) as u32, (side1 * 4) as u32, (scalars * 4) as u32);
             let first = usize::from(has_convolution);
             let count = first + specs.len();
@@ -573,6 +605,17 @@ mod device {
                 "case {index}: the group differs from its members one by one at {:?}",
                 same_bits(&plain, &got).map(|at| (at, plain[at], got[at]))
             );
+            if index == NAN_CASE {
+                assert_eq!(
+                    plain, got,
+                    "the NaN case: a group's NaN is not its members' NaN, bit for bit"
+                );
+                // 52: all three are NaN; 2: side 0 alone; 1: side 1 alone; 3: the stream alone
+                eprintln!(
+                    "graph groups: NaN payloads out, all three in {:08x}, side 0 alone {:08x}, side 1 alone {:08x}, the stream alone {:08x}",
+                    got[52], got[2], got[1], got[3]
+                );
+            }
             // one member more than the kernels hold is no group
             if specs.len() == if has_convolution { 8 } else { 14 } {
                 let mut longer = build(false);
@@ -609,7 +652,7 @@ mod device {
             }
         }
         eprintln!(
-            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values and four SiLU epilogues give the bits of their members one by one"
+            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values, four SiLU epilogues and the binary forms over NaNs give the bits of their members one by one"
         );
     }
 }
