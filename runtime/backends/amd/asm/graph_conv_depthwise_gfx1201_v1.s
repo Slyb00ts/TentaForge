@@ -199,6 +199,8 @@
 .Lafter_unary:
         s_cmp_eq_u32 s63, 6
         s_cbranch_scc1 .Lafter_hardsigmoid
+        s_cmp_eq_u32 s63, 9
+        s_cbranch_scc1 .Lafter_sigmoid
         s_cmp_eq_u32 s63, 7
         s_cbranch_scc1 .Lafter_hardswish
         s_cmp_eq_u32 s63, 8
@@ -216,6 +218,42 @@
         // y = t > 0 ? t : +0
         v_cmp_lt_f32 vcc_lo, 0, v6
         v_cndmask_b32 v6, 0, v6, vcc_lo
+        s_branch .Lafter_next
+.Lafter_sigmoid:
+        // sigmoid: t = -x, held to [-256, 256] by compare-and-select (NaN passes)
+        v_xor_b32 v22, 0x80000000, v6
+        v_mov_b32 v23, 0x43800000
+        v_cmp_lt_f32 vcc_lo, 0x43800000, v22
+        v_cndmask_b32 v22, v22, v23, vcc_lo
+        v_mov_b32 v23, 0xc3800000
+        v_cmp_gt_f32 vcc_lo, 0xc3800000, v22
+        v_cndmask_b32 v22, v22, v23, vcc_lo
+        // t_hi: twelve significant bits; t_lo = t - t_hi exactly
+        v_and_b32 v23, 0xfffff000, v22
+        v_sub_f32 v24, v22, v23
+        // p_hi = t_hi * L_hi exactly; p_lo = t_lo*L_lo, + t_lo*L_hi, + t_hi*L_lo
+        v_mul_f32 v25, 0x3fb8a000, v23
+        v_mul_f32 v26, 0x39a3b296, v24
+        v_fmac_f32 v26, 0x3fb8a000, v24
+        v_fmac_f32 v26, 0x39a3b296, v23
+        // n = rndne(p_hi); r = (p_hi - n) + p_lo; e = ldexp(exp2(r), n)
+        v_rndne_f32 v27, v25
+        v_sub_f32 v25, v25, v27
+        v_add_f32 v25, v25, v26
+        v_exp_f32 v28, v25
+        s_nop 1
+        v_cvt_i32_f32 v27, v27
+        v_ldexp_f32 v28, v28, v27
+        // d = 1 + e; q = rcp(d); one Newton step: y = fma(fma(-d, q, 1), q, q)
+        v_add_f32 v29, 1.0, v28
+        v_rcp_f32 v30, v29
+        s_nop 1
+        v_fma_f32 v22, -v29, v30, 1.0
+        v_fma_f32 v6, v22, v30, v30
+        // e = +inf: the packet's y = +0 (the flush clause), not fma(-inf, 0, 1) = NaN
+        v_mov_b32 v22, 0
+        v_cmp_eq_f32 vcc_lo, 0x7f800000, v28
+        v_cndmask_b32 v6, v6, v22, vcc_lo
         s_branch .Lafter_next
 .Lafter_hardswish:
         v_mov_b32 v23, v6

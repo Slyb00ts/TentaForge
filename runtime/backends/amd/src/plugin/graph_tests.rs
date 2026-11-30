@@ -1089,7 +1089,10 @@ fn count_of(plan: &graph::CardPlan, kernel: GraphKernel) -> usize {
 /// writes its three Concat parts straight into the `[1, 85, 3549]` Concat, whose own part for it goes
 /// (−1; the other levels' results share bytes with values still in use and keep their parts); 32 parts
 /// of its Concats each land as one run of their result, so the dispatch that computes the operand
-/// writes it there (`place_steps`, −32): 110 dispatches, 8 copies.
+/// writes it there (`place_steps`, −32); the six Sigmoids of its head (the objectness and the class scores of
+/// the three levels) are their Convs' tails (−6): 104 dispatches, 8 copies as before, six of them now parts
+/// written straight into the outer Concat (three before: a level whose scores were Sigmoid dispatches kept its
+/// own parts).
 #[test]
 fn the_yolox_plan_walks_every_3x3_conv() {
     let Some(plan) = detector_plan(
@@ -1114,10 +1117,11 @@ fn the_yolox_plan_walks_every_3x3_conv() {
     let named = |name: &str| operations.iter().filter(|op| *op == name).count();
     assert_eq!(named("StridedView"), 1);
     assert_eq!(named("Slice"), 0);
-    assert_eq!(named("ConcatInto"), 3);
+    assert_eq!(named("ConcatInto"), 6);
     assert_eq!(named("Add"), 7);
     assert_eq!(count_of(&plan, GraphKernel::CopyStrided), 52 - 11 - 1 - 32);
-    assert_eq!(plan.dispatches(), 221 - 67 - 11 - 1 - 32);
+    assert_eq!(count_of(&plan, GraphKernel::Unary), 0);
+    assert_eq!(plan.dispatches(), 221 - 67 - 11 - 1 - 32 - 6);
     assert_eq!(plan.patches_bytes(), 0);
 }
 
@@ -1316,6 +1320,99 @@ pub(super) fn tail_graph() -> Vec<u8> {
     )
 }
 
+/// **A written graph whose every Conv program runs a Sigmoid in its tail** (TF-P02-104, the gate of a
+/// squeeze-and-excitation block), three branches summed into `y` `[1, 6, 50, 50]`:
+/// - `xa` `[1, 6, 400, 400]`: a 3x3 Conv of stride two (the wide strided walk) then a Sigmoid alone; a 3x3
+///   Conv (the wide walk) then `+ b` and a Sigmoid; a MaxPool down to `50²`;
+/// - `xb` `[1, 6, 100, 100]`: a 3x3 Conv of stride two (the narrow strided walk) then `· s` and a Sigmoid,
+///   `s` a value a channel that sends the stream past the sequence's clamp at 256 on either side, to an
+///   infinity and to a NaN of its own payload; a 3x3 Conv (the narrow walk) then a Sigmoid and `s ·` behind it;
+/// - `xc` `[1, 6, 50, 50]`: a pointwise Conv `6 → 11` (a ragged last tile of the wave) then a Sigmoid; a 3x3
+///   depthwise Conv with a bias then a Sigmoid; a 5x5 depthwise Conv then `+ b` and a Sigmoid; a pointwise
+///   Conv `11 → 6` with a bias and its Relu, then a Sigmoid.
+///
+/// Eight tails. Without them seven dispatches more: each tail is a chain or a Sigmoid of its own, but the narrow
+/// walk's Sigmoid and `s ·` run on into the two sums as one chain.
+pub(super) fn sigmoid_tail_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, ints_attribute, model, node, value_info};
+    let values = |count: usize, salt: usize, scale: f32| -> Vec<f32> {
+        (0..count)
+            .map(|k| (((k * 13 + salt) % 29) as f32 / 14.0 - 1.0) * scale)
+            .collect()
+    };
+    let pool = vec![
+        ints_attribute("kernel_shape", &[4, 4]),
+        ints_attribute("strides", &[4, 4]),
+    ];
+    let nodes = vec![
+        // xa: the wide walks
+        node("Conv", &["xa", "w0"], &["c0"], &conv2d(3, 1, 2, 1)),
+        node("Sigmoid", &["c0"], &["c0t"], &[]),
+        node("Conv", &["c0t", "w1"], &["c1"], &conv2d(3, 1, 1, 1)),
+        node("Add", &["c1", "b1"], &["c1a"], &[]),
+        node("Sigmoid", &["c1a"], &["c1t"], &[]),
+        node("MaxPool", &["c1t"], &["a"], &pool),
+        // xb: the narrow walks
+        node("Conv", &["xb", "w3"], &["c3"], &conv2d(3, 1, 2, 1)),
+        node("Mul", &["c3", "s3"], &["c3m"], &[]),
+        node("Sigmoid", &["c3m"], &["c3t"], &[]),
+        node("Conv", &["c3t", "w4"], &["c4"], &conv2d(3, 1, 1, 1)),
+        node("Sigmoid", &["c4"], &["c4s"], &[]),
+        node("Mul", &["s4", "c4s"], &["b"], &[]),
+        // xc: the wave and the depthwise programs
+        node("Conv", &["xc", "wp"], &["p"], &conv2d(1, 0, 1, 1)),
+        node("Sigmoid", &["p"], &["pt"], &[]),
+        node("Conv", &["pt", "wd3", "bd3"], &["d3"], &conv2d(3, 1, 1, 11)),
+        node("Sigmoid", &["d3"], &["d3t"], &[]),
+        node("Conv", &["d3t", "wd5"], &["d5"], &conv2d(5, 2, 1, 11)),
+        node("Add", &["d5", "b5"], &["d5a"], &[]),
+        node("Sigmoid", &["d5a"], &["d5t"], &[]),
+        node("Conv", &["d5t", "wq", "bq"], &["q"], &conv2d(1, 0, 1, 1)),
+        node("Relu", &["q"], &["qr"], &[]),
+        node("Sigmoid", &["qr"], &["c"], &[]),
+        node("Add", &["a", "b"], &["ab"], &[]),
+        node("Add", &["ab", "c"], &["y"], &[]),
+    ];
+    let initializers = vec![
+        floats("w0", &[6, 6, 3, 3], &values(324, 1, 1.0 / 16.0)),
+        floats("w1", &[6, 6, 3, 3], &values(324, 3, 4.0)),
+        floats("b1", &[1, 6, 1, 1], &values(6, 4, 8.0)),
+        floats("w3", &[6, 6, 3, 3], &values(324, 5, 1.0 / 16.0)),
+        // past the clamp on both sides, a subnormal product, an infinity either way and a NaN
+        floats(
+            "s3",
+            &[1, 6, 1, 1],
+            &[
+                4096.0,
+                -4096.0,
+                1.0e-38,
+                f32::INFINITY,
+                f32::from_bits(0x7fc0_1234),
+                -1.0,
+            ],
+        ),
+        floats("w4", &[6, 6, 3, 3], &values(324, 7, 64.0)),
+        floats("s4", &[1, 6, 1, 1], &values(6, 8, 2.0)),
+        floats("wp", &[11, 6, 1, 1], &values(66, 9, 4.0)),
+        floats("wd3", &[11, 1, 3, 3], &values(99, 11, 16.0)),
+        floats("bd3", &[11], &values(11, 12, 90.0)),
+        floats("wd5", &[11, 1, 5, 5], &values(275, 14, 8.0)),
+        floats("b5", &[1, 11, 1, 1], &values(11, 13, 100.0)),
+        floats("wq", &[6, 11, 1, 1], &values(66, 15, 2.0)),
+        floats("bq", &[6], &values(6, 16, 1.0)),
+    ];
+    model(
+        &nodes,
+        &initializers,
+        &[
+            value_info("xa", &[1, 6, 400, 400]),
+            value_info("xb", &[1, 6, 100, 100]),
+            value_info("xc", &[1, 6, 50, 50]),
+        ],
+        &value_info("y", &[1, 6, 50, 50]),
+    )
+}
+
 /// **A written graph of the two Convs on the direct program that a tail is decided for**: `x`
 /// `[1, 8, 24, 24]` into a 3x3 Conv `8 → 8` (72 patch rows: a walk, and with the walks held off the
 /// lowering's) and into a 5x5 Conv `8 → 8` (200 patch rows, no walk: always lowered), each followed by
@@ -1364,6 +1461,108 @@ pub(super) fn tail_computed_operand_graph() -> Vec<u8> {
         &[value_info("x", &[1, 8, 24, 24])],
         &value_info("y", &[1, 8, 24, 24]),
     )
+}
+
+/// **A Conv takes the Sigmoid behind it as its tail** (TF-P02-104): the eight Convs of [`sigmoid_tail_graph`] run
+/// their programs (the four walks, the wave twice, both depthwise programs) with a Sigmoid in each tail, alone,
+/// behind an Add, a Mul or the Relu, and before a Mul; no Sigmoid is left a dispatch of its own. With the tails
+/// held off (`graph::ChainedTails`) the plan has seven dispatches more. The block takes the Sigmoid on the stream
+/// alone, never with an operand.
+#[test]
+fn convs_take_a_sigmoid_as_their_tail() {
+    use crate::emitter::graph_program::{ChainKind, ConvArguments, GraphConvShape};
+    use crate::emitter::graph_program::{GRAPH_CONV_TAIL_FIELD_BITS, GRAPH_CONV_TAIL_SIGMOID};
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&sigmoid_tail_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let chained = {
+        let _switch = graph::ChainedTails::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "sigmoid tail plan kernels={:?} operations={:?}\nchained kernels={:?}",
+        plan.kernels(),
+        plan.operations(),
+        chained.kernels()
+    );
+    for (kernel, count) in [
+        (GraphKernel::ConvDirectTileStrided, 1),
+        (GraphKernel::ConvDirectTile, 1),
+        (GraphKernel::ConvDirectTileStridedNarrow, 1),
+        (GraphKernel::ConvDirectTileNarrow, 1),
+        (GraphKernel::ConvPointwise, 2),
+        (GraphKernel::ConvDepthwise3, 1),
+        (GraphKernel::ConvDepthwise, 1),
+        (GraphKernel::Chain, 1),
+        (GraphKernel::Unary, 0),
+    ] {
+        assert_eq!(count_of(&plan, kernel), count, "{kernel:?}");
+        if !matches!(kernel, GraphKernel::Chain | GraphKernel::Unary) {
+            assert_eq!(count_of(&chained, kernel), count, "chained {kernel:?}");
+        }
+    }
+    // the eight Convs, the MaxPool and the two sums' chain
+    assert_eq!(plan.dispatches(), 10);
+    assert_eq!(chained.dispatches(), 17);
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+    assert_eq!(chained.unordered_hazards(&program), Vec::new());
+    // the block: a Sigmoid is an operation on the stream alone, its code in its field
+    let shape = GraphConvShape {
+        group: 1,
+        kernel: [1, 1],
+        pads: [0; 4],
+        strides: [1, 1],
+        dilations: [1, 1],
+    };
+    let sigmoid = ChainKind::Unary(crate::emitter::graph_program::UnaryOperation::Sigmoid);
+    let args = || {
+        ConvArguments::new(
+            GraphKernel::ConvPointwise,
+            0,
+            0,
+            0,
+            None,
+            false,
+            &[1, 6, 4, 4],
+            &[6, 6, 1, 1],
+            shape,
+        )
+        .expect("a pointwise Conv")
+    };
+    let relu = ChainKind::Unary(crate::emitter::graph_program::UnaryOperation::Relu);
+    let tail = args()
+        .with_tail(
+            GraphKernel::ConvPointwise,
+            0,
+            &[(relu, false), (sigmoid, false)],
+            &[None, None],
+        )
+        .expect("a Relu and a Sigmoid");
+    let block = tail.kernarg();
+    let at = crate::emitter::graph_program::GRAPH_CONV_TAIL_AT as usize;
+    let word = u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+    assert_eq!(
+        word,
+        crate::emitter::graph_program::GRAPH_CONV_TAIL_RELU
+            | GRAPH_CONV_TAIL_SIGMOID << GRAPH_CONV_TAIL_FIELD_BITS
+    );
+    assert!(
+        args()
+            .with_tail(
+                GraphKernel::ConvPointwise,
+                0,
+                &[(sigmoid, false)],
+                &[Some((0, &[1, 6, 1, 1]))],
+            )
+            .is_err(),
+        "a Sigmoid has no operand"
+    );
+    assert!(
+        args()
+            .with_tail(GraphKernel::ConvPointwise, 0, &[(sigmoid, true)], &[None])
+            .is_err(),
+        "a Sigmoid reads the stream alone"
+    );
 }
 
 /// **A Conv takes the chain behind it as its tail**: the eight Convs of [`tail_graph`] run their

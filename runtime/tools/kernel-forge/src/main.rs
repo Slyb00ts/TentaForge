@@ -3621,6 +3621,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GRAPH_CONV_TAIL_HARDSWISH_SWAPPED",
         },
         HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_SIGMOID),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_SIGMOID",
+        },
+        HostConstant {
             generated: u64::from(kernels::graph_conv::TAIL_AT),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_CONV_TAIL_AT",

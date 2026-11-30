@@ -2270,6 +2270,7 @@ pub(crate) const GRAPH_CONV_TAIL_RELU: u32 = 5;
 pub(crate) const GRAPH_CONV_TAIL_HARDSIGMOID: u32 = 6;
 pub(crate) const GRAPH_CONV_TAIL_HARDSWISH: u32 = 7;
 pub(crate) const GRAPH_CONV_TAIL_HARDSWISH_SWAPPED: u32 = 8;
+pub(crate) const GRAPH_CONV_TAIL_SIGMOID: u32 = 9;
 /// Where the tail's word with the HardSigmoid's `alpha` and `beta`, and the address of its
 /// operands' addresses, lie in the Conv's block; bound to the generator.
 pub(crate) const GRAPH_CONV_TAIL_AT: u32 = 144;
@@ -2654,7 +2655,7 @@ impl ConvArguments {
     /// # Errors
     /// A program without the tail, a Conv with the SiLU epilogue, no operation or more than
     /// [`GRAPH_CONV_TAIL_OPERATIONS`], a kind the tail does not run (it runs Add, Mul, Relu,
-    /// HardSigmoid and HardSwish), a binary operation without an operand or with one that is neither
+    /// Sigmoid, HardSigmoid and HardSwish), a binary operation without an operand or with one that is neither
     /// one value a channel nor one for all ([`conv_tail_operand_bytes`]), an operation on the stream
     /// alone with an operand or marked as taking the stream on the right, two pairs of `alpha` and
     /// `beta`.
@@ -2687,6 +2688,7 @@ impl ConvArguments {
             let unary = match kind {
                 ChainKind::Add | ChainKind::Mul => None,
                 ChainKind::Unary(UnaryOperation::Relu) => Some(GRAPH_CONV_TAIL_RELU),
+                ChainKind::Unary(UnaryOperation::Sigmoid) => Some(GRAPH_CONV_TAIL_SIGMOID),
                 ChainKind::HardSwish {
                     alpha,
                     beta,
@@ -2705,7 +2707,7 @@ impl ConvArguments {
                 }
                 _ => {
                     return Err(GraphArgumentError::Program(
-                        "a tail runs Add, Mul, Relu, HardSigmoid and HardSwish",
+                        "a tail runs Add, Mul, Relu, Sigmoid, HardSigmoid and HardSwish",
                     ));
                 }
             };

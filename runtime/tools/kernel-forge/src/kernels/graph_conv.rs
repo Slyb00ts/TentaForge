@@ -147,6 +147,9 @@ pub const TAIL_RELU: u32 = 5;
 pub const TAIL_HARDSIGMOID: u32 = 6;
 pub const TAIL_HARDSWISH: u32 = 7;
 pub const TAIL_HARDSWISH_SWAPPED: u32 = 8;
+/// The Sigmoid of the stream: the Unary program's sequence ([`sigmoid`]) on the value in place (the squeeze-and-excitation
+/// gate of an EfficientNet, the Conv of one pixel a channel whose Sigmoid was a dispatch of its own).
+pub const TAIL_SIGMOID: u32 = 9;
 /// Where the tail's word, `alpha` and `beta` lie in the block, and the address of its operands.
 pub const TAIL_AT: u32 = 0x90;
 pub const TAIL_OPERANDS_AT: u32 = 0xa0;
@@ -157,6 +160,9 @@ struct TailRegisters<'a> {
     values: &'a [Vec<u32>],
     /// Two VGPRs: an operand for every lane, and a value's HardSigmoid.
     vector: [u32; 2],
+    /// The first of the [`SIGMOID_SCRATCH`] VGPRs a Sigmoid clobbers (the SiLU epilogue's, which never runs beside a
+    /// tail; `vector` may lie among them, no operation holds it across another).
+    sigmoid: u32,
     /// Four SGPRs from a multiple of four: the operations' word, `alpha`, `beta` and the
     /// operation's code.
     head: u32,
@@ -177,8 +183,8 @@ struct TailRegisters<'a> {
 /// outputs, clamped to the last real one, into the SGPR it is given), and the operation runs on
 /// every value with the chain program's instruction: `v_add_f32` or `v_mul_f32` with the stream
 /// first (the operand moved to a register every lane reads) or second (the operand the scalar first
-/// operand), the Relu select, the HardSigmoid sequence, and for a HardSwish the HardSigmoid of a
-/// copy and the one product in the Mul's order. Skipped to `done` without the flag.
+/// operand), the Relu select, the HardSigmoid sequence, the Sigmoid sequence in place, and for a HardSwish the
+/// HardSigmoid of a copy and the one product in the Mul's order. Skipped to `done` without the flag.
 fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, u32), done: &str) {
     let (ops, alpha, beta, code) = (r.head, r.head + 1, r.head + 2, r.head + 3);
     let (address, list) = (r.record, r.record + 2);
@@ -267,6 +273,7 @@ fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, 
     out.label(".Lafter_unary");
     for (unary, name) in [
         (TAIL_HARDSIGMOID, "hardsigmoid"),
+        (TAIL_SIGMOID, "sigmoid"),
         (TAIL_HARDSWISH, "hardswish"),
         (TAIL_HARDSWISH_SWAPPED, "hardswish_swapped"),
     ] {
@@ -280,6 +287,11 @@ fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, 
     out.label(".Lafter_hardsigmoid");
     for value in r.values.iter().flatten() {
         hardsigmoid(out, *value, alpha, beta);
+    }
+    out.line("s_branch .Lafter_next");
+    out.label(".Lafter_sigmoid");
+    for value in r.values.iter().flatten() {
+        sigmoid(out, *value, r.sigmoid);
     }
     out.line("s_branch .Lafter_next");
     for (name, value_first) in [("hardswish", true), ("hardswish_swapped", false)] {
@@ -768,6 +780,7 @@ fn epilogue(out: &mut Source, tile: u32) {
         &TailRegisters {
             values: &channels,
             vector: [IN_ROW, ROW_OFFSET],
+            sigmoid: SILU_SCRATCH,
             head: OFFSETS,
             record: OFFSETS + 4,
             operands: WEIGHTS,
@@ -2489,6 +2502,7 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
         &TailRegisters {
             values: &tiled,
             vector: [V_SIGMOID, V_SIGMOID + 1],
+            sigmoid: V_SIGMOID,
             head: 48,
             record: 52,
             operands: S_BIASES,
@@ -2938,6 +2952,7 @@ pub fn pointwise() -> String {
         &TailRegisters {
             values: &tiled,
             vector: [V_SIGMOID, V_SIGMOID + 1],
+            sigmoid: V_SIGMOID,
             head: 52,
             record: 56,
             operands: 44,

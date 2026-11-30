@@ -2691,7 +2691,7 @@ fn the_conv_tail_answers_its_chains_bytes() {
             tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
             &[],
             [1, 3, 416, 416],
-            0,
+            6,
         ),
         (
             tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
@@ -2721,6 +2721,49 @@ fn the_conv_tail_answers_its_chains_bytes() {
         ),
         &real,
         &|lock| Box::new(graph::ChainedTails::for_a_test(lock)),
+    );
+}
+
+/// **A Sigmoid in a Conv's tail answers its dispatch's bytes** (TF-P02-104, the gate of a squeeze-and-excitation
+/// block): [`super::graph_tests::sigmoid_tail_graph`] (every program that runs a tail with a Sigmoid in it: alone,
+/// behind an Add, a Mul and the Relu, before a Mul; a stream past the sequence's clamp on both sides, an infinity
+/// and a NaN of its own payload among its values) and HSEmotion, whose sixteen gates' Sigmoids were dispatches of
+/// their own, each loaded with every tail left in its chain dispatch (`graph::ChainedTails`) and with the tails
+/// ([`plans_answer_the_same_bytes`], planted specials on the written graph). The tail runs the Unary program's
+/// sequence on the value the dispatch would have loaded back, so every byte is equal. The written graph is then
+/// loaded with the walks held off (`graph::DirectWalks`), where its four 3x3 Convs run the direct program with
+/// the same tails: the eighth program answers the walks' bytes.
+///
+/// **Mutations.** In the generator's tail: the Sigmoid run as the Relu (its label after the Relu's values); the
+/// Sigmoid of the first value alone; in the host's block the Sigmoid's code written as the HardSigmoid's.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_sigmoid_in_a_convs_tail_answers_its_dispatchs_bytes() {
+    plans_answer_the_same_bytes(
+        "conv-tail-sigmoid",
+        (
+            super::graph_tests::sigmoid_tail_graph(),
+            &[&[1, 6, 400, 400], &[1, 6, 100, 100], &[1, 6, 50, 50]],
+            7,
+        ),
+        &[(
+            tenta_test_models::path("onnx/hsemotion/enet_b0_8_best_afew.onnx"),
+            &[("batch_size", 1)],
+            [1, 3, 224, 224],
+            16,
+        )],
+        &|lock| Box::new(graph::ChainedTails::for_a_test(lock)),
+    );
+    // the direct program's own tail: the four 3x3 Convs with the walks held off, the same dispatches
+    plans_answer_the_same_bytes(
+        "direct-tail-sigmoid",
+        (
+            super::graph_tests::sigmoid_tail_graph(),
+            &[&[1, 6, 400, 400], &[1, 6, 100, 100], &[1, 6, 50, 50]],
+            0,
+        ),
+        &[],
+        &|lock| Box::new(graph::DirectWalks::for_a_test(lock)),
     );
 }
 
@@ -2849,7 +2892,7 @@ fn the_reviewed_rewrites_answer_the_unrewritten_bytes() {
 /// **The placed copies answer the copy dispatches' bytes** (the ADR-0045 amendment of 2026-11-30, placed
 /// copies): [`super::graph_tests::placed_graph`] (a split and its Concat, values read again after they
 /// were joined, an input operand and an operand of two Concats, which stay copies; six dispatches fewer,
-/// planted specials) and the real detectors (YOLOX-tiny 32 fewer, the PP-OCR detector at 960 four, YuNet
+/// planted specials) and the real detectors (YOLOX-tiny 31 fewer, the PP-OCR detector at 960 four, YuNet
 /// none, YOLO pose 64 and YOLO face 71: the halves of their split blocks and the Concats that join them),
 /// each loaded with every Slice and Concat part a copy dispatch and with the contiguous ones placed
 /// ([`plans_answer_the_same_bytes`]).
@@ -2864,7 +2907,7 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
             tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
             &[],
             [1, 3, 416, 416],
-            32,
+            31,
         ),
         (
             tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
@@ -2906,9 +2949,9 @@ fn the_placed_copies_answer_the_copy_dispatches_bytes() {
 /// patch matrix on the tiled product or the direct program ([`graph::TiledProducts`]) and on the
 /// pointwise program, the wave product ([`plans_answer_the_same_bytes`]; only the program changes, and
 /// `graph_tests::a_convs_silu_runs_as_its_epilogue` holds that the switch changes it). The dispatch
-/// counts are equal but the PP-OCR detector's: the tiled product runs no tail
-/// ([`the_conv_tail_answers_its_chains_bytes`]), so the chains behind 38 of its pointwise Convs stay
-/// their own dispatches there.
+/// counts are equal but the PP-OCR detector's and YOLOX-tiny's: the tiled product runs no tail
+/// ([`the_conv_tail_answers_its_chains_bytes`]), so the chains behind 38 of the detector's pointwise Convs
+/// and the six Sigmoids of YOLOX-tiny's head stay their own dispatches there.
 ///
 /// **Mutation.** The wave's walk multiplies an input channel by its neighbour's weight
 /// (`weight(body % 2, i) + (u ^ 1)` in the generator): every model's outputs differ.
@@ -2920,7 +2963,7 @@ fn the_wave_product_answers_the_tiled_products_bytes() {
             tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
             &[],
             [1, 3, 416, 416],
-            0,
+            6,
         ),
         (
             tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
