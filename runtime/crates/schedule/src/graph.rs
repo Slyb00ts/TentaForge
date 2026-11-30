@@ -3977,10 +3977,12 @@ pub const GRAPH_KERNARG_BYTES: u64 = 192;
 pub const GRAPH_HOST_STAGING_PAGE: u64 = 4096;
 
 /// **A two-tier device's pinned host staging for one graph load** (packet §8 rule 3, control C35):
-/// `seats × (page(Σ input bytes at max) + page(Σ output bytes at max)) + page(dispatches × 192)`,
-/// with 4 KiB pages. The host computes it from the load's ports and charges it to its graph
-/// account's host side; the backend allocates exactly this figure by this same function. YuNet at
-/// one seat with 71 dispatches: 5,472,256 bytes. `None` on overflow.
+/// `seats × (page(Σ input bytes at max) + page(Σ output bytes at max) + page(dispatches × 192))`,
+/// with 4 KiB pages: every seat has its own kernel arguments, so the requests of one call run at
+/// once on the load's seats (the ADR-0045 note of 2026-11-30; one block a load before it, which is
+/// the same figure at one seat). The host computes it from the load's ports and charges it to its
+/// graph account's host side; the backend allocates exactly this figure by this same function.
+/// YuNet at one seat with 71 dispatches: 5,472,256 bytes. `None` on overflow.
 #[must_use]
 pub fn host_staging_bytes(layout: &StagingLayout, dispatches: usize, seats: u32) -> Option<u64> {
     let page = |bytes: u64| {
@@ -3995,8 +3997,8 @@ pub fn host_staging_bytes(layout: &StagingLayout, dispatches: usize, seats: u32)
             .checked_mul(GRAPH_KERNARG_BYTES)?,
     )?;
     per_seat
-        .checked_mul(u64::from(seats))?
-        .checked_add(kernargs)
+        .checked_add(kernargs)?
+        .checked_mul(u64::from(seats))
 }
 
 /// **The two-tier staging figure of an admitted program**, end to end: the dispatch list of the

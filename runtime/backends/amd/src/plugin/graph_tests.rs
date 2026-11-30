@@ -167,8 +167,8 @@ fn yunet_plans_into_the_shared_fused_program_with_its_kernels_and_barriers() {
 
 /// **The figures a YuNet load holds** (packet §8, erratum E6-1, PM decisions (1), (3), (4)): one
 /// seat's arena is the fused program's own plan, 16,384,000 bytes (never the unfused 13,107,200);
-/// the pinned staging is the host's figure, 5,472,256 bytes at one seat and one more staging pair
-/// at two; the geometry blocks are 4,544 bytes (twelve port copies of 256 bytes and the two F2
+/// the pinned staging is the host's figure, 5,472,256 bytes at one seat and twice that at two (a
+/// staging pair and an argument block a seat); the geometry blocks are 4,544 bytes (twelve port copies of 256 bytes and the two F2
 /// Adds with their Resize maps). Unfused (C32's build) the arena is plan v1's and the argument
 /// block counts 106 dispatches.
 #[test]
@@ -184,11 +184,80 @@ fn a_yunet_load_holds_the_fused_arena_and_the_hosts_staging_and_geometry() {
     );
     assert_eq!(one.geometry_bytes(), 12 * 256 + (256 + 320) + (256 + 640));
     let two = graph::card_plan(&program, weight_offsets(&head), 2, true).expect("two seats");
-    assert_eq!(two.staging_bytes(), 5_472_256 + 4_915_200 + 540_672);
+    assert_eq!(two.staging_bytes(), 2 * 5_472_256);
     let unfused = graph::card_plan(&program, weight_offsets(&head), 1, false).expect("unfused");
     assert_eq!(unfused.dispatches(), 106);
     assert_eq!(unfused.arena(), 13_107_200);
     assert_eq!(unfused.staging_bytes(), 5_472_256 - 16_384 + 20_480);
+}
+
+/// **A batch over several seats keeps every seat's own order** (the ADR-0045 note of 2026-11-30): the
+/// seats' input copies first, then dispatch by dispatch a packet a seat; the barrier of a dispatch is
+/// on its first seat's packet alone, so for every seat a barrier packet lies in the queue between its
+/// packet of a dispatch the plan orders and its packet of the dispatch before, exactly as in its
+/// batch alone, while no packet waits for another seat's packet of the same dispatch. One seat is
+/// the plan's own list.
+///
+/// **Mutation.** The barrier on a dispatch's last seat instead of its first: the earlier seats'
+/// packets of an ordered dispatch precede the barrier.
+#[test]
+fn a_batch_over_seats_keeps_each_seats_order() {
+    use graph::BatchPlace;
+    let (head, program) = yunet_program();
+    let plan = graph::card_plan(&program, weight_offsets(&head), 4, true).expect("four seats");
+    let steps = plan.dispatches();
+    let planned = plan.barriers();
+    assert!(planned.len() > 10 && planned.len() < steps);
+    for seats in 1..=4_usize {
+        let order = graph::batch_order(&plan, 0..steps, seats, 1, true);
+        assert_eq!(order.len(), seats * (steps + 1));
+        for (seat, place) in order[..seats].iter().enumerate() {
+            assert_eq!(*place, BatchPlace::Copy { seat, port: 0 });
+        }
+        let at = |seat: usize, index: usize| seats + index * seats + seat;
+        for index in 0..steps {
+            for seat in 0..seats {
+                let ordered = planned.contains(&index) || index == 0;
+                assert_eq!(
+                    order[at(seat, index)],
+                    BatchPlace::Dispatch {
+                        seat,
+                        index,
+                        barrier: seat == 0 && ordered,
+                    },
+                    "seats {seats} dispatch {index} seat {seat}"
+                );
+                if ordered && index > 0 {
+                    // a barrier packet between this seat's packet of the dispatch before and this one
+                    let between = &order[at(seat, index - 1) + 1..=at(seat, index)];
+                    assert!(
+                        between.iter().any(|place| matches!(
+                            place,
+                            BatchPlace::Dispatch { barrier: true, .. }
+                        )),
+                        "seats {seats} dispatch {index} seat {seat}"
+                    );
+                }
+            }
+        }
+    }
+    // a call is one batch only within half the queue's ring
+    assert!(graph::call_fits_one_batch(4, steps + 1));
+    assert!(graph::call_fits_one_batch(2, 32_768));
+    assert!(!graph::call_fits_one_batch(2, 32_769));
+    assert!(!graph::call_fits_one_batch(256, 257));
+    assert!(!graph::call_fits_one_batch(usize::MAX, 2));
+    // without the copies the first dispatch carries only the plan's barrier, and a part of the list
+    // starts where it is asked to
+    let part = graph::batch_order(&plan, 3..5, 2, 1, false);
+    assert_eq!(
+        part,
+        [(0, 3), (1, 3), (0, 4), (1, 4)].map(|(seat, index)| BatchPlace::Dispatch {
+            seat,
+            index,
+            barrier: seat == 0 && planned.contains(&index),
+        })
+    );
 }
 
 /// **The answered arena is the backend's whole per-seat cost** (PM decision (3), the ADR-0045 note

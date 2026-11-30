@@ -44,8 +44,9 @@
 //!   beside the arenas (its geometry, and the executor when it paid for it) — so the host's
 //!   `seats × arena + span` is at least what the begin charged the card, and equal at one seat.
 //! - *Pinned host memory, on the host's account* (rule 3): one `HostData` staging buffer of exactly
-//!   [`program_host_staging_bytes`] — a seat's input and output halves, then one kernel-argument
-//!   block for the load (PM decision (1)) — which the host computes and charges by the same
+//!   [`program_host_staging_bytes`] — every seat's input and output halves, then one kernel-argument
+//!   block a seat (PM decision (1); a seat's own since the ADR-0045 note of 2026-11-30, so a call's
+//!   requests run at once on the load's seats) — which the host computes and charges by the same
 //!   function. The geometry blocks are built on the host and streamed into the device buffer; their
 //!   host bytes are at most [`program_geometry_bytes`], which the host charges with the staging (PM
 //!   decision (4)).
@@ -138,10 +139,19 @@ pub(crate) const AMD_GRAPH_CLASS_CAP: u64 = 1 << 30;
 /// The longest a request's batch may take before its completion is declared unproven.
 const RUN_DEADLINE: Duration = Duration::from_secs(60);
 
-/// **The most dispatches one request's batch carries**: half the queue's ring (131,072 packets), so
-/// a batch never wraps onto packets the processor has not retired. A larger graph is refused at
-/// load.
+/// **The most dispatches one batch carries**: half the queue's ring (131,072 packets), so a batch
+/// never wraps onto packets the processor has not retired. A larger graph is refused at load, and a
+/// call whose requests together pass it runs them one batch a request ([`call_fits_one_batch`]).
 pub(crate) const MAX_GRAPH_DISPATCHES: usize = 65_536;
+
+/// Whether `requests` requests of `packets` packets each (a request's dispatches and its input
+/// copies) are one batch within [`MAX_GRAPH_DISPATCHES`].
+pub(crate) const fn call_fits_one_batch(requests: usize, packets: usize) -> bool {
+    match requests.checked_mul(packets) {
+        Some(all) => all <= MAX_GRAPH_DISPATCHES,
+        None => false,
+    }
+}
 
 /// Bytes of one dispatch's kernel-argument block: the host's figure (`GRAPH_KERNARG_BYTES`), and
 /// at least every graph program's own block.
@@ -511,8 +521,9 @@ pub(crate) struct CardPlan {
     /// One seat's staging pair: its input half, page-rounded, then its output half.
     input_half: u64,
     seat_staging: u64,
-    /// Where the load's kernel-argument block starts in the staging buffer.
+    /// Where the seats' kernel-argument blocks start in the staging buffer, and one seat's bytes.
     kernarg_offset: u64,
+    kernarg_seat_bytes: u64,
     /// The pinned staging the host charges: [`program_host_staging_bytes`].
     staging_bytes: u64,
     /// The geometry blocks' bytes: [`program_geometry_bytes`].
@@ -729,18 +740,15 @@ fn conv_kernel(shape: &GraphConvShape, x: &[u64], w: &[u64]) -> GraphKernel {
         .get(1)
         .zip(w.get(3))
         .map_or(0, |(c, kw)| c.saturating_mul(*kw));
-    let row = shape.kernel != [1, 1] || shape.pads != [0; 4];
     if shape.admits(GraphKernel::ConvPointwiseTile, x, w)
         && virtual_channels >= TILED_POINTWISE_CHANNELS
-        && !false
-        && !(row && false)
     {
         GraphKernel::ConvPointwiseTile
     } else if shape.admits(GraphKernel::ConvPointwise, x, w) {
         GraphKernel::ConvPointwise
     } else if shape.admits(GraphKernel::ConvDepthwise3, x, w) {
         GraphKernel::ConvDepthwise3
-    } else if shape.admits(GraphKernel::ConvDepthwise, x, w) && !false {
+    } else if shape.admits(GraphKernel::ConvDepthwise, x, w) {
         GraphKernel::ConvDepthwise
     } else {
         GraphKernel::ConvDirect
@@ -878,7 +886,7 @@ fn hardsigmoid_chains() -> bool {
 /// gates; its `alpha` and `beta` in the chain's block) of one on the Unary program.
 fn chain_kind(step: &CardStep) -> Option<ChainKind> {
     match (step.kernel, &step.op) {
-        (GraphKernel::Transcend, CardOp::Transcend(operation)) if step.reads.len() == 1 && true => {
+        (GraphKernel::Transcend, CardOp::Transcend(operation)) if step.reads.len() == 1 => {
             return Some(ChainKind::Transcend(*operation));
         }
         (GraphKernel::Unary, CardOp::Unary(UnaryOperation::HardSigmoid { .. }))
@@ -886,7 +894,7 @@ fn chain_kind(step: &CardStep) -> Option<ChainKind> {
         {
             return None;
         }
-        (GraphKernel::Unary, CardOp::Unary(operation)) if step.reads.len() == 1 && true => {
+        (GraphKernel::Unary, CardOp::Unary(operation)) if step.reads.len() == 1 => {
             return ChainKind::unary(*operation);
         }
         _ => {}
@@ -2723,7 +2731,7 @@ pub(crate) fn card_plan(
                         },
                     ),
                     (GraphOp::Transpose { perm }, Epilogue::None | Epilogue::Sigmoid) => (
-                        if *epilogue == Epilogue::None && swaps_last_two(perm) && true {
+                        if *epilogue == Epilogue::None && swaps_last_two(perm) {
                             GraphKernel::TransposeTile
                         } else {
                             GraphKernel::CopyStrided
@@ -2984,10 +2992,10 @@ pub(crate) fn card_plan(
                 .ok_or(CardGraphError::Unsupported("geometry size"))?;
         }
     }
-    if fused_variant && true {
+    if fused_variant {
         steps = pad_steps(program, &fused, steps);
     }
-    if fused_variant && true {
+    if fused_variant {
         steps = chain_steps(program, &fused, steps);
         if hardswish_chains() {
             steps = hardswish_steps(program, &fused, steps);
@@ -3002,21 +3010,21 @@ pub(crate) fn card_plan(
         .ok_or(CardGraphError::Unsupported("staging"))?;
     let staging_bytes = program_host_staging_bytes(program, seats, fused_variant)
         .ok_or(CardGraphError::Unsupported("staging"))?;
-    // The lowered Convs take the kernel-argument blocks the staging the host charged still holds.
-    let room = usize::try_from(
-        staging_bytes.saturating_sub(kernarg_offset) / crate::memory::PAGE_BYTES
-            * crate::memory::PAGE_BYTES
-            / KERNARG_BLOCK,
-    )
-    .unwrap_or(0)
-    .saturating_sub(steps.len());
+    // One seat's argument block of the figure; the lowered Convs take the blocks it still holds.
+    let kernarg_seat_bytes = staging_bytes.saturating_sub(kernarg_offset)
+        / u64::from(seats.max(1))
+        / crate::memory::PAGE_BYTES
+        * crate::memory::PAGE_BYTES;
+    let room = usize::try_from(kernarg_seat_bytes / KERNARG_BLOCK)
+        .unwrap_or(0)
+        .saturating_sub(steps.len());
     let patches_bytes;
     (steps, patches_bytes) = patch_steps(program, steps, room);
     // the Convs the lowering left on the direct program, where the tiled direct walk takes them
     steps = direct_tile_steps(program, steps);
     // after the lowering: a lowered Conv's product reads the patch region, not the bytes of `x` its
     // SiLU's result may take
-    if fused_variant && true && silu_epilogues() {
+    if fused_variant && silu_epilogues() {
         steps = silu_steps(program, &fused, steps);
     }
     if fused_variant && merged_copies() {
@@ -3036,14 +3044,16 @@ pub(crate) fn card_plan(
             "the geometry slots are past the shared figure",
         ));
     }
-    // The layout this file addresses is the formula's: the seats' pairs, then the argument block.
+    // The layout this file addresses is the formula's: the seats' pairs, then an argument block a seat.
     let kernargs = (steps.len() as u64)
         .checked_mul(KERNARG_BLOCK)
         .and_then(page)
         .ok_or(CardGraphError::Unsupported("staging"))?;
-    if kernarg_offset
-        .checked_add(kernargs)
-        .is_none_or(|end| end > staging_bytes)
+    if kernargs > kernarg_seat_bytes
+        || kernarg_seat_bytes
+            .checked_mul(u64::from(seats))
+            .and_then(|blocks| blocks.checked_add(kernarg_offset))
+            .is_none_or(|end| end > staging_bytes)
     {
         return Err(CardGraphError::Invalid(
             "the staging layout is past the host's figure",
@@ -3070,6 +3080,7 @@ pub(crate) fn card_plan(
         input_half,
         seat_staging,
         kernarg_offset,
+        kernarg_seat_bytes,
         staging_bytes,
         geometry_bytes,
         arena,
@@ -4057,13 +4068,13 @@ pub(crate) struct CardRun {
     staging: MemoryBuffer,
     geometry: Option<MemoryBuffer>,
     arenas: Vec<MemoryBuffer>,
-    /// The binding the geometry buffer holds.
+    /// The binding the geometry buffer holds, and each dispatch's workgroups under it.
     geometry_for: Option<Symbols>,
-    /// The seat and binding the argument block holds, and each dispatch's workgroups.
-    prepared: Option<(u32, Symbols)>,
     workgroups: Vec<u32>,
-    /// Per input port, its copy's workgroups and kernel-argument address in the seat's buffer.
-    copies: Vec<(u32, u64)>,
+    /// Per seat, the binding its argument block holds.
+    prepared: Vec<Option<Symbols>>,
+    /// Per seat and input port, the copy's workgroups and kernel-argument address in the seat's buffer.
+    copies: Vec<Vec<(u32, u64)>>,
 }
 
 /// One graph load, from `begin_graph_load` to the release of both its handles.
@@ -5094,9 +5105,9 @@ fn open_run(context: &NativeContext, plan: &CardPlan, seats: u32) -> std::io::Re
         geometry,
         arenas,
         geometry_for: None,
-        prepared: None,
         workgroups: Vec::new(),
-        copies: Vec::new(),
+        prepared: vec![None; seats as usize],
+        copies: vec![Vec::new(); seats as usize],
     })
 }
 
@@ -5593,8 +5604,12 @@ pub(crate) struct CardRequestIo<'a> {
 /// What a request answered per output: `(rank, shape, written)`.
 pub(crate) type CardOutputAnswer = (u32, [u64; 8], u64);
 
-/// **Runs every request of a call on a claimed seat** (ADR-0045, contract 5.6): every request is
-/// checked before any batch is published, then each runs as one batch.
+/// **Runs every request of a call on a claimed load** (ADR-0045, contract 5.6): every request is
+/// checked before any batch is published. A call of several requests of one binding, no more of them
+/// than the load has seats, runs them at once as one batch, request `i` on seat `i` whatever seat
+/// the call's context names (the claim holds the load's whole run, every seat of it; [`execute_on`];
+/// the ADR-0045 note of 2026-11-30); any other call, and one whose packets together pass
+/// [`MAX_GRAPH_DISPATCHES`], runs each request as its own batch on the claimed seat.
 ///
 /// # Errors
 /// `INVALID` for a request the second line refuses; `DEVICE_LOST` for a batch that did not
@@ -5611,9 +5626,32 @@ pub(crate) fn run(
     for request in requests.iter() {
         symbols_of.push(check_request(&program, request)?);
     }
+    let seats = claim.run.as_ref().map_or(0, |run| run.arenas.len());
+    let packets = claim
+        .plan
+        .steps
+        .len()
+        .saturating_add(program.input_count as usize);
+    if let [first, rest @ ..] = symbols_of.as_slice()
+        && !rest.is_empty()
+        && requests.len() <= seats
+        && rest.iter().all(|symbols| symbols == first)
+        && call_fits_one_batch(requests.len(), packets)
+    {
+        let slots: Vec<u32> = (0..requests.len() as u32).collect();
+        return execute_on(claim, requests, &slots, first);
+    }
+    // more requests than seats, requests that bind different symbols (the geometry buffer holds one
+    // binding), or more packets than a batch carries: one after another on the claimed seat
+    let slot = [claim.slot];
     let mut answers = Vec::with_capacity(requests.len());
     for (request, symbols) in requests.iter_mut().zip(&symbols_of) {
-        answers.push(execute(claim, request, symbols)?);
+        answers.extend(execute_on(
+            claim,
+            std::slice::from_mut(request),
+            &slot,
+            symbols,
+        )?);
     }
     Ok(answers)
 }
@@ -5693,12 +5731,20 @@ fn prepare(
     let geometry_stale = run.geometry_for.as_ref() != Some(symbols);
     let prepared = run
         .prepared
+        .get(slot as usize)
+        .ok_or(CardGraphError::Invalid("slot past the seats"))?
         .as_ref()
-        .is_some_and(|(seat, bound)| *seat == slot && bound == symbols);
+        == Some(symbols);
     if prepared && !geometry_stale {
         return Ok(());
     }
-    run.prepared = None;
+    if geometry_stale {
+        // the geometry buffer is every seat's: a block written under another binding is stale with it
+        run.prepared.fill(None);
+    }
+    if let Some(seat) = run.prepared.get_mut(slot as usize) {
+        *seat = None;
+    }
     let arena = run
         .arenas
         .get(slot as usize)
@@ -5744,7 +5790,7 @@ fn prepare(
             .copy_from_slice(&kernarg);
         workgroups.push(args.workgroups());
     }
-    let offset = usize::try_from(plan.kernarg_offset)
+    let offset = usize::try_from(seat_kernargs(plan, slot)?)
         .map_err(|_| CardGraphError::Invalid("kernel arguments"))?;
     run.staging
         .write(offset, &blocks)
@@ -5769,54 +5815,156 @@ fn prepare(
         })?;
         copies.push((args.workgroups(), arena + tail));
     }
-    run.copies = copies;
+    *run.copies
+        .get_mut(slot as usize)
+        .ok_or(CardGraphError::Invalid("slot past the seats"))? = copies;
     run.workgroups = workgroups;
     run.geometry_for = Some(symbols.clone());
-    run.prepared = Some((slot, symbols.clone()));
+    *run.prepared
+        .get_mut(slot as usize)
+        .ok_or(CardGraphError::Invalid("slot past the seats"))? = Some(symbols.clone());
     Ok(())
 }
 
-/// **Publishes dispatches `range` of the prepared plan as one batch and waits for it**, after the
-/// seat's input copies when `with_copies`: the barrier bit where the plan carries one, on the
-/// first node after the copies, and on the batch's last packet, which carries the completion
-/// signal.
+/// Where seat `slot`'s kernel-argument block starts in the staging buffer.
+fn seat_kernargs(plan: &CardPlan, slot: u32) -> Result<u64, CardGraphError> {
+    plan.kernarg_seat_bytes
+        .checked_mul(u64::from(slot))
+        .and_then(|at| at.checked_add(plan.kernarg_offset))
+        .ok_or(CardGraphError::Invalid("kernel arguments"))
+}
+
+/// One packet of a batch: its program, its workgroups, its kernel arguments' address and whether it
+/// carries the barrier bit.
+type BatchPacket = (GraphKernel, u32, u64, bool);
+
+/// One place of a batch's order: an input copy of a seat, or a dispatch of a seat and whether its
+/// packet carries the barrier bit. The seat is its position in the call (`slots[seat]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchPlace {
+    Copy {
+        seat: usize,
+        port: usize,
+    },
+    Dispatch {
+        seat: usize,
+        index: usize,
+        barrier: bool,
+    },
+}
+
+/// **The order of a batch of dispatches `range` over `seats` seats**: every seat's `copies` input
+/// copies when `with_copies`, then dispatch by dispatch, each seat's packet of it. A dispatch's
+/// barrier is on its first seat's packet alone: that packet waits for everything published before
+/// it, and the other seats' packets of the same dispatch follow it in the queue, so each of them
+/// starts after its own seat's earlier dispatches as it would alone, and beside the other seats'.
+/// The seats share nothing a dispatch writes (each has its arena, its staging pair, its patch
+/// region and its arguments), so a request's bytes are the ones it answers alone.
+pub(crate) fn batch_order(
+    plan: &CardPlan,
+    range: std::ops::Range<usize>,
+    seats: usize,
+    copies: usize,
+    with_copies: bool,
+) -> Vec<BatchPlace> {
+    let mut order = Vec::new();
+    if with_copies {
+        for seat in 0..seats {
+            order.extend((0..copies).map(|port| BatchPlace::Copy { seat, port }));
+        }
+    }
+    let copied = !order.is_empty();
+    for index in range.clone() {
+        let planned = plan.steps.get(index).is_some_and(|step| step.barrier);
+        order.extend((0..seats).map(|seat| BatchPlace::Dispatch {
+            seat,
+            index,
+            barrier: seat == 0 && (planned || (copied && index == range.start)),
+        }));
+    }
+    order
+}
+
+/// The packets of [`batch_order`] over the prepared seats `slots`.
+fn batch_packets(
+    plan: &CardPlan,
+    run: &CardRun,
+    range: std::ops::Range<usize>,
+    slots: &[u32],
+    with_copies: bool,
+) -> Result<Vec<BatchPacket>, CardGraphError> {
+    let slot_of = |seat: usize| {
+        slots
+            .get(seat)
+            .copied()
+            .ok_or(CardGraphError::Invalid("slot past the seats"))
+    };
+    let copies = slots
+        .first()
+        .and_then(|slot| run.copies.get(*slot as usize))
+        .map_or(0, Vec::len);
+    // every seat of the batch is prepared for the one program: the same copies a seat
+    if slots
+        .iter()
+        .any(|slot| run.copies.get(*slot as usize).map(Vec::len) != Some(copies))
+    {
+        return Err(CardGraphError::Invalid("an input copy"));
+    }
+    let order = batch_order(plan, range, slots.len(), copies, with_copies);
+    if order.len() > MAX_GRAPH_DISPATCHES.saturating_add(copies) {
+        return Err(CardGraphError::Invalid("a batch past the queue's ring"));
+    }
+    order
+        .into_iter()
+        .map(|place| match place {
+            BatchPlace::Copy { seat, port } => {
+                let (workgroups, address) = *run
+                    .copies
+                    .get(slot_of(seat)? as usize)
+                    .and_then(|copies| copies.get(port))
+                    .ok_or(CardGraphError::Invalid("an input copy"))?;
+                Ok((GraphKernel::CopyStrided, workgroups, address, false))
+            }
+            BatchPlace::Dispatch {
+                seat,
+                index,
+                barrier,
+            } => {
+                let step = plan
+                    .steps
+                    .get(index)
+                    .ok_or(CardGraphError::Invalid("dispatch"))?;
+                let workgroups = *run
+                    .workgroups
+                    .get(index)
+                    .ok_or(CardGraphError::Invalid("dispatch"))?;
+                let kernargs = run
+                    .staging
+                    .va()
+                    .checked_add(seat_kernargs(plan, slot_of(seat)?)?)
+                    .and_then(|block| block.checked_add(index as u64 * KERNARG_BLOCK))
+                    .ok_or(CardGraphError::Invalid("kernel arguments"))?;
+                Ok((step.kernel, workgroups, kernargs, barrier))
+            }
+        })
+        .collect()
+}
+
+/// **Publishes dispatches `range` of the prepared seats `slots` as one batch and waits for it**
+/// ([`batch_packets`]), after the seats' input copies when `with_copies`: the barrier bit where the
+/// plan carries one, on the first node after the copies, and on the batch's last packet, which
+/// carries the completion signal.
 fn submit(
     plan: &CardPlan,
     run: &mut CardRun,
     executor: &mut CardExecutor,
     in_flight: &mut bool,
     range: std::ops::Range<usize>,
+    slots: &[u32],
     with_copies: bool,
 ) -> Result<(), CardGraphError> {
-    let kernargs = run
-        .staging
-        .va()
-        .checked_add(plan.kernarg_offset)
-        .ok_or(CardGraphError::Invalid("kernel arguments"))?;
-    // (program, workgroups, kernel arguments, barrier) of every packet, in order.
-    let mut packets: Vec<(GraphKernel, u32, u64, bool)> = Vec::new();
-    if with_copies {
-        for (workgroups, address) in &run.copies {
-            packets.push((GraphKernel::CopyStrided, *workgroups, *address, false));
-        }
-    }
-    let copied = !packets.is_empty();
-    for index in range.clone() {
-        let step = plan
-            .steps
-            .get(index)
-            .ok_or(CardGraphError::Invalid("dispatch"))?;
-        let workgroups = *run
-            .workgroups
-            .get(index)
-            .ok_or(CardGraphError::Invalid("dispatch"))?;
-        packets.push((
-            step.kernel,
-            workgroups,
-            kernargs + index as u64 * KERNARG_BLOCK,
-            step.barrier || (copied && index == range.start),
-        ));
-    }
+    #[cfg_attr(not(test), expect(unused_mut, reason = "a test repeats the packets"))]
+    let mut packets = batch_packets(plan, run, range, slots, with_copies)?;
     #[cfg(test)]
     repeat_for_a_test(&mut packets);
     executor.signal.arm().map_err(|error| device(&error))?;
@@ -5974,11 +6122,16 @@ fn build_input_copy(
     Ok((args, geometry, tail))
 }
 
-fn execute(
+/// **Runs `requests` at once, request `i` on seat `slots[i]`, as one batch** (all of one binding):
+/// every request's inputs are written to its seat's staging and its seat prepared, the batch is
+/// published and waited for ([`submit`]), then every request's outputs are read from its seat. One
+/// request on the claimed seat is the batch of one.
+fn execute_on(
     claim: &mut CardClaim,
-    request: &mut CardRequestIo<'_>,
+    requests: &mut [&mut CardRequestIo<'_>],
+    slots: &[u32],
     symbols: &Symbols,
-) -> Result<Vec<CardOutputAnswer>, CardGraphError> {
+) -> Result<Vec<Vec<CardOutputAnswer>>, CardGraphError> {
     let plan = Arc::clone(&claim.plan);
     let program = Arc::clone(&claim.program);
     let run = claim
@@ -5988,67 +6141,79 @@ fn execute(
     let executor = claim.executor.as_mut().ok_or(CardGraphError::Device(
         "the card's graph queue is gone".to_owned(),
     ))?;
-    let seat = plan
-        .seat_staging
-        .checked_mul(u64::from(claim.slot))
-        .ok_or(CardGraphError::Invalid("seat"))?;
-    for (port, (_, bytes)) in request.inputs.iter().enumerate() {
-        let at = plan
-            .layout
-            .inputs
-            .get(port)
-            .and_then(|offset| seat.checked_add(*offset))
-            .and_then(|at| usize::try_from(at).ok())
-            .ok_or(CardGraphError::Invalid("input"))?;
-        run.staging
-            .write(at, bytes)
-            .map_err(|error| device(&error))?;
+    if requests.len() != slots.len() {
+        return Err(CardGraphError::Invalid("request count"));
     }
-    prepare(&plan, &program, run, claim.weights, claim.slot, symbols)?;
+    let seat_of = |slot: u32| {
+        plan.seat_staging
+            .checked_mul(u64::from(slot))
+            .ok_or(CardGraphError::Invalid("seat"))
+    };
+    for (request, slot) in requests.iter().zip(slots) {
+        let seat = seat_of(*slot)?;
+        for (port, (_, bytes)) in request.inputs.iter().enumerate() {
+            let at = plan
+                .layout
+                .inputs
+                .get(port)
+                .and_then(|offset| seat.checked_add(*offset))
+                .and_then(|at| usize::try_from(at).ok())
+                .ok_or(CardGraphError::Invalid("input"))?;
+            run.staging
+                .write(at, bytes)
+                .map_err(|error| device(&error))?;
+        }
+        prepare(&plan, &program, run, claim.weights, *slot, symbols)?;
+    }
     submit(
         &plan,
         run,
         executor,
         &mut claim.in_flight,
         0..plan.steps.len(),
+        slots,
         true,
     )?;
-    let outputs = seat
-        .checked_add(plan.input_half)
-        .ok_or(CardGraphError::Invalid("seat"))?;
-    let mut answers = Vec::with_capacity(program.outputs.len());
-    for (port, value) in program.outputs.iter().enumerate() {
-        let dims = program
-            .dims_with(*value, symbols)
-            .ok_or(CardGraphError::Invalid("dims"))?;
-        let written = program
-            .bytes_with(*value, symbols)
-            .ok_or(CardGraphError::Invalid("bytes"))?;
-        let len = usize::try_from(written).map_err(|_| CardGraphError::Invalid("bytes"))?;
-        let at = plan
-            .layout
-            .outputs
-            .get(port)
-            .and_then(|offset| outputs.checked_add(*offset))
-            .and_then(|at| usize::try_from(at).ok())
-            .ok_or(CardGraphError::Invalid("output"))?;
-        let (_, target) = request
-            .outputs
-            .get_mut(port)
-            .ok_or(CardGraphError::Invalid("output"))?;
-        let target = target
-            .get_mut(..len)
-            .ok_or(CardGraphError::Invalid("capacity"))?;
-        run.staging
-            .read(at, target)
-            .map_err(|error| device(&error))?;
-        let mut shape = [0_u64; 8];
-        for (slot, d) in shape.iter_mut().zip(&dims) {
-            *slot = *d;
+    let mut all = Vec::with_capacity(requests.len());
+    for (request, slot) in requests.iter_mut().zip(slots) {
+        let outputs = seat_of(*slot)?
+            .checked_add(plan.input_half)
+            .ok_or(CardGraphError::Invalid("seat"))?;
+        let mut answers = Vec::with_capacity(program.outputs.len());
+        for (port, value) in program.outputs.iter().enumerate() {
+            let dims = program
+                .dims_with(*value, symbols)
+                .ok_or(CardGraphError::Invalid("dims"))?;
+            let written = program
+                .bytes_with(*value, symbols)
+                .ok_or(CardGraphError::Invalid("bytes"))?;
+            let len = usize::try_from(written).map_err(|_| CardGraphError::Invalid("bytes"))?;
+            let at = plan
+                .layout
+                .outputs
+                .get(port)
+                .and_then(|offset| outputs.checked_add(*offset))
+                .and_then(|at| usize::try_from(at).ok())
+                .ok_or(CardGraphError::Invalid("output"))?;
+            let (_, target) = request
+                .outputs
+                .get_mut(port)
+                .ok_or(CardGraphError::Invalid("output"))?;
+            let target = target
+                .get_mut(..len)
+                .ok_or(CardGraphError::Invalid("capacity"))?;
+            run.staging
+                .read(at, target)
+                .map_err(|error| device(&error))?;
+            let mut shape = [0_u64; 8];
+            for (slot, d) in shape.iter_mut().zip(&dims) {
+                *slot = *d;
+            }
+            answers.push((u32::try_from(dims.len()).unwrap_or(0), shape, written));
         }
-        answers.push((u32::try_from(dims.len()).unwrap_or(0), shape, written));
+        all.push(answers);
     }
-    Ok(answers)
+    Ok(all)
 }
 
 // ---- test seams --------------------------------------------------------------------------------
@@ -6123,7 +6288,15 @@ pub(crate) fn run_one_dispatch(
         .get(range.end - 1)
         .ok_or(CardGraphError::Invalid("dispatch"))?
         .target;
-    submit(&plan, run, executor, &mut claim.in_flight, range, false)?;
+    submit(
+        &plan,
+        run,
+        executor,
+        &mut claim.in_flight,
+        range,
+        &[slot],
+        false,
+    )?;
     let (location, value) = match target {
         CardTarget::Value(value) => (plan.fused.arena.locations[value as usize], value),
         CardTarget::Port { port, value } => (ValueLocation::Output(port), value),
@@ -6453,7 +6626,15 @@ pub(crate) fn time_dispatches_for_a_test(
     prepare(&plan, &program, run, weights, slot, symbols)?;
     let started = std::time::Instant::now();
     let whole = range.start == 0 && range.end == plan.steps.len();
-    submit(&plan, run, executor, &mut claim.in_flight, range, whole)?;
+    submit(
+        &plan,
+        run,
+        executor,
+        &mut claim.in_flight,
+        range,
+        &[slot],
+        whole,
+    )?;
     Ok(started.elapsed())
 }
 

@@ -3357,73 +3357,238 @@ fn run_direct(
 
 /// [`run_direct`] on a seat already claimed: the run and the `unclaim`.
 fn run_claimed(
-    mut claim: graph::CardClaim,
+    claim: graph::CardClaim,
     ports: (&[GraphPortRepr], &[GraphPortRepr]),
     inputs: &[Vec<u8>],
 ) -> Result<Vec<Vec<u8>>, tenta_device::plugin::status::Status> {
+    run_claimed_call(claim, ports, &[inputs]).map(|mut answers| answers.remove(0))
+}
+
+/// Every request of `requests` in one call of the backend's run word on seat `seat`'s load
+/// (`claim_waiting`, `run`, `unclaim`): each request's outputs, in the call's order.
+fn run_call(
+    seat: &tenta_device::plugin::repr::SeatContextRepr,
+    ports: (&[GraphPortRepr], &[GraphPortRepr]),
+    requests: &[&[Vec<u8>]],
+) -> Result<Vec<Vec<Vec<u8>>>, tenta_device::plugin::status::Status> {
+    let claim = graph::claim_waiting(seat).map_err(|refusal| refusal.status())?;
+    run_claimed_call(claim, ports, requests)
+}
+
+/// [`run_call`] on a load already claimed: the run and the `unclaim`.
+fn run_claimed_call(
+    mut claim: graph::CardClaim,
+    ports: (&[GraphPortRepr], &[GraphPortRepr]),
+    requests: &[&[Vec<u8>]],
+) -> Result<Vec<Vec<Vec<u8>>>, tenta_device::plugin::status::Status> {
     use tenta_device::plugin::repr::{GraphOutputRepr, GraphTensorRepr, MutSliceRepr, SliceRepr};
     let (in_ports, out_ports) = ports;
-    let mut storage: Vec<Vec<u8>> = out_ports
+    let mut storage: Vec<Vec<Vec<u8>>> = requests
         .iter()
-        .map(|port| vec![0; (port.max[..port.rank as usize].iter().product::<u64>() * 8) as usize])
-        .collect();
-    let tensors: Vec<(GraphTensorRepr, &[u8])> = in_ports
-        .iter()
-        .zip(inputs)
-        .enumerate()
-        .map(|(index, (port, bytes))| {
-            let mut shape = [0_u64; 8];
-            shape[..port.rank as usize].copy_from_slice(&port.max[..port.rank as usize]);
-            (
-                GraphTensorRepr {
-                    struct_size: std::mem::size_of::<GraphTensorRepr>(),
-                    port: index as u32,
-                    dtype: port.dtype,
-                    rank: port.rank,
-                    reserved: 0,
-                    shape,
-                    bytes: SliceRepr {
-                        ptr: bytes.as_ptr(),
-                        len: bytes.len(),
-                    },
-                },
-                bytes.as_slice(),
-            )
+        .map(|_| {
+            out_ports
+                .iter()
+                .map(|port| {
+                    vec![0; (port.max[..port.rank as usize].iter().product::<u64>() * 8) as usize]
+                })
+                .collect()
         })
         .collect();
-    let mut outputs = Vec::new();
-    for (index, (bytes, port)) in storage.iter_mut().zip(out_ports).enumerate() {
-        let descriptor = GraphOutputRepr {
-            struct_size: std::mem::size_of::<GraphOutputRepr>(),
-            port: index as u32,
-            dtype: port.dtype,
-            rank: 0,
-            reserved: 0,
-            shape: [0; 8],
-            bytes: MutSliceRepr {
-                ptr: bytes.as_mut_ptr(),
-                len: bytes.len(),
-            },
-            written: 0,
-        };
-        outputs.push((descriptor, bytes.as_mut_slice()));
-    }
-    let mut io = graph::CardRequestIo {
-        inputs: tensors,
-        outputs,
-    };
-    let answered = graph::run(&mut claim, &mut [&mut io]);
-    drop(io);
+    let mut ios: Vec<graph::CardRequestIo<'_>> = requests
+        .iter()
+        .zip(storage.iter_mut())
+        .map(|(inputs, storage)| {
+            let tensors: Vec<(GraphTensorRepr, &[u8])> = in_ports
+                .iter()
+                .zip(inputs.iter())
+                .enumerate()
+                .map(|(index, (port, bytes))| {
+                    let mut shape = [0_u64; 8];
+                    shape[..port.rank as usize].copy_from_slice(&port.max[..port.rank as usize]);
+                    (
+                        GraphTensorRepr {
+                            struct_size: std::mem::size_of::<GraphTensorRepr>(),
+                            port: index as u32,
+                            dtype: port.dtype,
+                            rank: port.rank,
+                            reserved: 0,
+                            shape,
+                            bytes: SliceRepr {
+                                ptr: bytes.as_ptr(),
+                                len: bytes.len(),
+                            },
+                        },
+                        bytes.as_slice(),
+                    )
+                })
+                .collect();
+            let mut outputs = Vec::new();
+            for (index, (bytes, port)) in storage.iter_mut().zip(out_ports).enumerate() {
+                let descriptor = GraphOutputRepr {
+                    struct_size: std::mem::size_of::<GraphOutputRepr>(),
+                    port: index as u32,
+                    dtype: port.dtype,
+                    rank: 0,
+                    reserved: 0,
+                    shape: [0; 8],
+                    bytes: MutSliceRepr {
+                        ptr: bytes.as_mut_ptr(),
+                        len: bytes.len(),
+                    },
+                    written: 0,
+                };
+                outputs.push((descriptor, bytes.as_mut_slice()));
+            }
+            graph::CardRequestIo {
+                inputs: tensors,
+                outputs,
+            }
+        })
+        .collect();
+    let mut call: Vec<&mut graph::CardRequestIo<'_>> = ios.iter_mut().collect();
+    let answered = graph::run(&mut claim, &mut call);
+    drop(call);
+    drop(ios);
     graph::unclaim(&mut executor::backend(), claim);
     let answers = answered.map_err(|refusal| refusal.status())?;
     Ok(storage
         .into_iter()
-        .zip(&answers[0])
-        .map(|(mut bytes, (_, _, written))| {
-            bytes.truncate(*written as usize);
-            bytes
+        .zip(&answers)
+        .map(|(storage, answers)| {
+            storage
+                .into_iter()
+                .zip(answers)
+                .map(|(mut bytes, (_, _, written))| {
+                    bytes.truncate(*written as usize);
+                    bytes
+                })
+                .collect()
         })
         .collect())
+}
+
+/// **The requests of one call answer the bytes each answers alone** (the ADR-0045 note of
+/// 2026-11-30: a call of several requests of one binding runs them at once, request `i` on seat `i`,
+/// as one batch of the seats' dispatches side by side). YuNet, YOLOX-tiny (its 3x3 convolutions
+/// lowered, so every seat writes its own patch region) and PP-OCR detection with its symbols bound,
+/// each loaded with four seats: four different requests alone, then calls of two, three and four of
+/// them, forwards and in another order (so a seat runs a request it did not hold before), every
+/// output byte for byte the request's own; and the time of a call of four beside four calls of one.
+///
+/// **Mutation.** Every seat's packets on the first seat's arguments: the second request of the
+/// first call of two differs.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_requests_of_a_call_answer_their_single_bytes() {
+    // (file, bindings)
+    type Detector = (&'static str, &'static [(&'static str, u64)]);
+    let detectors: [Detector; 3] = [
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+        ),
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+        ),
+        (
+            tenta_test_models::path("onnx/ppocrv5/ppocrv5_det.onnx"),
+            &[
+                ("DynamicDimension.0", 1),
+                ("DynamicDimension.1", 960),
+                ("DynamicDimension.2", 960),
+            ],
+        ),
+    ];
+    let _lock = executor::plugin_lock();
+    let hosted = Hosted::in_process();
+    let loan = hosted.source();
+    let source = loan.current().expect("the operation");
+    for (path, bindings) in detectors {
+        let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let mut session = hosted.session(Arc::new(GraphCharges::new(UNREACHED_LIMIT)));
+        let loaded = session
+            .load_onnx(
+                &source,
+                &bytes,
+                bindings
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), *value))
+                    .collect(),
+                4,
+                4,
+            )
+            .unwrap_or_else(|f| panic!("{path}: {:?}", f.cause));
+        assert_eq!(
+            (loaded.seats(), loaded.max_requests()),
+            (4, 4),
+            "{path}: four seats and a call of four"
+        );
+        let seat = graph::sealed_seats_for_a_test(&executor::backend(), 0)[0];
+        let ports = (loaded.inputs(), loaded.outputs());
+        let requests: Vec<Vec<Vec<u8>>> = (0..4)
+            .map(|index| seeded_inputs(loaded.inputs(), 4001 + index).expect("f32 inputs"))
+            .collect();
+        let singles: Vec<Vec<Vec<u8>>> = requests
+            .iter()
+            .map(|inputs| run_direct(&seat, ports, inputs).expect("a request alone"))
+            .collect();
+        assert!(
+            singles.windows(2).all(|pair| pair[0] != pair[1]),
+            "{path}: the requests answer different bytes"
+        );
+        for order in [
+            &[0_usize, 1][..],
+            &[1, 0],
+            &[0, 1, 2],
+            &[2, 0, 1],
+            &[0, 1, 2, 3],
+            &[3, 2, 1, 0],
+            &[1, 1, 3, 3],
+        ] {
+            let call: Vec<&[Vec<u8>]> = order.iter().map(|&at| requests[at].as_slice()).collect();
+            let answers = run_call(&seat, ports, &call).expect("a call");
+            assert_eq!(answers.len(), order.len());
+            for (place, (&at, answer)) in order.iter().zip(&answers).enumerate() {
+                assert!(
+                    *answer == singles[at],
+                    "{path}: request {at} at place {place} of a call of {} differs from its own bytes",
+                    order.len()
+                );
+            }
+        }
+        // a request alone again, after its seat ran another's
+        assert!(run_direct(&seat, ports, &requests[2]).expect("alone again") == singles[2]);
+        let rounds = 20;
+        let all: Vec<&[Vec<u8>]> = requests.iter().map(Vec::as_slice).collect();
+        let started = Instant::now();
+        for _ in 0..rounds {
+            run_call(&seat, ports, &all).expect("a call of four");
+        }
+        let together = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..rounds {
+            for inputs in &requests {
+                run_direct(&seat, ports, inputs).expect("a call of one");
+            }
+        }
+        let apart = started.elapsed();
+        println!(
+            "call-of-four {path}: a request {:.0} us in a call of four, {:.0} us alone",
+            together.as_secs_f64() * 1e6 / f64::from(rounds * 4),
+            apart.as_secs_f64() * 1e6 / f64::from(rounds * 4),
+        );
+        session
+            .release(&source, loaded)
+            .map_err(|(_, r)| r)
+            .expect("released");
+    }
+    assert_eq!(
+        executor::backend().graphs().charged(),
+        0,
+        "the class is refunded"
+    );
+    assert!(loan.settle().is_ok());
 }
 
 /// Request bytes for every input port of a graph, at its bound shape: `f32` ports seeded values,

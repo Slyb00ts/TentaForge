@@ -823,12 +823,16 @@ fn admitted_width(head: &OnnxGraphHead, seats: u32, max_requests: u32) -> (u32, 
 /// a single call; the seats are the workspace slots that call may be spread over. The family is
 /// told by the file's SHA-256 as the profile bindings are; a file no family lists keeps `(1, 1)`.
 ///
-/// NVIDIA: the 3090's measured table, both numbers equal (a call over R requests of one graph gives
-/// 1.16-1.31x per request, memory linear in the seats). The CPU, AMD and Apple GPU backends run a
-/// call's requests one after another, so seats beyond one buy nothing there and are not taken; only
-/// the recognition family, whose lines are many small requests where the per-call host overhead
-/// dominates, is given a wider call. What a seat or a wider call costs is whatever the backend's
-/// load charges the graph account (`tenta graph ... charged=`); no figure is kept here.
+/// A backend that runs a call's requests at once on the load's seats loads the detectors it measured
+/// faster that way with four seats and a call of four, memory linear in the seats
+/// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
+/// per request; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
+/// a request on the three YOLO graphs and nothing or a loss on the others, whose dispatches are the
+/// card's whole width or too short to share it). The CPU and Apple GPU backends run a call's requests
+/// one after another, so seats beyond one buy nothing there and are not taken. The recognition
+/// family, whose lines are many small requests where the per-call host overhead dominates, is given a
+/// call of eight everywhere and eight seats on NVIDIA. What a seat or a wider call costs is whatever
+/// the backend's load charges the graph account (`tenta graph ... charged=`); no figure is kept here.
 #[must_use]
 pub fn family_seats(bytes: &[u8], realization: &str) -> (u32, u32) {
     use sha2::Digest as _;
@@ -839,22 +843,39 @@ pub fn family_seats(bytes: &[u8], realization: &str) -> (u32, u32) {
 fn family_of_digest(digest: &[u8; 32], realization: &str) -> (u32, u32) {
     let recognition = *digest == tenta_tensor_processors::PPOCR_REC_PICK_SOURCE
         || *digest == tenta_tensor_processors::PPOCR_REC_SOURCE;
-    if realization != NVIDIA_REALIZATION_ID {
-        return if recognition { (1, 8) } else { (1, 1) };
-    }
     if recognition {
-        return (8, 8);
+        return if realization == NVIDIA_REALIZATION_ID {
+            (8, 8)
+        } else {
+            (1, 8)
+        };
     }
-    match DETECTION_PROFILES
+    DETECTION_PROFILES
         .iter()
         .find(|profile| profile.applies_to(digest))
-        .map(|profile| profile.name)
-    {
-        Some("ppocr-det-v1") => (4, 4),
-        Some("yolox-v1" | "yunet-v1") => (4, 4),
-        _ => (1, 1),
-    }
+        .and_then(|profile| {
+            OVERLAPPED_DETECTORS.iter().find(|(backend, _, names)| {
+                *backend == realization && names.contains(&profile.name)
+            })
+        })
+        .map_or((1, 1), |(_, width, _)| (*width, *width))
 }
+
+/// **The detectors a backend loads with several seats and a call as wide**, by the backend's own
+/// measurement: `(realization, seats and requests a call, profile names)`, a row a width. A backend
+/// that is not here, and a detector no row of its names, keep one seat and a call of one.
+const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 2] = [
+    (
+        NVIDIA_REALIZATION_ID,
+        4,
+        &["ppocr-det-v1", "yolox-v1", "yunet-v1"],
+    ),
+    (
+        AMD_REALIZATION_ID,
+        4,
+        &["yolox-v1", "yolo-pose-v1", "yolo-face-v1"],
+    ),
+];
 
 /// The bindings a load of `bytes` gets from the detector profile that lists its file, if any.
 fn profile_bindings(bytes: &[u8]) -> Vec<(String, u64)> {
@@ -3039,30 +3060,58 @@ mod tests {
     /// below changes.
     #[test]
     fn a_family_loads_with_its_table_cut_to_what_the_admission_allows() {
-        use tenta_tensor_processors::{PPOCR_DET, PPOCR_REC_PICK_SOURCE, YOLOX, YUNET};
+        use tenta_tensor_processors::{PPOCR_REC_PICK_SOURCE, YUNET};
         let nvidia = super::NVIDIA_REALIZATION_ID;
+        let amd = super::AMD_REALIZATION_ID;
         assert_eq!(
             super::family_of_digest(&PPOCR_REC_PICK_SOURCE, nvidia),
             (8, 8)
         );
-        assert_eq!(
-            super::family_of_digest(&PPOCR_DET.fingerprints[0], nvidia),
-            (4, 4)
-        );
-        assert_eq!(
-            super::family_of_digest(&YOLOX.fingerprints[0], nvidia),
-            (4, 4)
-        );
-        assert_eq!(
-            super::family_of_digest(&YUNET.fingerprints[0], nvidia),
-            (4, 4)
-        );
-        assert_eq!(super::family_of_digest(&[7; 32], nvidia), (1, 1));
-        for other in [
-            super::CPU_REALIZATION_ID,
-            super::AMD_REALIZATION_ID,
-            super::APPLE_GPU_REALIZATION_ID,
-        ] {
+        assert_eq!(super::family_of_digest(&PPOCR_REC_PICK_SOURCE, amd), (1, 8));
+        // each backend's own detectors, and every row's names are profiles
+        let wide = |realization: &str| -> Vec<&str> {
+            super::DETECTION_PROFILES
+                .iter()
+                .filter(|profile| {
+                    super::family_of_digest(&profile.fingerprints[0], realization) == (4, 4)
+                })
+                .map(|profile| profile.name)
+                .collect()
+        };
+        assert_eq!(wide(nvidia), ["yunet-v1", "yolox-v1", "ppocr-det-v1"]);
+        assert_eq!(wide(amd), ["yolox-v1", "yolo-face-v1", "yolo-pose-v1"]);
+        for (index, (realization, width, names)) in super::OVERLAPPED_DETECTORS.iter().enumerate() {
+            assert!((2..=8).contains(width), "{realization}");
+            for name in *names {
+                // one row a detector on a backend
+                assert!(
+                    super::OVERLAPPED_DETECTORS[..index]
+                        .iter()
+                        .all(|(other, _, earlier)| other != realization || !earlier.contains(name)),
+                    "{realization} {name}"
+                );
+                assert!(
+                    super::DETECTION_PROFILES
+                        .iter()
+                        .any(|profile| profile.name == *name),
+                    "{name}"
+                );
+            }
+        }
+        for profile in super::DETECTION_PROFILES {
+            for other in [super::CPU_REALIZATION_ID, super::APPLE_GPU_REALIZATION_ID] {
+                assert_eq!(
+                    super::family_of_digest(&profile.fingerprints[0], other),
+                    (1, 1),
+                    "{} {other}",
+                    profile.name
+                );
+            }
+        }
+        for realization in [nvidia, amd] {
+            assert_eq!(super::family_of_digest(&[7; 32], realization), (1, 1));
+        }
+        for other in [super::CPU_REALIZATION_ID, super::APPLE_GPU_REALIZATION_ID] {
             assert_eq!(
                 super::family_of_digest(&PPOCR_REC_PICK_SOURCE, other),
                 (1, 8),

@@ -436,7 +436,7 @@ fn c35_yunet_pinned_staging_is_the_packets_figure() {
     );
     assert_eq!(
         program_host_staging_bytes(&program, 2, true),
-        Some(5_472_256 + 4_915_200 + 540_672)
+        Some(2 * 5_472_256)
     );
     assert_eq!(
         program_host_staging_bytes(&program, 1, false),
