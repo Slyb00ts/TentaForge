@@ -174,7 +174,7 @@ fn first_difference(a: &[u32], b: &[u32]) -> Option<(usize, u32, u32)> {
 
 /// Runs one dispatch over weights and inputs and answers the first `out_len` floats of the outputs
 /// as bits; the bytes past them must stay as written.
-fn run(
+pub(crate) fn run(
     device: &MetalDevice,
     pipeline: &MetalPipeline,
     words: [u32; WORDS],
@@ -231,7 +231,7 @@ fn run(
         .collect()
 }
 
-fn engine_or_skip(device: &MetalDevice) -> Option<GraphEngine> {
+pub(crate) fn engine_or_skip(device: &MetalDevice) -> Option<GraphEngine> {
     match GraphEngine::new(device) {
         Ok(engine) => Some(engine),
         Err(error) => {

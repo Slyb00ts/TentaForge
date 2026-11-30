@@ -1337,6 +1337,31 @@ kernel void g_chain(GRAPH_ARGS) {
     }
 }
 
+// The byte input (ADR-0045 amendment of 2026-11-30, decision 7): a tensor of bytes [N, C, H, W] through a
+// table of 256 f32 a channel the host computed, `table[c * 256 + byte]` for the byte of channel c.
+// BYTE_RUN consecutive elements a thread (`graph_engine::BYTE_RUN`), the channel divided once a thread and
+// counted along them. w: 0/1 destination, 2/3 the bytes, 4/5 the table, 6 channels, 7 the plane H * W,
+// 8 the element count.
+#define BYTE_RUN 8u
+kernel void g_byte_table(GRAPH_ARGS) {
+    const uint channels = g.w[6], plane = g.w[7], total = g.w[8], at = id * BYTE_RUN;
+    if (at >= total) {
+        return;
+    }
+    const device uchar *bytes = (const device uchar *)SRC(2, 3);
+    device const float *table = SRC(4, 5);
+    device float *out = DST(0, 1);
+    const uint live = min(BYTE_RUN, total - at);
+    uint inner = at % plane, channel = (at / plane) % channels;
+    for (uint p = 0; p < live; ++p) {
+        out[at + p] = table[channel * 256u + bytes[at + p]];
+        if (++inner == plane) {
+            inner = 0;
+            channel = channel + 1 == channels ? 0 : channel + 1;
+        }
+    }
+}
+
 // BatchNormalization-9, inference form, each operation rounded. w: 0/1 destination, 2/3 x, 4/5 scale,
 // 6/7 bias, 8/9 mean, 10/11 variance, 12 epsilon bits, 13 channels, 14 plane, 15 total.
 kernel void g_batchnorm(GRAPH_ARGS) {
@@ -1697,8 +1722,8 @@ kernel void g_avgpool(GRAPH_ARGS) {
     DST(0, 1)[id] = sum / float(g.w[8] * g.w[9]);
 }
 
-// Cast between f32 and the bool byte. w: 0/1 destination, 2/3 source, 4 count, 5 mode (0 f32 to
-// bool: nonzero is 1, a NaN is 1; 1 bool to f32; 2 bool to bool, a byte copy).
+// Cast between f32 and the byte. w: 0/1 destination, 2/3 source, 4 count, 5 mode (0 f32 to
+// bool: nonzero is 1, a NaN is 1; 1 a byte to f32, the byte's value; 2 bool to bool, a byte copy).
 kernel void g_cast(GRAPH_ARGS) {
     if (id >= g.w[4]) {
         return;
@@ -1708,7 +1733,8 @@ kernel void g_cast(GRAPH_ARGS) {
         ((device uchar *)DST(0, 1))[id] = (x != 0.0f) ? 1 : 0;
     } else if (g.w[5] == 1) {
         const device uchar *bytes = (const device uchar *)SRC(2, 3);
-        DST(0, 1)[id] = bytes[id] != 0 ? 1.0f : 0.0f;
+        // the byte's value: 0.0 or 1.0 for a bool, 0.0 to 255.0 for an image's byte
+        DST(0, 1)[id] = float(bytes[id]);
     } else {
         ((device uchar *)DST(0, 1))[id] = ((const device uchar *)SRC(2, 3))[id];
     }

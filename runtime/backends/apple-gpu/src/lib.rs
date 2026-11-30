@@ -188,6 +188,14 @@ mod graph_gap_tests;
 mod graph_chain_tests;
 
 #[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod graph_byte_tests;
+
+#[cfg(all(
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"

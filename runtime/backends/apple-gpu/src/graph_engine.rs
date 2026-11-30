@@ -31,6 +31,9 @@ use tenta_schedule::graph::{
 pub(crate) const SOURCE: &str = include_str!("graph.metal");
 pub(crate) const WORDS: usize = 64;
 pub(crate) const GROUP_THREADS: usize = 256;
+/// The consecutive elements a thread of `g_byte_table` runs (the kernel's `BYTE_RUN`, held to this
+/// one by `graph_byte_tests`).
+pub(crate) const BYTE_RUN: usize = 8;
 /// The (output channels, columns) register tiles `g_conv_tiled` is instantiated for.
 pub(crate) const CONV_TILES: [(u32, u32); 12] = [
     (8, 4),
@@ -249,6 +252,7 @@ pub(crate) struct GraphEngine {
     matmul_tile: MetalPipeline,
     avgpool: MetalPipeline,
     cast: MetalPipeline,
+    byte_table: MetalPipeline,
     where_: MetalPipeline,
     embedding: MetalPipeline,
     layernorm: MetalPipeline,
@@ -528,6 +532,7 @@ impl GraphEngine {
             matmul_tile: device.pipeline(&library, "g_matmul_tile")?,
             avgpool: device.pipeline(&library, "g_avgpool")?,
             cast: device.pipeline(&library, "g_cast")?,
+            byte_table: device.pipeline(&library, "g_byte_table")?,
             where_: device.pipeline(&library, "g_where")?,
             embedding: device.pipeline(&library, "g_embedding")?,
             layernorm: device.pipeline(&library, "g_layernorm")?,
@@ -539,6 +544,46 @@ impl GraphEngine {
     #[cfg(test)]
     pub(crate) fn chain_pipeline(&self) -> &MetalPipeline {
         &self.chain
+    }
+
+    /// The Cast kernel, which the byte tests drive with words of their own.
+    #[cfg(test)]
+    pub(crate) fn cast_pipeline(&self) -> &MetalPipeline {
+        &self.cast
+    }
+
+    /// **The one dispatch of a byte input** (ADR-0045 amendment of 2026-11-30, decision 7): `total`
+    /// bytes `[N, C, H, W]` at `bytes` through the table of `channels * 256` f32 at `table` (each a
+    /// space and a byte offset), written as f32 at `destination`; `plane` is `H * W`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "named by the plan's fold of a byte port, which lands with the shared planner's"
+        )
+    )]
+    pub(crate) fn byte_table_step(
+        &self,
+        destination: [u32; 2],
+        bytes: [u32; 2],
+        table: [u32; 2],
+        [channels, plane, total]: [u32; 3],
+    ) -> Step<'_> {
+        let mut words = [0_u32; WORDS];
+        words[..6].copy_from_slice(&[
+            destination[0],
+            destination[1],
+            bytes[0],
+            bytes[1],
+            table[0],
+            table[1],
+        ]);
+        words[6..9].copy_from_slice(&[channels, plane, total]);
+        Step {
+            pipeline: &self.byte_table,
+            words,
+            threads: (total as usize).div_ceil(BYTE_RUN),
+        }
     }
 
     /// The kernel that runs `pipeline`'s convolution with the chain of words 31..63 in its epilogue,
@@ -1282,6 +1327,7 @@ impl GraphEngine {
             &self.embedding,
             &self.layernorm,
             &self.layernorm_row,
+            &self.byte_table,
         ]);
         all
     }
