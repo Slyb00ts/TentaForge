@@ -131,6 +131,17 @@ fn base_artifact() -> (
         || PathBuf::from(tenta_test_models::path("whisper/ggml-base.bin")),
         PathBuf::from,
     );
+    artifact_at(path)
+}
+
+/// The resident artifact of the GGML file at `path`, its bytes and the path.
+fn artifact_at(
+    path: PathBuf,
+) -> (
+    tenta_serving::whisper_artifact::WhisperArtifact,
+    Vec<u8>,
+    PathBuf,
+) {
     let mut construction = WhisperGgmlConstruction::<std::fs::File>::holding(
         WhisperGgmlInput::Path { path: path.clone() },
         WhisperGgmlLimits::default(),
@@ -640,4 +651,263 @@ fn the_card_makes_the_greedy_picks_of_a_whisper_step() {
             "row {r}"
         );
     }
+}
+
+/// A served Whisper model of two seats over the GGML file `relative` of the test models, with its log-mel bins and its
+/// vocabulary's width.
+fn served_at(
+    card: &std::sync::Arc<crate::driver::Card>,
+    relative: &str,
+) -> (ServedModel<NvidiaResidentEngine>, u32, usize) {
+    let (artifact, bytes, _path) = artifact_at(PathBuf::from(tenta_test_models::path(relative)));
+    let spans = &artifact.manifest.spans;
+    let mut weights = vec![0u8; spans[0].length as usize];
+    let mut constants = vec![0u8; spans[1].length as usize];
+    for source in &artifact.metadata.sources {
+        let from = source.source_byte_offset as usize;
+        let payload = &bytes[from..from + source.source_byte_length as usize];
+        let to = source.destination_offset as usize;
+        let span = if source.destination_span == 0 {
+            &mut weights
+        } else {
+            &mut constants
+        };
+        span[to..to + payload.len()].copy_from_slice(payload);
+    }
+    let speech = artifact.metadata.speech.as_ref().expect("speech block");
+    let width = |value: u32| value as usize;
+    let shape = NvidiaWhisperShape {
+        vocabulary: width(speech.vocabulary),
+        audio_context: width(speech.audio_context),
+        audio_state: width(speech.audio_state),
+        audio_heads: width(speech.audio_heads),
+        audio_layers: width(speech.audio_layers),
+        text_context: width(speech.text_context),
+        text_state: width(speech.text_state),
+        text_heads: width(speech.text_heads),
+        text_layers: width(speech.text_layers),
+        mel_bins: width(speech.mel_bins),
+    };
+    let (bins, vocabulary) = (speech.mel_bins, shape.vocabulary);
+    let repr = shape_repr(&artifact.metadata.shape);
+    let engine_shape = placement::engine_shape(&repr).expect("a placement shape");
+    let limits = placement::engine_limits_rows(
+        2,
+        shape.text_context as u64,
+        64,
+        placement::PACKED_PROMPT_ROWS,
+        None,
+    )
+    .expect("limits");
+    let engine = NvidiaWhisperEngine::from_tensors(
+        card,
+        shape,
+        &mut Source {
+            metadata: &artifact.metadata,
+            weights: &weights,
+            constants: &constants,
+        },
+        limits.seats,
+        limits.max_rows,
+    )
+    .expect("the engine");
+    let served = ServedModel::new(
+        NvidiaResidentEngine::Whisper(Box::new(engine)),
+        &engine_shape,
+        &limits,
+    )
+    .expect("a served model");
+    (served, bins, vocabulary)
+}
+
+/// The first window of the 16 kHz recording at `path` from `skip` samples on, as `bins` log-mel bins: the host's front
+/// end, the samples with 30 s of zeros appended.
+fn first_window(path: &std::path::Path, skip: usize, bins: u32) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut samples =
+        tenta_audio::to_16k_mono(&bytes, &tenta_audio::Limits::default()).expect("a WAVE file");
+    samples.drain(..skip);
+    samples.resize(samples.len() + 30 * 16_000, 0.0);
+    let bank = tenta_audio::mel::MelBank::new(bins as usize).expect("a mel bank");
+    tenta_audio::mel::Spectrogram::compute(&bank, &samples).window(0)
+}
+
+/// What a seat answered over a greedy decode: after the prompt and after every token fed, the pick and the row's bits.
+type Decoded = Vec<(u32, Vec<u32>)>;
+
+fn picked(row: &[f32]) -> (u32, Vec<u32>) {
+    (
+        argmax(row),
+        row.iter().map(|value| value.to_bits()).collect(),
+    )
+}
+
+/// **The one-seat road and the loop answer the same rows** for the model at `relative`: two seats hold two windows
+/// (the JFK clip, and the clip from its third second on), and each is decoded greedily for up to 40 tokens three ways from the same prompt chunk.
+/// The one-seat road (`run --audio`, `SeatBackend`) feeds every token as a prompt chunk of one (the `execute` word,
+/// `ServedModel::prefill`); the loop (`ExecutorSpeechModel::stream`) feeds it as a step of the `step_rows` word
+/// (`ServedModel::decode_rows`, called here through `decode_batched`), a step of one when one piece is seated and beside
+/// the other seat's step when two are. Every row of every step has the same bits on the three roads, so the token ids
+/// are the same.
+fn the_roads_answer_the_same_rows(relative: &str) {
+    use tenta_device::plugin::repr::BatchedStepRepr;
+    const STEPS: usize = 40;
+    let driver = Driver::load().expect("the driver");
+    let card = driver.open(0).expect("a card");
+    let (mut served, bins, vocabulary) = served_at(&card, relative);
+    let layout = tenta_whisper::TokenLayout::from_vocab_size(vocabulary).expect("a vocabulary");
+    let prompt = layout
+        .start_sequence(Some("en"), tenta_whisper::Task::Transcribe, false)
+        .expect("a start sequence");
+    // seat 0 holds the JFK clip, seat 1 the same clip from its third second on
+    let recording = PathBuf::from(tenta_test_models::path(
+        "whisper-reference-20261008/samples/jfk.wav",
+    ));
+    for (slot, skip) in [0, 2 * 16_000].into_iter().enumerate() {
+        let mel = first_window(&recording, skip, bins);
+        assert_eq!(
+            served
+                .encode_features(slot as u32, bins, 3000, &mel)
+                .expect("encoded"),
+            1500
+        );
+    }
+    let row = served.row_bytes();
+    let at = |index: usize| (prompt.len() + index) as u64;
+    let step = |slot: u32, token: u32, position: u64| BatchedStepRepr {
+        struct_size: std::mem::size_of::<BatchedStepRepr>(),
+        slot,
+        token,
+        position,
+    };
+
+    // the one-seat road: every token a prompt chunk of one
+    let mut one_seat: Vec<Decoded> = Vec::new();
+    for slot in 0..2u32 {
+        let mut decoded = vec![picked(
+            &served.prefill(slot, 0, &prompt, row).expect("the prompt"),
+        )];
+        while decoded.len() <= STEPS && decoded[decoded.len() - 1].0 != layout.eot {
+            let token = decoded[decoded.len() - 1].0;
+            let answered = served
+                .prefill(slot, at(decoded.len() - 1), &[token], row)
+                .expect("a chunk of one");
+            decoded.push(picked(&answered));
+        }
+        one_seat.push(decoded);
+    }
+    assert!(
+        one_seat[0].len() > 8 && one_seat[1].len() > 8,
+        "both windows decode to speech"
+    );
+    assert_ne!(
+        one_seat[0].iter().map(|d| d.0).collect::<Vec<_>>(),
+        one_seat[1].iter().map(|d| d.0).collect::<Vec<_>>(),
+        "the two seats hold different windows"
+    );
+
+    // the loop with one piece seated: every token a batched step of one
+    let mut alone: Vec<Decoded> = Vec::new();
+    for slot in 0..2u32 {
+        served.truncate_seat(slot, 0).expect("emptied");
+        let mut decoded = vec![picked(
+            &served.prefill(slot, 0, &prompt, row).expect("the prompt"),
+        )];
+        while decoded.len() <= STEPS && decoded[decoded.len() - 1].0 != layout.eot {
+            let token = decoded[decoded.len() - 1].0;
+            let answered = served
+                .decode_batched(
+                    &[step(slot, token, at(decoded.len() - 1))],
+                    &mut [0u8; 1],
+                    row,
+                )
+                .expect("a step of one");
+            decoded.push(picked(&answered));
+        }
+        alone.push(decoded);
+    }
+
+    // the loop with both seated: the two seats' tokens in one batched step while both decode
+    let mut together: Vec<Decoded> = Vec::new();
+    for slot in 0..2u32 {
+        served.truncate_seat(slot, 0).expect("emptied");
+        together.push(vec![picked(
+            &served.prefill(slot, 0, &prompt, row).expect("the prompt"),
+        )]);
+    }
+    loop {
+        let live: Vec<u32> = (0..2u32)
+            .filter(|slot| {
+                let decoded = &together[*slot as usize];
+                decoded.len() <= STEPS && decoded[decoded.len() - 1].0 != layout.eot
+            })
+            .collect();
+        if live.is_empty() {
+            break;
+        }
+        let steps: Vec<BatchedStepRepr> = live
+            .iter()
+            .map(|slot| {
+                let decoded = &together[*slot as usize];
+                step(*slot, decoded[decoded.len() - 1].0, at(decoded.len() - 1))
+            })
+            .collect();
+        let answered = served
+            .decode_batched(&steps, &mut vec![0u8; steps.len()], row * steps.len())
+            .expect("a batched step");
+        for (slot, logits) in live.iter().zip(answered.chunks_exact(vocabulary)) {
+            together[*slot as usize].push(picked(logits));
+        }
+    }
+
+    for slot in 0..2 {
+        let ids = |decoded: &Decoded| decoded.iter().map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&alone[slot]),
+            ids(&one_seat[slot]),
+            "seat {slot}: token ids, a step of one"
+        );
+        assert_eq!(
+            ids(&together[slot]),
+            ids(&one_seat[slot]),
+            "seat {slot}: token ids, a step of two"
+        );
+        for (index, ((a, b), c)) in one_seat[slot]
+            .iter()
+            .zip(&alone[slot])
+            .zip(&together[slot])
+            .enumerate()
+        {
+            assert!(
+                a.1 == b.1,
+                "seat {slot}, row {index}: a batched step of one is not the chunk of one's bits"
+            );
+            assert!(
+                a.1 == c.1,
+                "seat {slot}, row {index}: a batched step of two is not the chunk of one's bits"
+            );
+        }
+        eprintln!(
+            "{relative} seat {slot}: {} rows, the same bits on the three roads; ids {:?}",
+            one_seat[slot].len(),
+            &ids(&one_seat[slot])[..8]
+        );
+    }
+}
+
+/// **Large-v3-turbo: the one-seat road and the loop answer the same rows** ([`the_roads_answer_the_same_rows`]).
+///
+/// **Mutation.** Answer a batched step's rows in another order than its steps (`ServedModel::decode_batched`): a seat's
+/// rows in a step of two are the other seat's.
+#[test]
+#[ignore = "reads Whisper large-v3-turbo and jfk.wav (hardware)"]
+fn the_one_seat_road_and_the_loop_answer_the_same_rows_on_large_v3_turbo() {
+    the_roads_answer_the_same_rows("whisper/ggml-large-v3-turbo.bin");
+}
+
+/// **Small: the one-seat road and the loop answer the same rows** ([`the_roads_answer_the_same_rows`]).
+#[test]
+#[ignore = "reads Whisper small and jfk.wav (hardware)"]
+fn the_one_seat_road_and_the_loop_answer_the_same_rows_on_small() {
+    the_roads_answer_the_same_rows("whisper/ggml-small.bin");
 }
