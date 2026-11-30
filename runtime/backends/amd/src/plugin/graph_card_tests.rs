@@ -2767,6 +2767,39 @@ fn a_sigmoid_in_a_convs_tail_answers_its_dispatchs_bytes() {
     );
 }
 
+/// **A Pad read as its Conv's padding answers the Pad's bytes** (the ADR-0045 amendment of 2026-11-30, a Pad
+/// is its Conv's padding): the written graph of [`super::graph_tests::pad_graph`] (a Pad by `+0.0` before every
+/// Conv program: the four walks, the direct program, the patch matrix, the two depthwise programs, one of them
+/// a Conv with padding of its own; two infinite weights, whose products with a padding position are NaNs; a
+/// Pad by 0.5, which stays) and HSEmotion (the five strided Convs of its EfficientNet, padded below and on the
+/// right), each loaded with every Pad a copy dispatch ([`graph::UnfoldedPads`]) and with the Pads the planner
+/// folds ([`plans_answer_the_same_bytes`], planted specials on the written graph). A Conv program reads a
+/// padding position as `+0.0` and takes its product like any other tap, so every byte is equal.
+///
+/// **Mutations.** In the planner, the amounts read `[left, top, right, bottom]`: the Conv padded one above and
+/// one on the right answers other bytes. In the planner, a Pad by any constant folds: the Conv behind the Pad
+/// by 0.5 answers other bytes. In AMD's folded Conv, the rows above given the amount below and the other way
+/// round: every Conv padded below alone answers other bytes.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
+    plans_answer_the_same_bytes(
+        "folded-pads",
+        (
+            super::graph_tests::pad_graph(),
+            &[&[1, 6, 200, 200], &[1, 6, 50, 50], &[1, 6, 50, 50]],
+            9,
+        ),
+        &[(
+            tenta_test_models::path("onnx/hsemotion/enet_b0_8_best_afew.onnx"),
+            &[("batch_size", 1)],
+            [1, 3, 224, 224],
+            5,
+        )],
+        &|lock| Box::new(graph::UnfoldedPads::for_a_test(lock)),
+    );
+}
+
 /// **The direct program's tail answers the walks' bytes** (TF-P02-104): the written graphs of
 /// [`super::graph_tests::tail_graph`] and [`super::graph_tests::tail_lowering_graph`], each loaded with
 /// the walks held off (`graph::DirectWalks`: a 3x3 Conv that took a tail runs the direct program with

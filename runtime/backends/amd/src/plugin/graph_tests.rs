@@ -1413,6 +1413,196 @@ pub(super) fn sigmoid_tail_graph() -> Vec<u8> {
     )
 }
 
+/// **A written graph whose every Conv program reads a Pad before it** (TF-P02-104, the strided Convs of a
+/// network exported with padding on one side), three branches summed into `y` `[1, 6, 25, 25]`. Each Pad is by
+/// `+0.0` on the plane alone and its Conv has no padding of its own, but where said:
+/// - `xa` `[1, 6, 200, 200]`: one on every side into a 3x3 Conv (the wide walk); one below and on the right
+///   into a 3x3 Conv of stride two (the wide strided walk); a MaxPool down to `25²`;
+/// - `xb` `[1, 6, 50, 50]`: one on every side into a 3x3 Conv (the narrow walk); two on every side into a 3x3
+///   Conv of dilation two (54 patch rows: the direct program); one on every side **by 0.5** into a 3x3 Conv
+///   (no Conv's padding: the Pad stays); one below and on the right into a 3x3 Conv of stride two (the narrow
+///   strided walk), one of whose weights is an infinity, so a padding tap's product is a NaN;
+/// - `xc` `[1, 6, 50, 50]`: a pointwise Conv `6 → 11`; one below and on the right into a 3x3 depthwise Conv of
+///   stride two; two on every side into a 5x5 depthwise Conv; two on every side into a 3x3 Conv `11 → 6` of
+///   dilation two (99 patch rows: the patch matrix and the product; an infinite weight); one above and one on
+///   the right into a 3x3 depthwise Conv that pads one on the left and one below itself (an infinite weight
+///   there too).
+///
+/// Ten Pads, nine of them a Conv's padding. The infinite weights reach three of `y`'s six channels.
+pub(super) fn pad_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{
+        floats, int_attribute, int64s, ints_attribute, model, node, value_info,
+    };
+    let values = |count: usize, salt: usize, scale: f32| -> Vec<f32> {
+        (0..count)
+            .map(|k| (((k * 13 + salt) % 29) as f32 / 14.0 - 1.0) * scale)
+            .collect()
+    };
+    let with_infinity = |mut values: Vec<f32>, at: usize| {
+        values[at] = f32::INFINITY;
+        values
+    };
+    let conv = |kernel: i64, own: [i64; 4], stride: i64, dilation: i64, group: i64| {
+        vec![
+            ints_attribute("kernel_shape", &[kernel, kernel]),
+            ints_attribute("pads", &own),
+            ints_attribute("strides", &[stride, stride]),
+            ints_attribute("dilations", &[dilation, dilation]),
+            int_attribute("group", group),
+        ]
+    };
+    let pool = vec![
+        ints_attribute("kernel_shape", &[4, 4]),
+        ints_attribute("strides", &[4, 4]),
+    ];
+    let nodes = vec![
+        // xa: the wide walks
+        node("Pad", &["xa", "every"], &["xap"], &[]),
+        node("Conv", &["xap", "w0"], &["c0"], &conv(3, [0; 4], 1, 1, 1)),
+        node("Pad", &["c0", "after"], &["c0p"], &[]),
+        node(
+            "Conv",
+            &["c0p", "w1", "b1"],
+            &["c1"],
+            &conv(3, [0; 4], 2, 1, 1),
+        ),
+        node("MaxPool", &["c1"], &["a"], &pool),
+        // xb: the narrow walks and the direct program
+        node("Pad", &["xb", "every"], &["xbp"], &[]),
+        node("Conv", &["xbp", "w2"], &["c2"], &conv(3, [0; 4], 1, 1, 1)),
+        node("Pad", &["c2", "two"], &["c2p"], &[]),
+        node("Conv", &["c2p", "w3"], &["c3"], &conv(3, [0; 4], 1, 2, 1)),
+        node("Pad", &["c3", "every", "half"], &["c3p"], &[]),
+        node("Conv", &["c3p", "w4"], &["c4"], &conv(3, [0; 4], 1, 1, 1)),
+        node("Pad", &["c4", "after"], &["c4p"], &[]),
+        node("Conv", &["c4p", "w5"], &["b"], &conv(3, [0; 4], 2, 1, 1)),
+        // xc: the depthwise programs and the lowering
+        node("Conv", &["xc", "wp"], &["p"], &conv(1, [0; 4], 1, 1, 1)),
+        node("Pad", &["p", "after"], &["pp"], &[]),
+        node(
+            "Conv",
+            &["pp", "wd3", "bd3"],
+            &["d3"],
+            &conv(3, [0; 4], 2, 1, 11),
+        ),
+        node("Pad", &["d3", "two"], &["d3p"], &[]),
+        node("Conv", &["d3p", "wd5"], &["d5"], &conv(5, [0; 4], 1, 1, 11)),
+        node("Pad", &["d5", "two"], &["d5p"], &[]),
+        node(
+            "Conv",
+            &["d5p", "wq", "bq"],
+            &["q"],
+            &conv(3, [0; 4], 1, 2, 1),
+        ),
+        node("Pad", &["q", "corner"], &["qp"], &[]),
+        node(
+            "Conv",
+            &["qp", "wd6"],
+            &["c"],
+            &conv(3, [0, 1, 1, 0], 1, 1, 6),
+        ),
+        node("Add", &["a", "b"], &["ab"], &[]),
+        node("Add", &["ab", "c"], &["y"], &[]),
+    ];
+    let initializers = vec![
+        // a Pad's amounts: the front of every axis, then its back
+        int64s("every", &[8], &[0, 0, 1, 1, 0, 0, 1, 1]),
+        int64s("after", &[8], &[0, 0, 0, 0, 0, 0, 1, 1]),
+        int64s("two", &[8], &[0, 0, 2, 2, 0, 0, 2, 2]),
+        int64s("corner", &[8], &[0, 0, 1, 0, 0, 0, 0, 1]),
+        floats("half", &[], &[0.5]),
+        floats("w0", &[6, 6, 3, 3], &values(324, 1, 1.0 / 16.0)),
+        floats("w1", &[6, 6, 3, 3], &values(324, 3, 1.0 / 8.0)),
+        floats("b1", &[6], &values(6, 4, 2.0)),
+        floats("w2", &[6, 6, 3, 3], &values(324, 5, 1.0 / 16.0)),
+        floats("w3", &[6, 6, 3, 3], &values(324, 6, 1.0 / 8.0)),
+        floats("w4", &[6, 6, 3, 3], &values(324, 7, 1.0 / 8.0)),
+        // output channel 5 reads an infinite weight at its first tap: `inf · +0.0` in the padding
+        floats(
+            "w5",
+            &[6, 6, 3, 3],
+            &with_infinity(values(324, 8, 1.0 / 8.0), 5 * 54 + 8),
+        ),
+        floats("wp", &[11, 6, 1, 1], &values(66, 9, 1.0 / 2.0)),
+        floats("wd3", &[11, 1, 3, 3], &values(99, 11, 1.0 / 4.0)),
+        floats("bd3", &[11], &values(11, 12, 3.0)),
+        floats("wd5", &[11, 1, 5, 5], &values(275, 14, 1.0 / 8.0)),
+        // output channel 0 of the lowered Conv and channel 1 of the last depthwise Conv, each at its
+        // first tap, which lies in the padding along the top and the left
+        floats(
+            "wq",
+            &[6, 11, 3, 3],
+            &with_infinity(values(594, 15, 1.0 / 16.0), 0),
+        ),
+        floats(
+            "wd6",
+            &[6, 1, 3, 3],
+            &with_infinity(values(54, 13, 1.0 / 4.0), 9),
+        ),
+        floats("bq", &[6], &values(6, 16, 1.0)),
+    ];
+    model(
+        &nodes,
+        &initializers,
+        &[
+            value_info("xa", &[1, 6, 200, 200]),
+            value_info("xb", &[1, 6, 50, 50]),
+            value_info("xc", &[1, 6, 50, 50]),
+        ],
+        &value_info("y", &[1, 6, 25, 25]),
+    )
+}
+
+/// **A Pad before a Conv is the Conv's padding on AMD** (the ADR-0045 amendment of 2026-11-30, a Pad is its
+/// Conv's padding): of [`pad_graph`]'s ten Pads nine go, on every Conv program, and the one by 0.5 stays; the
+/// plan is no larger than the plan with every Pad a dispatch ([`graph::UnfoldedPads`]), and each Conv that
+/// took one runs with the Pad's amounts added to its own.
+///
+/// **Mutations.** AMD takes a Pad only on the depthwise programs (the rule before this one): three go, not
+/// nine. The folded Conv keeps its own padding (`folded.pads = fold.pads` left out): its output is not the
+/// node's and this test fails.
+#[test]
+fn a_pad_before_a_conv_is_the_convs_padding() {
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&pad_graph(), &[]);
+    let folded = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let unfolded = {
+        let _pads = graph::UnfoldedPads::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    let pads = |plan: &graph::CardPlan| {
+        plan.operations()
+            .iter()
+            .filter(|operation| **operation == "Pad")
+            .count()
+    };
+    println!(
+        "pad-graph folded={} {:?} unfolded={} arena {} {}",
+        folded.dispatches(),
+        histogram(&folded),
+        unfolded.dispatches(),
+        folded.arena(),
+        unfolded.arena()
+    );
+    assert_eq!((pads(&unfolded), pads(&folded)), (10, 1));
+    assert_eq!(unfolded.dispatches(), folded.dispatches() + 9);
+    assert!(folded.arena() <= unfolded.arena());
+    // every program reads a padding: the two depthwise programs, the four walks, the direct program
+    // and the lowering's patch matrix
+    for (kernel, count) in [
+        (GraphKernel::ConvDepthwise3, 2),
+        (GraphKernel::ConvDepthwise, 1),
+        (GraphKernel::ConvDirectTile, 1),
+        (GraphKernel::ConvDirectTileStrided, 1),
+        (GraphKernel::ConvDirectTileNarrow, 2),
+        (GraphKernel::ConvDirectTileStridedNarrow, 1),
+        (GraphKernel::ConvDirect, 1),
+        (GraphKernel::ConvPatches, 1),
+    ] {
+        assert_eq!(count_of(&folded, kernel), count, "{kernel:?}");
+    }
+}
+
 /// **A written graph of the two Convs on the direct program that a tail is decided for**: `x`
 /// `[1, 8, 24, 24]` into a 3x3 Conv `8 → 8` (72 patch rows: a walk, and with the walks held off the
 /// lowering's) and into a 5x5 Conv `8 → 8` (200 patch rows, no walk: always lowered), each followed by

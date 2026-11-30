@@ -4374,7 +4374,270 @@ where
     };
     // the stated plan by first fit; where that is larger than the plan before, the plan that keeps
     // each value where the plan before had it (first fit may have split the run a later group's
-    // result needs)
+    // result needs); else the groups the plan has room for, the fewest bytes held first
+    let held = |index: usize| -> u64 {
+        groups.get(index).map_or(0, |members| {
+            reads_of(members)
+                .iter()
+                .filter_map(|value| program.bytes_with(root_of(*value), &program.symbol_bounds))
+                .fold(0_u64, u64::saturating_add)
+        })
+    };
+    let (chosen, arena) = rewrites_within(program, before, views, groups.len(), &stated, &held)?;
+    let groups = groups
+        .into_iter()
+        .zip(chosen)
+        .filter_map(|(members, kept)| kept.then_some(members))
+        .collect();
+    Ok(StepGrouping {
+        groups,
+        arena: arena.unwrap_or_else(|| before.clone()),
+    })
+}
+
+/// One dispatch of the list a backend runs, as [`fold_pads`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadStep {
+    /// The dispatch as the plan reads it; a Conv states its input first.
+    pub step: PlacedStep,
+    /// The node of the program the dispatch runs, where it runs one whole (`None`: a dispatch of a
+    /// backend's own rewrite, which is no Pad and no Conv to this rule).
+    pub node: Option<usize>,
+}
+
+/// One Pad read as the padding of the Conv behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadFold {
+    /// The Pad's dispatch in the list, which goes.
+    pub pad: usize,
+    /// The Conv's dispatch, which stays at its place.
+    pub conv: usize,
+    /// The value the Conv reads in place of the Pad's result: the Pad's input, `[N, C, H, W]`, or
+    /// `[N, C, W]` read as one row.
+    pub source: u32,
+    /// The Conv's padding with the Pad's amounts added, `[top, left, bottom, right]`.
+    pub pads: [u64; 4],
+    /// The Pad repeats the border (the Conv's own padding is zero then): a padding position is the
+    /// nearest element inside. Otherwise it is `+0.0`.
+    pub edge: bool,
+}
+
+/// What [`fold_pads`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadFolding {
+    /// The folds, by their Pad's dispatch.
+    pub folds: Vec<PadFold>,
+    /// The plan of the list without the folded Pads, each Conv reading its Pad's input.
+    pub arena: ArenaPlan,
+}
+
+/// **Which Pads are the padding of the Conv behind them** (the ADR-0045 amendment of 2026-11-30, a
+/// Pad is its Conv's padding). An exporter that cannot say a Conv's padding in the Conv (padding on
+/// one side alone, as a strided Conv of a framework that pads "same" has it; a border repeated)
+/// writes a Pad before it, and a list runs that Pad as a copy of the whole tensor. The rule is the
+/// planner's and one for every backend; a backend says only whether its Conv program reads such a
+/// padding (`takes`).
+///
+/// A Pad folds where:
+///
+/// - it pads the plane alone (the last two axes of `[N, C, H, W]`, or the last of `[N, C, W]`
+///   which the Conv reads as one row), by the constant `+0.0` or by its border;
+/// - its result is its own bytes in the plan, written by that one dispatch, no output port, and
+///   read (through every view) by one dispatch alone, a later Conv, as its input;
+/// - a Pad by its border meets a Conv with no padding of its own (zeros outside a repeated border
+///   are not a border);
+/// - no dispatch between the two writes the Pad's input (the Conv reads it at its own place);
+/// - the backend takes it.
+///
+/// **The values are the list's.** A Conv reads a padding position as `+0.0` and takes its product
+/// like any other tap; the Pad wrote `+0.0` there. A border Pad wrote the nearest element inside,
+/// which a program that clamps its reads reads. Every output's terms and their order are the ones
+/// the padded tensor gave. That a program does so (and does not skip a padding tap, whose product
+/// with an infinite weight is a NaN) is what `takes` answers for.
+///
+/// **The plan.** The list without the Pads is planned as stated ([`plan_stated_steps`]); a Conv
+/// that reads its Pad's input keeps that input to its own place. Folds are kept only where the plan
+/// stays within `before`, as [`group_steps`] keeps its groups; with no fold the plan is `before`.
+///
+/// # Errors
+/// [`GraphRefusal::PlanCap`] as [`plan_stated_steps`].
+pub fn fold_pads<F>(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    steps: &[PadStep],
+    takes: F,
+) -> Result<PadFolding, GraphRefusal>
+where
+    F: Fn(&PadFold) -> bool,
+{
+    let root_of = |value: u32| {
+        let mut owner = value;
+        let mut hops = 0;
+        while let Some(of) = views.get(&owner) {
+            owner = *of;
+            hops += 1;
+            if hops > views.len() {
+                break;
+            }
+        }
+        owner
+    };
+    let ports: std::collections::BTreeSet<u32> =
+        program.outputs.iter().map(|v| root_of(*v)).collect();
+    let mut readers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut writers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        let read: std::collections::BTreeSet<u32> =
+            step.step.reads.iter().map(|v| root_of(*v)).collect();
+        for value in read {
+            readers.entry(value).or_default().push(index);
+        }
+        if let Some(value) = step.step.write {
+            writers.entry(root_of(value)).or_default().push(index);
+        }
+    }
+    let node_of = |index: usize| {
+        steps
+            .get(index)
+            .and_then(|step| step.node)
+            .and_then(|node| program.nodes.get(node))
+    };
+    let fold_of = |index: usize| -> Option<PadFold> {
+        let pad = steps.get(index)?;
+        let node = node_of(index)?;
+        let GraphOp::Pad { pads, edge, value } = &node.op else {
+            return None;
+        };
+        // +0.0 alone is a Conv's padding
+        if !*edge && *value != 0 {
+            return None;
+        }
+        let padded = node.result;
+        let source = *node.operands.first()?;
+        if pad.step.write != Some(padded) || pad.step.reads.as_slice() != [source] {
+            return None;
+        }
+        // [top, left, bottom, right]; a tensor of one row has no rows to pad
+        let amounts = match pads.as_slice() {
+            [0, 0, top, left, 0, 0, bottom, right] => [*top, *left, *bottom, *right],
+            [0, 0, left, 0, 0, right] => [0, *left, 0, *right],
+            _ => return None,
+        };
+        let plane = program.dims.get(padded as usize)?.as_slice();
+        let own = root_of(padded) == padded
+            && matches!(
+                before.locations.get(padded as usize),
+                Some(ValueLocation::Arena(_))
+            )
+            && !ports.contains(&padded)
+            && writers
+                .get(&padded)
+                .is_some_and(|by| by.as_slice() == [index]);
+        let &[conv] = readers.get(&padded)?.as_slice() else {
+            return None;
+        };
+        if !own || conv <= index {
+            return None;
+        }
+        let reader = steps.get(conv)?;
+        let GraphOp::Conv {
+            pads: conv_pads, ..
+        } = &node_of(conv)?.op
+        else {
+            return None;
+        };
+        // its input, and no other operand of it
+        let (input, others) = reader.step.reads.split_first()?;
+        if root_of(*input) != padded || others.iter().any(|read| root_of(*read) == padded) {
+            return None;
+        }
+        // the Conv reads the padded plane itself, or the one row it is
+        let read_as = program.dims.get(*input as usize)?.as_slice();
+        let same_plane = match (plane, read_as) {
+            ([_, _, _, _], _) => read_as == plane,
+            ([n, c, w], [rn, rc, Dim::Static(1), rw]) => rn == n && rc == c && rw == w,
+            _ => false,
+        };
+        if !same_plane || (*edge && *conv_pads != [0; 4]) {
+            return None;
+        }
+        // the Conv reads the Pad's input at its own place: nothing in between writes it
+        if writers
+            .get(&root_of(source))
+            .is_some_and(|by| by.iter().any(|writer| *writer > index && *writer < conv))
+        {
+            return None;
+        }
+        let mut folded = [0_u64; 4];
+        for (slot, (had, more)) in folded.iter_mut().zip(conv_pads.iter().zip(amounts)) {
+            *slot = had.checked_add(more)?;
+        }
+        Some(PadFold {
+            pad: index,
+            conv,
+            source,
+            pads: folded,
+            edge: *edge,
+        })
+    };
+    // one fold a Conv: each Pad has one reader and each Conv one input
+    let folds: Vec<PadFold> = (0..steps.len())
+        .filter_map(fold_of)
+        .filter(|fold| takes(fold))
+        .collect();
+    let stated = |chosen: &[bool]| -> Vec<PlacedStep> {
+        let kept: Vec<&PadFold> = folds
+            .iter()
+            .zip(chosen)
+            .filter_map(|(fold, kept)| kept.then_some(fold))
+            .collect();
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !kept.iter().any(|fold| fold.pad == *index))
+            .map(|(index, step)| {
+                let mut step = step.step.clone();
+                if let Some(fold) = kept.iter().find(|fold| fold.conv == index)
+                    && let Some(input) = step.reads.first_mut()
+                {
+                    *input = fold.source;
+                }
+                step
+            })
+            .collect()
+    };
+    let held = |index: usize| -> u64 {
+        folds
+            .get(index)
+            .and_then(|fold| program.bytes_with(root_of(fold.source), &program.symbol_bounds))
+            .unwrap_or(0)
+    };
+    let (chosen, arena) = rewrites_within(program, before, views, folds.len(), &stated, &held)?;
+    let folds = folds
+        .into_iter()
+        .zip(chosen)
+        .filter_map(|(fold, kept)| kept.then_some(fold))
+        .collect();
+    Ok(PadFolding {
+        folds,
+        arena: arena.unwrap_or_else(|| before.clone()),
+    })
+}
+
+/// **The rewrites of a list its plan has room for**: `count` rewrites, `stated` the list with the
+/// chosen ones made. All of them where that list's plan is within `before` (by first fit; where
+/// that is larger, with each value first tried at the place `before` gave it); else one by one,
+/// from the one whose `held` bytes are fewest up, each kept only where the plan stays within
+/// `before`. The plan is `None` with no rewrite kept.
+fn rewrites_within(
+    program: &GraphProgram,
+    before: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+    count: usize,
+    stated: &dyn Fn(&[bool]) -> Vec<PlacedStep>,
+    held: &dyn Fn(usize) -> u64,
+) -> Result<(Vec<bool>, Option<ArenaPlan>), GraphRefusal> {
     let inside = owners_of_views(views);
     let within = |chosen: &[bool]| -> Result<Option<ArenaPlan>, GraphRefusal> {
         let Some(inside) = &inside else {
@@ -4391,27 +4654,12 @@ where
         }
         Ok(None)
     };
-    let mut chosen = vec![true; groups.len()];
-    let mut arena = if groups.is_empty() {
-        None
-    } else {
-        within(&chosen)?
-    };
+    let mut chosen = vec![true; count];
+    let mut arena = if count == 0 { None } else { within(&chosen)? };
     if arena.is_none() {
-        let held = |members: &[GroupMember]| -> u64 {
-            reads_of(members)
-                .iter()
-                .filter_map(|value| program.bytes_with(root_of(*value), &program.symbol_bounds))
-                .fold(0_u64, u64::saturating_add)
-        };
-        let mut order: Vec<usize> = (0..groups.len()).collect();
-        order.sort_by_key(|index| {
-            (
-                groups.get(*index).map_or(0, |members| held(members)),
-                *index,
-            )
-        });
-        chosen = vec![false; groups.len()];
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|index| (held(*index), *index));
+        chosen = vec![false; count];
         for index in order {
             if let Some(slot) = chosen.get_mut(index) {
                 *slot = true;
@@ -4426,15 +4674,7 @@ where
             }
         }
     }
-    let groups = groups
-        .into_iter()
-        .zip(chosen)
-        .filter_map(|(members, kept)| kept.then_some(members))
-        .collect();
-    Ok(StepGrouping {
-        groups,
-        arena: arena.unwrap_or_else(|| before.clone()),
-    })
+    Ok((chosen, arena))
 }
 
 /// The plan v1 rule over the values that own bytes (`inside`: each value that lives in another, its

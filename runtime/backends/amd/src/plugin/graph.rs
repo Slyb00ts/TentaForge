@@ -122,11 +122,11 @@ use tenta_execution_artifact::{
 use tenta_schedule::byte_input::{BYTE_VALUES, BytePort, byte_table, fold_byte_ports};
 use tenta_schedule::graph::{
     AMD_QUEUE_BACKEND_ID, ByteRange, CopyPlacement, Dim, Epilogue, FusedProgram, FusedStep,
-    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep,
-    PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation, admit,
-    backend_realizations, dispatch_access, dispatch_order, fuse, fuse_views, group_steps,
-    place_copies, program_geometry_bytes, program_host_staging_bytes, slice_run, step_dispatches,
-    step_geometry_bytes,
+    GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep, PadFold,
+    PadFolding, PadStep, PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation,
+    admit, backend_realizations, dispatch_access, dispatch_order, fold_pads, fuse, fuse_views,
+    group_steps, place_copies, program_geometry_bytes, program_host_staging_bytes, slice_run,
+    step_dispatches, step_geometry_bytes,
 };
 
 #[cfg(test)]
@@ -971,78 +971,77 @@ fn chain_kind(step: &CardStep) -> Option<ChainKind> {
     }
 }
 
-/// **A Pad of the last axis folded into the Conv that reads it** (TF-P02-082 performance slice): a Pad
-/// on the last axis of `[N, C, W]` alone, whose result (through its elided `[N, C, 1, W']` view) only
-/// the very next dispatch reads, a Conv of one kernel row, one input row and stride one, becomes that
-/// Conv with the Pad's amounts added to its left and right padding, reading the Pad's input. A constant
-/// Pad of `+0.0`: the oracle's Conv reads a padding position as `+0.0` and takes its product like any
-/// other. A Pad of mode `edge` (every one Supertonic-3 runs before a depthwise Conv): the depthwise
-/// program's edge flag reads a padding position as the nearest element inside, the value the Pad wrote
-/// there. Either way every output's terms and their order are the ones the padded input gave: the same
-/// bits. Taken only where the Conv still runs on the depthwise (an edge Pad: and the Conv has no zero
-/// padding of its own) or the tiled program, where the Pad's input is
-/// not overwritten by the Conv's result (their arena bytes apart), and where the Conv builds at the max
-/// bounds; the Conv then carries a barrier (its input's producer precedes it).
-fn pad_steps(program: &GraphProgram, fused: &FusedProgram, steps: Vec<CardStep>) -> Vec<CardStep> {
-    let written: std::collections::BTreeSet<u32> = steps
+#[cfg(test)]
+static UNFOLDED_PADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// **Every Pad its own dispatch while the guard lives** (the A/B of [`pad_steps`]'s bit-identity
+/// control), in this test process. Dropping the guard, on a panic too, folds them again. Taken under
+/// [`crate::plugin::executor::plugin_lock`], which the plan pins also hold.
+#[cfg(test)]
+pub(crate) struct UnfoldedPads(());
+
+#[cfg(test)]
+impl UnfoldedPads {
+    pub(crate) fn for_a_test(_lock: &std::sync::MutexGuard<'static, ()>) -> Self {
+        UNFOLDED_PADS.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnfoldedPads {
+    fn drop(&mut self) {
+        UNFOLDED_PADS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether a Pad is read as its Conv's padding (a test may keep every Pad its own dispatch).
+fn folded_pads() -> bool {
+    #[cfg(test)]
+    let answer = !UNFOLDED_PADS.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let answer = true;
+    answer
+}
+
+/// **A Pad read as the padding of the Conv behind it** (the ADR-0045 amendment of 2026-11-30, a Pad
+/// is its Conv's padding; TF-P02-082 for the Pads of one row, TF-P02-104 for the planes): the
+/// planner's [`fold_pads`] decides which Pads go, by the one rule every backend's list is read by (a
+/// Pad of the plane alone, by `+0.0` or by its border, whose result one later Conv alone reads), and
+/// plans the arena over the list without them, so a Conv that reads its Pad's input never writes
+/// those bytes. This function states the list and says what AMD's programs take:
+///
+/// - **a Pad of a plane by `+0.0`** (`[N, C, H, W]`; the strided Convs of a network exported with
+///   padding on one side, HSEmotion's five): every Conv program. Each reads a padding position as
+///   `+0.0` and takes its product like any other tap, on any side by any amount, so the Conv runs
+///   with the Pad's amounts added to its own;
+/// - **a Pad of one row by `+0.0`** (`[N, C, W]`, the Conv a kernel of one row at stride one): the
+///   depthwise and the tiled programs, which read the three dimensions as one row;
+/// - **a Pad of one row by its border** (every one Supertonic-3 runs before a depthwise Conv): the
+///   depthwise program, whose edge flag reads a padding position as the nearest element inside.
+///
+/// Either way every output's terms and their order are the ones the padded input gave: the same
+/// bits ([`UnfoldedPads`] holds a card test to it). The Conv then carries a barrier (its input's
+/// producer precedes it).
+fn pad_steps(
+    program: &GraphProgram,
+    fused: &mut FusedProgram,
+    steps: Vec<CardStep>,
+) -> Vec<CardStep> {
+    if !folded_pads() {
+        return steps;
+    }
+    let facts = CopyFacts::of(program, &steps);
+    let stated: Vec<PadStep> = steps
         .iter()
-        .map(|step| match step.target {
-            CardTarget::Value(value)
-            | CardTarget::Port { value, .. }
-            | CardTarget::Patches { value } => value,
+        .map(|step| PadStep {
+            step: placed_of(program, step),
+            node: step.node,
         })
         .collect();
-    let mut root: BTreeMap<u32, u32> = BTreeMap::new();
-    for node in &program.nodes {
-        let view = matches!(
-            node.op,
-            GraphOp::Reshape
-                | GraphOp::Squeeze { .. }
-                | GraphOp::Unsqueeze { .. }
-                | GraphOp::Identity
-        );
-        if view
-            && !written.contains(&node.result)
-            && let [source] = node.operands.as_slice()
-        {
-            let bytes = *root.get(source).unwrap_or(source);
-            root.insert(node.result, bytes);
-        }
-    }
-    let root_of = |value: u32| *root.get(&value).unwrap_or(&value);
-    let mut readers: BTreeMap<u32, usize> = BTreeMap::new();
-    for step in &steps {
-        for value in &step.reads {
-            *readers.entry(root_of(*value)).or_default() += 1;
-        }
-    }
-    let ports: std::collections::BTreeSet<u32> = program
-        .outputs
-        .iter()
-        .map(|value| root_of(*value))
-        .collect();
-    let span = |value: u32| -> Option<(u64, u64)> {
-        match fused.arena.locations.get(value as usize)? {
-            ValueLocation::Arena(offset) => {
-                Some((*offset, program.bytes_with(value, &program.symbol_bounds)?))
-            }
-            _ => None,
-        }
-    };
-    let fold = |pad: &CardStep, conv: &CardStep| -> Option<CardStep> {
-        let CardOp::Pad {
-            before,
-            edge,
-            value,
-        } = &pad.op
-        else {
-            return None;
-        };
-        // a constant Pad of +0.0 is the Conv's own padding; an edge Pad its clamped reads
-        if !*edge && *value != 0 {
-            return None;
-        }
-        let (CardTarget::Value(padded), [x]) = (pad.target, pad.reads.as_slice()) else {
+    let folded_conv = |fold: &PadFold| -> Option<CardStep> {
+        let (pad, conv) = (steps.get(fold.pad)?, steps.get(fold.conv)?);
+        let CardOp::Pad { .. } = &pad.op else {
             return None;
         };
         let CardOp::Conv {
@@ -1056,79 +1055,51 @@ fn pad_steps(program: &GraphProgram, fused: &FusedProgram, steps: Vec<CardStep>)
         else {
             return None;
         };
-        let (Some(x_dims), Some(p_dims)) = (
-            program.dims.get(*x as usize),
-            program.dims.get(padded as usize),
-        ) else {
-            return None;
+        let x_max = program.max_dims(fold.source)?;
+        let (x4, rows) = match x_max.as_slice() {
+            [n, c, h, w] => ([*n, *c, *h, *w], false),
+            [n, c, w] => ([*n, *c, 1, *w], true),
+            _ => return None,
         };
-        // the last axis of [N, C, W] alone, whatever the symbols bind
-        if x_dims.len() != 3
-            || p_dims.len() != 3
-            || x_dims[..2] != p_dims[..2]
-            || before[..2] != [0, 0]
-        {
-            return None;
-        }
-        let (x_max, p_max) = (program.max_dims(*x)?, program.max_dims(padded)?);
-        let after = p_max[2].checked_sub(x_max[2])?.checked_sub(before[2])?;
-        // (a Pad's amounts are constants: `after` at the max bounds is its `after` at every binding)
-        let reads_padded = conv
-            .reads
-            .first()
-            .is_some_and(|read| root_of(*read) == padded);
-        let conv_rows = shape.kernel[0] == 1
+        let mut folded = *shape;
+        folded.pads = fold.pads;
+        let w = program.max_dims(*conv.reads.get(1)?)?;
+        let kernel = conv_kernel(&folded, &x4, &w);
+        let one_row = shape.kernel[0] == 1
             && shape.pads[0] == 0
             && shape.pads[2] == 0
             && shape.strides == [1, 1];
-        if !reads_padded
-            || !conv_rows
-            || readers.get(&padded) != Some(&1)
-            || ports.contains(&padded)
-            || conv.reads[1..].iter().any(|read| root_of(*read) == padded)
-        {
-            return None;
-        }
-        // the Conv's result never lands on the bytes of the input it now reads
-        if let (CardTarget::Value(result), Some((at, bytes))) = (conv.target, span(*x))
-            && let Some((from, length)) = span(result)
-            && from < at + bytes
-            && at < from + length
-        {
-            return None;
-        }
-        let mut folded = *shape;
-        folded.pads[1] += before[2];
-        folded.pads[3] += after;
-        let x4 = [x_max[0], x_max[1], 1, x_max[2]];
-        let w = program.max_dims(*conv.reads.get(1)?)?;
-        let kernel = conv_kernel(&folded, &x4, &w);
-        // an edge Pad only where the Conv has no zero padding of its own, on the depthwise program
-        let fits = if *edge {
-            shape.pads == [0; 4] && kernel == GraphKernel::ConvDepthwise
-        } else {
-            matches!(
-                kernel,
-                GraphKernel::ConvDepthwise | GraphKernel::ConvPointwiseTile
-            )
+        let fits = match (rows, fold.edge) {
+            // a plane: zeros alone, on every program
+            (false, edge) => !edge,
+            // one row at stride one: the tiled or the depthwise program
+            (true, false) => {
+                one_row
+                    && matches!(
+                        kernel,
+                        GraphKernel::ConvDepthwise | GraphKernel::ConvPointwiseTile
+                    )
+            }
+            // its border: the depthwise program's clamped reads
+            (true, true) => one_row && kernel == GraphKernel::ConvDepthwise,
         };
         if !fits {
             return None;
         }
         let args = ConvArguments::new(kernel, 0, 0, 0, None, *relu, &x4, &w, folded).ok()?;
-        if *edge {
+        if fold.edge {
             args.with_edge(kernel).ok()?;
         }
         let mut reads = conv.reads.clone();
-        reads[0] = *x;
+        *reads.first_mut()? = fold.source;
         Some(CardStep {
             node: conv.node,
             kernel,
             op: CardOp::Conv {
                 shape: folded,
                 relu: *relu,
-                rows: true,
-                edge: *edge,
+                rows,
+                edge: fold.edge,
                 silu: None,
                 tail: tail.clone(),
             },
@@ -1138,19 +1109,30 @@ fn pad_steps(program: &GraphProgram, fused: &FusedProgram, steps: Vec<CardStep>)
             geometry: conv.geometry,
         })
     };
+    let Ok(PadFolding { folds, arena }) =
+        fold_pads(program, &fused.arena, &facts.root, &stated, |fold| {
+            folded_conv(fold).is_some()
+        })
+    else {
+        return steps;
+    };
+    if folds.is_empty() {
+        return steps;
+    }
     let mut out: Vec<CardStep> = Vec::with_capacity(steps.len());
-    let mut index = 0;
-    while index < steps.len() {
-        if let Some(conv) = steps.get(index + 1)
-            && let Some(folded) = fold(&steps[index], conv)
-        {
-            out.push(folded);
-            index += 2;
+    for (index, step) in steps.iter().enumerate() {
+        if folds.iter().any(|fold| fold.pad == index) {
             continue;
         }
-        out.push(steps[index].clone());
-        index += 1;
+        match folds.iter().find(|fold| fold.conv == index) {
+            Some(fold) => match folded_conv(fold) {
+                Some(conv) => out.push(conv),
+                None => return steps,
+            },
+            None => out.push(step.clone()),
+        }
     }
+    fused.arena = arena;
     out
 }
 
@@ -3306,7 +3288,7 @@ fn plan_folded(
         }
     }
     if fused_variant {
-        steps = pad_steps(program, &fused, steps);
+        steps = pad_steps(program, &mut fused, steps);
     }
     // the elementwise chains and the Convs' SiLU epilogues, by the planner's rule; the arena is the
     // grouped list's from here on
