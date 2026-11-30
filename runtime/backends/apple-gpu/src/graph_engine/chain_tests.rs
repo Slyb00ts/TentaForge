@@ -32,6 +32,17 @@ fn engine_modes(out: &[u64], a: &[u64], b: &[u64]) -> [Option<u32>; 2] {
     ]
 }
 
+/// **Mutation.** `CHAIN_RUN` 8 here and 4 in the kernel: half of a chain's elements are never written.
+#[test]
+fn the_chain_kernel_runs_the_elements_a_thread_the_host_counts() {
+    let define = format!("#define CHAIN_RUN {CHAIN_RUN}u\n");
+    assert!(
+        crate::graph_engine::SOURCE.contains(&define),
+        "graph.metal does not hold `{}`",
+        define.trim_end()
+    );
+}
+
 /// **Mutation.** `side_modes` reads `[1, 0]` as `SIDE_INNER`: the channel rows differ.
 #[test]
 fn the_load_reads_an_operand_as_the_engine_does() {

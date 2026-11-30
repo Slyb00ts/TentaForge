@@ -21,6 +21,8 @@ use std::sync::PoisonError;
 
 const EPILOGUE_BASE: usize = 31;
 const CHAIN_BASE: usize = 6;
+/// The elements a thread of `g_chain` runs (`graph_engine::chain::CHAIN_RUN`): the threads a dispatch needs.
+const CHAIN_RUN: usize = 4;
 const SAME: u32 = 0;
 const SCALAR: u32 = 1;
 const INNER: u32 = 2;
@@ -476,7 +478,9 @@ fn the_elementwise_chain_holds_values_back_and_gives_the_host_operations_bits_al
     let Some(engine) = engine_or_skip(&device) else {
         return;
     };
-    let (channels, plane) = (24_usize, 391_usize);
+    // neither the plane nor the whole is a multiple of the elements a thread runs: a thread crosses a
+    // channel, a batch element and the result's end
+    let (channels, plane) = (23_usize, 391_usize);
     let per = channels * plane;
     let mut xs: Vec<Vec<f32>> = (0..3).map(|b| fill(700 + b, per)).collect();
     xs[2][5] = f32::NAN;
@@ -513,7 +517,7 @@ fn the_elementwise_chain_holds_values_back_and_gives_the_host_operations_bits_al
             &device,
             engine.chain_pipeline(),
             words,
-            total,
+            total.div_ceil(CHAIN_RUN),
             &weights,
             &bytes_of(&inputs_f),
             total,
@@ -546,7 +550,7 @@ fn the_elementwise_chain_holds_values_back_and_gives_the_host_operations_bits_al
                     &device,
                     engine.chain_pipeline(),
                     words,
-                    per,
+                    per.div_ceil(CHAIN_RUN),
                     &weights,
                     &bytes_of(&alone_f),
                     per,

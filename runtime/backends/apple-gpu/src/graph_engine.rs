@@ -773,12 +773,14 @@ impl GraphEngine {
             return Err(invalid("more requests than the load made buffers for"));
         }
         // The buffers stay in `kept` until nothing of the preparation can refuse any more.
+        let before_inputs = std::time::Instant::now();
         for (request, held) in inputs.iter().zip(kept.inputs.iter_mut()) {
             let buffer = KeptRun::seat_buffer(held, total)?;
             for (bytes, at) in request.iter().zip(&input_offsets) {
                 buffer.as_bytes_mut()[*at..*at + bytes.len()].copy_from_slice(bytes);
             }
         }
+        let inputs_written = (before_inputs.elapsed(), input_lengths.iter().sum::<usize>());
         let mut output_offsets = Vec::with_capacity(program.outputs.len());
         let mut output_needs = Vec::with_capacity(program.outputs.len());
         let mut total = 0_usize;
@@ -1172,8 +1174,10 @@ impl GraphEngine {
             let seconds = batch.finish()?.gpu_seconds;
             if profile {
                 eprintln!(
-                    "tenta graph profile: this run's host side: prepare {:.3} ms (inputs, buffers, the dispatch list), encode {:.3} ms, wait {:.3} ms for {:.3} ms of device time",
+                    "tenta graph profile: this run's host side: prepare {:.3} ms (inputs, buffers, the dispatch list; {:.3} ms of it writing the inputs' {} bytes), encode {:.3} ms, wait {:.3} ms for {:.3} ms of device time",
                     (prepared - started).as_secs_f64() * 1e3,
+                    inputs_written.0.as_secs_f64() * 1e3,
+                    inputs_written.1,
                     (encoded - planned).as_secs_f64() * 1e3,
                     encoded.elapsed().as_secs_f64() * 1e3,
                     seconds * 1e3
@@ -1201,6 +1205,7 @@ impl GraphEngine {
             kept.inputs[request] = taken.next();
         }
         let outcome = outcome.and_then(|seconds| {
+            let before_outputs = std::time::Instant::now();
             for (ports, buffer) in outputs.iter_mut().zip(&produced) {
                 let buffer = buffer
                     .as_ref()
@@ -1210,6 +1215,13 @@ impl GraphEngine {
                 {
                     destination[..*need].copy_from_slice(&buffer.as_bytes()[*at..*at + *need]);
                 }
+            }
+            if profile {
+                eprintln!(
+                    "tenta graph profile: this run's answer: {:.3} ms reading the outputs' {} bytes back",
+                    before_outputs.elapsed().as_secs_f64() * 1e3,
+                    output_needs.iter().sum::<usize>()
+                );
             }
             Ok(seconds)
         });

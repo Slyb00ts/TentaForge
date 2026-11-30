@@ -159,7 +159,9 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
                 x[n] = chain_unary(code, x[n]);
             }
         } else {
-            // The operation's other operand for every value first, then the operation over them all.
+            // The operation's other operand for every value first, then the operation over them all. One
+            // scalar is read once a thread and a convolution's per-channel operand once a row of the
+            // thread's values (a column outside the result takes the row's value too: it is not stored).
             const uint mode = (op >> 9) & 7u;
             float y[ROWS * PX];
             if (mode == 4u) {
@@ -168,22 +170,34 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
                 }
             } else {
                 const uint p1 = g.w[at_word + 2], p2 = g.w[at_word + 3];
-                const bool per_channel = mode == 3u && p1 == span.plane && p2 == span.m;
                 device const float *side =
                     src_ptr(arena, outputs, weights, inputs, (op >> 12) & 3u, g.w[at_word + 1]);
-                for (uint r = 0; r < ROWS; ++r) {
-                    for (uint p = 0; p < PX; ++p) {
-                        uint i = span.at0 + r * span.at_step + p;
-                        if (mode == 1u) {
-                            i = 0;
-                        } else if (mode == 2u) {
-                            i = i % p1;
-                        } else if (per_channel) {
-                            i = span.ch0 + r * span.ch_step;
-                        } else if (mode == 3u) {
-                            i = (i / p1) % p2;
+                if (mode == 1u) {
+                    const float one = side[0];
+                    for (uint n = 0; n < ROWS * PX; ++n) {
+                        y[n] = one;
+                    }
+                } else if (mode == 3u && p1 == span.plane && p2 == span.m) {
+                    for (uint r = 0; r < ROWS; ++r) {
+                        const float of_row = side[span.ch0 + r * span.ch_step];
+                        for (uint p = 0; p < PX; ++p) {
+                            y[r * PX + p] = of_row;
                         }
-                        y[r * PX + p] = p < span.live ? side[i] : 0.0f;
+                    }
+                } else {
+                    for (uint r = 0; r < ROWS; ++r) {
+                        // element `at` of the result is (at / p1) % p2 of a mode 3 side: divided once a
+                        // row, then counted along it
+                        const uint at = span.at0 + r * span.at_step;
+                        uint inner = mode == 3u ? at % p1 : 0u, outer = mode == 3u ? (at / p1) % p2 : 0u;
+                        for (uint p = 0; p < PX; ++p) {
+                            const uint i = mode == 0u ? at + p : mode == 2u ? (at + p) % p1 : outer;
+                            y[r * PX + p] = p < span.live ? side[i] : 0.0f;
+                            if (mode == 3u && ++inner == p1) {
+                                inner = 0;
+                                outer = outer + 1 == p2 ? 0 : outer + 1;
+                            }
+                        }
                     }
                 }
             }
@@ -212,13 +226,6 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
             }
         }
     }
-}
-
-inline float chain_apply(constant G &g, uint base, float x, uint i, device uchar *arena, device uchar *outputs,
-                         device const uchar *weights, device const uchar *inputs) {
-    float value[1] = {x};
-    chain_values<1, 1>(g, base, value, ChainSpan{i, 0, 0, 0, 1, 0, 0}, arena, outputs, weights, inputs);
-    return value[0];
 }
 
 // Conv-11 on NCHW f32. w: 0/1 destination, 2/3 x, 4/5 w, 6/7 bias, 8 has_bias, 9 n, 10 c, 11 h, 12 w,
@@ -1309,14 +1316,25 @@ kernel void g_unary(GRAPH_ARGS) {
     DST(0, 1)[id] = r;
 }
 
-// A chain of elementwise operations, one element a thread. w: 0/1 destination, 2/3 stream source,
-// 4 count, the chain block (chain_apply) at 6.
+// A chain of elementwise operations, CHAIN_RUN consecutive elements a thread (`graph_engine::chain::CHAIN_RUN`). w: 0/1 destination, 2/3 stream source,
+// 4 count, the chain block (chain_values) at 6.
+#define CHAIN_RUN 4u
 kernel void g_chain(GRAPH_ARGS) {
-    if (id >= g.w[4]) {
+    const uint total = g.w[4], at = id * CHAIN_RUN;
+    if (at >= total) {
         return;
     }
-    const float x = SRC(2, 3)[id];
-    DST(0, 1)[id] = chain_apply(g, 6, x, id, arena, outputs, weights, inputs);
+    const uint live = min(CHAIN_RUN, total - at);
+    device const float *stream = SRC(2, 3);
+    float x[CHAIN_RUN];
+    for (uint p = 0; p < CHAIN_RUN; ++p) {
+        x[p] = p < live ? stream[at + p] : 0.0f;
+    }
+    chain_values<1, CHAIN_RUN>(g, 6, x, ChainSpan{at, 0, 0, 0, live, 0, 0}, arena, outputs, weights, inputs);
+    device float *out = DST(0, 1);
+    for (uint p = 0; p < live; ++p) {
+        out[at + p] = x[p];
+    }
 }
 
 // BatchNormalization-9, inference form, each operation rounded. w: 0/1 destination, 2/3 x, 4/5 scale,

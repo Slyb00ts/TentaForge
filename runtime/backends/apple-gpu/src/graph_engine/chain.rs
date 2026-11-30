@@ -57,6 +57,8 @@ const SAVE_AFTER: u32 = 1 << 15;
 /// Bit of a chain's head word: hold the stream's first value back.
 const SAVE_HEAD: u32 = 1 << 8;
 
+/// The consecutive elements a thread of `g_chain` runs (the kernel's `CHAIN_RUN`, held to this one by `the_chain_kernel_runs_the_elements_a_thread_the_host_counts`).
+pub(super) const CHAIN_RUN: usize = 4;
 /// Where a chain's block of words starts in `g_chain` and in a convolution's words; each holds four
 /// words an operation after the head word, as many operations as the load's predicate counts.
 pub(super) const CHAIN_BASE: usize = 6;
@@ -302,7 +304,7 @@ pub(super) fn group_step<'e>(
                 Step {
                     pipeline: &engine.chain,
                     words,
-                    threads: total as usize,
+                    threads: (total as usize).div_ceil(CHAIN_RUN),
                 },
                 CHAIN_BASE,
             )
