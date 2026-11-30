@@ -177,8 +177,12 @@ const EDGES: [Shape; 28] = [
 // Shapes the matrix-unit kernel `g_conv_mu` takes (`conv_on_the_matrix_units`): 3x3 of one group at
 // stride 1 with a padding column at both ends, at one, at none, with two padding rows, at the fewest
 // columns, at odd extents, in a batch and at output channel counts that are no multiple of 8; 1x1
-// whose extents do not tile by 16, odd ones among them.
-const MATRIX_UNIT: [Shape; 12] = [
+// whose extents do not tile by 16, odd ones among them. The first three have input channels that are
+// no multiple of 8 under a 3x3 kernel (20, a detector's 51, and 17 in a batch).
+const MATRIX_UNIT: [Shape; 15] = [
+    [0, 1, 20, 13, 13, 24, 20, 3, 3, 13, 13, 1, 1, 1, 1, 1, 1, 24],
+    [0, 1, 51, 9, 21, 51, 51, 3, 3, 9, 21, 1, 1, 1, 1, 1, 1, 51],
+    [0, 2, 17, 12, 18, 16, 17, 3, 3, 11, 17, 1, 1, 0, 0, 1, 1, 16],
     [0, 1, 16, 13, 13, 24, 16, 3, 3, 13, 13, 1, 1, 1, 1, 1, 1, 24],
     [0, 1, 8, 11, 10, 20, 8, 3, 3, 11, 10, 1, 1, 1, 1, 1, 1, 20],
     [0, 2, 24, 9, 21, 51, 24, 3, 3, 9, 21, 1, 1, 1, 1, 1, 1, 51],
@@ -206,10 +210,11 @@ const STRIDED_MATRIX_UNIT: [Shape; 6] = [
     [0, 1, 192, 26, 26, 192, 192, 3, 3, 13, 13, 2, 2, 1, 1, 1, 1, 192],
 ];
 
-// Shapes beside them the rules refuse, which keep the register tiles and the reference's bits: input
-// channels that are no multiple of 8, nine output columns, stride 2 with seven output columns and with
+// Shapes beside them the rules refuse, which keep the register tiles and the reference's bits: a 1x1
+// kernel over input channels that are no multiple of 8, a 3x3 over twelve, nine output columns, stride 2 with seven output columns and with
 // input channels that are no multiple of 8, a depthwise kernel, two groups.
-const KEPT_ON_TILES: [Shape; 6] = [
+const KEPT_ON_TILES: [Shape; 7] = [
+    [0, 1, 12, 13, 13, 24, 12, 1, 1, 13, 13, 1, 1, 0, 0, 1, 1, 24],
     [0, 1, 12, 13, 13, 24, 12, 3, 3, 13, 13, 1, 1, 1, 1, 1, 1, 24],
     [0, 1, 16, 13, 9, 24, 16, 3, 3, 13, 9, 1, 1, 1, 1, 1, 1, 24],
     [0, 1, 16, 14, 14, 32, 16, 3, 3, 7, 7, 2, 2, 1, 1, 1, 1, 32],

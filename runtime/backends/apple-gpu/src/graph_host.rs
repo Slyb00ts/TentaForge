@@ -403,6 +403,13 @@ pub(crate) fn answers(
 /// convolution takes.
 pub(crate) const MATRIX_CONV_CHANNELS: u32 = 16;
 
+/// The fewest input channels of a 3x3 convolution whose count is no multiple of eight that the
+/// matrix units take (its last channels are gathered, which a short sum does not pay back).
+/// Measured on the M5-class device in YOLOX-tiny's profile: 12 > 24 at 208x208 is 0.083 ms on the
+/// register tiles and 0.088 ms on the matrix units; yolov8n-pose's 51 > 51 at 80x80 is 0.241 ms
+/// against 0.067 ms. Nothing between the two was measured.
+pub(crate) const MATRIX_ODD_CHANNELS: u32 = 16;
+
 /// The fewest output columns the matrix-unit convolution takes under a 3x3 kernel.
 pub(crate) const MATRIX_CONV_COLUMNS: u32 = 10;
 
@@ -420,16 +427,18 @@ pub(crate) const fn row_on_the_matrix_units(pad_left: u32, wd: u32, wo: u32) -> 
     pad_left <= 1 && past <= 1 && wo + 2 >= pad_left + wd && wo >= MATRIX_CONV_COLUMNS
 }
 
-/// The bytes of a filter's `graph_engine::tap_weights`: its values and a word an output channel.
+/// The bytes of a filter's `graph_engine::tap_weights`: its values, a tap's channels in whole
+/// blocks of eight, and a word an output channel.
 pub(crate) const fn tap_weight_bytes(m: usize, c: usize, taps: usize) -> usize {
-    (m * c * taps + m) * 4
+    (m * c.next_multiple_of(8) * taps + m) * 4
 }
 
 /// A filter of the load's weights: its byte offset there, output channels, input channels, taps.
 pub(crate) type TapFilter = (u32, u32, u32, u32);
 
 /// **The filters a load copies with the taps outermost**: every 3x3 Conv of one group at unit
-/// dilations whose filter is a weight with input channels a multiple of 8 and at least
+/// dilations whose filter is a weight with input channels a multiple of 8 (or, at unit strides,
+/// any count of at least [`MATRIX_ODD_CHANNELS`]) and at least
 /// [`MATRIX_CONV_CHANNELS`] output channels, either at unit strides on a row
 /// [`row_on_the_matrix_units`] takes or at stride 2 both ways with at least
 /// [`MATRIX_STRIDED_COLUMNS`] output columns. That is `graph_engine::conv_on_the_matrix_units` and
@@ -478,7 +487,8 @@ pub(crate) fn tap_filters(
             || (kh, kw) != (3, 3)
             || !(strides.as_slice() == [1, 1] || strides.as_slice() == [2, 2])
             || dilations.iter().any(|step| *step != 1)
-            || cg % 8 != 0
+            || (cg % 8 != 0
+                && (strides.as_slice() == [2, 2] || cg < u64::from(MATRIX_ODD_CHANNELS)))
             || m < u64::from(MATRIX_CONV_CHANNELS)
         {
             continue;

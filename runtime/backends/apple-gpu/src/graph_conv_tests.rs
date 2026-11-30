@@ -107,6 +107,12 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                     x[0] = f32::INFINITY;
                     x[x_len / 2] = f32::NAN;
                 }
+                // And in the channels past the last whole block of eight, which a matrix-unit
+                // kernel gathers: an infinity in the last channel, a NaN in the first of them.
+                if c % 8 != 0 && c > 8 {
+                    x[(c - 1) * h * wd + h * wd / 2] = f32::INFINITY;
+                    x[(c - c % 8) * h * wd + 1] = f32::NAN;
+                }
                 filter[w_len / 2] = f32::NEG_INFINITY;
                 // And where the kernel has taps: an infinity at the last tap of the last output
                 // channel and a NaN at the third tap of the second, so the padding at a row's
@@ -405,41 +411,50 @@ fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() 
     }
 }
 
-/// The filter with the taps outermost holds the filter's own values, and names for each output
-/// channel the taps where a value is not finite.
+/// The filter with the taps outermost holds the filter's own values, a tap's channels padded with
+/// zeros to a block of eight, and names for each output channel the taps where a value is not finite.
 #[test]
 fn tap_weights_are_the_filters_values_with_the_taps_outermost() {
-    let (m, c, taps) = (3, 8, 9);
-    let mut filter: Vec<f32> = (0..m * c * taps).map(|i| i as f32).collect();
-    filter[(c + 2) * taps + 4] = f32::INFINITY;
-    filter[((2 * c) + 5) * taps + 8] = f32::NAN;
-    let out = tap_weights(&bytes_of(&filter), m, c, taps);
-    let word = |at: usize| {
-        u32::from_le_bytes([
-            out[at * 4],
-            out[at * 4 + 1],
-            out[at * 4 + 2],
-            out[at * 4 + 3],
-        ])
-    };
-    for co in 0..m {
-        for channel in 0..c {
+    for (m, c, taps) in [(3_usize, 8_usize, 9_usize), (3, 20, 9), (3, 9, 9)] {
+        let held = c.next_multiple_of(8);
+        let mut filter: Vec<f32> = (0..m * c * taps).map(|i| i as f32).collect();
+        filter[(c + 2) * taps + 4] = f32::INFINITY;
+        filter[((2 * c) + 5) * taps + 8] = f32::NAN;
+        let out = tap_weights(&bytes_of(&filter), m, c, taps);
+        let word = |at: usize| {
+            u32::from_le_bytes([
+                out[at * 4],
+                out[at * 4 + 1],
+                out[at * 4 + 2],
+                out[at * 4 + 3],
+            ])
+        };
+        for co in 0..m {
             for tap in 0..taps {
-                let from = filter[(co * c + channel) * taps + tap].to_bits();
-                assert_eq!(
-                    word((co * taps + tap) * c + channel),
-                    from,
-                    "{co} {channel} {tap}"
-                );
+                for channel in 0..held {
+                    // a tap's channels in whole blocks of eight, zeros after the last one
+                    let want = if channel < c {
+                        filter[(co * c + channel) * taps + tap].to_bits()
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        word((co * taps + tap) * held + channel),
+                        want,
+                        "c={c}: {co} {channel} {tap}"
+                    );
+                }
             }
         }
+        let flags = m * held * taps;
+        assert_eq!(
+            [word(flags), word(flags + 1), word(flags + 2)],
+            [0, 1 << 4, 1 << 8],
+            "c={c}"
+        );
+        assert_eq!(out.len(), (flags + m) * 4);
+        assert_eq!(out.len(), crate::graph_host::tap_weight_bytes(m, c, taps));
     }
-    let flags = m * c * taps;
-    assert_eq!(
-        [word(flags), word(flags + 1), word(flags + 2)],
-        [0, 1 << 4, 1 << 8]
-    );
-    assert_eq!(out.len(), (flags + m) * 4);
 }
 
 /// A timed convolution: its name, `c`, `h`, `w`, `m`, the kernel's side, the padding, the stride.

@@ -20,8 +20,8 @@ mod chain;
 use crate::device::{MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline};
 use crate::error::MetalError;
 pub(crate) use crate::graph_host::{
-    MATRIX_CONV_CHANNELS, MATRIX_STRIDED_COLUMNS, TapFilter, row_on_the_matrix_units,
-    tap_filter_bytes, tap_weight_bytes,
+    MATRIX_CONV_CHANNELS, MATRIX_ODD_CHANNELS, MATRIX_STRIDED_COLUMNS, TapFilter,
+    row_on_the_matrix_units, tap_filter_bytes, tap_weight_bytes,
 };
 use std::collections::BTreeMap;
 use tenta_schedule::graph::{FusedProgram, FusedStep, GraphOp, GraphProgram, ValueLocation};
@@ -86,12 +86,15 @@ fn conv_tile(m: u32, per_group: u32, wo: u32, outputs: u64) -> (u32, u32) {
 /// **Which convolutions the matrix-unit kernel `g_conv_mu` takes: a function of the convolution's
 /// own shape and of where its filter lies, nothing else** (never of a batch, a seat, a client
 /// count, the load or an entry point; a larger batch runs more cells of the same sums). One group,
-/// stride 1, dilation 1, input channels a multiple of eight (a padded channel would turn an
-/// infinity into a NaN), at least [`MATRIX_CONV_CHANNELS`] output channels, and either
+/// stride 1, dilation 1, at least [`MATRIX_CONV_CHANNELS`] output channels, and either
 ///
-/// - a 1x1 kernel with no padding and at least eight positions, or
+/// - a 1x1 kernel with no padding, at least eight positions and input channels a multiple of
+///   eight (its filter is read where it lies, and a channel padded there would turn an infinity
+///   into a NaN), or
 /// - a 3x3 kernel whose filter is a weight of the load (the kernel reads the load's copy of it with
-///   the taps outermost, [`tap_weights`]), at most one column of padding at each end of a row and
+///   the taps outermost, [`tap_weights`]), input channels a multiple of eight or at least
+///   `MATRIX_ODD_CHANNELS` (the channels past the last whole block of eight are gathered with
+///   zeros), at most one column of padding at each end of a row and
 ///   at least `MATRIX_CONV_COLUMNS` output columns (so no tile lies at both ends of a row).
 ///
 /// A 3x3 kernel at stride 2 is [`conv_strided_on_the_matrix_units`]'s; depthwise and grouped
@@ -106,7 +109,8 @@ pub(crate) fn conv_on_the_matrix_units(words: &[u32; WORDS]) -> bool {
         (3, 3) => words[4] == 2 && row_on_the_matrix_units(words[22], wd, wo),
         _ => false,
     };
-    one_group && unit_steps && shape && c.is_multiple_of(8) && m >= MATRIX_CONV_CHANNELS
+    let channels = c.is_multiple_of(8) || (kh * kw > 1 && c >= MATRIX_ODD_CHANNELS);
+    one_group && unit_steps && shape && channels && m >= MATRIX_CONV_CHANNELS
 }
 
 /// **Which convolutions the strided matrix-unit kernel `g_conv_mu_s2` takes: a function of the
@@ -173,20 +177,22 @@ pub(crate) const fn conv_cells_are_split(cells: u64, blocks: u64) -> bool {
 /// outermost lies in the load's tap weights (bytes).
 pub(crate) const TAP_WORD: usize = 29;
 
-/// **A filter `[m][c][kh][kw]` with the taps outermost, `[m][kh * kw][c]`**: eight channels of one
-/// tap are eight neighbours, which is what a matrix unit loads. The values are the filter's own.
+/// **A filter `[m][c][kh][kw]` with the taps outermost, `[m][kh * kw][c up to a multiple of 8]`**:
+/// eight channels of one tap are eight neighbours, which is what a matrix unit loads. The values
+/// are the filter's own, with zeros after a tap's last channel up to the block of eight.
 /// After them, a word an output channel: bit `t` set where the channel's filter holds a value that
 /// is not finite at tap `t`. The reference multiplies the padding's zeros by the filter, so such a
 /// tap on the padding makes the output a NaN; `g_conv_mu` sums no padding and reads the word.
 pub(crate) fn tap_weights(filter: &[u8], m: usize, c: usize, taps: usize) -> Vec<u8> {
-    let values = m * c * taps * 4;
+    let held = c.next_multiple_of(8);
+    let values = m * held * taps * 4;
     let mut out = vec![0_u8; tap_weight_bytes(m, c, taps)];
     for co in 0..m {
         let mut not_finite = 0_u32;
         for channel in 0..c {
             for tap in 0..taps {
                 let from = ((co * c + channel) * taps + tap) * 4;
-                let to = ((co * taps + tap) * c + channel) * 4;
+                let to = ((co * taps + tap) * held + channel) * 4;
                 let value: [u8; 4] = [
                     filter[from],
                     filter[from + 1],
@@ -653,7 +659,7 @@ impl GraphEngine {
         words[27] = word(cells_x)?;
         words[28] = word(cells_m)?;
         let cells = cells_m * rows * cells_x;
-        let split = split.unwrap_or_else(|| conv_cells_are_split(cells, kh * kw * c / 8));
+        let split = split.unwrap_or_else(|| conv_cells_are_split(cells, kh * kw * c.div_ceil(8)));
         let pipeline = match (strided, split) {
             (false, false) => &self.conv_matrix,
             (false, true) => &self.conv_split,
