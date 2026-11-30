@@ -3637,6 +3637,16 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GRAPH_SOFTMAX_ROWS_PER_GROUP",
         },
         HostConstant {
+            generated: u64::from(kernels::graph_math::SOFTMAX_ROW_A_LANE),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_SOFTMAX_ROW_A_LANE",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_math::SOFTMAX_LANE_ROW),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_SOFTMAX_LANE_ROW",
+        },
+        HostConstant {
             generated: u64::from(kernels::graph_gather::AXIS_RECORD_BYTES),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_AXIS_RECORD_BYTES",

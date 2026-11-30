@@ -125,8 +125,8 @@ pub(crate) enum GraphKernel {
     GlobalAveragePool,
     /// ConvTranspose-11 with its kernel equal to its stride (profile version 3).
     ConvTranspose,
-    /// Softmax-11 over the last axis (profile version 4): one wave a row, `tenta-exp` v1 in
-    /// binary64.
+    /// Softmax-11 over the last axis (profile version 4): one wave a row, or one lane a row of at
+    /// most [`GRAPH_SOFTMAX_LANE_ROW`] elements (the same values), `tenta-exp` v1 in binary64.
     Softmax,
     /// MatMul-9 on ranks 2 to 4, the batch axes broadcast (profile version 4).
     MatMul,
@@ -2892,6 +2892,11 @@ pub(crate) const GRAPH_SOFTMAX_ROWS_PER_GROUP: u32 = 8;
 
 const _: () = assert!(GRAPH_SOFTMAX_ROWS_PER_GROUP * 32 == GRAPH_THREADS);
 
+/// The road word that names the program's row-a-lane road; bound to the generator.
+pub(crate) const GRAPH_SOFTMAX_ROW_A_LANE: u32 = 1;
+/// The longest row a lane holds (a longer row is a wave's); bound to the generator.
+pub(crate) const GRAPH_SOFTMAX_LANE_ROW: u32 = 16;
+
 /// `GraphKernel::Softmax` over `rows` contiguous rows of `n` elements (the last axis).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SoftmaxArguments {
@@ -2899,6 +2904,11 @@ pub(crate) struct SoftmaxArguments {
     src: u64,
     rows: u32,
     n: u32,
+    /// A row a lane ([`GRAPH_THREADS`] rows a workgroup) in place of a row a wave: the road of a
+    /// row of at most [`GRAPH_SOFTMAX_LANE_ROW`] elements, a function of the shape alone. Both
+    /// roads answer the same bits (`version_four_programs_are_bit_equal_to_the_cpu_oracle` runs
+    /// every short case on both).
+    row_a_lane: bool,
 }
 
 impl SoftmaxArguments {
@@ -2919,7 +2929,17 @@ impl SoftmaxArguments {
             src,
             rows: positive(element_count(outer)?, "a Softmax row count")?,
             n: positive(n, "a Softmax row")?,
+            row_a_lane: n <= u64::from(GRAPH_SOFTMAX_LANE_ROW),
         })
+    }
+
+    /// The same block on the road `row_a_lane` names where the row is short enough for either (the
+    /// device tests run both).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn on_road(mut self, row_a_lane: bool) -> Self {
+        self.row_a_lane = row_a_lane && self.n <= GRAPH_SOFTMAX_LANE_ROW;
+        self
     }
 
     #[must_use]
@@ -2929,12 +2949,25 @@ impl SoftmaxArguments {
         put_u64(&mut block, 0x08, self.src);
         put_u32(&mut block, 0x10, self.rows);
         put_u32(&mut block, 0x14, self.n);
+        put_u32(
+            &mut block,
+            0x18,
+            if self.row_a_lane {
+                GRAPH_SOFTMAX_ROW_A_LANE
+            } else {
+                0
+            },
+        );
         block
     }
 
     #[must_use]
     pub fn workgroups(&self) -> u32 {
-        self.rows.div_ceil(GRAPH_SOFTMAX_ROWS_PER_GROUP)
+        if self.row_a_lane {
+            self.rows.div_ceil(GRAPH_THREADS)
+        } else {
+            self.rows.div_ceil(GRAPH_SOFTMAX_ROWS_PER_GROUP)
+        }
     }
 }
 

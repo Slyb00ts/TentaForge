@@ -2241,19 +2241,38 @@ fn average_pool_on_card(
     Ok((out, probe.out_dims()))
 }
 
+/// Softmax over the last axis on the road the shape takes, **held to the other road's bytes** where
+/// the row is short enough for both (a row a wave and a row a lane answer one definition; a NaN's
+/// payload is compared too).
+///
+/// **Mutation.** Start the short-row road's maximum at `+0` in place of `−∞`: `softmax_planted_6`
+/// fails here, the roads differing.
 fn softmax_on_card(card: &mut Card, x: &[f32], dims: &[u64]) -> io::Result<Vec<f32>> {
     let src = card.upload(&bytes_of(x))?;
     let dst = card.output(x.len() * 4)?;
     let arguments = SoftmaxArguments::new(dst.va, src.va, dims)
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
-    card.run(
-        GraphKernel::Softmax,
-        arguments.workgroups(),
-        &arguments.kernarg(),
-    )?;
-    let out = floats(&card.read(dst)?);
+    let mut answers = Vec::new();
+    for row_a_lane in [false, true] {
+        let arguments = arguments.on_road(row_a_lane);
+        card.run(
+            GraphKernel::Softmax,
+            arguments.workgroups(),
+            &arguments.kernarg(),
+        )?;
+        answers.push(card.read(dst)?);
+    }
     card.release();
-    Ok(out)
+    let [wave, lane] = &answers[..] else {
+        return Err(io::Error::other("two roads"));
+    };
+    if wave != lane {
+        let at = wave.chunks(4).zip(lane.chunks(4)).position(|(a, b)| a != b);
+        return Err(io::Error::other(format!(
+            "the Softmax roads differ at element {at:?} of {dims:?}"
+        )));
+    }
+    Ok(floats(lane))
 }
 
 fn matmul_on_card(
@@ -2289,7 +2308,9 @@ fn matmul_on_card(
 /// bit patterns; the square root over every float of `[1, 4)`, every subnormal and random bit
 /// patterns; Softmax's `tenta-exp` over a dense sweep of its arguments (`[0, x]` rows for every
 /// 61st binary32 from `−0` to `−104`, where past `−17` the answer is `e` itself), rows of wide
-/// ranges, planted infinities and NaNs; and the shapes of PP-OCR recognition.
+/// ranges, planted infinities and NaNs, the shapes of PP-OCR recognition and of the YOLO heads, and
+/// rows of one to seventeen elements, each row of at most sixteen on both of the program's roads
+/// (`softmax_on_card`).
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn version_four_programs_are_bit_equal_to_the_cpu_oracle() {
@@ -2531,6 +2552,15 @@ fn version_four_programs_are_bit_equal_to_the_cpu_oracle() {
         ),
         ("softmax_ppocr_head", vec![1, 40, 120], 4.0, false),
         ("softmax_ppocr_classes", vec![1, 40, 18_385], 16.0, false),
+        ("softmax_yolo_dfl", vec![1, 8400, 4, 16], 6.0, false),
+        ("softmax_yolo_face_mask", vec![1, 2, 400, 400], 6.0, false),
+        ("softmax_planted_short", vec![1031, 16], 1.0, true),
+        ("softmax_planted_15", vec![777, 15], 1.0, true),
+        ("softmax_planted_13", vec![5, 53, 13], 1.0, true),
+        ("softmax_planted_6", vec![1031, 6], 1.0, true),
+        ("softmax_planted_3", vec![259, 3], 1.0, true),
+        ("softmax_planted_1", vec![300, 1], 1.0, true),
+        ("softmax_17", vec![513, 17], 9.0, false),
         ("softmax_small", vec![3, 5, 7], 1.0, false),
         ("softmax_one", vec![1, 1, 1], 1.0, false),
         ("softmax_odd_rows", vec![9, 33], 1.0, false),

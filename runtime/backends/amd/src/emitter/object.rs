@@ -4205,12 +4205,13 @@ fn graph_conv_transpose_spec() -> ModuleSpec {
     }
 }
 
-/// Softmax-11 (profile version 4): VGPRs up to `v22`, so three granules of eight; binary64
+/// Softmax-11 (profile version 4): VGPRs up to `v39` (the short-row road holds a row of sixteen in
+/// `v24`–`v39`), so five granules of eight; binary64
 /// denormals kept as well (`FLOAT_DENORM_MODE_16_64 = 3`, bits 18–19), which the `tenta-exp`
 /// scaling into the subnormals needs.
 fn graph_softmax_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_0002,
+        compute_pgm_rsrc1: 0xe00f_0004,
         program: graph_softmax_program().to_vec(),
         ..graph_spec(GraphKernel::Softmax, "gfx1201-graph-softmax-v1")
     }

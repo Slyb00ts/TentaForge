@@ -185,8 +185,9 @@ fn lane_exp(out: &mut Source) {
 /// **Softmax-11 over the last axis** (`softmax-11-s11-v1`), f32, one wave a row.
 ///
 /// Kernarg block (32 bytes; the backend's `graph_program::SoftmaxArguments`): `dst` (8), `src`
-/// (8), `rows`, `n` (the last axis), two words of padding. The grid is [`SOFTMAX_ROWS_PER_GROUP`]
-/// rows a workgroup.
+/// (8), `rows`, `n` (the last axis), the road (zero: a wave a row, described here;
+/// [`SOFTMAX_ROW_A_LANE`]: [`row_a_lane`]), a word of padding. The grid is
+/// [`SOFTMAX_ROWS_PER_GROUP`] rows a workgroup on this road.
 ///
 /// The oracle's values exactly, in three passes over the row:
 ///
@@ -205,10 +206,12 @@ pub fn softmax() -> String {
         "graph_softmax_gfx1201_v1.s",
         "Project-owned gfx1201 tensor-graph Softmax-11 over the last axis, f32: one wave a row, the row maximum by compare-and-select, e = f32(tenta-exp v1 (f64(x - m))) in IEEE binary64 operations with no fused multiply-add, the e summed from +0 in ascending order one lane after another, then y = e / s correctly rounded, denormals kept.",
     );
-    out.comment("s[4:5] dst, s[6:7] src, s8 rows, s9 n");
+    out.comment("s[4:5] dst, s[6:7] src, s8 rows, s9 n, s10 the road");
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
-    out.line("s_load_dwordx2 s[8:9], s[0:1], 0x10");
+    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
     out.line("s_waitcnt lgkmcnt(0)");
+    out.line("s_cmp_lg_u32 s10, 0");
+    out.line("s_cbranch_scc1 .Lrow_a_lane");
     out.comment("s12 = this wave's row: the workgroup's first row, then the wave");
     out.line(&format!("v_lshrrev_b32 v1, {}, v0", WAVE.trailing_zeros()));
     out.line("v_readfirstlane_b32 s12, v1");
@@ -298,8 +301,113 @@ pub fn softmax() -> String {
     );
     out.label(".Ldone");
     out.line("s_endpgm");
+    row_a_lane(&mut out);
     out.finish()
 }
+
+/// **The road of short rows: a row a lane** ([`SOFTMAX_ROW_A_LANE`] in the block's road word), for a
+/// row of at most [`SOFTMAX_LANE_ROW`] elements; the grid is [`THREADS`] rows a workgroup. A lane
+/// reads its whole row into registers (16 bytes a read, an element a read for the row's last one to
+/// three), takes the same operations as a wave does on the other road, element by element in
+/// ascending order, and writes the row back the same way:
+///
+/// 1. `m = v > m ? v : m` from `−∞`, then `m = x₀` where `x₀` is NaN: the largest number of the
+///    row. A wave folds its lanes' maxima and may keep the other of two zeros; `x − m` is the same
+///    for either but where `x` is a zero, whose `exp` is `1` either way.
+/// 2. `e = f32(tenta_exp(f64(x − m)))` and `s = e + s` from `+0`: the oracle's ascending sum, each
+///    addition rounded.
+/// 3. `y = e / s`, correctly rounded.
+///
+/// So a short row costs a lane two memory requests an element of four in place of a wave's five an
+/// element: the one-wave road of the YOLO heads' `[1, 8400, 4, 16]` was bound by its requests.
+fn row_a_lane(out: &mut Source) {
+    const X: u32 = 24;
+    let n = SOFTMAX_LANE_ROW;
+    // the row between memory and `v[X .. X + n)`: whole groups of four, then the tail's elements
+    let moved = |out: &mut Source, word: &str, base: &str, site: &str| {
+        let group = |g: u32| format!("v[{}:{}]", X + 4 * g, X + 4 * g + 3);
+        let one = |out: &mut Source, register: String, wide: bool, offset: u32| {
+            let op = if wide { "b128" } else { "dword" };
+            out.line(&if word == "load" {
+                format!("global_load_{op} {register}, v23, {base} offset:{offset}")
+            } else {
+                format!("global_store_{op} v23, {register}, {base} offset:{offset}")
+            });
+        };
+        for g in 0..n / 4 {
+            out.line(&format!("s_cmp_lt_u32 s9, {}", 4 * g + 4));
+            out.line(&format!("s_cbranch_scc1 .Llane_{site}_tail_{g}"));
+            one(out, group(g), true, 16 * g);
+        }
+        out.line(&format!("s_branch .Llane_{site}_done"));
+        for g in 0..n / 4 {
+            out.label(&format!(".Llane_{site}_tail_{g}"));
+            for r in 0..3 {
+                out.line(&format!("s_cmp_le_u32 s9, {}", 4 * g + r));
+                out.line(&format!("s_cbranch_scc1 .Llane_{site}_done"));
+                one(out, format!("v{}", X + 4 * g + r), false, 16 * g + 4 * r);
+            }
+            out.line(&format!("s_branch .Llane_{site}_done"));
+        }
+        out.label(&format!(".Llane_{site}_done"));
+    };
+    // `body` for each element the row has, in ascending order
+    let elements = |out: &mut Source, site: &str, body: &dyn Fn(&mut Source, u32)| {
+        for q in 0..n {
+            if q > 0 {
+                out.line(&format!("s_cmp_le_u32 s9, {q}"));
+                out.line(&format!("s_cbranch_scc1 .Llane_{site}_done"));
+            }
+            body(out, X + q);
+        }
+        out.label(&format!(".Llane_{site}_done"));
+    };
+    out.label(".Lrow_a_lane");
+    out.comment("v1 = the lane's row; the lanes past the last row leave");
+    out.line(&format!(
+        "s_lshl_b32 s12, ttmp9, {}",
+        THREADS.trailing_zeros()
+    ));
+    out.line("v_add_nc_u32 v1, s12, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s8, v1");
+    out.line("s_and_saveexec_b32 s21, vcc_lo");
+    out.line("s_cbranch_execz .Ldone");
+    out.comment("v23 = the row's byte offset; the row into v24 ...");
+    out.line("v_mul_lo_u32 v23, v1, s9");
+    out.line("v_lshlrev_b32 v23, 2, v23");
+    moved(out, "load", "s[6:7]", "load");
+    out.line("s_waitcnt vmcnt(0)");
+    load_constants(out);
+    out.comment("pass 1: the row's maximum from -inf, then x0 where x0 is NaN");
+    out.line("v_mov_b32 v3, 0xff800000");
+    elements(out, "maximum", &|out, x| {
+        out.line(&format!("v_cmp_gt_f32 vcc_lo, v{x}, v3"));
+        out.line(&format!("v_cndmask_b32 v3, v3, v{x}, vcc_lo"));
+    });
+    out.line(&format!("v_cmp_u_f32 vcc_lo, v{X}, v{X}"));
+    out.line(&format!("v_cndmask_b32 v3, v3, v{X}, vcc_lo"));
+    out.comment("pass 2: e in place of x, s = e + s from +0 in ascending order");
+    out.line("v_mov_b32 v10, 0");
+    elements(out, "sum", &|out, x| {
+        out.line(&format!("v_subrev_f32 v5, v3, v{x}"));
+        out.line("v_cvt_f64_f32 v[6:7], v5");
+        tenta_exp(out);
+        out.line(&format!("v_cvt_f32_f64 v{x}, v[14:15]"));
+        out.line(&format!("v_add_f32 v10, v{x}, v10"));
+    });
+    out.comment("pass 3: y = e / s in place of e, then the row back");
+    elements(out, "quotient", &|out, x| {
+        divide_f32(out, x, x, 10, [12, 13, 14, 15, 16]);
+    });
+    moved(out, "store", "s[4:5]", "store");
+    out.line("s_endpgm");
+}
+
+/// The longest row [`row_a_lane`] holds in a lane's registers.
+pub const SOFTMAX_LANE_ROW: u32 = 16;
+
+/// The road word of the Softmax block that names [`row_a_lane`].
+pub const SOFTMAX_ROW_A_LANE: u32 = 1;
 
 /// Rows of one [`row_pick`] workgroup: its waves, one row a wave.
 pub const ROW_PICK_ROWS_PER_GROUP: u32 = THREADS / WAVE;
