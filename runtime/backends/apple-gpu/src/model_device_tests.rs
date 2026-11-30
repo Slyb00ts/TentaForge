@@ -1072,13 +1072,13 @@ fn counters_line(label: &str, counts: &crate::placement::OsPageCounts, page: u64
 /// issued at a reading where the free-pages-only rule of the 2026-10-08 resident-controls
 /// amendment refuses the six tables' page charge. It is admitted and its arena given back on abort.
 ///
-/// The files are `~/models` and one directory below it; on the 16 GiB
+/// The files are the test models' directory and one directory below it; on the 16 GiB
 /// M4 they total more than its memory. The test fails, naming what it read, if the free list
 /// never falls to the old refusal within two minutes — then it has shown nothing.
 ///
 /// **Mutation.** Restore the free-pages-only room: Begin is refused `OutOfDeviceMemory` (`BUSY`).
 #[test]
-#[ignore = "requires the M4 and more GGUF bytes than its memory; reads them to fill the file cache"]
+#[ignore = "requires the Apple GPU and more GGUF bytes than its memory; reads them to fill the file cache"]
 fn begin_is_admitted_after_file_cache_fills_the_free_list() {
     use std::io::Read;
     use std::sync::Arc;
@@ -1095,7 +1095,7 @@ fn begin_is_admitted_after_file_cache_fills_the_free_list() {
     };
     let start = crate::platform::os_page_counts().expect("the kernel's counters");
     eprintln!("{}", counters_line("start", &start, page));
-    let dir = std::path::PathBuf::from(std::env::var_os("HOME").expect("home")).join("models");
+    let dir = std::path::PathBuf::from(tenta_test_models::path(""));
     let files = gguf_files(&dir);
     assert!(!files.is_empty(), "no GGUF files under {}", dir.display());
 

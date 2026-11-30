@@ -26,8 +26,8 @@ const JFK_TOKENS: [u32; 26] = [
 const END_OF_TEXT: u32 = 50257;
 
 fn variable(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models/whisper")
+    PathBuf::from(tenta_test_models::path(""))
+        .join("whisper")
         .join(name)
 }
 

@@ -286,9 +286,9 @@ fn qwen38_27b_stock_dspine_draft_pass_answers_the_reference() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let target = home.join("models/bench/qwen38-27b-Q4_K_M.gguf");
-    let drafter = home.join("models/drafters/tencent-qwen3.8-27b-dspine-b16");
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let target = models.join("bench/qwen38-27b-Q4_K_M.gguf");
+    let drafter = models.join("drafters/tencent-qwen3.8-27b-dspine-b16");
     assert!(
         target.is_file() && drafter.join("model.safetensors").is_file(),
         "the test needs {} and {}",

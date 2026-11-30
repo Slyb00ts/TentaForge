@@ -10,8 +10,8 @@ use crate::device::MetalDevice;
 use crate::vits::VitsVoice;
 use tenta_tts::weights::PiperWeights;
 
-fn home(path: &str) -> String {
-    format!("{}/{path}", std::env::var("HOME").unwrap_or_default())
+fn model_file(path: &str) -> String {
+    tenta_test_models::path(path).to_owned()
 }
 
 /// `cases.json` is small and flat: name, ids, samples.
@@ -42,7 +42,7 @@ fn read_cases(text: &str) -> Vec<(String, Vec<usize>, usize)> {
 #[test]
 #[ignore = "needs the Piper voice file and a Metal device"]
 fn vits_matches_frozen_ort() {
-    let model = home("models/tts/en_US-lessac-low.onnx");
+    let model = model_file("tts/en_US-lessac-low.onnx");
     let dir = format!(
         "{}/../../../evidence/TF-P02-082/piper-lessac-low",
         env!("CARGO_MANIFEST_DIR")

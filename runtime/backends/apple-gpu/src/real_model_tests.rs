@@ -9,7 +9,7 @@
 
 //! **Ignored, and loud when the file is missing.** The test reads a 4.5 GB model, so it runs only
 //! when asked (`--ignored`); asked, it fails naming the path it looked for rather than passing
-//! with nothing checked. The path is `~/models/bielik-7b-Q4_K_M.gguf`.
+//! with nothing checked. The path is `bielik-7b-Q4_K_M.gguf` of the test models' directory.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -55,7 +55,7 @@ const FROZEN_QWEN35_08B: (u32, [u32; 4]) = (75, [198, 1, 248_046, 198]);
 const FROZEN_QWEN35_4B: (u32, [u32; 4]) = (334, [29, 198, 1, 198]);
 
 #[test]
-#[ignore = "requires the M4 and the canonical Nemotron/Gemma Q8 files"]
+#[ignore = "requires the Apple GPU and the canonical Nemotron/Gemma Q8 files"]
 fn resident_encoders_run_group_20_and_preserve_refused_seats() {
     encoder_models(&[
         ("llama-nemotron-embed-1b-v2-Q8_0.gguf", false),
@@ -65,7 +65,7 @@ fn resident_encoders_run_group_20_and_preserve_refused_seats() {
 }
 
 #[test]
-#[ignore = "requires the M4 and the pinned Qwen3/Jina Q8 and affine files"]
+#[ignore = "requires the Apple GPU and the pinned Qwen3/Jina Q8 and affine files"]
 fn qwen3_encoders_run_group_20_and_preserve_refused_seats() {
     encoder_models(&[
         ("jina-v5-small-retrieval-Q8_0.gguf", false),
@@ -86,8 +86,8 @@ fn encoder_models(cases: &[(&str, bool)]) {
     for &(name, gemma) in cases {
         executor::reset();
         let path = {
-            PathBuf::from(std::env::var_os("HOME").expect("home"))
-                .join("models/tf-encoders-20261008")
+            PathBuf::from(tenta_test_models::path(""))
+                .join("tf-encoders-20261008")
                 .join(name)
         };
         assert!(path.is_file(), "missing canonical model {}", path.display());
@@ -239,7 +239,7 @@ fn encoder_models(cases: &[(&str, bool)]) {
 /// last row of an input, read at the ids `selected` names, which is what `/v1/rerank` asks). The
 /// head is a one-row product: when the scalar products were removed it was refused by name and
 /// every rerank answered HTTP 500, which no test caught because the group-20 encoder test reads the
-/// hidden state. Runs on `Qwen3-Reranker-0.6B-Q8_0.gguf` of `~/models/tf-encoders-20261008`; a missing file is reported SKIPPED. The answer is finite, differs
+/// hidden state. Runs on `Qwen3-Reranker-0.6B-Q8_0.gguf` of `tf-encoders-20261008` of the test models' directory; a missing file is reported SKIPPED. The answer is finite, differs
 /// between the two ids, repeats bit for bit, and an input alone gives the same bits as in a call
 /// with another input beside it.
 #[test]
@@ -248,8 +248,8 @@ fn the_qwen3_reranker_answers_its_vocabulary_logits() {
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     executor::reset();
     let path = {
-        PathBuf::from(std::env::var_os("HOME").expect("home"))
-            .join("models/tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf")
+        PathBuf::from(tenta_test_models::path(""))
+            .join("tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf")
     };
     if !path.is_file() {
         eprintln!("SKIPPED: the Qwen3 reranker is not at {}", path.display());
@@ -349,7 +349,7 @@ fn the_qwen3_reranker_answers_its_vocabulary_logits() {
 /// **An encoder input answers the same bits alone and in any pack** (the encoders put inputs of
 /// up to 1,023 tokens in one pass): inputs of 60 to 1,000 tokens, each alone, then two, five and
 /// twenty of them in one call, then the twenty reversed; every answer is the bytes the input gives
-/// alone. Runs on the canonical Gemma and Qwen3 Q8 files of `~/models/tf-encoders-20261008` (or the
+/// alone. Runs on the canonical Gemma and Qwen3 Q8 files of `tf-encoders-20261008` of the test models' directory (or the
 /// variable named beside it); a file that is not there is reported SKIPPED, not passed. The same
 /// check over HTTP on the catalogue models is `encoder_pack_identity_apple.py`; the model-free
 /// half is `a_rows_bits_are_the_same_alone_and_in_any_batch`.
@@ -365,8 +365,8 @@ fn an_encoder_input_answers_the_same_alone_and_in_any_pack() {
     ] {
         executor::reset();
         let path = {
-            PathBuf::from(std::env::var_os("HOME").expect("home"))
-                .join("models/tf-encoders-20261008")
+            PathBuf::from(tenta_test_models::path(""))
+                .join("tf-encoders-20261008")
                 .join(name)
         };
         if !path.is_file() {
@@ -457,14 +457,14 @@ fn an_encoder_input_answers_the_same_alone_and_in_any_pack() {
 }
 
 #[test]
-#[ignore = "requires the M4 and the pinned Jina Q8 source; uploads the genuine producer three times"]
+#[ignore = "requires the Apple GPU and the pinned Jina Q8 source; uploads the genuine producer three times"]
 fn genuine_qwen3_metadata_cannot_be_sealed_against_another_closed_header_shape() {
     use tenta_device::plugin::repr::{EncodeInput, EncodeOutput};
     let _plugin = executor::plugin_lock();
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     executor::reset();
-    let path = PathBuf::from(std::env::var_os("HOME").expect("home"))
-        .join("models/tf-encoders-20261008/jina-v5-small-retrieval-Q8_0.gguf");
+    let path = PathBuf::from(tenta_test_models::path(""))
+        .join("tf-encoders-20261008/jina-v5-small-retrieval-Q8_0.gguf");
     let mut legal = Stepping::open_placed(
         &path,
         Placing::ShapeSubstitution,
@@ -507,7 +507,7 @@ fn genuine_qwen3_metadata_cannot_be_sealed_against_another_closed_header_shape()
 }
 
 #[test]
-#[ignore = "requires the M4 and the pinned Jina Q8 source; verifies actual parameter pins and release orders"]
+#[ignore = "requires the Apple GPU and the pinned Jina Q8 source; verifies actual parameter pins and release orders"]
 #[allow(clippy::too_many_lines)]
 fn real_model_binding_quota_and_both_release_orders_keep_exact_backing() {
     use crate::refusal::{AppleHandleKind, AppleRefusal};
@@ -516,8 +516,8 @@ fn real_model_binding_quota_and_both_release_orders_keep_exact_backing() {
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     executor::reset();
     let counter = crate::device::MetalDevice::open_default().expect("physical buffer ledger");
-    let path = PathBuf::from(std::env::var_os("HOME").expect("home"))
-        .join("models/tf-encoders-20261008/jina-v5-small-retrieval-Q8_0.gguf");
+    let path = PathBuf::from(tenta_test_models::path(""))
+        .join("tf-encoders-20261008/jina-v5-small-retrieval-Q8_0.gguf");
     for order in 0..3 {
         let mut loaded = Stepping::open_seated(
             &path,
@@ -704,7 +704,7 @@ fn real_model_binding_quota_and_both_release_orders_keep_exact_backing() {
 /// **Mutation.** Reclaim a pinned model's slot, reclaim newest-first, or reclaim on every release
 /// instead of on demand: the pinned backing, victim-order or retained-answer assertions fail.
 #[test]
-#[ignore = "requires the M4 and the canonical EmbeddingGemma2 Q8 file; seals it 1030 times"]
+#[ignore = "requires the Apple GPU and the canonical EmbeddingGemma2 Q8 file; seals it 1030 times"]
 #[allow(clippy::too_many_lines)]
 fn sealed_resident_slots_recycle_past_the_quota_and_keep_pinned_backing() {
     use crate::refusal::{AppleHandleKind, AppleRefusal};
@@ -713,8 +713,8 @@ fn sealed_resident_slots_recycle_past_the_quota_and_keep_pinned_backing() {
     executor::reset();
     let counter = crate::device::MetalDevice::open_default().expect("physical buffer ledger");
     let path = {
-        PathBuf::from(std::env::var_os("HOME").expect("home"))
-            .join("models/tf-encoders-20261008/embeddinggemma-2-Q8_0-canonical.gguf")
+        PathBuf::from(tenta_test_models::path(""))
+            .join("tf-encoders-20261008/embeddinggemma-2-Q8_0-canonical.gguf")
     };
     assert!(path.is_file(), "missing canonical model {}", path.display());
     let mut original = tenta_serving::model::ModelAdmissionBody::prepare();
@@ -1008,10 +1008,7 @@ fn source_context(row: u64) -> SourceOperationContext {
 }
 
 fn bielik_7b() -> PathBuf {
-    let path = {
-        PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-            .join("models/bielik-7b-Q4_K_M.gguf")
-    };
+    let path = { PathBuf::from(tenta_test_models::path("")).join("bielik-7b-Q4_K_M.gguf") };
     assert!(
         path.is_file(),
         "the real-model test needs bielik-7b-Q4_K_M.gguf at {}: it checks \
@@ -1021,10 +1018,10 @@ fn bielik_7b() -> PathBuf {
     path
 }
 
-/// The 11B Bielik (v3.0 Instruct, `Q4_K_M`), at `~/models/bielik11/`; the test says so when it is absent.
+/// The 11B Bielik (v3.0 Instruct, `Q4_K_M`), at `bielik11/` of the test models' directory; the test says so when it is absent.
 fn bielik_11b() -> PathBuf {
-    let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models/bielik11/Bielik-11B-v3.0-Instruct.Q4_K_M.gguf");
+    let path = PathBuf::from(tenta_test_models::path(""))
+        .join("bielik11/Bielik-11B-v3.0-Instruct.Q4_K_M.gguf");
     assert!(
         path.is_file(),
         "the real-model test needs Bielik-11B-v3.0-Instruct.Q4_K_M.gguf at {}: it checks \
@@ -1034,11 +1031,9 @@ fn bielik_11b() -> PathBuf {
     path
 }
 
-/// A Qwen3.5 file from `variable`, or `~/models/<name>`; the test says so when it is absent.
+/// The file `<name>` of the test models' directory; the test says so when it is absent.
 fn qwen35(name: &str) -> PathBuf {
-    let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models")
-        .join(name);
+    let path = PathBuf::from(tenta_test_models::path("")).join(name);
     assert!(
         path.is_file(),
         "the real-model test needs {name} at {}: it checks nothing without it and \
@@ -3054,8 +3049,8 @@ fn zero_seat_supply_is_answered_exhausted_and_takes_nothing_on_hybrid_and_dense(
     let _device = DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let from = |name: &str| home.join("models").join(name);
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let from = |name: &str| models.join(name);
     let mut ran = 0;
     for (name, hybrid) in [
         ("Qwen3.5-0.8B-Q4_K_M.gguf", true),
@@ -3279,8 +3274,7 @@ fn qwen38_27b_one_budget_acquire_and_recut_latency() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models/bench/qwen38-27b-Q4_K_M.gguf");
+    let path = PathBuf::from(tenta_test_models::path("")).join("bench/qwen38-27b-Q4_K_M.gguf");
     assert!(path.is_file(), "the test needs {}", path.display());
     let mut stepping = Stepping::open_seated(
         &path,
@@ -4066,8 +4060,8 @@ fn bielik_7b_the_working_set_parts_are_what_the_device_holds_beside_a_drafter() 
 #[test]
 #[ignore = "reads the 16.8 GB Qwen 3.8 27B Q4_K_M file; run with --ignored"]
 fn qwen38_27b_the_working_set_parts_are_what_the_device_holds_beside_a_drafter() {
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    run_the_working_set_parts(&home.join("models/bench/qwen38-27b-Q4_K_M.gguf"), true);
+    let models = PathBuf::from(tenta_test_models::path(""));
+    run_the_working_set_parts(&models.join("bench/qwen38-27b-Q4_K_M.gguf"), true);
 }
 
 #[test]
@@ -4085,9 +4079,9 @@ fn bielik_7b_the_working_set_parts_are_what_the_device_holds() {
 #[test]
 #[ignore = "reads the 16.6 GB Qwen3.8 27B Q4_K_M file; run with --ignored"]
 fn qwen38_27b_the_working_set_parts_are_what_the_device_holds() {
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
+    let models = PathBuf::from(tenta_test_models::path(""));
     run_the_working_set_parts_are_what_the_device_holds(
-        &home.join("models/bench/qwen38-27b-Q4_K_M.gguf"),
+        &models.join("bench/qwen38-27b-Q4_K_M.gguf"),
     );
 }
 
@@ -5573,7 +5567,7 @@ fn qwen35_enqueue_and_collect_are_the_rows_step_rows_answers() {
 /// of host work, then of an enqueue, the host work, and the collect. Prints the three; asserts the
 /// rows equal and the overlapped pair is faster than the sequential one.
 #[test]
-#[ignore = "reads a 4.5 GB model file; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn bielik_7b_host_work_overlaps_an_enqueued_step() {
     use std::time::{Duration, Instant};
     let _plugin = executor::plugin_lock();
@@ -5681,7 +5675,7 @@ fn bielik_7b_host_work_overlaps_an_enqueued_step() {
 /// **Mutations.** Return other rows from the book than the pass answered; admit a second ticket;
 /// retire a ticket whose destinations were refused; forget to retire a collected one: this fails.
 #[test]
-#[ignore = "reads a 4.5 GB model file; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn bielik_7b_enqueue_and_collect_are_the_rows_step_rows_answers() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -5853,7 +5847,7 @@ fn bielik_7b_enqueue_and_collect_are_the_rows_step_rows_answers() {
 /// execute's replay record after its event is waited on; record an execute's key among delivered
 /// submissions; give each event its own record: this fails.
 #[test]
-#[ignore = "reads a 4.5 GB model file; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn bielik_7b_gives_its_frozen_tokens_through_group_4() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -6293,13 +6287,13 @@ fn run_bielik_7b_prefill_rows_are_the_rows_the_lone_prefill_answers(fp8: bool) {
 }
 
 #[test]
-#[ignore = "reads a 4.5 GB model file; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn bielik_7b_two_seats_give_the_rows_each_gives_alone() {
     run_two_seats_give_the_rows_each_gives_alone(&bielik_7b(), Some(FROZEN_7B), false);
 }
 
 #[test]
-#[ignore = "reads a 4.5 GB model file; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn bielik_7b_fp8_two_seats_give_the_rows_each_gives_alone() {
     run_two_seats_give_the_rows_each_gives_alone(&bielik_7b(), Some(FROZEN_7B), true);
 }
@@ -10957,8 +10951,7 @@ fn qwen38_27b_dflash_passes_over_what_its_ring_will_not_hold_at_the_prompts_end(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let run = |told: bool| -> (Vec<Vec<u32>>, usize) {
         executor::reset();
-        let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-            .join("models/bench/qwen38-27b-Q4_K_M.gguf");
+        let path = PathBuf::from(tenta_test_models::path("")).join("bench/qwen38-27b-Q4_K_M.gguf");
         assert!(path.is_file(), "the test needs {}", path.display());
         let mut stepping = Stepping::open_seated(
             &path,
@@ -11050,7 +11043,7 @@ fn qwen38_27b_dflash_passes_over_what_its_ring_will_not_hold_at_the_prompts_end(
 /// **Mutation.** Address a ring by its seat instead of by the ring the seat holds, or keep the
 /// reclaimed seat's context: the drafts differ or seat 0 still drafts, and this fails.
 #[test]
-#[ignore = "needs the Metal device and ~/models/bench/qwen38-27b-Q4_K_M.gguf"]
+#[ignore = "needs the Metal device and bench/qwen38-27b-Q4_K_M.gguf of the test models"]
 fn qwen38_27b_dflash_rings_are_a_pool_and_a_ring_moves_no_bit() {
     use tenta_pool_runtime::RING_RECLAIM_PASSES;
     let _plugin = executor::plugin_lock();
@@ -11060,8 +11053,7 @@ fn qwen38_27b_dflash_rings_are_a_pool_and_a_ring_moves_no_bit() {
     type RingHolds = Vec<(Option<usize>, usize, Option<usize>)>;
     let run = |rings: usize| -> (Vec<Vec<u32>>, RingHolds) {
         executor::reset();
-        let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-            .join("models/bench/qwen38-27b-Q4_K_M.gguf");
+        let path = PathBuf::from(tenta_test_models::path("")).join("bench/qwen38-27b-Q4_K_M.gguf");
         assert!(path.is_file(), "the test needs {}", path.display());
         let mut stepping = Stepping::open_seated(
             &path,
@@ -11209,8 +11201,7 @@ fn qwen38_27b_dflash_planned_follows_draft_what_direct_follows_draft() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let run = |stash_off: bool| -> Vec<Vec<u32>> {
         executor::reset();
-        let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-            .join("models/bench/qwen38-27b-Q4_K_M.gguf");
+        let path = PathBuf::from(tenta_test_models::path("")).join("bench/qwen38-27b-Q4_K_M.gguf");
         assert!(path.is_file(), "the test needs {}", path.display());
         let mut stepping = Stepping::open_seated(
             &path,
@@ -11885,13 +11876,13 @@ fn run_qwen35_verify_rows_are_the_rows_single_steps_answer(fp8: bool) {
 /// **Mutation.** Share one recurrent state between the seats, admit a batch before every step's
 /// rewind is checked, or let a recurrent seat rewind to a middle position: this fails.
 #[test]
-#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored on the M4"]
+#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored on the Apple GPU"]
 fn qwen35_two_seats_give_the_rows_each_gives_alone() {
     run_qwen35_two_seats_give_the_rows_each_gives_alone(false);
 }
 
 #[test]
-#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored on the M4"]
+#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored on the Apple GPU"]
 fn qwen35_fp8_two_seats_give_the_rows_each_gives_alone() {
     run_qwen35_two_seats_give_the_rows_each_gives_alone(true);
 }
@@ -12012,7 +12003,7 @@ fn run_qwen35_two_seats_give_the_rows_each_gives_alone(fp8: bool) {
 }
 
 #[test]
-#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored on the M4"]
+#[ignore = "reads the 0.5 GB Qwen3.5 0.8B file; run with --ignored on the Apple GPU"]
 fn a_batched_pool_shortage_refuses_before_any_seat_or_row_moves() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -12104,7 +12095,7 @@ fn a_batched_pool_shortage_refuses_before_any_seat_or_row_moves() {
 /// **Mutation.** Allocate a recurrent state the figures do not count, size the caches by another
 /// row, leave the scratch to the first pass, or keep a per-pass buffer: the figures and the ledger differ.
 #[test]
-#[ignore = "reads the 0.5 GB and 2.7 GB Qwen3.5 files; run with --ignored on the M4"]
+#[ignore = "reads the 0.5 GB and 2.7 GB Qwen3.5 files; run with --ignored on the Apple GPU"]
 fn the_hybrid_engines_buffers_are_the_placement_figures_on_the_device() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -12438,7 +12429,7 @@ fn qwen35_4b_streamed_from_disk_gives_the_rows_held_whole() {
 /// **Mutation.** Read a streamed plane at its arena offset rather than its slot offset, reuse a
 /// slot before its command buffer completed, or skip a layer's staging: a row differs.
 #[test]
-#[ignore = "reads a 4.5 GB model file twice; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file twice; run with --ignored on the Apple GPU"]
 fn bielik_7b_streamed_from_disk_gives_the_logits_held_whole() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -13300,7 +13291,7 @@ fn bielik_7b_every_layer_streamed_gives_the_logits_held_whole() {
 /// **Mutation.** Let the backend take the whole ceiling, or drop the window and tail or the cache
 /// from its fit: the resident layers pass the host's figure.
 #[test]
-#[ignore = "reads a 4.5 GB model file twice; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file twice; run with --ignored on the Apple GPU"]
 fn the_host_ledger_holds_what_the_backend_allocates_on_one_memory() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -13367,7 +13358,7 @@ fn the_host_ledger_holds_what_the_backend_allocates_on_one_memory() {
 /// **Mutation.** Name a slot for the pass without `stage_in_place`, leave a refused slot as read, or forget
 /// the first fault: the step is answered, the slot is not zeros or the second refusal differs.
 #[test]
-#[ignore = "reads a 4.5 GB model file; run with --ignored on the M4"]
+#[ignore = "reads a 4.5 GB model file; run with --ignored on the Apple GPU"]
 fn a_flipped_spill_byte_refuses_the_streamed_step_by_tensor_and_leaf() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -13436,7 +13427,7 @@ fn a_flipped_spill_byte_refuses_the_streamed_step_by_tensor_and_leaf() {
 /// through group 4 is answered, or the second prompt's row differs. Read the head at group shift zero, or the tied
 /// embedding row-major: the tokens differ.
 #[test]
-#[ignore = "reads the 0.5 GB and 2.7 GB Qwen3.5 files; run with --ignored on the M4"]
+#[ignore = "reads the 0.5 GB and 2.7 GB Qwen3.5 files; run with --ignored on the Apple GPU"]
 fn qwen35_hybrids_give_their_frozen_tokens_through_group_4() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -13532,8 +13523,7 @@ fn run_fp4_frozen(name: &str, frozen: Option<(u32, [u32; 4])>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models")
+    let path = PathBuf::from(tenta_test_models::path(""))
         .join("fp4")
         .join(name);
     assert!(
@@ -13658,7 +13648,7 @@ fn decode_profile_by_stage_of_a_resident_model() {
 #[ignore = "reads an 18 GB model file; run by hand, alone"]
 fn decode_profile_by_kernel_of_the_mxfp4() {
     decode_profile_of(
-        "models/fp4/qwen38-27b-mxfp4-w4a4.gguf",
+        "fp4/qwen38-27b-mxfp4-w4a4.gguf",
         crate::diagnostics::AppleDiagnostics {
             profile: Some(None),
             ..crate::diagnostics::AppleDiagnostics::default()
@@ -13667,10 +13657,10 @@ fn decode_profile_by_kernel_of_the_mxfp4() {
 }
 
 fn decode_profile(instruments: crate::diagnostics::AppleDiagnostics) {
-    decode_profile_of("models/bench/qwen38-27b-Q4_K_M.gguf", instruments);
+    decode_profile_of("bench/qwen38-27b-Q4_K_M.gguf", instruments);
 }
 
-/// [`decode_profile`] of the model at `model` under the home directory.
+/// [`decode_profile`] of the model at `model` under the test models' directory.
 fn decode_profile_of(model: &str, instruments: crate::diagnostics::AppleDiagnostics) {
     // the instruments are fixed once a process: in a process another test fixed them for, this one is skipped by
     // name (`scripts/apple-ignored-sweep.sh` runs it alone), never a failure somebody has to know about
@@ -13686,7 +13676,7 @@ fn decode_profile_of(model: &str, instruments: crate::diagnostics::AppleDiagnost
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory")).join(model);
+    let path = PathBuf::from(tenta_test_models::path("")).join(model);
     let mut stepping = Stepping::open(&path);
     let prompt: Vec<u32> = (0..512).map(|index| 1 + index as u32).collect();
     let started = std::time::Instant::now();
@@ -13789,8 +13779,7 @@ fn speculation_round_costs_of_a_resident_model() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let path = PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models/bench/qwen38-27b-Q4_K_M.gguf");
+    let path = PathBuf::from(tenta_test_models::path("")).join("bench/qwen38-27b-Q4_K_M.gguf");
     let mut stepping = Stepping::open_seated(
         &path,
         Seating::Bound {
@@ -13865,7 +13854,7 @@ fn speculation_round_costs_of_a_resident_model() {
 /// of 16 (the decode tile's width), as 200 + 200 + 200 + 31 + 9 (a ragged tail below the prompt
 /// kernel's floor of 32) and as 640 single steps (past the split attention's 160 positions) leaves
 /// the same cache and gives the same row bit for bit, shown by the deciding row and eight greedy
-/// continuations after each, on the plain cache and on the FP8 cache. The model is `~/models/bielik-7b-Q4_K_M.gguf`.
+/// continuations after each, on the plain cache and on the FP8 cache. The model is `bielik-7b-Q4_K_M.gguf` of the test models' directory.
 /// `cargo test --release --features apple-gpu chunk_width -- --ignored`
 #[test]
 #[ignore = "reads model files; run by hand"]
@@ -14335,10 +14324,10 @@ fn qwen38_27b_mxfp4_the_standing_cuts_hold_at_a_512_pass() {
     );
 }
 
-/// The stock Qwen3.8 27B `Q4_K_M` (`lmstudio-community`, 866 tensors), the file the backend runs, under `~/models`.
+/// The stock Qwen3.8 27B `Q4_K_M` (`lmstudio-community`, 866 tensors), the file the backend runs, under the test models' directory.
 const QWEN38_27B_STOCK: &str = "bench/qwen38-27b-Q4_K_M.gguf";
 
-/// The Qwen 3.6 27B NVFP4 (profile `amd-qwen36-nvfp4`), under `~/models`.
+/// The Qwen 3.6 27B NVFP4 (profile `amd-qwen36-nvfp4`), under the test models' directory.
 const QWEN36_27B_NVFP4: &str = "fp4/qwen36-27b-NVFP4.gguf";
 
 #[test]
@@ -15185,9 +15174,9 @@ fn qwen38_27b_stock_dspine_tables_answer_the_packed_product_and_the_head() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let target = home.join("models/bench/qwen38-27b-Q4_K_M.gguf");
-    let drafter = home.join("models/drafters/tencent-qwen3.8-27b-dspine-b16");
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let target = models.join("bench/qwen38-27b-Q4_K_M.gguf");
+    let drafter = models.join("drafters/tencent-qwen3.8-27b-dspine-b16");
     assert!(
         target.is_file() && drafter.join("model.safetensors").is_file(),
         "the test needs {} and {}",

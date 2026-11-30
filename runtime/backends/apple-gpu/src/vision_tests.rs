@@ -5,7 +5,7 @@
 // =============================================================================
 
 //! **Ignored, and loud when an input is missing.** the BF16 mmproj is
-//! `~/models/bench/mmproj-Qwen3.8-27B-BF16.gguf`; the patches and libmtmd's rows are the
+//! `bench/mmproj-Qwen3.8-27B-BF16.gguf` of the test models' directory; the patches and libmtmd's rows are the
 //! retained ones in `evidence/TF-P02-104/qwen-vl-reference`.
 
 use crate::device::MetalDevice;
@@ -15,8 +15,9 @@ use crate::whisper::EncoderKernels;
 use tenta_vision_tower::VisionTower;
 
 fn mmproj() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(home).join("models/bench/mmproj-Qwen3.8-27B-BF16.gguf")
+    std::path::PathBuf::from(tenta_test_models::path(
+        "bench/mmproj-Qwen3.8-27B-BF16.gguf",
+    ))
 }
 
 fn reference_file(name: &str) -> Vec<f32> {

@@ -4,19 +4,19 @@
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu whisper -- --ignored --nocapture
 // =============================================================================
 
-//! **Ignored, and loud when an input is missing.** `~/models/whisper/ggml-base.bin` is the pinned base file,
-//! `~/models/whisper/jfk-mel.f32` the Hugging Face log-mel of the JFK clip (`80 x 3000` f32 little endian,
+//! **Ignored, and loud when an input is missing.** `whisper/ggml-base.bin` of the test models' directory is the pinned base file,
+//! `whisper/jfk-mel.f32` of the test models' directory the Hugging Face log-mel of the JFK clip (`80 x 3000` f32 little endian,
 //! decompressed from `evidence/TF-P02-081/hf-reference-readiness-20261008`) and
-//! `~/models/whisper/jfk-encoder.f32` that model's encoder output (`1500 x 512` f32).
+//! `whisper/jfk-encoder.f32` of the test models' directory that model's encoder output (`1500 x 512` f32).
 
 use crate::device::MetalDevice;
 use crate::device_tests::DEVICE;
 use crate::whisper::{EncoderKernels, NamedTensor, PlaneKind, WhisperDims, WhisperEngine};
 
-/// An input of these tests, a fixed file under `~/models/whisper` (the tests are ignored and loud when it is missing).
+/// An input of these tests, a fixed file under `whisper` of the test models' directory (the tests are ignored and loud when it is missing).
 fn path(name: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("HOME").expect("a home directory"))
-        .join("models/whisper")
+    std::path::PathBuf::from(tenta_test_models::path(""))
+        .join("whisper")
         .join(name)
 }
 
@@ -219,7 +219,7 @@ fn whisper_base_on_the_jfk_clip() {
 /// `first`, a cache slot of the wrong seat), or sum the rows of the batched products in another
 /// order: a row differs and this fails.
 #[test]
-#[ignore = "reads the Whisper base file (~/models/whisper/ggml-base.bin)"]
+#[ignore = "reads the Whisper base file (whisper/ggml-base.bin of the test models)"]
 fn a_batched_decode_step_answers_each_seats_solo_row_bit_for_bit() {
     let file = std::fs::read(path("ggml-base.bin")).expect("the GGML file");
     // A window of deterministic pseudo-random log-mel values: the test compares two ways of running

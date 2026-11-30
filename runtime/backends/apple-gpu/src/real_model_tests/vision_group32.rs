@@ -18,10 +18,9 @@ use tenta_serving::vision_artifact::{VisionArtifact, vision_artifact_from_path};
 use tenta_vision_tower::VisionTower;
 
 fn mmproj() -> PathBuf {
-    {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("models/bench/mmproj-Qwen3.8-27B-BF16.gguf")
-    }
+    PathBuf::from(tenta_test_models::path(
+        "bench/mmproj-Qwen3.8-27B-BF16.gguf",
+    ))
 }
 
 fn reference_patches(name: &str) -> Vec<f32> {

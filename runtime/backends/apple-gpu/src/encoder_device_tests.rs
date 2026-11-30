@@ -46,7 +46,7 @@ fn close(got: &[f32], want: &[f64], tolerance: f64) {
 }
 
 #[test]
-#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 #[allow(clippy::too_many_lines)]
 fn encoder_primitives_match_independent_arithmetic() {
     let device = MetalDevice::open_default().expect("designated Metal device");
@@ -316,7 +316,7 @@ fn encoder_primitives_match_independent_arithmetic() {
 }
 
 #[test]
-#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn affine_products_and_gather_read_every_exact_setting() {
     use crate::shape::GemmShape;
     use tenta_execution_artifact::AffineResident;
@@ -435,7 +435,7 @@ fn affine_products_and_gather_read_every_exact_setting() {
 /// dispatch over the three and one dispatch per input write the same bytes, for the generic
 /// kernel's width and the matrix units' widths.
 #[test]
-#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 #[allow(clippy::too_many_lines)]
 fn packed_attention_inputs_answer_the_bits_of_each_alone() {
     let device = MetalDevice::open_default().expect("designated Metal device");
@@ -584,7 +584,7 @@ fn affine_resident(bits: u32, group: usize, rows: usize, columns: usize) -> Vec<
 /// 32, 64 and 128), a matrix of one K group (at most `NAXD_SMALL_BYTES`) and one of four (above it), the tokens
 /// batched (two full tiles of 16 and a tail) and each alone, against the prompt product over the same input.
 #[test]
-#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
     use crate::shape::{GemmShape, GemvShape};
     use tenta_execution_artifact::AffineResident;
@@ -694,7 +694,7 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
 /// (`ENCODER_DECODE_MAX_TOKENS`) and the prompt product from 192. Each row count is run through both kernels over the
 /// same input and every element compared.
 #[test]
-#[ignore = "opens the designated Metal device; run alone on the M4"]
+#[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder() {
     use crate::shape::{GemmShape, GemvShape};
     use tenta_execution_artifact::AffineResident;

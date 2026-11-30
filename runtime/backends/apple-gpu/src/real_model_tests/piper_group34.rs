@@ -120,10 +120,8 @@ fn a_sealed_voice_speaks_through_group_34_what_the_onnx_voice_speaks() {
     let _plugin = executor::plugin_lock();
     let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
     executor::reset();
-    let path = {
-        PathBuf::from(std::env::var_os("HOME").expect("a home"))
-            .join("models/tts/en_US-ljspeech-medium.onnx")
-    };
+    let path =
+        { PathBuf::from(tenta_test_models::path("")).join("tts/en_US-ljspeech-medium.onnx") };
     let artifact = voice_artifact_from_path(&path).expect("the artifact");
     let onnx = std::fs::read(&path).expect("the voice");
     let config_path = format!("{}.json", path.display());

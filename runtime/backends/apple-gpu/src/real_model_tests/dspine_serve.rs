@@ -260,9 +260,9 @@ fn empty_seats(stepping: &mut Stepping) {
 #[ignore = "reads the 16.8 GB stock Qwen 3.8 27B Q4_K_M file, the 4 GB DSpine drafter and slice A1's prompts; run with --ignored"]
 fn qwen38_27b_stock_dspine_serves_the_texts_speculation_off_serves() {
     use std::sync::Arc;
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let target = home.join("models/bench/qwen38-27b-Q4_K_M.gguf");
-    let drafter = home.join("models/drafters/tencent-qwen3.8-27b-dspine-b16");
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let target = models.join("bench/qwen38-27b-Q4_K_M.gguf");
+    let drafter = models.join("drafters/tencent-qwen3.8-27b-dspine-b16");
     let Some(directory) = dumps() else {
         eprintln!("\n!!!!!! SKIPPED, NOT PASSED: slice A1's dumps are not on this machine\n");
         return;
@@ -453,9 +453,9 @@ fn qwen38_27b_stock_dspine_serves_the_texts_speculation_off_serves() {
 #[ignore = "reads the 16.8 GB stock Qwen 3.8 27B Q4_K_M file and the 4 GB DSpine drafter; run with --ignored"]
 fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
     use std::sync::Arc;
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let target = home.join("models/bench/qwen38-27b-Q4_K_M.gguf");
-    let drafter = home.join("models/drafters/tencent-qwen3.8-27b-dspine-b16");
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let target = models.join("bench/qwen38-27b-Q4_K_M.gguf");
+    let drafter = models.join("drafters/tencent-qwen3.8-27b-dspine-b16");
     assert!(
         target.is_file() && drafter.join("model.safetensors").is_file(),
         "the test needs {} and {}",
@@ -718,9 +718,9 @@ fn qwen38_27b_dspine_rings_are_records_under_one_budget() {
 #[ignore = "reads the 16.8 GB stock Qwen 3.8 27B Q4_K_M file and the 4 GB DSpine drafter; run with --ignored"]
 fn qwen38_27b_dspine_at_a_128_row_pass_holds_the_target_scratch_to_its_price() {
     use std::sync::Arc;
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let target = home.join("models/bench/qwen38-27b-Q4_K_M.gguf");
-    let drafter = home.join("models/drafters/tencent-qwen3.8-27b-dspine-b16");
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let target = models.join("bench/qwen38-27b-Q4_K_M.gguf");
+    let drafter = models.join("drafters/tencent-qwen3.8-27b-dspine-b16");
     if !target.is_file() || !drafter.join("model.safetensors").is_file() {
         eprintln!(
             "\n!!!!!! SKIPPED, NOT PASSED: the test needs {} and {}\n",
@@ -867,9 +867,9 @@ fn report(name: &str, clients: usize, served: &Served, costs: &Costs) {
 #[ignore = "reads the 16.8 GB stock Qwen 3.8 27B Q4_K_M file twice and the 4 GB DSpine drafter; run with --ignored"]
 fn qwen38_27b_dspine_beside_the_streamed_model_drafts_as_beside_the_whole() {
     use std::sync::Arc;
-    let home = PathBuf::from(std::env::var_os("HOME").expect("a home directory"));
-    let target = home.join("models/fp4/qwen38-27b-Q4_K_M.gguf");
-    let drafter = home.join("models/drafters/tencent-qwen3.8-27b-dspine-b16");
+    let models = PathBuf::from(tenta_test_models::path(""));
+    let target = models.join("fp4/qwen38-27b-Q4_K_M.gguf");
+    let drafter = models.join("drafters/tencent-qwen3.8-27b-dspine-b16");
     if !target.is_file() || !drafter.join("model.safetensors").is_file() {
         eprintln!(
             "\n!!!!!! SKIPPED, NOT PASSED: the test needs {} and {}\n",

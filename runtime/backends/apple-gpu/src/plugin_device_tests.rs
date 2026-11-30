@@ -1639,7 +1639,7 @@ fn vm_stat_pages(output: &str, label: &str) -> u64 {
 /// **Mutation.** Read `vm.page_pageable_internal_count` or `vm.page_inactive_count` for the
 /// file-backed pages: the comparison fails.
 #[test]
-#[ignore = "requires the M4; compares the kernel counters with the vm_stat tool"]
+#[ignore = "requires the Apple GPU; compares the kernel counters with the vm_stat tool"]
 fn the_control_room_counters_are_the_ones_vm_stat_reports() {
     const TOLERANCE: u64 = 2_000;
     // On Darwin 27 (M5 Max, 128 GB) `vm_stat` reports "Pages free" a steady ~15,000 pages (about

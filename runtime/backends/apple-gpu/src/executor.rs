@@ -3710,7 +3710,7 @@ mod backend_front_tests {
 
     #[cfg(all(feature = "apple-gpu", target_arch = "aarch64", target_os = "macos"))]
     #[test]
-    #[ignore = "requires the M4 with this test's single Apple backend incarnation"]
+    #[ignore = "requires the Apple GPU with this test's single Apple backend incarnation"]
     fn two_device_fronts_keep_one_physical_baseline_and_one_control_charge() {
         let _turn = crate::device_tests::DEVICE
             .lock()
