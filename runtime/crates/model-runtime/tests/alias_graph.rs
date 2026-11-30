@@ -335,6 +335,66 @@ fn a_flatten_builds_the_head_of_its_reshape() {
     }
 }
 
+/// **A ReduceMean over a plane is the GlobalAveragePool** (ADR-0045 amendment of 2026-11-30, the mean of a plane): over axes 2 and 3 of a
+/// value of four dimensions, written in either order and from either end, keeping the dimensions, it builds the head of the
+/// GlobalAveragePool of the same operand, so every backend that runs that runs this, with its sum. Over the last axis it stays a
+/// ReduceMean; over any other axes, on any other rank, and as a ReduceMax, it is refused by its axes.
+/// **Mutation caught:** the plane read as any two axes; the rule given to ReduceMax; the rank not asked; the node kept a ReduceMean in the
+/// head (its record's two fields, its own entry).
+#[test]
+fn a_reduce_mean_over_a_plane_builds_the_head_of_the_global_average_pool() {
+    let reduce = |op: &str, dims: &[u64], axes: &[i64], out: &[u64]| {
+        build(&model(
+            &[node(
+                op,
+                &["x"],
+                &["y"],
+                &[ints_attribute("axes", axes), int_attribute("keepdims", 1)],
+            )],
+            &[],
+            &[value_info("x", dims)],
+            &value_info("y", out),
+            11,
+        ))
+    };
+    let pool = build(&model(
+        &[node("GlobalAveragePool", &["x"], &["y"], &[])],
+        &[],
+        &[value_info("x", &[2, 3, 4, 5])],
+        &value_info("y", &[2, 3, 1, 1]),
+        11,
+    ))
+    .expect("the GlobalAveragePool builds");
+    for axes in [[2_i64, 3], [3, 2], [-2, -1], [-1, 2]] {
+        let mean = reduce("ReduceMean", &[2, 3, 4, 5], &axes, &[2, 3, 1, 1])
+            .unwrap_or_else(|e| panic!("axes {axes:?}: {e}"));
+        assert!(same_head(&mean, &pool), "axes {axes:?}");
+    }
+    // the last axis alone is the ReduceMean it was
+    let last = reduce("ReduceMean", &[2, 3, 4, 5], &[3], &[2, 3, 4, 1]).expect("the last axis");
+    assert!(!same_head(&last, &pool));
+    for (op, dims, axes, out) in [
+        (
+            "ReduceMean",
+            &[2_u64, 3, 4, 5][..],
+            &[1_i64, 2][..],
+            &[2_u64, 1, 1, 5][..],
+        ),
+        ("ReduceMean", &[2, 3, 4, 5], &[1, 3], &[2, 1, 4, 1]),
+        ("ReduceMean", &[2, 3, 4, 5], &[3, 3], &[2, 3, 4, 1]),
+        ("ReduceMean", &[2, 3, 4, 5], &[1, 2, 3], &[2, 1, 1, 1]),
+        ("ReduceMean", &[3, 4, 5], &[1, 2], &[3, 1, 1]),
+        ("ReduceMean", &[1, 2, 3, 4, 5], &[2, 3], &[1, 2, 1, 1, 5]),
+        ("ReduceMax", &[2, 3, 4, 5], &[2, 3], &[2, 3, 1, 1]),
+    ] {
+        let refused = reduce(op, dims, axes, out).expect_err("not a plane's mean");
+        assert!(
+            refused.contains("axes"),
+            "{op} {dims:?} {axes:?}: {refused}"
+        );
+    }
+}
+
 /// **A Split-11 is the Split-13 of the same sizes**: its `split` attribute, or equal parts where it names none, builds the head of the
 /// opset 13 node that takes the sizes as an operand.
 /// **Mutation caught:** the attribute not read (the sizes `[1, 3]` become equal parts and the node is refused or differs); the row

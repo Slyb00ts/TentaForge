@@ -914,6 +914,10 @@ fn broadcast_shapes(a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
 /// The resolved list a Flatten's rule leaves for its record: the shape of the Reshape it is.
 const FLATTEN_SHAPE: &str = "shape";
 
+/// The mark a ReduceMean's rule leaves where the node is the mean of a plane: the head names GlobalAveragePool-1 for it, whose record
+/// holds no field (ADR-0045 amendment of 2026-11-30, the mean of a plane).
+const PLANE_MEAN: &str = "plane-mean";
+
 /// A node's inferred result shape and its record's resolved lists.
 type NodeInference = (Vec<u64>, BTreeMap<&'static str, Vec<i64>>);
 
@@ -1161,6 +1165,23 @@ fn infer(
         OnnxOperator::ReduceMean | OnnxOperator::ReduceMax => {
             let rank = i64::try_from(x.len()).unwrap_or(0);
             let axes = record_ints(schema, "axes").unwrap_or_default();
+            // the mean over axes 2 and 3 of a value of four dimensions is the mean of each plane, which is GlobalAveragePool's: the
+            // node is that one (its sum's order, its division), and the head names it so
+            if schema.entry().operator == OnnxOperator::ReduceMean && rank == 4 && axes.len() == 2 {
+                let mut plane: Vec<i64> = axes
+                    .iter()
+                    .map(|axis| if *axis < 0 { *axis + rank } else { *axis })
+                    .collect();
+                plane.sort_unstable();
+                if plane == [2, 3] {
+                    let mut out = x;
+                    for extent in out.iter_mut().skip(2) {
+                        *extent = 1;
+                    }
+                    resolved.insert(PLANE_MEAN, Vec::new());
+                    return Ok((out, resolved));
+                }
+            }
             let (&[axis], true) = (axes.as_slice(), rank > 0) else {
                 return Err(Rule::AttributeShape("axes"));
             };
@@ -1721,6 +1742,10 @@ fn fields_of(
             .into_iter()
             .collect();
     }
+    // a ReduceMean of a plane is the GlobalAveragePool its head names, whose record holds no field
+    if resolved.contains_key(PLANE_MEAN) {
+        return Vec::new();
+    }
     let mut fields = Vec::new();
     for (attribute, value) in entry.attributes.iter().zip(schema.record().values()) {
         if let Some(values) = resolved.get(attribute.name) {
@@ -1804,6 +1829,8 @@ struct Kept<'d> {
     data: Vec<(usize, &'d str)>,
     /// A constant list node: the head names Constant-11 for it, whatever node of the source it stands for.
     list: bool,
+    /// A ReduceMean of a plane: the head names GlobalAveragePool-1 for it.
+    plane_mean: bool,
 }
 
 impl Kept<'_> {
@@ -1813,6 +1840,11 @@ impl Kept<'_> {
             tenta_ir::onnx_schema::ONNX_SCHEMA_TABLE
                 .iter()
                 .find(|entry| entry.operator == OnnxOperator::Constant)
+                .unwrap_or(self.schema.entry())
+        } else if self.plane_mean {
+            tenta_ir::onnx_schema::ONNX_SCHEMA_TABLE
+                .iter()
+                .find(|entry| entry.operator == OnnxOperator::GlobalAveragePool)
                 .unwrap_or(self.schema.entry())
         } else {
             self.schema.entry()
@@ -2921,6 +2953,7 @@ where
                 fields,
                 data: Vec::new(),
                 list: true,
+                plane_mean: false,
             });
             continue;
         }
@@ -3368,6 +3401,7 @@ where
                 fields,
                 data,
                 list: false,
+                plane_mean: false,
             });
             drop(folded);
             materialized.release(folded_bytes);
@@ -3384,6 +3418,7 @@ where
             return Err(refuse(target, node_refusal(Rule::ResultExtent)));
         }
         let fields = fields_of(&schema, &resolved, &folded);
+        let plane_mean = resolved.contains_key(PLANE_MEAN);
         // a comparison gives a bool; a Cast gives the type it names; the rest keep the float
         let result_dtype = match operator {
             OnnxOperator::Equal => ONNX_BOOL,
@@ -3424,6 +3459,7 @@ where
             fields,
             data,
             list: false,
+            plane_mean,
         });
         // The folded vectors go with the node; what its record keeps of them the rules bounded
         // (eight or sixteen elements), and that is structure.
