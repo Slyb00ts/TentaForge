@@ -925,7 +925,7 @@ fn admitted_width(
 /// told by the file's SHA-256 as the profile bindings are; a file no family lists keeps `(1, 1)`.
 ///
 /// A backend that runs a call's requests at once on the load's seats loads the detectors it measured
-/// faster that way with four seats and a call of four, memory linear in the seats
+/// faster that way with several seats and a call as wide (four, eight where its row says so), memory linear in the seats
 /// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
 /// per request, and since 2026-12-01 the pose and face graphs, 13 to 15 % less a request with eight
 /// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86, and MoveNet's cut,
@@ -934,7 +934,10 @@ fn admitted_width(
 /// clients, and on the palm detector's and the hand landmarks' cuts, with the byte input, 17 to 29 % less with eight and 32 clients
 /// and 6 to 16 % to one, and nothing or a loss on the others, whose dispatches are the card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
 /// the seats side by side in one command buffer, on its five detectors of one frame size, and since 2026-12-01 on
-/// HSEmotion, 35 to 44 % less a request with eight and 32 clients and nothing to one). The CPU
+/// HSEmotion, 35 to 44 % less a request with eight and 32 clients and nothing to one; with sixteen body readers since
+/// 2026-12-01, eight seats and a call of eight on YOLOX-tiny (3 to 3.5 % less a request with 32 clients), the face graph
+/// (4 % with eight, 2 % with 32) and HSEmotion (16 % with eight, 7 % with 32), where YuNet was slower and SCRFD and the
+/// pose graph within 1 % either way). The CPU
 /// backend runs a call's requests one after another, so seats beyond one buy nothing there and are
 /// not taken; the PP-OCR detector keeps one seat on the Apple GPU, where four of its seats do not fit
 /// the graph account beside the other models. The recognition
@@ -972,7 +975,7 @@ fn family_of_digest(digest: &[u8; 32], realization: &str) -> (u32, u32) {
 /// **The detectors a backend loads with several seats and a call as wide**, by the backend's own
 /// measurement: `(realization, seats and requests a call, profile names)`, a row a width. A backend
 /// that is not here, and a detector no row of its names, keep one seat and a call of one.
-const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
+const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 4] = [
     (
         NVIDIA_REALIZATION_ID,
         4,
@@ -1001,14 +1004,12 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
     (
         APPLE_GPU_REALIZATION_ID,
         4,
-        &[
-            "yunet-v1",
-            "scrfd-v1",
-            "yolox-v1",
-            "yolo-pose-v1",
-            "yolo-face-v1",
-            "hsemotion-v1",
-        ],
+        &["yunet-v1", "scrfd-v1", "yolo-pose-v1"],
+    ),
+    (
+        APPLE_GPU_REALIZATION_ID,
+        8,
+        &["yolox-v1", "yolo-face-v1", "hsemotion-v1"],
     ),
 ];
 
@@ -3304,17 +3305,13 @@ mod tests {
             ]
         );
         let apple = super::APPLE_GPU_REALIZATION_ID;
-        assert_eq!(
-            wide(apple),
-            [
-                "yunet-v1",
-                "yolox-v1",
-                "scrfd-v1",
-                "yolo-face-v1",
-                "yolo-pose-v1",
-                "hsemotion-v1"
-            ]
-        );
+        assert_eq!(wide(apple), ["yunet-v1", "scrfd-v1", "yolo-pose-v1"]);
+        let eight: Vec<&str> = super::DETECTION_PROFILES
+            .iter()
+            .filter(|profile| super::family_of_digest(&profile.fingerprints[0], apple) == (8, 8))
+            .map(|profile| profile.name)
+            .collect();
+        assert_eq!(eight, ["yolox-v1", "yolo-face-v1", "hsemotion-v1"]);
         assert_eq!(
             super::family_of_digest(&PPOCR_REC_PICK_SOURCE, apple),
             (1, 8)
