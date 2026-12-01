@@ -1004,6 +1004,32 @@ impl HttpServer {
                                 &mut queue, entry, ports, graphs, slots, clock, audit, bounds,
                             );
                         }
+                        // **while the held call still runs, the next grows toward its width** from what arrives: a call put
+                        // on its way at once runs narrower, and on a graph the device bounds that costs more than the
+                        // overlap saves. Other device work stops the gathering, so it keeps its order.
+                        while group.len() < width
+                            && backlog.is_empty()
+                            && !held_finished(graphs, &held)
+                        {
+                            match from_readers.recv_timeout(GATHER_TICK) {
+                                Ok(ToLoop::Run {
+                                    index: other,
+                                    prepared,
+                                    reply,
+                                }) if other == index && !reply.gone() => {
+                                    group.push((prepared, reply));
+                                }
+                                Ok(message) if message.runs_nothing() => {
+                                    self.handle(
+                                        message, entry, ports, graphs, clock, audit, slots,
+                                        &mut queue, report,
+                                    );
+                                }
+                                Ok(message) => backlog.push_back(message),
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
                         let next = submit_together(entry, graphs, clock, audit, index, group);
                         // the call before is answered once this one is on its way
                         settle_held(entry, graphs, clock, audit, &mut held);
@@ -1342,6 +1368,16 @@ fn finish_together(
     }
 }
 
+/// **Whether the call the loop holds has finished on the device** (no wait), or there is none.
+fn held_finished(graphs: &mut GraphRoutes<'_>, held: &Option<HeldCall>) -> bool {
+    held.as_ref().is_none_or(|call| {
+        graphs
+            .graphs
+            .get_mut(call.index)
+            .is_none_or(|graph| call.held.finished(&mut **graph))
+    })
+}
+
 /// Answers the call the loop holds, if any.
 fn settle_held(
     entry: &mut ServingEntry,
@@ -1561,6 +1597,10 @@ fn refuse_at_capacity_on(stream: &mut TcpStream, refusal: &ServingRefusal) {
 /// wakes it at once; this covers a grant dropped unread on a reader's thread, a reader that left
 /// and a deadline.
 const GRANT_QUEUE_TICK: Duration = Duration::from_millis(50);
+
+/// **How often the loop asks whether its held call has finished while the next gathers requests** (ABI 67): short
+/// beside a call's device time (a millisecond and more), so the next call starts within this of the device going idle.
+const GATHER_TICK: Duration = Duration::from_micros(100);
 
 /// How often a request waiting in the grant queue asks whether its client has gone.
 const QUEUE_PROBE: Duration = Duration::from_secs(1);

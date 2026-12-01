@@ -1325,6 +1325,12 @@ pub trait GraphModel {
         PendingGraphRun::answered(answered)
     }
 
+    /// **Whether a submitted call has finished on the device** (ABI 67), with no wait: a call answered at its submit has.
+    fn finished(&mut self, pending: &PendingGraphRun) -> bool {
+        let _ = pending;
+        true
+    }
+
     /// **The answers of a submitted call**, in its requests' order; the seats it held are given back.
     fn settle(&mut self, pending: PendingGraphRun) -> ServingResult<Vec<GraphRun>> {
         match pending.state {

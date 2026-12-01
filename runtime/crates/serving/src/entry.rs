@@ -3267,6 +3267,13 @@ impl<R> HeldDetections<R> {
             .as_ref()
             .is_some_and(|(_, pending)| pending.in_flight())
     }
+
+    /// Whether the call is no longer running on the device: answered at its submit, or finished there.
+    pub(crate) fn finished(&self, graph: &mut dyn GraphModel) -> bool {
+        self.held
+            .as_ref()
+            .is_none_or(|(_, pending)| graph.finished(pending))
+    }
 }
 
 /// **One detection call put on its way**: its seats leased and its frames submitted ([`GraphModel::submit_many`]).

@@ -2860,6 +2860,48 @@ impl<'t> GraphSession<'t> {
         self.answers_of(call).map_err(CollectRefusal::collected)
     }
 
+    /// **Whether a call in flight has finished on the device** (ABI 67): done or failed, with no wait. A call no longer in
+    /// flight has.
+    ///
+    /// # Errors
+    /// The poll's refusal.
+    pub fn poll_many_on<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        call: &GraphCallInFlight,
+    ) -> Result<bool, GraphSessionRefusal> {
+        let failed = |refusal| GraphSessionRefusal::Plugin {
+            step: GraphStep::Run,
+            refusal,
+        };
+        let Some(ticket) = call.ticket else {
+            return Ok(true);
+        };
+        let ModelCall::RunGraph(prepared) = self
+            .port
+            .try_begin_call(ModelOperation::RunGraph)
+            .map_err(failed)?
+        else {
+            return Err(GraphSessionRefusal::Request("run operation"));
+        };
+        let mut prepared = prepared
+            .prepare(
+                source,
+                self.security,
+                &graph.model,
+                &graph.workspace,
+                call.slot,
+            )
+            .map_err(failed)?;
+        prepared.check_authenticated_owner().map_err(failed)?;
+        prepared.poll(ticket).settle_with(|answer| {
+            answer
+                .map(|state| state.state != tenta_device::plugin::repr::STEP_STATE_PENDING)
+                .map_err(failed)
+        })
+    }
+
     /// **The one admission, funding and plugin call of [`Self::run_many_on`] and [`Self::enqueue_many_on`]**: a run
     /// (`ticket` `None`) answers its outputs into the call's own storage; an enqueue leaves them to the collect.
     fn call_many_on<B>(
@@ -3532,6 +3574,19 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
                 self.session.execution.terminally_fenced(),
             ))),
         }
+    }
+
+    fn finished(&mut self, pending: &crate::ports::PendingGraphRun) -> bool {
+        let crate::ports::PendingState::InFlight(call) = &pending.state else {
+            return true;
+        };
+        // a poll that cannot be asked says finished: the settle that follows names the cause
+        let Ok(current) = self.source.current() else {
+            return true;
+        };
+        self.session
+            .poll_many_on(&current, &self.graph, call)
+            .unwrap_or(true)
     }
 
     fn settle(&mut self, pending: crate::ports::PendingGraphRun) -> ServingResult<Vec<GraphRun>> {
