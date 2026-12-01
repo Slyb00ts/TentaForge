@@ -834,7 +834,9 @@ pub(crate) fn execute_supertonic(
                 &donors,
                 &arguments.precision,
                 None,
-                true,
+                // the speech default's operands go to the estimator and the vocoder alone: the duration predictor and the
+                // text encoder move a clip's length (the GB10's served gate, ADR-0050 amendment of 2026-12-01)
+                matches!(graph, Graph::VectorEstimator | Graph::Vocoder),
             ) {
                 Ok(served) => {
                     drop(donors);

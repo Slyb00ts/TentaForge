@@ -791,7 +791,7 @@ const SIXTEEN_BIT_CONV_PROFILES: &[&str] = &["yolox-v1", "ppocr-det-v1"];
 /// The backend's answer names what ran.
 pub(crate) fn graph_plan(bytes: &[u8], speech: bool, options: &Options) -> Vec<Role> {
     if speech {
-        speech_plan_of(SPEECH_SIXTEEN_BIT, options)
+        speech_plan_of(SPEECH_OPERANDS, options)
     } else {
         graph_plan_of(tenta_serving::graph::detection_profile_name(bytes), options)
     }
@@ -815,20 +815,43 @@ fn graph_plan_of(profile: Option<&str>, options: &Options) -> Vec<Role> {
 /// operand, the Convs and the MatMuls, the sums `f32`.
 pub(crate) const ONE_OPERAND_TERM: u64 = 1;
 
-/// **Whether a speech graph's products take one binary16 term an operand by default** (the owner's decision of 2026-12-01):
-/// on only once the sound-quality gate (`scripts/speech-quality/speech_quality.sh` against the `f32` road) held on the
-/// backends that compute it; until then a speech graph computes in `f32`. `--precision exact` requires `f32` either way.
-const SPEECH_SIXTEEN_BIT: bool = false;
+/// **What a speech graph's products multiply** (ADR-0050 amendment of 2026-12-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the 16-bit words are the default's candidates, chosen by the served gate"
+    )
+)]
+pub(crate) enum SpeechOperands {
+    /// `f32` operands.
+    Exact,
+    /// Two binary16 terms an operand, the Convs alone (`FP16`, no term count).
+    Pairs,
+    /// One binary16 term an operand, the Convs and the MatMuls ([`ONE_OPERAND_TERM`]).
+    OneTerm,
+}
 
-/// **The plan of a speech graph** (a voice's graphs, the Supertonic road): one binary16 term an operand with `f32` sums
-/// where `sixteen` (the default of [`SPEECH_SIXTEEN_BIT`]), `f32` otherwise, and `f32` required under `--precision exact`.
-fn speech_plan_of(sixteen: bool, options: &Options) -> Vec<Role> {
+/// **A speech graph's default operands** (the owner's decision of 2026-12-01): 16-bit operands with `f32` sums only once the
+/// sound-quality gate (the served audio against the `f32` road, ONNX Runtime's TF32 default the bar) held on the backends
+/// that compute them; until then `f32`. Only the graphs that take it ([`load_graph_at`](crate::load_graph_at)'s `speech`: the
+/// Supertonic estimator and vocoder; the duration predictor and the text encoder move a clip's length) are sent it.
+/// `--precision exact` requires `f32` either way.
+const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::Exact;
+
+/// **The plan of a speech graph that takes the speech default**: `operands` as [`SpeechOperands`] names them, and `f32`
+/// required under `--precision exact`.
+fn speech_plan_of(operands: SpeechOperands, options: &Options) -> Vec<Role> {
     if options.umbrella == Some(Umbrella::Exact) {
-        activation_roles(Role::REQUIRED, F32_ACTIVATION, [0; 4])
-    } else if sixteen {
-        activation_roles(Role::PREFERRED, FP16, [ONE_OPERAND_TERM, 0, 0, 0])
-    } else {
-        activation_roles(Role::PREFERRED, F32_ACTIVATION, [0; 4])
+        return activation_roles(Role::REQUIRED, F32_ACTIVATION, [0; 4]);
+    }
+    match operands {
+        SpeechOperands::Exact => activation_roles(Role::PREFERRED, F32_ACTIVATION, [0; 4]),
+        SpeechOperands::Pairs => activation_roles(Role::PREFERRED, FP16, [0; 4]),
+        SpeechOperands::OneTerm => {
+            activation_roles(Role::PREFERRED, FP16, [ONE_OPERAND_TERM, 0, 0, 0])
+        }
     }
 }
 
@@ -2422,7 +2445,8 @@ mod tests {
             umbrella: Some(Umbrella::Exact),
             ..Options::default()
         };
-        let on = super::speech_plan_of(true, &default);
+        use super::SpeechOperands;
+        let on = super::speech_plan_of(SpeechOperands::OneTerm, &default);
         assert_eq!(on.len(), 2);
         for entry in &on {
             assert_eq!(
@@ -2431,18 +2455,28 @@ mod tests {
             );
         }
         assert_eq!(
-            encodings(&super::speech_plan_of(false, &default)),
+            encodings(&super::speech_plan_of(SpeechOperands::Exact, &default)),
             preferred(F32_ACTIVATION)
         );
-        for sixteen in [false, true] {
+        for entry in super::speech_plan_of(SpeechOperands::Pairs, &default) {
             assert_eq!(
-                encodings(&super::speech_plan_of(sixteen, &exact)),
+                (entry.requirement, entry.encoding, entry.parameters),
+                (Role::PREFERRED, FP16, [0; 4])
+            );
+        }
+        for operands in [
+            SpeechOperands::Exact,
+            SpeechOperands::Pairs,
+            SpeechOperands::OneTerm,
+        ] {
+            assert_eq!(
+                encodings(&super::speech_plan_of(operands, &exact)),
                 vec![(Role::REQUIRED, F32_ACTIVATION); 2]
             );
         }
         assert_eq!(
             super::graph_plan(b"a voice's graph", true, &default),
-            super::speech_plan_of(super::SPEECH_SIXTEEN_BIT, &default)
+            super::speech_plan_of(super::SPEECH_OPERANDS, &default)
         );
     }
 
