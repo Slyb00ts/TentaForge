@@ -1,6 +1,6 @@
 // =============================================================================
 // File: graph_chain_tests.rs
-// Description: The elementwise chains of the Metal graph engine bit for bit: a chain in the epilogue of every register tile and of the matrix-unit pointwise convolution against the plain kernel's output run through the chain's operations on the host, with per-channel (the shortcut), periodic, scalar, same-element and row sides (CHANNEL indexing off the shortcut), and the elementwise chain kernel (held-back values, HardSigmoid, per-channel, periodic and scalar sides) against the same host operations; each alone and as one element of a batch of three.
+// Description: The elementwise chains of the Metal graph engine bit for bit: a chain in the epilogue of every register tile and of the matrix-unit pointwise convolution against the plain kernel's output run through the chain's operations on the host, with per-channel (the shortcut), periodic, scalar, same-element and row sides (CHANNEL indexing off the shortcut), and the elementwise chain kernel (held-back values, HardSigmoid, Clip, per-channel, periodic and scalar sides) against the same host operations; each alone and as one element of a batch of three.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_chain -- --nocapture --test-threads=1
 // =============================================================================
 
@@ -29,7 +29,7 @@ const INNER: u32 = 2;
 const CHANNEL: u32 = 3;
 const SAVED: u32 = 4;
 
-/// One chain operation: its code (1 Relu, 3 HardSigmoid, 21 Add, 22 Sub, 23 Mul, 24 Div), whether
+/// One chain operation: its code (1 Relu, 3 HardSigmoid, 13 Clip, 21 Add, 22 Sub, 23 Mul, 24 Div), whether
 /// the stream is the left operand, the side's indexing, space, offset and parameters, and whether its
 /// result is held back.
 #[derive(Clone, Copy)]
@@ -109,6 +109,17 @@ fn host_chain(spaces: &Spaces<'_>, save_head: bool, ops: &[ChainOp], mut x: f32,
     for op in ops {
         match op.code {
             1 => x = if x > 0.0 || x.is_nan() { x } else { 0.0 },
+            13 => {
+                // Clip, its bounds in the parameters (a missing one an infinity)
+                if !x.is_nan() {
+                    if x < f32::from_bits(op.p1) {
+                        x = f32::from_bits(op.p1);
+                    }
+                    if x > f32::from_bits(op.p2) {
+                        x = f32::from_bits(op.p2);
+                    }
+                }
+            }
             3 => {
                 let v = f32::from_bits(op.p1) * x + f32::from_bits(op.p2);
                 let t = if v > 1.0 || v.is_nan() { 1.0 } else { v };
@@ -362,7 +373,7 @@ fn a_convolution_epilogue_chain_gives_the_plain_kernel_and_the_chain_bits_alone_
             // Eight operations, the epilogue's limit: a per-channel side (the shortcut), a periodic
             // side, a scalar, HardSigmoid, the held-back value, a same-element side, a row side
             // (CHANNEL indexing whose p1 and p2 are not the plane and the channels, so the kernel
-            // divides) and Relu.
+            // divides) and a Clip of both bounds (a Relu6's form).
             let mut ops = [
                 binary(21, true, CHANNEL, 2, (channel_at * 4) as u32),
                 binary(23, false, INNER, 2, (inner_at * 4) as u32),
@@ -371,7 +382,7 @@ fn a_convolution_epilogue_chain_gives_the_plain_kernel_and_the_chain_bits_alone_
                 binary(23, false, SAVED, 0, 0),
                 binary(22, false, SAME, 3, (side_at * 4) as u32),
                 binary(24, true, CHANNEL, 2, (rows_at * 4) as u32),
-                unary(1, 0, 0),
+                unary(13, (-0.75_f32).to_bits(), 1.5_f32.to_bits()),
             ];
             ops[0].p1 = plane as u32;
             ops[0].p2 = m as u32;
@@ -527,6 +538,11 @@ fn the_elementwise_chain_holds_values_back_and_gives_the_host_operations_bits_al
         binary(23, true, SAVED, 0, 0),
         binary(22, true, INNER, 2, (inner_at * 4) as u32),
         binary(24, false, SCALAR, 2, (scalar_at * 4) as u32),
+        unary(13, (-1.25_f32).to_bits(), f32::INFINITY.to_bits()),
+        unary(13, f32::NEG_INFINITY.to_bits(), 2.5_f32.to_bits()),
+        unary(13, 0.0_f32.to_bits(), 1.75_f32.to_bits()),
+        unary(13, f32::NAN.to_bits(), 1.5_f32.to_bits()),
+        unary(13, 1.25_f32.to_bits(), 0.5_f32.to_bits()),
         unary(1, 0, 0),
     ];
     ops[0].p1 = plane as u32;
@@ -594,7 +610,7 @@ fn the_elementwise_chain_holds_values_back_and_gives_the_host_operations_bits_al
         }
     }
     eprintln!(
-        "graph chain: {} operations (a held head, a held result, HardSigmoid, per-channel, periodic and scalar sides) over {channels} x {plane}, alone and in a batch of three, equal the host operations to_bits",
+        "graph chain: {} operations (a held head, a held result, HardSigmoid, Clip, per-channel, periodic and scalar sides) over {channels} x {plane}, alone and in a batch of three, equal the host operations to_bits",
         ops.len()
     );
 }

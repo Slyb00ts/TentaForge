@@ -1,6 +1,6 @@
 // =============================================================================
 // File: chain.rs
-// Description: The words of an elementwise chain of a Metal graph program in one dispatch: Add, Sub, Mul and Div with a stream operand and a scalar, same-shape or periodic one (or a result the chain held back), HardSigmoid and the parameterless unary operators; a chain that follows a convolution runs in that convolution's epilogue. Which dispatches run as one is the load's (the shared `group_steps`).
+// Description: The words of an elementwise chain of a Metal graph program in one dispatch: Add, Sub, Mul and Div with a stream operand and a scalar, same-shape or periodic one (or a result the chain held back), HardSigmoid, Clip and the parameterless unary operators; a chain that follows a convolution runs in that convolution's epilogue. Which dispatches run as one is the load's (the shared `group_steps`).
 // Example: let made = chain::group_step(engine, &members, None).ok_or_else(|| invalid("a group the chain kernels do not run"))?;
 // =============================================================================
 
@@ -53,6 +53,9 @@ const SAVED: u32 = 4;
 
 /// The unary code of HardSigmoid (its alpha and beta ride in the operation's two parameters).
 const HARD_SIGMOID: u32 = 3;
+/// The unary code of Clip: its bounds ride in the operation's two parameters, a missing one as an infinity (no value is
+/// below minus infinity or above plus infinity, so the bound changes nothing, as `g_unary`'s absent bound).
+const CLIP: u32 = 13;
 /// Bit of an operation word: hold the result back after this operation.
 const SAVE_AFTER: u32 = 1 << 15;
 /// The bits of an operation word that name its operand's space.
@@ -171,7 +174,7 @@ fn classify(engine: &GraphEngine, step: &Step<'_>) -> Option<Elem> {
     };
     if std::ptr::eq(step.pipeline, &engine.unary) {
         let code = words[5];
-        if !matches!(code, 1..=12) {
+        if !matches!(code, 1..=13) {
             return None;
         }
         return Some(Elem {
@@ -188,10 +191,21 @@ fn classify(engine: &GraphEngine, step: &Step<'_>) -> Option<Elem> {
                     p1: 0,
                     p2: 0,
                 },
-                params: if code == HARD_SIGMOID {
-                    [words[6], words[7]]
-                } else {
-                    [0, 0]
+                params: match code {
+                    HARD_SIGMOID => [words[6], words[7]],
+                    CLIP => [
+                        if words[8] & 1 != 0 {
+                            words[6]
+                        } else {
+                            f32::NEG_INFINITY.to_bits()
+                        },
+                        if words[8] & 2 != 0 {
+                            words[7]
+                        } else {
+                            f32::INFINITY.to_bits()
+                        },
+                    ],
+                    _ => [0, 0],
                 },
             },
         });

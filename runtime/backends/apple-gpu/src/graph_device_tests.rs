@@ -909,18 +909,20 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
     });
 }
 
-/// **A speech graph grouped answers the bytes of its list run dispatch by dispatch**, groups across a stream's axes of one
-/// included (the ADR-0045 amendment of 2026-12-01, a group across axes of one: the estimator's erf GELU reads its one-row
-/// pointwise Conv through a Squeeze, and the group runs it in that Conv's epilogue). Each of Supertonic-3's four graphs, as
-/// it is served, is loaded with every dispatch on its own, then grouped, and answers two inputs each: every output byte is
-/// equal, the grouped list runs no more dispatches, and at least one group crosses an axis of one (the estimator's).
+/// **A graph served from its file grouped answers the bytes of its list run dispatch by dispatch**: Supertonic-3's four
+/// graphs, with groups across a stream's axes of one (the ADR-0045 amendment of 2026-12-01, a group across axes of one: the
+/// estimator's erf GELU reads its one-row pointwise Conv through a Squeeze, and the group runs it in that Conv's epilogue),
+/// and the three cuts of MoveNet, the palm detector and the hand landmarks, whose Relu6 (a Clip) runs in its Conv's
+/// epilogue. Each graph, as it is served (`graph_file`), is loaded with every dispatch on its own, then grouped, and
+/// answers two inputs each: every output byte is equal, the grouped list runs no more dispatches, and at least one group
+/// crosses an axis of one (the estimator's).
 ///
 /// **Mutation.** `takes` refusing a group whose members' dimensions differ (the guard this test replaced): no group crosses
 /// an axis and the test fails. `chain::operand` reading a channel operand with its two periods swapped: the estimator answers
-/// other bytes.
+/// other bytes. `chain::classify` giving a Clip its two bounds swapped: the cuts answer other bytes.
 #[test]
 #[ignore = "runs the speech graphs on the Metal device through the plugin words"]
-fn the_speech_graphs_grouped_answer_the_ungrouped_bytes() {
+fn the_served_files_grouped_answer_the_ungrouped_bytes() {
     struct Grouping;
     impl Drop for Grouping {
         fn drop(&mut self) {
@@ -934,22 +936,48 @@ fn the_speech_graphs_grouped_answer_the_ungrouped_bytes() {
         ("latent_length", 96),
     ];
     const VOCODER: &[(&str, u64)] = &[("batch_size", 1), ("latent_length", 96)];
+    const NONE: &[(&str, u64)] = &[];
     let mut graphs = Vec::new();
-    for (name, relative, bindings) in [
+    for (name, relative, cached, bindings) in [
         (
             "duration",
             "supertonic-3/onnx/duration_predictor.onnx",
+            true,
             TEXT,
         ),
-        ("text encoder", "supertonic-3/onnx/text_encoder.onnx", TEXT),
+        (
+            "text encoder",
+            "supertonic-3/onnx/text_encoder.onnx",
+            true,
+            TEXT,
+        ),
         (
             "estimator",
             "supertonic-3/onnx/vector_estimator.onnx",
+            true,
             LATENT,
         ),
-        ("vocoder", "supertonic-3/onnx/vocoder.onnx", VOCODER),
+        ("vocoder", "supertonic-3/onnx/vocoder.onnx", true, VOCODER),
+        ("movenet", "onnx/movenet-lightning/model.onnx", false, NONE),
+        (
+            "palm",
+            "onnx/mediapipe-palm/palm_detection_mediapipe_2023feb.onnx",
+            false,
+            NONE,
+        ),
+        (
+            "hand",
+            "onnx/mediapipe-hand/handpose_estimation_mediapipe_2023feb.onnx",
+            false,
+            NONE,
+        ),
     ] {
-        match std::fs::read(tenta_test_models::cached(relative)) {
+        let place = if cached {
+            tenta_test_models::cached(relative)
+        } else {
+            tenta_test_models::path(relative)
+        };
+        match std::fs::read(place) {
             Ok(bytes) => graphs.push((
                 name,
                 tenta_serving::graph::graph_file(bytes, REALIZATION)
@@ -957,10 +985,15 @@ fn the_speech_graphs_grouped_answer_the_ungrouped_bytes() {
                     .0,
                 bindings,
             )),
-            Err(_) => eprintln!("SKIPPED in part: {name} is not cached"),
+            Err(_) => eprintln!("SKIPPED in part: {name} is not on this machine"),
         }
     }
-    assert!(!graphs.is_empty(), "no Supertonic-3 graph is cached");
+    for needed in ["estimator", "movenet", "palm", "hand"] {
+        assert!(
+            graphs.iter().any(|(name, ..)| *name == needed),
+            "{needed} is not on this machine: the test would hold neither the groups across axes of one nor a Clip"
+        );
+    }
     with_session(|session, source, _charges| {
         let _restore = Grouping;
         let mut across_axes = 0;

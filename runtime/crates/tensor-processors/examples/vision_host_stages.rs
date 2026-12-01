@@ -13,6 +13,8 @@
 //! - `D`: parts `[id (u64), the output lengths (u64 each, one part)]`; the outputs are read from `out`, one after another. Answers `[json]` with the detections in the
 //!   `/v1/vision/detect` form and ends the request. For an OCR request the json also names each line (its polygon, box, detection score and content width) and `in` holds every
 //!   line's recognition input without its right padding (`3 x 48 x content` binary32 values, channel-major), one after another.
+//! - `C`: parts `[profile name, model file bytes]`. Answers `[model bytes]`: the graph as tenta serves it where the profile cuts that file (its digest is one of the
+//!   cut's sources: MoveNet, the palm detector, the hand landmarks), the file unchanged otherwise, so the other engine runs the graph whose outputs `D` decodes.
 
 use std::{
     collections::HashMap,
@@ -320,6 +322,23 @@ fn detect(
     Ok(vec![json.into_bytes()])
 }
 
+/// `C`: the graph a profile serves of a model file (its cut, where the profile cuts that file).
+fn cut(parts: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+    use sha2::Digest as _;
+    let [name, file] = parts else {
+        return Err("C wants a profile and a model file".into());
+    };
+    let name = std::str::from_utf8(name).map_err(|_| "a profile name that is not UTF-8")?;
+    let profile = profile_named(name).ok_or("unknown profile")?;
+    let digest: [u8; 32] = sha2::Sha256::digest(file).into();
+    match profile.cut_of(&digest) {
+        Some(cut) => tenta_tensor_processors::cut_graph::with_cut(file, cut)
+            .map(|bytes| vec![bytes])
+            .map_err(|refusal| format!("cut: {refusal:?}")),
+        None => Ok(vec![file.clone()]),
+    }
+}
+
 fn main() -> ExitCode {
     let paths: Vec<String> = std::env::args().skip(1).collect();
     let [path_in, path_out] = paths.as_slice() else {
@@ -354,6 +373,7 @@ fn main() -> ExitCode {
         let answer = match opcode {
             b'P' => prepare(&mut state, &mut next, &parts, &shared_in),
             b'D' => detect(&mut state, &parts, &shared_in, &shared_out),
+            b'C' => cut(&parts),
             _ => Err("unknown opcode".into()),
         };
         let written = match answer {

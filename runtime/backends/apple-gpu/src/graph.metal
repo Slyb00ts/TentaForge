@@ -130,7 +130,7 @@ inline float chain_unary(uint code, float x) {
 
 // A chain of elementwise operations on the value `x` of element `i` of the result, the intermediate
 // results kept in registers. The block at word `base`: +0 the operation count | hold the first value
-// back << 8; operation k at base + 1 + 4k: +0 code (below 20 a unary operator of g_unary, 3 HardSigmoid
+// back << 8; operation k at base + 1 + 4k: +0 code (below 20 a unary operator of g_unary, 13 Clip with its bounds in +2/+3, 3 HardSigmoid
 // with alpha and beta in +2/+3 as f32 bits; 21 Add, 22 Sub, 23 Mul, 24 Div) | stream is a << 8 | side
 // indexing << 9 (0 same element, 1 one scalar, 2 i % p1, 3 (i / p1) % p2, 4 the value held back) | side
 // space << 12 | hold the result back << 15, +1 side offset, +2 p1, +3 p2. A convolution's epilogue names
@@ -229,6 +229,21 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
                 const float v = alpha * x[n] + beta;
                 const float t = (v > 1.0f || isnan(v)) ? 1.0f : v;
                 x[n] = t > 0.0f ? t : 0.0f;
+            }
+        } else if (code == 13u) {
+            // Clip: g_unary's expression, a missing bound written as an infinity
+            const float lo = as_type<float>(g.w[at_word + 2]), hi = as_type<float>(g.w[at_word + 3]);
+            for (uint n = 0; n < ROWS * PX; ++n) {
+                float r = x[n];
+                if (!isnan(r)) {
+                    if (r < lo) {
+                        r = lo;
+                    }
+                    if (r > hi) {
+                        r = hi;
+                    }
+                }
+                x[n] = r;
             }
         } else if (code < 20u) {
             for (uint n = 0; n < ROWS * PX; ++n) {

@@ -839,6 +839,7 @@ pub(crate) fn chain_kind(op: &GraphOp) -> Option<ChainOpKind> {
         GraphOp::Relu
         | GraphOp::Sigmoid
         | GraphOp::HardSigmoid { .. }
+        | GraphOp::Clip { .. }
         | GraphOp::Sqrt
         | GraphOp::Pow
         | GraphOp::Erf
