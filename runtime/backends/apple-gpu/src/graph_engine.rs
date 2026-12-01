@@ -183,6 +183,17 @@ pub(crate) static LAST_LIST_DISPATCHES: std::sync::atomic::AtomicUsize =
 /// times slower.
 pub(crate) const MATRIX_SPLIT_CELLS_A_BLOCK: u64 = 6;
 
+/// **Which convolutions the row product `g_conv_row` takes: a function of the convolution's own
+/// shape, nothing else** (never of a batch, a seat or a caller; a larger batch runs more outputs of
+/// the same sums). A 1x1 kernel with no padding over a plane of one position, so the output's plane
+/// is one position at any stride: the reduce and the expand of a squeeze-and-excitation block. The
+/// register tiles ran such a Conv before (no other rule takes a plane of one position), and the
+/// row product answers their bits (`graph_conv_tests` holds the two to the same bytes).
+pub(crate) fn conv_plane_is_one_position(words: &[u32; WORDS]) -> bool {
+    let [h, wd, kh, kw, ho, wo] = [11, 12, 15, 16, 17, 18].map(|slot| words[slot]);
+    (h, wd, kh, kw, ho, wo) == (1, 1, 1, 1, 1, 1) && words[21] == 0 && words[22] == 0
+}
+
 /// **Whether a matrix-unit convolution splits each cell's sum over a threadgroup's eight SIMD
 /// groups** (`g_conv_mu_split`, `g_conv_mu_s2_split`): a function of the convolution's shape
 /// alone, the `cells` of one batch element against the `blocks` of a cell's sum (taps by input
@@ -248,6 +259,8 @@ pub(crate) struct GraphEngine {
     conv_pointwise: MetalPipeline,
     conv_pointwise_chained: MetalPipeline,
     conv_tap: MetalPipeline,
+    conv_row: MetalPipeline,
+    conv_row_chained: MetalPipeline,
     conv_matrix: MetalPipeline,
     conv_matrix_chained: MetalPipeline,
     conv_strided: MetalPipeline,
@@ -534,6 +547,8 @@ impl GraphEngine {
             conv_pointwise: device.pipeline(&library, "g_conv_pw")?,
             conv_pointwise_chained: device.pipeline(&library, "g_conv_pw_chained")?,
             conv_tap: device.pipeline(&library, "g_conv_tap")?,
+            conv_row: device.pipeline(&library, "g_conv_row")?,
+            conv_row_chained: device.pipeline(&library, "g_conv_row_chained")?,
             conv_matrix: device.pipeline(&library, "g_conv_mu")?,
             conv_matrix_chained: device.pipeline(&library, "g_conv_mu_chained")?,
             conv_strided: device.pipeline(&library, "g_conv_mu_s2")?,
@@ -599,11 +614,14 @@ impl GraphEngine {
     }
 
     /// The kernel that runs `pipeline`'s convolution with the chain of words 31..63 in its epilogue,
-    /// for the register tiles and the matrix-unit kernels `g_conv_pw`, `g_conv_mu` and `g_conv_mu_s2`; `None` for any
-    /// other pipeline.
+    /// for the register tiles, the row product `g_conv_row` and the matrix-unit kernels `g_conv_pw`, `g_conv_mu` and
+    /// `g_conv_mu_s2`; `None` for any other pipeline.
     pub(crate) fn chained(&self, pipeline: &MetalPipeline) -> Option<&MetalPipeline> {
         if std::ptr::eq(pipeline, &self.conv_pointwise) {
             return Some(&self.conv_pointwise_chained);
+        }
+        if std::ptr::eq(pipeline, &self.conv_row) {
+            return Some(&self.conv_row_chained);
         }
         if std::ptr::eq(pipeline, &self.conv_strided) {
             return Some(&self.conv_strided_chained);
@@ -634,6 +652,15 @@ impl GraphEngine {
         let single_group = u64::from(words[25]) == m;
         let (unit_stride, no_pad_top) = (words[19] == 1 && words[20] == 1, words[21] == 0);
         let positions = h * wd;
+        // A plane of one position under a 1x1 kernel with no padding: the row product, one thread
+        // an output, in the register tiles' order of the sum (the same bits).
+        if conv_plane_is_one_position(&words) {
+            return Ok(Step {
+                pipeline: &self.conv_row,
+                words,
+                threads: usize::try_from(n * m).map_err(|_| invalid("a thread count"))?,
+            });
+        }
         if (kh, kw, single_group, h, wd) == (1, 1, true, ho, wo)
             && unit_stride
             && no_pad_top
@@ -1143,11 +1170,16 @@ impl GraphEngine {
                     .zip(labels.iter().chain(std::iter::repeat(&String::new())))
                     .map(|(step, label)| {
                         let function = step.pipeline.function();
-                        if function.starts_with("g_conv_c") || function.starts_with("g_conv_mu") {
+                        if function.starts_with("g_conv_c")
+                            || function.starts_with("g_conv_mu")
+                            || function.starts_with("g_conv_row")
+                        {
                             format!(
                                 "{} m={} cg={} k={} s={} wo={}{}",
                                 if function.starts_with("g_conv_mu") {
                                     "g_conv_mu"
+                                } else if function.starts_with("g_conv_row") {
+                                    "g_conv_row"
                                 } else {
                                     "g_conv"
                                 },
@@ -1376,6 +1408,8 @@ impl GraphEngine {
             &self.layernorm,
             &self.layernorm_row,
             &self.byte_table,
+            &self.conv_row,
+            &self.conv_row_chained,
         ]);
         all
     }

@@ -14,7 +14,7 @@
 //! its sum twice). The results between are never written, and the plan gives them no place.
 //!
 //! **A chain after a convolution is its epilogue** (the `_chained` kernels of `g_conv_tiled`,
-//! `g_conv_pw`, `g_conv_mu` and `g_conv_mu_s2`, chosen by the program alone): the output value
+//! `g_conv_row`, `g_conv_pw`, `g_conv_mu` and `g_conv_mu_s2`, chosen by the program alone): the output value
 //! the convolution holds, its bias added as before, is the chain's stream, and only the chain's
 //! final result is stored. The convolution's sum is untouched, so its bits are the plain kernel's,
 //! and every chain operation is the chain kernel's own. The tile a convolution takes follows its

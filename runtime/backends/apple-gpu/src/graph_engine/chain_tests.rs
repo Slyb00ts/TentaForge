@@ -217,12 +217,14 @@ mod device {
     }
 
     /// Where an operation takes an operand: the member before it, an earlier member, or the weights
-    /// (byte offset, stride: 0 one value, 1 the result's elements).
+    /// (byte offset, stride: 0 one value, 1 the result's elements), or a value a channel of the
+    /// weights (byte offset), which the dispatch reads over the result's `[batch, channels, plane]`.
     #[derive(Clone, Copy)]
     enum From {
         Stream,
         Member(usize),
         Weights(u32, u32),
+        Channel(u32),
     }
 
     /// One elementwise member: a unary code with its parameters, or a binary code with its operands.
@@ -232,18 +234,19 @@ mod device {
         Binary(u32, From, From),
     }
 
-    /// The dispatch of member `index` (`spec`), the member before it at `stream` and member `j` at
+    /// The dispatch of member `index` (`spec`) of a result of `shape` (`[batch, channels, plane]`), the member before it at `stream` and member `j` at
     /// `home(j)`, writing `dst`; and its operands as the load names them (`stream_source` is the
     /// stream's: the member before, or the value an elementwise head reads).
     fn member<'e>(
         engine: &'e GraphEngine,
-        total: u32,
+        shape: [u32; 3],
         spec: Spec,
         stream: (u32, u32),
         stream_source: GroupSource,
         home: &dyn Fn(usize) -> (u32, u32),
         dst: (u32, u32),
     ) -> (Step<'e>, Vec<GroupSource>) {
+        let total: u32 = shape.iter().product();
         let mut words = [0_u32; WORDS];
         words[0] = dst.0;
         words[1] = dst.1;
@@ -275,7 +278,9 @@ mod device {
                     From::Weights(offset, stride) => {
                         ((2, offset, stride), GroupSource::Value(1000 + offset))
                     }
+                    From::Channel(offset) => ((2, offset, 1), GroupSource::Value(1000 + offset)),
                 };
+                let by_channel = [a, b].map(|from| matches!(from, From::Channel(_)));
                 let ((a, a_source), (b, b_source)) = (read(a), read(b));
                 words[2] = a.0;
                 words[3] = a.1;
@@ -287,6 +292,22 @@ mod device {
                 words[9] = total;
                 words[17] = a.2;
                 words[25] = b.2;
+                if by_channel.contains(&true) {
+                    // rank 3: an operand a channel steps along the channels alone, any other
+                    // (one value an element) row-major
+                    words[6] = 3;
+                    words[9..12].copy_from_slice(&shape);
+                    for (at, (stride, channel)) in
+                        [(17, (a.2, by_channel[0])), (25, (b.2, by_channel[1]))]
+                    {
+                        let steps = if channel {
+                            [0, 1, 0]
+                        } else {
+                            [shape[1] * shape[2], shape[2], 1].map(|step| step * stride)
+                        };
+                        words[at..at + 3].copy_from_slice(&steps);
+                    }
+                }
                 words[44] = 1;
                 (
                     Step {
@@ -445,7 +466,15 @@ mod device {
             ]
         };
         const NAN_CASE: usize = 10;
-        let cases: [([usize; 8], Members, (bool, usize)); 11] = [
+        // operands a channel on both sides of the stream, and one an element between them
+        let by_channel: Members = |side0, side1, _| {
+            vec![
+                Spec::Binary(MUL, From::Stream, From::Channel(side0)),
+                Spec::Binary(ADD, From::Weights(side1, 1), From::Stream),
+                Spec::Binary(SUB, From::Channel(side1), From::Stream),
+            ]
+        };
+        let cases: [([usize; 8], Members, (bool, usize)); 16] = [
             ([0, 1, 40, 160, 0, 0, 0, 0], fourteen, (false, 14)),
             ([1, 16, 20, 20, 16, 1, 3, 1], eight, (true, 8)),
             ([1, 32, 16, 16, 64, 32, 1, 0], eight, (true, 8)),
@@ -467,11 +496,34 @@ mod device {
             ([1, 16, 20, 20, 16, 1, 3, 1], silu, (true, 2)),
             ([1, 8, 40, 48, 8, 8, 3, 1], silu_stream_first, (true, 2)),
             ([0, 1, 40, 160, 0, 0, 0, 0], nan_forms, (false, 8)),
+            // behind the row product (a plane of one position): eight operations, a value held
+            // back, the SiLU
+            // (in a batch, so an element's place is not its channel)
+            ([3, 37, 1, 1, 5, 37, 1, 0], eight, (true, 8)),
+            ([3, 37, 1, 1, 5, 37, 1, 0], by_channel, (true, 3)),
+            // and the same operands behind the register tiles
+            ([2, 8, 6, 5, 8, 8, 3, 1], by_channel, (true, 3)),
+            (
+                [1, 48, 1, 1, 1152, 48, 1, 0],
+                held_after_a_convolution,
+                (true, 5),
+            ),
+            ([1, 1152, 1, 1, 48, 1152, 1, 0], silu, (true, 2)),
         ];
         for (index, ([n, c, h, wd, m, cg, k, pad], members, wanted)) in
             cases.into_iter().enumerate()
         {
             let has_convolution = n != 0;
+            let shape = if has_convolution {
+                [
+                    n,
+                    m,
+                    (h + 2 * pad - k.max(1) + 1) * (wd + 2 * pad - k.max(1) + 1),
+                ]
+            } else {
+                [1, c, h * wd]
+            }
+            .map(|extent| extent as u32);
             let (ho, wo) = (h + 2 * pad - k.max(1) + 1, wd + 2 * pad - k.max(1) + 1);
             let total = if has_convolution {
                 n * m * ho * wo
@@ -577,7 +629,7 @@ mod device {
                     };
                     made.push(member(
                         &engine,
-                        total as u32,
+                        shape,
                         *spec,
                         stream,
                         source,
@@ -636,7 +688,7 @@ mod device {
                 longer[before].0.words[1] = offset;
                 longer.push(member(
                     &engine,
-                    total as u32,
+                    shape,
                     Spec::Unary(1, [0.0, 0.0]),
                     (space, offset),
                     GroupSource::Member(before),
@@ -663,7 +715,7 @@ mod device {
             }
         }
         eprintln!(
-            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values, four SiLU epilogues and the binary forms over NaNs give the bits of their members one by one"
+            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values, four SiLU epilogues, the binary forms over NaNs, and behind the row product of a plane of one position an epilogue of 8 and one of operands a channel in a batch of three, a held value and a SiLU (operands a channel behind the register tiles too) give the bits of their members one by one"
         );
     }
 }

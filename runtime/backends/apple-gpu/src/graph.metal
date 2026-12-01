@@ -401,6 +401,45 @@ template [[host_name("g_conv_c1p2_chained")]] kernel void g_conv_tiled<1, 2, tru
 template [[host_name("g_conv_c1p1")]] kernel void g_conv_tiled<1, 1, false>(GRAPH_ARGS_TYPES);
 template [[host_name("g_conv_c1p1_chained")]] kernel void g_conv_tiled<1, 1, true>(GRAPH_ARGS_TYPES);
 
+// A Conv-11 whose plane is one position (a 1x1 kernel, no padding, input and output planes 1x1: the reduce and
+// the expand of a squeeze-and-excitation block) as the row product it is: out[n][co] = sum over c of
+// x[n][first + c] * w[co][c] + bias[co], one thread an output. The products are added one at a time in channel
+// order from 0.0 (four are multiplied side by side, then added in order; contraction is off for the file) and
+// the bias last: g_conv_ref's order, so the bits are the register tiles'. Words as g_conv_ref; the thread count
+// is n * m. `g_conv_row_chained` runs the chain of words 31..63 (chain_values) on the value before it is stored.
+template <bool CHAINED>
+kernel void g_conv_row(GRAPH_ARGS) {
+    const uint c = g.w[10], m = g.w[13], cg = g.w[14];
+    if (id >= g.w[9] * m) {
+        return;
+    }
+    const uint co = id % m;
+    const uint batch = id / m;
+    device const float *x = SRC(2, 3) + ulong(batch) * c + (co / g.w[25]) * cg;
+    device const float *w = SRC(4, 5) + ulong(co) * cg;
+    float acc = 0.0f;
+    uint k = 0;
+    for (; k + 4 <= cg; k += 4) {
+        const float4 p = float4(x[k], x[k + 1], x[k + 2], x[k + 3]) * float4(w[k], w[k + 1], w[k + 2], w[k + 3]);
+        acc += p.x;
+        acc += p.y;
+        acc += p.z;
+        acc += p.w;
+    }
+    for (; k < cg; ++k) {
+        acc += x[k] * w[k];
+    }
+    float v = g.w[8] != 0 ? acc + SRC(6, 7)[co] : acc;
+    if (CHAINED) {
+        const ChainSpan span{batch * m + co, 0, co, 0, 1, 1, m};
+        chain_values<1, 1>(g, 31, &v, span, arena, outputs, weights, inputs);
+    }
+    DST(0, 1)[id] = v;
+}
+
+template [[host_name("g_conv_row")]] kernel void g_conv_row<false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_conv_row_chained")]] kernel void g_conv_row<true>(GRAPH_ARGS_TYPES);
+
 // Pointwise Conv-11 (1x1, stride 1, no padding, one group) as a matrix product on the matrix units:
 // out[n][co][p] = sum over c of w[co][c] * x[n][c][p] + bias[co], p over the h * w positions. The sum is
 // not in the reference's order (Conv is held to its dot bound, not to the bit). One threadgroup is eight

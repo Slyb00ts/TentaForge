@@ -212,8 +212,10 @@ const STRIDED_MATRIX_UNIT: [Shape; 6] = [
 
 // Shapes beside them the rules refuse, which keep the register tiles and the reference's bits: a 1x1
 // kernel over input channels that are no multiple of 8, a 3x3 over twelve, nine output columns, stride 2 with seven output columns and with
-// input channels that are no multiple of 8, a depthwise kernel, two groups.
-const KEPT_ON_TILES: [Shape; 7] = [
+// input channels that are no multiple of 8, a depthwise kernel, two groups, and a 1x1 kernel at stride 2 over a
+// 2x2 plane (one output position of a plane that is not one: the row product does not take it).
+const KEPT_ON_TILES: [Shape; 8] = [
+    [0, 1, 8, 2, 2, 8, 8, 1, 1, 1, 1, 2, 2, 0, 0, 1, 1, 8],
     [0, 1, 12, 13, 13, 24, 12, 1, 1, 13, 13, 1, 1, 0, 0, 1, 1, 24],
     [0, 1, 12, 13, 13, 24, 12, 3, 3, 13, 13, 1, 1, 1, 1, 1, 1, 24],
     [0, 1, 16, 13, 9, 24, 16, 3, 3, 13, 9, 1, 1, 1, 1, 1, 1, 24],
@@ -221,4 +223,16 @@ const KEPT_ON_TILES: [Shape; 7] = [
     [0, 1, 12, 26, 26, 32, 12, 3, 3, 13, 13, 2, 2, 1, 1, 1, 1, 32],
     [0, 1, 32, 13, 13, 32, 1, 3, 3, 13, 13, 1, 1, 1, 1, 1, 1, 1],
     [0, 1, 32, 13, 13, 32, 16, 3, 3, 13, 13, 1, 1, 1, 1, 1, 1, 16],
+];
+// Shapes the row product `g_conv_row` takes (`conv_plane_is_one_position`), beside the recorded ones: a
+// squeeze-and-excitation reduce and expand of a classifier, a batch over channel counts that are no multiple
+// of four, two groups at stride 2 in a batch, one channel into one, two channels, and seven into two.
+const ROW_PRODUCT: [Shape; 7] = [
+    [0, 1, 1152, 1, 1, 48, 1152, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 48],
+    [1, 1, 48, 1, 1, 1152, 48, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1152],
+    [1, 3, 37, 1, 1, 5, 37, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 5],
+    [0, 2, 6, 1, 1, 8, 3, 1, 1, 1, 1, 2, 2, 0, 0, 1, 1, 4],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1],
+    [0, 1, 2, 1, 1, 3, 2, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 3],
+    [1, 1, 7, 1, 1, 2, 7, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 2],
 ];

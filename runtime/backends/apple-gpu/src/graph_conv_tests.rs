@@ -84,9 +84,11 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
         .chain(MATRIX_UNIT.iter())
         .chain(STRIDED_MATRIX_UNIT.iter())
         .chain(KEPT_ON_TILES.iter())
+        .chain(ROW_PRODUCT.iter())
         .collect();
     let (mut runs, mut tile_runs, mut picked_tiled, mut picked_matrix, mut elements) =
         (0, 0, 0, 0, 0_usize);
+    let mut picked_rows = 0;
     let mut worst_ratio = 0.0_f32;
     for (index, shape) in shapes.iter().enumerate() {
         for (bias, special) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -102,8 +104,12 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
             let mut x = fill(seed + 1, x_len);
             let mut filter = fill(seed + 2, w_len);
             if special {
-                // An infinity and a NaN early in the input, an infinity in the filter.
-                if x_len > 1 {
+                // An infinity and a NaN early in the input, an infinity in the filter. On a plane
+                // of one position every output of a group reads every input of its batch element,
+                // so there only a batch has them (its last element is clean) and a lone element's
+                // outputs are decided by the weights' values below.
+                let one_position = crate::graph_engine::conv_plane_is_one_position(&words);
+                if x_len > 1 && (!one_position || n > 1) {
                     x[0] = f32::INFINITY;
                     x[x_len / 2] = f32::NAN;
                 }
@@ -120,6 +126,12 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                 if kh * kw > 2 && m > 1 {
                     filter[w_len - 1] = f32::INFINITY;
                     filter[cg * kh * kw + 2] = f32::NAN;
+                }
+                // And on a plane of one position (the row product): a NaN weight in the middle of
+                // the second output's row, an infinite one at the last channel of the last.
+                if one_position && m > 1 {
+                    filter[cg + cg / 2] = f32::NAN;
+                    filter[w_len - 1] = f32::INFINITY;
                 }
             }
             let mut weights = bytes_of(&filter);
@@ -212,7 +224,32 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
                 "shape #{index} {shape:?} left the register tiles for {}",
                 chosen.pipeline.function()
             );
-            if chosen.pipeline.function().starts_with("g_conv_c") {
+            // A plane of one position runs the row product, whose bytes are the register tiles'
+            // (a NaN's payload too: the two add the same products in the same order).
+            let on_row_product = chosen.pipeline.function() == "g_conv_row";
+            assert_eq!(
+                on_row_product,
+                crate::graph_engine::conv_plane_is_one_position(&words),
+                "shape #{index} {shape:?} runs {}",
+                chosen.pipeline.function()
+            );
+            assert!(
+                !ROW_PRODUCT.contains(shape) || on_row_product,
+                "shape #{index} {shape:?} left the row product for {}",
+                chosen.pipeline.function()
+            );
+            if on_row_product {
+                let tiled = engine.conv_tiled_step(words).expect("tiled step");
+                let tiles = run(tiled.pipeline, tiled.words, tiled.threads);
+                let rows = run(chosen.pipeline, chosen.words, chosen.threads);
+                assert!(
+                    tiles == rows,
+                    "shape #{index} {shape:?} bias {bias}: the row product differs from the register tiles at {:?}",
+                    tiles.iter().zip(&rows).position(|(a, b)| a != b)
+                );
+                picked_rows += 1;
+            }
+            if chosen.pipeline.function().starts_with("g_conv_c") || on_row_product {
                 let engine_run = run(chosen.pipeline, chosen.words, chosen.threads);
                 assert!(
                     reference == engine_run,
@@ -276,13 +313,14 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
         }
     }
     eprintln!(
-        "graph conv: {} shapes ({} recorded, {} edge, {} named for the matrix units, {} for them at stride 2, {} beside them kept on tiles), {runs} runs with and without bias and with infinities and a NaN, {tile_runs} tile launches (every tile each shape admits) compared with the reference, {elements} outputs per kernel, engine picked tiled {picked_tiled}, matrix-unit {picked_matrix} (worst finite error {worst_ratio:.3} of its bound); the tiled kernels equal the reference to_bits (NaN by NaN-ness)",
+        "graph conv: {} shapes ({} recorded, {} edge, {} named for the matrix units, {} for them at stride 2, {} beside them kept on tiles, {} named for the row product), {runs} runs with and without bias and with infinities and a NaN, {tile_runs} tile launches (every tile each shape admits) compared with the reference, {elements} outputs per kernel, engine picked tiled or the row product {picked_tiled} (the row product {picked_rows}, each equal to the register tiles byte for byte), matrix-unit {picked_matrix} (worst finite error {worst_ratio:.3} of its bound); the tiled kernels equal the reference to_bits (NaN by NaN-ness)",
         shapes.len(),
         RECORDED.len(),
         EDGES.len(),
         MATRIX_UNIT.len(),
         STRIDED_MATRIX_UNIT.len(),
-        KEPT_ON_TILES.len()
+        KEPT_ON_TILES.len(),
+        ROW_PRODUCT.len()
     );
 }
 
