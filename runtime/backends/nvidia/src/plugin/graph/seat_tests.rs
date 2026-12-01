@@ -146,7 +146,12 @@ impl Loaded {
             max_requests: self.seats as u32,
             conv_half: half,
             run: Some(Run {
-                kernels: Kernels::build(&self.card, Target::Sm86, half).expect("kernels"),
+                kernels: Kernels::build(
+                    &self.card,
+                    card_target(&self.card).expect("a target"),
+                    half,
+                )
+                .expect("kernels"),
                 seats: buffers,
                 streams,
                 byte_tables: byte_tables(
@@ -616,12 +621,12 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
         (
             "onnx/ppocrv5/ppocrv5_det.onnx",
             DET_BINDINGS,
-            [337, 99, 333, 95],
+            [337, 94, 333, 90],
         ),
         (
             "onnx/ppocrv5/ppocrv5_rec.onnx",
             REC_BINDINGS,
-            [361, 134, 353, 126],
+            [361, 123, 353, 115],
         ),
     ];
     let rules =
@@ -713,7 +718,7 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
         (
             "onnx/tts-supertonic-3/vocoder.onnx",
             &[("batch_size", 1), ("latent_length", 96)],
-            [153, 102, 153, 102],
+            [153, 101, 153, 101],
         ),
     ];
     let rules =
@@ -1365,5 +1370,172 @@ fn a_linear_resize_runs_through_the_executor_and_answers_the_definition() {
                 "request {k}, output {port}: in one call of two, not the bytes alone"
             );
         }
+    }
+}
+
+/// **A batch normalization and the Relu after it run as one chain and answer the CPU oracle**: a written graph of five inputs, `x` `[2, 4, 5,
+/// 6]` and its per-channel `scale`, `bias`, `mean` and `var` `[4]`, normalized and then clamped by a Relu, runs one `Which::Chain` dispatch
+/// (the five steps of `chain_form`'s BatchNormalization arm and the Relu) and no `Which::BatchNorm`. Two requests alone and both in one call on
+/// two seats answer `batchnorm_f32` then `relu_f32` in every bit of every number, a NaN a NaN; the values carry NaN, infinities, signed zeros
+/// and subnormals, and the variances a negative one and one of exactly `-epsilon`.
+///
+/// **Mutation.** The quotient's operands exchanged, or `mean` read where `var` is: an output differs.
+#[test]
+#[ignore = "opens the card"]
+fn a_batch_normalization_runs_as_a_chain_and_answers_the_oracle() {
+    use tenta_backend_cpu::graph_kernels as cpu;
+    use tenta_schedule::graph::{Dim, GraphNode};
+    let card = open_card();
+    let x_dims = [2_u64, 4, 5, 6];
+    let epsilon = 1e-3_f32;
+    let program = GraphProgram {
+        input_count: 5,
+        weight_count: 0,
+        dtypes: vec![66; 7],
+        dims: [
+            x_dims.to_vec(),
+            vec![4],
+            vec![4],
+            vec![4],
+            vec![4],
+            x_dims.to_vec(),
+            x_dims.to_vec(),
+        ]
+        .iter()
+        .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+        .collect(),
+        expressions: Vec::new(),
+        nodes: vec![
+            GraphNode {
+                op: GraphOp::BatchNormalization {
+                    epsilon: epsilon.to_bits(),
+                },
+                dtype: 66,
+                operands: vec![0, 1, 2, 3, 4],
+                result: 5,
+            },
+            GraphNode {
+                op: GraphOp::Relu,
+                dtype: 66,
+                operands: vec![5],
+                result: 6,
+            },
+        ],
+        outputs: vec![6],
+        input_symbols: vec![vec![0; 4], vec![0], vec![0], vec![0], vec![0]],
+        symbol_bounds: BTreeMap::new(),
+        work_per_request: 0,
+    };
+    let plan = Arc::new(plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan"));
+    let model = Loaded {
+        card: Arc::clone(&card),
+        program: Arc::new(program),
+        plan,
+        weights: card.alloc(16).expect("weights"),
+        seats: 2,
+    };
+    let values = |seed: u64, count: u64| -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                match z % 29 {
+                    0 => f32::NAN,
+                    1 => f32::from_bits(0x7fc0_1234),
+                    2 => f32::INFINITY,
+                    3 => f32::NEG_INFINITY,
+                    4 => -0.0,
+                    5 => f32::from_bits(1 + (z >> 8) as u32 % 0x007f_ffff),
+                    _ => {
+                        ((z >> 40) as f32 / 8_388_608.0 - 1.0)
+                            * 2_f32.powi((z >> 20) as i32 % 9 - 4)
+                    }
+                }
+            })
+            .collect()
+    };
+    let bytes_of = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let floats_of = |b: &[u8]| -> Vec<f32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    let count = x_dims.iter().product::<u64>();
+    let requests: Vec<[Vec<f32>; 5]> = (0..2_u64)
+        .map(|k| {
+            [
+                values(0x00b4_0000 + k, count),
+                vec![1.5, -0.25, 3.0, 0.75],
+                vec![0.125, -2.0, 0.0, 1.0],
+                vec![0.5, -0.75, 1.25, -3.0],
+                vec![0.5 + k as f32, -epsilon, 2.0, -3.0],
+            ]
+        })
+        .collect();
+    let oracle = |r: &[Vec<f32>; 5]| -> Vec<f32> {
+        let mut normal = vec![0_u8; count as usize * 4];
+        cpu::batchnorm_f32(
+            &bytes_of(&r[0]),
+            cpu::Dims::of(&x_dims).expect("dims"),
+            &bytes_of(&r[1]),
+            &bytes_of(&r[2]),
+            &bytes_of(&r[3]),
+            &bytes_of(&r[4]),
+            epsilon,
+            &mut normal,
+        );
+        let mut out = vec![0_u8; count as usize * 4];
+        cpu::relu_f32(&normal, &mut out, count as usize);
+        floats_of(&out)
+    };
+    let same = |got: &[u8], want: &[f32]| {
+        let got = floats_of(got);
+        got.len() == want.len()
+            && got
+                .iter()
+                .zip(want)
+                .all(|(g, w)| g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()))
+    };
+    let inputs: Vec<Vec<Vec<u8>>> = requests
+        .iter()
+        .map(|r| r.iter().map(|port| bytes_of(port)).collect())
+        .collect();
+    let mut claim = model.claim(1, false, false);
+    let alone: Vec<Vec<Vec<u8>>> = (0..2)
+        .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+        .collect();
+    let kernels: Vec<Which> = claim
+        .run
+        .as_ref()
+        .and_then(|run| run.prepared.as_ref())
+        .expect("prepared")
+        .launches
+        .iter()
+        .map(|launch| launch.kernel)
+        .collect();
+    assert!(
+        kernels.iter().any(|kernel| matches!(kernel, Which::Chain))
+            && !kernels
+                .iter()
+                .any(|kernel| matches!(kernel, Which::BatchNorm)),
+        "{kernels:?}"
+    );
+    let mut pair = model.claim(2, false, false);
+    let together = model.call_ports(&mut pair, &inputs, &[1, 0]);
+    for (k, r) in requests.iter().enumerate() {
+        let want = oracle(r);
+        let nans = want.iter().filter(|v| v.is_nan()).count();
+        assert!(nans > 0 && nans < want.len(), "request {k}: {nans} NaN");
+        assert!(same(&alone[k][0], &want), "request {k}: not the oracle's");
+        assert!(
+            together[1 - k][0] == alone[k][0],
+            "request {k}: in one call of two, not the bytes alone"
+        );
     }
 }

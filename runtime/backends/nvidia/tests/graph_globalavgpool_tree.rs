@@ -175,11 +175,8 @@ fn open() -> (
     Vec<std::sync::Arc<tenta_backend_nvidia::driver::LoadedModule>>,
 ) {
     let card = Driver::load().unwrap().open(0).unwrap();
-    let target = if card.info().compute_capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    };
+    let target = Target::of_capability(card.info().compute_capability)
+        .expect("a card of a profile the backend has kernels for");
     let kernel = globalavgpool_f32(target).unwrap();
     let module = card.load_ptx(kernel.image.text()).unwrap();
     let function = module.function(&kernel.descriptor.name).unwrap();

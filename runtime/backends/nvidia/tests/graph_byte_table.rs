@@ -19,12 +19,9 @@ use tenta_backend_nvidia::kernel::Target;
 const GUARD: f32 = -123_456.79;
 const GUARD_BAND: usize = 1024;
 
+/// The card's target by its compute capability, as a load takes it (`Target::of_capability`).
 fn target_of(capability: (u32, u32)) -> Target {
-    if capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    }
+    Target::of_capability(capability).expect("a card of a profile the backend has kernels for")
 }
 
 /// **The lookup answers `table[channel * 256 + byte]` for every element**, the channel an element's plane within its image: batches of one and

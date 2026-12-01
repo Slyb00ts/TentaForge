@@ -205,12 +205,9 @@ fn golden(capability: (u32, u32)) -> Option<[u64; 8]> {
 }
 
 /// The target a card of this capability is built for (as the backend picks it).
+/// The card's target by its compute capability, as a load takes it (`Target::of_capability`).
 fn target_of(capability: (u32, u32)) -> Target {
-    if capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    }
+    Target::of_capability(capability).expect("a card of a profile the backend has kernels for")
 }
 
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]

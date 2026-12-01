@@ -803,6 +803,14 @@ fn chain_op_of(op: &GraphOp) -> kernels::ChainOp {
     }
 }
 
+/// **The card's target**, by its compute capability ([`Target::of_capability`]): every table of the kernels a load builds is keyed by it, so a
+/// 4090 (sm_89) builds the kernels of its own row, never the 3090's.
+fn card_target(card: &Card) -> Result<Target, NvidiaGraphError> {
+    Target::of_capability(card.info().compute_capability).ok_or(NvidiaGraphError::Unsupported(
+        "a card of a profile the backend has no kernels for",
+    ))
+}
+
 fn place(plan: &Plan, value: u32) -> Result<Place, NvidiaGraphError> {
     let located = plan
         .fused
@@ -852,11 +860,42 @@ struct Launch {
     function: Option<Arc<Function>>,
 }
 
-/// An elementwise dispatch a chain can absorb.
+/// An elementwise dispatch a chain can absorb: the steps it is, in order, and the three words of each of the node's operands
+/// ([`kernels::chain_operand_words`]).
 #[derive(Clone, Debug)]
 struct Ew {
-    op: kernels::ChainOp,
+    steps: Vec<EwStep>,
     operands: Vec<[u32; 3]>,
+}
+
+impl Ew {
+    /// The one step of an operation of one or two operands, read in the node's order.
+    fn one(op: kernels::ChainOp, operands: Vec<[u32; 3]>) -> Self {
+        let rhs = EwSrc::Operand(usize::from(operands.len() > 1));
+        Self {
+            steps: vec![EwStep {
+                op,
+                lhs: EwSrc::Operand(0),
+                rhs,
+            }],
+            operands,
+        }
+    }
+}
+
+/// One step of a node's chain form: `op(lhs, rhs)` (an operation of one operand reads `lhs` alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EwStep {
+    op: kernels::ChainOp,
+    lhs: EwSrc,
+    rhs: EwSrc,
+}
+
+/// Where a step of a node's chain form reads: the node's operand at this position, or the result of the node's own earlier step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EwSrc {
+    Operand(usize),
+    Own(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1224,12 +1263,7 @@ const CHAIN_MAX_INPUTS: usize = 8;
 /// one operand, read whole and in order), where the chain kernel computes the node's own dispatch's bits. `operands` and `out` are the
 /// dimensions of the node's operands and of its result.
 fn chain_form(op: &GraphOp, operands: &[Vec<u64>], out: &[u64]) -> Option<Ew> {
-    let unary = |op| {
-        Some(Ew {
-            op,
-            operands: Vec::new(),
-        })
-    };
+    let unary = |op| Some(Ew::one(op, Vec::new()));
     match op {
         GraphOp::Relu => unary(kernels::ChainOp::Relu),
         GraphOp::Sigmoid => unary(kernels::ChainOp::Sigmoid),
@@ -1240,11 +1274,50 @@ fn chain_form(op: &GraphOp, operands: &[Vec<u64>], out: &[u64]) -> Option<Ew> {
         }),
         GraphOp::Add | GraphOp::Mul | GraphOp::Sub | GraphOp::Div => {
             let [a, b] = operands else { return None };
-            Some(Ew {
-                op: chain_op_of(op),
-                operands: vec![
+            Some(Ew::one(
+                chain_op_of(op),
+                vec![
                     kernels::chain_operand_words(a, out)?,
                     kernels::chain_operand_words(b, out)?,
+                ],
+            ))
+        }
+        // `graph_batchnorm_f32`'s bits in five steps (`ChainOp::SqrtPlus`'s order): `x - mean`, `sqrt(var + epsilon)`, the quotient, the
+        // product by `scale`, the sum with `bias`; the four per-channel operands read one value a channel of `x`'s axis 1
+        GraphOp::BatchNormalization { epsilon } => {
+            let [x, scale, bias, mean, var] = operands else {
+                return None;
+            };
+            let channels = *x.get(1)?;
+            if [scale, bias, mean, var]
+                .iter()
+                .any(|operand| operand.as_slice() != [channels])
+            {
+                return None;
+            }
+            let mut per_channel = vec![1; x.len()];
+            per_channel[1] = channels;
+            let channel = kernels::chain_operand_words(&per_channel, out)?;
+            let step = |op, lhs, rhs| EwStep { op, lhs, rhs };
+            let (operand, own) = (EwSrc::Operand, EwSrc::Own);
+            Some(Ew {
+                steps: vec![
+                    step(kernels::ChainOp::Sub, operand(0), operand(3)),
+                    step(
+                        kernels::ChainOp::SqrtPlus { addend: *epsilon },
+                        operand(4),
+                        operand(4),
+                    ),
+                    step(kernels::ChainOp::Div, own(0), own(1)),
+                    step(kernels::ChainOp::Mul, own(2), operand(1)),
+                    step(kernels::ChainOp::Add, own(3), operand(2)),
+                ],
+                operands: vec![
+                    kernels::chain_operand_words(x, out)?,
+                    channel,
+                    channel,
+                    channel,
+                    channel,
                 ],
             })
         }
@@ -1389,6 +1462,13 @@ struct GroupChain {
     tail: Option<Vec<conv_mma::TailInput>>,
 }
 
+/// A value a chain holds: the result of its step at this index, or its input in this place.
+#[derive(Clone, Copy)]
+enum Held {
+    Step(usize),
+    In(usize),
+}
+
 /// **The chain of the group `members`, where this backend's kernels run it** (the `takes` of the shared `group_steps`, the ADR-0045 amendment
 /// of 2026-11-30, grouped steps): `forms[k]` is what a chain runs of member `k` ([`chain_form`]; a head has none), `values[k]` the values
 /// member `k` reads in its operation's order, `out` the dimensions of the group's stream and `head` whether member 0 is a Conv whose kernel
@@ -1414,10 +1494,12 @@ fn group_chain(
     let mut inputs: Vec<(GroupInput, [u32; 3])> = Vec::new();
     // the value and the words each memory input was first named by
     let mut named: Vec<Option<(u32, [u32; 3])>> = Vec::new();
-    let mut steps = Vec::new();
+    let mut steps: Vec<kernels::ChainStep> = Vec::new();
+    // the step that holds each member's result
+    let mut ends: Vec<Option<usize>> = vec![None; members.len()];
     for (at, member) in members.iter().enumerate().skip(first) {
         let form = forms.get(at)?.as_ref()?;
-        let mut sources = Vec::with_capacity(member.operands.len());
+        let mut sources: Vec<Held> = Vec::with_capacity(member.operands.len());
         for (position, operand) in member.operands.iter().enumerate() {
             let words = form.operands.get(position).copied().unwrap_or(identity);
             sources.push(match operand {
@@ -1428,22 +1510,17 @@ fn group_chain(
                     let known = inputs
                         .iter()
                         .position(|(input, _)| *input == GroupInput::Head);
-                    kernels::ChainSrc::In(known.unwrap_or_else(|| {
+                    Held::In(known.unwrap_or_else(|| {
                         inputs.push((GroupInput::Head, identity));
                         named.push(None);
                         inputs.len() - 1
                     }))
                 }
                 GroupSource::Member(from) => {
-                    let step = from.checked_sub(first)?;
-                    if words != identity || step >= steps.len() {
+                    if words != identity {
                         return None;
                     }
-                    if step + 1 == steps.len() {
-                        kernels::ChainSrc::Acc
-                    } else {
-                        kernels::ChainSrc::Step(step)
-                    }
+                    Held::Step((*ends.get(*from)?)?)
                 }
                 GroupSource::Value(value) => {
                     // the member's own read at this position names the same value
@@ -1452,7 +1529,7 @@ fn group_chain(
                     }
                     let key = Some((*value, words));
                     let known = named.iter().position(|name| *name == key);
-                    kernels::ChainSrc::In(known.unwrap_or_else(|| {
+                    Held::In(known.unwrap_or_else(|| {
                         inputs.push((
                             GroupInput::Memory {
                                 member: at,
@@ -1466,12 +1543,29 @@ fn group_chain(
                 }
             });
         }
-        let lhs = *sources.first()?;
-        steps.push(kernels::ChainStep {
-            op: form.op,
-            lhs,
-            rhs: *sources.get(1).unwrap_or(&lhs),
-        });
+        // each step's operands as the chain names them where the step is emitted: the step just before it is `Acc`
+        let base = steps.len();
+        for own in &form.steps {
+            let now = steps.len();
+            let source = |src: EwSrc| -> Option<kernels::ChainSrc> {
+                let held = match src {
+                    EwSrc::Operand(position) => *sources.get(position)?,
+                    EwSrc::Own(j) if base + j < now => Held::Step(base + j),
+                    EwSrc::Own(_) => return None,
+                };
+                Some(match held {
+                    Held::In(k) => kernels::ChainSrc::In(k),
+                    Held::Step(i) if i + 1 == now => kernels::ChainSrc::Acc,
+                    Held::Step(i) => kernels::ChainSrc::Step(i),
+                })
+            };
+            steps.push(kernels::ChainStep {
+                op: own.op,
+                lhs: source(own.lhs)?,
+                rhs: source(own.rhs)?,
+            });
+        }
+        *ends.get_mut(at)? = Some(steps.len().checked_sub(1)?);
     }
     if steps.is_empty() || steps.len() > CHAIN_MAX_STEPS || inputs.len() > CHAIN_MAX_INPUTS {
         return None;
@@ -1708,11 +1802,12 @@ fn grouped_launches(
             Which::Add | Which::Mul | Which::Sub | Which::Div
         ) && let Some(form) = launch.ew.take()
             && let [a, b] = form.operands.as_slice()
+            && let [only] = form.steps.as_slice()
             && launch.reads.len() == 2
         {
             let same = launch.reads[0] == launch.reads[1] && a == b;
             let steps = [kernels::ChainStep {
-                op: form.op,
+                op: only.op,
                 lhs: kernels::ChainSrc::In(0),
                 rhs: kernels::ChainSrc::In(usize::from(!same)),
             }];
@@ -2129,6 +2224,8 @@ pub(crate) fn begin(
     outputs: &[GraphPortRepr],
 ) -> Result<GraphLoadAnswerRepr, NvidiaGraphError> {
     admit_context(dev, context, GroupFunction::BeginGraphLoad)?;
+    // a card of a profile the backend has no kernels for is refused before any charge or weight
+    card_target(&dev.card)?;
     if load.struct_size != std::mem::size_of::<GraphLoadRepr>()
         || load.reserved != 0
         || !(1..=GRAPH_MAX_SEATS).contains(&load.seats)
@@ -2555,11 +2652,7 @@ pub(crate) fn seal(
                 .and_then(|span| span.buffer.alias(0, span.buffer.len()).ok()),
         )
     };
-    let target = if card.info().compute_capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    };
+    let target = card_target(&card)?;
     let run = Run {
         kernels: Kernels::build(&card, target, matrix_unit_conv)?,
         seats: (0..seats)
@@ -3036,11 +3129,7 @@ fn prepare(
     // the card's multiprocessors: a pointwise grid under half of them, or under a wave and a quarter with a short sum, gets a narrower tile
     let sms = u64::from(card.info().multiprocessors.max(1));
     // the card's target: the tiled 3x3 Conv's table is keyed by it
-    let target = if card.info().compute_capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    };
+    let target = card_target(card)?;
     let dims = |value: u32| {
         program
             .dims_with(value, symbols)
@@ -4075,11 +4164,7 @@ fn ensure_prepared(
                 .card(),
         );
         let written = prepare(&card, &program, &plan, symbols, conv_half)?;
-        let target = if card.info().compute_capability.0 >= 12 {
-            Target::Sm121a
-        } else {
-            Target::Sm86
-        };
+        let target = card_target(&card)?;
         let mut launches = byte_lookups(&program, &plan, symbols, &run.byte_tables)?;
         launches.extend(grouped_launches(
             &card, target, &program, &plan, symbols, written,
@@ -4898,6 +4983,134 @@ mod tests {
         ));
     }
 
+    /// **A batch normalization is five steps of a chain** (the 3090's `ChainOp::SqrtPlus`, `cddf26f47`): `x - mean`, `sqrt(var + epsilon)`, the
+    /// quotient of the two, the product by `scale`, the sum with `bias`, the order of `graph_batchnorm_f32` that `tests/graph_chain_batchnorm.rs` holds
+    /// bit for bit; its four per-channel operands are read one value a channel, so in a Conv's epilogue each is a filter's value. A step after it
+    /// reads its last step's result, and a per-channel operand of another shape refuses the form.
+    ///
+    /// **Mutation.** The steps in another order or reading other operands, the per-channel words of the whole tensor, a member's result taken
+    /// from its first step instead of its last, or a per-channel operand of any shape taken: an assertion fails.
+    #[test]
+    fn a_batch_normalization_is_five_chain_steps() {
+        let out = [1_u64, 16, 8, 8];
+        let x = vec![1_u64, 16, 8, 8];
+        let channel = vec![16_u64];
+        let epsilon = 1e-5_f32.to_bits();
+        let batchnorm = GraphOp::BatchNormalization { epsilon };
+        let form = chain_form(
+            &batchnorm,
+            &[
+                x.clone(),
+                channel.clone(),
+                channel.clone(),
+                channel.clone(),
+                channel.clone(),
+            ],
+            &out,
+        )
+        .expect("a batch normalization's form");
+        assert_eq!(
+            form.operands,
+            [
+                [1, 1024, u32::MAX],
+                [64, 16, u32::MAX],
+                [64, 16, u32::MAX],
+                [64, 16, u32::MAX],
+                [64, 16, u32::MAX]
+            ]
+        );
+        assert!(
+            chain_form(
+                &batchnorm,
+                &[
+                    x.clone(),
+                    vec![1, 16],
+                    channel.clone(),
+                    channel.clone(),
+                    channel.clone()
+                ],
+                &out
+            )
+            .is_none(),
+            "a per-channel operand of another shape"
+        );
+        // a Conv, the batch normalization of its result, a Relu of that: one epilogue
+        let value = GroupSource::Value;
+        let members = [
+            GroupMember {
+                step: 0,
+                operands: vec![value(1), value(2)],
+            },
+            GroupMember {
+                step: 1,
+                operands: vec![
+                    GroupSource::Member(0),
+                    value(11),
+                    value(12),
+                    value(13),
+                    value(14),
+                ],
+            },
+            GroupMember {
+                step: 2,
+                operands: vec![GroupSource::Member(1)],
+            },
+        ];
+        let values = vec![vec![1, 2], vec![3, 11, 12, 13, 14], vec![4]];
+        let forms = [None, Some(form), chain_form(&GraphOp::Relu, &[x], &out)];
+        let chain = group_chain(&members, &forms, &values, &out, true).expect("the group's chain");
+        let step = |op, lhs, rhs| kernels::ChainStep { op, lhs, rhs };
+        let (input, acc) = (kernels::ChainSrc::In, kernels::ChainSrc::Acc);
+        assert_eq!(
+            chain.steps,
+            [
+                step(kernels::ChainOp::Sub, input(0), input(3)),
+                step(
+                    kernels::ChainOp::SqrtPlus { addend: epsilon },
+                    input(4),
+                    input(4)
+                ),
+                step(kernels::ChainOp::Div, kernels::ChainSrc::Step(0), acc),
+                step(kernels::ChainOp::Mul, acc, input(1)),
+                step(kernels::ChainOp::Add, acc, input(2)),
+                step(kernels::ChainOp::Relu, acc, acc),
+            ]
+        );
+        assert_eq!(
+            chain.tail,
+            Some(vec![
+                conv_mma::TailInput::Conv,
+                conv_mma::TailInput::Channel,
+                conv_mma::TailInput::Channel,
+                conv_mma::TailInput::Channel,
+                conv_mma::TailInput::Channel
+            ])
+        );
+        // a member after it that reads the normalization's result and the Conv's: the first is the fifth step's, the second the head's input
+        let both = [
+            members[0].clone(),
+            members[1].clone(),
+            GroupMember {
+                step: 2,
+                operands: vec![GroupSource::Member(1), GroupSource::Member(0)],
+            },
+        ];
+        let sum = Some(Ew::one(kernels::ChainOp::Add, vec![[1, 1024, u32::MAX]; 2]));
+        let forms = [None, forms[1].clone(), sum];
+        let chain = group_chain(
+            &both,
+            &forms,
+            &[vec![1, 2], vec![3, 11, 12, 13, 14], vec![5, 3]],
+            &out,
+            true,
+        )
+        .expect("the group's chain");
+        assert_eq!(
+            chain.steps.last(),
+            Some(&step(kernels::ChainOp::Add, acc, input(0)))
+        );
+    }
+
     /// **What the chain kernels run is this backend's word, and nothing else is taken**: a member's result read by a later member any other way
     /// than whole and in order, a thirteenth step, a ninth input, and in an epilogue an input the tail kernel cannot index each refuse the
     /// group; the row Conv (a one-row kernel past the dense kernel's taps over a one-row input) has no epilogue and every other Conv has.
@@ -4907,12 +5120,7 @@ mod tests {
     fn a_group_the_kernels_do_not_run_is_not_taken() {
         let out = [1, 16, 8, 8];
         let identity = [1, 1024, u32::MAX];
-        let binary = |words: [[u32; 3]; 2]| {
-            Some(Ew {
-                op: kernels::ChainOp::Add,
-                operands: words.to_vec(),
-            })
-        };
+        let binary = |words: [[u32; 3]; 2]| Some(Ew::one(kernels::ChainOp::Add, words.to_vec()));
         let value = GroupSource::Value;
         let member = |step: usize, operands: Vec<GroupSource>| GroupMember { step, operands };
         // two sums: the second reads the first's result and a value
@@ -5262,7 +5470,8 @@ mod tests {
                 max_requests: 1,
                 conv_half: false,
                 run: Some(Run {
-                    kernels: Kernels::build(&card, Target::Sm86, false).expect("kernels"),
+                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), false)
+                        .expect("kernels"),
                     seats: vec![card.alloc(plan.seat_bytes as usize).expect("a seat")],
                     streams: vec![
                         card.create_stream(crate::driver::StreamKind::blocking())
@@ -5465,7 +5674,8 @@ mod tests {
                 max_requests: SEATS as u32,
                 conv_half: false,
                 run: Some(Run {
-                    kernels: Kernels::build(&card, Target::Sm86, false).expect("kernels"),
+                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), false)
+                        .expect("kernels"),
                     seats,
                     streams,
                     byte_tables: Vec::new(),

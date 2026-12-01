@@ -19,12 +19,9 @@ use tenta_backend_nvidia::kernel::Target;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The card's target by its compute capability, as a load takes it (`Target::of_capability`).
 fn target_of(capability: (u32, u32)) -> Target {
-    if capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    }
+    Target::of_capability(capability).expect("a card of a profile the backend has kernels for")
 }
 
 fn load(
