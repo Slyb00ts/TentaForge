@@ -199,6 +199,14 @@ pub(crate) fn conv_plane_is_one_position(words: &[u32; WORDS]) -> bool {
     (h, wd, kh, kw, ho, wo) == (1, 1, 1, 1, 1, 1) && words[21] == 0 && words[22] == 0
 }
 
+/// **Which MatMuls the row product `g_matmul_row` takes: a function of the product's own shape, nothing else.**
+/// One of one row (`m` = 1, a classifier's head): its threadgroups stage the row and a block of eight columns in
+/// threadgroup memory and add in g_matmul's order, so the bits are g_matmul's (`graph_ops_tests` holds them to the CPU
+/// oracle's). One thread an output had waited on each of its loads in turn.
+pub(crate) const fn matmul_is_one_row(m: u64) -> bool {
+    m == 1
+}
+
 /// **Whether a matrix-unit convolution splits each cell's sum over a threadgroup's eight SIMD
 /// groups** (`g_conv_mu_split`, `g_conv_mu_s2_split`): a function of the convolution's shape
 /// alone, the `cells` of one batch element against the `blocks` of a cell's sum (taps by input
@@ -293,6 +301,7 @@ pub(crate) struct GraphEngine {
     pick_row: MetalPipeline,
     matmul: MetalPipeline,
     matmul_tile: MetalPipeline,
+    matmul_row: MetalPipeline,
     avgpool: MetalPipeline,
     cast: MetalPipeline,
     byte_table: MetalPipeline,
@@ -667,6 +676,7 @@ impl GraphEngine {
             pick_row: device.pipeline(&library, "g_pick_row")?,
             matmul: device.pipeline(&library, "g_matmul")?,
             matmul_tile: device.pipeline(&library, "g_matmul_tile")?,
+            matmul_row: device.pipeline(&library, "g_matmul_row")?,
             avgpool: device.pipeline(&library, "g_avgpool")?,
             cast: device.pipeline(&library, "g_cast")?,
             byte_table: device.pipeline(&library, "g_byte_table")?,
@@ -1491,9 +1501,9 @@ impl GraphEngine {
                                     ""
                                 }
                             )
-                        } else if function == "g_matmul" {
+                        } else if function == "g_matmul" || function == "g_matmul_row" {
                             format!(
-                                "g_matmul m={} n={} k={} batch={}",
+                                "{function} m={} n={} k={} batch={}",
                                 step.words[6],
                                 step.words[7],
                                 step.words[8],
@@ -1773,6 +1783,7 @@ impl GraphEngine {
             &self.pick_row,
             &self.matmul,
             &self.matmul_tile,
+            &self.matmul_row,
             &self.avgpool,
             &self.cast,
             &self.where_,
@@ -2527,6 +2538,19 @@ impl GraphEngine {
                 words[10] = geometry.len() as u32;
                 geometry.extend(offsets(&b_dims));
                 words[11] = total;
+                // A MatMul of one row is the row product (`matmul_is_one_row`); an empty one keeps g_matmul, whose
+                // threads stop at the total.
+                if matmul_is_one_row(m) && total > 0 {
+                    let blocks = n.div_ceil(8);
+                    words[12] = word(blocks)?;
+                    return Ok(Step {
+                        pipeline: &self.matmul_row,
+                        words,
+                        threads: usize::try_from(batches * blocks)
+                            .map_err(|_| invalid("a column block count"))?
+                            * GROUP_THREADS,
+                    });
+                }
                 // Past a few thousand outputs the operands are staged in tiles (the same sum, in
                 // the same order, per output).
                 if total >= 4096 {

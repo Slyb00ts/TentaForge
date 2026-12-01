@@ -453,6 +453,43 @@ fn cases() -> Vec<Case> {
             ulp: 4,
         },
         Case {
+            label: "matmul of one row: a classifier's head, 1280 by 8",
+            document: model(
+                &[node("MatMul", &["x", "w"], &["y"], &[])],
+                &[floats_init("w", &[1280, 8], &weights(11, 1280 * 8))],
+                &[value_info("x", &[1, 1280])],
+                &value_info("y", &[1, 8]),
+                11,
+            ),
+            ulp: 0,
+        },
+        Case {
+            label: "matmul of one row: chunk and column-block edges, two batches",
+            document: model(
+                &[node("MatMul", &["x", "w"], &["y"], &[])],
+                &[floats_init(
+                    "w",
+                    &[2, 1000, 13],
+                    &weights(12, 2 * 1000 * 13),
+                )],
+                &[value_info("x", &[2, 1, 1000])],
+                &value_info("y", &[2, 1, 13]),
+                11,
+            ),
+            ulp: 0,
+        },
+        Case {
+            label: "matmul of one row: a broadcast weight, a sum past a multiple of eight",
+            document: model(
+                &[node("MatMul", &["x", "w"], &["y"], &[])],
+                &[floats_init("w", &[1001, 13], &weights(13, 1001 * 13))],
+                &[value_info("x", &[2, 1, 1001])],
+                &value_info("y", &[2, 1, 13]),
+                11,
+            ),
+            ulp: 0,
+        },
+        Case {
             label: "matmul with a broadcast weight",
             document: model(
                 &[node("MatMul", &["x", "w"], &["y"], &[])],

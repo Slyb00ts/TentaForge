@@ -1822,6 +1822,55 @@ kernel void g_matmul_tile(GRAPH_ARGS) {
     }
 }
 
+// A MatMul of one row (m = 1: a classifier's head) as the row product it is: out[c] = sum over k of a[k] * b[k][c],
+// a threadgroup a block of eight columns. The threadgroup stages 256 values of the row and of the block's columns in
+// threadgroup memory with all of its threads at once, then the block's eight threads add their products from it,
+// eight products formed side by side and then added one at a time. Every output is still the sum over k ascending of
+// one rounded product added to a running sum from +0.0 (contraction is off for the file), so the result is
+// g_matmul's, bit for bit; only the loads and the multiplies leave the chain (one thread an output had waited on each
+// load in turn). w as g_matmul, with 12: the column blocks.
+kernel void g_matmul_row(GRAPH_ARGS) {
+    threadgroup float a_chunk[256];
+    threadgroup float b_chunk[256][8];
+    const uint group = id / 256;
+    const uint t = id % 256;
+    const uint n_ = g.w[7], k_ = g.w[8];
+    const uint block = group % g.w[12];
+    const uint batch = group / g.w[12];
+    device const float *a = SRC(2, 3) + geometry[g.w[9] + batch];
+    device const float *b = SRC(4, 5) + geometry[g.w[10] + batch];
+    const uint col0 = block * 8;
+    float acc = 0.0f;
+    for (uint k0 = 0; k0 < k_; k0 += 256) {
+        const uint steps = min(256u, k_ - k0);
+        a_chunk[t] = t < steps ? a[k0 + t] : 0.0f;
+        for (uint e = t; e < 256 * 8; e += 256) {
+            const uint r = e / 8, c = e % 8;
+            b_chunk[r][c] = (r < steps && col0 + c < n_) ? b[ulong(k0 + r) * n_ + col0 + c] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < 8) {
+            uint kk = 0;
+            for (; kk + 8 <= steps; kk += 8) {
+                float p[8];
+                for (uint i = 0; i < 8; ++i) {
+                    p[i] = a_chunk[kk + i] * b_chunk[kk + i][t];
+                }
+                for (uint i = 0; i < 8; ++i) {
+                    acc += p[i];
+                }
+            }
+            for (; kk < steps; ++kk) {
+                acc += a_chunk[kk] * b_chunk[kk][t];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t < 8 && col0 + t < n_) {
+        DST(0, 1)[ulong(batch) * n_ + col0 + t] = acc;
+    }
+}
+
 // AveragePool-11, no padding. w: 0/1 destination, 2/3 x, 4 h, 5 w, 6 ho, 7 wo, 8 kh, 9 kw, 10 sh,
 // 11 sw, 12 total.
 kernel void g_avgpool(GRAPH_ARGS) {
