@@ -1153,6 +1153,16 @@ fn hub_cache_holding(cache: &Path, plan: &PullPlan, path: &str, blob: &str, body
     let repository = cache.join(format!("models--{}", plan.repository.replace('/', "--")));
     fs::create_dir_all(repository.join("blobs")).expect("blobs");
     fs::write(repository.join("blobs").join(blob), body).expect("blob");
+    // a hub cache's blob as the hub writes it, writable by its owner alone, whatever the host's umask: a group-writable
+    // one is copied, never linked (`only_the_owner_writes`)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            repository.join("blobs").join(blob),
+            fs::Permissions::from_mode(0o644),
+        )
+        .expect("mode");
+    }
     let pointer = repository.join("snapshots").join(&plan.revision).join(path);
     fs::create_dir_all(pointer.parent().expect("parent")).expect("snapshot");
     let up = "../".repeat(2 + path.matches('/').count());
@@ -1207,6 +1217,14 @@ fn a_file_a_hub_cache_holds_is_taken_and_not_requested() {
     let blobs = third.join("models--owner--repo/blobs");
     fs::create_dir_all(&blobs).expect("blobs");
     fs::write(blobs.join(hex(&digest_of(&small))), &small).expect("blob");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            blobs.join(hex(&digest_of(&small))),
+            fs::Permissions::from_mode(0o644),
+        )
+        .expect("mode");
+    }
     let mut settings = self::settings(&scratch, &server, None);
     settings.root = scratch.0.join("engine-two");
     settings.hub.read = vec![second, third];
