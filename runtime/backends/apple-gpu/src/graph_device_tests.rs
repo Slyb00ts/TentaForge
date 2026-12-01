@@ -909,6 +909,132 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
     });
 }
 
+/// **A speech graph grouped answers the bytes of its list run dispatch by dispatch**, groups across a stream's axes of one
+/// included (the ADR-0045 amendment of 2026-12-01, a group across axes of one: the estimator's erf GELU reads its one-row
+/// pointwise Conv through a Squeeze, and the group runs it in that Conv's epilogue). Each of Supertonic-3's four graphs, as
+/// it is served, is loaded with every dispatch on its own, then grouped, and answers two inputs each: every output byte is
+/// equal, the grouped list runs no more dispatches, and at least one group crosses an axis of one (the estimator's).
+///
+/// **Mutation.** `takes` refusing a group whose members' dimensions differ (the guard this test replaced): no group crosses
+/// an axis and the test fails. `chain::operand` reading a channel operand with its two periods swapped: the estimator answers
+/// other bytes.
+#[test]
+#[ignore = "runs the speech graphs on the Metal device through the plugin words"]
+fn the_speech_graphs_grouped_answer_the_ungrouped_bytes() {
+    struct Grouping;
+    impl Drop for Grouping {
+        fn drop(&mut self) {
+            crate::executor::graph_words::group_steps_at_loads(true);
+        }
+    }
+    const TEXT: &[(&str, u64)] = &[("batch_size", 1), ("text_length", 128)];
+    const LATENT: &[(&str, u64)] = &[
+        ("batch_size", 1),
+        ("text_length", 128),
+        ("latent_length", 96),
+    ];
+    const VOCODER: &[(&str, u64)] = &[("batch_size", 1), ("latent_length", 96)];
+    let mut graphs = Vec::new();
+    for (name, relative, bindings) in [
+        (
+            "duration",
+            "supertonic-3/onnx/duration_predictor.onnx",
+            TEXT,
+        ),
+        ("text encoder", "supertonic-3/onnx/text_encoder.onnx", TEXT),
+        (
+            "estimator",
+            "supertonic-3/onnx/vector_estimator.onnx",
+            LATENT,
+        ),
+        ("vocoder", "supertonic-3/onnx/vocoder.onnx", VOCODER),
+    ] {
+        match std::fs::read(tenta_test_models::cached(relative)) {
+            Ok(bytes) => graphs.push((
+                name,
+                tenta_serving::graph::graph_file(bytes, REALIZATION)
+                    .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                    .0,
+                bindings,
+            )),
+            Err(_) => eprintln!("SKIPPED in part: {name} is not cached"),
+        }
+    }
+    assert!(!graphs.is_empty(), "no Supertonic-3 graph is cached");
+    with_session(|session, source, _charges| {
+        let _restore = Grouping;
+        let mut across_axes = 0;
+        for (name, document, bindings) in &graphs {
+            let bindings: Vec<(String, u64)> = bindings
+                .iter()
+                .map(|(symbol, extent)| ((*symbol).to_owned(), *extent))
+                .collect();
+            let mut answers = Vec::new();
+            let mut groups = [0_usize; 2];
+            let mut across = 0;
+            let mut dispatches = [0_usize; 2];
+            for (k, grouping) in [false, true].into_iter().enumerate() {
+                crate::executor::graph_words::group_steps_at_loads(grouping);
+                let graph = session
+                    .load_onnx(source, document, bindings.clone(), 1, 1)
+                    .unwrap_or_else(|f| panic!("{name}: {:?}", f.cause));
+                groups[k] = crate::executor::graph_words::last_load_grouped().0;
+                across = crate::executor::graph_words::last_load_groups_across_axes();
+                let bytes: Vec<Vec<Vec<u8>>> = [0x5eed_u64, 0x5eed + 7919]
+                    .iter()
+                    .map(|seed| {
+                        let inputs = family_inputs(&graph, *seed);
+                        let views: Vec<_> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(port, tensor)| tensor.view(port as u32))
+                            .collect();
+                        session
+                            .run_many_on(source, &graph, 0, &[(views.as_slice(), None)])
+                            .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                            .remove(0)
+                            .outputs
+                            .into_iter()
+                            .map(|o| o.bytes)
+                            .collect()
+                    })
+                    .collect();
+                dispatches[k] = crate::graph_engine::LAST_LIST_DISPATCHES
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                session
+                    .release(source, graph)
+                    .map_err(|(_, r)| r)
+                    .expect("released");
+                answers.push(bytes);
+            }
+            assert_eq!(groups[0], 0, "{name}: the ungrouped load has no group");
+            assert!(
+                dispatches[1] <= dispatches[0],
+                "{name}: the grouped list runs more dispatches ({} against {})",
+                dispatches[1],
+                dispatches[0]
+            );
+            assert!(
+                answers[0][0] != answers[0][1],
+                "{name}: the two inputs answer differently"
+            );
+            assert!(
+                answers[0] == answers[1],
+                "{name}: the grouped list's bytes differ from the ungrouped list's"
+            );
+            across_axes += across;
+            eprintln!(
+                "{name}: {} groups ({across} across axes of one), {} -> {} dispatches, bytes equal",
+                groups[1], dispatches[0], dispatches[1]
+            );
+        }
+        assert!(
+            across_axes > 0,
+            "no group of the speech graphs crosses an axis of one: the test holds nothing new"
+        );
+    });
+}
+
 fn splitmix(seed: u64, count: usize) -> Vec<u64> {
     let mut state = seed;
     (0..count)

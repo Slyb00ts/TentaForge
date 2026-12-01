@@ -161,6 +161,7 @@ impl AppleBackend {
             placing_copies(),
         );
         note_placed(elided.len(), groups.len(), fused.arena.arena_bytes_per_seat);
+        note_groups_across_axes(&program, &fused, &groups);
         let manifest = ExecutionManifest::decode(&head.manifest)
             .map_err(|_| MetalGraphError::Invalid("manifest"))?;
         let ledger =
@@ -1414,6 +1415,62 @@ fn note_placed(dispatches: usize, grouped: usize, arena: u64) {
     target_arch = "aarch64"
 )))]
 const fn note_placed(_dispatches: usize, _grouped: usize, _arena: u64) {}
+
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+static LAST_ACROSS_AXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts the groups of the last begun load whose members' results differ in dimensions (by the axes of one the planner
+/// leaves out, the ADR-0045 amendment of 2026-12-01).
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+fn note_groups_across_axes(
+    program: &tenta_schedule::graph::GraphProgram,
+    fused: &tenta_schedule::graph::FusedProgram,
+    groups: &crate::graph_host::StepGroups,
+) {
+    let dims_of = |step: usize| match fused.steps.get(step) {
+        Some(tenta_schedule::graph::FusedStep::Node { write, .. }) => {
+            program.dims.get(*write as usize)
+        }
+        _ => None,
+    };
+    let across = groups
+        .iter()
+        .filter(|members| {
+            let first = members.first().and_then(|member| dims_of(member.step));
+            members.iter().any(|member| dims_of(member.step) != first)
+        })
+        .count();
+    LAST_ACROSS_AXES.store(across, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+)))]
+const fn note_groups_across_axes<P, F, G>(_program: &P, _fused: &F, _groups: &G) {}
+
+/// The groups of the last begun load whose members' results differ in dimensions.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) fn last_load_groups_across_axes() -> usize {
+    LAST_ACROSS_AXES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The groups the last begun load made of its dispatches, and the plan's arena bytes a seat.
 #[cfg(all(

@@ -1237,18 +1237,9 @@ pub(crate) fn plan_graph_list(
             })
             .collect();
         let takes = |members: &[GroupMember]| -> bool {
-            // the planner offers members whose results drop the stream's axes of one; this backend takes a group whose members'
-            // results have the same dimensions
-            let dims_of = |member: &GroupMember| {
-                placed
-                    .get(member.step)
-                    .and_then(|step| step.write)
-                    .and_then(|value| program.dims.get(value as usize))
-            };
-            let first = members.first().and_then(dims_of);
-            if !members.iter().all(|member| dims_of(member) == first) {
-                return false;
-            }
+            // a member whose result drops the stream's axes of one (the ADR-0045 amendment of 2026-12-01) is judged against its
+            // own result, and its dispatch's words are its own: a chain reads every operand by the element's index, which an
+            // axis of one does not move
             let Some(head) = members.first().and_then(|member| roles.get(member.step)) else {
                 return false;
             };
