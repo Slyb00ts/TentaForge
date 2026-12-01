@@ -302,6 +302,47 @@ pub fn resize_nearest(x: &[u8], xd: Dims, scales: &[u32], width: usize, out: &mu
     }
 }
 
+/// Resize-11 (linear, half_pixel) of `[N, C, H, W]` f32, plane by plane: the scalar definition
+/// (`tenta_schedule::graph::resize_linear_plane` over the taps of `resize_linear_axis`; ADR-0045 amendment of
+/// 2026-12-01). `false` when the shapes or the scales are not the admitted ones (admission refused them before).
+pub fn resize_linear_f32(x: &[u8], xd: Dims, scales: &[u32], out: &mut [u8], od: Dims) -> bool {
+    use tenta_schedule::graph::{resize_linear_axis, resize_linear_plane};
+    let (&[.., sh, sw], 4, 4) = (scales, xd.rank, od.rank) else {
+        return false;
+    };
+    let (Some(rows), Some(columns)) = (
+        resize_linear_axis(xd.get(2), od.get(2), f32::from_bits(sh)),
+        resize_linear_axis(xd.get(3), od.get(3), f32::from_bits(sw)),
+    ) else {
+        return false;
+    };
+    let width = idx(xd.get(3));
+    let plane_in = idx(xd.get(2)) * width * 4;
+    let plane_out = rows.len() * columns.len() * 4;
+    if plane_in == 0 || plane_out == 0 {
+        return true;
+    }
+    let mut plane = Vec::with_capacity(plane_in / 4);
+    for (source, target) in x
+        .chunks_exact(plane_in)
+        .zip(out.chunks_exact_mut(plane_out))
+    {
+        plane.clear();
+        plane.extend(
+            source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes)),
+        );
+        let result = resize_linear_plane(&plane, width, &rows, &columns);
+        for (slot, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(result) {
+            *slot = value.to_le_bytes();
+        }
+    }
+    true
+}
+
 fn advance(coord: &mut [u64; MAX_RANK], dims: &Dims) {
     for axis in (0..dims.rank).rev() {
         coord[axis] += 1;

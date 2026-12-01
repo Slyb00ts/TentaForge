@@ -593,11 +593,19 @@ pub fn onnx_declaration(
         });
     }
     for gpu in &ONNX_GPU_REALIZATIONS {
-        let Some((_, _, class)) = gpu
-            .classes
-            .iter()
-            .find(|(op_type, since, _)| *op_type == entry.op_type && *since == entry.since)
-        else {
+        // the wider Resize-11 is claimed by the backends that run the linear mode, each in its own class
+        let class = if crate::onnx_schema::is_resize_wide(entry) {
+            RESIZE_LINEAR_GPU_CLASSES
+                .iter()
+                .find(|(backend, _)| *backend == gpu.backend)
+                .map(|(_, class)| class)
+        } else {
+            gpu.classes
+                .iter()
+                .find(|(op_type, since, _)| *op_type == entry.op_type && *since == entry.since)
+                .map(|(_, _, class)| class)
+        };
+        let Some(class) = class else {
             continue;
         };
         let backend = BackendId::new(gpu.backend).map_err(|_| registration_refusal())?;
@@ -612,6 +620,11 @@ pub fn onnx_declaration(
     }
     Ok(declaration)
 }
+
+/// **The GPU backends that run the linear Resize** (the wider Resize-11 of profile version 8; ADR-0045 amendment of
+/// 2026-12-01), each with the class of its sums against the CPU oracle: none yet. A backend is written here when its
+/// kernel holds the definition's bits (`tenta_schedule::graph::resize_linear_axis`) on its device.
+pub const RESIZE_LINEAR_GPU_CLASSES: [(&str, &str); 0] = [];
 
 /// Registers a schema table's entries with the realizations listed for them.
 ///
@@ -644,7 +657,8 @@ pub fn register_onnx_table(
 }
 
 /// Registers every entry of the schema table with its CPU realizations and the GPU claims that name it (contract 2.1; ADR-0045
-/// amendments of 2026-11-01), and the wider Conv-11 as a second identity of `(Conv, 11)` beside the original.
+/// amendments of 2026-11-01), and the wider Conv-11 and the wider Resize-11 (ADR-0045 amendment of 2026-12-01) as second
+/// identities of `(Conv, 11)` and `(Resize, 11)` beside the originals.
 ///
 /// # Errors
 /// As [`register_onnx_table`].
@@ -655,6 +669,11 @@ pub fn register_onnx_entries(
     registered.extend(register_onnx_table(
         registry,
         &[*crate::onnx_schema::conv_s2_entry()],
+        &ONNX_REALIZATIONS,
+    )?);
+    registered.extend(register_onnx_table(
+        registry,
+        &[*crate::onnx_schema::resize_s2_entry()],
         &ONNX_REALIZATIONS,
     )?);
     Ok(registered)

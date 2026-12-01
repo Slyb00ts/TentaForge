@@ -5911,8 +5911,9 @@ pub const ONNX_GRAPH_PROFILE_VERSION: u32 = 1;
 /// version 5, Softmax-13, Split-13 and Split-18 added (opset 13 and later);
 /// version 6, the wider Conv-11 and twelve elementwise entries added (Supertonic-3);
 /// version 7, ConstantOfShape-9, Expand-13, Pad-19 and Tile-13 added (structural operators), later ArgMax-11 and ReduceMax-11 (the CTC pick);
+/// version 8, Resize-11 under its wider admitted subset (the linear mode over half-pixel coordinates; ADR-0045 amendment of 2026-12-01);
 /// version 1 is the original ten entries (ADR-0045; amendments of 2026-11-01).
-const ONNX_GRAPH_SCHEMA_TABLE_DIGESTS: [(u32, [u8; 32]); 7] = [
+const ONNX_GRAPH_SCHEMA_TABLE_DIGESTS: [(u32, [u8; 32]); 8] = [
     (
         1,
         [
@@ -5967,6 +5968,14 @@ const ONNX_GRAPH_SCHEMA_TABLE_DIGESTS: [(u32, [u8; 32]); 7] = [
             0x95, 0x0c, 0x67, 0x1d, 0xee, 0x32, 0x0e, 0x7f, 0x0d, 0xff, 0x5c, 0x8e, 0x1c, 0xad,
             0x14, 0x8e, 0x5a, 0x97, 0x62, 0xa6, 0x17, 0x89, 0xcb, 0x3d, 0x54, 0x16, 0x2f, 0x98,
             0xfd, 0x52, 0x67, 0x54,
+        ],
+    ),
+    (
+        8,
+        [
+            0x5a, 0x80, 0x5c, 0xe3, 0xce, 0x28, 0x33, 0x81, 0x62, 0x1d, 0x03, 0xbe, 0xf0, 0x5e,
+            0xc3, 0x10, 0x59, 0xd3, 0xcb, 0x1d, 0x5d, 0x09, 0x8c, 0xa8, 0x52, 0x1e, 0xe6, 0xdc,
+            0xaf, 0x69, 0xb0, 0x62,
         ],
     ),
 ];

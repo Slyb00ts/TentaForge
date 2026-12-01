@@ -1866,7 +1866,11 @@ impl GraphEngine {
                     threads: total as usize,
                 })
             }
-            GraphOp::Resize { scales } => {
+            GraphOp::Resize { scales, linear } => {
+                // admission refuses it below profile 8, which this backend does not declare
+                if *linear {
+                    return Err(invalid("a linear Resize"));
+                }
                 let x = read(0)?;
                 let x_dims = dims(x)?;
                 set_home(&mut words, 2, homes.of(x)?);

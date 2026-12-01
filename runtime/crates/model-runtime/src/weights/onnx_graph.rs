@@ -67,9 +67,8 @@ use tenta_graph::{
     ConstructionPhase,
 };
 use tenta_ir::onnx_schema::{
-    ONNX_PROFILE, OnnxAutoPad, OnnxChoice, OnnxCoordinateTransformation, OnnxNearestMode,
-    OnnxNormalizedValue, OnnxOperator, OnnxPadMode, OnnxResizeMode, head_entry, schema_table_text,
-    slice_extent,
+    OnnxAutoPad, OnnxChoice, OnnxCoordinateTransformation, OnnxNearestMode, OnnxNormalizedValue,
+    OnnxOperator, OnnxPadMode, OnnxResizeMode, head_entry, schema_table_text, slice_extent,
 };
 use tenta_model_formats::onnx::{
     Dimension, ModelDocument, NodeDocument, Payload, TensorDocument, TypeBody, ValueInfo, WireValue,
@@ -1804,8 +1803,17 @@ fn conv_within_s1(fields: &[OnnxGraphField]) -> bool {
     )
 }
 
+/// Whether a Resize record (`coordinate_transformation_mode`, `cubic_coeff_a`, `exclude_outside`, `extrapolation_value`, `mode`, ...) is
+/// the linear one, which only the wider Resize-11 of version 8 holds.
+fn resize_is_linear(fields: &[OnnxGraphField]) -> bool {
+    matches!(fields.get(4), Some(OnnxGraphField::Spelling(mode)) if mode == "linear")
+}
+
+/// The first profile version whose head holds a constant list node.
+const CONSTANT_LIST_PROFILE: u32 = 7;
+
 /// The entry a head of `profile` names for a kept node resolved to `entry`: the wider Conv-11 stands for version 1's below version 6, and
-/// [`head_entry`] maps the Resize variant back.
+/// [`head_entry`] names a Resize by the entry of the head's version.
 fn head_entry_of(
     profile: &ProfileDescriptor,
     entry: &'static tenta_ir::onnx_schema::OnnxSchemaEntry,
@@ -1815,7 +1823,7 @@ fn head_entry_of(
     } else if let Some(equivalent) = tenta_ir::onnx_schema::head_equivalent(entry) {
         equivalent
     } else {
-        head_entry(entry)
+        head_entry(entry, profile.version)
     }
 }
 
@@ -3134,6 +3142,27 @@ where
             };
             folded.insert("scales", Folded::Floats(lowered));
         }
+        // A linear Resize interpolates the plane of `[N, C, H, W]` alone (ADR-0045 amendment of 2026-12-01).
+        if operator == OnnxOperator::Resize
+            && schema.record().get(schema.entry(), "mode")
+                == Some(&OnnxNormalizedValue::Choice(OnnxChoice::ResizeMode(
+                    OnnxResizeMode::Linear,
+                )))
+            && !matches!(
+                folded.get("scales"),
+                Some(Folded::Floats(scales))
+                    if matches!(scales.as_slice(), [n, c, _, _] if *n == 1.0 && *c == 1.0)
+            )
+        {
+            return Err(refuse(
+                target,
+                OnnxInferenceRefusal::OperandValue {
+                    node: item,
+                    op_type: op_type.to_owned(),
+                    operand: "scales",
+                },
+            ));
+        }
         // Pad-19: an absent `constant_value` is the empty list (zero).
         if operator == OnnxOperator::Pad && !folded.contains_key("constant_value") {
             folded.insert("constant_value", Folded::Floats(Vec::new()));
@@ -4214,12 +4243,23 @@ impl<'source> ModelGraphBuilder for OnnxGraphBuilder<'source> {
         let conv_needs_s2 = inferred.kept.iter().any(|kept| {
             tenta_ir::onnx_schema::is_conv_s2(kept.schema.entry()) && !conv_within_s1(&kept.fields)
         });
-        // a constant list node is Constant-11 in the latest head (the entry is the original's, the realization the latest's)
-        let version = if inferred.kept.iter().any(|k| k.list) {
-            ONNX_PROFILE
+        // A linear Resize needs the wider Resize-11 (ADR-0045 amendment of 2026-12-01).
+        let resize_needs_s2 = inferred.kept.iter().any(|kept| {
+            tenta_ir::onnx_schema::is_resize_wide(kept.schema.entry())
+                && resize_is_linear(&kept.fields)
+        });
+        // a constant list node is Constant-11 in a head of version 7 (the entry is the original's, the realization version 7's)
+        let widest = inferred.kept.iter().map(kept_profile).max().unwrap_or(1);
+        let widest = if inferred.kept.iter().any(|k| k.list) {
+            widest.max(CONSTANT_LIST_PROFILE)
         } else {
-            let widest = inferred.kept.iter().map(kept_profile).max().unwrap_or(1);
-            if conv_needs_s2 { widest.max(6) } else { widest }
+            widest
+        };
+        let widest = if conv_needs_s2 { widest.max(6) } else { widest };
+        let version = if resize_needs_s2 {
+            widest.max(tenta_ir::onnx_schema::RESIZE_WIDENED_PROFILE)
+        } else {
+            widest
         };
         let profile = match onnx_graph_profile_for(version) {
             Ok(profile) => profile,

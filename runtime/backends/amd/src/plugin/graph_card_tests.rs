@@ -964,7 +964,10 @@ fn reference_values(
                 .expect("maxpool")
                 .0
             }
-            GraphOp::Resize { scales } => {
+            GraphOp::Resize {
+                scales,
+                linear: false,
+            } => {
                 let scales: Vec<f32> = scales.iter().map(|s| f32::from_bits(*s)).collect();
                 r::resize_nearest(&operand(0), &dims(x), &scales)
                     .expect("resize")

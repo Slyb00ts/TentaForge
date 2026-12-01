@@ -1722,37 +1722,68 @@ pub fn schema_table_digest(version: u32) -> [u8; 32] {
 
 /// The admitted-subset name of the version 1 `Resize-11` entry, which admits `sizes` absent only.
 const RESIZE_ADMITTED: &str = "resize-11-s1-v1";
-/// The admitted-subset name of the compile table's `Resize-11` variant, which admits a `sizes` the load lowers to `scales`
-/// (ADR-0045 amendment of 2026-11-01, "Resize sizes lowering").
-const RESIZE_ADMITTED_SIZES: &str = "resize-11-s9-v1";
+/// The admitted-subset name of `Resize-11` in the tables from version 8 (ADR-0045 amendment of 2026-12-01, the linear
+/// Resize): `resize-11-s1-v1` and, beside it, `mode = linear` with `coordinate_transformation_mode = half_pixel` (its
+/// `nearest_mode` is not read). `sizes` is absent for the nearest mode; a linear Resize may name a constant `sizes`,
+/// which the load lowers to the `scales` it is an integer multiple of, so a head's record holds `scales` alone.
+const RESIZE_ADMITTED_S2: &str = "resize-11-s2-v1";
+/// The admitted-subset name of the compile table's `Resize-11` variant: `resize-11-s2-v1` with a `sizes` the load lowers
+/// to `scales` admitted (ADR-0045 amendment of 2026-11-01, "Resize sizes lowering"; `v2` since the subset holds the linear
+/// mode).
+const RESIZE_ADMITTED_SIZES: &str = "resize-11-s9-v2";
+/// The first profile version whose table widens Resize-11 to [`resize_s2_entry`].
+pub const RESIZE_WIDENED_PROFILE: u32 = 8;
 
-/// The compile table's `Resize-11`: the version 1 entry with `sizes` admitted. Never a head's entry; see [`head_entry`].
+/// Resize-11 under the wider admitted subset `resize-11-s2-v1`: the version 1 entry, one admitted line different.
+#[must_use]
+pub fn resize_s2_entry() -> &'static OnnxSchemaEntry {
+    static ENTRY: std::sync::OnceLock<OnnxSchemaEntry> = std::sync::OnceLock::new();
+    ENTRY.get_or_init(|| {
+        let mut entry = *resize_s1_entry();
+        entry.admitted = RESIZE_ADMITTED_S2;
+        entry.profile = RESIZE_WIDENED_PROFILE;
+        entry
+    })
+}
+
+/// The version 1 entry of Resize-11, which a head below version 8 names.
+#[must_use]
+pub fn resize_s1_entry() -> &'static OnnxSchemaEntry {
+    ONNX_SCHEMA_TABLE
+        .iter()
+        .find(|entry| entry.admitted == RESIZE_ADMITTED)
+        .unwrap_or(&ONNX_SCHEMA_TABLE[0])
+}
+
+/// Whether `entry` is a Resize-11 that admits the linear mode: the wider entry of version 8 or the compile table's.
+#[must_use]
+pub fn is_resize_wide(entry: &OnnxSchemaEntry) -> bool {
+    entry.admitted == RESIZE_ADMITTED_S2 || entry.admitted == RESIZE_ADMITTED_SIZES
+}
+
+/// The compile table's `Resize-11`: the wider entry with `sizes` admitted. Never a head's entry; see [`head_entry`].
 #[must_use]
 pub fn resize_sizes_entry() -> &'static OnnxSchemaEntry {
     static ENTRY: std::sync::OnceLock<OnnxSchemaEntry> = std::sync::OnceLock::new();
     ENTRY.get_or_init(|| {
-        let [first, ..] = &ONNX_SCHEMA_TABLE;
-        let mut entry = *ONNX_SCHEMA_TABLE
-            .iter()
-            .find(|entry| entry.admitted == RESIZE_ADMITTED)
-            .unwrap_or(first);
+        let mut entry = *resize_s1_entry();
         entry.admitted = RESIZE_ADMITTED_SIZES;
         entry.profile = ONNX_COMPILE_PROFILE_FOLD;
         entry
     })
 }
 
-/// The entry a head names for a kept node resolved to `entry`: the compile table's `Resize` variant stands for version 1's
-/// (the node it keeps has its `sizes` lowered), every other entry for itself.
+/// The entry a head of profile `version` names for a kept node resolved to `entry`: a `Resize` admitted against a wider
+/// entry (the compile table's variant, whose `sizes` the load lowered, or version 8's) is named by version 1's entry
+/// below version 8 and by the wider one from it; every other entry stands for itself.
 #[must_use]
-pub fn head_entry(entry: &'static OnnxSchemaEntry) -> &'static OnnxSchemaEntry {
-    if entry.admitted == RESIZE_ADMITTED_SIZES {
-        ONNX_SCHEMA_TABLE
-            .iter()
-            .find(|candidate| candidate.admitted == RESIZE_ADMITTED)
-            .unwrap_or(entry)
-    } else {
+pub fn head_entry(entry: &'static OnnxSchemaEntry, version: u32) -> &'static OnnxSchemaEntry {
+    if !is_resize_wide(entry) {
         entry
+    } else if version < RESIZE_WIDENED_PROFILE {
+        resize_s1_entry()
+    } else {
+        resize_s2_entry()
     }
 }
 
@@ -1793,10 +1824,10 @@ pub fn is_conv_s2(entry: &OnnxSchemaEntry) -> bool {
     entry.admitted == CONV_ADMITTED_S2
 }
 
-/// The latest `onnx-graph` profile version: the table that holds every entry of [`ONNX_SCHEMA_TABLE`] and the wider Conv-11
-/// ([`conv_s2_entry`]). An earlier version is a number passed to [`schema_table`] (each table is the entries whose
-/// [`OnnxSchemaEntry::profile`] is at most that version).
-pub const ONNX_PROFILE: u32 = 7;
+/// The latest `onnx-graph` profile version: the table that holds every entry of [`ONNX_SCHEMA_TABLE`], the wider Conv-11
+/// ([`conv_s2_entry`]) and the wider Resize-11 ([`resize_s2_entry`]). An earlier version is a number passed to
+/// [`schema_table`] (each table is the entries whose [`OnnxSchemaEntry::profile`] is at most that version).
+pub const ONNX_PROFILE: u32 = 8;
 /// The first profile version whose table widens Conv-11 to [`conv_s2_entry`].
 const CONV_WIDENED_PROFILE: u32 = 6;
 /// The *compile* table the load resolves a document against when it names a fold-only operator: the latest profile's table and
@@ -1817,6 +1848,8 @@ pub fn schema_table(version: u32) -> Vec<&'static OnnxSchemaEntry> {
         .map(|entry| {
             if compile && entry.admitted == RESIZE_ADMITTED {
                 resize_sizes_entry()
+            } else if version >= RESIZE_WIDENED_PROFILE && entry.admitted == RESIZE_ADMITTED {
+                resize_s2_entry()
             } else if version >= CONV_WIDENED_PROFILE && entry.admitted == CONV_ADMITTED_S1 {
                 conv_s2_entry()
             } else {
@@ -2573,22 +2606,35 @@ fn subset_rules(
             None
         }
         OnnxOperator::Resize => {
-            if choice(record, entry, "mode")
-                != Some(OnnxChoice::ResizeMode(OnnxResizeMode::Nearest))
-            {
-                return not("mode");
-            }
-            if choice(record, entry, "coordinate_transformation_mode")
-                != Some(OnnxChoice::CoordinateTransformation(
-                    OnnxCoordinateTransformation::Asymmetric,
-                ))
-            {
-                return not("coordinate_transformation_mode");
-            }
-            if choice(record, entry, "nearest_mode")
-                != Some(OnnxChoice::NearestMode(OnnxNearestMode::Floor))
-            {
-                return not("nearest_mode");
+            let mode = choice(record, entry, "mode");
+            let transformation = choice(record, entry, "coordinate_transformation_mode");
+            // the wider subset: linear over half-pixel coordinates, whose `nearest_mode` no value reads
+            let linear = is_resize_wide(entry)
+                && mode == Some(OnnxChoice::ResizeMode(OnnxResizeMode::Linear));
+            if linear {
+                if transformation
+                    != Some(OnnxChoice::CoordinateTransformation(
+                        OnnxCoordinateTransformation::HalfPixel,
+                    ))
+                {
+                    return not("coordinate_transformation_mode");
+                }
+            } else {
+                if mode != Some(OnnxChoice::ResizeMode(OnnxResizeMode::Nearest)) {
+                    return not("mode");
+                }
+                if transformation
+                    != Some(OnnxChoice::CoordinateTransformation(
+                        OnnxCoordinateTransformation::Asymmetric,
+                    ))
+                {
+                    return not("coordinate_transformation_mode");
+                }
+                if choice(record, entry, "nearest_mode")
+                    != Some(OnnxChoice::NearestMode(OnnxNearestMode::Floor))
+                {
+                    return not("nearest_mode");
+                }
             }
             if int(record, entry, "exclude_outside") != Some(0) {
                 return not("exclude_outside");
@@ -2600,8 +2646,10 @@ fn subset_rules(
             if float_bits(record, entry, "extrapolation_value") != Some(0.0) {
                 return not("extrapolation_value");
             }
-            // `sizes` absent: not named, or named with the empty name (erratum E-1); the compile table's variant lowers it.
-            if entry.admitted == RESIZE_ADMITTED
+            // `sizes` absent: not named, or named with the empty name (erratum E-1). The compile table's variant lowers it,
+            // and so does the load for a linear Resize under any wider entry (its head holds the `scales` alone).
+            if entry.admitted != RESIZE_ADMITTED_SIZES
+                && !linear
                 && input_names.get(3).is_some_and(|name| !name.is_empty())
             {
                 return Some(OnnxAdmitRefusal::InputNotAdmitted { input: "sizes" });
@@ -3620,7 +3668,10 @@ mod version_two_tests {
                 .iter()
                 .any(|entry| entry.admitted == RESIZE_ADMITTED)
         );
-        assert_eq!(head_entry(resize_sizes_entry()).admitted, RESIZE_ADMITTED);
+        assert_eq!(
+            head_entry(resize_sizes_entry(), 7).admitted,
+            RESIZE_ADMITTED
+        );
     }
 
     /// **Version 4 is version 3 plus exactly ten entries**, with the digest the device crate carries
@@ -3701,7 +3752,7 @@ mod version_two_tests {
     #[test]
     fn version_seven_adds_ten_entries() {
         let v6: Vec<_> = schema_table(6);
-        let v7: Vec<_> = schema_table(ONNX_PROFILE);
+        let v7: Vec<_> = schema_table(7);
         assert_eq!(v7.len(), 52);
         assert!(v6.iter().all(|e| v7.contains(e)));
         let added: Vec<(&str, u64)> = v7
@@ -3725,7 +3776,7 @@ mod version_two_tests {
             ]
         );
         assert_eq!(
-            hex(&schema_table_digest(ONNX_PROFILE)),
+            hex(&schema_table_digest(7)),
             "950c671dee320e7f0dff5c8e1cad148e5a9762a61789cb3d54162f98fd526754"
         );
         assert_eq!(
@@ -3734,10 +3785,7 @@ mod version_two_tests {
         );
         assert_eq!(schema_table(ONNX_COMPILE_PROFILE_FOLD).len(), 57);
         // Pad-19 is what an export at opset 19 resolves to; opsets 11 to 18 reach it as its earlier-version aliases
-        assert_eq!(
-            resolve(ONNX_PROFILE, 9, "", Some(19), "Pad").map(|e| e.since),
-            Ok(19)
-        );
+        assert_eq!(resolve(7, 9, "", Some(19), "Pad").map(|e| e.since), Ok(19));
         assert_eq!(
             resolve(6, 9, "", Some(19), "Pad"),
             Err(OnnxResolveRefusal::UnregisteredOperator)
@@ -3804,6 +3852,41 @@ mod version_two_tests {
             Err(OnnxResolveRefusal::UnregisteredOperator)
         );
         assert!(is_conv_s2(conv_s2_entry()) && !is_conv_s2(conv_s1_entry()));
+    }
+
+    /// **Version 8 is version 7 with Resize-11 under its wider admitted subset** (ADR-0045 amendment of 2026-12-01, the
+    /// linear Resize): the same 52 entries, one of them `resize-11-s2-v1`, with the digest the device crate carries
+    /// (`onnx_graph_schema_table_digest(8)`); versions 1 to 7 keep `resize-11-s1-v1`. A head names the narrow entry
+    /// below version 8 and the wider one from it, whichever wider entry admitted the node.
+    #[test]
+    fn version_eight_widens_resize() {
+        let v7: Vec<_> = schema_table(7);
+        let v8: Vec<_> = schema_table(ONNX_PROFILE);
+        assert_eq!(ONNX_PROFILE, 8);
+        assert_eq!(v8.len(), 52);
+        let changed: Vec<(&str, &str, &str)> = v7
+            .iter()
+            .zip(&v8)
+            .filter(|(before, after)| before != after)
+            .map(|(before, after)| (before.op_type, before.admitted, after.admitted))
+            .collect();
+        assert_eq!(changed, [("Resize", "resize-11-s1-v1", "resize-11-s2-v1")]);
+        assert_eq!(
+            hex(&schema_table_digest(ONNX_PROFILE)),
+            "5a805ce3ce283381621d03bef05ec31059d3cb1d5d098ca8521ee6dcaf69b062"
+        );
+        assert!(is_resize_wide(resize_s2_entry()) && is_resize_wide(resize_sizes_entry()));
+        assert!(!is_resize_wide(resize_s1_entry()));
+        assert_eq!(resize_s2_entry().profile, RESIZE_WIDENED_PROFILE);
+        for wide in [resize_s2_entry(), resize_sizes_entry()] {
+            assert_eq!(head_entry(wide, 7).admitted, "resize-11-s1-v1");
+            assert_eq!(head_entry(wide, 8).admitted, "resize-11-s2-v1");
+        }
+        assert_eq!(head_entry(conv_s2_entry(), 8), conv_s2_entry());
+        let compile = schema_table(ONNX_COMPILE_PROFILE_FOLD);
+        assert_eq!(compile.len(), 57);
+        assert!(compile.iter().any(|e| e.admitted == "resize-11-s9-v2"));
+        assert!(!compile.iter().any(|e| e.admitted == "resize-11-s2-v1"));
     }
 
     /// **The canonical texts of the three entries** (the frozen goldens of version 2: a change here is a change of the

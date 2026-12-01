@@ -142,7 +142,7 @@ pub const CPU_GRAPH_REALIZATIONS: RealizationTable = RealizationTable {
     ],
     weight_dtypes: &[66, 80, 98, 100],
     port_dtypes: &[66, 80, 98, 100],
-    profile: 7,
+    profile: 8,
 };
 
 /// Weight encodings advertised (contract 2.2): fixed code 0 (`f32`) and the registry codes 80
@@ -434,7 +434,7 @@ fn profile_of(version: u32) -> Result<(ProfileDescriptor, ProfileRefRepr), CpuGr
 
 /// The profile version (1 or 2) `requested` names, if it names one this backend implements.
 fn profile_version(requested: &ProfileRefRepr) -> Option<u32> {
-    [1, 2, 3, 4, 5, 6, 7]
+    [1, 2, 3, 4, 5, 6, 7, 8]
         .into_iter()
         .find(|version| profile_of(*version).is_ok_and(|(_, own)| own == *requested))
 }
@@ -2416,7 +2416,19 @@ fn compute(
                 kernels::maxpool_f32(x, xd, *kernel, *pads, *strides, out, od);
             }
         }
-        GraphOp::Resize { scales } => {
+        GraphOp::Resize {
+            scales,
+            linear: true,
+        } => {
+            let (x, xd) = operand(0)?;
+            if !kernels::resize_linear_f32(x, xd, scales, out, od) {
+                return Err(shortfall(GraphKernelRefusal::Shortfall));
+            }
+        }
+        GraphOp::Resize {
+            scales,
+            linear: false,
+        } => {
             let (x, xd) = operand(0)?;
             match simd::resize_rows(od, width) {
                 Some((_, row_bytes)) if row_bytes > 0 => {

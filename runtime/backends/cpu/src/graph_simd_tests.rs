@@ -2233,3 +2233,89 @@ fn bench_pointwise() {
         );
     }
 }
+
+/// **The linear Resize of `[N, C, H, W]` is the scalar definition, plane by plane** (ADR-0045 amendment of 2026-12-01):
+/// every element against a restatement that computes its half-pixel coordinate, its two rows and their sum itself, bit
+/// for bit, the special values among the inputs; a shape that is not four axes is not computed.
+/// **Mutations caught:** a plane read from another plane's bytes; the rows and the columns exchanged; the scale of the
+/// wrong axis; a fused multiply-add.
+#[test]
+fn the_linear_resize_is_the_definition_plane_by_plane() {
+    let mut rng = Rng(0x11EA_4E51);
+    let tap = |i: u64, extent: u64, scale: f32| -> (usize, usize, f32, f32) {
+        let c = ((i as f64 + 0.5) / f64::from(scale) - 0.5).clamp(0.0, (extent - 1) as f64);
+        let first = c.floor();
+        let t = c - first;
+        if t == 0.0 {
+            (first as usize, first as usize, 0.5, 0.5)
+        } else {
+            (
+                first as usize,
+                first as usize + 1,
+                (1.0 - t) as f32,
+                t as f32,
+            )
+        }
+    };
+    for (in_dims, scales) in [
+        ([2_u64, 3, 3, 5], [1.0_f32, 1.0, 2.0, 2.0]),
+        ([1, 2, 4, 3], [1.0, 1.0, 1.5, 2.5]),
+        ([3, 1, 6, 6], [1.0, 1.0, 0.5, 3.0]),
+        ([1, 4, 1, 7], [1.0, 1.0, 4.0, 1.0]),
+    ] {
+        let out_dims: Vec<u64> = in_dims
+            .iter()
+            .zip(&scales)
+            .map(|(d, s)| (*d as f64 * f64::from(*s)).floor() as u64)
+            .collect();
+        let count: u64 = in_dims.iter().product();
+        let x = values(&mut rng, count as usize, 8);
+        let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bits: Vec<u32> = scales.iter().map(|s| s.to_bits()).collect();
+        let total: u64 = out_dims.iter().product();
+        let mut out = vec![0xA5_u8; total as usize * 4];
+        assert!(kernels::resize_linear_f32(
+            &bytes,
+            dims(&in_dims),
+            &bits,
+            &mut out,
+            dims(&out_dims)
+        ));
+        let (h, w) = (in_dims[2] as usize, in_dims[3] as usize);
+        let mut expected = Vec::with_capacity(total as usize);
+        for plane in 0..(in_dims[0] * in_dims[1]) as usize {
+            let at = |row: usize, column: usize| x[plane * h * w + row * w + column];
+            for i in 0..out_dims[2] {
+                let (r0, r1, wy0, wy1) = tap(i, in_dims[2], scales[2]);
+                for j in 0..out_dims[3] {
+                    let (c0, c1, wx0, wx1) = tap(j, in_dims[3], scales[3]);
+                    let upper: f32 = at(r0, c0) * wx0 + at(r0, c1) * wx1;
+                    let lower: f32 = at(r1, c0) * wx0 + at(r1, c1) * wx1;
+                    expected.push(upper * wy0 + lower * wy1);
+                }
+            }
+        }
+        let actual: Vec<f32> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (index, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                a.to_bits() == e.to_bits() || (a.is_nan() && e.is_nan()),
+                "{in_dims:?} x {scales:?} element {index}: {a:?} against {e:?}"
+            );
+        }
+    }
+    // three axes are no plane of a batch
+    let mut out = vec![0_u8; 2 * 4 * 4 * 4];
+    assert!(!kernels::resize_linear_f32(
+        &[0_u8; 2 * 2 * 2 * 4],
+        dims(&[2, 2, 2]),
+        &[1.0_f32.to_bits(), 2.0_f32.to_bits(), 2.0_f32.to_bits()],
+        &mut out,
+        dims(&[2, 4, 4])
+    ));
+}

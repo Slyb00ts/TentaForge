@@ -386,3 +386,211 @@ fn resize_sizes_refuses_what_is_not_exact() {
         "{both}"
     );
 }
+
+/// One or two Resize nodes over `x` of `[1, 2, 3, 4]`, each with its attributes: the last takes `scales` or, where given,
+/// a constant `sizes`; one before it doubles the plane nearest-wise. `shape` puts a `Shape` node before them, and with
+/// it the document on the compile table.
+fn resize_document_on(
+    attributes: &[(&str, &str)],
+    sizes: Option<&[i64]>,
+    scales: &[f32],
+    nearest_first: bool,
+    shape: bool,
+) -> Vec<u8> {
+    let floats = |name: &str, values: &[f32]| {
+        tensor(
+            name,
+            DTYPE_F32,
+            &[values.len() as u64],
+            &values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+    };
+    let mut initializers = vec![
+        tensor("roi", DTYPE_F32, &[0], &[]),
+        floats("scales", scales),
+        floats("twice", &[1.0, 1.0, 2.0, 2.0]),
+    ];
+    let mut inputs = vec![if nearest_first { "m" } else { "x" }, "roi", "scales"];
+    if let Some(sizes) = sizes {
+        initializers.push(int64s("sizes", sizes));
+        inputs.push("sizes");
+    }
+    let attributes: Vec<Vec<u8>> = attributes
+        .iter()
+        .map(|(name, value)| text_attribute(name, value))
+        .collect();
+    let mut nodes = Vec::new();
+    if shape {
+        nodes.push(node("Shape", &["x"], &["s"], &[]));
+    }
+    if nearest_first {
+        nodes.push(node(
+            "Resize",
+            &["x", "roi", "twice"],
+            &["m"],
+            &[
+                text_attribute("coordinate_transformation_mode", "asymmetric"),
+                text_attribute("mode", "nearest"),
+                text_attribute("nearest_mode", "floor"),
+            ],
+        ));
+    }
+    nodes.push(node("Resize", &inputs, &["y"], &attributes));
+    let y: [u64; 4] = if nearest_first {
+        [1, 2, 12, 16]
+    } else {
+        [1, 2, 6, 8]
+    };
+    model(
+        &nodes,
+        &initializers,
+        &[value_info("x", &[1, 2, 3, 4])],
+        &value_info("y", &y),
+        11,
+    )
+}
+
+/// [`resize_document_on`] the compile table.
+fn resize_document(
+    attributes: &[(&str, &str)],
+    sizes: Option<&[i64]>,
+    scales: &[f32],
+    nearest_first: bool,
+) -> Vec<u8> {
+    resize_document_on(attributes, sizes, scales, nearest_first, true)
+}
+
+/// **A linear Resize over half-pixel coordinates builds a version 8 head** (ADR-0045 amendment of 2026-12-01, the linear
+/// Resize): its operation is the wider Resize-11, its record names `half_pixel` and `linear`, and a constant `sizes`
+/// lowers to the same record as the `scales` it is a multiple of. A nearest Resize alone still builds the version 1
+/// head with the narrow entry; beside a linear one it is named by the head's one wider entry. What the wider subset does
+/// not hold is refused by the attribute's name, and a linear Resize that scales the batch or the channels by its
+/// operand's.
+/// **Mutations caught:** a linear Resize kept in a head below version 8; the head naming the narrow entry at version 8, or
+/// the wider one below it; `nearest_mode` read for a linear Resize; a linear Resize over asymmetric coordinates admitted;
+/// a linear Resize's `sizes` refused off the compile table.
+#[test]
+fn a_linear_resize_builds_a_version_eight_head() {
+    use sha2::{Digest, Sha256};
+    let digest = |text: String| -> [u8; 32] { Sha256::digest(text.as_bytes()).into() };
+    let wide = digest(tenta_ir::onnx_schema::resize_s2_entry().canonical_text());
+    let narrow = digest(tenta_ir::onnx_schema::resize_s1_entry().canonical_text());
+    assert_ne!(wide, narrow);
+    let twice = [1.0_f32, 1.0, 2.0, 2.0];
+    // `nearest_mode` is left at its default, `round_prefer_floor`, which the nearest subset refuses
+    let linear = [
+        ("coordinate_transformation_mode", "half_pixel"),
+        ("mode", "linear"),
+    ];
+    let by_scales = build(&resize_document(&linear, None, &twice, false)).expect("builds");
+    assert_eq!(by_scales.profile_version, 8);
+    assert_eq!(operations(&by_scales), [("Resize".to_owned(), 11)]);
+    assert_eq!(by_scales.head.operations[0].schema, wide);
+    let fields = &by_scales.head.records[0].fields;
+    assert_eq!(
+        fields.first(),
+        Some(&OnnxGraphField::Spelling("half_pixel".to_owned()))
+    );
+    assert_eq!(
+        fields.get(4),
+        Some(&OnnxGraphField::Spelling("linear".to_owned()))
+    );
+    assert_eq!(
+        fields.last(),
+        Some(&OnnxGraphField::Floats(
+            twice.iter().map(|s| s.to_bits()).collect()
+        ))
+    );
+    // a constant `sizes`: the same record
+    let by_sizes =
+        build(&resize_document(&linear, Some(&[1, 2, 6, 8]), &[], false)).expect("sizes");
+    assert_eq!(by_sizes.profile_version, 8);
+    assert_eq!(by_sizes.head.operations[0].schema, wide);
+    assert_eq!(&by_sizes.head.records[0].fields, fields);
+
+    // and on a table that is not the compile table (the palm detector names no fold-only entry), where a nearest
+    // Resize's `sizes` is still refused
+    let plain = build(&resize_document_on(
+        &linear,
+        Some(&[1, 2, 6, 8]),
+        &[],
+        false,
+        false,
+    ))
+    .expect("sizes on a head table");
+    assert_eq!(plain.profile_version, 8);
+    assert_eq!(&plain.head.records[0].fields, fields);
+    let refused = build(&resize_document_on(
+        &[
+            ("coordinate_transformation_mode", "asymmetric"),
+            ("mode", "nearest"),
+            ("nearest_mode", "floor"),
+        ],
+        Some(&[1, 2, 6, 8]),
+        &[],
+        false,
+        false,
+    ))
+    .expect_err("a nearest Resize's sizes");
+    assert!(
+        refused.contains("InputNotAdmitted") && refused.contains("sizes"),
+        "{refused}"
+    );
+
+    // the nearest Resize alone: the version 1 head, the narrow entry
+    let nearest_attributes = [
+        ("coordinate_transformation_mode", "asymmetric"),
+        ("mode", "nearest"),
+        ("nearest_mode", "floor"),
+    ];
+    let nearest =
+        build(&resize_document(&nearest_attributes, None, &twice, false)).expect("nearest");
+    assert_eq!(nearest.profile_version, 1);
+    assert_eq!(nearest.head.operations[0].schema, narrow);
+    // beside a linear one, both are the head's one wider entry
+    let both = build(&resize_document(&linear, None, &twice, true)).expect("both");
+    assert_eq!(both.profile_version, 8);
+    assert_eq!(operations(&both), [("Resize".to_owned(), 11)]);
+    assert_eq!(both.head.operations[0].schema, wide);
+    assert_eq!(both.head.nodes.len(), 2);
+
+    // what the wider subset does not hold
+    for (transformation, mode, attribute) in [
+        ("asymmetric", "linear", "coordinate_transformation_mode"),
+        ("align_corners", "linear", "coordinate_transformation_mode"),
+        (
+            "pytorch_half_pixel",
+            "linear",
+            "coordinate_transformation_mode",
+        ),
+        ("half_pixel", "cubic", "mode"),
+        ("half_pixel", "nearest", "coordinate_transformation_mode"),
+    ] {
+        let attributes = [
+            ("coordinate_transformation_mode", transformation),
+            ("mode", mode),
+            ("nearest_mode", "floor"),
+        ];
+        let refused =
+            build(&resize_document(&attributes, None, &twice, false)).expect_err("refused");
+        assert!(
+            refused.contains("NotAdmitted") && refused.contains(&format!("\"{attribute}\"")),
+            "{transformation} {mode}: {refused}"
+        );
+    }
+    // the plane alone is interpolated
+    let channels = build(&resize_document(
+        &linear,
+        None,
+        &[1.0, 2.0, 2.0, 2.0],
+        false,
+    ))
+    .expect_err("refused");
+    assert!(
+        channels.contains("OperandValue") && channels.contains("scales"),
+        "{channels}"
+    );
+}

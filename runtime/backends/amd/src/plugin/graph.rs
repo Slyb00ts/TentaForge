@@ -3072,7 +3072,10 @@ fn plan_folded(
                     (GraphOp::Add, Epilogue::None) => {
                         let gather = match gather {
                             Some((position, resize)) => {
-                                let GraphOp::Resize { scales } = &program
+                                let GraphOp::Resize {
+                                    scales,
+                                    linear: false,
+                                } = &program
                                     .nodes
                                     .get(*resize)
                                     .ok_or(CardGraphError::Invalid("F2 Resize"))?
@@ -3086,7 +3089,13 @@ fn plan_folded(
                         };
                         (GraphKernel::Add, CardOp::Add { gather })
                     }
-                    (GraphOp::Resize { scales }, Epilogue::None) => (
+                    (
+                        GraphOp::Resize {
+                            scales,
+                            linear: false,
+                        },
+                        Epilogue::None,
+                    ) => (
                         GraphKernel::ResizeNearest,
                         CardOp::Resize {
                             scales: scales_of(scales),

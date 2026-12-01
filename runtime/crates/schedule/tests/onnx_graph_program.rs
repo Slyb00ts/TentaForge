@@ -177,13 +177,16 @@ fn c2_the_schema_digest_constants_equal_the_ir_table() {
         .rposition(|entry| entry.profile == 6)
         .map_or(0, |at| at + 1);
     entries.insert(at, tenta_ir::onnx_schema::conv_s2_entry());
+    // the wider Resize-11 of profile 8, the latest, is the last
+    entries.push(tenta_ir::onnx_schema::resize_s2_entry());
     assert_eq!(entries.len(), ONNX_SCHEMA_DIGESTS.len());
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
     for (entry, (name, version, digest, profile)) in entries.iter().zip(&ONNX_SCHEMA_DIGESTS) {
         assert_eq!(entry.op_type, *name);
         assert_eq!(u64::from(*version), entry.since);
         assert_eq!(entry.profile, *profile, "{name}");
         let actual: [u8; 32] = Sha256::digest(entry.canonical_text().as_bytes()).into();
-        assert_eq!(&actual, digest, "{name}");
+        assert_eq!(hex(&actual), hex(digest), "{name} of profile {profile}");
     }
 }
 
@@ -356,4 +359,87 @@ fn a_reshape_zero_past_the_rank_is_refused_even_when_the_count_would_match() {
     let head = decode(&head.encode());
     let refusal = admit(1, &head, &CPU, 1).expect_err("refused");
     assert_eq!(outcome(refusal), "INVALID OperandShape at node 0");
+}
+
+/// **A linear Resize is admitted from version 8, by a table of that version** (ADR-0045 amendment of 2026-12-01, the
+/// linear Resize): the head names the wider Resize-11, its node is `linear` and counts four taps a result element; a
+/// table that stops below version 8 does not realize it, and neither does any table in an integer type. The nearest
+/// record under the same head is the node it always was.
+/// **Mutations caught:** the wider entry known below version 8, or the narrow one at it; the linear node planned as a
+/// nearest one; a backend below version 8 admitting it; its work counted as one read an element.
+#[test]
+fn a_linear_resize_is_admitted_from_version_eight_by_a_table_of_it() {
+    use tenta_execution_artifact::OnnxGraphField::Spelling;
+    use tenta_schedule::graph::{GPU_F32_REALIZATIONS, GraphOp};
+    let latest = CPU.at(8);
+    let mut head = decode(&read("cases/resize01_x2_yunet.head"));
+    let nearest_at_one = admit(1, &head, &CPU, 1).expect("the fixture");
+    // version 8 names the wider entry, and only it
+    assert_eq!(
+        admit(8, &head, &latest, 1).err(),
+        Some(GraphRefusal::UnknownOperation { operation: 0 })
+    );
+    let narrow = head.operations[0].schema;
+    let wide = ONNX_SCHEMA_DIGESTS
+        .iter()
+        .rfind(|entry| entry.0 == "Resize")
+        .expect("the wider Resize")
+        .2;
+    head.operations[0].schema = wide;
+    assert_eq!(
+        admit(7, &head, &latest, 1).err(),
+        Some(GraphRefusal::UnknownOperation { operation: 0 })
+    );
+    let nearest = admit(8, &head, &latest, 1).expect("the nearest record at version 8");
+    assert_eq!(nearest.nodes, nearest_at_one.nodes);
+    assert_eq!(nearest.work_per_request, nearest_at_one.work_per_request);
+    let GraphOp::Resize { scales, linear } = &nearest.nodes[0].op else {
+        panic!("{:?}", nearest.nodes[0].op);
+    };
+    assert!(!linear);
+
+    // the linear record
+    let record = head.nodes[0].record as usize;
+    head.records[record].fields[0] = Spelling("half_pixel".to_owned());
+    head.records[record].fields[4] = Spelling("linear".to_owned());
+    head.records[record].fields[5] = Spelling("round_prefer_floor".to_owned());
+    let program = admit(8, &head, &latest, 1).expect("the linear record");
+    assert_eq!(
+        program.nodes[0].op,
+        GraphOp::Resize {
+            scales: scales.clone(),
+            linear: true
+        }
+    );
+    assert_eq!(program.dims, nearest.dims);
+    assert_eq!(program.work_per_request, 4 * nearest.work_per_request);
+    assert_eq!(plan(&program, |_| 0).expect("plan").steps, 1);
+
+    // a table below version 8 runs the nearest Resize alone: the CPU's as it was, and the GPUs' shared one
+    assert_eq!(GPU_F32_REALIZATIONS.profile, 7);
+    for table in [CPU, GPU_F32_REALIZATIONS] {
+        assert_eq!(
+            admit(8, &head, &table, 1).err(),
+            Some(GraphRefusal::DtypeNotRealized { node: 0 }),
+        );
+    }
+    // an integer plane is not interpolated, though the table copies a nearest Resize of it
+    let mut integers = head.clone();
+    for value in &mut integers.values {
+        value.dtype = 80;
+    }
+    assert_eq!(
+        admit(8, &integers, &latest, 1).err(),
+        Some(GraphRefusal::DtypeNotRealized { node: 0 })
+    );
+    integers.records[record].fields[0] = Spelling("asymmetric".to_owned());
+    integers.records[record].fields[4] = Spelling("nearest".to_owned());
+    integers.records[record].fields[5] = Spelling("floor".to_owned());
+    assert!(admit(8, &integers, &latest, 1).is_ok());
+    // and below version 8 the record itself is refused, under either entry
+    head.operations[0].schema = narrow;
+    assert_eq!(
+        admit(7, &head, &latest, 1).err(),
+        Some(GraphRefusal::RecordNotAdmitted { record, field: 0 })
+    );
 }

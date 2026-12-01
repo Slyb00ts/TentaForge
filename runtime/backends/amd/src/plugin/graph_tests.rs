@@ -319,7 +319,7 @@ fn the_graph_capability_row_is_f32_only() {
     // GlobalAveragePool, HardSigmoid), 4 (AveragePool, Div, MatMul, Pow, ReduceMean, Softmax-11,
     // Sqrt, Squeeze, Sub, Unsqueeze), 5 (Softmax-13, Split) and 6 (the Supertonic-3 elementwise
     // operators and the wider Conv-11) and 7 (the structural operators) are rows of their own, with
-    // their own schema tables; version 8 is not loaded.
+    // their own schema tables; version 8 is known and not loaded.
     let v2 = graph::profile_for_a_test(2).expect("version 2");
     assert_ne!(v1, v2);
     let row = graph::capability(&v2).expect("the version 2 row");
@@ -346,7 +346,13 @@ fn the_graph_capability_row_is_f32_only() {
     assert_ne!(v4, v5);
     assert!(v6 != v4 && v6 != v5);
     assert!(v7 != v6 && v7 != v5);
-    assert!(graph::profile_for_a_test(8).is_none());
+    // version 8 (the linear Resize; ADR-0045 amendment of 2026-12-01) is a profile the crates know and this backend
+    // does not load until its kernel holds the definition's bits
+    let v8 = graph::profile_for_a_test(8).expect("version 8");
+    assert_ne!(v8, v7);
+    assert!(!graph::is_graph_profile(&v8));
+    assert!(graph::capability(&v8).is_err());
+    assert!(graph::profile_for_a_test(9).is_none());
     let mut eight = v7;
     eight.version = 8;
     assert!(!graph::is_graph_profile(&eight));

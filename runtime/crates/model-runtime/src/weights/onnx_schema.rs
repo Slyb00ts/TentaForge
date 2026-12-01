@@ -624,6 +624,11 @@ fn schema_node(
         Ok(entry) if entry.op_type == "Conv" && !tenta_ir::onnx_schema::is_conv_s2(entry) => {
             tenta_ir::onnx_schema::conv_s2_entry()
         }
+        // Every table below version 8 holds the narrow Resize-11; a node is admitted against the wider one and the head names the
+        // narrow one again unless a kept Resize is linear (ADR-0045 amendment of 2026-12-01, the linear Resize)
+        Ok(entry) if entry.op_type == "Resize" && !tenta_ir::onnx_schema::is_resize_wide(entry) => {
+            tenta_ir::onnx_schema::resize_s2_entry()
+        }
         Ok(entry) => entry,
         Err(refusal) => {
             return Err(refuse(

@@ -39,9 +39,9 @@ const ABSENT: u32 = u32::MAX;
 const I64_MAX: u64 = i64::MAX as u64;
 
 /// The SHA-256 of each canonical schema text of every entry any `onnx-graph` profile names, in the order of [`tenta_ir`'s table]
-/// (`ONNX_SCHEMA_TABLE`; the wider Conv-11 follows the entries of its profile), as `(op_type, since, digest, profile)` with the
+/// (`ONNX_SCHEMA_TABLE`; the wider Conv-11 follows the entries of its profile, and the wider Resize-11 of profile 8 is the last), as `(op_type, since, digest, profile)` with the
 /// profile version that adds the entry; a test in `tenta-ir` pins them to that table.
-pub const ONNX_SCHEMA_DIGESTS: [(&str, u32, [u8; 32], u32); 53] = [
+pub const ONNX_SCHEMA_DIGESTS: [(&str, u32, [u8; 32], u32); 54] = [
     (
         "Add",
         7,
@@ -572,13 +572,26 @@ pub const ONNX_SCHEMA_DIGESTS: [(&str, u32, [u8; 32], u32); 53] = [
         ],
         7,
     ),
+    (
+        "Resize",
+        11,
+        [
+            0x71, 0xc4, 0x63, 0x9a, 0xe4, 0x21, 0x7f, 0xa2, 0xa1, 0x4e, 0x67, 0x45, 0xeb, 0xa6,
+            0x61, 0x65, 0xaa, 0x73, 0x02, 0x52, 0x63, 0xa5, 0xca, 0xfe, 0x05, 0x13, 0xb3, 0x90,
+            0x69, 0x84, 0x77, 0x8b,
+        ],
+        8,
+    ),
 ];
 
 /// The `onnx-graph` profile versions this crate admits heads of.
-pub const ONNX_PROFILE_VERSIONS: [u32; 7] = [1, 2, 3, 4, 5, 6, 7];
+pub const ONNX_PROFILE_VERSIONS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+/// The first profile version whose Resize-11 admits the linear mode (ADR-0045 amendment of 2026-12-01, the linear Resize).
+pub const RESIZE_LINEAR_PROFILE: u32 = 8;
 
 /// Whether `(name, version, digest)` is an entry of profile `profile`'s table: the entries whose profile is at most `profile`, with
-/// the wider Conv-11 of profile 6 and later in place of the original.
+/// the wider Conv-11 of profile 6 and later and the wider Resize-11 of profile 8 and later in place of the originals.
 #[must_use]
 pub fn is_schema_entry(profile: u32, name: &str, version: u32, digest: &[u8; 32]) -> bool {
     ONNX_PROFILE_VERSIONS.contains(&profile)
@@ -588,6 +601,7 @@ pub fn is_schema_entry(profile: u32, name: &str, version: u32, digest: &[u8; 32]
                 && d == digest
                 && *since <= profile
                 && !(profile >= 6 && *n == "Conv" && *since == 1)
+                && !(profile >= RESIZE_LINEAR_PROFILE && *n == "Resize" && *since == 1)
         })
 }
 
@@ -736,9 +750,12 @@ pub enum GraphOp {
         pads: [u64; 4],
         strides: [u64; 2],
     },
-    /// The scales as f32 bit patterns, one per axis.
+    /// The scales as f32 bit patterns, one per axis. `linear` (version 8): the result interpolates the plane of
+    /// `[N, C, H, W]` between its four nearest elements over half-pixel coordinates ([`resize_linear_axis`]); otherwise
+    /// each result element is the nearest one below (`asymmetric`, `floor`).
     Resize {
         scales: Vec<u32>,
+        linear: bool,
     },
     Add,
     Relu,
@@ -1778,7 +1795,9 @@ fn check_record(
             }
         }
         "Resize" => {
-            if spelling(fields, 0) != "asymmetric" {
+            // version 8: the linear mode reads half-pixel coordinates and no `nearest_mode`
+            let linear = profile >= RESIZE_LINEAR_PROFILE && spelling(fields, 4) == "linear";
+            if spelling(fields, 0) != if linear { "half_pixel" } else { "asymmetric" } {
                 return unsupported(0);
             }
             if float_bits(fields, 1) != CUBIC_DEFAULT {
@@ -1790,10 +1809,10 @@ fn check_record(
             if !matches!(float_bits(fields, 3), 0 | 0x8000_0000) {
                 return unsupported(3);
             }
-            if spelling(fields, 4) != "nearest" {
+            if !linear && spelling(fields, 4) != "nearest" {
                 return unsupported(4);
             }
-            if spelling(fields, 5) != "floor" {
+            if !linear && spelling(fields, 5) != "floor" {
                 return unsupported(5);
             }
             if floats(fields, 6).iter().any(|r| !finite(*r)) {
@@ -1804,6 +1823,11 @@ fn check_record(
                 .any(|s| !(finite(*s) && f32::from_bits(*s) > 0.0))
             {
                 return invalid(7);
+            }
+            // the linear mode interpolates over the plane of `[N, C, H, W]` alone
+            let one = 1.0_f32.to_bits();
+            if linear && !matches!(floats(fields, 7), [n, c, _, _] if *n == one && *c == one) {
+                return unsupported(7);
             }
         }
         "BatchNormalization" => {
@@ -2129,6 +2153,7 @@ fn op_of(name: &str, fields: &[OnnxGraphField]) -> GraphOp {
         },
         "Resize" => GraphOp::Resize {
             scales: floats(fields, 7).to_vec(),
+            linear: spelling(fields, 4) == "linear",
         },
         "Add" => GraphOp::Add,
         "Relu" => GraphOp::Relu,
@@ -2884,6 +2909,8 @@ pub fn admit(
     table: &RealizationTable,
     max_requests: u32,
 ) -> Result<GraphProgram, GraphRefusal> {
+    // what the table's backend runs, whatever the head's version
+    let realized = table.profile;
     let table = &table.at(profile);
     // O1: operations.
     for (index, operation) in head.operations.iter().enumerate() {
@@ -3066,6 +3093,14 @@ pub fn admit(
         if !table.realizes(name, dtype) {
             return Err(GraphRefusal::DtypeNotRealized { node: index });
         }
+        // version 8: the linear Resize is realized in f32, by a table of that version (a backend that stops below it
+        // runs the nearest Resize alone)
+        if name == "Resize"
+            && spelling(fields, 4) == "linear"
+            && (dtype != 66 || realized < RESIZE_LINEAR_PROFILE)
+        {
+            return Err(GraphRefusal::DtypeNotRealized { node: index });
+        }
         let operand_dims: Vec<&[Dim]> = node
             .operands
             .iter()
@@ -3106,6 +3141,8 @@ pub fn admit(
                 let kernel = as_u64s(ints(fields, 3));
                 product(&kernel).and_then(|k| out.checked_mul(k))
             }
+            // four taps a result element
+            "Resize" if spelling(fields, 4) == "linear" => out.checked_mul(4),
             _ => Some(out),
         };
         total = work
@@ -3622,7 +3659,8 @@ pub fn fuse(program: &GraphProgram, fused: bool) -> Result<FusedProgram, GraphRe
                         sites.push(FusionSite::ConvRelu { conv, relu: index });
                     }
                 }
-                GraphOp::Resize { .. } => {
+                // a gather reads one element a result element: the nearest Resize alone
+                GraphOp::Resize { linear: false, .. } => {
                     let Some(add) = only_reader(node.result) else {
                         continue;
                     };
@@ -5201,17 +5239,124 @@ pub const GRAPH_GEOMETRY_ENTRY_BYTES: u64 = 4;
 /// The alignment of each dispatch's slot in a load's geometry buffer.
 pub const GRAPH_GEOMETRY_SLOT_ALIGN: u64 = 64;
 
+/// Table entries a linear Resize carries per result coordinate of a plane axis: the two taps and their two weights.
+pub const RESIZE_LINEAR_ENTRIES: u64 = 4;
+
+/// One result coordinate of a linear Resize on one plane axis: the two input coordinates it reads and their weights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearTap {
+    /// The lower input coordinate.
+    pub first: u64,
+    /// The upper one, or `first` again where the coordinate lies on an element (an end of the axis included).
+    pub second: u64,
+    /// The weight of `first`, as the binary32 every backend multiplies by.
+    pub first_weight: f32,
+    /// The weight of `second`.
+    pub second_weight: f32,
+}
+
+/// **The taps of a linear Resize on one axis** (ADR-0045 amendment of 2026-12-01, the linear Resize): the one definition
+/// every backend reads, computed on the host. For result coordinate `i` of an axis of `extent` input elements under
+/// `scale` (the node's binary32, read as binary64):
+///
+/// - `c = (i + 0.5) / scale - 0.5` in binary64 (`half_pixel`), held to `[0, extent - 1]`;
+/// - `first = floor(c)`, `t = c - first`;
+/// - where `t` is zero the coordinate lies on `first` (every coordinate held to an end of the axis does):
+///   `second = first` and both weights are one half, so the result is the element (an infinity stays an infinity;
+///   no product with a zero weight makes a NaN of a neighbour);
+/// - otherwise `second = first + 1`, `first_weight = 1 - t` and `second_weight = t`, each rounded once to binary32.
+///
+/// A result element is `(a00 * wx0 + a01 * wx1) * wy0 + (a10 * wx0 + a11 * wx1) * wy1`: the two rows first, each
+/// product and each sum rounded to binary32, the first tap's term the left operand of every sum, no fused
+/// multiply-add. `None` for an empty axis or a scale that is not a positive finite number.
+#[must_use]
+pub fn resize_linear_axis(extent: u64, result: u64, scale: f32) -> Option<Vec<LinearTap>> {
+    if extent == 0 || !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let last = (extent - 1) as f64;
+    let scale = f64::from(scale);
+    let taps = (0..result)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let c = ((i as f64 + 0.5) / scale - 0.5).clamp(0.0, last);
+            let floor = c.floor();
+            let t = c - floor;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let first = floor as u64;
+            // `c` is at most the last element, so a `first` that is the last has `t` zero: `first + 1` is on the axis
+            if t == 0.0 {
+                LinearTap {
+                    first,
+                    second: first,
+                    first_weight: 0.5,
+                    second_weight: 0.5,
+                }
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                LinearTap {
+                    first,
+                    second: first + 1,
+                    first_weight: (1.0 - t) as f32,
+                    second_weight: t as f32,
+                }
+            }
+        })
+        .collect();
+    Some(taps)
+}
+
+/// **The linear Resize of one plane by its taps**, the scalar definition ([`resize_linear_axis`]): `x` is `height` rows
+/// of `width` elements, the result one row a tap of `rows`, one element a tap of `columns`.
+#[must_use]
+pub fn resize_linear_plane(
+    x: &[f32],
+    width: usize,
+    rows: &[LinearTap],
+    columns: &[LinearTap],
+) -> Vec<f32> {
+    let at = |row: u64, column: u64| -> f32 {
+        usize::try_from(row)
+            .ok()
+            .zip(usize::try_from(column).ok())
+            .and_then(|(row, column)| x.get(row.checked_mul(width)?.checked_add(column)?))
+            .copied()
+            .unwrap_or(f32::NAN)
+    };
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(columns.len()));
+    for row in rows {
+        for column in columns {
+            let upper = at(row.first, column.first) * column.first_weight
+                + at(row.first, column.second) * column.second_weight;
+            let lower = at(row.second, column.first) * column.first_weight
+                + at(row.second, column.second) * column.second_weight;
+            out.push(upper * row.first_weight + lower * row.second_weight);
+        }
+    }
+    out
+}
+
 /// The Resize index-map entries a gather through `resize` can carry: one per result coordinate of
-/// every axis whose scale is not exactly one, at the max bounds. `None` when `resize` is not a
-/// Resize node or a dimension cannot be evaluated.
+/// every axis whose scale is not exactly one, at the max bounds. A linear Resize carries
+/// [`RESIZE_LINEAR_ENTRIES`] per result coordinate of each plane axis (its two taps and their weights).
+/// `None` when `resize` is not a Resize node or a dimension cannot be evaluated.
 fn resize_map_entries(program: &GraphProgram, resize: usize) -> Option<u64> {
     let node = program.nodes.get(resize)?;
-    let GraphOp::Resize { scales } = &node.op else {
+    let GraphOp::Resize { scales, linear } = &node.op else {
         return None;
     };
     let dims = program.max_dims(node.result)?;
     if dims.len() != scales.len() {
         return None;
+    }
+    if *linear {
+        let [_, _, height, width] = dims.as_slice() else {
+            return None;
+        };
+        return height
+            .checked_add(*width)?
+            .checked_mul(RESIZE_LINEAR_ENTRIES);
     }
     dims.iter()
         .zip(scales)
@@ -5476,6 +5621,7 @@ mod s6_tests {
     fn resize() -> GraphOp {
         GraphOp::Resize {
             scales: vec![0x3F80_0000, 0x3F80_0000, 0x4000_0000, 0x4000_0000],
+            linear: false,
         }
     }
 
@@ -5538,6 +5684,55 @@ mod s6_tests {
             &both.steps[1],
             FusedStep::Node { node: 2, reads, gather: Some((0, 0)), .. } if reads == &[0, 3]
         ));
+    }
+
+    /// **F2 gathers the nearest Resize alone**: a linear Resize an Add reads stays its own dispatch (a gather reads one
+    /// element a result element, a linear Resize four), and its geometry block holds four entries a result row and a
+    /// result column where the nearest one's holds one.
+    /// **Mutations caught:** the F2 arm matching any Resize; the linear block charged as the nearest one's.
+    #[test]
+    fn a_linear_resize_is_no_gather_and_carries_its_taps() {
+        let linear = || GraphOp::Resize {
+            scales: vec![0x3F80_0000, 0x3F80_0000, 0x4000_0000, 0x4000_0000],
+            linear: true,
+        };
+        let values: &[&[u64]] = &[X, UP, UP, UP];
+        let read_by_an_add = program(
+            values,
+            2,
+            vec![node(linear(), &[0], 2), node(GraphOp::Add, &[2, 1], 3)],
+            &[3],
+        );
+        let plan = fused(&read_by_an_add);
+        assert!(plan.sites.is_empty(), "{:?}", plan.sites);
+        assert!(matches!(
+            &plan.steps[..],
+            [
+                FusedStep::Node { node: 0, .. },
+                FusedStep::Node {
+                    node: 1,
+                    gather: None,
+                    ..
+                }
+            ]
+        ));
+        let records = GRAPH_GEOMETRY_RECORD_BYTES * GRAPH_GEOMETRY_MAX_AXES;
+        let block = |entries: u64| {
+            records
+                + (entries * GRAPH_GEOMETRY_ENTRY_BYTES).div_ceil(GRAPH_GEOMETRY_SLOT_ALIGN)
+                    * GRAPH_GEOMETRY_SLOT_ALIGN
+        };
+        // eight rows and eight columns, four entries each
+        assert_eq!(
+            step_geometry_bytes(&read_by_an_add, &plan.steps[0]),
+            Some(block((8 + 8) * 4))
+        );
+        let nearest = program(values, 2, vec![node(resize(), &[0], 2)], &[2]);
+        assert_eq!(
+            step_geometry_bytes(&nearest, &fused(&nearest).steps[0]),
+            Some(block(8 + 8))
+        );
+        assert_ne!(block((8 + 8) * 4), block(8 + 8));
     }
 
     /// F3 writes the port at the end of its chain; it is illegal when the Transpose result is a
@@ -5615,8 +5810,24 @@ mod version_two_tests {
             assert!(is_schema_entry(4, name, version, &digest), "{name}");
             assert!(is_schema_entry(6, name, version, &digest), "{name}");
             assert!(is_schema_entry(7, name, version, &digest), "{name}");
-            assert!(!is_schema_entry(8, name, version, &digest), "{name}");
+            assert!(is_schema_entry(8, name, version, &digest), "{name}");
+            assert!(!is_schema_entry(9, name, version, &digest), "{name}");
         }
+        // Resize-11: the original entry below version 8, the wider one from it, never both
+        let resize: Vec<_> = ONNX_SCHEMA_DIGESTS
+            .iter()
+            .filter(|e| e.0 == "Resize")
+            .copied()
+            .collect();
+        let [(_, _, narrow, 1), (_, _, wide, 8)] = resize.as_slice() else {
+            panic!("{resize:?}");
+        };
+        for profile in 1..=7 {
+            assert!(is_schema_entry(profile, "Resize", 11, narrow), "{profile}");
+            assert!(!is_schema_entry(profile, "Resize", 11, wide), "{profile}");
+        }
+        assert!(!is_schema_entry(8, "Resize", 11, narrow));
+        assert!(is_schema_entry(8, "Resize", 11, wide));
         for (name, version, digest, _) in ONNX_SCHEMA_DIGESTS.iter().filter(|e| e.3 == 1).copied() {
             assert!(is_schema_entry(1, name, version, &digest), "{name}");
             assert!(is_schema_entry(2, name, version, &digest), "{name}");
@@ -6210,5 +6421,231 @@ mod version_two_tests {
                 .count()
         };
         assert_eq!(admitted(2), admitted(1) + 3);
+    }
+}
+
+#[cfg(test)]
+mod linear_resize_tests {
+    use super::*;
+
+    /// The taps of an axis as `(first, second, first weight bits, second weight bits)`.
+    fn taps(extent: u64, result: u64, scale: f32) -> Vec<(u64, u64, u32, u32)> {
+        resize_linear_axis(extent, result, scale)
+            .expect("taps")
+            .iter()
+            .map(|tap| {
+                (
+                    tap.first,
+                    tap.second,
+                    tap.first_weight.to_bits(),
+                    tap.second_weight.to_bits(),
+                )
+            })
+            .collect()
+    }
+
+    const HALF: u32 = 0x3F00_0000;
+    const QUARTER: u32 = 0x3E80_0000;
+    const THREE_QUARTERS: u32 = 0x3F40_0000;
+    /// The binary32 nearest one third and two thirds.
+    const THIRD: u32 = 0x3EAA_AAAB;
+    const TWO_THIRDS: u32 = 0x3F2A_AAAB;
+
+    /// **The taps of an axis are the half-pixel coordinate's two neighbours and its distance to each**: held to the axis
+    /// at both ends, a coordinate on an element or at an end reading that element twice by one half, the weights
+    /// rounded once to binary32.
+    /// **Mutations caught:** the asymmetric coordinate (`i / scale`); the coordinate not held to the axis; the two
+    /// weights swapped; a coordinate on an element reading its neighbour by a zero weight.
+    #[test]
+    fn the_taps_of_an_axis_follow_the_half_pixel_coordinate() {
+        // twice three elements: -0.25, 0.25, 0.75, 1.25, 1.75, 2.25
+        assert_eq!(
+            taps(3, 6, 2.0),
+            [
+                (0, 0, HALF, HALF),
+                (0, 1, THREE_QUARTERS, QUARTER),
+                (0, 1, QUARTER, THREE_QUARTERS),
+                (1, 2, THREE_QUARTERS, QUARTER),
+                (1, 2, QUARTER, THREE_QUARTERS),
+                (2, 2, HALF, HALF),
+            ]
+        );
+        // half of four: 0.5 and 2.5, each between two elements
+        assert_eq!(taps(4, 2, 0.5), [(0, 1, HALF, HALF), (2, 3, HALF, HALF)]);
+        // three times three: -1/3, 0, 1/3, 2/3, 1, 4/3, 5/3, 2, 7/3; the second, fifth and eighth lie on an element
+        assert_eq!(
+            taps(3, 9, 3.0),
+            [
+                (0, 0, HALF, HALF),
+                (0, 0, HALF, HALF),
+                (0, 1, TWO_THIRDS, THIRD),
+                (0, 1, THIRD, TWO_THIRDS),
+                (1, 1, HALF, HALF),
+                (1, 2, TWO_THIRDS, THIRD),
+                (1, 2, THIRD, TWO_THIRDS),
+                (2, 2, HALF, HALF),
+                (2, 2, HALF, HALF),
+            ]
+        );
+        // one element: every coordinate is it
+        assert_eq!(taps(1, 3, 3.0), [(0, 0, HALF, HALF); 3]);
+        // a scale of one: the elements themselves
+        assert_eq!(
+            taps(3, 3, 1.0),
+            [(0, 0, HALF, HALF), (1, 1, HALF, HALF), (2, 2, HALF, HALF)]
+        );
+        for scale in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            assert!(resize_linear_axis(3, 6, scale).is_none(), "{scale}");
+        }
+        assert!(resize_linear_axis(0, 6, 2.0).is_none());
+    }
+
+    /// **A result element is the two rows' sums, then theirs**: `(a00 * wx0 + a01 * wx1) * wy0 + (a10 * wx0 + a11 * wx1) *
+    /// wy1`, every product and sum rounded to binary32, against a restatement over taps written out by hand. An
+    /// element a coordinate lies on comes back as it is, an infinity included; a scale of one is the plane.
+    /// **Mutations caught:** the columns summed before the rows; a tap's two weights swapped; the sums taken in
+    /// binary64.
+    #[test]
+    fn a_plane_is_summed_rows_first_in_binary32() {
+        // values whose products round: each sum order gives other bits
+        let x = [1.000_000_1_f32, 3.333_333_3, -7.777_777_7e-3, 1.677_721_7e7];
+        let hand: [(usize, usize, f32, f32); 4] = [
+            (0, 0, 0.5, 0.5),
+            (0, 1, 0.75, 0.25),
+            (0, 1, 0.25, 0.75),
+            (1, 1, 0.5, 0.5),
+        ];
+        let mut expected = Vec::new();
+        for (r0, r1, wy0, wy1) in hand {
+            for (c0, c1, wx0, wx1) in hand {
+                let upper: f32 = x[r0 * 2 + c0] * wx0 + x[r0 * 2 + c1] * wx1;
+                let lower: f32 = x[r1 * 2 + c0] * wx0 + x[r1 * 2 + c1] * wx1;
+                expected.push((upper * wy0 + lower * wy1).to_bits());
+            }
+        }
+        let axis = resize_linear_axis(2, 4, 2.0).expect("taps");
+        let bits = |plane: Vec<f32>| -> Vec<u32> { plane.iter().map(|v| v.to_bits()).collect() };
+        let actual = bits(resize_linear_plane(&x, 2, &axis, &axis));
+        assert_eq!(actual, expected);
+        // the other association is other bits somewhere, so the order is held by the comparison above
+        let columns_first: Vec<u32> = hand
+            .iter()
+            .flat_map(|(r0, r1, wy0, wy1)| {
+                hand.iter().map(move |(c0, c1, wx0, wx1)| {
+                    let left: f32 = x[r0 * 2 + c0] * wy0 + x[r1 * 2 + c0] * wy1;
+                    let right: f32 = x[r0 * 2 + c1] * wy0 + x[r1 * 2 + c1] * wy1;
+                    (left * wx0 + right * wx1).to_bits()
+                })
+            })
+            .collect();
+        assert_ne!(columns_first, expected);
+
+        // an infinity at a corner stays one where the coordinate lies on it, and spreads to what reads it
+        let x = [f32::INFINITY, 1.0, 2.0, f32::NEG_INFINITY];
+        let out = resize_linear_plane(&x, 2, &axis, &axis);
+        assert_eq!(out[0], f32::INFINITY);
+        assert_eq!(out[15], f32::NEG_INFINITY);
+        assert_eq!(out[1], f32::INFINITY);
+        assert!(out[5].is_nan(), "both infinities meet: {}", out[5]);
+        assert_eq!(out[3].to_bits(), 1.0_f32.to_bits());
+        assert_eq!(out[12].to_bits(), 2.0_f32.to_bits());
+
+        // a scale of one: the plane's own bits, a NaN a NaN
+        let x = [
+            1.5_f32,
+            -0.0,
+            f32::INFINITY,
+            3.0e-30,
+            f32::MAX,
+            f32::MIN_POSITIVE * 2.0,
+        ];
+        let rows = resize_linear_axis(2, 2, 1.0).expect("rows");
+        let columns = resize_linear_axis(3, 3, 1.0).expect("columns");
+        assert_eq!(
+            bits(resize_linear_plane(&x, 3, &rows, &columns)),
+            bits(x.to_vec())
+        );
+        let nan = resize_linear_plane(&[f32::NAN, 1.0], 2, &rows[..1], &columns[..2]);
+        assert!(nan[0].is_nan() && nan[1] == 1.0);
+
+        // a rectangle: three rows of two become six rows of four, each element from its own row and column taps
+        let x = [0.0_f32, 1.0, 10.0, 11.0, 20.0, 21.0];
+        let rows = resize_linear_axis(3, 6, 2.0).expect("rows");
+        let out = resize_linear_plane(&x, 2, &rows, &axis);
+        assert_eq!(out.len(), 24);
+        // row 1 is 0.75 of row 0 and 0.25 of row 1, column 1 the same of the columns: (0.25) * 0.75 + (10.25) * 0.25
+        assert_eq!(out[4 + 1], 2.75);
+        assert_eq!(out[5 * 4 + 2], 20.75);
+    }
+
+    /// **The record of a linear Resize is a version 8 record**: `linear` over `half_pixel`, whatever its
+    /// `nearest_mode`, scaling the plane alone; below version 8 the record is refused, and the nearest record is the
+    /// same at every version.
+    /// **Mutations caught:** the linear mode admitted below version 8; over asymmetric coordinates; with a scaled
+    /// channel axis; `nearest_mode` checked for it.
+    #[test]
+    fn the_record_of_a_linear_resize_is_checked() {
+        use OnnxGraphField::{Float, Floats, Int, Spelling};
+        let record = |transformation: &str, mode: &str, nearest: &str, scales: [f32; 4]| {
+            vec![
+                Spelling(transformation.to_owned()),
+                Float(CUBIC_DEFAULT),
+                Int(0),
+                Float(0),
+                Spelling(mode.to_owned()),
+                Spelling(nearest.to_owned()),
+                Floats(Vec::new()),
+                Floats(scales.iter().map(|s| s.to_bits()).collect()),
+            ]
+        };
+        let twice = [1.0, 1.0, 2.0, 2.0];
+        let check =
+            |profile: u32, fields: &[OnnxGraphField]| check_record(profile, "Resize", fields, 3);
+        let not_admitted = |field| Err(GraphRefusal::RecordNotAdmitted { record: 3, field });
+        let linear = record("half_pixel", "linear", "round_prefer_floor", twice);
+        assert_eq!(check(8, &linear), Ok(()));
+        assert_eq!(check(7, &linear), not_admitted(0));
+        assert_eq!(check(1, &linear), not_admitted(0));
+        assert_eq!(
+            check(7, &record("asymmetric", "linear", "floor", twice)),
+            not_admitted(4)
+        );
+        assert_eq!(
+            check(8, &record("asymmetric", "linear", "floor", twice)),
+            not_admitted(0)
+        );
+        assert_eq!(
+            check(8, &record("align_corners", "linear", "floor", twice)),
+            not_admitted(0)
+        );
+        assert_eq!(
+            check(8, &record("half_pixel", "cubic", "floor", twice)),
+            not_admitted(0)
+        );
+        assert_eq!(
+            check(8, &record("asymmetric", "cubic", "floor", twice)),
+            not_admitted(4)
+        );
+        for scales in [[1.0, 2.0, 2.0, 2.0], [2.0, 1.0, 2.0, 2.0]] {
+            assert_eq!(
+                check(8, &record("half_pixel", "linear", "floor", scales)),
+                not_admitted(7)
+            );
+        }
+        let mut rank_three = linear.clone();
+        rank_three[7] = Floats(vec![1.0_f32.to_bits(); 3]);
+        assert_eq!(check(8, &rank_three), not_admitted(7));
+        // the nearest record: every version, any axis scaled
+        let nearest = record("asymmetric", "nearest", "floor", [1.0, 2.0, 2.0, 2.0]);
+        for profile in [1, 7, 8] {
+            assert_eq!(check(profile, &nearest), Ok(()), "{profile}");
+        }
+        assert_eq!(
+            check(
+                8,
+                &record("asymmetric", "nearest", "round_prefer_floor", twice)
+            ),
+            not_admitted(5)
+        );
     }
 }

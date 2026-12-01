@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-01, the linear Resize (TF-P02-104, ADR-0045 amendment of 2026-12-01).** `tenta-schedule` 5 → **6**:
+  `graph::LinearTap`, one result coordinate's two taps and weights, what `resize_linear_axis` answers. The CPU oracle
+  passes the taps on without naming the type; the first GPU backend that writes them into its table (AMD, the next
+  step) names it and the number goes back to 5.
 - **2026-11-29, `TF-P02-137`, the hub's own cache.** `tenta-fetch` 6 → **7**: `HubCaches` (the Hugging Face caches of the machine a pinned file is taken from and left in) is a field of `Settings`, which the environment fills; nothing outside the crate names the type.
 - **2026-11-23, the disk tier below a host store, step 2's roads (TF-P02-104, ADR-0069 amendment of 2026-11-23).**
   `tenta-pool-runtime` 22 → **23**: `deep_roads::StepRise`, what `SeatPool::rise_before_step` answers a device before
@@ -1170,7 +1174,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-reference` — 64
 - `tenta-request-runtime` — 56
 - `tenta-rng` — 1
-- `tenta-schedule` — 5
+- `tenta-schedule` — 6
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
 - `tenta-serving` — 148

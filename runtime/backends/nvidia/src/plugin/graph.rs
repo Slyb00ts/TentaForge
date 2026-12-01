@@ -3360,7 +3360,11 @@ fn prepare(
                             launch.reads.push(launch.reads[1]);
                         }
                     }
-                    GraphOp::Resize { scales } => {
+                    GraphOp::Resize { scales, linear } => {
+                        // admission refuses it below profile 8, which this backend does not declare
+                        if *linear {
+                            return Err(NvidiaGraphError::Unsupported("a linear Resize"));
+                        }
                         let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
                         let (d, t) = kernels::gather_words(&out_dims)?;
                         launch.kernel = Which::Gather;

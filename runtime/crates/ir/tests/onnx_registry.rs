@@ -92,7 +92,11 @@ fn hex(bytes: &[u8]) -> String {
 fn c1_the_original_entries_resolve_with_the_golden_identities_and_rules() {
     let mut registry = IrRegistry::with_standard_formats().expect("registry");
     let ids = register_onnx_entries(&mut registry).expect("registered");
-    assert_eq!(ids.len(), 53, "the fifty-two entries and the wider Conv-11");
+    assert_eq!(
+        ids.len(),
+        54,
+        "the fifty-two entries, the wider Conv-11 and the wider Resize-11"
+    );
     let cpu = BackendId::new(CPU_BACKEND_ID).expect("cpu");
     for ((name, version, schema, rules), id) in GOLDEN.iter().zip(&ids) {
         assert_eq!(id.namespace().as_str(), "onnx");
@@ -130,6 +134,35 @@ fn c1_the_original_entries_resolve_with_the_golden_identities_and_rules() {
         );
         assert!(semantics.has_realization_for(&cpu), "{name}");
     }
+    // The wider Resize-11 (profile version 8) is the last identity: `(resize, 11)` under its own schema, realized by the
+    // CPU and claimed by no GPU backend until one runs the linear mode.
+    let wide = ids.last().expect("the wider Resize");
+    let narrow = ids
+        .iter()
+        .find(|id| id.name().as_str() == "resize")
+        .expect("the original Resize");
+    assert_eq!((wide.name().as_str(), wide.version().get()), ("resize", 11));
+    assert_ne!(wide.schema_hash(), narrow.schema_hash());
+    assert_eq!(
+        hex(wide.schema_hash().digest()),
+        "71c4639ae4217fa2a14e6745eba66165aa73025263a5cafe0513b3906984778b"
+    );
+    let natives = |id| -> Vec<RealizationTarget> {
+        registry
+            .resolve_operation(id)
+            .expect("resolves")
+            .realizations()
+            .iter()
+            .map(|r| r.target.clone())
+            .collect()
+    };
+    assert_eq!(
+        natives(wide),
+        [RealizationTarget::NativeRegion(cpu.clone())]
+    );
+    assert_eq!(tenta_ir::onnx_registry::RESIZE_LINEAR_GPU_CLASSES.len(), 0);
+    // the original keeps every backend's claim
+    assert_eq!(natives(narrow).len(), 4);
     // Registering twice is idempotent: the same declarations answer the same identities.
     assert_eq!(register_onnx_entries(&mut registry).expect("again"), ids);
 }

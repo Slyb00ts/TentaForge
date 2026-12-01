@@ -764,6 +764,7 @@ fn random_program(rng: &mut Rng) -> GraphProgram {
             4 => (
                 GraphOp::Resize {
                     scales: vec![0x3F80_0000; 4],
+                    linear: false,
                 },
                 vec![a],
                 ca,

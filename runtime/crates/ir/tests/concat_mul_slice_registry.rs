@@ -74,7 +74,8 @@ fn the_added_entries_have_rows_and_texts() {
     }
 }
 
-/// **The whole table registers in one call**: the fifty-two entries of every profile and the wider Conv-11.
+/// **The whole table registers in one call**: the fifty-two entries of every profile, the wider Conv-11 and the wider
+/// Resize-11.
 #[test]
 fn the_whole_table_registers_at_once() {
     let mut registry = IrRegistry::with_standard_formats().expect("registry");
@@ -82,6 +83,6 @@ fn the_whole_table_registers_at_once() {
         register_onnx_entries(&mut registry)
             .expect("the table")
             .len(),
-        53
+        54
     );
 }
