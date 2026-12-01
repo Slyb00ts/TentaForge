@@ -81,7 +81,7 @@ pub(crate) const VISION_MAX_GRID_SIDE: usize = 128;
 const MERGE: usize = 2;
 /// The most rows of a plane one product task takes; a product of few tasks takes a half or a
 /// quarter of it ([`band_rows`]).
-const BAND_ROWS: usize = 64;
+pub(crate) const BAND_ROWS: usize = 64;
 /// The fewest tasks a product is cut into before its bands are narrowed (four or more a
 /// participant of a 16-core machine).
 const PRODUCT_TASKS: usize = 64;
@@ -1703,6 +1703,48 @@ fn product(
         }
     });
     band
+}
+
+/// **`plane (rows x columns, F32) . x (tokens x columns) + bias` into token rows** (`out[token * rows + row]`, stored, or
+/// added to what it holds where `residual`), for an engine of `F32` planes beside the tower (the post-norm encoder,
+/// ADR-0043 amendment of 2026-12-01). It is the tower's own product: every output one whole dot product through sixteen
+/// lanes in ascending column order and the fixed tree, so a token's outputs are the same bits however many tokens a
+/// call carries and at every SIMD level. `columns` is a multiple of sixteen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn f32_product_rows(
+    isa: Isa,
+    participants: usize,
+    plane: &[u8],
+    rows: usize,
+    columns: usize,
+    bias: &[f32],
+    x: &[f32],
+    tokens: usize,
+    out: &mut [f32],
+    residual: bool,
+) {
+    debug_assert!(columns.is_multiple_of(LANES) && plane.len() == rows * columns * 4);
+    let mut banded = vec![0.0_f32; rows.next_multiple_of(BAND_ROWS) * tokens];
+    let mut lease = WorkerPool::global().lease_spanning(participants.max(1));
+    product(
+        &mut lease,
+        isa,
+        Product {
+            stored: Stored::F32,
+            plane,
+            rows,
+            columns,
+            bias,
+            gelu: false,
+        },
+        &x[..tokens * columns],
+        tokens,
+        &mut banded,
+        Some(Rows {
+            into: &mut out[..tokens * rows],
+            residual,
+        }),
+    );
 }
 
 /// **Sixteen `f32` lanes a tower kernel accumulates in**, at a level: one `zmm` (AVX-512), two

@@ -25,7 +25,9 @@ static SKIP_KERNELS: OnceLock<Vec<String>> = OnceLock::new();
 static TP_FAULT: OnceLock<(usize, u32)> = OnceLock::new();
 
 /// **Turns on the per-kernel profile** (`driver::profile`): every launch is bracketed by two events on its stream and
-/// the times are summed by kernel name; a tensor graph's run and an encoder's pass print their tables, and the profile
+/// the times are summed by kernel name; a tensor graph's run and an encoder's pass print their tables (a graph's run also prints each launch in
+/// the order it was queued, `graph launch <n> <kernel> <us>`: the n-th launch of a kind is the n-th step of that kind `nvidia-launch-trace`
+/// prints), and the profile
 /// examples print theirs (a served text or voice model's launches are summed and not printed). Decode graphs are not recorded, a
 /// tensor graph is not replayed and the decode side lane is off while it is on, so every launch is seen and a run's pool
 /// and slots are not production's. Diagnostic: the events cost time.

@@ -168,8 +168,9 @@ fn probe_reports_no_false_support() {
     let expectations: [PredicateCase; 57] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
-            false,
-            "the CPU lays out no first position yet (ABI 68, ADR-0013 amendment of 2026-12-01 on the first position)",
+            true,
+            "the post-norm cross-encoder answers the first position's hidden row (ABI 68, ADR-0013 amendment of \
+             2026-12-01 on the first position); a text encoder refuses the code UNSUPPORTED",
         ),
         (
             CapabilityPredicate::MemoryAndCopy,

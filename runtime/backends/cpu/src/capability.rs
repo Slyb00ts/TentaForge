@@ -128,6 +128,10 @@ pub fn cpu_capabilities() -> DeviceCapabilities {
     capabilities.batched_prefill = true;
     capabilities.model_encode = true;
     capabilities.model_encode_mean = true;
+    // ABI 68 (ADR-0013 amendment of 2026-12-01 on the first position): the post-norm cross-encoder (profile kind 15)
+    // answers the first position's hidden row; the declaration is the device's, so a text encoder still refuses the code
+    // `UNSUPPORTED` before any work (`plugin::encode_rows`).
+    capabilities.model_encode_first = true;
     // ABI 20 group 22 speculative verification is declared absent (TF-P02-104 slice 3): the only
     // CPU decoders are the Whisper decoder and the qwen35-hybrid, and a hybrid seat folds every
     // verified token into a recurrent state no truncation gives back, so a verify would need a

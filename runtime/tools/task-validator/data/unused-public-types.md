@@ -1188,7 +1188,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-schedule` — 5
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
-- `tenta-serving` — 152
+- `tenta-serving` — 151
 - `tenta-speculative` — 42
 - `tenta-state` — 106
 - `tenta-structured-output` — 18

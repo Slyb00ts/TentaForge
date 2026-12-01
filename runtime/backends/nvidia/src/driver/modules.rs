@@ -154,6 +154,22 @@ pub mod profile {
         rows.sort_by(|a, b| b.2.total_cmp(&a.2));
         Ok(rows)
     }
+
+    /// `(kernel name, milliseconds)` of every launch in the order it was queued, once the stream has finished.
+    ///
+    /// # Errors
+    /// A driver refusal reading the events.
+    pub fn each() -> Result<Vec<(String, f64)>, DriverError> {
+        let log = LOG.lock().expect("profile log");
+        let names = NAMES.lock().expect("profile names");
+        log.iter()
+            .map(|(handle, started, ended)| {
+                ended.synchronize()?;
+                let name = names.get(handle).map_or("?", String::as_str);
+                Ok((name.to_owned(), f64::from(ended.elapsed_ms_since(started)?)))
+            })
+            .collect()
+    }
 }
 
 pub struct LoadedKernel {

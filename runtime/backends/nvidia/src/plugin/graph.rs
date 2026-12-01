@@ -4783,6 +4783,11 @@ fn finish_seat(
                     eprintln!("graph profile {name}: {launches} launches, {ms:.3} ms");
                 }
             }
+            if let Ok(each) = crate::driver::profile::each() {
+                for (n, (name, ms)) in each.iter().enumerate() {
+                    eprintln!("graph launch {n} {name} {:.1} us", ms * 1e3);
+                }
+            }
             crate::driver::profile::reset();
         }
     }

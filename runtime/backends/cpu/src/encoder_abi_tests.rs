@@ -11,8 +11,8 @@ use std::sync::Arc;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_device::plugin::error::ActiveResource;
 use tenta_device::plugin::repr::{
-    ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN, ENCODE_OUTPUT_SELECTED_LOGITS,
-    ExecutionBufferRepr, OperationAttemptKeyRepr,
+    ENCODE_OUTPUT_FIRST_HIDDEN, ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN,
+    ENCODE_OUTPUT_SELECTED_LOGITS, ExecutionBufferRepr, OperationAttemptKeyRepr,
 };
 use tenta_execution_artifact::{COMPONENT_CONSTANTS, chunk_hash};
 
@@ -587,6 +587,53 @@ fn no_vocabulary_head_refuses_selected_and_generation_before_effects_then_encode
     assert_eq!(bytes, [0xa5; 16]);
     assert_eq!(written, 91);
     assert_eq!(canary(&binding), before);
+    successful_mean(&binding);
+    host::reset();
+}
+
+/// **A text encoder lays out no first position** (ABI 68): the device declares `model-encode-first` for its post-norm
+/// encoder, and a text encoder's seat answers the code `UNSUPPORTED` with nothing written, claimed or charged, alone or
+/// beside an input it could answer; the seat then encodes as before.
+///
+/// **Mutation caught.** Letting the code fall through to the text encoder's last-position answer turns the refusal
+/// into `OK`.
+#[test]
+fn a_text_encoder_refuses_the_first_position_unsupported_before_any_work() {
+    let _lock = host::plugin_lock();
+    host::reset();
+    let binding = bound();
+    let tokens = [0, 1];
+    for inputs in [
+        vec![row(&tokens, ENCODE_OUTPUT_FIRST_HIDDEN, &[])],
+        vec![
+            row(&tokens, ENCODE_OUTPUT_HIDDEN, &[]),
+            row(&tokens, ENCODE_OUTPUT_FIRST_HIDDEN, &[]),
+        ],
+    ] {
+        let mut results = vec![[f32::from_bits(0x7fc12345); 256]; inputs.len()];
+        let outputs: Vec<MutSliceRepr<f32>> =
+            results.iter_mut().map(|r| MutSliceRepr::of(r)).collect();
+        let before = canary(&binding);
+        let mut written = 91;
+        assert_eq!(
+            encode(
+                binding.executable,
+                &binding.seat,
+                SliceRepr::of(&inputs),
+                SliceRepr::of(&outputs),
+                &mut written
+            ),
+            Status::UNSUPPORTED
+        );
+        assert_eq!(written, 91);
+        assert!(
+            results
+                .iter()
+                .flatten()
+                .all(|value| value.to_bits() == 0x7fc12345)
+        );
+        assert_eq!(canary(&binding), before);
+    }
     successful_mean(&binding);
     host::reset();
 }

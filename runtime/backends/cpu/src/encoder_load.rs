@@ -249,7 +249,7 @@ fn profile(reference: &ProfileRefRepr) -> Result<&'static ResidentProfile, CpuRe
     let kind = profile.decode_body().map_err(artifact)?.profile_kind;
     if !computes(kind) {
         return Err(CpuResidentError::unsupported(format!(
-            "CPU resident consumer computes only kind0, kind3, kind4, kind5, kind6, kind8, kind9 and kind10, not the profile {}",
+            "CPU resident consumer computes only kind0, kind3, kind4, kind5, kind6, kind8, kind9, kind10 and kind15, not the profile {}",
             profile.name
         )));
     }
@@ -257,7 +257,7 @@ fn profile(reference: &ProfileRefRepr) -> Result<&'static ResidentProfile, CpuRe
 }
 
 /// **The profile kinds a CPU resident load computes**: the text encoders, Whisper, the vision tower, the hybrid and the
-/// dense decoder and the Piper voice.
+/// dense decoder, the Piper voice and the post-norm cross-encoder.
 const fn computes(kind: ResidentProfileKind) -> bool {
     matches!(
         kind,
@@ -269,6 +269,7 @@ const fn computes(kind: ResidentProfileKind) -> bool {
             | ResidentProfileKind::Qwen35Hybrid
             | ResidentProfileKind::DenseNative
             | ResidentProfileKind::PiperVits
+            | ResidentProfileKind::PostNormEncoder
     )
 }
 
@@ -384,6 +385,12 @@ pub(crate) fn capability(
         supported_encodings = 1 << 0;
         registry = [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS];
     }
+    // The post-norm cross-encoder (profile kind 15, ADR-0043 amendment of 2026-12-01) keeps every tensor `F32` as
+    // released (0), its matrices in the weights span and its vectors constants, on the encoders' schedule (class 1).
+    if crate::post_norm_resident::is_post_norm(kind) {
+        supported_encodings = 1 << 0;
+        registry = [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS];
+    }
     Ok(ModelArtifactLoadCapabilityRepr {
         struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
         profile: *reference,
@@ -446,6 +453,9 @@ pub(crate) struct CpuResidentLoad {
     /// The tower's one row pool and one working window, shared by every seat, allocated at the
     /// seal and charged once (the encoder cache of vLLM: one fixed budget, none a seat).
     pub vision_store: Option<crate::vision_engine::VisionStore>,
+    /// The sealed post-norm cross-encoder of a `post-norm-encoder` load (profile kind 15), its planes read in place from
+    /// `weights`; `program` stays absent for it.
+    pub post_norm: Option<Arc<crate::post_norm_engine::PostNormModel>>,
     /// The sealed program of a `qwen35-hybrid` load (TF-P02-104 slice 1), its planes read in place
     /// from `weights`; `program` stays absent for it.
     pub hybrid: Option<Arc<crate::hybrid_engine::HybridProgram>>,
@@ -671,6 +681,7 @@ impl CpuResidentLoad {
             || self.whisper.is_some()
             || self.voice.is_some()
             || self.vision.is_some()
+            || self.post_norm.is_some()
             || self.hybrid.is_some()
             || self.dense.is_some()
     }
@@ -1052,6 +1063,7 @@ pub(crate) fn begin(
     // family's charges are the device's one ledger's, held to the measured resident budget (ADR-0016 amendment of 2026-11-17)
     let hybrid = crate::hybrid_resident::is_hybrid(kind) || dense;
     let voice = kind == ResidentProfileKind::PiperVits;
+    let post_norm = crate::post_norm_resident::is_post_norm(kind);
     // A text encoder answers inputs of at most `ENCODER_WINDOW` positions whatever window the
     // served model declares (a 262,144-position embedding model is served over 8,192): the
     // window it is sized and loaded for is the smaller, as the Apple GPU backend's is.
@@ -1066,10 +1078,10 @@ pub(crate) fn begin(
         } else {
             policy
         };
-    // A speech model's, a vision tower's and a hybrid's geometry is the manifest's and its
-    // metadata's (`whisper_resident`, `vision_resident`, `hybrid_resident`), not the encoder
-    // kernels' blocked widths.
-    if speech || vision || hybrid || voice {
+    // A speech model's, a vision tower's, a hybrid's and a post-norm encoder's geometry is the manifest's and its
+    // metadata's (`whisper_resident`, `vision_resident`, `hybrid_resident`, `post_norm_resident`), not the encoder
+    // kernels' blocked widths (a post-norm encoder's window is still cut to the encoders' 8,192 above).
+    if speech || vision || hybrid || voice || post_norm {
         snapshot
             .shape
             .admit_for(GroupFunction::BeginModelLoad)
@@ -1146,6 +1158,8 @@ pub(crate) fn begin(
                     !matches!((tensor.span, tensor.encoding), (0, 2) | (1, 0))
                 } else if vision {
                     !matches!((tensor.span, tensor.encoding), (0, 1) | (1, 0))
+                } else if post_norm {
+                    !matches!((tensor.span, tensor.encoding), (0 | 1, 0))
                 } else if dense {
                     !matches!((tensor.span, tensor.encoding), (0, 3 | 4) | (1, 0))
                 } else if hybrid {
@@ -1264,6 +1278,9 @@ pub(crate) fn begin(
             (positions, workspace)
         } else if vision {
             crate::vision_resident::begin_workspace(&manifest, snapshot, policy, model, room, page)?
+        } else if post_norm {
+            // one encode's working rows at the window, whatever the seats: the model holds no cache
+            crate::post_norm_resident::begin_workspace(snapshot, policy, model, room, page)?
         } else if hybrid {
             if dense {
                 let begun = crate::dense_resident::begin_workspace(
@@ -1392,7 +1409,7 @@ pub(crate) fn begin(
     // (`seat_lifecycle`, C2.2); another `P` on the device, or caches the device's budget no longer holds, is refused by name
     let fixed_records = if crate::placement::pool_mode(policy)
         == crate::placement::PoolMode::OneBudget
-        && !(voice || speech || vision || hybrid)
+        && !(voice || speech || vision || hybrid || post_norm)
     {
         crate::encoder_sizing::cache_charge(&snapshot.shape, positions as u64, page)
             .ok()
@@ -1542,6 +1559,7 @@ pub(crate) fn begin(
         vision: None,
         vision_seats: Vec::new(),
         vision_store: None,
+        post_norm: None,
         hybrid: None,
         hybrid_seats: Vec::new(),
         dense: None,
@@ -2108,6 +2126,7 @@ pub(crate) fn collect_released(backend: &mut CpuBackend) -> Result<(), CpuReside
             record.whisper = None;
             record.voice = None;
             record.vision = None;
+            record.post_norm = None;
             record.hybrid = None;
             record.dense = None;
             model = (record.model_backed, record.model_backed);
@@ -2457,6 +2476,50 @@ pub(crate) fn seal(
             record.vision = Some(model);
             record.vision_store = Some(store);
             record.vision_seats = seats;
+            record.workspace_backed = backed;
+            record.model_backed += copied;
+            release_constants(backend, raw)?;
+            let (model, generation) = backend.raw_for_graph();
+            backend
+                .residents_mut()
+                .loads
+                .get_mut(&raw)
+                .ok_or_else(|| CpuResidentError::invalid("CPU load absent"))?
+                .model = Some(model);
+            backend.residents_mut().models.insert(model, raw);
+            return Ok(ModelHandle::new(model, generation));
+        }
+        if crate::post_norm_resident::is_post_norm(
+            record.profile.decode_body().map_err(artifact)?.profile_kind,
+        ) {
+            let (model, backed, copied) = crate::post_norm_resident::seal(
+                &metadata,
+                &record.snapshot,
+                &record.weights,
+                &record.constants,
+                record.positions,
+                record.workspace_reserved,
+                crate::placement::page_bytes(),
+            )?;
+            // the vectors copied out of the constants are the model's, backed against the begin's bookkeeping promise,
+            // and the span then goes back (`release_constants`); one encode's working rows are the workspace's
+            if record
+                .model_backed
+                .checked_add(copied)
+                .is_none_or(|total| total > record.model_reserved)
+            {
+                return Err(CpuResidentError::invalid(
+                    "the post-norm encoder's copied constants exceed the model's promise",
+                ));
+            }
+            backend
+                .back_memory_all(&[(ChargeClass::Fixed, backed), (ChargeClass::Weights, copied)])?;
+            let record = backend
+                .residents_mut()
+                .loads
+                .get_mut(&raw)
+                .ok_or_else(|| CpuResidentError::invalid("CPU load absent"))?;
+            record.post_norm = Some(model);
             record.workspace_backed = backed;
             record.model_backed += copied;
             release_constants(backend, raw)?;
@@ -3083,6 +3146,7 @@ pub(crate) fn install_hybrid_for_test(
         vision: None,
         vision_seats: Vec::new(),
         vision_store: None,
+        post_norm: None,
         hybrid: Some(Arc::new(program)),
         hybrid_seats,
         dense: None,

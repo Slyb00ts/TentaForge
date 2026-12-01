@@ -120,6 +120,9 @@ mod seat_lifecycle;
 mod whisper_engine;
 mod whisper_resident;
 // The Qwen3-VL vision tower of ADR-0065 (profile kind 10) and its group 32 words with image windows.
+mod post_norm_engine;
+// The post-norm cross-encoder's resident load and encode answers (profile kind 15, ADR-0043 amendment of 2026-12-01).
+mod post_norm_resident;
 mod vision_engine;
 mod vision_resident;
 // The Qwen3.5 hybrid of TF-P02-104 (profile kind 5): its program and seats (slice 1), its step

@@ -1303,6 +1303,20 @@ pub(crate) fn planned_working_set(
                 ..tenta_pool_runtime::WorkingParts::default()
             })?
         }
+        // a post-norm encoder's workspace is one encode's working rows at the window, the same for any number of seats,
+        // as its begin reserves it (`post_norm_resident::begin_workspace`): one pass buffer, one charge
+        (Some(Kind::PostNormEncoder), Some(_)) => {
+            let bytes = crate::post_norm_resident::workspace_charge(
+                shape,
+                positions.min(crate::capability::ENCODER_WINDOW),
+                page,
+            )?;
+            crate::memory_budget::priced(&tenta_pool_runtime::WorkingParts {
+                pass_scratch: vec![bytes],
+                allocations: Some(1),
+                ..tenta_pool_runtime::WorkingParts::default()
+            })?
+        }
         _ => shape_working_set((mode, compute), shape, (seats, positions, chunk), page)?,
     };
     if let (Some(kind), Some(model)) = (kind, model) {
@@ -3796,26 +3810,34 @@ fn encode_rows(
     use tenta_device::plugin::repr::{
         ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN, ENCODE_OUTPUT_SELECTED_LOGITS,
     };
-    // ABI 68: no first position is laid out here yet (`model-encode-first` undeclared)
-    if tenta_device::plugin::repr::names_first_hidden(inputs) {
-        return Status::UNSUPPORTED;
-    }
-    let (width, vocabulary, window, head) = {
+    let (width, vocabulary, window, head, post_norm) = {
         let backend = executor::backend();
         let load = match encoder_runtime::seat_load(&backend, seat, GroupFunction::Encode) {
             Ok(l) => l,
             Err(e) => return recorded(e),
         };
         let r = &backend.residents().loads[&load];
-        let Some(p) = r.program.as_ref() else {
-            return Status::INVALID;
-        };
-        (
-            p.plan.shape.hidden,
-            p.plan.vocabulary,
-            r.positions,
-            p.has_vocabulary_head,
-        )
+        if let Some(model) = r.post_norm.as_ref() {
+            // a post-norm encoder answers the first, the last or the mean hidden row; it has no vocabulary head
+            let shape = model.shape();
+            (shape.hidden, shape.vocabulary, r.positions, false, true)
+        } else {
+            // ABI 68: only the post-norm encoder lays out the first position; a text encoder refuses the code by name
+            // before any work (`model-encode-first` is the device's, so its text encoders still answer it UNSUPPORTED)
+            if tenta_device::plugin::repr::names_first_hidden(inputs) {
+                return Status::UNSUPPORTED;
+            }
+            let Some(p) = r.program.as_ref() else {
+                return Status::INVALID;
+            };
+            (
+                p.plan.shape.hidden,
+                p.plan.vocabulary,
+                r.positions,
+                p.has_vocabulary_head,
+                false,
+            )
+        }
     };
     let Some(input_range) = pointer_range(inputs.as_ptr(), inputs.len()) else {
         return Status::INVALID;
@@ -3910,7 +3932,13 @@ fn encode_rows(
                 Ok(c) => c,
                 Err(e) => return recorded(e),
             };
-        match encoder_runtime::claim(&mut backend, executable, seat) {
+        let claimed = if post_norm {
+            crate::post_norm_resident::claim(&mut backend, executable, seat)
+                .map(EncodeClaim::PostNorm)
+        } else {
+            encoder_runtime::claim(&mut backend, executable, seat).map(EncodeClaim::Encoder)
+        };
+        match claimed {
             Ok(c) => (c, charge),
             Err(e) => {
                 let _ = backend.refund_memory(crate::memory_budget::ChargeClass::Fixed, charge, 0);
@@ -3944,6 +3972,12 @@ fn encode_rows(
     if status.is_ok() {
         staged.resize(total, 0.0);
         let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let claim = match &mut claim {
+                EncodeClaim::PostNorm(claim) => {
+                    return post_norm_rows(claim, inputs, outputs, window, &mut staged);
+                }
+                EncodeClaim::Encoder(claim) => claim,
+            };
             // the inputs ride the passes together, as many as one pass of the workspace holds: every weight tile is unpacked once for the pass, and each
             // input's answer has the bits it has alone (rotation, attention and the output run on its own rows)
             let capacity = claim.scratch.capacity.min(claim.scratch.cache_capacity);
@@ -4045,7 +4079,12 @@ fn encode_rows(
         }));
         status = computed.unwrap_or(Status::PANIC);
     }
-    let restored = encoder_runtime::restore(&mut executor::backend(), claim);
+    let restored = match claim {
+        EncodeClaim::Encoder(claim) => encoder_runtime::restore(&mut executor::backend(), claim),
+        EncodeClaim::PostNorm(claim) => {
+            crate::post_norm_resident::restore(&mut executor::backend(), claim)
+        }
+    };
     if let Err(e) = restored {
         status = recorded(e);
     }
@@ -4076,6 +4115,46 @@ fn encode_rows(
         return recorded(e);
     }
     status
+}
+
+/// **The claim one encode runs under**: a text encoder's seat and request scratch, or a post-norm encoder's seat and
+/// its one working set. One lives on the stack for a call, so its size is not boxed away (a box would be an allocation
+/// the word cannot refuse).
+#[allow(clippy::large_enum_variant)]
+enum EncodeClaim {
+    Encoder(encoder_runtime::CpuEncoderClaim),
+    PostNorm(crate::post_norm_resident::PostNormClaim),
+}
+
+/// **A post-norm encoder's answers into `staged`** (the outputs laid end to end, each the hidden width): each input
+/// encoded alone, so its row is the same bits alone and beside any other, read from the caller's ids in place.
+fn post_norm_rows(
+    claim: &crate::post_norm_resident::PostNormClaim,
+    inputs: &[EncodeInputRepr],
+    outputs: &[MutSliceRepr<f32>],
+    window: usize,
+    staged: &mut [f32],
+) -> Status {
+    let mut at = 0;
+    for (input, output) in inputs.iter().zip(outputs) {
+        let into = &mut staged[at..at + output.len];
+        let answered =
+            core_ffi::with_slice_bounded(GroupFunction::Encode, input.tokens, window, |tokens| {
+                Ok(crate::post_norm_resident::answer(
+                    &claim.model,
+                    tokens,
+                    input.output,
+                    into,
+                ))
+            });
+        match answered {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return recorded(e),
+            Err(_) => return Status::INVALID,
+        }
+        at += output.len;
+    }
+    Status::OK
 }
 
 extern "C" fn set_prefix_store_budget(seat: *const SeatContextRepr, bytes: u64) -> Status {

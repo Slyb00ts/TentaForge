@@ -162,6 +162,11 @@ pub(crate) fn generation_refusal(
             "a CPU vision tower answers image windows through encode_features; it has no step",
         );
     }
+    if record.post_norm.is_some() {
+        return CpuResidentError::invalid(
+            "a CPU post-norm encoder answers hidden rows through encode; it has no step",
+        );
+    }
     if record.hybrid.is_some() {
         return CpuResidentError::invalid(
             "a CPU qwen35-hybrid steps through step_rows, prefill_rows and execute with the seat \
@@ -565,9 +570,13 @@ pub(crate) fn ledger(
 
 /// **A speech model's cache bytes** (ADR-0013 amendment, section 2): every seat's cross region and
 /// self-attention cache, as the seal allocated them; a vision tower's, its one pool of image rows
-/// (ADR-0065 §7); a hybrid's, every seat's attention caches and recurrent states and windows;
-/// `None` for every other model.
+/// (ADR-0065 §7); a hybrid's, every seat's attention caches and recurrent states and windows; a
+/// post-norm encoder's, nothing; `None` for every other model.
 fn speech_cache_bytes(row: &crate::encoder_load::CpuResidentLoad) -> Option<u64> {
+    // a post-norm encoder holds no cache: one encode's working rows are its whole workspace
+    if row.post_norm.is_some() {
+        return Some(0);
+    }
     if let Some(regions) = crate::vision_resident::region_bytes(row) {
         return Some(regions);
     }

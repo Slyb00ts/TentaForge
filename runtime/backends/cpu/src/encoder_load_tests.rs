@@ -338,6 +338,7 @@ fn model_loading_capabilities_advertise_only_the_profile_computed_destinations()
                 | ResidentProfileKind::Qwen35Hybrid
                 | ResidentProfileKind::DenseNative
                 | ResidentProfileKind::PiperVits
+                | ResidentProfileKind::PostNormEncoder
         ) {
             assert_eq!(
                 capability(&reference)
@@ -378,6 +379,12 @@ fn model_loading_capabilities_advertise_only_the_profile_computed_destinations()
             continue;
         }
         assert_eq!(row.supported_schedule_classes, 1 << 1);
+        // The post-norm cross-encoder (ADR-0043 amendment of 2026-12-01): every tensor F32 as released, nothing else.
+        if kind == ResidentProfileKind::PostNormEncoder {
+            assert_eq!(row.supported_encodings, 1 << 0);
+            assert_eq!(row.supported_registry_encodings, [0_u64; 8]);
+            continue;
+        }
         // The Qwen3.5 hybrid (TF-P02-104 slice 1): its interleaved `Q8_0`, `Q4_K`, `Q6_K` and
         // `Q5_K` blocks and its F32 constants, nothing else (no row-major `Q4_K` table, no affine).
         if kind == ResidentProfileKind::Qwen35Hybrid {
