@@ -611,7 +611,7 @@ fn the_rows_the_table_names_answer_the_definition() {
     println!("{named} rows the table names answer the definition");
 }
 
-/// **The combine with a chain in its epilogue answers the plain combine, then the chain kernel**, bit for bit, for a lone relu, silu and a
+/// **The combine with a chain in its epilogue answers the plain combine, then the chain kernel**, bit for bit, for a lone relu, silu, the erf GELU and a
 /// chain over a per-filter, a scalar and a per-element input.
 ///
 /// **Mutation.** Run the tail before the bias, read a tail input at another index or filter, or run a step out of order: a comparison fails.
@@ -635,6 +635,22 @@ fn the_split_tail_answers_the_combine_then_the_chain() {
             vec![
                 step(ChainOp::Sigmoid, ChainSrc::In(0), ChainSrc::In(0)),
                 step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
+            ],
+        ),
+        (
+            "the erf GELU",
+            vec![
+                TailInput::Conv,
+                TailInput::Scalar,
+                TailInput::Channel,
+                TailInput::Scalar,
+            ],
+            vec![
+                step(ChainOp::Div, ChainSrc::In(0), ChainSrc::In(1)),
+                step(ChainOp::Erf, ChainSrc::Acc, ChainSrc::Acc),
+                step(ChainOp::Add, ChainSrc::Acc, ChainSrc::In(2)),
+                step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
             ],
         ),
         (

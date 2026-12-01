@@ -2,7 +2,7 @@
 // File: graph_conv_tail.rs
 // Description: The matrix-unit Conv with an elementwise chain in its epilogue (`conv_mma` given a `ConvTail`) on a real card: the fused kernel answers,
 //              bit for bit, the plain Conv followed by the chain kernel over the Conv's result, for every class of tail input (the Conv's result, a
-//              tensor of the output's shape, one value a filter, one value) and chains of Add, Sub, Mul, Div, the hard sigmoid and a batch normalization's `SqrtPlus`, over shapes whose pixel
+//              tensor of the output's shape, one value a filter, one value) and chains of Add, Sub, Mul, Div, the erf (a GELU), the hard sigmoid and a batch normalization's `SqrtPlus`, over shapes whose pixel
 //              and filter counts leave partial tiles and over batches; and each image of a batch is bit-equal to the same image alone. Ignored by default
 //              (a GPU process on card 0); run by name with `--ignored`. The guard on the tail's loads of a partial tile (the elements past the last pixel
 //              or filter) is held by `compute-sanitizer --tool memcheck` over the same test, not by the comparison: an unguarded load reads a byte past
@@ -168,6 +168,17 @@ fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
             ],
         ),
         (
+            "the erf GELU: x * (erf(x / s) + 1) * h, its three constants each one value",
+            vec![Conv, Scalar, Scalar, Scalar],
+            vec![
+                step(ChainOp::Div, ChainSrc::In(0), ChainSrc::In(1)),
+                step(ChainOp::Erf, ChainSrc::Acc, ChainSrc::Acc),
+                step(ChainOp::Add, ChainSrc::Acc, ChainSrc::In(2)),
+                step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
+            ],
+        ),
+        (
             "a lone relu",
             vec![Conv],
             vec![step(ChainOp::Relu, ChainSrc::In(0), ChainSrc::In(0))],
@@ -254,7 +265,7 @@ fn host_chain(steps: &[ChainStep], inputs: &[f32], sigmoid_of_conv: f32) -> f32 
                 sigmoid_of_conv
             }
             ChainOp::SqrtPlus { addend } => (a + f32::from_bits(addend)).sqrt(),
-            ChainOp::Erf => unreachable!("no erf in a tail"),
+            ChainOp::Erf => tenta_numerics::tenta_erf_f32(a),
         });
     }
     *results.last().unwrap()

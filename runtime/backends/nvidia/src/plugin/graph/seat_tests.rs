@@ -841,12 +841,12 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
         (
             "onnx/tts-supertonic-3/duration_predictor.onnx",
             TEXT,
-            [218, 172, 212, 166],
+            [218, 163, 212, 157],
         ),
         (
             "onnx/tts-supertonic-3/text_encoder.onnx",
             TEXT,
-            [359, 303, 335, 279],
+            [359, 293, 335, 269],
         ),
         (
             "onnx/tts-supertonic-3/vector_estimator.onnx",
@@ -855,12 +855,12 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
                 ("text_length", 128),
                 ("latent_length", 96),
             ],
-            [913, 673, 875, 635],
+            [913, 645, 875, 607],
         ),
         (
             "onnx/tts-supertonic-3/vocoder.onnx",
             &[("batch_size", 1), ("latent_length", 96)],
-            [153, 101, 153, 101],
+            [153, 81, 153, 81],
         ),
     ];
     let rules =

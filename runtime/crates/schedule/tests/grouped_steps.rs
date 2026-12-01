@@ -102,6 +102,50 @@ use GroupSource::{Member, Value};
 
 const ROW: &[u64] = &[1, 16];
 
+/// **A member's result may drop the stream's axes of one**: a head of one row (`[1, 16, 1, 8]`, a
+/// speech model's pointwise Conv) read through the Squeeze of that row by two elementwise steps whose
+/// results are `[1, 16, 8]` is one group of three; a step whose result holds the same count in
+/// another order (`[1, 8, 16]`) ends the group before it. `same_elements` leaves out the axes of one
+/// and nothing else.
+///
+/// **Mutation.** Compare the dimensions as written: the first group stops at the head. Leave out
+/// every axis but the extents' product: the transposed step joins.
+#[test]
+fn a_member_may_drop_the_streams_axes_of_one() {
+    let (program, loose) = program_of(&[
+        &[1, 16, 1, 8],
+        &[1, 16, 1, 8],
+        &[1, 16, 8],
+        &[1, 16, 8],
+        &[1, 8, 16],
+        &[1, 8, 16],
+    ]);
+    let steps = [
+        step(Head, &[0], 1),
+        step(Elementwise, &[1], 2),
+        step(Elementwise, &[1, 2], 3),
+        step(Elementwise, &[3], 4),
+        to_port(Other, &[4], 5),
+    ];
+    let before = tight(&program, &loose, &steps);
+    let grouping = group_steps(&program, &before, &BTreeMap::new(), &steps, 8, |_| true).unwrap();
+    assert_eq!(members(&grouping), [[0, 1, 2]]);
+    assert_eq!(grouping.groups[0][2].operands, [Member(0), Member(1)]);
+    let s = |n| Dim::Static(n);
+    assert!(tenta_schedule::graph::same_elements(
+        &[s(1), s(16), s(1), s(8)],
+        &[s(16), s(8)]
+    ));
+    assert!(!tenta_schedule::graph::same_elements(
+        &[s(1), s(16), s(8)],
+        &[s(1), s(8), s(16)]
+    ));
+    assert!(!tenta_schedule::graph::same_elements(
+        &[s(2), s(8)],
+        &[s(16)]
+    ));
+}
+
 /// **A head takes the activation after it, and members need not be neighbours**: two convolutions,
 /// then their two Sigmoids, then their two products (the order a detector's parallel branches come
 /// in) are two groups of three, each product's operands named by position; the results the groups

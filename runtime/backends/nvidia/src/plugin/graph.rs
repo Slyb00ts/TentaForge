@@ -328,8 +328,9 @@ struct PlanGroup {
     members: Vec<GroupMember>,
     /// The values each member reads, in its operation's order.
     values: Vec<Vec<u32>>,
-    /// The value the group's elementwise members compute on: every one's result has its dimensions.
-    stream: u32,
+    /// The value whose dimensions the chain is read on: the head's result where a Conv heads the group (its tail reads its filters and
+    /// positions from them), else the stream.
+    shape: u32,
     /// Whether the first member is a Conv that runs the others in its epilogue.
     head: bool,
 }
@@ -640,6 +641,13 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
     };
     let stream_of =
         |members: &[GroupMember]| -> Option<u32> { placed.get(members.last()?.step)?.write };
+    let shape_of = |members: &[GroupMember]| -> Option<u32> {
+        if headed(members) {
+            placed.get(members.first()?.step)?.write
+        } else {
+            stream_of(members)
+        }
+    };
     let chain_at = |members: &[GroupMember], symbols: &Symbols| -> Option<GroupChain> {
         let forms: Vec<Option<Ew>> = members
             .iter()
@@ -649,7 +657,7 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
             members,
             &forms,
             &values_of(members),
-            &program.dims_with(stream_of(members)?, symbols)?,
+            &program.dims_with(shape_of(members)?, symbols)?,
             headed(members),
         )
     };
@@ -695,7 +703,7 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
                 let Some((last, before)) = members.split_last() else {
                     continue;
                 };
-                let Some(stream) = stream_of(&members) else {
+                let Some(shape) = shape_of(&members) else {
                     continue;
                 };
                 // the group is one dispatch at its last member's place: it reads every value its members read from memory
@@ -718,7 +726,7 @@ fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rule
                 }
                 groups.push(PlanGroup {
                     values: values_of(&members),
-                    stream,
+                    shape,
                     head: headed(&members),
                     members,
                 });
@@ -1574,13 +1582,13 @@ enum Held {
 
 /// **The chain of the group `members`, where this backend's kernels run it** (the `takes` of the shared `group_steps`, the ADR-0045 amendment
 /// of 2026-11-30, grouped steps): `forms[k]` is what a chain runs of member `k` ([`chain_form`]; a head has none), `values[k]` the values
-/// member `k` reads in its operation's order, `out` the dimensions of the group's stream and `head` whether member 0 is a Conv whose kernel
+/// member `k` reads in its operation's order, `out` the dimensions of the head Conv's result where it has one, else of the group's stream (the same elements in the same order), and `head` whether member 0 is a Conv whose kernel
 /// has an epilogue. A group is taken where:
 ///
 /// - every elementwise member has a form, the steps are at most [`CHAIN_MAX_STEPS`] and the inputs at most [`CHAIN_MAX_INPUTS`];
 /// - an operand that is a member's result is read whole and in order (it is a register: the last step's, or the one an earlier step left);
-/// - in an epilogue, no step is an `erf` (its long body would be repeated for each element a thread holds), and every input in memory is one
-///   the tail kernel indexes: the output's own shape, one value a filter, or one value for all.
+/// - in an epilogue every input in memory is one the tail kernel indexes: the output's own shape, one value a filter, or one value for all (an
+///   `erf` is a step as any other: its body is emitted for each output a thread holds, its labels tagged by that output).
 ///
 /// The steps name their operands in the node's order. An input in memory is one input of the chain where two steps read the same value by the
 /// same words.
@@ -1677,9 +1685,6 @@ fn group_chain(
         let &[_, filters, ho, wo] = out else {
             return None;
         };
-        if steps.iter().any(|step| step.op == kernels::ChainOp::Erf) {
-            return None;
-        }
         Some(
             inputs
                 .iter()
@@ -1830,7 +1835,7 @@ fn grouped_launches(
             );
         }
         let out = program
-            .dims_with(group.stream, symbols)
+            .dims_with(group.shape, symbols)
             .ok_or(NvidiaGraphError::Invalid("a dimension cannot be evaluated"))?;
         let forms: Vec<Option<Ew>> = members.iter().map(|member| member.ew.clone()).collect();
         let chain = group_chain(&group.members, &forms, &group.values, &out, group.head)
@@ -5360,11 +5365,11 @@ mod tests {
     /// **A Conv and the elementwise dispatches behind it are one launch, decided at the load** (the ADR-0045 amendment of 2026-11-30, grouped
     /// steps, with this backend's `takes`): a Conv, a scale a filter, a hard swish and a Relu are five dispatches and one group; its chain names
     /// the Conv's result and the scale as its two inputs, holds the scaled value in a register for the product, and classes the scale as one
-    /// value a filter; the four results the group does not store have no place. With an `erf` last the epilogue ends before it (the Conv and
-    /// three members). A load that groups nothing keeps five dispatches, and a seat no larger.
+    /// value a filter; the four results the group does not store have no place. With an `erf` last the epilogue takes it too (the Conv and
+    /// four members). A load that groups nothing keeps five dispatches, and a seat no larger.
     ///
     /// **Mutation.** Number a held result by its member instead of its step, read the last result as a held one, class the scale as the
-    /// output's shape, take an `erf` into an epilogue, or leave a result the group does not store in the plan: an assertion fails.
+    /// output's shape, keep an `erf` out of an epilogue, or leave a result the group does not store in the plan: an assertion fails.
     #[test]
     fn a_conv_and_the_dispatches_behind_it_are_one_group() {
         let step = |op, lhs, rhs| kernels::ChainStep { op, lhs, rhs };
@@ -5387,7 +5392,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 1, 2, 3, 4]
         );
-        assert_eq!(group.stream, 8);
+        assert_eq!(group.shape, 4, "the chain is read on the Conv's result");
         assert_eq!(
             plan.unstored.iter().copied().collect::<Vec<_>>(),
             [4, 5, 6, 7]
@@ -5454,12 +5459,15 @@ mod tests {
             alone.is_none(),
             "a member's operand names a member before the chain"
         );
-        // an erf is no step of an epilogue: the group ends before it
+        // an erf is a step of an epilogue as any other (the GELU after a pointwise Conv): the group takes it
         let erf = conv_and_swish(GraphOp::Erf);
         let plan = plan_of(&erf, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         assert_eq!(plan.groups.len(), 1);
-        assert_eq!(plan.groups[0].members.len(), 4);
-        assert_eq!(plan.unstored.iter().copied().collect::<Vec<_>>(), [4, 5, 6]);
+        assert_eq!(plan.groups[0].members.len(), 5);
+        assert_eq!(
+            plan.unstored.iter().copied().collect::<Vec<_>>(),
+            [4, 5, 6, 7]
+        );
         // a load that groups nothing
         let ungrouped = plan_of(
             &program,
@@ -5534,6 +5542,105 @@ mod tests {
             );
         }
         assert_eq!(plan.unstored.iter().copied().collect::<Vec<_>>(), [3, 4, 5]);
+    }
+
+    /// **A one-row Conv and the erf GELU on the Squeeze of its row are one group** (the ADR-0045 amendment of 2026-12-01, a group across
+    /// axes of one): a `[1, 8, 1, 12]` input, a pointwise Conv to `[1, 16, 1, 12]`, a Squeeze to `[1, 16, 12]`, then `x / s`, `erf`, `+ c`,
+    /// `x *`, `* h` and a product by a `[16, 1]` scale, as Supertonic-3's estimator. The six elementwise steps are the Conv's epilogue, the
+    /// chain read on the Conv's own dimensions: its inputs are the Conv's result, three values and one value a filter, and an `erf` is among
+    /// its steps.
+    ///
+    /// **Mutation.** Read the chain on the last member's dimensions (`[1, 16, 12]`), refuse an `erf` in an epilogue, or compare the
+    /// dimensions as written in the planner: no group, or no tail.
+    #[test]
+    fn a_one_row_conv_takes_the_gelu_on_its_squeeze() {
+        let row: &[u64] = &[1, 16, 12];
+        let program = written_program(
+            &[
+                &[1, 8, 1, 12],
+                &[16, 8, 1, 1],
+                &[16],
+                &[1],
+                &[1],
+                &[1],
+                &[16, 1],
+                &[1, 16, 1, 12],
+                row,
+                row,
+                row,
+                row,
+                row,
+                row,
+                row,
+            ],
+            6,
+            vec![
+                (
+                    GraphOp::Conv {
+                        group: 1,
+                        kernel: [1, 1],
+                        pads: [0; 4],
+                        strides: [1, 1],
+                        dilations: [1, 1],
+                    },
+                    vec![0, 1, 2],
+                ),
+                (GraphOp::Squeeze { axes: vec![2] }, vec![7]),
+                (GraphOp::Div, vec![8, 3]),
+                (GraphOp::Erf, vec![9]),
+                (GraphOp::Add, vec![10, 4]),
+                (GraphOp::Mul, vec![8, 11]),
+                (GraphOp::Mul, vec![12, 5]),
+                (GraphOp::Mul, vec![13, 6]),
+            ],
+        );
+        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let [group] = plan.groups.as_slice() else {
+            panic!("{} groups", plan.groups.len());
+        };
+        assert!(group.head);
+        assert_eq!(group.members.len(), 7, "the Conv and six elementwise steps");
+        assert_eq!(group.shape, 7, "the chain is read on the Conv's result");
+        let stated = stated_steps(&program, &plan.fused);
+        let forms: Vec<Option<Ew>> = group
+            .members
+            .iter()
+            .map(|member| {
+                let node = &program.nodes[stated[member.step].0.expect("a node")];
+                let operands: Vec<Vec<u64>> = node
+                    .operands
+                    .iter()
+                    .map(|value| program.max_dims(*value).unwrap())
+                    .collect();
+                chain_form(&node.op, &operands, &program.max_dims(node.result).unwrap())
+            })
+            .collect();
+        let chain = group_chain(
+            &group.members,
+            &forms,
+            &group.values,
+            &program.max_dims(group.shape).unwrap(),
+            true,
+        )
+        .expect("the group's chain");
+        assert_eq!(
+            chain.tail,
+            Some(vec![
+                conv_mma::TailInput::Conv,
+                conv_mma::TailInput::Scalar,
+                conv_mma::TailInput::Scalar,
+                conv_mma::TailInput::Scalar,
+                conv_mma::TailInput::Channel,
+            ])
+        );
+        assert!(
+            chain
+                .steps
+                .iter()
+                .any(|step| step.op == kernels::ChainOp::Erf)
+        );
+        // read on the last member's dimensions, the chain has no tail
+        assert!(group_chain(&group.members, &forms, &group.values, row, true).is_none());
     }
 
     /// **A Pad before a Conv is the Conv's padding** (the ADR-0045 amendment of 2026-11-30, a Pad is its Conv's padding, with this backend's

@@ -333,7 +333,7 @@ pub fn conv_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, Em
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m)?,
+        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m, "t")?,
         None => acc,
     };
     let op = element_address(&mut k, out, idx);
@@ -616,7 +616,7 @@ pub fn conv_dense_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKern
             // a filter past the last one has no element: its tail loads nothing and stores nothing
             let past = format!("NT{t}");
             k.line(format!("@!{} bra {past};", valid[t]));
-            let result = emit_thread_tail(&mut k, tail, acc[t], oi, mm)?;
+            let result = emit_thread_tail(&mut k, tail, acc[t], oi, mm, &format!("t{t}_"))?;
             k.line(format!("st.global.f32 [{op}], {result};"));
             k.label(&past)?;
         } else {
@@ -764,7 +764,7 @@ pub fn conv_direct3_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKe
     k.line(format!("add.rn.f32 {acc}, {acc}, {bv};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m)?,
+        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m, "t")?,
         None => acc,
     };
     let op = element_address(&mut k, out, idx);
@@ -1362,7 +1362,7 @@ pub fn conv_tile3_f32(
                 // a sum past the last filter, row or column has no element: its tail loads nothing and stores nothing
                 let past = format!("NT{f}{p}");
                 k.line(format!("@!{valid} bra {past};"));
-                let result = emit_thread_tail(&mut k, tail, sum, oi, m)?;
+                let result = emit_thread_tail(&mut k, tail, sum, oi, m, &format!("t{f}_{p}_"))?;
                 k.line(format!("st.global.f32 [{op}], {result};"));
                 k.label(&past)?;
             } else {
@@ -1689,7 +1689,7 @@ pub fn conv_split_combine_f32(
     k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
     k.label("STORE")?;
     let result = match tail {
-        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m)?,
+        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m, "t")?,
         None => acc,
     };
     let op = element_address(&mut k, out, idx);
@@ -2297,7 +2297,7 @@ fn conv_pointwise_shaped(
                 // a sum past the last filter or pixel has no element: its tail loads nothing and stores nothing
                 let past = format!("NT{i}{j}");
                 k.line(format!("@!{valid} bra {past};"));
-                let result = emit_thread_tail(&mut k, tail, *a, oi, m)?;
+                let result = emit_thread_tail(&mut k, tail, *a, oi, m, &format!("t{i}_{j}_"))?;
                 k.line(format!("st.global.f32 [{op}], {result};"));
                 k.label(&past)?;
             } else {
@@ -2325,18 +2325,20 @@ pub fn conv_depthwise3_threads(planes: u64, ho: u64, wo: u64) -> u64 {
         * u64::from(GRAPH_KERNEL_BLOCK)
 }
 
-/// Emits the elementwise tail of a Conv kernel whose thread holds one output: the chain `tail` over the result `acc`. `element` is the output's index,
-/// `channel` its filter; a [`TailInput::Scalar`] reads index zero.
+/// Emits the elementwise tail of a Conv kernel for one output: the chain `tail` over the result `acc`. `element` is the output's index,
+/// `channel` its filter; a [`TailInput::Scalar`] reads index zero. `tag` makes the labels of this output's steps unique where a thread holds
+/// several outputs (an erf's branches).
 fn emit_thread_tail(
     k: &mut KernelBuilder,
     tail: &ConvTail,
     acc: Reg,
     element: Reg,
     channel: Reg,
+    tag: &str,
 ) -> Result<Reg, EmitError> {
     let zero = r32(k);
     k.line(format!("mov.u32 {zero}, 0;"));
-    emit_chain_steps(k, tail.inputs.len(), &tail.steps, "t", &mut |k, which| {
+    emit_chain_steps(k, tail.inputs.len(), &tail.steps, tag, &mut |k, which| {
         let class = *tail
             .inputs
             .get(which)
@@ -2552,7 +2554,7 @@ pub fn conv_depthwise3_f32(
     ));
     k.line(format!("mad.lo.u32 {out_index}, {out_index}, {wo}, {ow};"));
     let result = if let Some(tail) = tail {
-        emit_thread_tail(&mut k, tail, acc, out_index, c)?
+        emit_thread_tail(&mut k, tail, acc, out_index, c, "t")?
     } else {
         acc
     };
@@ -4650,7 +4652,7 @@ pub fn convtranspose_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxK
         k.line(format!("mad.lo.u32 {oi}, {plane_base}, {ho}, {oh};"));
         k.line(format!("mad.lo.u32 {oi}, {oi}, {wo}, {ow};"));
         let result = if let Some(tail) = tail {
-            emit_thread_tail(&mut k, tail, *a, oi, m)?
+            emit_thread_tail(&mut k, tail, *a, oi, m, &format!("t{j}_"))?
         } else {
             *a
         };

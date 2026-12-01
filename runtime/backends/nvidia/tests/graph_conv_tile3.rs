@@ -386,7 +386,7 @@ fn the_rows_the_table_names_by_images_answer_the_direct_kernel() {
     assert!(named.len() >= 4, "the table's rows reached: {named:?}");
 }
 
-/// **The tiled kernel with a chain in its epilogue answers its plain self then the chain kernel bit for bit**, for a lone Relu, a SiLU and a
+/// **The tiled kernel with a chain in its epilogue answers its plain self then the chain kernel bit for bit**, for a lone Relu, a SiLU, the erf GELU and a
 /// chain with a per-filter and a scalar operand, on every row of the table.
 ///
 /// **Mutation.** Read a per-filter input at the thread's first filter, store the sum for the chain's result, or drop the branch past a sum
@@ -411,6 +411,22 @@ fn the_tiled_tail_answers_the_conv_then_the_chain() {
             vec![
                 step(ChainOp::Sigmoid, ChainSrc::In(0), ChainSrc::In(0)),
                 step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
+            ],
+        ),
+        (
+            "the erf GELU",
+            vec![
+                TailInput::Conv,
+                TailInput::Scalar,
+                TailInput::Channel,
+                TailInput::Scalar,
+            ],
+            vec![
+                step(ChainOp::Div, ChainSrc::In(0), ChainSrc::In(1)),
+                step(ChainOp::Erf, ChainSrc::Acc, ChainSrc::Acc),
+                step(ChainOp::Add, ChainSrc::Acc, ChainSrc::In(2)),
+                step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
             ],
         ),
         (

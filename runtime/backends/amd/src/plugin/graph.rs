@@ -2018,9 +2018,18 @@ fn group_card_steps(
         &stated,
         GRAPH_CHAIN_OPERANDS as usize,
         |members| {
-            silu_of(&steps, members).is_some()
-                || tail_builds(members).is_some()
-                || chain_builds(members).is_some()
+            // the planner offers members whose results drop the stream's axes of one; this backend's chains read every operand
+            // against the last member's dimensions, so it takes a group whose members' results have the same dimensions
+            let dims_of = |member: &GroupMember| {
+                steps
+                    .get(member.step)
+                    .and_then(|step| program.dims.get(step.target.value() as usize))
+            };
+            let first = members.first().and_then(dims_of);
+            members.iter().all(|member| dims_of(member) == first)
+                && (silu_of(&steps, members).is_some()
+                    || tail_builds(members).is_some()
+                    || chain_builds(members).is_some())
         },
     ) else {
         return steps;

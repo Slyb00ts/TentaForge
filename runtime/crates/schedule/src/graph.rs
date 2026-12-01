@@ -4191,6 +4191,20 @@ enum Fit {
     Before,
 }
 
+/// **Whether two values' dimensions hold the same elements in the same order**: equal once every
+/// axis of extent one is left out (row-major, an axis of one moves no element). A dimension that is
+/// an expression is compared as it is written, never evaluated.
+#[must_use]
+pub fn same_elements(a: &[Dim], b: &[Dim]) -> bool {
+    let wide = |dims: &[Dim]| -> Vec<Dim> {
+        dims.iter()
+            .filter(|dim| **dim != Dim::Static(1))
+            .copied()
+            .collect()
+    };
+    wide(a) == wide(b)
+}
+
 /// What a dispatch is to [`group_steps`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupRole {
@@ -4250,7 +4264,11 @@ pub struct StepGrouping {
 ///
 /// A group starts at a [`GroupRole::Head`] or [`GroupRole::Elementwise`] dispatch and takes, again
 /// and again, the first later dispatch that reads its last member's result (the stream), where that
-/// is an elementwise operation whose result has the stream's dimensions. Members need not be
+/// is an elementwise operation whose result holds the stream's elements in their order: its
+/// dimensions are the stream's but for axes of extent one ([`same_elements`]; a Conv of one row read
+/// through the Squeeze of that row, as a speech model's pointwise Conv and its GELU; the ADR-0045
+/// amendment of 2026-12-01, a group across axes of one). A backend's `takes` judges each member's
+/// operands against that member's own result. Members need not be
 /// neighbours in the list. Of the prefixes so grown, the longest is taken that is whole and that
 /// the backend takes. A prefix is whole where every result but the last is read by members alone
 /// (through every view), is written once, is stored in the plan as its own bytes and is no output
@@ -4376,7 +4394,11 @@ where
             };
             if taken.get(next) != Some(&false)
                 || candidate.role != GroupRole::Elementwise
-                || program.dims.get(result as usize) != program.dims.get(stream as usize)
+                || !program
+                    .dims
+                    .get(result as usize)
+                    .zip(program.dims.get(stream as usize))
+                    .is_some_and(|(result, stream)| same_elements(result, stream))
             {
                 break;
             }
