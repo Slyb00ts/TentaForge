@@ -4629,28 +4629,123 @@ pub const CONVTRANSPOSE_WORDS: [&str; 10] = [
     "total",
 ];
 
+/// The channels one turn of [`convtranspose_f32`]'s loop loads before it sums them.
+const CONVTRANSPOSE_UNROLL: u32 = 4;
+
 /// Output taps one thread of [`convtranspose_f32`] owns.
 pub const CONVTRANSPOSE_TAPS: u32 = 4;
 
-/// The threads a launch of [`convtranspose_f32`] needs for a ConvTranspose of `total` outputs with a `kernel_h * kernel_w` window: a thread for each
-/// input position, filter and image and each [`CONVTRANSPOSE_TAPS`] taps of the window.
+/// The filters a thread of [`convtranspose_f32`] owns in a layer of at least as many filters.
+const CONVTRANSPOSE_SET: u32 = 3;
+
+/// The counts of filters a thread [`convtranspose_f32`] is built for; a load builds each ([`convtranspose_per_thread`] names one).
+pub const CONVTRANSPOSE_PER_THREAD: [u32; 2] = [1, CONVTRANSPOSE_SET];
+
+/// The filters a thread of [`convtranspose_f32`] owns in a layer of `filters` filters: three from three filters, else one. **The count moves no
+/// bit** (every output sums its channels in order from `+0.0` whichever thread owns it), so it may follow anything. Measured on a 3090
+/// (`--example convtranspose_rows`, diagnostic, 2026-12-01): PP-OCR v5 detection's 24 to 24 filters from 240 to 480 a side 118 us under the
+/// kernel of one filter a thread it replaces, 91 us at one filter, 71 at two, 65 at three, 71 at four, 86 at six; its 24 to 1 filter from 480 to
+/// 960 a side 36 us under every count of one to three (`sm86-convtranspose-filter-sets-20261201.md`).
 #[must_use]
-pub fn convtranspose_threads(total: u64, taps: u64) -> u64 {
-    (total / taps.max(1)) * taps.div_ceil(u64::from(CONVTRANSPOSE_TAPS))
+pub fn convtranspose_per_thread(filters: u64) -> u32 {
+    if filters >= u64::from(CONVTRANSPOSE_SET) {
+        CONVTRANSPOSE_SET
+    } else {
+        1
+    }
 }
 
-/// Builds `graph_convtranspose_f32` (version 4, kernel equal to stride, one group, no padding): pointers `x w bias out`, words
-/// [`CONVTRANSPOSE_WORDS`]. **A thread owns one input position `(n, ih, iw)`, one filter `m` and up to [`CONVTRANSPOSE_TAPS`] taps of the window**:
-/// each of its outputs `(n, m, ih * kh + th, iw * kw + tw)` is the sum over the input channels ascending of `x[n, c, ih, iw] * w[c, m, th, tw]` as
-/// `acc + f32(x * w)` from `+0.0`, then the bias, the bits of the thread-per-output kernel it replaces; the input value is loaded once for all its taps.
-/// Launch [`convtranspose_threads`] threads. With a `tail` the kernel also runs that chain on each result before the store (see [`ConvTail`]); its
+/// The threads a launch of [`convtranspose_f32`] built for `per_thread` filters a thread needs for a ConvTranspose of `total` outputs of `filters`
+/// filters with a `kernel_h * kernel_w` window: a thread for each input position and image, each `per_thread` filters and each
+/// [`CONVTRANSPOSE_TAPS`] taps of the window.
+#[must_use]
+pub fn convtranspose_threads(total: u64, filters: u64, taps: u64, per_thread: u32) -> u64 {
+    let positions =
+        (total / (taps.max(1) * filters.max(1))) * taps.div_ceil(u64::from(CONVTRANSPOSE_TAPS));
+    positions.next_multiple_of(u64::from(GRAPH_KERNEL_BLOCK))
+        * filters.div_ceil(u64::from(per_thread.max(1)))
+}
+
+/// The registers [`convtranspose_f32`] sums one channel with: each tap of each filter of a thread's set gains `x * w` of the channel.
+struct ConvTransposeChannel<'a> {
+    w: Reg,
+    taps: Reg,
+    aligned: Reg,
+    acc: &'a [Reg],
+    loads: &'a [Reg],
+    present: &'a [(Reg, Reg)],
+    quad_w: &'a [Reg],
+    wv: Reg,
+    wtap: Reg,
+}
+
+impl ConvTransposeChannel<'_> {
+    /// One channel of input `xv` whose first weight is at `wi`: four taps in one load where the window and the weights allow it, else a load a
+    /// tap. Either way each accumulator gains `acc + f32(x * w)`. `tag` makes the labels unique.
+    fn emit(&self, k: &mut KernelBuilder, xv: Reg, wi: Reg, tag: &str) -> Result<(), EmitError> {
+        let (w, taps, wv, wtap) = (self.w, self.taps, self.wv, self.wtap);
+        k.line(format!("@{} bra LQ{tag};", self.aligned));
+        for (slot, a) in self.acc.iter().enumerate() {
+            // the filters of the set lie `taps` apart in w, their taps one apart
+            let (f, j) = (
+                slot as u32 / CONVTRANSPOSE_TAPS,
+                slot as u32 % CONVTRANSPOSE_TAPS,
+            );
+            k.line(format!("mad.lo.u32 {wtap}, {taps}, {f}, {wi};"));
+            k.line(format!("add.u32 {wtap}, {wtap}, {j};"));
+            let wp = element_address(k, w, wtap);
+            k.line(format!("mov.f32 {wv}, 0f00000000;"));
+            k.line(format!("@{} ld.global.f32 {wv}, [{wp}];", self.loads[slot]));
+            k.line(format!("mul.rn.f32 {wv}, {xv}, {wv};"));
+            k.line(format!("add.rn.f32 {a}, {a}, {wv};"));
+        }
+        k.line(format!("bra LQEND{tag};"));
+        k.label(&format!("LQ{tag}"))?;
+        let q = self.quad_w;
+        // a window of four taps: the filters of the set lie 16 bytes apart; a filter past the layer loads nothing and its sums are never stored
+        let wp = element_address(k, w, wi);
+        for (f, (_, has)) in self.present.iter().enumerate() {
+            k.line(format!(
+                "@{has} ld.global.v4.f32 {{{}, {}, {}, {}}}, [{wp}+{}];",
+                q[0],
+                q[1],
+                q[2],
+                q[3],
+                f * 16
+            ));
+            for (j, v) in q.iter().enumerate() {
+                let a = self.acc[f * CONVTRANSPOSE_TAPS as usize + j];
+                k.line(format!("mul.rn.f32 {wv}, {xv}, {v};"));
+                k.line(format!("add.rn.f32 {a}, {a}, {wv};"));
+            }
+        }
+        k.label(&format!("LQEND{tag}"))?;
+        Ok(())
+    }
+}
+
+/// Builds `graph_convtranspose_{per_thread}_f32` (version 4, kernel equal to stride, one group, no padding): pointers `x w bias out`, words
+/// [`CONVTRANSPOSE_WORDS`]. **A thread owns one input position `(n, ih, iw)`, `per_thread` filters from `m` and up to [`CONVTRANSPOSE_TAPS`] taps
+/// of the window**: each of its outputs `(n, m, ih * kh + th, iw * kw + tw)` is the sum over the input channels ascending of
+/// `x[n, c, ih, iw] * w[c, m, th, tw]` as `acc + f32(x * w)` from `+0.0`, then the bias, the bits of the thread-per-output kernel it replaces,
+/// whatever `per_thread`. The input value is loaded once for all its filters and taps, [`CONVTRANSPOSE_UNROLL`] channels' inputs at a time.
+/// **The sets of filters of one block of positions are neighbouring blocks**, so the input they share is read from memory once. A window of
+/// four taps over weights on 16 bytes loads a filter's taps of a channel in one load; a window two wide whose taps come four at a time over an
+/// output on 8 bytes stores each window row's pair in one store (a weight or an output off that alignment, as a port of a graph may be, takes
+/// a load or a store a tap). Launch [`convtranspose_threads`] threads. With a `tail` the kernel also runs that chain on each result before the store (see [`ConvTail`]); its
 /// pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn convtranspose_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
-    let name = tail.map_or("graph_convtranspose_f32", |tail| tail.name.as_str());
+pub fn convtranspose_f32(
+    target: Target,
+    per_thread: u32,
+    tail: Option<&ConvTail>,
+) -> Result<PtxKernel, EmitError> {
+    let per_thread = per_thread.max(1);
+    let plain = format!("graph_convtranspose_{per_thread}_f32");
+    let name = tail.map_or(plain.as_str(), |tail| tail.name.as_str());
     let mut pointers = vec![
         "x".to_owned(),
         "w".to_owned(),
@@ -4685,16 +4780,31 @@ pub fn convtranspose_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxK
         word("has_bias")?,
     );
     let total = word("total")?;
-    let (taps, groups, limit) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    let (taps, groups, sets, limit) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
     k.line(format!("mul.lo.u32 {taps}, {kh}, {kw};"));
     k.line(format!(
         "add.u32 {groups}, {taps}, {};",
         CONVTRANSPOSE_TAPS - 1
     ));
     k.line(format!("div.u32 {groups}, {groups}, {CONVTRANSPOSE_TAPS};"));
-    k.line(format!("div.u32 {limit}, {total}, {taps};"));
-    k.line(format!("mul.lo.u32 {limit}, {limit}, {groups};"));
-    let idx = thread_index(&mut k, limit);
+    k.line(format!("add.u32 {sets}, {filters}, {};", per_thread - 1));
+    k.line(format!("div.u32 {sets}, {sets}, {per_thread};"));
+    // the positions (image, tap group, input row and column), a block's worth after a block's worth: the sets of filters of one block of positions
+    // are neighbouring blocks, so the input they share is read from memory once
+    let positions = r32(&mut k);
+    k.line(format!("div.u32 {positions}, {total}, {taps};"));
+    k.line(format!("div.u32 {positions}, {positions}, {filters};"));
+    k.line(format!("mul.lo.u32 {positions}, {positions}, {groups};"));
+    k.line(format!(
+        "add.u32 {limit}, {positions}, {};",
+        GRAPH_KERNEL_BLOCK - 1
+    ));
+    k.line(format!("div.u32 {limit}, {limit}, {GRAPH_KERNEL_BLOCK};"));
+    k.line(format!(
+        "mul.lo.u32 {limit}, {limit}, {GRAPH_KERNEL_BLOCK};"
+    ));
+    k.line(format!("mul.lo.u32 {limit}, {limit}, {sets};"));
+    let slot = thread_index(&mut k, limit);
     let (iw, ih, g, m, n, t) = (
         r32(&mut k),
         r32(&mut k),
@@ -4703,14 +4813,23 @@ pub fn convtranspose_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxK
         r32(&mut k),
         r32(&mut k),
     );
+    let (idx, blocks, past) = (r32(&mut k), r32(&mut k), pred(&mut k));
+    k.line(format!("div.u32 {blocks}, {slot}, {GRAPH_KERNEL_BLOCK};"));
+    k.line(format!("rem.u32 {m}, {blocks}, {sets};"));
+    k.line(format!("mul.lo.u32 {m}, {m}, {per_thread};"));
+    k.line(format!("div.u32 {blocks}, {blocks}, {sets};"));
+    k.line(format!("rem.u32 {idx}, {slot}, {GRAPH_KERNEL_BLOCK};"));
+    k.line(format!(
+        "mad.lo.u32 {idx}, {blocks}, {GRAPH_KERNEL_BLOCK}, {idx};"
+    ));
+    k.line(format!("setp.ge.u32 {past}, {idx}, {positions};"));
+    k.line(format!("@{past} ret;"));
     k.line(format!("rem.u32 {iw}, {idx}, {width};"));
     k.line(format!("div.u32 {t}, {idx}, {width};"));
     k.line(format!("rem.u32 {ih}, {t}, {height};"));
     k.line(format!("div.u32 {t}, {t}, {height};"));
     k.line(format!("rem.u32 {g}, {t}, {groups};"));
-    k.line(format!("div.u32 {t}, {t}, {groups};"));
-    k.line(format!("rem.u32 {m}, {t}, {filters};"));
-    k.line(format!("div.u32 {n}, {t}, {filters};"));
+    k.line(format!("div.u32 {n}, {t}, {groups};"));
     // x index of channel 0: (n * C * H + ih) * W + iw, stepping by H * W per channel; w index of the first tap: (m * taps + 4 g), stepping by M * taps
     let (xi, xstep, wi, wstep, c, done, tap0) = (
         r32(&mut k),
@@ -4744,26 +4863,96 @@ pub fn convtranspose_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxK
         tap_h.push(th);
         tap_w.push(tw);
     }
-    let acc: Vec<Reg> = (0..CONVTRANSPOSE_TAPS).map(|_| f32r(&mut k)).collect();
+    // each filter of the set and whether the layer has it
+    let mut present = Vec::new();
+    for f in 0..per_thread {
+        let (mf, ok) = (r32(&mut k), pred(&mut k));
+        k.line(format!("add.u32 {mf}, {m}, {f};"));
+        k.line(format!("setp.lt.u32 {ok}, {mf}, {filters};"));
+        present.push((mf, ok));
+    }
+    // a load of each tap of each filter of the set: the tap is in the window and the filter in the layer
+    let mut loads = Vec::new();
+    for (_, has) in &present {
+        for ok in &valid {
+            let both = pred(&mut k);
+            k.line(format!("and.pred {both}, {ok}, {has};"));
+            loads.push(both);
+        }
+    }
+    let acc: Vec<Reg> = (0..per_thread * CONVTRANSPOSE_TAPS)
+        .map(|_| f32r(&mut k))
+        .collect();
     let (xv, wv) = (f32r(&mut k), f32r(&mut k));
     for a in &acc {
         k.line(format!("mov.f32 {a}, 0f00000000;"));
     }
+    // a window of four taps over weights on 16 bytes reads a filter's four taps of a channel in one load (the same products, summed in the same
+    // order); a window of a multiple of four taps fills every tap of its groups
+    let (quad, low, aligned, four) = (pred(&mut k), r32(&mut k), pred(&mut k), pred(&mut k));
+    let low64 = k.reg(RegClass::B64);
+    k.line(format!("and.b32 {low}, {taps}, 3;"));
+    k.line(format!("setp.eq.u32 {quad}, {low}, 0;"));
+    k.line(format!("setp.eq.u32 {four}, {taps}, 4;"));
+    k.line(format!("and.b64 {low64}, {w}, 15;"));
+    k.line(format!("setp.eq.u64 {aligned}, {low64}, 0;"));
+    k.line(format!("and.pred {aligned}, {aligned}, {four};"));
+    let quad_w: Vec<Reg> = (0..CONVTRANSPOSE_TAPS).map(|_| f32r(&mut k)).collect();
+    let wtap = r32(&mut k);
+    let channel = ConvTransposeChannel {
+        w,
+        taps,
+        aligned,
+        acc: &acc,
+        loads: &loads,
+        present: &present,
+        quad_w: &quad_w,
+        wv,
+        wtap,
+    };
+    // [`CONVTRANSPOSE_UNROLL`] channels a turn: their inputs are loaded first, then summed in the channels' order; the channels past the last
+    // whole turn one at a time
+    let mut xs = vec![xv];
+    let mut wis = vec![wi];
+    for _ in 1..CONVTRANSPOSE_UNROLL {
+        xs.push(f32r(&mut k));
+        wis.push(r32(&mut k));
+    }
+    let xa = r32(&mut k);
+    let (turn_end, wstep_turn, xstep_turn) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    k.line(format!(
+        "mul.lo.u32 {wstep_turn}, {wstep}, {CONVTRANSPOSE_UNROLL};"
+    ));
+    k.line(format!(
+        "mul.lo.u32 {xstep_turn}, {xstep}, {CONVTRANSPOSE_UNROLL};"
+    ));
     k.line(format!("mov.u32 {c}, 0;"));
+    k.label("LCT")?;
+    k.line(format!("add.u32 {turn_end}, {c}, {CONVTRANSPOSE_UNROLL};"));
+    k.line(format!("setp.gt.u32 {done}, {turn_end}, {channels};"));
+    k.line(format!("@{done} bra LC;"));
+    k.line(format!("mov.u32 {xa}, {xi};"));
+    for (u, xu) in xs.iter().enumerate() {
+        if u > 0 {
+            k.line(format!("add.u32 {xa}, {xa}, {xstep};"));
+            k.line(format!("add.u32 {}, {}, {wstep};", wis[u], wis[u - 1]));
+        }
+        let xp = element_address(&mut k, x, xa);
+        k.line(format!("ld.global.f32 {xu}, [{xp}];"));
+    }
+    for (u, (xu, wu)) in xs.iter().zip(&wis).enumerate() {
+        channel.emit(&mut k, *xu, *wu, &format!("U{u}"))?;
+    }
+    k.line(format!("add.u32 {xi}, {xi}, {xstep_turn};"));
+    k.line(format!("add.u32 {wi}, {wi}, {wstep_turn};"));
+    k.line(format!("mov.u32 {c}, {turn_end};"));
+    k.line("bra LCT;");
     k.label("LC")?;
     k.line(format!("setp.ge.u32 {done}, {c}, {channels};"));
     k.line(format!("@{done} bra LCEND;"));
     let xp = element_address(&mut k, x, xi);
     k.line(format!("ld.global.f32 {xv}, [{xp}];"));
-    let wtap = r32(&mut k);
-    for (j, a) in acc.iter().enumerate() {
-        k.line(format!("add.u32 {wtap}, {wi}, {j};"));
-        let wp = element_address(&mut k, w, wtap);
-        k.line(format!("mov.f32 {wv}, 0f00000000;"));
-        k.line(format!("@{} ld.global.f32 {wv}, [{wp}];", valid[j]));
-        k.line(format!("mul.rn.f32 {wv}, {xv}, {wv};"));
-        k.line(format!("add.rn.f32 {a}, {a}, {wv};"));
-    }
+    channel.emit(&mut k, xv, wi, "U")?;
     k.line(format!("add.u32 {xi}, {xi}, {xstep};"));
     k.line(format!("add.u32 {wi}, {wi}, {wstep};"));
     k.line(format!("add.u32 {c}, {c}, 1;"));
@@ -4771,28 +4960,62 @@ pub fn convtranspose_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxK
     k.label("LCEND")?;
     let (has_bias_p, bv) = (pred(&mut k), f32r(&mut k));
     k.line(format!("setp.ne.u32 {has_bias_p}, {has_bias}, 0;"));
-    k.line(format!("mov.f32 {bv}, 0f00000000;"));
-    let bp = element_address(&mut k, bias, m);
-    k.line(format!("@{has_bias_p} ld.global.f32 {bv}, [{bp}];"));
-    let (oh, ow, oi) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    // a window two wide whose taps come four at a time stores each row's two outputs, side by side, in one store where the output lies on 8 bytes
+    let (pair, two) = (pred(&mut k), pred(&mut k));
+    k.line(format!("setp.eq.u32 {two}, {kw}, 2;"));
+    k.line(format!("and.b64 {low64}, {out}, 7;"));
+    k.line(format!("setp.eq.u64 {pair}, {low64}, 0;"));
+    k.line(format!("and.pred {pair}, {pair}, {two};"));
+    k.line(format!("and.pred {pair}, {pair}, {quad};"));
+    let (oh, ow) = (r32(&mut k), r32(&mut k));
+    let at: Vec<Reg> = (0..CONVTRANSPOSE_TAPS).map(|_| r32(&mut k)).collect();
     let plane_base = r32(&mut k);
-    k.line(format!("mad.lo.u32 {plane_base}, {n}, {filters}, {m};"));
-    for (j, a) in acc.iter().enumerate() {
-        let skip = format!("NT{j}");
-        k.line(format!("@!{} bra {skip};", valid[j]));
-        k.line(format!("@{has_bias_p} add.rn.f32 {a}, {a}, {bv};"));
-        k.line(format!("mad.lo.u32 {oh}, {ih}, {kh}, {};", tap_h[j]));
-        k.line(format!("mad.lo.u32 {ow}, {iw}, {kw}, {};", tap_w[j]));
-        k.line(format!("mad.lo.u32 {oi}, {plane_base}, {ho}, {oh};"));
-        k.line(format!("mad.lo.u32 {oi}, {oi}, {wo}, {ow};"));
-        let result = if let Some(tail) = tail {
-            emit_thread_tail(&mut k, tail, *a, oi, m, &format!("t{j}_"))?
-        } else {
-            *a
-        };
-        let op = element_address(&mut k, out, oi);
-        k.line(format!("st.global.f32 [{op}], {result};"));
-        k.label(&skip)?;
+    for (f, (mf, has)) in present.iter().enumerate() {
+        let skip_filter = format!("NF{f}");
+        k.line(format!("@!{has} bra {skip_filter};"));
+        k.line(format!("mov.f32 {bv}, 0f00000000;"));
+        let bp = element_address(&mut k, bias, *mf);
+        k.line(format!("@{has_bias_p} ld.global.f32 {bv}, [{bp}];"));
+        k.line(format!("mad.lo.u32 {plane_base}, {n}, {filters}, {mf};"));
+        let mut results = Vec::new();
+        for j in 0..CONVTRANSPOSE_TAPS as usize {
+            let a = acc[f * CONVTRANSPOSE_TAPS as usize + j];
+            let oi = at[j];
+            let skip = format!("NT{f}_{j}");
+            k.line(format!("@!{} bra {skip};", valid[j]));
+            k.line(format!("@{has_bias_p} add.rn.f32 {a}, {a}, {bv};"));
+            k.line(format!("mad.lo.u32 {oh}, {ih}, {kh}, {};", tap_h[j]));
+            k.line(format!("mad.lo.u32 {ow}, {iw}, {kw}, {};", tap_w[j]));
+            k.line(format!("mad.lo.u32 {oi}, {plane_base}, {ho}, {oh};"));
+            k.line(format!("mad.lo.u32 {oi}, {oi}, {wo}, {ow};"));
+            let result = if let Some(tail) = tail {
+                emit_thread_tail(&mut k, tail, a, oi, *mf, &format!("t{f}_{j}_"))?
+            } else {
+                a
+            };
+            k.label(&skip)?;
+            results.push(result);
+        }
+        let paired = format!("NP{f}");
+        k.line(format!("@{pair} bra {paired};"));
+        for j in 0..CONVTRANSPOSE_TAPS as usize {
+            let op = element_address(&mut k, out, at[j]);
+            k.line(format!(
+                "@{} st.global.f32 [{op}], {};",
+                valid[j], results[j]
+            ));
+        }
+        k.line(format!("bra {skip_filter};"));
+        k.label(&paired)?;
+        for j in [0, 2] {
+            let op = element_address(&mut k, out, at[j]);
+            k.line(format!(
+                "st.global.v2.f32 [{op}], {{{}, {}}};",
+                results[j],
+                results[j + 1]
+            ));
+        }
+        k.label(&skip_filter)?;
     }
     k.line("ret;");
     k.finish()
@@ -6651,6 +6874,32 @@ mod tests {
     ///
     /// **Mutation.** Change a row's tile or parts, let the bound fall under a row's parts, or name a tile the target does not build: an
     /// assertion fails.
+    /// **The ConvTranspose's rule names only a count of filters a thread the load builds**, at every filter count, and a launch of that count
+    /// covers every input position of every filter set in whole blocks.
+    ///
+    /// **Mutation.** Let the rule name a count `CONVTRANSPOSE_PER_THREAD` does not list, or drop the rounding of the positions to whole blocks:
+    /// an assertion fails.
+    #[test]
+    fn the_convtranspose_rule_names_a_built_count() {
+        for filters in 1..=4096_u64 {
+            let per_thread = convtranspose_per_thread(filters);
+            assert!(
+                CONVTRANSPOSE_PER_THREAD.contains(&per_thread),
+                "{filters} filters: {per_thread} a thread is not built"
+            );
+            for (positions, taps) in [(57_600_u64, 4_u64), (1, 1), (300, 9), (7, 16)] {
+                let total = positions * filters * taps;
+                let threads = convtranspose_threads(total, filters, taps, per_thread);
+                let sets = filters.div_ceil(u64::from(per_thread));
+                assert_eq!(threads % u64::from(GRAPH_KERNEL_BLOCK), 0);
+                assert!(threads / sets >= positions * taps.div_ceil(4));
+                assert!(
+                    threads / sets < positions * taps.div_ceil(4) + u64::from(GRAPH_KERNEL_BLOCK)
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_pointwise_split_is_a_table_of_the_target_and_one_image() {
         assert_eq!(

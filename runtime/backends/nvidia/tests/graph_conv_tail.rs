@@ -20,10 +20,10 @@ use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
     CONV_MMA_BLOCK, ConvMmaOperands, ConvTail, TailInput, conv_mma, conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
-    ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK, PointwiseTile, chain_f32,
-    conv_dense_f32, conv_depthwise3_f32, conv_depthwise3_threads, conv_direct3_f32, conv_f32,
-    conv_pointwise_f32, conv_threads, convtranspose_f32, convtranspose_threads, launch_config,
-    sigmoid_f32,
+    CONVTRANSPOSE_PER_THREAD, ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK,
+    PointwiseTile, chain_f32, conv_dense_f32, conv_depthwise3_f32, conv_depthwise3_threads,
+    conv_direct3_f32, conv_f32, conv_pointwise_f32, conv_threads, convtranspose_f32,
+    convtranspose_threads, launch_config, sigmoid_f32,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -670,7 +670,6 @@ fn the_convtranspose_tail_answers_the_conv_then_the_chain() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let plain = load(&card, convtranspose_f32(target, None).unwrap(), &mut keep).unwrap();
     // (n, channels, h, w, filters, kh, kw)
     for (n, c, h, w, m, kh, kw) in [
         (1_u64, 6_u64, 9_u64, 11_u64, 8_u64, 2_u64, 2_u64),
@@ -694,19 +693,32 @@ fn the_convtranspose_tail_answers_the_conv_then_the_chain() {
             .iter()
             .map(|v| *v as u32)
             .collect();
-        check_tail_kernel(
-            &card,
-            &format!("convtranspose {n}x{c}x{h}x{w} -> {m} {kh}x{kw}"),
-            &plain,
-            &|tail| convtranspose_f32(target, Some(tail)).unwrap(),
-            (convtranspose_threads(outputs, kh * kw), GRAPH_KERNEL_BLOCK),
-            &[&xb, &wb, &bb],
-            &words,
-            outputs,
-            ho * wo,
-            m,
-        )
-        .unwrap();
+        for per_thread in CONVTRANSPOSE_PER_THREAD {
+            let plain = load(
+                &card,
+                convtranspose_f32(target, per_thread, None).unwrap(),
+                &mut keep,
+            )
+            .unwrap();
+            check_tail_kernel(
+                &card,
+                &format!(
+                    "convtranspose {n}x{c}x{h}x{w} -> {m} {kh}x{kw}, {per_thread} filters a thread"
+                ),
+                &plain,
+                &|tail| convtranspose_f32(target, per_thread, Some(tail)).unwrap(),
+                (
+                    convtranspose_threads(outputs, m, kh * kw, per_thread),
+                    GRAPH_KERNEL_BLOCK,
+                ),
+                &[&xb, &wb, &bb],
+                &words,
+                outputs,
+                ho * wo,
+                m,
+            )
+            .unwrap();
+        }
     }
 }
 

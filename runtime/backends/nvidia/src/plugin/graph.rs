@@ -1029,7 +1029,8 @@ enum Which {
     HardSigmoid,
     BatchNorm,
     GlobalAvgPool,
-    ConvTranspose,
+    /// The ConvTranspose of so many filters a thread ([`kernels::convtranspose_per_thread`]).
+    ConvTranspose(u32),
     Sub,
     Div,
     Sqrt,
@@ -1125,7 +1126,8 @@ struct Kernels {
     hardsigmoid: Function,
     batchnorm: Function,
     globalavgpool: Function,
-    convtranspose: Function,
+    /// The ConvTranspose kernels, one for each count of filters a thread ([`kernels::CONVTRANSPOSE_PER_THREAD`]).
+    convtranspose: Vec<(u32, Function)>,
     sub: Function,
     div: Function,
     sqrt: Function,
@@ -1225,7 +1227,13 @@ impl Kernels {
             hardsigmoid: load(kernels::hardsigmoid_f32(target))?,
             batchnorm: load(kernels::batchnorm_f32(target))?,
             globalavgpool: load(kernels::globalavgpool_f32(target))?,
-            convtranspose: load(kernels::convtranspose_f32(target, None))?,
+            convtranspose: kernels::CONVTRANSPOSE_PER_THREAD
+                .iter()
+                .map(|per_thread| {
+                    load(kernels::convtranspose_f32(target, *per_thread, None))
+                        .map(|function| (*per_thread, function))
+                })
+                .collect::<Result<_, _>>()?,
             sub: load(kernels::sub_f32(target))?,
             div: load(kernels::div_f32(target))?,
             sqrt: load(kernels::sqrt_f32(target))?,
@@ -1306,7 +1314,12 @@ impl Kernels {
             Which::HardSigmoid => &self.hardsigmoid,
             Which::BatchNorm => &self.batchnorm,
             Which::GlobalAvgPool => &self.globalavgpool,
-            Which::ConvTranspose => &self.convtranspose,
+            // every count the rule names is built
+            Which::ConvTranspose(per_thread) => self
+                .convtranspose
+                .iter()
+                .find(|(built, _)| *built == per_thread)
+                .map_or(&self.conv, |(_, function)| function),
             Which::Sub => &self.sub,
             Which::Div => &self.div,
             Which::Sqrt => &self.sqrt,
@@ -1777,9 +1790,9 @@ fn tail_kernel(
             tail.name = format!("graph_conv_depthwise3_f32_tail_{}", built.len());
             kernels::conv_depthwise3_f32(target, Some(&tail))
         }
-        Which::ConvTranspose => {
-            tail.name = format!("graph_convtranspose_f32_tail_{}", built.len());
-            kernels::convtranspose_f32(target, Some(&tail))
+        Which::ConvTranspose(per_thread) => {
+            tail.name = format!("graph_convtranspose_{per_thread}_f32_tail_{}", built.len());
+            kernels::convtranspose_f32(target, per_thread, Some(&tail))
         }
         Which::Conv => {
             tail.name = format!("graph_conv_f32_tail_{}", built.len());
@@ -2141,7 +2154,7 @@ fn launch_all(
                     Arg::View(&write),
                 ]);
             }
-            Which::ConvTranspose => {
+            Which::ConvTranspose(_) => {
                 args.extend([
                     Arg::View(&reads[0]),
                     Arg::View(&reads[1]),
@@ -3878,8 +3891,14 @@ fn prepare(
                                 "a ConvTranspose that is not four-dimensional",
                             ));
                         };
-                        launch.kernel = Which::ConvTranspose;
-                        launch.total = kernels::convtranspose_threads(total, kernel[0] * kernel[1]);
+                        let per_thread = kernels::convtranspose_per_thread(m);
+                        launch.kernel = Which::ConvTranspose(per_thread);
+                        launch.total = kernels::convtranspose_threads(
+                            total,
+                            m,
+                            kernel[0] * kernel[1],
+                            per_thread,
+                        );
                         launch.words = [
                             c,
                             h,

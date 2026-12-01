@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_mh, hardsigmoid) = load(g::hardsigmoid_f32(target).map_err(e)?)?;
     let (_mb, batchnorm) = load(g::batchnorm_f32(target).map_err(e)?)?;
     let (_mg, globalavgpool) = load(g::globalavgpool_f32(target).map_err(e)?)?;
-    let (_mt, convtranspose) = load(g::convtranspose_f32(target, None).map_err(e)?)?;
+    let (_mt, convtranspose) = load(g::convtranspose_f32(target, 1, None).map_err(e)?)?;
     let (_ms, sub) = load(g::sub_f32(target).map_err(e)?)?;
     let (_md, div) = load(g::div_f32(target).map_err(e)?)?;
     let (_mq, sqrt) = load(g::sqrt_f32(target).map_err(e)?)?;
@@ -1609,7 +1609,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             up(&bbytes)?,
             card.alloc(no as usize * 4)?,
         );
-        let cfg = g::launch_config(g::convtranspose_threads(no, kh * kw))?;
+        let cfg = g::launch_config(g::convtranspose_threads(no, w_dims[1], kh * kw, 1))?;
         convtranspose.launch(
             cfg.grid,
             cfg.block,
