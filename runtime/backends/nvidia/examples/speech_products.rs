@@ -63,7 +63,8 @@ const MATMULS: [(u32, u64, u64, u64, u64); 10] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-        CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_threads, matmul_mma, matmul_mma_blocks,
+        CONV_MMA_BLOCK, ConvMmaOperands, ConvMmaTile, conv_mma, conv_mma_threads, matmul_mma,
+        matmul_mma_blocks,
     };
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
         GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_row_f32, matmul_f32, matmul_tiled_block,
@@ -93,14 +94,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let row = load(conv_row_f32(target))?;
     let modes = [
-        ("f16", load(conv_mma(target, ConvMmaOperands::Half, None))?),
+        (
+            "f16",
+            load(conv_mma(
+                target,
+                ConvMmaOperands::Half,
+                ConvMmaTile::Wide,
+                None,
+            ))?,
+        ),
         (
             "bf16",
-            load(conv_mma(target, ConvMmaOperands::Brain, None))?,
+            load(conv_mma(
+                target,
+                ConvMmaOperands::Brain,
+                ConvMmaTile::Wide,
+                None,
+            ))?,
         ),
         (
             "f16x3",
-            load(conv_mma(target, ConvMmaOperands::HalfPair, None))?,
+            load(conv_mma(
+                target,
+                ConvMmaOperands::HalfPair,
+                ConvMmaTile::Wide,
+                None,
+            ))?,
         ),
     ];
     // operands of a fixed draw in [-1, 1): the time does not depend on the values, the error does
@@ -185,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         };
         let mma_launch = (
-            (conv_mma_threads(total, m) / u64::from(CONV_MMA_BLOCK)) as u32,
+            (conv_mma_threads(total, m, ConvMmaTile::Wide) / u64::from(CONV_MMA_BLOCK)) as u32,
             CONV_MMA_BLOCK,
         );
         let mut runs: Vec<(&str, &tenta_backend_nvidia::driver::Function, (u32, u32))> =

@@ -17,7 +17,8 @@ use std::sync::Arc;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-    CONV_MMA_BLOCK, ConvMmaOperands, ConvTail, TailInput, conv_mma, conv_mma_threads,
+    CONV_MMA_BLOCK, CONV_MMA_TILES, ConvMmaOperands, ConvMmaTile, ConvTail, TailInput, conv_mma,
+    conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
     CONVTRANSPOSE_PER_THREAD, ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK,
@@ -271,7 +272,11 @@ fn host_chain(steps: &[ChainStep], inputs: &[f32], sigmoid_of_conv: f32) -> f32 
 }
 
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> R<()> {
+fn check_shape(
+    card: &Arc<Card>,
+    shape: (u64, u64, u64, u64, u64, u64, u64),
+    tile: ConvMmaTile,
+) -> R<()> {
     let target = target_of(card.info().compute_capability);
     let (n, c, h, w, m, k, pad) = shape;
     let (ho, wo) = (h + 2 * pad - k + 1, w + 2 * pad - k + 1);
@@ -279,7 +284,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
     let mut keep = Vec::new();
     let plain = load(
         card,
-        conv_mma(target, ConvMmaOperands::HalfPair, None).map_err(|e| format!("{e:?}"))?,
+        conv_mma(target, ConvMmaOperands::HalfPair, tile, None).map_err(|e| format!("{e:?}"))?,
         &mut keep,
     )?;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (c * 131 + m));
@@ -296,7 +301,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
         };
         let fused = load(
             card,
-            conv_mma(target, ConvMmaOperands::HalfPair, Some(&tail))
+            conv_mma(target, ConvMmaOperands::HalfPair, tile, Some(&tail))
                 .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
@@ -321,7 +326,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
                 .iter()
                 .map(|v| upload(card, &[*v]))
                 .collect::<R<_>>()?;
-            let threads = conv_mma_threads(total, m);
+            let threads = conv_mma_threads(total, m, tile);
             let cfg = LaunchConfig {
                 grid: [(threads / u64::from(CONV_MMA_BLOCK)) as u32, 1, 1],
                 block: [CONV_MMA_BLOCK, 1, 1],
@@ -429,7 +434,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
         for (at, (a, b)) in fused_bits.iter().zip(&unfused_bits).enumerate() {
             assert!(
                 same(*a, *b),
-                "{name} {shape:?}: element {at}: fused {a:08x}, plain Conv then chain {b:08x}"
+                "{name} {shape:?} on {tile:?}: element {at}: fused {a:08x}, plain Conv then chain {b:08x}"
             );
         }
         // each image of the batch is the same bits alone
@@ -443,14 +448,15 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
             assert_eq!(
                 alone,
                 fused_bits[ni * per_image..(ni + 1) * per_image],
-                "{name} {shape:?}: image {ni} alone against the batch"
+                "{name} {shape:?} on {tile:?}: image {ni} alone against the batch"
             );
         }
     }
     Ok(())
 }
 
-/// **The Conv with a chain in its epilogue answers the Conv then the chain bit for bit**, and an image has the same bits alone and in a batch.
+/// **The Conv with a chain in its epilogue answers the Conv then the chain bit for bit, on every tile**, and an image has the same bits alone
+/// and in a batch.
 ///
 /// **Mutation.** Swap a step's operands, read a per-filter input at the wrong index, drop the guard on a partial tile's loads, or change a step's
 /// operation: a comparison fails.
@@ -458,8 +464,10 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
 #[ignore = "opens card 0"]
 fn the_fused_tail_answers_the_conv_then_the_chain() {
     let card = Driver::load().unwrap().open(0).unwrap();
-    for shape in SHAPES {
-        check_shape(&card, shape).unwrap();
+    for tile in CONV_MMA_TILES {
+        for shape in SHAPES {
+            check_shape(&card, shape, tile).unwrap();
+        }
     }
 }
 

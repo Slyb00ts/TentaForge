@@ -632,7 +632,7 @@ fn detector_images_with_conv_tails_on_several_seats_equal_the_images_alone() {
         .launches;
     let fused = launches
         .iter()
-        .filter(|launch| matches!(launch.kernel, Which::ConvMma(_)) && launch.reads.len() > 3)
+        .filter(|launch| matches!(launch.kernel, Which::ConvMma(..)) && launch.reads.len() > 3)
         .count();
     assert!(fused >= 10, "{fused} Convs run their tail in the epilogue");
 }
@@ -745,7 +745,7 @@ fn the_detectors_launches_are_the_loads_plan() {
                     | Which::ConvTile3(_)
                     | Which::ConvPointwise(_)
                     | Which::ConvDepthwise3
-                    | Which::ConvMma(_)
+                    | Which::ConvMma(..)
             );
             tails += usize::from(conv && reads.len() > 3);
         }
@@ -1018,7 +1018,7 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
             };
             let splits = count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..)));
             let (convs, matmuls) = (
-                count(|kernel| matches!(kernel, Which::ConvMma(_) | Which::ConvMmaSplit(..))),
+                count(|kernel| matches!(kernel, Which::ConvMma(..) | Which::ConvMmaSplit(..))),
                 count(|kernel| matches!(kernel, Which::MatMulMma)),
             );
             let estimator = path.ends_with("vector_estimator.onnx");
@@ -1339,7 +1339,7 @@ fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
         if half {
             let on_the_matrix_unit = without
                 .iter()
-                .filter(|kernel| matches!(kernel, Which::ConvMma(_)))
+                .filter(|kernel| matches!(kernel, Which::ConvMma(..)))
                 .count();
             assert!(on_the_matrix_unit >= 3, "{without:?}");
         } else {

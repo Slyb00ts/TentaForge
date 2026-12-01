@@ -3,7 +3,7 @@
 // Description: The graph Conv as an implicit GEMM on the matrix unit: every input value an output pixel reads and every
 //              weight of a filter is carried as two `f16` terms (the rounded value and the rounded remainder) as it is
 //              staged; `mma.m16n8k16` multiplies the terms and sums in `f32`, the bias added last in `f32`.
-// Example: graph_conv_mma::conv_mma(Target::Sm86, None)?
+// Example: graph_conv_mma::conv_mma(Target::Sm86, ConvMmaOperands::HalfPair, ConvMmaTile::Wide, None)?
 // =============================================================================
 
 //! **Definition.** Every operand `v` (an input value, a weight) is carried as two binary16 terms: `hi = rn16(v)` and
@@ -21,10 +21,11 @@
 //! split of `k`, no atomic, no tile-dependent order), so its bits do not depend on the batch, the grid or the seats: only the
 //! unit's own summation inside one instruction is architecture-defined (hence the per-architecture goldens).
 //!
-//! **Layout.** A block of 128 threads computes 64 pixels by 64 filters in stages of 32 `k`: each thread loads 16 input and
-//! 16 weight values, rounds them into the two terms in shared memory (four tiles, rows of 20 words against bank conflicts),
-//! then four warps of 32 pixels by 32 filters run 24 `mma` per 16 `k`. The loads of the next stage are in flight while the
-//! products of this one run. Dilated, strided and padded Convs take the same kernel: a tap's position is computed from the
+//! **Layout.** A block of 128 threads computes a tile of pixels by filters ([`ConvMmaTile`]: 64 by 64, or 128 by 32, 24 or 16)
+//! in stages of 32 `k`: each thread loads two `k` of an eighth of the tile's pixels and of its filters, rounds them into the
+//! terms in shared memory (rows of 20 words against bank conflicts), then four warps of 32 pixels by 8 to 32 filters run three
+//! `mma` a fragment per 16 `k`. The loads of the next stage are in flight while the products of this one run. The tile decides
+//! which outputs a block computes, never an output's sum, so every tile answers the same bits. Dilated, strided and padded Convs take the same kernel: a tap's position is computed from the
 //! output pixel and the tap.
 
 use super::graph_program::{CONV_WORDS, ChainStep, emit_chain_steps};
@@ -33,23 +34,168 @@ use crate::kernel::{ArgKind, Target};
 
 /// Threads of one block.
 pub const CONV_MMA_BLOCK: u32 = 128;
-/// Pixels one block computes.
+/// Pixels of the wide tile ([`ConvMmaTile::Wide`]), the tile the split's and the matrix unit's rules count in.
 pub const CONV_MMA_PIXELS: u64 = 64;
-/// Filters one block computes.
+/// Filters of the wide tile ([`ConvMmaTile::Wide`]).
 pub const CONV_MMA_FILTERS: u64 = 64;
 const STAGE_K: u32 = 32;
 const ROW_WORDS: u32 = 20;
 const ROW_BYTES: u32 = ROW_WORDS * 4;
-const TILE_BYTES: u32 = 64 * ROW_BYTES;
 
-/// The threads a launch needs for a Conv with `total` outputs and `filters` output channels: a block of
-/// [`CONV_MMA_BLOCK`] for each tile of [`CONV_MMA_PIXELS`] pixels by [`CONV_MMA_FILTERS`] filters.
+/// **The pixels by filters one block of the matrix unit's Conv computes.** Four warps of 32 pixels each: the wide tile sets them two
+/// by two over 32 filters a warp, a narrow tile stacks them along 128 pixels, each warp over all of the tile's filters. Every output is
+/// a function of its own pixel and filter alone (the module's definition), so a tile moves no bit; a narrow tile only leaves out the
+/// filters a Conv of few filters does not have, which the wide tile computes as padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConvMmaTile {
+    /// 64 pixels by 64 filters: the split's and the MatMul's tile, and a whole Conv's where the target's rule names no other.
+    Wide,
+    /// 128 pixels by 32 filters.
+    Narrow32,
+    /// 128 pixels by 24 filters.
+    Narrow24,
+    /// 128 pixels by 16 filters.
+    Narrow16,
+}
+
+/// Every tile, in the order a load builds them.
+pub const CONV_MMA_TILES: [ConvMmaTile; 4] = [
+    ConvMmaTile::Wide,
+    ConvMmaTile::Narrow16,
+    ConvMmaTile::Narrow24,
+    ConvMmaTile::Narrow32,
+];
+
+impl ConvMmaTile {
+    /// Pixels a block computes.
+    #[must_use]
+    pub const fn pixels(self) -> u64 {
+        match self {
+            Self::Wide => CONV_MMA_PIXELS,
+            Self::Narrow32 | Self::Narrow24 | Self::Narrow16 => 128,
+        }
+    }
+
+    /// Filters a block computes.
+    #[must_use]
+    pub const fn filters(self) -> u64 {
+        match self {
+            Self::Wide => CONV_MMA_FILTERS,
+            Self::Narrow32 => 32,
+            Self::Narrow24 => 24,
+            Self::Narrow16 => 16,
+        }
+    }
+
+    /// The warps set along the pixels (the rest along the filters).
+    const fn warps_on_pixels(self) -> u32 {
+        match self {
+            Self::Wide => 2,
+            Self::Narrow32 | Self::Narrow24 | Self::Narrow16 => 4,
+        }
+    }
+
+    /// The `n8` fragments of filters one warp computes.
+    #[allow(clippy::cast_possible_truncation)]
+    const fn warp_fragments(self) -> u32 {
+        (self.filters() / 8) as u32 / (4 / self.warps_on_pixels())
+    }
+
+    /// The tile's name in a kernel's: none for the wide tile.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Wide => "",
+            Self::Narrow32 => "_128x32",
+            Self::Narrow24 => "_128x24",
+            Self::Narrow16 => "_128x16",
+        }
+    }
+}
+
+/// The Conv kernel's name of `operands` on `tile`, without a tail: [`ConvMmaOperands::kernel_name`] then the tile's
+/// [`ConvMmaTile::label`].
 #[must_use]
-pub fn conv_mma_threads(total: u64, filters: u64) -> u64 {
+pub fn conv_mma_name(operands: ConvMmaOperands, tile: ConvMmaTile) -> String {
+    format!("{}{}", operands.kernel_name(), tile.label())
+}
+
+/// The threads a launch needs for a Conv with `total` outputs and `filters` output channels on `tile`: a block of
+/// [`CONV_MMA_BLOCK`] for each tile of pixels by filters.
+#[must_use]
+pub fn conv_mma_threads(total: u64, filters: u64, tile: ConvMmaTile) -> u64 {
     let pixels = total / filters.max(1);
-    pixels.div_ceil(CONV_MMA_PIXELS)
-        * filters.div_ceil(CONV_MMA_FILTERS)
-        * u64::from(CONV_MMA_BLOCK)
+    pixels.div_ceil(tile.pixels()) * filters.div_ceil(tile.filters()) * u64::from(CONV_MMA_BLOCK)
+}
+
+/// A row of [`conv_mma_tile`]: a Conv of at most `max_filters` filters over at least `min_pixels` positions of one image runs `tile`.
+struct TileRow {
+    max_filters: u64,
+    min_pixels: u64,
+    tile: ConvMmaTile,
+}
+
+/// The RTX 3090's rows, measured by `examples/conv_mma_tile_rows` on card 4, one and four images a launch, on PP-OCR v5 detection's Convs of
+/// 12 to 48 filters and on Convs of 16 and 32 filters of the YOLO family's shapes (`evidence/TF-P02-104/sm86-conv-mma-narrow-tiles-20261201.md`):
+/// a tile as wide as the filters wins over many positions, and over few the 128 x 16 tile, whose more blocks fill the card; 48 filters keep
+/// the wide tile.
+const SM86_TILE_ROWS: [TileRow; 4] = [
+    TileRow {
+        max_filters: 16,
+        min_pixels: 0,
+        tile: ConvMmaTile::Narrow16,
+    },
+    TileRow {
+        max_filters: 24,
+        min_pixels: 14_400,
+        tile: ConvMmaTile::Narrow24,
+    },
+    TileRow {
+        max_filters: 32,
+        min_pixels: 25_600,
+        tile: ConvMmaTile::Narrow32,
+    },
+    TileRow {
+        max_filters: 32,
+        min_pixels: 0,
+        tile: ConvMmaTile::Narrow16,
+    },
+];
+
+/// The rows of `target`, first match wins.
+const fn tile_rows(target: Target) -> &'static [TileRow] {
+    match target {
+        Target::Sm86 => &SM86_TILE_ROWS,
+        Target::Sm121a | Target::Sm89 => &[],
+    }
+}
+
+/// **The tile a whole matrix-unit Conv of `filters` filters over `pixels` positions of one image runs on `target`**: the first row of the
+/// target's constant table that holds both, else [`ConvMmaTile::Wide`]. A function of the target and the shape of one image alone, never of
+/// the batch; since a tile moves no bit, the table is speed only. A split Conv and a MatMul run the wide tile.
+///
+/// | target | rows |
+/// | --- | --- |
+/// | `Sm86` | up to 16 filters: 128 x 16; up to 24 from 14,400 positions: 128 x 24; up to 32 from 25,600 positions: 128 x 32; up to 32 below: 128 x 16 (`SM86_TILE_ROWS`) |
+/// | `Sm121a`, `Sm89` | none until the card measures its rows |
+#[must_use]
+pub fn conv_mma_tile(target: Target, filters: u64, pixels: u64) -> ConvMmaTile {
+    tile_rows(target)
+        .iter()
+        .find(|row| filters <= row.max_filters && pixels >= row.min_pixels)
+        .map_or(ConvMmaTile::Wide, |row| row.tile)
+}
+
+/// The tiles a load builds on `target`: the wide tile, then every tile its rows name, once each.
+#[must_use]
+pub fn conv_mma_tiles(target: Target) -> Vec<ConvMmaTile> {
+    let mut tiles = vec![ConvMmaTile::Wide];
+    for row in tile_rows(target) {
+        if !tiles.contains(&row.tile) {
+            tiles.push(row.tile);
+        }
+    }
+    tiles
 }
 
 /// The shortest sum (`channels * kernel_h * kernel_w`) of a one-group Conv that runs on the matrix unit: one 16-step.
@@ -199,8 +345,8 @@ pub struct ConvTail {
     pub steps: Vec<ChainStep>,
 }
 
-/// Builds the matrix unit's Conv of `operands` ([`ConvMmaOperands::kernel_name`]; NCHW, weights `[M][C][kh][kw]`, one group): pointers `x w bias
-/// out`, words [`CONV_WORDS`]; launch [`conv_mma_threads`] threads in blocks of [`CONV_MMA_BLOCK`]. With a `tail` the kernel also runs that chain on
+/// Builds the matrix unit's Conv of `operands` on `tile` ([`conv_mma_name`]; NCHW, weights `[M][C][kh][kw]`, one group): pointers `x w bias
+/// out`, words [`CONV_WORDS`]; launch [`conv_mma_threads`] of the same tile in blocks of [`CONV_MMA_BLOCK`]. With a `tail` the kernel also runs that chain on
 /// each output element and writes the chain's result (see [`ConvTail`]); the Conv's sums and the chain's operations are exactly those of the two
 /// kernels it replaces.
 ///
@@ -210,15 +356,11 @@ pub struct ConvTail {
 pub fn conv_mma(
     target: Target,
     operands: ConvMmaOperands,
+    tile: ConvMmaTile,
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
-    mma_kernel(
-        target,
-        operands,
-        tail,
-        Road::Conv,
-        tail.map_or(operands.kernel_name(), |tail| tail.name.as_str()),
-    )
+    let name = tail.map_or_else(|| conv_mma_name(operands, tile), |tail| tail.name.clone());
+    mma_kernel(target, operands, tile, tail, Road::Conv, &name)
 }
 
 /// The words of [`conv_mma_split`]: [`CONV_WORDS`], then `split_k`, the length of one split's share of the sum (a multiple of
@@ -249,6 +391,7 @@ pub fn conv_mma_split(target: Target, operands: ConvMmaOperands) -> Result<PtxKe
     mma_kernel(
         target,
         operands,
+        ConvMmaTile::Wide,
         None,
         Road::Split,
         operands.split_kernel_name(),
@@ -268,7 +411,7 @@ pub fn conv_mma_split_k(k: u64, splits: u64) -> (u64, u64) {
 /// The blocks of [`conv_mma_split`] for `total` outputs of `filters` filters cut into `splits`: [`conv_mma_threads`]' tiles once a split.
 #[must_use]
 pub fn conv_mma_split_blocks(total: u64, filters: u64, splits: u64) -> u64 {
-    splits * conv_mma_threads(total, filters) / u64::from(CONV_MMA_BLOCK)
+    splits * conv_mma_threads(total, filters, ConvMmaTile::Wide) / u64::from(CONV_MMA_BLOCK)
 }
 
 /// A row of [`conv_mma_split_rule`]: a sum of at least `min_k` terms over at most `max_tiles` tiles of one image splits `splits` ways.
@@ -403,6 +546,7 @@ pub fn matmul_mma(target: Target, operands: ConvMmaOperands) -> Result<PtxKernel
     mma_kernel(
         target,
         operands,
+        ConvMmaTile::Wide,
         None,
         Road::MatMul,
         operands.matmul_kernel_name(),
@@ -416,18 +560,26 @@ pub fn matmul_mma_blocks(m: u64, n: u64, batches: u64) -> u64 {
 }
 
 /// The kernel behind [`conv_mma`] and [`matmul_mma`]: a MatMul is a 1x1 Conv of one batch a block, its batch's operand offsets added
-/// to the input's and the weights' addresses and its output offset to the store's.
-#[allow(clippy::too_many_lines)]
+/// to the input's and the weights' addresses and its output offset to the store's. A split and a MatMul run the wide tile.
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 fn mma_kernel(
     target: Target,
     operands: ConvMmaOperands,
+    tile: ConvMmaTile,
     tail: Option<&ConvTail>,
     road: Road,
     name: &str,
 ) -> Result<PtxKernel, EmitError> {
     let (matmul, split) = (road == Road::MatMul, road == Road::Split);
     debug_assert!(!split || tail.is_none(), "a split's tail is the combine's");
+    debug_assert!(road == Road::Conv || tile == ConvMmaTile::Wide);
     let pair = operands == ConvMmaOperands::HalfPair;
+    // the tile: its pixels and filters, the staging slots of a thread (a row each eighth), the shared tiles' offsets and a warp's share
+    let (tile_pixels, tile_filters) = (tile.pixels(), tile.filters());
+    let (pixel_slots, filter_slots) = ((tile_pixels / 8) as usize, (tile_filters / 8) as usize);
+    let (x_tile, w_tile) = (0, tile_pixels as u32 * ROW_BYTES);
+    let lo_offset = (tile_pixels + tile_filters) as u32 * ROW_BYTES;
+    let fragments = tile.warp_fragments() as usize;
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([CONV_MMA_BLOCK, 1, 1])?;
     let pointers: &[&str] = if matmul {
@@ -452,7 +604,7 @@ fn mma_kernel(
     } {
         k.param(word, ArgKind::U32)?;
     }
-    k.shared(4 * TILE_BYTES, 0);
+    k.shared(2 * lo_offset, 0);
     let (x, w, out) = (k.ld_param("x")?, k.ld_param("w")?, k.ld_param("out")?);
     // a MatMul has no bias: its pointer is the output's and `has_bias` is zero
     let bias = if matmul { out } else { k.ld_param("bias")? };
@@ -532,8 +684,8 @@ fn mma_kernel(
     } else {
         k.line(format!("div.u32 {npix}, {total}, {filters};"));
     }
-    k.line(format!("add.u32 {nbx}, {npix}, {};", CONV_MMA_PIXELS - 1));
-    k.line(format!("div.u32 {nbx}, {nbx}, {CONV_MMA_PIXELS};"));
+    k.line(format!("add.u32 {nbx}, {npix}, {};", tile_pixels - 1));
+    k.line(format!("div.u32 {nbx}, {nbx}, {tile_pixels};"));
     if matmul {
         let (nby, tiles, bi, t) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
         let (batch0, a1, a0, b1, b0) = (
@@ -601,17 +753,17 @@ fn mma_kernel(
         k.line(format!("min.u32 {kend}, {kend}, {ktot};"));
     }
     k.line(format!("mul.lo.u32 {image}, {channels}, {plane};"));
-    // staging roles: pixel/filter `pl + 8 i` of the tile, the k pair `kp` of the stage
+    // staging roles: pixel/filter `lo + 8 i` of the tile, the k pair `kp` of the stage
     let (lo, kp) = (r32(&mut k), r32(&mut k));
     k.line(format!("and.b32 {lo}, {tid}, 7;"));
     k.line(format!("shr.u32 {kp}, {tid}, 3;"));
     let tile_pixel0 = r32(&mut k);
     k.line(format!(
-        "mad.lo.u32 {tile_pixel0}, {bx}, {CONV_MMA_PIXELS}, {lo};"
+        "mad.lo.u32 {tile_pixel0}, {bx}, {tile_pixels}, {lo};"
     ));
     let tile_filter0 = r32(&mut k);
     k.line(format!(
-        "mad.lo.u32 {tile_filter0}, {by}, {CONV_MMA_FILTERS}, {lo};"
+        "mad.lo.u32 {tile_filter0}, {by}, {tile_filters}, {lo};"
     ));
     let mut pixel_valid = Vec::new();
     let mut row0 = Vec::new();
@@ -626,15 +778,8 @@ fn mma_kernel(
         r32(&mut k),
         r32(&mut k),
     );
-    for i in 0..8_u32 {
-        let (valid, r0, c0, nb, fvalid, fb) = (
-            pred(&mut k),
-            r32(&mut k),
-            r32(&mut k),
-            r32(&mut k),
-            pred(&mut k),
-            r32(&mut k),
-        );
+    for i in 0..pixel_slots as u32 {
+        let (valid, r0, c0, nb) = (pred(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
         k.line(format!("add.u32 {t0}, {tile_pixel0}, {};", 8 * i));
         k.line(format!("setp.lt.u32 {valid}, {t0}, {npix};"));
         k.line(format!("rem.u32 {ow}, {t0}, {wo};"));
@@ -649,16 +794,19 @@ fn mma_kernel(
         if matmul {
             k.line(format!("add.u32 {nb}, {nb}, {b_off};"));
         }
+        pixel_valid.push(valid);
+        row0.push(r0);
+        col0.push(c0);
+        image_base.push(nb);
+    }
+    for i in 0..filter_slots as u32 {
+        let (fvalid, fb) = (pred(&mut k), r32(&mut k));
         k.line(format!("add.u32 {t0}, {tile_filter0}, {};", 8 * i));
         k.line(format!("setp.lt.u32 {fvalid}, {t0}, {filters};"));
         k.line(format!("mul.lo.u32 {fb}, {t0}, {ktot};"));
         if matmul {
             k.line(format!("add.u32 {fb}, {fb}, {a_off};"));
         }
-        pixel_valid.push(valid);
-        row0.push(r0);
-        col0.push(c0);
-        image_base.push(nb);
         filter_valid.push(fvalid);
         filter_base.push(fb);
     }
@@ -683,8 +831,13 @@ fn mma_kernel(
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {g}, {lane}, 2;"));
     k.line(format!("and.b32 {t}, {lane}, 3;"));
-    k.line(format!("and.b32 {wm}, {warp}, 1;"));
-    k.line(format!("shr.u32 {wn}, {warp}, 1;"));
+    if tile.warps_on_pixels() == 4 {
+        k.line(format!("mov.u32 {wm}, {warp};"));
+        k.line(format!("mov.u32 {wn}, 0;"));
+    } else {
+        k.line(format!("and.b32 {wm}, {warp}, 1;"));
+        k.line(format!("shr.u32 {wn}, {warp}, 1;"));
+    }
     let (frag_a, frag_b, tmp) = (rd(&mut k), rd(&mut k), r32(&mut k));
     k.line(format!("mul.lo.u32 {tmp}, {wm}, 32;"));
     k.line(format!("add.u32 {tmp}, {tmp}, {g};"));
@@ -692,16 +845,19 @@ fn mma_kernel(
     k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
     k.line(format!("cvt.u64.u32 {frag_a}, {tmp};"));
     k.line(format!("add.u64 {frag_a}, {frag_a}, {sm};"));
-    k.line(format!("mul.lo.u32 {tmp}, {wn}, 32;"));
+    k.line(format!("mul.lo.u32 {tmp}, {wn}, {};", 8 * fragments));
     k.line(format!("add.u32 {tmp}, {tmp}, {g};"));
     k.line(format!("mad.lo.u32 {tmp}, {tmp}, {ROW_WORDS}, {t};"));
     k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
     k.line(format!("cvt.u64.u32 {frag_b}, {tmp};"));
     k.line(format!("add.u64 {frag_b}, {frag_b}, {sm};"));
-    k.line(format!("add.u64 {frag_b}, {frag_b}, {TILE_BYTES};"));
-    // accumulators
-    let acc: [[[Reg; 4]; 4]; 2] =
-        std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| f32r(&mut k))));
+    k.line(format!("add.u64 {frag_b}, {frag_b}, {w_tile};"));
+    // accumulators: two `m16` fragments of pixels by the warp's `n8` fragments of filters
+    let acc: [Vec<[Reg; 4]>; 2] = std::array::from_fn(|_| {
+        (0..fragments)
+            .map(|_| std::array::from_fn(|_| f32r(&mut k)))
+            .collect()
+    });
     for mt in &acc {
         for nt in mt {
             for c in nt {
@@ -734,8 +890,12 @@ fn mma_kernel(
         pred(&mut k),
     );
     let addr = rd(&mut k);
-    let loaded_x: [[Reg; 2]; 8] = std::array::from_fn(|_| [f32r(&mut k), f32r(&mut k)]);
-    let loaded_w: [[Reg; 2]; 8] = std::array::from_fn(|_| [f32r(&mut k), f32r(&mut k)]);
+    let loaded_x: Vec<[Reg; 2]> = (0..pixel_slots)
+        .map(|_| [f32r(&mut k), f32r(&mut k)])
+        .collect();
+    let loaded_w: Vec<[Reg; 2]> = (0..filter_slots)
+        .map(|_| [f32r(&mut k), f32r(&mut k)])
+        .collect();
     let emit_loads = |k: &mut KernelBuilder, base: Reg| {
         k.line(format!("mad.lo.u32 {}, {kp}, 2, {base};", kk[0]));
         k.line(format!("add.u32 {}, {}, 1;", kk[1], kk[0]));
@@ -763,7 +923,7 @@ fn mma_kernel(
             k.line(format!("mul.lo.u32 {}, {}, {dw};", dx[e], js[e]));
             k.line(format!("mul.lo.u32 {}, {}, {plane};", coff[e], cs[e]));
         }
-        for i in 0..8_usize {
+        for i in 0..pixel_slots {
             for e in 0..2 {
                 let v = loaded_x[i][e];
                 k.line(format!("mov.f32 {v}, 0f00000000;"));
@@ -781,7 +941,7 @@ fn mma_kernel(
                 k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
             }
         }
-        for i in 0..8_usize {
+        for i in 0..filter_slots {
             for e in 0..2 {
                 let v = loaded_w[i][e];
                 k.line(format!("mov.f32 {v}, 0f00000000;"));
@@ -810,7 +970,7 @@ fn mma_kernel(
         f: [f32r(&mut k), f32r(&mut k)],
         packed: r32(&mut k),
     });
-    for (values, tile, lo_tile) in [(&loaded_x, 0, 2), (&loaded_w, 1, 3)] {
+    for (values, hi_at) in [(&loaded_x, x_tile), (&loaded_w, w_tile)] {
         for (i, two) in values.iter().enumerate() {
             if operands == ConvMmaOperands::Brain {
                 k.line(format!(
@@ -829,13 +989,13 @@ fn mma_kernel(
             }
             k.line(format!(
                 "st.shared.b32 [{stage_a}+{}], {packed};",
-                tile * TILE_BYTES + i as u32 * 8 * ROW_BYTES
+                hi_at + i as u32 * 8 * ROW_BYTES
             ));
             if let Some(lo_regs) = &lo_regs {
                 emit_residual(&mut k, two, packed, lo_regs);
                 k.line(format!(
                     "st.shared.b32 [{stage_a}+{}], {};",
-                    lo_tile * TILE_BYTES + i as u32 * 8 * ROW_BYTES,
+                    lo_offset + hi_at + i as u32 * 8 * ROW_BYTES,
                     lo_regs.packed
                 ));
             }
@@ -849,22 +1009,12 @@ fn mma_kernel(
         [r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k)],
         [r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k)],
     ];
-    let b = [
-        [r32(&mut k), r32(&mut k)],
-        [r32(&mut k), r32(&mut k)],
-        [r32(&mut k), r32(&mut k)],
-        [r32(&mut k), r32(&mut k)],
-    ];
+    let b: Vec<[Reg; 2]> = (0..fragments).map(|_| [r32(&mut k), r32(&mut k)]).collect();
     let a_lo = [
         [r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k)],
         [r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k)],
     ];
-    let b_lo = [
-        [r32(&mut k), r32(&mut k)],
-        [r32(&mut k), r32(&mut k)],
-        [r32(&mut k), r32(&mut k)],
-        [r32(&mut k), r32(&mut k)],
-    ];
+    let b_lo: Vec<[Reg; 2]> = (0..fragments).map(|_| [r32(&mut k), r32(&mut k)]).collect();
 
     for ks in 0..(STAGE_K / 16) {
         for (mt, frag) in a.iter().enumerate() {
@@ -897,7 +1047,7 @@ fn mma_kernel(
         }
         if !pair {
             for mt in 0..2 {
-                for nt in 0..4 {
+                for nt in 0..fragments {
                     if operands == ConvMmaOperands::Brain {
                         k.mma_bf16_m16n8k16(acc[mt][nt], a[mt], b[nt])?;
                     } else {
@@ -908,7 +1058,7 @@ fn mma_kernel(
             continue;
         }
         for (mt, frag) in a_lo.iter().enumerate() {
-            let base = 2 * TILE_BYTES + mt as u32 * 16 * ROW_BYTES + ks * 32;
+            let base = lo_offset + mt as u32 * 16 * ROW_BYTES + ks * 32;
             k.line(format!("ld.shared.b32 {}, [{frag_a}+{base}];", frag[0]));
             k.line(format!(
                 "ld.shared.b32 {}, [{frag_a}+{}];",
@@ -927,7 +1077,7 @@ fn mma_kernel(
             ));
         }
         for (nt, frag) in b_lo.iter().enumerate() {
-            let base = 2 * TILE_BYTES + nt as u32 * 8 * ROW_BYTES + ks * 32;
+            let base = lo_offset + nt as u32 * 8 * ROW_BYTES + ks * 32;
             k.line(format!("ld.shared.b32 {}, [{frag_b}+{base}];", frag[0]));
             k.line(format!(
                 "ld.shared.b32 {}, [{frag_b}+{}];",
@@ -936,7 +1086,7 @@ fn mma_kernel(
             ));
         }
         for mt in 0..2 {
-            for nt in 0..4 {
+            for nt in 0..fragments {
                 k.mma_f16_m16n8k16_to(acc[mt][nt], a_lo[mt], b[nt], acc[mt][nt])?;
                 k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b_lo[nt], acc[mt][nt])?;
                 k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b[nt], acc[mt][nt])?;
@@ -967,7 +1117,7 @@ fn mma_kernel(
         for h in 0..2_u32 {
             k.line(format!("mad.lo.u32 {pr}, {wm}, 32, {};", mt * 16 + h * 8));
             k.line(format!("add.u32 {pr}, {pr}, {g};"));
-            k.line(format!("mad.lo.u32 {pr}, {bx}, {CONV_MMA_PIXELS}, {pr};"));
+            k.line(format!("mad.lo.u32 {pr}, {bx}, {tile_pixels}, {pr};"));
             k.line(format!(
                 "setp.lt.u32 {}, {pr}, {npix};",
                 row_ok[mt as usize][h as usize]
@@ -983,13 +1133,17 @@ fn mma_kernel(
             }
         }
     }
-    for nt in 0..4_u32 {
+    for nt in 0..fragments as u32 {
         for e in 0..2_u32 {
             // filter of (nt, e) for this lane
-            k.line(format!("mad.lo.u32 {f_base}, {wn}, 32, {};", nt * 8 + e));
+            k.line(format!(
+                "mad.lo.u32 {f_base}, {wn}, {}, {};",
+                8 * fragments,
+                nt * 8 + e
+            ));
             k.line(format!("mad.lo.u32 {f_base}, {t}, 2, {f_base};"));
             k.line(format!(
-                "mad.lo.u32 {f_base}, {by}, {CONV_MMA_FILTERS}, {f_base};"
+                "mad.lo.u32 {f_base}, {by}, {tile_filters}, {f_base};"
             ));
             k.line(format!("setp.lt.u32 {fok}, {f_base}, {filters};"));
             k.line(format!("and.pred {bload}, {fok}, {has_bias_p};"));
@@ -1058,7 +1212,13 @@ mod tests {
     /// modifier below fails.
     #[test]
     fn the_kernel_is_forty_eight_mma_a_stage_of_two_half_terms() {
-        let kernel = conv_mma(Target::Sm86, ConvMmaOperands::HalfPair, None).expect("kernel");
+        let kernel = conv_mma(
+            Target::Sm86,
+            ConvMmaOperands::HalfPair,
+            ConvMmaTile::Wide,
+            None,
+        )
+        .expect("kernel");
         let text = kernel.image.text();
         assert_eq!(
             text.matches("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
@@ -1094,7 +1254,8 @@ mod tests {
                 false,
             ),
         ] {
-            let kernel = conv_mma(Target::Sm121a, operands, None).expect("kernel");
+            let kernel =
+                conv_mma(Target::Sm121a, operands, ConvMmaTile::Wide, None).expect("kernel");
             let text = kernel.image.text();
             assert_eq!(
                 text.matches("mma.sync.aligned.").count(),
@@ -1173,7 +1334,8 @@ mod tests {
                 text.contains(&format!("mov.u32 {has_bias}, 0;")),
                 "{operands:?}"
             );
-            let whole = conv_mma(Target::Sm121a, operands, None).expect("kernel");
+            let whole =
+                conv_mma(Target::Sm121a, operands, ConvMmaTile::Wide, None).expect("kernel");
             assert!(!whole.image.text().contains("split_k"), "{operands:?}");
             assert_eq!(
                 text.matches("st.global.f32").count(),
@@ -1190,12 +1352,125 @@ mod tests {
         assert_eq!(conv_mma_split_k(100, 0), (128, 1));
     }
 
+    /// **A tile runs three `mma` a fragment a 16-step over its own fragments, two steps a stage, and stages its own rows**: 48 a
+    /// stage for a warp of four `n8` fragments (the wide tile, 128 x 32), 36 for three (128 x 24), 24 for two (128 x 16); the shared
+    /// memory holds the two terms of the tile's pixels and filters; the name carries the tile.
+    ///
+    /// **Mutation caught.** A tile given another warp's fragment count, the shared tiles sized for the wide tile, or two tiles that
+    /// share a name.
+    #[test]
+    fn every_tile_runs_its_own_fragments() {
+        for (tile, mmas, shared, name) in [
+            (
+                ConvMmaTile::Wide,
+                48,
+                2 * 128 * ROW_BYTES,
+                "graph_conv_mma_f16x3",
+            ),
+            (
+                ConvMmaTile::Narrow32,
+                48,
+                2 * 160 * ROW_BYTES,
+                "graph_conv_mma_f16x3_128x32",
+            ),
+            (
+                ConvMmaTile::Narrow24,
+                36,
+                2 * 152 * ROW_BYTES,
+                "graph_conv_mma_f16x3_128x24",
+            ),
+            (
+                ConvMmaTile::Narrow16,
+                24,
+                2 * 144 * ROW_BYTES,
+                "graph_conv_mma_f16x3_128x16",
+            ),
+        ] {
+            let kernel =
+                conv_mma(Target::Sm86, ConvMmaOperands::HalfPair, tile, None).expect("kernel");
+            let text = kernel.image.text();
+            assert_eq!(
+                text.matches("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+                    .count(),
+                mmas,
+                "{tile:?}"
+            );
+            assert!(
+                text.contains(&format!(".shared .align 16 .b8 smem[{shared}];")),
+                "{tile:?}"
+            );
+            assert_eq!(kernel.descriptor.name, name);
+            // four warps of 32 pixels and the tile's filters, a block of the tile's pixels by its filters
+            assert_eq!(
+                u64::from(tile.warps_on_pixels())
+                    * 32
+                    * u64::from(tile.warp_fragments())
+                    * 8
+                    * u64::from(4 / tile.warps_on_pixels()),
+                tile.pixels() * tile.filters(),
+                "{tile:?}"
+            );
+            assert_eq!(
+                conv_mma_threads(24 * 240 * 240, 24, tile),
+                (240 * 240_u64).div_ceil(tile.pixels()) * 24_u64.div_ceil(tile.filters()) * 128
+            );
+        }
+    }
+
+    /// **A target's rule names only a tile its load builds, by the filters and the positions of one image**; a target with no rows
+    /// runs the wide tile.
+    ///
+    /// **Mutation caught.** A row whose tile the load does not build, a row's bound moved, the rows' order changed, or a target given
+    /// rows it has not measured.
+    #[test]
+    fn the_tile_rule_names_a_built_tile() {
+        for target in [Target::Sm86, Target::Sm121a, Target::Sm89] {
+            let built = conv_mma_tiles(target);
+            assert_eq!(built[0], ConvMmaTile::Wide);
+            for filters in 1..=200 {
+                for pixels in [0, 1, 900, 3600, 14_399, 14_400, 25_599, 25_600, 230_400] {
+                    let tile = conv_mma_tile(target, filters, pixels);
+                    assert!(
+                        built.contains(&tile),
+                        "{target:?} {filters} {pixels}: {tile:?}"
+                    );
+                }
+            }
+        }
+        let sm86 = Target::Sm86;
+        assert_eq!(conv_mma_tiles(sm86), CONV_MMA_TILES);
+        for (filters, pixels, tile) in [
+            (1, 0, ConvMmaTile::Narrow16),
+            (16, 230_400, ConvMmaTile::Narrow16),
+            (17, 14_400, ConvMmaTile::Narrow24),
+            (24, 57_600, ConvMmaTile::Narrow24),
+            (24, 14_399, ConvMmaTile::Narrow16),
+            (24, 3600, ConvMmaTile::Narrow16),
+            (25, 25_600, ConvMmaTile::Narrow32),
+            (32, 230_400, ConvMmaTile::Narrow32),
+            (32, 25_599, ConvMmaTile::Narrow16),
+            (32, 14_400, ConvMmaTile::Narrow16),
+            (33, 230_400, ConvMmaTile::Wide),
+            (48, 900, ConvMmaTile::Wide),
+        ] {
+            assert_eq!(
+                conv_mma_tile(sm86, filters, pixels),
+                tile,
+                "{filters} {pixels}"
+            );
+        }
+        for target in [Target::Sm121a, Target::Sm89] {
+            assert_eq!(conv_mma_tiles(target), [ConvMmaTile::Wide]);
+            assert_eq!(conv_mma_tile(target, 24, 57_600), ConvMmaTile::Wide);
+        }
+    }
+
     #[test]
     fn the_launch_is_a_block_a_tile_and_applies_to_a_long_enough_sum_of_one_group() {
         // 1x96x52x52 outputs of 96 filters: 43 pixel tiles by 2 filter tiles
         let total = 96 * 52 * 52;
-        assert_eq!(conv_mma_threads(total, 96), 43 * 2 * 128);
-        assert_eq!(conv_mma_threads(1, 1), 128);
+        assert_eq!(conv_mma_threads(total, 96, ConvMmaTile::Wide), 43 * 2 * 128);
+        assert_eq!(conv_mma_threads(1, 1, ConvMmaTile::Wide), 128);
         let sm86 = conv_mma_min_tiles((8, 6));
         assert!(conv_mma_applies(1, 3, [3, 3], 16, 1519, sm86));
         assert!(!conv_mma_applies(1, 15, [1, 1], 64, 1 << 20, sm86));

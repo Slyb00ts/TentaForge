@@ -50,8 +50,8 @@ const SHAPES: [Shape; 18] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, DeviceBuffer, Driver, Function};
     use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-        CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_split, conv_mma_split_blocks,
-        conv_mma_split_k, conv_mma_threads,
+        CONV_MMA_BLOCK, ConvMmaOperands, ConvMmaTile, conv_mma, conv_mma_split,
+        conv_mma_split_blocks, conv_mma_split_k, conv_mma_threads,
     };
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
         conv_split_combine_f32, launch_config,
@@ -75,7 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(function)
     };
     let operands = ConvMmaOperands::HalfPair;
-    let whole = load(conv_mma(target, operands, None).map_err(|e| format!("{e:?}")))?;
+    let whole =
+        load(conv_mma(target, operands, ConvMmaTile::Wide, None).map_err(|e| format!("{e:?}")))?;
     let split = load(conv_mma_split(target, operands).map_err(|e| format!("{e:?}")))?;
     let combine = load(conv_split_combine_f32(target, None).map_err(|e| format!("{e:?}")))?;
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -173,7 +174,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.extend(whole_words.iter().map(|v| Arg::U32(*v)));
             whole.launch(
                 [
-                    (conv_mma_threads(total, m) / u64::from(CONV_MMA_BLOCK)) as u32,
+                    (conv_mma_threads(total, m, ConvMmaTile::Wide) / u64::from(CONV_MMA_BLOCK))
+                        as u32,
                     1,
                     1,
                 ],

@@ -30,8 +30,8 @@ const SHAPES: [(u64, u64, u64, u64, bool); 7] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-        CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_split, conv_mma_split_blocks,
-        conv_mma_split_k, conv_mma_threads,
+        CONV_MMA_BLOCK, ConvMmaOperands, ConvMmaTile, conv_mma, conv_mma_split,
+        conv_mma_split_blocks, conv_mma_split_k, conv_mma_threads,
     };
     use tenta_backend_nvidia::emitter::kernels::graph_program::{GRAPH_KERNEL_BLOCK, conv_f32};
     use tenta_backend_nvidia::kernel::Target;
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         modes.push((
             operands,
             bound,
-            load(conv_mma(target, operands, None))?,
+            load(conv_mma(target, operands, ConvMmaTile::Wide, None))?,
             load(conv_mma_split(target, operands))?,
         ));
     }
@@ -132,7 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (operands, bound, whole_kernel, split_kernel) in &modes {
             whole_kernel.launch(
                 [
-                    (conv_mma_threads(total, m) / u64::from(CONV_MMA_BLOCK)) as u32,
+                    (conv_mma_threads(total, m, ConvMmaTile::Wide) / u64::from(CONV_MMA_BLOCK))
+                        as u32,
                     1,
                     1,
                 ],

@@ -27,7 +27,8 @@ const SHAPES: [(u64, u64, u64, u64); 4] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-        CONV_MMA_BLOCK, ConvMmaOperands, ConvTail, TailInput, conv_mma, conv_mma_threads,
+        CONV_MMA_BLOCK, ConvMmaOperands, ConvMmaTile, ConvTail, TailInput, conv_mma,
+        conv_mma_threads,
     };
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
         ChainOp, ChainSrc, ChainStep, chain_f32, launch_config,
@@ -79,8 +80,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         modes.push((
             operands,
-            load(conv_mma(target, operands, None).map_err(|e| format!("{e:?}"))?)?,
-            load(conv_mma(target, operands, Some(&tail)).map_err(|e| format!("{e:?}"))?)?,
+            load(
+                conv_mma(target, operands, ConvMmaTile::Wide, None)
+                    .map_err(|e| format!("{e:?}"))?,
+            )?,
+            load(
+                conv_mma(target, operands, ConvMmaTile::Wide, Some(&tail))
+                    .map_err(|e| format!("{e:?}"))?,
+            )?,
         ));
     }
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -129,7 +136,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|v| *v as u32)
         .collect();
-        let blocks = (conv_mma_threads(total, m) / u64::from(CONV_MMA_BLOCK)) as u32;
+        let blocks =
+            (conv_mma_threads(total, m, ConvMmaTile::Wide) / u64::from(CONV_MMA_BLOCK)) as u32;
         let chain_cfg = launch_config(total).map_err(|e| format!("{e:?}"))?;
         for (operands, plain, fused) in &modes {
             let mut conv_args = vec![

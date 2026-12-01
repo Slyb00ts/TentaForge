@@ -1002,9 +1002,9 @@ enum Which {
     ConvDirect3,
     /// The tiled 3x3 kernel of one group at stride 1 or 2 (`graph_conv_tile3`), the direct kernel's sums.
     ConvTile3(kernels::Tile3),
-    /// The implicit GEMM on the matrix unit over 16-bit operands (`graph_conv_mma`), for a one-group Conv when the load's plan asks for 16-bit operands.
-    /// The matrix unit's one-group Conv over its operands.
-    ConvMma(conv_mma::ConvMmaOperands),
+    /// The implicit GEMM on the matrix unit over 16-bit operands (`graph_conv_mma`), for a one-group Conv when the load's plan asks for 16-bit
+    /// operands, on the tile the target's rule names (`conv_mma::conv_mma_tile`).
+    ConvMma(conv_mma::ConvMmaOperands, conv_mma::ConvMmaTile),
     /// The matrix unit's one-group Conv cut along its sum (`conv_mma::conv_mma_split_rule`): the load's split kernel (`Kernels::conv_mma_split`,
     /// of the plan's operands) writes the shares, `S` of them, each `split_k` terms of the sum long, to the launch's scratch, then the combine
     /// (the launch's function, which takes the Conv's epilogue) adds them in order with the bias. `(S, split_k)`.
@@ -1111,8 +1111,8 @@ struct Kernels {
     conv_direct3: Function,
     /// The tiled 3x3 kernels, one for each row the target's table names ([`kernels::conv_tile3_rows`]).
     conv_tile3: Vec<(kernels::Tile3, Function)>,
-    /// The matrix-unit Conv; none when the plan asks for `f32`.
-    conv_mma: Option<Arc<Function>>,
+    /// The matrix-unit Conv, one for each tile the target's rule names (`conv_mma::conv_mma_tiles`); none when the plan asks for `f32`.
+    conv_mma: Vec<(conv_mma::ConvMmaTile, Arc<Function>)>,
     /// The matrix-unit Conv cut along its sum (`conv_mma::conv_mma_split`), of the same operands; none when the plan asks for `f32`.
     conv_mma_split: Option<Function>,
     /// The matrix-unit MatMul; only under one `f16` term an operand (the pairs keep a MatMul exact).
@@ -1209,8 +1209,19 @@ impl Kernels {
                 .map(|tile| Ok((tile, load(kernels::conv_tile3_f32(target, tile, None))?)))
                 .collect::<Result<_, NvidiaGraphError>>()?,
             conv_mma: operands
-                .map(|operands| load(conv_mma::conv_mma(target, operands, None)).map(Arc::new))
-                .transpose()?,
+                .map(|operands| {
+                    conv_mma::conv_mma_tiles(target)
+                        .into_iter()
+                        .map(|tile| {
+                            Ok((
+                                tile,
+                                Arc::new(load(conv_mma::conv_mma(target, operands, tile, None))?),
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, NvidiaGraphError>>()
+                })
+                .transpose()?
+                .unwrap_or_default(),
             conv_mma_split: operands
                 .map(|operands| load(conv_mma::conv_mma_split(target, operands)))
                 .transpose()?,
@@ -1302,7 +1313,7 @@ impl Kernels {
                 .find(|(row, _)| *row == tile)
                 .map_or(&self.conv_direct3, |(_, function)| function),
             // a matrix-unit Conv carries its own function (`Launch::function`); never asked here
-            Which::ConvMma(_) => &self.conv_direct3,
+            Which::ConvMma(..) => &self.conv_direct3,
             // the load's matrix-unit MatMul runs through the launch's own function, attached at its prepare
             Which::MatMulMma => &self.matmul_tiled,
             Which::Pool => &self.pool,
@@ -1823,9 +1834,13 @@ fn tail_kernel(
             tail.name = format!("graph_conv_split_combine_f32_tail_{}", built.len());
             kernels::conv_split_combine_f32(target, Some(&tail))
         }
-        Which::ConvMma(operands) => {
-            tail.name = format!("{}_tail_{}", operands.kernel_name(), built.len());
-            conv_mma::conv_mma(target, operands, Some(&tail))
+        Which::ConvMma(operands, tile) => {
+            tail.name = format!(
+                "{}_tail_{}",
+                conv_mma::conv_mma_name(operands, tile),
+                built.len()
+            );
+            conv_mma::conv_mma(target, operands, tile, Some(&tail))
         }
         _ => return Err(NvidiaGraphError::Invalid("a Conv kernel with no epilogue")),
     }
@@ -2044,7 +2059,7 @@ fn launch_all(
             continue;
         }
         let mut args: Vec<Arg<'_>> = Vec::new();
-        if matches!(launch.kernel, Which::ConvMma(_) | Which::MatMulMma)
+        if matches!(launch.kernel, Which::ConvMma(..) | Which::MatMulMma)
             && launch.function.is_none()
         {
             return Err(NvidiaGraphError::Invalid("the matrix-unit kernel"));
@@ -2079,7 +2094,7 @@ fn launch_all(
             | Which::ConvDense
             | Which::ConvDirect3
             | Which::ConvTile3(_)
-            | Which::ConvMma(_) => {
+            | Which::ConvMma(..) => {
                 args.extend([
                     Arg::View(&reads[0]),
                     Arg::View(&reads[1]),
@@ -3768,10 +3783,17 @@ fn prepare(
                                 ho * wo,
                                 conv_mma::conv_mma_min_tiles(card.info().compute_capability),
                             )
-                            && kernels::launch_config(conv_mma::conv_mma_threads(total, m)).is_ok()
+                            && kernels::launch_config(conv_mma::conv_mma_threads(
+                                total,
+                                m,
+                                conv_mma::conv_mma_tile(target, m, ho * wo),
+                            ))
+                            .is_ok()
                         {
-                            launch.kernel = Which::ConvMma(operands);
-                            launch.total = conv_mma::conv_mma_threads(total, m);
+                            // the tile follows the shape of one image and moves no bit (`conv_mma::conv_mma_tile`)
+                            let tile = conv_mma::conv_mma_tile(target, m, ho * wo);
+                            launch.kernel = Which::ConvMma(operands, tile);
+                            launch.total = conv_mma::conv_mma_threads(total, m, tile);
                             launch.block = conv_mma::CONV_MMA_BLOCK;
                             // a long sum over few tiles of one image is cut along the sum, then combined: the cut follows the sum and
                             // the shape of one image alone, so an image's bits do not depend on the images beside it
@@ -4652,11 +4674,17 @@ fn ensure_prepared(
         )?);
         // a matrix-unit Conv with no tail, and a matrix-unit MatMul, run the load's kernels
         for launch in &mut launches {
-            if matches!(launch.kernel, Which::ConvMma(_)) && launch.function.is_none() {
-                launch.function =
-                    Some(Arc::clone(run.kernels.conv_mma.as_ref().ok_or(
-                        NvidiaGraphError::Invalid("the matrix-unit Conv kernel"),
-                    )?));
+            if let Which::ConvMma(_, tile) = launch.kernel
+                && launch.function.is_none()
+            {
+                launch.function = Some(Arc::clone(
+                    run.kernels
+                        .conv_mma
+                        .iter()
+                        .find(|(row, _)| *row == tile)
+                        .map(|(_, function)| function)
+                        .ok_or(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"))?,
+                ));
             }
             if matches!(launch.kernel, Which::MatMulMma) {
                 launch.function =

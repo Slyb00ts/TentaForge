@@ -44,8 +44,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None).map_err(e)?)?;
     let (_m2, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
     let (_m3, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
-    let (_m4, kernel) =
-        load(mma::conv_mma(target, mma::ConvMmaOperands::HalfPair, None).map_err(e)?)?;
+    let (_m4, kernel) = load(
+        mma::conv_mma(
+            target,
+            mma::ConvMmaOperands::HalfPair,
+            mma::ConvMmaTile::Wide,
+            None,
+        )
+        .map_err(e)?,
+    )?;
     let up = |bytes: &[u8]| -> Result<Buffer, Box<dyn std::error::Error>> {
         let b = card.alloc(bytes.len().max(16))?;
         b.write(bytes)?;
@@ -379,7 +386,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let mma_cfg = |total: u64| LaunchConfig {
             grid: [
-                (mma::conv_mma_threads(total, *m) / u64::from(mma::CONV_MMA_BLOCK)) as u32,
+                (mma::conv_mma_threads(total, *m, mma::ConvMmaTile::Wide)
+                    / u64::from(mma::CONV_MMA_BLOCK)) as u32,
                 1,
                 1,
             ],

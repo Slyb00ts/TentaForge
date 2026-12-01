@@ -3,7 +3,8 @@
 // Description: The matrix-unit Conv (`graph_conv_mma_f16x3`) on a real sm_86 card: every output of the served vision models'
 //              shapes within a small multiple of the exact `f32` kernel's own error against the binary64 sum of the original
 //              operands, each image of a batch bit-equal to the same image run alone, and the frozen digests of its outputs
-//              (the sm_86 goldens). Ignored by default (a GPU process on card 0); run by name with `--ignored`.
+//              (the sm_86 goldens), on every tile of a block: a tile moves no bit. Ignored by default (a GPU process on card 0); run by
+//              name with `--ignored`.
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia
 //          --test sm86_graph_conv_mma -- --ignored --nocapture --test-threads=1
 // =============================================================================
@@ -13,7 +14,7 @@ use std::sync::Arc;
 
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-    CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_threads,
+    CONV_MMA_BLOCK, CONV_MMA_TILES, ConvMmaOperands, ConvMmaTile, conv_mma, conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{conv_f32, launch_config};
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
@@ -44,6 +45,9 @@ fn fnv(bytes: &[u8]) -> u64 {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
+
+/// The outputs past the last one a run keeps as a guard band.
+const GUARD: u64 = 4096;
 
 fn upload(card: &Arc<Card>, bytes: &[u8]) -> R<DeviceBuffer> {
     let buffer = card.alloc(bytes.len().max(16))?;
@@ -211,10 +215,11 @@ fn target_of(capability: (u32, u32)) -> Target {
 }
 
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-fn run_shapes(card: &Arc<Card>) -> R<Vec<u64>> {
+fn run_shapes(card: &Arc<Card>, tile: ConvMmaTile) -> R<Vec<u64>> {
     let kernel = conv_mma(
         target_of(card.info().compute_capability),
         ConvMmaOperands::HalfPair,
+        tile,
         None,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -261,14 +266,16 @@ fn run_shapes(card: &Arc<Card>) -> R<Vec<u64>> {
                 upload(card, &floats(&wt))?,
                 upload(card, &floats(&b))?,
             );
-            let out = card.alloc(total as usize * 4)?;
+            // every output starts as a marker, and a guard band past the outputs must keep it: an output a tile leaves unwritten
+            // moves the digest, and a store past the last output is caught
+            let out = upload(card, &vec![0xff_u8; (total + GUARD) as usize * 4])?;
             let mut a = vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
             a.extend(words_for(total).iter().map(|v| Arg::U32(*v as u32)));
             if exact_kernel {
                 let cfg = launch_config(total)?;
                 exact_function.launch(cfg.grid, cfg.block, 0, &a, None)?;
             } else {
-                let threads = conv_mma_threads(total, m);
+                let threads = conv_mma_threads(total, m, tile);
                 let cfg = LaunchConfig {
                     grid: [(threads / u64::from(CONV_MMA_BLOCK)) as u32, 1, 1],
                     block: [CONV_MMA_BLOCK, 1, 1],
@@ -277,8 +284,12 @@ fn run_shapes(card: &Arc<Card>) -> R<Vec<u64>> {
                 function.launch(cfg.grid, cfg.block, 0, &a, None)?;
             }
             card.synchronize()?;
-            let mut got = vec![0u8; total as usize * 4];
+            let mut got = vec![0u8; (total + GUARD) as usize * 4];
             out.read(&mut got)?;
+            if got[total as usize * 4..].iter().any(|byte| *byte != 0xff) {
+                return Err(format!("{name}: a store past the last output").into());
+            }
+            got.truncate(total as usize * 4);
             Ok(got)
         };
         let value = |bytes: &[u8], at: usize| -> f64 {
@@ -348,29 +359,40 @@ fn run_shapes(card: &Arc<Card>) -> R<Vec<u64>> {
             )?;
             assert!(
                 alone[..] == got[image * per_image_out..(image + 1) * per_image_out],
-                "{name}: image {image} of {n} differs from the image alone"
+                "{name} on {tile:?}: image {image} of {n} differs from the image alone"
             );
         }
         digests.push(fnv(&got));
         println!(
-            "{name}: worst error mma {worst_mma:.3e}, exact kernel {worst_f32:.3e}, digest {:#018x}",
+            "{name} on {tile:?}: worst error mma {worst_mma:.3e}, exact kernel {worst_f32:.3e}, digest {:#018x}",
             fnv(&got)
         );
     }
     Ok(digests)
 }
 
-/// **The sm_86 goldens and the definition of the matrix-unit Conv**: the digests move only if the unit's summation order does;
-/// the outputs are held to the exact sum of the rounded operands and the batch to the image alone.
+/// **The sm_86 goldens and the definition of the matrix-unit Conv, on every tile**: the digests move only if the unit's summation
+/// order does; the outputs are held to the exact sum of the rounded operands and the batch to the image alone. Every tile answers the
+/// wide tile's digests: a tile decides which outputs a block computes, never an output's sum.
+///
+/// **Mutation caught.** A tile whose warps read another warp's filters or pixels, sum its fragments in another order, drop a
+/// filter past its tile's edge or store a padding row: its digests differ from the wide tile's.
 #[test]
 #[ignore = "opens card 0; the digests are those of the card's own architecture"]
 fn the_matrix_unit_conv_keeps_its_definition_and_its_goldens() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let capability = card.info().compute_capability;
-    let digests = run_shapes(&card).unwrap();
-    println!("compute capability {capability:?}\n{digests:#x?}");
+    let wide = run_shapes(&card, ConvMmaTile::Wide).unwrap();
+    println!("compute capability {capability:?}\n{wide:#x?}");
+    for tile in CONV_MMA_TILES {
+        let digests = run_shapes(&card, tile).unwrap();
+        assert_eq!(
+            digests, wide,
+            "{tile:?} answers other bits than the wide tile"
+        );
+    }
     match golden(capability) {
-        Some(frozen) => assert_eq!(digests, frozen, "the digests moved"),
+        Some(frozen) => assert_eq!(wide, frozen, "the digests moved"),
         None => eprintln!(
             "compute capability {capability:?} has no golden table yet: the definition and the batch held, the digests above are not asserted"
         ),
