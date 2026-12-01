@@ -61,15 +61,14 @@ pub const CONV_MMA_MIN_POINTWISE_MACS: u64 = 1 << 24;
 
 /// The fewest 64 x 64 tiles one image of a Conv needs for the matrix unit to beat the exact kernels, by compute capability (a
 /// block runs its stages serially, so a Conv with few tiles leaves most of the card idle where the exact kernels, a thread an
-/// output, do not). Measured: an RTX 3090 (sm_86) loses at 1-4 tiles (0.63-0.66x) and wins from 8 (1.26x); a GB10 (sm_121a)
-/// ran an 8-tile 5x5 Conv 8-12x slower, and its table entry is a conservative 32 that its session is to re-measure. Keyed like
-/// the goldens in `tests/sm86_graph_conv_mma.rs`; an architecture not listed takes the sm_86 row.
+/// output, do not). Measured: an RTX 3090 (sm_86) loses at 1-4 tiles (0.63-0.66x) and wins from 8 (1.26x). A GB10 (sm_121a)
+/// takes the same 8 since 2026-12-01: `examples/graph_conv_mma_check` runs its 8-tile 5x5 Conv 2.68x faster than the exact
+/// kernel (1.00-1.25x at 1-4 tiles), and served YOLOX-tiny answers 26 % more requests at 32 clients at 8 than at the 32 the row
+/// held before (`evidence/TF-P02-104/gb10-conv-mma-min-tiles-20261201.md`). Every capability takes 8 today; the parameter stays
+/// so that an architecture that measures otherwise gets a row of its own, keyed like the goldens in `tests/sm86_graph_conv_mma.rs`.
 #[must_use]
-pub const fn conv_mma_min_tiles(capability: (u32, u32)) -> u64 {
-    match capability {
-        (12, _) => 32,
-        _ => 8,
-    }
+pub const fn conv_mma_min_tiles(_capability: (u32, u32)) -> u64 {
+    8
 }
 
 /// Whether a Conv of `group` groups over `channels` input channels with `kernel`, producing `pixels` positions of `filters`
@@ -1099,11 +1098,11 @@ mod tests {
         // a 1x1 Conv needs the work: 2,704 pixels of 96 filters over 96 channels runs, 676 pixels over 192 channels does not
         assert!(conv_mma_applies(1, 96, [1, 1], 96, 2704, sm86));
         assert!(!conv_mma_applies(1, 192, [1, 1], 96, 676, sm86));
-        // a Conv of too few tiles stays exact, and a card with a larger entry asks for more of them
+        // a Conv of too few tiles stays exact; eight tiles run, on the GB10 as on sm_86
         assert!(!conv_mma_applies(1, 64, [3, 3], 64, 196, sm86));
         assert!(conv_mma_applies(1, 17, [5, 5], 33, 460, sm86));
-        let gb10 = conv_mma_min_tiles((12, 1));
-        assert!(!conv_mma_applies(1, 17, [5, 5], 33, 460, gb10));
-        assert!(conv_mma_applies(1, 96, [3, 3], 96, 2704, gb10));
+        assert_eq!(conv_mma_min_tiles((12, 1)), sm86);
+        // a card with a larger entry would ask for more of them
+        assert!(!conv_mma_applies(1, 17, [5, 5], 33, 460, 32));
     }
 }
