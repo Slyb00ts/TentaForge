@@ -171,6 +171,8 @@ impl Loaded {
                 )
                 .expect("the tables"),
                 prepared: None,
+                held: Vec::new(),
+                retired: Vec::new(),
             }),
             in_flight: false,
         }
@@ -302,6 +304,137 @@ impl Loaded {
             .into_iter()
             .map(|buffer| buffer.into_iter().map(|(_, bytes)| bytes).collect())
             .collect()
+    }
+
+    /// **Two calls in flight** (group 47's enqueue and collect on the claim, [`queue_call`] and [`finish_call`]): the requests `first` on the
+    /// seats from `at_first` and `second` on the seats from `at_second`, both queued before either is waited for, collected second then
+    /// first. Answers each call's requests' output bytes.
+    fn in_flight(
+        &self,
+        claim: &mut NvidiaGraphClaim,
+        inputs: &[Vec<u8>],
+        calls: [(&[usize], usize); 2],
+    ) -> [Vec<Vec<Vec<u8>>>; 2] {
+        let tensors: Vec<GraphTensorRepr> = (0..self.program.input_count)
+            .map(|port| self.input_tensor(port).0)
+            .collect();
+        let symbols = Symbols::new();
+        let buffers = |which: &[usize]| -> Vec<Vec<(GraphOutputRepr, Vec<u8>)>> {
+            which
+                .iter()
+                .map(|_| {
+                    self.program
+                        .outputs
+                        .iter()
+                        .enumerate()
+                        .map(|(port, value)| {
+                            (
+                                GraphOutputRepr {
+                                    struct_size: std::mem::size_of::<GraphOutputRepr>(),
+                                    port: port as u32,
+                                    dtype: self.program.dtypes[*value as usize],
+                                    rank: 0,
+                                    reserved: 0,
+                                    shape: [0; 8],
+                                    bytes: MutSliceRepr::empty(),
+                                    written: 0,
+                                },
+                                vec![
+                                    0_u8;
+                                    self.program.bytes_with(*value, &symbols).expect("size")
+                                        as usize
+                                ],
+                            )
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let mut first_buffers = buffers(calls[0].0);
+        let mut second_buffers = buffers(calls[1].0);
+        fn ios<'a>(
+            tensors: &'a [GraphTensorRepr],
+            inputs: &'a [Vec<u8>],
+            which: &[usize],
+            buffers: &'a mut [Vec<(GraphOutputRepr, Vec<u8>)>],
+        ) -> Vec<NvidiaRequestIo<'a>> {
+            which
+                .iter()
+                .zip(buffers.iter_mut())
+                .map(|(k, buffer)| NvidiaRequestIo {
+                    inputs: tensors
+                        .iter()
+                        .zip(std::slice::from_ref(&inputs[*k]))
+                        .map(|(tensor, bytes)| (*tensor, bytes.as_slice()))
+                        .collect(),
+                    outputs: buffer
+                        .iter_mut()
+                        .map(|(repr, bytes)| (*repr, bytes.as_mut_slice()))
+                        .collect(),
+                })
+                .collect()
+        }
+        {
+            let mut first_ios = ios(&tensors, inputs, calls[0].0, &mut first_buffers);
+            let mut second_ios = ios(&tensors, inputs, calls[1].0, &mut second_buffers);
+            let mut first_refs: Vec<&mut NvidiaRequestIo<'_>> = first_ios.iter_mut().collect();
+            let mut second_refs: Vec<&mut NvidiaRequestIo<'_>> = second_ios.iter_mut().collect();
+            let (first_symbols, first_ends) =
+                queue_call(claim, calls[0].1, &first_refs).expect("the first call");
+            let (second_symbols, second_ends) =
+                queue_call(claim, calls[1].1, &second_refs).expect("the second call");
+            assert!(
+                first_ends.iter().chain(&second_ends).all(Option::is_some),
+                "both calls are queued with an end event a seat, not run to their ends at the enqueue"
+            );
+            finish_call(
+                claim,
+                calls[1].1,
+                &second_symbols,
+                &second_ends,
+                &mut second_refs,
+            )
+            .expect("the second collected");
+            finish_call(
+                claim,
+                calls[0].1,
+                &first_symbols,
+                &first_ends,
+                &mut first_refs,
+            )
+            .expect("the first collected");
+            assert!(
+                claim.run.as_ref().is_some_and(|run| !run.held.iter().any(|held| *held) && run.retired.is_empty()),
+                "no seat is held once both calls are collected"
+            );
+        }
+        let bytes = |buffers: Vec<Vec<(GraphOutputRepr, Vec<u8>)>>| -> Vec<Vec<Vec<u8>>> {
+            buffers
+                .into_iter()
+                .map(|buffer| buffer.into_iter().map(|(_, bytes)| bytes).collect())
+                .collect()
+        };
+        [bytes(first_buffers), bytes(second_buffers)]
+    }
+
+    /// Whether calls of one and of two requests in flight on the seat sets `[0, w)` and `[w, 2w)`, collected in the other order and then
+    /// with the sets swapped, answer every request's bytes alone.
+    fn in_flight_equals_alone(&self, inputs: &[Vec<u8>], half: bool) -> bool {
+        let solo = self.solo(inputs, half);
+        for width in [1_usize, 2] {
+            let mut claim = self.claim(2 * width, false, half);
+            let first: Vec<usize> = (0..width).collect();
+            let second: Vec<usize> = (width..2 * width).collect();
+            for (a, b) in [(0, width), (width, 0)] {
+                let [one, two] = self.in_flight(&mut claim, inputs, [(&first, a), (&second, b)]);
+                for (k, answer) in first.iter().zip(&one).chain(second.iter().zip(&two)) {
+                    if solo[*k] != *answer {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Every request alone, one at a time on a claim of one seat.
@@ -1199,6 +1332,52 @@ fn yolox_frames_on_several_seats_equal_the_frames_alone() {
         solo[0] != solo[1],
         "different frames must answer different bits"
     );
+}
+
+/// **Every graph family answers its bytes alone and in flight** (ABI 67 group 47, the ADR-0013 amendment of 2026-12-01: a permanent
+/// solo-versus-in-flight test a family): the recognizer's lines, the PP-OCR detector's images (in `f32` and with its Convs over operand pairs)
+/// and YOLOX-tiny's frames, in calls of one and of two requests in flight together on two seat sets, collected in the other order and
+/// with the sets swapped, answer what each answers alone. A model that is not cached is skipped by name.
+///
+/// **Mutation caught.** A collect reading another seat set's outputs, a second call's inputs staged where the first call reads, or a seat
+/// left held after its collect: an assertion fails.
+#[test]
+#[ignore = "opens the card"]
+fn every_graph_family_answers_its_bytes_alone_and_in_flight() {
+    let mut rng = Rng(0x0047_a11e_f117_0047);
+    let mut ran = 0;
+    if let Some(model) = load(REC, REC_BINDINGS, true, 4) {
+        let inputs = lines(&model, &[1280, 640, 320, 80], &mut rng);
+        assert!(
+            model.in_flight_equals_alone(&inputs, false),
+            "the recognizer"
+        );
+        ran += 1;
+    } else {
+        skipped!("the pinned recognition model is not cached");
+    }
+    for half in [false, true] {
+        if let Some(model) = load(DET, DET_BINDINGS, false, 4) {
+            let (_, elements) = model.input_tensor(0);
+            let inputs: Vec<Vec<u8>> = (0..4).map(|_| frame(elements, &mut rng)).collect();
+            assert!(
+                model.in_flight_equals_alone(&inputs, half),
+                "the detector, operand pairs {half}"
+            );
+            ran += 1;
+        } else {
+            skipped!("the pinned detector model is not cached");
+        }
+    }
+    if let Some(model) = load("yolox/yolox_tiny.onnx", &[], false, 4) {
+        let (_, elements) = model.input_tensor(0);
+        let inputs: Vec<Vec<u8>> = (0..4).map(|_| frame(elements, &mut rng)).collect();
+        assert!(model.in_flight_equals_alone(&inputs, false), "YOLOX-tiny");
+        ran += 1;
+    } else {
+        skipped!("the pinned YOLOX model is not cached");
+    }
+    println!("{ran} families held in flight");
 }
 
 /// **The check has teeth**: with every seat the same memory (a deliberately shared scratch) the recognition lines of one call no longer

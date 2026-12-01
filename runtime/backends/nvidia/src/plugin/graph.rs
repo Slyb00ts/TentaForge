@@ -1328,6 +1328,11 @@ struct Run {
     /// The table of each folded port of bytes ([`byte_tables`]), in the plan's order: the load's own constants, the same for every seat.
     byte_tables: Vec<DeviceBuffer>,
     prepared: Option<Prepared>,
+    /// The seats a call in flight holds (group 47), by seat: their inputs, outputs and replayed graph are that call's until it is
+    /// collected. Empty until the first enqueue.
+    held: Vec<bool>,
+    /// Bindings replaced while a call was in flight: kept, with the graphs and tables that call replays, until no seat is held.
+    retired: Vec<Prepared>,
 }
 
 /// The dispatches of one binding, and (a seat a graph) the captured replay of them: a request launches one CUDA graph
@@ -2265,6 +2270,8 @@ struct Load {
     sealed: bool,
     run: Option<Run>,
     running: Option<u32>,
+    /// The calls of this load in flight (group 47), each holding its own seats until it is collected.
+    tickets: Vec<GraphTicket>,
     fenced: bool,
     model_released: bool,
     workspace_released: bool,
@@ -2595,6 +2602,7 @@ pub(crate) fn begin(
             sealed: false,
             run: None,
             running: None,
+            tickets: Vec::new(),
             fenced: false,
             model_released: false,
             workspace_released: false,
@@ -2898,6 +2906,8 @@ pub(crate) fn seal(
             .collect::<Result<_, _>>()?,
         byte_tables: byte_tables(&card, &program, &plan, weights.as_ref())?,
         prepared: None,
+        held: Vec::new(),
+        retired: Vec::new(),
     };
     let mut state = graphs();
     let model = state.raw();
@@ -2988,7 +2998,7 @@ pub(crate) fn release_model(
     if record.model_released {
         return Err(NvidiaGraphError::AlreadyReleased);
     }
-    if record.running.is_some() {
+    if record.running.is_some() || !record.tickets.is_empty() {
         return Err(NvidiaGraphError::Busy("a run holds the load"));
     }
     record.model_released = true;
@@ -3031,11 +3041,17 @@ pub(crate) fn release_workspace(
             "an unsealed load is aborted, not released",
         ));
     }
-    if record.running.is_some() {
+    if record.running.is_some() || !record.tickets.is_empty() {
         return Err(NvidiaGraphError::Busy("a run holds the load"));
     }
     record.workspace_released = true;
-    record.run = None;
+    if record.fenced {
+        // the device may still run on a fenced load's seats and graphs (a call that did not complete): they are kept for
+        // the process's life, as a fenced load's span is, and nothing is refunded
+        std::mem::forget(record.run.take());
+    } else {
+        record.run = None;
+    }
     let refund = if record.fenced {
         0
     } else {
@@ -3084,7 +3100,19 @@ pub(crate) fn is_workspace(workspace: WorkspaceHandle) -> bool {
 /// # Errors
 /// A foreign seat, a load that is not runnable, a load another run holds.
 pub(crate) fn claim(seat: &SeatContextRepr) -> Result<NvidiaGraphClaim, NvidiaGraphError> {
-    super::model_tables::admitted(GroupFunction::RunGraph)
+    claim_for(seat, GroupFunction::RunGraph)
+}
+
+/// Takes the seat a `run_graph`, an `enqueue_graph` or a `collect_graph` names: the load's run state, out of its record until
+/// [`unclaim`]. A run of a load with a call in flight is `BUSY`; group 47's words admit their tickets themselves.
+///
+/// # Errors
+/// As [`claim`].
+pub(crate) fn claim_for(
+    seat: &SeatContextRepr,
+    function: GroupFunction,
+) -> Result<NvidiaGraphClaim, NvidiaGraphError> {
+    super::model_tables::admitted(function)
         .map_err(|refusal| NvidiaGraphError::backend(&refusal))?;
     let mut guard = graphs();
     let state = &mut *guard;
@@ -3116,6 +3144,9 @@ pub(crate) fn claim(seat: &SeatContextRepr) -> Result<NvidiaGraphClaim, NvidiaGr
     if seat.slot >= record.seats {
         return Err(NvidiaGraphError::Invalid("slot past the seats"));
     }
+    if function == GroupFunction::RunGraph && !record.tickets.is_empty() {
+        return Err(NvidiaGraphError::Busy("a call in flight holds the load"));
+    }
     let run = record
         .run
         .take()
@@ -3144,6 +3175,9 @@ pub(crate) fn unclaim(mut claim: NvidiaGraphClaim) {
         record.running = None;
         if claim.in_flight || claim.run.is_none() {
             record.fenced = true;
+            // a fenced load's calls can never be collected: their tickets go, so its release is not held and the backend's
+            // two calls in flight are not taken forever
+            record.tickets.clear();
         }
         record.run = claim.run.take();
     }
@@ -4291,10 +4325,28 @@ fn stage_inputs(
     slot: usize,
     request: &NvidiaRequestIo<'_>,
 ) -> Result<(), NvidiaGraphError> {
-    let seat = claim
+    stage_inputs_on(claim, slot, request, false)
+}
+
+/// [`stage_inputs`], each copy ordered on the seat's own stream where `ordered` (a call in flight: the copy then waits for no other
+/// seat's work); the bytes are read before it returns either way.
+fn stage_inputs_on(
+    claim: &NvidiaGraphClaim,
+    slot: usize,
+    request: &NvidiaRequestIo<'_>,
+    ordered: bool,
+) -> Result<(), NvidiaGraphError> {
+    let run = claim
         .run
         .as_ref()
-        .and_then(|run| run.seats.get(slot))
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    let seat = run
+        .seats
+        .get(slot)
+        .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    let stream = run
+        .streams
+        .get(slot)
         .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
     for (port, (_, bytes)) in request.inputs.iter().enumerate() {
         let folded = claim
@@ -4318,7 +4370,13 @@ fn stage_inputs(
         let at = usize::try_from(at).map_err(|_| NvidiaGraphError::Invalid("input"))?;
         if !bytes.is_empty() {
             seat.view(at, bytes.len())
-                .and_then(|view| view.write(bytes))
+                .and_then(|view| {
+                    if ordered {
+                        view.write_on(bytes, stream)
+                    } else {
+                        view.write(bytes)
+                    }
+                })
                 .map_err(|e| NvidiaGraphError::device(&e))?;
         }
     }
@@ -4419,7 +4477,12 @@ fn ensure_prepared(
         .as_mut()
         .ok_or(NvidiaGraphError::Invalid("run state"))?;
     if run.prepared.as_ref().is_none_or(|p| &p.symbols != symbols) {
-        run.prepared = None;
+        // a binding a call in flight replays is kept until the call is collected: its graphs and tables stay live
+        if let Some(old) = run.prepared.take()
+            && run.held.iter().any(|held| *held)
+        {
+            run.retired.push(old);
+        }
         let card = Arc::clone(
             run.seats
                 .first()
@@ -4572,10 +4635,29 @@ fn read_outputs(
     request: &mut NvidiaRequestIo<'_>,
     symbols: &Symbols,
 ) -> Result<Vec<NvidiaOutputAnswer>, NvidiaGraphError> {
-    let seat = claim
+    read_outputs_on(claim, slot, request, symbols, false)
+}
+
+/// [`read_outputs`], each copy ordered on the seat's own stream where `ordered` (a call in flight: the copy waits for that stream
+/// alone, never for another call's).
+fn read_outputs_on(
+    claim: &NvidiaGraphClaim,
+    slot: usize,
+    request: &mut NvidiaRequestIo<'_>,
+    symbols: &Symbols,
+    ordered: bool,
+) -> Result<Vec<NvidiaOutputAnswer>, NvidiaGraphError> {
+    let run = claim
         .run
         .as_ref()
-        .and_then(|run| run.seats.get(slot))
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    let seat = run
+        .seats
+        .get(slot)
+        .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
+    let stream = run
+        .streams
+        .get(slot)
         .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
     let mut answers = Vec::with_capacity(request.outputs.len());
     for (port, (_, out)) in request.outputs.iter_mut().enumerate() {
@@ -4605,7 +4687,13 @@ fn read_outputs(
                 .get_mut(..need_len)
                 .ok_or(NvidiaGraphError::Invalid("output capacity"))?;
             seat.view(at, need_len)
-                .and_then(|view| view.read(target))
+                .and_then(|view| {
+                    if ordered {
+                        view.read_on(target, stream)
+                    } else {
+                        view.read(target)
+                    }
+                })
                 .map_err(|e| NvidiaGraphError::device(&e))?;
         }
         let shape = claim
@@ -4737,6 +4825,306 @@ fn execute_overlapped(
     let mut answers = Vec::with_capacity(requests.len());
     for (slot, request) in requests.iter_mut().enumerate() {
         answers.push(read_outputs(claim, slot, request, symbols)?);
+    }
+    Ok(answers)
+}
+
+/// **A call in flight** (group 47): its first seat, the symbols each request bound, and the event its work on each seat ends with
+/// (`None` where the request ran to its end at the enqueue).
+struct GraphTicket {
+    ticket: u64,
+    slot: u32,
+    symbols: Vec<Symbols>,
+    ends: Vec<Option<crate::driver::Event>>,
+}
+
+/// The calls in flight on the backend, every load's.
+fn tickets_in_flight(state: &Graphs) -> usize {
+    state
+        .loads
+        .values()
+        .map(|record| record.tickets.len())
+        .sum()
+}
+
+/// **Group 47's enqueue** (ABI 67, the ADR-0013 amendment of 2026-12-01) on a claimed seat: request `i` runs on seat `slot + i`, and the
+/// call holds those seats until it is collected. Every request is checked before anything runs. A call whose requests bind one set of
+/// symbols (and replays graphs) is queued on its seats' own streams, its inputs copied there before the enqueue returns, and an event
+/// is recorded at its end on each; any other runs to its end here, as `run_graph` runs it, and is collected the same way. A ticket
+/// already in flight on the load, or seats past the load, are `INVALID`; a third call on the backend, or a seat a live call holds, is
+/// the ordinary `BUSY`, with no effect. A binding replaced while another call is in flight is kept until that call is collected.
+///
+/// # Errors
+/// As above; `DEVICE_LOST` for a queue the device refused (the claim then fences the load).
+pub(crate) fn enqueue(
+    claim: &mut NvidiaGraphClaim,
+    ticket: u64,
+    requests: &[&mut NvidiaRequestIo<'_>],
+) -> Result<(), NvidiaGraphError> {
+    let count = requests.len();
+    if count == 0 || count > claim.max_requests as usize {
+        return Err(NvidiaGraphError::Invalid("request count"));
+    }
+    let first = claim.slot as usize;
+    let seats = claim.run.as_ref().map_or(0, |run| run.seats.len());
+    if first + count > seats {
+        return Err(NvidiaGraphError::Invalid("seats past the load"));
+    }
+    {
+        let mut state = graphs();
+        let record = state
+            .loads
+            .get(&claim.load)
+            .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+        if record.tickets.iter().any(|live| live.ticket == ticket) {
+            return Err(NvidiaGraphError::Invalid("a ticket already in flight"));
+        }
+        if tickets_in_flight(&state) >= tenta_device::plugin::graph::GRAPH_MAX_IN_FLIGHT {
+            return Err(NvidiaGraphError::Busy("two calls are in flight"));
+        }
+        if claim.run.as_ref().is_some_and(|run| {
+            run.held
+                .get(first..first + count)
+                .is_some_and(|held| held.iter().any(|held| *held))
+        }) {
+            return Err(NvidiaGraphError::Busy("a call in flight holds the seats"));
+        }
+        // the slot is taken under the lock that counted it: a call of another load checked meanwhile sees it; until the call
+        // is queued the ticket holds no request, so a collect of it is refused by its count
+        state
+            .loads
+            .get_mut(&claim.load)
+            .ok_or(NvidiaGraphError::Invalid("workspace"))?
+            .tickets
+            .push(GraphTicket {
+                ticket,
+                slot: claim.slot,
+                symbols: Vec::new(),
+                ends: Vec::new(),
+            });
+    }
+    let queued = queue_call(claim, first, requests);
+    let mut state = graphs();
+    let record = state
+        .loads
+        .get_mut(&claim.load)
+        .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+    match queued {
+        Ok((symbols, ends)) => {
+            if let Some(live) = record.tickets.iter_mut().find(|live| live.ticket == ticket) {
+                live.symbols = symbols;
+                live.ends = ends;
+            }
+            Ok(())
+        }
+        Err(refusal) => {
+            record.tickets.retain(|live| live.ticket != ticket);
+            Err(refusal)
+        }
+    }
+}
+
+/// **One call queued on the seats from `first`** (group 47's enqueue on a claim, without the load record's ticket): each request checked,
+/// then queued on its seat's stream with an end event where the requests bind one set of symbols and graphs replay, else run to its end
+/// here. The seats are marked held. Answers each request's symbols and end event.
+///
+/// # Errors
+/// A refused request, or a queue the device refused (the claim then stays in flight).
+fn queue_call(
+    claim: &mut NvidiaGraphClaim,
+    first: usize,
+    requests: &[&mut NvidiaRequestIo<'_>],
+) -> Result<(Vec<Symbols>, Vec<Option<crate::driver::Event>>), NvidiaGraphError> {
+    let count = requests.len();
+    let program = Arc::clone(&claim.program);
+    let mut symbols_of = Vec::with_capacity(count);
+    for request in requests {
+        symbols_of.push(check_request(&program, &claim.plan, request)?);
+    }
+    let ordered = replay_enabled() && symbols_of.windows(2).all(|pair| pair[0] == pair[1]);
+    let mut ends = Vec::with_capacity(count);
+    if ordered {
+        for (at, request) in requests.iter().enumerate() {
+            stage_inputs_on(claim, first + at, request, true)?;
+        }
+        ensure_prepared(claim, &symbols_of[0])?;
+        claim.in_flight = true;
+        for at in 0..count {
+            let slot = first + at;
+            let on_stream = queue_seat(claim, slot)?;
+            let run = claim
+                .run
+                .as_ref()
+                .ok_or(NvidiaGraphError::Invalid("run state"))?;
+            let stream = run.streams.get(slot).filter(|_| on_stream);
+            let end = run
+                .seats
+                .get(slot)
+                .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?
+                .card()
+                .create_event()
+                .and_then(|end| end.record(stream).map(|()| end))
+                .map_err(|e| NvidiaGraphError::device(&e))?;
+            ends.push(Some(end));
+        }
+    } else {
+        for (at, (request, symbols)) in requests.iter().zip(&symbols_of).enumerate() {
+            let slot = first + at;
+            stage_inputs(claim, slot, request)?;
+            ensure_prepared(claim, symbols)?;
+            claim.in_flight = true;
+            let on_stream = queue_seat(claim, slot)?;
+            finish_seat(claim, slot, on_stream)?;
+            claim.in_flight = false;
+            ends.push(None);
+        }
+    }
+    let run = claim
+        .run
+        .as_mut()
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    run.held.resize(run.seats.len(), false);
+    for held in &mut run.held[first..first + count] {
+        *held = true;
+    }
+    // the call's work is the ticket's now: giving the claim back does not fence the load
+    claim.in_flight = false;
+    Ok((symbols_of, ends))
+}
+
+/// **Group 47's poll**: whether the call `ticket` of the load `seat` names has finished, with no wait: `pending` while any of its seats'
+/// end events has not completed, `failed` with `DEVICE_LOST` where the device reports one failed.
+///
+/// # Errors
+/// `INVALID` for a ticket the load does not hold; a foreign seat as [`claim`].
+pub(crate) fn poll(
+    seat: &SeatContextRepr,
+    ticket: u64,
+) -> Result<tenta_device::plugin::repr::StepStateRepr, NvidiaGraphError> {
+    use tenta_device::plugin::repr::StepStateRepr;
+    super::model_tables::admitted(GroupFunction::PollGraph)
+        .map_err(|refusal| NvidiaGraphError::backend(&refusal))?;
+    let state = graphs();
+    let raw = *state
+        .workspaces
+        .get(&seat.workspace.0.raw)
+        .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+    let record = state
+        .loads
+        .get(&raw)
+        .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+    if seat.workspace.generation() != record.dev.generation
+        || record.security != seat.security
+        || record.incarnation != seat.device_incarnation
+    {
+        return Err(NvidiaGraphError::Denied);
+    }
+    let live = record
+        .tickets
+        .iter()
+        .find(|live| live.ticket == ticket)
+        .ok_or(NvidiaGraphError::Invalid("no such ticket"))?;
+    let mut done = true;
+    for end in live.ends.iter().flatten() {
+        match end.is_done() {
+            Ok(true) => {}
+            Ok(false) => done = false,
+            Err(_) => return Ok(StepStateRepr::failed(Status::DEVICE_LOST.0)),
+        }
+    }
+    Ok(if done {
+        StepStateRepr::done()
+    } else {
+        StepStateRepr::pending()
+    })
+}
+
+/// **Group 47's collect** on a claimed seat: waits for the call `ticket`, writes its outputs into the destinations exactly as `run_graph`
+/// would, and retires the ticket and its seats. Destinations that cannot hold an output are `INVALID` and keep the ticket in flight; a
+/// wait the device fails leaves the claim in flight, so the load is fenced as the claim goes back.
+///
+/// # Errors
+/// As above.
+pub(crate) fn collect(
+    claim: &mut NvidiaGraphClaim,
+    ticket: u64,
+    requests: &mut [&mut NvidiaRequestIo<'_>],
+) -> Result<Vec<Vec<NvidiaOutputAnswer>>, NvidiaGraphError> {
+    let (slot, symbols, ends) = {
+        let mut state = graphs();
+        let record = state
+            .loads
+            .get_mut(&claim.load)
+            .ok_or(NvidiaGraphError::Invalid("workspace"))?;
+        let live = record
+            .tickets
+            .iter_mut()
+            .find(|live| live.ticket == ticket)
+            .ok_or(NvidiaGraphError::Invalid("no such ticket"))?;
+        if live.slot != claim.slot || requests.len() != live.symbols.len() {
+            return Err(NvidiaGraphError::Invalid("the call's seats or requests"));
+        }
+        // every destination holds its output before anything is waited for or retired
+        for (request, symbols) in requests.iter().zip(&live.symbols) {
+            if request.outputs.len() != claim.program.outputs.len() {
+                return Err(NvidiaGraphError::Invalid("output"));
+            }
+            for (value, (_, out)) in claim.program.outputs.iter().zip(&request.outputs) {
+                let need = claim
+                    .program
+                    .bytes_with(*value, symbols)
+                    .ok_or(NvidiaGraphError::Invalid("output"))?;
+                if usize::try_from(need).map_or(true, |need| need > out.len()) {
+                    return Err(NvidiaGraphError::Invalid("output capacity"));
+                }
+            }
+        }
+        (
+            live.slot as usize,
+            live.symbols.clone(),
+            std::mem::take(&mut live.ends),
+        )
+    };
+    let answers = finish_call(claim, slot, &symbols, &ends, requests)?;
+    if let Some(record) = graphs().loads.get_mut(&claim.load) {
+        record.tickets.retain(|live| live.ticket != ticket);
+    }
+    Ok(answers)
+}
+
+/// **One call waited for and read** (group 47's collect on a claim, without the load record's ticket): its end events waited for, each
+/// request's outputs read from its seat on that seat's stream, its seats no longer held, and the bindings kept for it dropped once no seat
+/// is held. A failed wait leaves the claim in flight.
+///
+/// # Errors
+/// A failed wait or read.
+fn finish_call(
+    claim: &mut NvidiaGraphClaim,
+    slot: usize,
+    symbols: &[Symbols],
+    ends: &[Option<crate::driver::Event>],
+    requests: &mut [&mut NvidiaRequestIo<'_>],
+) -> Result<Vec<Vec<NvidiaOutputAnswer>>, NvidiaGraphError> {
+    // the wait: a failure leaves the claim in flight, which fences the load as it goes back
+    claim.in_flight = true;
+    for end in ends.iter().flatten() {
+        end.synchronize()
+            .map_err(|e| NvidiaGraphError::device(&e))?;
+    }
+    let mut answers = Vec::with_capacity(requests.len());
+    for (at, (request, symbols)) in requests.iter_mut().zip(symbols).enumerate() {
+        answers.push(read_outputs_on(claim, slot + at, request, symbols, true)?);
+    }
+    claim.in_flight = false;
+    let run = claim
+        .run
+        .as_mut()
+        .ok_or(NvidiaGraphError::Invalid("run state"))?;
+    for held in run.held.iter_mut().skip(slot).take(symbols.len()) {
+        *held = false;
+    }
+    if !run.held.iter().any(|held| *held) {
+        run.retired.clear();
     }
     Ok(answers)
 }
@@ -5805,6 +6193,8 @@ mod tests {
                     ],
                     byte_tables: Vec::new(),
                     prepared: None,
+                    held: Vec::new(),
+                    retired: Vec::new(),
                 }),
                 in_flight: false,
             };
@@ -6007,6 +6397,8 @@ mod tests {
                     streams,
                     byte_tables: Vec::new(),
                     prepared: None,
+                    held: Vec::new(),
+                    retired: Vec::new(),
                 }),
                 in_flight: false,
             }

@@ -229,8 +229,8 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
         offered += usize::from(admitted);
     }
     assert_eq!(
-        offered, 35,
-        "core, telemetry/health, memory, queues/events, identity, placement, executable, model load, seats, serving support, step rows, speculative verify, cache sharing, recurrent snapshots, device span, tensor span, tensor composition, prefix transfer, batched prefill, compute precision, model encode, tensor graph, speech window, greedy rows, speech synthesis, async step, tower attachment, shared graph weights, seat lifecycle, refusal reason, chained greedy, sampled rows, seat image, prefix transfer async and disk directory"
+        offered, 36,
+        "core, telemetry/health, memory, queues/events, identity, placement, executable, model load, seats, serving support, step rows, speculative verify, cache sharing, recurrent snapshots, device span, tensor span, tensor composition, prefix transfer, batched prefill, compute precision, model encode, tensor graph, speech window, greedy rows, speech synthesis, async step, tower attachment, shared graph weights, seat lifecycle, refusal reason, chained greedy, sampled rows, seat image, prefix transfer async, disk directory and tensor graph async"
     );
 }
 
@@ -257,7 +257,7 @@ fn the_offered_groups_and_declared_predicates_are_pinned_by_name() {
     );
 }
 
-const PINNED_GROUPS: [&str; 35] = [
+const PINNED_GROUPS: [&str; 36] = [
     "core",
     "memory",
     "queues-events",
@@ -293,8 +293,9 @@ const PINNED_GROUPS: [&str; 35] = [
     "seat-image",
     "prefix-transfer-async",
     "disk-directory",
+    "tensor-graph-async",
 ];
-const PINNED_PREDICATE_BITS: &str = "0x6f9bffeffbf403";
+const PINNED_PREDICATE_BITS: &str = "0xef9bffeffbf403";
 
 #[test]
 fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
@@ -338,7 +339,8 @@ fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
         .with(CapabilityPredicate::SeatSpill)
         .with(CapabilityPredicate::PrefixTransferAsync)
         .with(CapabilityPredicate::PrefixSpill)
-        .with(CapabilityPredicate::DiskDirectory);
+        .with(CapabilityPredicate::DiskDirectory)
+        .with(CapabilityPredicate::TensorGraphAsync);
     assert_eq!(capability::declared_predicates().bits(), expected.bits());
     assert!(!capability::nvidia_capabilities(OPENED_CARD_FLOOR).async_copy);
 }
@@ -1265,6 +1267,47 @@ fn the_onnx_graph_conformance_heads_hold_on_the_card() {
     assert_eq!(v1, CheckOutcome::Held);
     assert_eq!(v2, CheckOutcome::Held);
     assert_eq!(shared, CheckOutcome::Held);
+}
+
+/// **Check 58 on the card** (ABI 67 group 47, the ADR-0013 amendment of 2026-12-01): the conformance crate's
+/// `onnx_graph_async_check` on the `onnx-graph` conformance head, the plugin in process on card 0. Two calls in flight on two
+/// seats, a third call, a run and a release `BUSY`, the calls collected in the other order answering the run alone and their own
+/// state, a collected ticket `INVALID`.
+#[test]
+#[ignore = "opens a NVIDIA card"]
+fn check_58_holds_on_the_card() {
+    use tenta_device::plugin::conformance::{CheckOutcome, onnx_graph_async_check};
+    use tenta_device::plugin::hosting::BackendAdapter;
+    use tenta_device::plugin::repr::{ModelLoadContextRepr, SourceOperationContext};
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut adapter = hosting::in_process_adapter(1).expect("the adapter builds");
+    let generation = u32::try_from(adapter.generation()).expect("a small generation");
+    let backend = adapter.create(create_info(generation)).expect("created");
+    let device = adapter
+        .open_device(backend, 1, SECURITY)
+        .expect("card 0 opens");
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        source_operation: SourceOperationContext {
+            struct_size: std::mem::size_of::<SourceOperationContext>() as u64,
+            revision: 1,
+            reserved: 0,
+            endpoint_id: 1,
+            parent_incarnation: 1,
+            row_id: 1,
+            row_incarnation: 1,
+            transport_incarnation: 1,
+            operation_nonce: 1,
+        },
+    };
+    let outcome = onnx_graph_async_check(&mut adapter, device, &context);
+    assert_eq!(outcome, CheckOutcome::Held, "check 58: {outcome:?}");
+    adapter.close_device(device).expect("closed");
+    adapter.destroy(backend).expect("destroyed");
+    executor::reset();
 }
 
 // ---- ABI 42 group 39: the refusal reason ---------------------------------------------------------------------------

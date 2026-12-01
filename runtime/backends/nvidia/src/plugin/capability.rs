@@ -110,6 +110,8 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.sampled_rows = true;
     // ABI 18 group 21 (ADR-0045, TF-P02-080 NV-2): an `onnx-graph` v1 load run on the card by the graph kernels.
     capabilities.tensor_graph = true;
+    // ABI 67 group 47: a graph call is queued on its seats' streams and collected later.
+    capabilities.tensor_graph_async = true;
     // ABI 39 group 37: several loads of one graph file hold one weights span (ADR-0013 amendment of 2026-11-01).
     capabilities.shared_graph_weights = true;
     // ABI 35 group 34 (ADR-0013 amendment of 2026-11-01, TF-P02-082): a sealed `piper-vits` voice speaks phoneme ids

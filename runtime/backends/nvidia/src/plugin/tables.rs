@@ -534,6 +534,8 @@ pub fn tables() -> PluginTables {
         // ABI 45 group 42: a step or a verify run answers its sampled pick, drawn on the card.
         sampled_rows: OptionalApiTable::present(model_tables::sampled_rows_table()),
         tensor_graph: OptionalApiTable::present(model_tables::tensor_graph_table()),
+        // ABI 67 group 47: two graph calls in flight, each on its seats' own streams.
+        tensor_graph_async: OptionalApiTable::present(model_tables::tensor_graph_async_table()),
         tower_attachment: OptionalApiTable::present(model_tables::tower_attachment_table()),
         shared_graph_weights: OptionalApiTable::present(model_tables::shared_graph_weights_table()),
         refusal_reason: OptionalApiTable::present(model_tables::refusal_reason_table()),

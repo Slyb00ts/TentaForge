@@ -427,6 +427,121 @@ extern "C" fn run_graph(
     })
 }
 
+/// **Group 47's enqueue** (ABI 67): the call is queued on its seats' streams and answered without a wait
+/// ([`graph::enqueue`]). A refused call leaves nothing in flight.
+extern "C" fn enqueue_graph(
+    seat: *const SeatContextRepr,
+    requests: SliceRepr<tenta_device::plugin::repr::GraphRequestRepr>,
+    ticket: u64,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(GroupFunction::EnqueueGraph).is_err() {
+            return Status::INVALID;
+        }
+        let mut claimed = match graph::claim_for(&seat, GroupFunction::EnqueueGraph) {
+            Ok(claimed) => claimed,
+            Err(refusal) => return refusal.cross(),
+        };
+        let max = claimed.max_requests() as usize;
+        // the seats go back whatever happens; a queue whose end was not proven fences the load as they go back
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ffi::with_graph_requests(requests, max, |lent| {
+                let ios: Vec<&mut graph::NvidiaRequestIo<'_>> =
+                    lent.iter_mut().map(|request| &mut request.io).collect();
+                graph::enqueue(&mut claimed, ticket, &ios)
+            })
+        }));
+        graph::unclaim(claimed);
+        match outcome {
+            Err(_) => Status::PANIC,
+            Ok(None) => Status::INVALID,
+            Ok(Some(Err(refusal))) => refusal.cross(),
+            Ok(Some(Ok(()))) => Status::OK,
+        }
+    })
+}
+
+/// **Group 47's poll** (ABI 67): whether the call has finished, with no wait ([`graph::poll`]).
+extern "C" fn poll_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    out: *mut tenta_device::plugin::repr::StepStateRepr,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(GroupFunction::PollGraph).is_err() || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        match graph::poll(&seat, ticket) {
+            Ok(state) => answer(out, state),
+            Err(refusal) => refusal.cross(),
+        }
+    })
+}
+
+/// **Group 47's collect** (ABI 67): waits for the call and writes its outputs as `run_graph` would ([`graph::collect`]); the ticket
+/// is retired.
+extern "C" fn collect_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    requests: SliceRepr<tenta_device::plugin::repr::GraphRequestRepr>,
+    out: *mut u64,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(GroupFunction::CollectGraph).is_err() || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let mut claimed = match graph::claim_for(&seat, GroupFunction::CollectGraph) {
+            Ok(claimed) => claimed,
+            Err(refusal) => return refusal.cross(),
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ffi::with_graph_requests(
+                requests,
+                tenta_device::plugin::graph::GRAPH_MAX_REQUESTS as usize,
+                |lent| {
+                    let mut ios: Vec<&mut graph::NvidiaRequestIo<'_>> =
+                        lent.iter_mut().map(|request| &mut request.io).collect();
+                    let answers = graph::collect(&mut claimed, ticket, &mut ios)?;
+                    for (request, rows) in lent.iter_mut().zip(&answers) {
+                        if !request.answer(rows) {
+                            return Err(graph::NvidiaGraphError::Invalid("answer"));
+                        }
+                    }
+                    Ok(answers.len() as u64)
+                },
+            )
+        }));
+        graph::unclaim(claimed);
+        match outcome {
+            Err(_) => Status::PANIC,
+            Ok(None) => Status::INVALID,
+            Ok(Some(Err(refusal))) => refusal.cross(),
+            Ok(Some(Ok(count))) => answer(out, count),
+        }
+    })
+}
+
+/// Group 47, graph calls in flight: present because [`crate::plugin::capability::nvidia_capabilities`] declares
+/// `tensor_graph_async`.
+#[must_use]
+pub(crate) fn tensor_graph_async_table() -> tenta_device::plugin::api::TensorGraphAsyncApi {
+    tenta_device::plugin::api::TensorGraphAsyncApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::TensorGraphAsyncApi>(),
+        enqueue_graph: Some(enqueue_graph),
+        poll_graph: Some(poll_graph),
+        collect_graph: Some(collect_graph),
+    }
+}
+
 /// Group 21, tensor graph: present because [`crate::plugin::capability::nvidia_capabilities`] declares
 /// `tensor_graph`.
 #[must_use]

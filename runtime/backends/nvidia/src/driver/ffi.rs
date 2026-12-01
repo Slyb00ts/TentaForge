@@ -3303,6 +3303,70 @@ impl DeviceView<'_> {
 }
 
 impl DeviceView<'_> {
+    /// **Copies `host` (pageable) into the view, ordered on `stream`** (`cuMemcpyHtoDAsync`, then a wait for `stream`): the
+    /// copy lands after everything already queued on `stream`, and the call returns once it landed, so `host` may be reused
+    /// at once (a copy from pageable memory is not promised to read its source before the call returns, on a card that
+    /// reads pageable memory least of all). Unlike [`Self::write`] it is not ordered on the legacy stream, so it does not
+    /// wait for another blocking stream's work.
+    pub fn write_on(&self, host: &[u8], stream: &Stream) -> Result<(), DriverError> {
+        if host.len() > self.len {
+            return Err(refusal(
+                "cuMemcpyHtoDAsync",
+                "the host slice is longer than the view",
+            ));
+        }
+        if !Arc::ptr_eq(&stream.card, &self.buffer.card) {
+            return Err(refusal(
+                "cuMemcpyHtoDAsync",
+                "the stream belongs to another card than the view",
+            ));
+        }
+        self.buffer.card.bind()?;
+        // SAFETY: the view lies inside the live buffer, the slice stays readable until the wait below has returned, and the
+        // stream is live.
+        self.buffer.card.driver.check("cuMemcpyHtoDAsync", unsafe {
+            (self.buffer.card.driver.entries.memcpy_htod_async)(
+                self.address(),
+                host.as_ptr().cast(),
+                host.len(),
+                stream.handle,
+            )
+        })?;
+        stream.synchronize()
+    }
+
+    /// **Copies the view into `host` (pageable), ordered on `stream`** (`cuMemcpyDtoHAsync` into pageable memory): the
+    /// call returns once the copy completed, after everything already queued on `stream`. Unlike [`Self::read`] it waits
+    /// for `stream` alone, not for another blocking stream's work.
+    pub fn read_on(&self, host: &mut [u8], stream: &Stream) -> Result<(), DriverError> {
+        if host.len() > self.len {
+            return Err(refusal(
+                "cuMemcpyDtoHAsync",
+                "the host slice is longer than the view",
+            ));
+        }
+        if !Arc::ptr_eq(&stream.card, &self.buffer.card) {
+            return Err(refusal(
+                "cuMemcpyDtoHAsync",
+                "the stream belongs to another card than the view",
+            ));
+        }
+        self.buffer.card.bind()?;
+        // SAFETY: the view lies inside the live buffer, the slice is writable for the call, and the stream is live; into
+        // pageable memory the call returns only once the copy completed, so nothing writes the slice after it.
+        self.buffer.card.driver.check("cuMemcpyDtoHAsync", unsafe {
+            (self.buffer.card.driver.entries.memcpy_dtoh_async)(
+                host.as_mut_ptr().cast(),
+                self.address(),
+                host.len(),
+                stream.handle,
+            )
+        })?;
+        stream.synchronize()
+    }
+}
+
+impl DeviceView<'_> {
     /// Queues a copy of `self.len()` bytes of `host` from `host_offset` into the view on `stream` and returns without
     /// waiting: the mirror of [`Self::read_async`]. The copy is ordered with everything already queued on the stream
     /// and before everything queued after it; `host` must stay allocated and unwritten until the copy completes.
