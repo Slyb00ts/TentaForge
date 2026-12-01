@@ -550,8 +550,9 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
 
 /// **A graph load computes one binary16 term an operand, `f32`, or nothing else** (ADR-0050 amendment of 2026-12-01): the
 /// speech plans the host sends resolve to their terms; the operand pairs (`FP16` with `parameters[0]` = 0) and any other
-/// format are not computed (a required one refused, a preferred one answered `NATIVE`), a role a graph has no part for is
-/// honoured only as `NATIVE`, and the two activation roles name one format.
+/// format are not computed (a required one refused, a preferred one answered `f32`, not computed, which the host admits and
+/// pins as `--precision exact`), a role a graph has no part for is honoured only as `NATIVE`, and the two activation roles
+/// name one format.
 #[test]
 fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
     use crate::precision::{ONE_OPERAND_TERM, resolve_graph_plan};
@@ -578,16 +579,86 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
         assert!(honoured(&answers));
     }
     assert_eq!(resolve_graph_plan_on(&[]).expect("no plan").0, 0);
-    // The pairs and other formats: refused where required, NATIVE where preferred, the operands as they are.
+    // The pairs and other formats: refused where required, f32 (not computed) where preferred, the operands as they are. The
+    // host admits that answer, and its pin is `--precision exact`'s, whose bits it computes.
+    let exact = both(Role::REQUIRED, 0, 0);
+    let (_, exact_answers) = resolve_graph_plan_on(&exact).expect("exact");
+    let pin_of = |answers: &[Role]| {
+        tenta_serving::composition::graph_conv_configuration(
+            &tenta_core_types::ContentHash::new(
+                tenta_core_types::SchemaId::new("a-graph", 1).expect("schema"),
+                [7; 32],
+            ),
+            answers,
+        )
+        .expect("pin")
+    };
     for (encoding, terms) in [(PLAN_FP16, 0), (PLAN_FP16, 2), (PLAN_INT8, 0)] {
         assert!(resolve_graph_plan_on(&both(Role::REQUIRED, encoding, terms)).is_err());
-        let (got, answers) =
-            resolve_graph_plan_on(&both(Role::PREFERRED, encoding, terms)).expect("preferred");
+        let asked = both(Role::PREFERRED, encoding, terms);
+        let (got, answers) = resolve_graph_plan_on(&asked).expect("preferred");
         assert_eq!(got, 0, "encoding {encoding} terms {terms}");
-        assert!(
-            answers
-                .iter()
-                .all(|a| (a.encoding, a.reason) == (Role::NATIVE, Role::REASON_NOT_COMPUTED))
+        assert!(answers.iter().all(
+            |a| (a.encoding, a.parameters, a.reason) == (0, [0; 4], Role::REASON_NOT_COMPUTED)
+        ));
+        assert_eq!(
+            tenta_device::plugin::repr::admit_precision_answer(
+                &asked,
+                &answers,
+                tenta_device::plugin::groups::GroupFunction::SetPrecisionPlan
+            ),
+            Ok(())
+        );
+        assert_eq!(pin_of(&answers), pin_of(&exact_answers));
+    }
+    // A preferred pair decides nothing: beside a computed one term (preferred or required, in either order) the pass is one term
+    // and the pair is answered NATIVE, not computed.
+    let pair_then_one = [
+        Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, PLAN_FP16, [0; 4]),
+        Role::request(
+            role::DECODE_ACTIVATION,
+            Role::PREFERRED,
+            PLAN_FP16,
+            [1, 0, 0, 0],
+        ),
+    ];
+    let one_then_pair = [
+        Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            PLAN_FP16,
+            [1, 0, 0, 0],
+        ),
+        Role::request(role::DECODE_ACTIVATION, Role::PREFERRED, PLAN_FP16, [0; 4]),
+    ];
+    let pair_then_required_one = [
+        pair_then_one[0],
+        Role::request(
+            role::DECODE_ACTIVATION,
+            Role::REQUIRED,
+            PLAN_FP16,
+            [1, 0, 0, 0],
+        ),
+    ];
+    for (plan, pair) in [
+        (&pair_then_one, 0),
+        (&one_then_pair, 1),
+        (&pair_then_required_one, 0),
+    ] {
+        let (terms, answers) = resolve_graph_plan_on(plan).expect("the pass is one term");
+        assert_eq!(terms, ONE_OPERAND_TERM);
+        assert_eq!(
+            (answers[pair].encoding, answers[pair].reason),
+            (Role::NATIVE, Role::REASON_NOT_COMPUTED)
+        );
+        assert_eq!(answers[1 - pair].reason, Role::REASON_HONOURED);
+        assert_eq!(
+            tenta_device::plugin::repr::admit_precision_answer(
+                plan,
+                &answers,
+                tenta_device::plugin::groups::GroupFunction::SetPrecisionPlan
+            ),
+            Ok(())
         );
     }
     // One format for the two roles: a preferred second one that differs is coupled, a required one refused.
@@ -663,11 +734,8 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
     let (terms, answers) =
         resolve_graph_plan(&both(Role::PREFERRED, PLAN_FP16, 1), false).expect("preferred");
     assert_eq!(terms, 0);
-    assert!(
-        answers
-            .iter()
-            .all(|a| (a.encoding, a.reason) == (Role::NATIVE, Role::REASON_NOT_COMPUTED))
-    );
+    assert!(answers.iter().all(|a| (a.encoding, a.parameters, a.reason)
+        == (0, [0; 4], Role::REASON_NOT_COMPUTED)));
     assert!(crate::precision::asks_one_term(&both(
         Role::PREFERRED,
         PLAN_FP16,

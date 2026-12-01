@@ -241,8 +241,11 @@ pub(crate) fn asks_one_term(plan: &[Role]) -> bool {
 /// activation roles name one format (a graph has one pass): `NATIVE`, `f32` or nothing is each operand as it is; `FP16` with
 /// `parameters[0]` = 1 is one binary16 term an operand. `FP16` with `parameters[0]` = 0 (the operand pairs of 2026-11-04) and
 /// every other format are not computed, and so is one term where `one_term_computes` is false (the device's one-term library
-/// did not compile). `NATIVE` and `f32` are one format for the coupling. Any other role is honoured only as `NATIVE`: a graph has
-/// no such part. A required entry not computed is the `Err`, naming it.
+/// did not compile). A preferred activation entry not computed takes the format the other entries choose and decides none: where
+/// that is `f32` (or nothing) it is answered `f32`, not computed, so the pin, which hashes the answered encodings, is
+/// `--precision exact`'s, as the bits are (an answer may say honoured only for the encoding asked); beside one term it is answered
+/// `NATIVE`, not computed. `NATIVE` and `f32` are one format for the coupling. Any other role is honoured only as `NATIVE`: a graph
+/// has no such part. A required entry not computed is the `Err`, naming it.
 ///
 /// # Errors
 /// The first required entry that is not computed or of an unknown role.
@@ -253,6 +256,7 @@ pub(crate) fn resolve_graph_plan(
     let mut terms = 0;
     let mut chosen: Option<(u32, u64)> = None;
     let mut answers = Vec::with_capacity(plan.len());
+    let mut uncomputed = Vec::new();
     for entry in plan {
         let refuse = |why: &str| {
             Err(format!(
@@ -293,12 +297,23 @@ pub(crate) fn resolve_graph_plan(
                     "has no such part"
                 });
             }
-            let reason = if activation {
-                Role::REASON_NOT_COMPUTED
-            } else {
-                Role::REASON_NOT_IN_MODEL
-            };
-            answers.push(Role::answer(entry, Role::NATIVE, [0; 4], reason));
+            if !activation {
+                answers.push(Role::answer(
+                    entry,
+                    Role::NATIVE,
+                    [0; 4],
+                    Role::REASON_NOT_IN_MODEL,
+                ));
+                continue;
+            }
+            // a preferred activation format not computed decides nothing: its answer waits for the pass's format
+            uncomputed.push(answers.len());
+            answers.push(Role::answer(
+                entry,
+                Role::NATIVE,
+                [0; 4],
+                Role::REASON_NOT_COMPUTED,
+            ));
             continue;
         }
         if activation {
@@ -329,6 +344,12 @@ pub(crate) fn resolve_graph_plan(
             entry.parameters,
             Role::REASON_HONOURED,
         ));
+    }
+    // the exact kernels run where no entry chose one term: an entry not computed is answered `f32` there
+    if terms == 0 {
+        for at in uncomputed {
+            answers[at].encoding = STATE_F32;
+        }
     }
     Ok((terms, answers))
 }
