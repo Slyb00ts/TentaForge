@@ -278,6 +278,11 @@ fn the_encode_group_follows_device_admission_and_has_a_real_table() {
     assert!(!capability::apple_capabilities(None).model_encode_mean);
     assert!(capability::apple_capabilities(Some(&M4)).model_encode);
     assert!(capability::apple_capabilities(Some(&M4)).model_encode_mean);
+    // ABI 68: the post-norm encoder lays out the first position, so the device declares it
+    assert!(!capability::apple_capabilities(None).model_encode_first);
+    assert!(
+        capability::declared_predicates(Some(&M4)).holds(CapabilityPredicate::ModelEncodeFirst)
+    );
     assert!(capability::declared_predicates(Some(&M4)).holds(CapabilityPredicate::ModelEncode));
     assert!(capability::declared_predicates(Some(&M4)).holds(CapabilityPredicate::TensorGraph));
     assert!(!capability::declared_predicates(None).holds(CapabilityPredicate::TensorGraph));

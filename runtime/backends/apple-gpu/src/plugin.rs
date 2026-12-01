@@ -1625,9 +1625,14 @@ extern "C" fn encode(
         ) else {
             return Status::INVALID;
         };
-        // ABI 68: no first position is laid out here (`model-encode-first` undeclared)
+        // ABI 68: only the post-norm encoder lays out the first position; any other engine refuses the code by
+        // name before any work (`model-encode-first` is the device's declaration)
         if tenta_device::plugin::repr::names_first_hidden(&inputs) {
-            return Status::UNSUPPORTED;
+            match executor::backend().lays_out_first(executable, &seat) {
+                Ok(true) => {}
+                Ok(false) => return Status::UNSUPPORTED,
+                Err(refusal) => return refusal.refused(),
+            }
         }
         if outputs.len != inputs.len() || !ffi::can_write(out) {
             return Status::INVALID;

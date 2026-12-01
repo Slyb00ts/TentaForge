@@ -60,6 +60,19 @@ impl AppleBackend {
         Ok(record.window.min(window as u64))
     }
 
+    /// **Whether the model's engine lays out the first position** (ABI 68): the post-norm encoder alone.
+    pub(crate) fn lays_out_first(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+    ) -> AppleResult<bool> {
+        let (model, _) = self.encode_model(executable, seat, GroupFunction::Encode)?;
+        Ok(self
+            .engines
+            .get(&model)
+            .is_some_and(|record| record.engine.lays_out_first()))
+    }
+
     pub(crate) fn encode(
         &mut self,
         executable: ExecutableHandle,

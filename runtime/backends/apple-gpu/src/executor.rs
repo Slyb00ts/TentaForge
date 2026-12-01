@@ -1096,6 +1096,20 @@ impl AppleBackend {
             positions,
             chunk,
         )?;
+        // **A post-norm encoder's working set is its own** (kind 15, `crate::post_norm`): the vectors and one pass's
+        // rows at the window, the same for any number of seats. Read off the manifest's profile the word is asked
+        // beside; asked from the shape alone the shape's engine is priced.
+        if let Some((manifest, _)) = model
+            && tenta_execution_artifact::ExecutionManifest::decode(manifest).is_ok_and(|manifest| {
+                manifest.profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME
+            })
+        {
+            let page = self
+                .figures(self.record(device)?)
+                .page
+                .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
+            working = placement::post_norm_working_set(shape, seats, positions, page)?;
+        }
         // **Under the W8A8 plan the weights on the device are the arena and its int8 copies** (ABI 57's
         // `device_weight_bytes`, 2026-11-19): a byte a weight and a scale a row for every plane the product rewrites,
         // made at the seal and held for the model's life (18.6 GB beside the Qwen 3.8 27B's 16.6 GB arena). Priced
@@ -1343,6 +1357,7 @@ impl AppleBackend {
         // write, by name. The dense and the hybrid engine stream.
         tiers::refuse_streaming_a_resident_engine(manifest.schedule_class)?;
         tiers::refuse_streaming_an_encoder(&shape)?;
+        tiers::refuse_streaming_a_post_norm_encoder(&manifest.profile.name)?;
         // The arena placed whole goes first: its memory is what the parts are placed in. A part that
         // cannot be placed after that fails the load, which then holds no arena.
         session.set_tiers_pending()?;
@@ -3356,6 +3371,38 @@ fn cut_engine(
                 model,
             )?,
             window: 1,
+            chunk: 1,
+            shares: BTreeMap::new(),
+            snapshot_budget: 0,
+            transfer: transfer_words::TransferState::default(),
+            parked: park_words::ParkedStore::default(),
+            moves: transfer_async_words::AsyncMoves::default(),
+        });
+    }
+    // **A post-norm encoder** (kind 15, ADR-0043 amendment of 2026-12-01) is cut from its planes, read in place,
+    // and its vectors by source name: its seats are the policy's and hold nothing between calls, and its window is
+    // the rows one encode pass holds.
+    if model.metadata.post_norm.is_some() {
+        if model.arena.stream().is_some() {
+            return Err(AppleRefusal::NotComputed(
+                "a post-norm encoder reads its planes in place: its weights do not stream"
+                    .to_owned(),
+            ));
+        }
+        let window =
+            usize::try_from(policy.selected_context).map_err(|_| AppleRefusal::OutOfRange)?;
+        let seats = usize::try_from(policy.seats).map_err(|_| AppleRefusal::OutOfRange)?;
+        let engine = PlatformEngine::cut_post_norm(
+            device,
+            &model.metadata,
+            (weights_base, weights_length),
+            constants,
+            (seats, window),
+            (model.precision.account_cap, owner),
+        )?;
+        return Ok(EngineRecord {
+            engine: with_prompt_int8(engine, model)?,
+            window: policy.selected_context,
             chunk: 1,
             shares: BTreeMap::new(),
             snapshot_budget: 0,

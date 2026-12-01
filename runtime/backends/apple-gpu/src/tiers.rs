@@ -211,6 +211,19 @@ pub(crate) fn refuse_streaming_an_encoder(
     ))
 }
 
+/// **The post-norm encoder reads its planes in place and streams none** (kind 15, `crate::post_norm`): a host that set
+/// a disk tier on it is refused by name before the arena is placed, as an encoder is.
+pub(crate) fn refuse_streaming_a_post_norm_encoder(profile: &str) -> AppleResult<()> {
+    if profile != tenta_execution_artifact::POST_NORM_PROFILE_NAME {
+        return Ok(());
+    }
+    Err(AppleRefusal::NotComputed(
+        "a post-norm encoder reads its planes in place and streams none: one past the device's memory is not run \
+         by this backend"
+            .to_owned(),
+    ))
+}
+
 /// **The dense and the hybrid engine stream layers**: a manifest of another schedule class (a speech
 /// model's, a vision tower's), whose engine holds every layer in memory, is refused by name.
 pub(crate) fn refuse_streaming_a_resident_engine(schedule_class: u32) -> AppleResult<()> {

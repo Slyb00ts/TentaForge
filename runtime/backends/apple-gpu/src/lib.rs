@@ -286,6 +286,13 @@ mod whisper;
 mod vision;
 
 #[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod post_norm;
+
+#[cfg(all(
     test,
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
@@ -293,6 +300,13 @@ mod vision;
 ))]
 mod vision_tests;
 
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod post_norm_tests;
 #[cfg(all(
     test,
     feature = "apple-gpu",

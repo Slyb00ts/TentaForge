@@ -341,6 +341,10 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // ADR-0043 whole-input encoding and ABI 19 mean pooling on verified resident encoder profiles.
     capabilities.model_encode = facts.unified_memory;
     capabilities.model_encode_mean = facts.unified_memory;
+    // ABI 68 (ADR-0013 amendment of 2026-12-01 on the first position): the post-norm cross-encoder (profile kind 15,
+    // `crate::post_norm`) answers the first position's hidden row; the declaration is the device's, so any other
+    // engine refuses the code `UNSUPPORTED` before any work (`plugin::encode`).
+    capabilities.model_encode_first = facts.unified_memory;
     // ADR-0045: the ABI 18 tensor graph group. `crate::graph_host` and `executor::graph_words` load
     // an `onnx-graph` head admitted by the shared GPU table at f32 and `crate::graph_engine` runs
     // its program, one dispatch a node; `plugin::tensor_graph_table` offers `begin_graph_load`

@@ -1,0 +1,806 @@
+// =============================================================================
+// File: post_norm_tests.rs
+// Description: The Metal post-norm encoder against an independent f64 definition of a seeded small encoder, a sequence's bits alone and beside others in one pass, its refusals, and (ignored) the converted Polish reranker through group 20 against the frozen Hugging Face logits.
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib post_norm
+// =============================================================================
+
+use crate::device::MetalDevice;
+use crate::device_tests::DEVICE;
+use crate::post_norm::PostNormEngine;
+use crate::refusal::AppleRefusal;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_device::plugin::repr::{
+    ENCODE_OUTPUT_FIRST_HIDDEN, ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN,
+    ENCODE_OUTPUT_SELECTED_LOGITS,
+};
+use tenta_execution_artifact::{
+    PostNormMetadata, PostNormSourceSpan, ResidentMetadata, post_norm_layout,
+    post_norm_resident_metadata, post_norm_source_dimensions, post_norm_source_names,
+};
+
+fn hash(domain: &str) -> ContentHash {
+    ContentHash::new(SchemaId::new(domain, 1).expect("schema"), [4; 32])
+}
+
+/// A small encoder of the head width the kernels compute: width 128, two heads of 64, feed-forward 256, two layers,
+/// a position table of 1,100 rows (past one block of 1,024 keys), 40 words.
+fn small() -> PostNormMetadata {
+    PostNormMetadata {
+        hidden: 128,
+        heads: 2,
+        feed_forward: 256,
+        layers: 2,
+        positions: 1100,
+        vocabulary: 40,
+        epsilon_bits: 1e-5_f32.to_bits(),
+        classes: 1,
+    }
+}
+
+/// A seeded "file": its sources' spans, its bytes and each tensor's values by name.
+type Seeded = (Vec<PostNormSourceSpan>, Vec<u8>, Vec<(String, Vec<f32>)>);
+
+/// Every tensor of `block` with seeded values (norm weights near one), laid end to end in a "file".
+fn seeded(block: &PostNormMetadata) -> Seeded {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 40) as f32 / (1_u64 << 24) as f32) - 0.5
+    };
+    let (mut spans, mut file, mut named) = (Vec::new(), Vec::new(), Vec::new());
+    for name in post_norm_source_names(block) {
+        let dimensions = post_norm_source_dimensions(block, &name).expect("dimensions");
+        let count = dimensions.iter().product::<u64>() as usize;
+        let values: Vec<f32> = (0..count)
+            .map(|_| {
+                let value = next();
+                if name.ends_with("norm.weight") {
+                    1.0 + 0.2 * value
+                } else {
+                    0.2 * value
+                }
+            })
+            .collect();
+        spans.push(PostNormSourceSpan {
+            name: name.clone(),
+            offset: file.len() as u64,
+            length: (count * 4) as u64,
+            dimensions,
+            content_hash: hash("tentaforge-model-source"),
+        });
+        file.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+        named.push((name, values));
+    }
+    (spans, file, named)
+}
+
+/// **A sealed image of `block` over `file`**: the metadata of the spans `file`'s tensors take, and the weights and
+/// constants spans the producer lays out.
+fn image(
+    block: PostNormMetadata,
+    spans: &[PostNormSourceSpan],
+    file: &[u8],
+) -> (ResidentMetadata, Vec<u8>, Vec<u8>) {
+    let metadata =
+        post_norm_resident_metadata(block, hash("model-snapshot"), &hash("gguf-artifact"), spans)
+            .expect("the metadata");
+    let (weight_length, constants_end) = post_norm_layout(&metadata).expect("the layout");
+    let mut weights = vec![0_u8; weight_length as usize];
+    let mut constants = vec![0_u8; constants_end as usize];
+    for source in &metadata.sources {
+        let from = source.source_byte_offset as usize;
+        let payload = &file[from..from + source.source_byte_length as usize];
+        let to = source.destination_offset as usize;
+        let span = if source.destination_span == 0 {
+            &mut weights
+        } else {
+            &mut constants
+        };
+        span[to..to + payload.len()].copy_from_slice(payload);
+    }
+    (metadata, weights, constants)
+}
+
+/// `erf` in `f64` by its Taylor series (every input here is far inside its reach).
+fn erf(x: f64) -> f64 {
+    if x.abs() > 5.0 {
+        return x.signum();
+    }
+    let (mut term, mut sum, square) = (x, x, x * x);
+    for n in 1..200 {
+        term *= -square / n as f64;
+        let next = term / (2 * n + 1) as f64;
+        sum += next;
+        if next.abs() < 1e-18 {
+            break;
+        }
+    }
+    sum * 2.0 / std::f64::consts::PI.sqrt()
+}
+
+/// **The definition in `f64`, written apart from the engine**: every row of the final hidden state.
+fn definition(block: &PostNormMetadata, named: &[(String, Vec<f32>)], tokens: &[u32]) -> Vec<f64> {
+    let get = |name: &str| -> Vec<f64> {
+        named
+            .iter()
+            .find(|(n, _)| n == name)
+            .expect(name)
+            .1
+            .iter()
+            .map(|v| f64::from(*v))
+            .collect()
+    };
+    let (h, heads) = (block.hidden as usize, block.heads as usize);
+    let d = h / heads;
+    let eps = f64::from(f32::from_bits(block.epsilon_bits));
+    let norm = |x: &mut [f64], prefix: &str| {
+        let (w, b) = (
+            get(&format!("{prefix}.weight")),
+            get(&format!("{prefix}.bias")),
+        );
+        for row in x.chunks_exact_mut(h) {
+            let mean = row.iter().sum::<f64>() / h as f64;
+            let var = row.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / h as f64;
+            for (i, value) in row.iter_mut().enumerate() {
+                *value = (*value - mean) / (var + eps).sqrt() * w[i] + b[i];
+            }
+        }
+    };
+    let linear = |x: &[f64], prefix: &str, rows: usize, columns: usize| -> Vec<f64> {
+        let (w, b) = (
+            get(&format!("{prefix}.weight")),
+            get(&format!("{prefix}.bias")),
+        );
+        x.chunks_exact(columns)
+            .flat_map(|row| {
+                (0..rows)
+                    .map(|r| {
+                        b[r] + (0..columns)
+                            .map(|c| w[r * columns + c] * row[c])
+                            .sum::<f64>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let n = tokens.len();
+    let (table, positions) = (get("token_embd.weight"), get("position_embd.weight"));
+    let mut x: Vec<f64> = (0..n)
+        .flat_map(|t| (0..h).map(move |i| (t, i)))
+        .map(|(t, i)| table[tokens[t] as usize * h + i] + positions[t * h + i])
+        .collect();
+    norm(&mut x, "token_embd_norm");
+    let f = block.feed_forward as usize;
+    for layer in 0..block.layers {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let (q, k, v) = (
+            linear(&x, &p("attn_q"), h, h),
+            linear(&x, &p("attn_k"), h, h),
+            linear(&x, &p("attn_v"), h, h),
+        );
+        let mut context = vec![0.0; n * h];
+        for head in 0..heads {
+            for i in 0..n {
+                let scores: Vec<f64> = (0..n)
+                    .map(|j| {
+                        (0..d)
+                            .map(|e| q[i * h + head * d + e] * k[j * h + head * d + e])
+                            .sum::<f64>()
+                            / (d as f64).sqrt()
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                for e in 0..d {
+                    context[i * h + head * d + e] = (0..n)
+                        .map(|j| weights[j] * v[j * h + head * d + e])
+                        .sum::<f64>()
+                        / total;
+                }
+            }
+        }
+        let attended = linear(&context, &p("attn_output"), h, h);
+        for (x, a) in x.iter_mut().zip(&attended) {
+            *x += a;
+        }
+        norm(&mut x, &p("attn_output_norm"));
+        let up: Vec<f64> = linear(&x, &p("ffn_up"), f, h)
+            .into_iter()
+            .map(|u| 0.5 * u * (1.0 + erf(u / std::f64::consts::SQRT_2)))
+            .collect();
+        let down = linear(&up, &p("ffn_down"), h, f);
+        for (x, a) in x.iter_mut().zip(&down) {
+            *x += a;
+        }
+        norm(&mut x, &p("layer_output_norm"));
+    }
+    x
+}
+
+/// A small engine over a seeded image, its weights in an arena buffer at offset zero, cut at `window` rows.
+fn small_engine(
+    device: &MetalDevice,
+    window: usize,
+) -> (
+    PostNormEngine,
+    crate::device::MetalBuffer,
+    Vec<(String, Vec<f32>)>,
+) {
+    let block = small();
+    let (spans, file, named) = seeded(&block);
+    let (metadata, weights, constants) = image(block, &spans, &file);
+    let mut arena = device.allocate(weights.len()).expect("the arena");
+    arena.write(&weights).expect("the weights");
+    let engine = PostNormEngine::from_resident(
+        device,
+        &metadata,
+        (0, weights.len()),
+        &constants,
+        (2, window),
+        (0, 0),
+    )
+    .expect("the engine");
+    (engine, arena, named)
+}
+
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|value| value.to_bits()).collect()
+}
+
+/// **The engine answers the definition, and a sequence's answer is the same bits in any pass.** A seeded small
+/// encoder's first, last and mean rows agree with the `f64` definition within `2e-4`, for a short sequence and for one
+/// of 1,030 tokens (two blocks of keys); each input encoded alone answers the same bits as inside one call beside the
+/// others, in either order, and on a second call.
+///
+/// **Mutation caught.** Dropping the position row, the attention scale, either residual, a bias, or the tanh GELU in
+/// place of the exact one moves a value far past the bound; an attention that reads past its own sequence's keys
+/// breaks the bits beside another sequence.
+#[test]
+fn the_engine_answers_the_f64_definition_and_the_same_bits_in_any_pass() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let (mut engine, arena, named) = small_engine(&device, 1100);
+    let block = small();
+    let h = block.hidden as usize;
+    let short = [0_u32, 7, 39, 3, 3, 21, 2];
+    let long: Vec<u32> = (0..1030).map(|i| (i * 7 + 3) % 40).collect();
+    let one = [11_u32];
+    for tokens in [&short[..], &long, &one] {
+        let want = definition(&block, &named, tokens);
+        let n = tokens.len();
+        let mean: Vec<f64> = (0..h)
+            .map(|c| (0..n).map(|r| want[r * h + c]).sum::<f64>() / n as f64)
+            .collect();
+        for (output, row) in [
+            (ENCODE_OUTPUT_FIRST_HIDDEN, &want[..h]),
+            (ENCODE_OUTPUT_HIDDEN, &want[(n - 1) * h..]),
+            (ENCODE_OUTPUT_MEAN_HIDDEN, &mean[..]),
+        ] {
+            let got = engine
+                .encode(&device, &arena, 0, &[tokens], output)
+                .expect("encode")
+                .remove(0);
+            assert_eq!(got.len(), h);
+            for (index, (got, want)) in got.iter().zip(row).enumerate() {
+                assert!(
+                    (f64::from(*got) - want).abs() < 2e-4,
+                    "{n} tokens, output {output}, value {index}: {got} against {want}"
+                );
+            }
+        }
+    }
+    for output in [
+        ENCODE_OUTPUT_FIRST_HIDDEN,
+        ENCODE_OUTPUT_HIDDEN,
+        ENCODE_OUTPUT_MEAN_HIDDEN,
+    ] {
+        let alone: Vec<Vec<u32>> = [&short[..], &long, &one]
+            .iter()
+            .map(|tokens| {
+                bits(
+                    &engine
+                        .encode(&device, &arena, 0, &[tokens], output)
+                        .expect("alone")[0],
+                )
+            })
+            .collect();
+        let together = engine
+            .encode(&device, &arena, 1, &[&short, &long, &one], output)
+            .expect("together");
+        let reversed = engine
+            .encode(&device, &arena, 0, &[&one, &long, &short], output)
+            .expect("reversed");
+        for (index, answer) in together.iter().enumerate() {
+            assert_eq!(bits(answer), alone[index], "output {output} input {index}");
+            assert_eq!(bits(&reversed[2 - index]), alone[index]);
+        }
+    }
+}
+
+/// **A call past one pass is cut into passes in input order, with the same bits**: at a window of 16 rows, five
+/// inputs of 7, 9, 16, 1 and 5 tokens take four passes and answer what each answers alone.
+#[test]
+fn a_call_past_the_window_is_cut_into_passes_with_the_same_bits() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let (mut engine, arena, _) = small_engine(&device, 16);
+    let inputs: Vec<Vec<u32>> = [7_u32, 9, 16, 1, 5]
+        .iter()
+        .map(|n| (0..*n).map(|i| (i * 13 + n) % 40).collect())
+        .collect();
+    let slices: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+    let together = engine
+        .encode(&device, &arena, 0, &slices, ENCODE_OUTPUT_FIRST_HIDDEN)
+        .expect("together");
+    for (input, answer) in slices.iter().zip(&together) {
+        let alone = engine
+            .encode(&device, &arena, 0, &[input], ENCODE_OUTPUT_FIRST_HIDDEN)
+            .expect("alone");
+        assert_eq!(bits(answer), bits(&alone[0]));
+    }
+}
+
+/// **What the engine refuses, before any work**: selected logits (no vocabulary head), an empty input, a token past the
+/// vocabulary, an input past the window, a seat past the policy's; an image without the block or with a head width the
+/// attention does not compute is refused at the cut.
+#[test]
+fn the_engine_refuses_what_it_cannot_encode() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let (engine, _arena, _) = small_engine(&device, 16);
+    assert_eq!(
+        engine.check_encode(0, &[1], ENCODE_OUTPUT_SELECTED_LOGITS, &[]),
+        Err(AppleRefusal::NoEngine(
+            "a post-norm encoder has no vocabulary head: it answers hidden rows only"
+        ))
+    );
+    for (seat, tokens, selected) in [
+        (0, &[][..], &[][..]),
+        (0, &[40][..], &[][..]),
+        (0, &[1; 17][..], &[][..]),
+        (0, &[1][..], &[1][..]),
+    ] {
+        assert!(
+            engine
+                .check_encode(seat, tokens, ENCODE_OUTPUT_FIRST_HIDDEN, selected)
+                .is_err()
+        );
+    }
+    assert!(
+        engine
+            .check_encode(2, &[1], ENCODE_OUTPUT_FIRST_HIDDEN, &[])
+            .is_err()
+    );
+    assert!(
+        engine
+            .check_encode(1, &[1; 16], ENCODE_OUTPUT_FIRST_HIDDEN, &[])
+            .is_ok()
+    );
+    let block = small();
+    let (spans, file, _) = seeded(&block);
+    let (metadata, weights, constants) = image(block.clone(), &spans, &file);
+    let cut = |metadata: &ResidentMetadata| {
+        PostNormEngine::from_resident(
+            &device,
+            metadata,
+            (0, weights.len()),
+            &constants,
+            (2, 16),
+            (0, 0),
+        )
+        .err()
+    };
+    let mut blockless = metadata.clone();
+    blockless.post_norm = None;
+    assert!(cut(&blockless).is_some());
+    let narrow = PostNormMetadata { heads: 4, ..block };
+    let (spans, file, _) = seeded(&narrow);
+    let (metadata, _, _) = image(narrow, &spans, &file);
+    assert!(matches!(cut(&metadata), Some(AppleRefusal::NotComputed(_))));
+}
+
+/// **The converted Polish reranker, loaded as the host loads it**: admitted, produced (`ManifestProducer::produce`
+/// hands kind 15 to `produce_post_norm`), uploaded, sealed over `seats` seats at a `window`-row pass and bound.
+struct Reranker {
+    adapter: tenta_device::plugin::hosting::InProcessAdapter,
+    executable: tenta_device::plugin::repr::ExecutableHandle,
+    seat: tenta_device::plugin::repr::SeatContextRepr,
+    /// The classifier's tensors from the file, in `f64`: the dense layer, its bias, the output row, its bias.
+    classifier: [Vec<f64>; 4],
+    device: tenta_device::plugin::repr::DeviceHandle,
+    shape: tenta_device::plugin::repr::ModelShapeRepr,
+    /// The manifest and the resident metadata the load was produced with.
+    manifest: Vec<u8>,
+    metadata: Vec<u8>,
+}
+
+const RERANKER: &str = "bench/polish-reranker-roberta-v3-f32.gguf";
+
+const ENVELOPE: tenta_device::plugin::repr::SecurityEnvelope =
+    tenta_device::plugin::repr::SecurityEnvelope {
+        security_context: 1,
+        tenant: 1,
+    };
+
+extern "C" fn no_parent(
+    _context: *mut core::ffi::c_void,
+    _request: *const tenta_device::plugin::repr::SourceParentRequest,
+    _reply: *mut tenta_device::plugin::repr::SourceParentReply,
+) -> tenta_device::plugin::status::Status {
+    tenta_device::plugin::status::Status::INVALID
+}
+
+fn operation(row: u64) -> tenta_device::plugin::repr::SourceOperationContext {
+    tenta_device::plugin::repr::SourceOperationContext {
+        struct_size: std::mem::size_of::<tenta_device::plugin::repr::SourceOperationContext>()
+            as u64,
+        revision: 1,
+        reserved: 0,
+        endpoint_id: 1,
+        parent_incarnation: 1,
+        row_id: row,
+        row_incarnation: row,
+        transport_incarnation: 1,
+        operation_nonce: row,
+    }
+}
+
+impl Reranker {
+    fn open(window: u64, seats: u32) -> Self {
+        use tenta_device::plugin::api::BackendCreateInfo;
+        use tenta_device::plugin::hosting::{
+            BackendAdapter, SourceModelBeginReply, SourceParentInstallReply, TrustedModelTransport,
+        };
+        use tenta_device::plugin::repr::{
+            ContentHashRepr, ModelLoadContextRepr, SeatContextRepr, SourceOperationContext,
+            SourceParentEndpoint, WorkspacePolicyRepr,
+        };
+        use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
+        use tenta_serving::producer::ManifestProducer;
+        let path = tenta_test_models::path(RERANKER);
+        assert!(
+            std::path::Path::new(&path).is_file(),
+            "missing the converted reranker {path}"
+        );
+        let mut original = ModelAdmissionBody::prepare();
+        assert!(
+            AdmittedModel::admit(&mut original, std::path::Path::new(&path)),
+            "admitted: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = std::rc::Rc::clone(original.model().expect("the admitted model"));
+        let snapshot = tenta_serving::post_norm_artifact::post_norm_load_snapshot(&model)
+            .expect("the snapshot");
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        let produced = ManifestProducer::produce(&model, &schema).expect("a manifest");
+        let manifest_bytes = produced.manifest().encode().expect("encoded");
+        let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
+        let admitted = crate::hosting::register(
+            &mut tenta_device::plugin::registry::AdapterRegistry::new(),
+            &crate::plugin::tables(),
+        )
+        .expect("registered");
+        let mut adapter =
+            crate::hosting::in_process_adapter(admitted.generation()).expect("an adapter");
+        let backend = adapter
+            .create(BackendCreateInfo {
+                struct_size: std::mem::size_of::<BackendCreateInfo>(),
+                abi_version: tenta_device::plugin::version::PLUGIN_ABI_VERSION,
+                generation: u32::try_from(adapter.generation()).expect("small"),
+                security: ENVELOPE,
+            })
+            .expect("created");
+        let physical = crate::hosting::default_physical_device().expect("the GPU");
+        let device = adapter
+            .open_device(backend, physical, ENVELOPE)
+            .expect("opened");
+        static PARENT: u8 = 1;
+        let endpoint = SourceParentEndpoint {
+            struct_size: std::mem::size_of::<SourceParentEndpoint>(),
+            revision: 1,
+            reserved: 0,
+            context: std::ptr::from_ref(&PARENT).cast_mut().cast(),
+            callback: Some(no_parent),
+        };
+        let installation = SourceOperationContext {
+            row_id: 0,
+            row_incarnation: 0,
+            operation_nonce: 0,
+            ..operation(1)
+        };
+        let mut install_reply: Option<SourceParentInstallReply> = None;
+        adapter
+            .install_source_parent(device, &endpoint, &installation, &mut install_reply)
+            .expect("installed");
+        let policy = WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind: WorkspacePolicyRepr::POOL_WHOLE,
+            pool_reserved: 0,
+            pool_value: 0,
+            weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats,
+            seats_reserved: 0,
+            selected_context: window,
+            prefill_chunk_tokens: 512,
+        };
+        let context = ModelLoadContextRepr {
+            struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+            security: ENVELOPE,
+            device_incarnation: device.generation(),
+            source_operation: operation(4),
+        };
+        let mut reply: Option<SourceModelBeginReply> = None;
+        let pair = adapter
+            .begin_model_load(
+                device,
+                &context,
+                &manifest_bytes,
+                artifact_hash,
+                &snapshot,
+                &policy,
+                &mut reply,
+            )
+            .expect("begun");
+        produced
+            .upload(&model, |chunk| -> Result<(), Box<dyn std::error::Error>> {
+                adapter.write_model_chunk(
+                    pair.load,
+                    &context,
+                    chunk.component,
+                    chunk.offset,
+                    chunk.bytes,
+                    ContentHashRepr::of(&chunk.hash)?,
+                )?;
+                Ok(())
+            })
+            .expect("uploaded");
+        let sealed = adapter
+            .seal_model(pair.load, pair.workspace, &context)
+            .expect("sealed");
+        let executable = adapter
+            .compile_region(device, &tenta_device::plugin::repr::ArtifactRepr::NULL)
+            .expect("a region from no artifact");
+        let world = tenta_device::plugin::conformance::ConformanceWorld {
+            security: ENVELOPE,
+            ..tenta_device::plugin::conformance::ConformanceWorld::fixed()
+        };
+        adapter
+            .bind(
+                executable,
+                &tenta_device::plugin::conformance::bind_info(&world),
+                &[],
+            )
+            .expect("bound");
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: ENVELOPE,
+            device_incarnation: device.generation(),
+            model: sealed,
+            workspace: pair.workspace,
+            slot: 0,
+            reserved: 0,
+        };
+        adapter
+            .bind_model(executable, &seat)
+            .expect("the executable bound to the model");
+        let file = std::fs::read(path).expect("the file");
+        let spans = {
+            use tenta_model_formats::{
+                GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+            };
+            let mut read = GgufReadConstruction::<std::io::Empty>::holding(
+                GgufReadInput::Path {
+                    path: path.to_owned().into(),
+                },
+                GgufLimits::default(),
+            );
+            GgufDocument::read(&mut read, None).expect("read");
+            let GgufReadOutcome::Ready(ready) = read.into_ready() else {
+                panic!("not read");
+            };
+            tenta_serving::post_norm_artifact::post_norm_source_spans(ready.document())
+                .expect("spans")
+        };
+        let tensor = |name: &str| -> Vec<f64> {
+            let span = spans.iter().find(|span| span.name == name).expect(name);
+            file[span.offset as usize..(span.offset + span.length) as usize]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f64::from(f32::from_le_bytes(*word)))
+                .collect()
+        };
+        let classifier = [
+            tensor("cls.dense.weight"),
+            tensor("cls.dense.bias"),
+            tensor("cls.output.weight"),
+            tensor("cls.output.bias"),
+        ];
+        Self {
+            adapter,
+            executable,
+            seat,
+            classifier,
+            device,
+            shape: snapshot.shape,
+            metadata: produced.metadata().to_vec(),
+            manifest: manifest_bytes,
+        }
+    }
+
+    /// Each input's first hidden row through group 20, in one call.
+    fn first_rows(&mut self, inputs: &[&[u32]]) -> Vec<Vec<f32>> {
+        use tenta_device::plugin::hosting::TrustedModelTransport;
+        use tenta_device::plugin::repr::{EncodeInput, EncodeOutput};
+        let encoded: Vec<EncodeInput<'_>> = inputs
+            .iter()
+            .map(|tokens| EncodeInput {
+                tokens,
+                output: EncodeOutput::FirstHidden,
+            })
+            .collect();
+        let mut rows = vec![vec![f32::NAN; 1024]; inputs.len()];
+        let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+        assert_eq!(
+            self.adapter
+                .encode(self.executable, &self.seat, &encoded, &mut views)
+                .expect("encoded"),
+            inputs.len() as u64
+        );
+        rows
+    }
+
+    /// The classifier in `f64` over a first hidden row: `output . tanh(dense . first + dense_bias) + output_bias`.
+    fn logit(&self, first: &[f32]) -> f64 {
+        let [dense, dense_bias, output, output_bias] = &self.classifier;
+        let first: Vec<f64> = first.iter().map(|v| f64::from(*v)).collect();
+        let pooled: Vec<f64> = (0..1024)
+            .map(|r| {
+                (dense_bias[r]
+                    + (0..1024)
+                        .map(|c| dense[r * 1024 + c] * first[c])
+                        .sum::<f64>())
+                .tanh()
+            })
+            .collect();
+        output_bias[0] + (0..1024).map(|c| output[c] * pooled[c]).sum::<f64>()
+    }
+}
+
+/// The reference pairs: query, document, the frozen logit and the token ids.
+fn reference_pairs() -> Vec<(String, f64, Vec<u32>)> {
+    include_str!("../../../../evidence/TF-P02-104/polish-reranker-reference-20261130/reference.txt")
+        .lines()
+        .filter(|line| line.starts_with("rerank "))
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let logit = fields[4]
+                .strip_prefix("logit=")
+                .expect("logit")
+                .parse()
+                .expect("a number");
+            let ids = fields[6]
+                .strip_prefix("ids=")
+                .expect("ids")
+                .split(',')
+                .map(|id| id.parse().expect("an id"))
+                .collect();
+            (format!("{} {}", fields[1], fields[2]), logit, ids)
+        })
+        .collect()
+}
+
+/// **The converted Polish reranker answers the frozen Hugging Face logits through group 20** (ignored: it reads the
+/// 1.77 GB file). The reference is `transformers`' f32 CPU run of the release
+/// (`evidence/TF-P02-104/polish-reranker-reference-20261130/reference.txt`); the classifier runs in `f64` over the
+/// first position's row the word answers. Every logit agrees within `2e-3`, the pairs' order within each query is the
+/// reference's, and every pair's row is the same bits alone and inside one call of all thirteen.
+#[test]
+#[ignore = "reads the converted Polish reranker from <test models>"]
+fn the_reranker_answers_the_reference_logits_through_group_20() {
+    let _plugin = crate::executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::executor::reset();
+    let mut reranker = Reranker::open(8192, 2);
+    // the working-set word, asked beside the manifest, prices what the engine allocated, buffer for buffer
+    let working = crate::executor::backend()
+        .plan_working_set_bytes(
+            reranker.device,
+            &reranker.shape,
+            2,
+            8192,
+            &[],
+            Some((&reranker.manifest, &reranker.metadata)),
+        )
+        .expect("answered")
+        .expect("priced");
+    let held = crate::executor::backend()
+        .engine_charge_of_the_one_model()
+        .expect("one model");
+    assert_eq!(
+        (working.allocations, working.budgeted),
+        (held.0 as u64, held.1)
+    );
+    let pairs = reference_pairs();
+    assert_eq!(pairs.len(), 13);
+    let all: Vec<&[u32]> = pairs.iter().map(|(_, _, ids)| ids.as_slice()).collect();
+    let together = reranker.first_rows(&all);
+    let mut by_query: std::collections::BTreeMap<String, Vec<(f64, f64)>> = Default::default();
+    let mut worst = 0.0_f64;
+    for ((name, want, ids), paired) in pairs.iter().zip(&together) {
+        let alone = reranker.first_rows(&[ids]).remove(0);
+        assert_eq!(
+            bits(&alone),
+            bits(paired),
+            "{name}: alone and among thirteen"
+        );
+        let got = reranker.logit(&alone);
+        worst = worst.max((got - want).abs());
+        println!(
+            "post-norm-metal {name} tokens={} logit={got:.6} reference={want:.6}",
+            ids.len()
+        );
+        assert!((got - want).abs() < 2e-3, "{name}: {got} against {want}");
+        let query = name.split(' ').next().expect("a query").to_owned();
+        by_query.entry(query).or_default().push((got, *want));
+    }
+    for pairs in by_query.values() {
+        let order = |key: fn(&(f64, f64)) -> f64| {
+            let mut index: Vec<usize> = (0..pairs.len()).collect();
+            index.sort_by(|a, b| key(&pairs[*b]).total_cmp(&key(&pairs[*a])));
+            index
+        };
+        assert_eq!(order(|pair| pair.0), order(|pair| pair.1));
+    }
+    println!("post-norm-metal pairs=13 worst_logit_error={worst:.2e} alone=paired");
+    drop(reranker);
+    crate::executor::reset();
+}
+
+/// **Diagnostic: a batch of sixteen 512-token pairs through group 20** (ignored; a diagnostic of the word, not a gate
+/// and not an HTTP figure). Five calls after one warm call; each call's wall time and its rows a second.
+#[test]
+#[ignore = "reads the converted Polish reranker; a diagnostic rate"]
+fn diagnostic_a_batch_of_sixteen_512_token_pairs() {
+    let _plugin = crate::executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::executor::reset();
+    let mut reranker = Reranker::open(8192, 2);
+    let inputs: Vec<Vec<u32>> = (0..16_u32)
+        .map(|pair| {
+            let mut ids = vec![0_u32];
+            ids.extend((1..511).map(|i| 1000 + (i * 37 + pair * 101) % 60000));
+            ids.push(2);
+            ids
+        })
+        .collect();
+    let slices: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+    reranker.first_rows(&slices);
+    for call in 0..5 {
+        let started = std::time::Instant::now();
+        reranker.first_rows(&slices);
+        let seconds = started.elapsed().as_secs_f64();
+        println!(
+            "post-norm-metal diagnostic call={call} pairs=16 tokens=512 seconds={seconds:.4} pairs_per_s={:.2} tokens_per_s={:.0}",
+            16.0 / seconds,
+            16.0 * 512.0 / seconds
+        );
+    }
+    drop(reranker);
+    crate::executor::reset();
+}

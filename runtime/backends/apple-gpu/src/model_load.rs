@@ -201,7 +201,7 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 11] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 12] = [
     (
         "amd-dense-native",
         "real_model_tests::bielik_7b_gives_its_frozen_tokens_through_group_4",
@@ -245,6 +245,10 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 11] = [
     (
         TOWER_PROFILE,
         "real_model_tests::a_sealed_vision_tower_leaves_the_rows_of_the_reference_through_group_32",
+    ),
+    (
+        tenta_execution_artifact::POST_NORM_PROFILE_NAME,
+        "post_norm_tests::the_reranker_answers_the_reference_logits_through_group_20",
     ),
 ];
 
@@ -384,11 +388,13 @@ pub(crate) fn capability_row(
     let vision = profile.name == TOWER_PROFILE;
     let speech = profile.name == SPEECH_PROFILE || vision;
     let voice = profile.name == VOICE_PROFILE;
+    // the post-norm cross-encoder (kind 15) stores every value F32 and runs the mixed class
+    let post_norm = profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME;
     Ok(ModelArtifactLoadCapabilityRepr {
         struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
         profile: *reference,
         manifest_version: ModelArtifactLoadCapabilityRepr::MANIFEST_VERSION,
-        supported_encodings: if voice {
+        supported_encodings: if voice || post_norm {
             1 << 0
         } else if vision {
             (1 << 0) | (1 << tenta_execution_artifact::VISION_PLANE_ENCODING)
@@ -411,7 +417,7 @@ pub(crate) fn capability_row(
             1 << VOICE_SCHEDULE_CLASS
         } else if speech {
             1 << SPEECH_SCHEDULE_CLASS
-        } else if encoder || qwen3 {
+        } else if encoder || qwen3 || post_norm {
             1 << tenta_schedule::mixed::SCHEDULE_MIXED
         } else {
             COMPUTED_SCHEDULE_CLASSES
@@ -423,7 +429,7 @@ pub(crate) fn capability_row(
                 - tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE;
             words[code as usize / 64] |= 1 << (code % 64);
             words
-        } else if encoder || speech || voice {
+        } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
         } else if fp4_profile {
             fp_profile_bits(profile)?.1

@@ -138,6 +138,23 @@ fn encoder_models(cases: &[(&str, bool)]) {
         assert!(mean.iter().any(|v| v.abs() > 1e-5));
         let capacity = loaded.adapter.get_seat_capacity(&seat).expect("capacity");
         assert_eq!(capacity.0.held_blocks, 0);
+        // ABI 68: the device declares the first position for the post-norm encoder alone; this engine lays out none
+        // and refuses the code UNSUPPORTED before any work, the destination untouched
+        let mut untouched = vec![13.25; mean.len()];
+        let refusal = loaded
+            .adapter
+            .encode(
+                loaded.executable,
+                &seat,
+                &[EncodeInput {
+                    tokens: &tokens,
+                    output: EncodeOutput::FirstHidden,
+                }],
+                &mut [&mut untouched],
+            )
+            .expect_err("no first position on this engine");
+        assert_eq!(refusal.status(), Status::UNSUPPORTED, "{name}");
+        assert!(untouched.iter().all(|v| v.to_bits() == 13.25_f32.to_bits()));
         let mut first = vec![0.0; mean.len()];
         let mut second = vec![0.0; mean.len()];
         assert_eq!(

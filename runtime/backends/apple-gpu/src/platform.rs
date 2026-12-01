@@ -778,6 +778,9 @@ mod imp {
         /// A Qwen3-VL vision tower (ADR-0016 amendment of 2026-11-01, kind 10): image windows in
         /// through group 32, image rows out in the seat's region.
         Vision(Box<crate::vision::VisionTowerModel>),
+        /// A post-norm cross-encoder (ADR-0043 amendment of 2026-12-01, kind 15): whole sequences in
+        /// through group 20, the first, last or mean hidden row out; a seat holds nothing between calls.
+        PostNorm(Box<crate::post_norm::PostNormEngine>),
     }
 
     impl PlatformEngine {
@@ -787,7 +790,7 @@ mod imp {
                 Self::Dense(engine) => engine.report_host_backings(),
                 Self::Hybrid(engine) => engine.report_host_backings(),
                 Self::Encoder(engine) => engine.report_host_backings(),
-                Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {}
+                Self::Speech(_) | Self::Voice(_) | Self::Vision(_) | Self::PostNorm(_) => {}
             }
         }
 
@@ -824,6 +827,27 @@ mod imp {
                 account,
             )
             .map(|engine| Self::Vision(Box::new(engine)))
+        }
+
+        /// Cuts the post-norm encoder (kind 15) from its planes, read in place from the arena's weights span at
+        /// `weights`, and its vectors copied out of `constants` ([`crate::post_norm::PostNormEngine::from_resident`]).
+        pub(crate) fn cut_post_norm(
+            device: &PlatformDevice,
+            metadata: &tenta_execution_artifact::ResidentMetadata,
+            weights: (usize, usize),
+            constants: &[u8],
+            seats_window: (usize, usize),
+            account: (u64, u64),
+        ) -> crate::refusal::AppleResult<Self> {
+            crate::post_norm::PostNormEngine::from_resident(
+                device.metal(),
+                metadata,
+                weights,
+                constants,
+                seats_window,
+                account,
+            )
+            .map(|engine| Self::PostNorm(Box::new(engine)))
         }
 
         /// Cuts the engine for the model `metadata` describes, by its schedule class, over an arena
@@ -932,6 +956,7 @@ mod imp {
                 Self::Speech(_) => "speech",
                 Self::Voice(_) => "voice",
                 Self::Vision(_) => "vision tower",
+                Self::PostNorm(_) => "post-norm encoder",
             };
             if on {
                 return Err(crate::refusal::AppleRefusal::PrecisionRefused(format!(
@@ -972,9 +997,9 @@ mod imp {
                 Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
                 )),
-                Self::Voice(_) | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
-                    "a voice has no seat",
-                )),
+                Self::Voice(_) | Self::Vision(_) | Self::PostNorm(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("a voice has no seat"),
+                ),
             }
         }
 
@@ -1033,6 +1058,7 @@ mod imp {
                     .seat_pool()
                     .window()
                     .min(crate::encoder_layout::MAX_ENCODER_POSITIONS),
+                Self::PostNorm(engine) => engine.window(),
                 _ => 0,
             }
         }
@@ -1040,6 +1066,7 @@ mod imp {
         pub(crate) fn hidden(&self) -> crate::refusal::AppleResult<usize> {
             match self {
                 Self::Encoder(engine) => Ok(engine.hidden()),
+                Self::PostNorm(engine) => Ok(engine.shape().hidden),
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal decoder has no encode path",
                 )),
@@ -1055,6 +1082,7 @@ mod imp {
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Encoder(engine) => engine.check_encode(seat, tokens, output, selected),
+                Self::PostNorm(engine) => engine.check_encode(seat, tokens, output, selected),
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal decoder has no encode path",
                 )),
@@ -1079,16 +1107,39 @@ mod imp {
                     output,
                     selected,
                 ),
+                Self::PostNorm(engine) => {
+                    if !selected.is_empty() {
+                        return Err(crate::refusal::AppleRefusal::MalformedStepPayload(
+                            "post-norm encoder input or output",
+                        ));
+                    }
+                    let mut answers = engine.encode(
+                        device.metal(),
+                        view_of(arena)?.resident,
+                        seat,
+                        &[tokens],
+                        output,
+                    )?;
+                    answers
+                        .pop()
+                        .ok_or(crate::refusal::AppleRefusal::OutOfRange)
+                }
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal decoder has no encode path",
                 )),
             }
         }
 
+        /// Whether this engine answers the first position's hidden row (ABI 68): the post-norm encoder alone.
+        pub(crate) const fn lays_out_first(&self) -> bool {
+            matches!(self, Self::PostNorm(_))
+        }
+
         /// Whether an input of `length` tokens may share a packed pass on this engine.
         pub(crate) fn packs(&self, length: usize) -> bool {
             match self {
                 Self::Encoder(engine) => engine.can_pack() && engine.packs(length),
+                Self::PostNorm(engine) => length <= engine.window(),
                 _ => false,
             }
         }
@@ -1110,6 +1161,20 @@ mod imp {
                     inputs,
                     (output, selected),
                 ),
+                Self::PostNorm(engine) => {
+                    if selected.iter().any(|ids| !ids.is_empty()) {
+                        return Err(crate::refusal::AppleRefusal::MalformedStepPayload(
+                            "post-norm encoder input or output",
+                        ));
+                    }
+                    engine.encode(
+                        device.metal(),
+                        view_of(arena)?.resident,
+                        seat,
+                        inputs,
+                        output,
+                    )
+                }
                 _ => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal decoder has no encode path",
                 )),
@@ -1123,7 +1188,7 @@ mod imp {
                 Self::Hybrid(engine) => engine.vocabulary(),
                 Self::Encoder(engine) => engine.vocabulary(),
                 Self::Speech(engine) => engine.vocabulary(),
-                Self::Voice(_) | Self::Vision(_) => 0,
+                Self::Voice(_) | Self::Vision(_) | Self::PostNorm(_) => 0,
             }
         }
 
@@ -1165,7 +1230,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => Some(engine.pool_mut().jobs_mut()),
                 Self::Hybrid(engine) => Some(engine.pool_mut().jobs_mut()),
-                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => None,
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => None,
             }
         }
 
@@ -1178,7 +1247,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => crate::pool_spill::settle(&mut **engine, device.metal()),
                 Self::Hybrid(engine) => crate::pool_spill::settle(&mut **engine, device.metal()),
-                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => Ok(()),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => Ok(()),
             }
         }
 
@@ -1188,7 +1261,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seats().store_figures(),
                 Self::Hybrid(engine) => engine.seat_pool().store_figures(),
-                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => (0, 0, 0),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => (0, 0, 0),
             }
         }
 
@@ -1199,7 +1276,11 @@ mod imp {
             let pool = match self {
                 Self::Dense(engine) => engine.seats(),
                 Self::Hybrid(engine) => engine.seat_pool(),
-                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => {
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => {
                     return None;
                 }
             };
@@ -1240,12 +1321,14 @@ mod imp {
                     )?;
                     engine.cut_stream_window(device.metal(), rows)
                 }
-                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => {
-                    Err(crate::refusal::AppleRefusal::PrecisionRefused(
-                        "the key/value disk tier is a paged seat pool's: this engine holds none"
-                            .to_owned(),
-                    ))
-                }
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => Err(crate::refusal::AppleRefusal::PrecisionRefused(
+                    "the key/value disk tier is a paged seat pool's: this engine holds none"
+                        .to_owned(),
+                )),
             }
         }
 
@@ -1255,6 +1338,7 @@ mod imp {
                 Self::Dense(engine) => engine.seats().seats(),
                 Self::Hybrid(engine) => engine.seat_pool().seats(),
                 Self::Encoder(engine) => engine.seat_pool().seats(),
+                Self::PostNorm(engine) => engine.seat_pool().seats(),
                 Self::Speech(engine) => engine.seat_count(),
                 Self::Vision(engine) => engine.seat_count(),
                 Self::Voice(_) => 0,
@@ -1294,6 +1378,7 @@ mod imp {
                 Self::Dense(engine) => engine.seat_figures(seat),
                 Self::Hybrid(engine) => engine.seat_figures(seat),
                 Self::Encoder(engine) => engine.seat_figures(seat),
+                Self::PostNorm(engine) => engine.seat_figures(seat),
                 Self::Speech(engine) => engine.seat_figures(seat),
                 Self::Vision(engine) => engine.seat_figures(seat),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
@@ -1308,9 +1393,11 @@ mod imp {
             match self {
                 Self::Speech(engine) => engine.cross_region(),
                 Self::Vision(engine) => engine.cross_region(),
-                Self::Dense(_) | Self::Hybrid(_) | Self::Encoder(_) | Self::Voice(_) => {
-                    tenta_device::plugin::repr::CrossRegionRepr::NONE
-                }
+                Self::Dense(_)
+                | Self::Hybrid(_)
+                | Self::Encoder(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => tenta_device::plugin::repr::CrossRegionRepr::NONE,
             }
         }
 
@@ -1342,9 +1429,13 @@ mod imp {
                     )
                 }
                 Self::Vision(engine) => engine.encode_features(device.metal(), seat, window),
-                Self::Dense(_) | Self::Hybrid(_) | Self::Encoder(_) | Self::Voice(_) => Err(
-                    crate::refusal::AppleRefusal::NoEngine("this model has no speech encoder"),
-                ),
+                Self::Dense(_)
+                | Self::Hybrid(_)
+                | Self::Encoder(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this model has no speech encoder",
+                )),
             }
         }
 
@@ -1517,7 +1608,11 @@ mod imp {
                     engine.pool_mut().truncate(seat, 0).map(|_| ())
                 }
                 Self::Vision(engine) => engine.drop_cross(seat),
-                Self::Dense(_) | Self::Hybrid(_) | Self::Encoder(_) | Self::Voice(_) => Ok(()),
+                Self::Dense(_)
+                | Self::Hybrid(_)
+                | Self::Encoder(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => Ok(()),
             }
         }
 
@@ -1550,7 +1645,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
-                | Self::Vision(_) => 0,
+                | Self::Vision(_)
+                | Self::PostNorm(_) => 0,
             }
         }
 
@@ -1611,7 +1707,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
-                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine's seats hold no recurrent state",
                 )),
             }
@@ -1631,7 +1728,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
-                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine's seats hold no recurrent state",
                 )),
             }
@@ -1646,9 +1744,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seats_mut().share(seat, positions),
                 Self::Hybrid(engine) => engine.share(seat, positions),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
-                    crate::refusal::AppleRefusal::NoEngine("this engine shares no prefix blocks"),
-                ),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine shares no prefix blocks",
+                )),
             }
         }
 
@@ -1672,7 +1774,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
-                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this engine shares no prefix blocks",
                 )),
             }
@@ -1686,7 +1789,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seats_mut().unshare(blocks),
                 Self::Hybrid(engine) => engine.unshare(blocks),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(0),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Ok(0),
             }
         }
 
@@ -1697,7 +1804,7 @@ mod imp {
                 Self::Hybrid(engine) => engine.prefix_holding(blocks, seat),
                 Self::Encoder(engine) => (0, engine.seat_pool().held_blocks(seat)),
                 Self::Speech(engine) => (0, engine.pool().held_blocks(seat)),
-                Self::Voice(_) | Self::Vision(_) => (0, 0),
+                Self::Voice(_) | Self::Vision(_) | Self::PostNorm(_) => (0, 0),
             }
         }
 
@@ -1708,9 +1815,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.transfer_shape(),
                 Self::Hybrid(engine) => engine.transfer_shape(),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
-                    crate::refusal::AppleRefusal::NoEngine("this engine holds no prefix blocks"),
-                ),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine holds no prefix blocks",
+                )),
             }
         }
 
@@ -1724,9 +1835,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.read_prefix_kv(blocks, offset, destination),
                 Self::Hybrid(engine) => engine.read_prefix_kv(blocks, offset, destination),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
-                    crate::refusal::AppleRefusal::NoEngine("this engine holds no prefix blocks"),
-                ),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine holds no prefix blocks",
+                )),
             }
         }
 
@@ -1749,7 +1864,11 @@ mod imp {
                 Self::Hybrid(engine) => Ok(engine
                     .park_state(seat, positions)?
                     .map(|(kv, page)| (kv, Some(page)))),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(None),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Ok(None),
             }
         }
 
@@ -1784,6 +1903,7 @@ mod imp {
                 Self::Dense(engine) => engine.seats().is_live(seat),
                 Self::Hybrid(engine) => engine.seat_pool().is_live(seat),
                 Self::Encoder(engine) => engine.seat_pool().is_live(seat),
+                Self::PostNorm(engine) => engine.seat_pool().is_live(seat),
                 Self::Speech(engine) => engine.pool().is_live(seat),
                 Self::Vision(engine) => engine.pool().is_live(seat),
                 Self::Voice(_) => false,
@@ -1801,7 +1921,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seat_import_holds(seat, start, end, blocks),
                 Self::Hybrid(engine) => engine.seat_import_holds(seat, end, blocks),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(false),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Ok(false),
             }
         }
 
@@ -1817,7 +1941,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seat_range_blocks(seat, start, end),
                 Self::Hybrid(engine) => engine.seat_range_blocks(seat, start, end),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(None),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Ok(None),
             }
         }
 
@@ -1832,9 +1960,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.read_seat_body(blocks, offset, destination),
                 Self::Hybrid(engine) => engine.read_seat_body(seat, blocks, offset, destination),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
-                    crate::refusal::AppleRefusal::NoEngine("this engine holds no seat image"),
-                ),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine holds no seat image",
+                )),
             }
         }
 
@@ -1849,9 +1981,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.write_seat_body(blocks, offset, source),
                 Self::Hybrid(engine) => engine.write_seat_body(seat, blocks, offset, source),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Err(
-                    crate::refusal::AppleRefusal::NoEngine("this engine holds no seat image"),
-                ),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this engine holds no seat image",
+                )),
             }
         }
 
@@ -1860,7 +1996,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.seat_stands_at(seat, start),
                 Self::Hybrid(engine) => engine.seat_stands_at(seat, start),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => false,
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => false,
             }
         }
 
@@ -1899,7 +2039,11 @@ mod imp {
                 Self::Hybrid(engine) => {
                     engine.finish_seat_import(device.metal(), seat, range.1, blocks)
                 }
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(false),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Ok(false),
             }
         }
 
@@ -1916,7 +2060,11 @@ mod imp {
                 Self::Hybrid(engine) => {
                     engine.abandon_seat_import(device.metal(), seat, range.1, blocks)
                 }
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => Ok(()),
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Ok(()),
             }
         }
 
@@ -1992,6 +2140,7 @@ mod imp {
                 Self::Dense(engine) => engine.seats().admit_batch(reaches),
                 Self::Hybrid(engine) => engine.seat_pool().admit_batch(reaches),
                 Self::Encoder(engine) => engine.seat_pool().admit_batch(reaches),
+                Self::PostNorm(engine) => engine.seat_pool().admit_batch(reaches),
                 Self::Speech(engine) => engine.pool().admit_batch(reaches),
                 Self::Vision(engine) => engine.pool().admit_batch(reaches),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
@@ -2007,6 +2156,7 @@ mod imp {
                 Self::Dense(engine) => engine.seats().batch_room(reaches),
                 Self::Hybrid(engine) => engine.seat_pool().batch_room(reaches),
                 Self::Encoder(engine) => engine.seat_pool().batch_room(reaches),
+                Self::PostNorm(engine) => engine.seat_pool().batch_room(reaches),
                 Self::Speech(engine) => engine.pool().batch_room(reaches),
                 Self::Vision(engine) => engine.pool().batch_room(reaches),
                 Self::Voice(_) => crate::placement::BatchRoom::Never,
@@ -2026,17 +2176,19 @@ mod imp {
                 Self::Hybrid(engine) => engine
                     .seat_pool()
                     .import_fit(blocks, engine.import_fixed_bytes()),
-                Self::Encoder(_) | Self::Speech(_) | Self::Vision(_) | Self::Voice(_) => {
-                    tenta_pool_runtime::ImportFit {
-                        image_blocks: blocks,
-                        card_blocks: 0,
-                        store_blocks: 0,
-                        keep_blocks: 0,
-                        budget: None,
-                        fixed: 0,
-                        block_bytes: 1,
-                    }
-                }
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_)
+                | Self::Voice(_) => tenta_pool_runtime::ImportFit {
+                    image_blocks: blocks,
+                    card_blocks: 0,
+                    store_blocks: 0,
+                    keep_blocks: 0,
+                    budget: None,
+                    fixed: 0,
+                    block_bytes: 1,
+                },
             }
         }
 
@@ -2051,6 +2203,7 @@ mod imp {
                 Self::Dense(engine) => engine.reserve(device.metal(), seat, positions),
                 Self::Hybrid(engine) => engine.reserve(device.metal(), seat, positions),
                 Self::Encoder(engine) => engine.seat_pool_mut().reserve(seat, positions),
+                Self::PostNorm(engine) => engine.seat_pool_mut().reserve(seat, positions),
                 Self::Speech(engine) => engine.pool_mut().reserve(seat, positions),
                 Self::Vision(engine) => engine.pool_mut().reserve(seat, positions),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
@@ -2078,6 +2231,7 @@ mod imp {
                 Self::Dense(engine) => engine.seats_mut().truncate(seat, positions),
                 Self::Hybrid(engine) => engine.truncate(device.metal(), seat, positions),
                 Self::Encoder(engine) => engine.seat_pool_mut().truncate(seat, positions),
+                Self::PostNorm(engine) => engine.seat_pool_mut().truncate(seat, positions),
                 Self::Speech(engine) => {
                     let returned = engine.pool_mut().truncate(seat, positions)?;
                     engine.truncate(seat, positions);
@@ -2104,6 +2258,7 @@ mod imp {
                 }
                 Self::Hybrid(engine) => engine.release(device.metal(), seat),
                 Self::Encoder(engine) => engine.seat_pool_mut().release(seat),
+                Self::PostNorm(engine) => engine.seat_pool_mut().release(seat),
                 Self::Speech(engine) => engine.release(seat),
                 Self::Vision(engine) => {
                     engine.drop_cross(seat)?;
@@ -2134,6 +2289,7 @@ mod imp {
                 Self::Dense(engine) => ids(engine.seats_mut()),
                 Self::Hybrid(engine) => engine.acquire(device.metal()),
                 Self::Encoder(engine) => ids(engine.seat_pool_mut()),
+                Self::PostNorm(engine) => ids(engine.seat_pool_mut()),
                 Self::Speech(engine) => Ok(engine.acquire(device.metal())),
                 Self::Vision(engine) => Ok(engine.acquire(device.metal())),
                 Self::Voice(_) => Err(crate::refusal::AppleRefusal::NoEngine(
@@ -2163,6 +2319,7 @@ mod imp {
                 }
                 Self::Hybrid(engine) => engine.retire(device.metal(), seat),
                 Self::Encoder(engine) => engine.seat_pool_mut().retire(seat),
+                Self::PostNorm(engine) => engine.seat_pool_mut().retire(seat),
                 Self::Speech(engine) => {
                     engine.pool_mut().retire(seat)?;
                     engine.drop_cross(seat);
@@ -2189,6 +2346,7 @@ mod imp {
                     engine.seat_state_bytes(),
                 ),
                 Self::Encoder(engine) => (engine.seat_pool().free_ids() as u64, 0),
+                Self::PostNorm(engine) => (engine.seat_pool().free_ids() as u64, 0),
                 // under the pool's budget a seat's record is what `acquire_seat` takes
                 Self::Speech(engine) => (
                     engine.pool().free_ids() as u64,
@@ -2224,7 +2382,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.verify_pending(seat),
                 Self::Hybrid(engine) => engine.verify_pending(seat),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => false,
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => false,
             }
         }
 
@@ -2233,7 +2395,11 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.pending_rows(seat),
                 Self::Hybrid(engine) => engine.pending_rows(seat),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => None,
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => None,
             }
         }
 
@@ -2265,9 +2431,9 @@ mod imp {
                 Self::Encoder(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "the Metal encoder does not compute generation",
                 )),
-                Self::Voice(_) | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
-                    "a voice has no seat",
-                )),
+                Self::Voice(_) | Self::Vision(_) | Self::PostNorm(_) => Err(
+                    crate::refusal::AppleRefusal::NoEngine("a voice has no seat"),
+                ),
             }
         }
 
@@ -2284,11 +2450,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.verify_batch(device.metal(), &view, runs, picked),
                 Self::Hybrid(engine) => engine.verify_batch(device.metal(), &view, runs, picked),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {
-                    Err(crate::refusal::AppleRefusal::NoEngine(
-                        "the Metal encoder does not compute generation",
-                    ))
-                }
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "the Metal encoder does not compute generation",
+                )),
             }
         }
 
@@ -2331,11 +2499,13 @@ mod imp {
                         "a dense Metal engine has no MTP head or DSpine bridge; it lends only a DFlash drafter",
                     )),
                 },
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {
-                    Err(crate::refusal::AppleRefusal::NoEngine(
-                        "this Metal engine has no MTP head to lend a drafter to",
-                    ))
-                }
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "this Metal engine has no MTP head to lend a drafter to",
+                )),
             }
         }
 
@@ -2649,7 +2819,7 @@ mod imp {
                 Self::Dense(engine) => engine.seats().budget_mapped(),
                 Self::Speech(engine) => engine.pool().budget_mapped(),
                 Self::Vision(engine) => engine.pool().budget_mapped(),
-                Self::Encoder(_) | Self::Voice(_) => None,
+                Self::Encoder(_) | Self::PostNorm(_) | Self::Voice(_) => None,
             }
         }
 
@@ -2829,7 +2999,8 @@ mod imp {
                 | Self::Encoder(_)
                 | Self::Speech(_)
                 | Self::Voice(_)
-                | Self::Vision(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
                     "this Metal engine has no MTP head",
                 )),
             }
@@ -2845,11 +3016,13 @@ mod imp {
             match self {
                 Self::Dense(engine) => engine.commit_verified(seat, kept),
                 Self::Hybrid(engine) => engine.commit_verified(device.metal(), seat, kept),
-                Self::Encoder(_) | Self::Speech(_) | Self::Voice(_) | Self::Vision(_) => {
-                    Err(crate::refusal::AppleRefusal::NoEngine(
-                        "the Metal encoder does not compute generation",
-                    ))
-                }
+                Self::Encoder(_)
+                | Self::Speech(_)
+                | Self::Voice(_)
+                | Self::Vision(_)
+                | Self::PostNorm(_) => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "the Metal encoder does not compute generation",
+                )),
             }
         }
 
@@ -2861,7 +3034,7 @@ mod imp {
                 Self::Hybrid(engine) => engine.held(),
                 Self::Encoder(engine) => engine.seat_pool().held(0),
                 Self::Speech(engine) => engine.pool().held(0),
-                Self::Voice(_) | Self::Vision(_) => 0,
+                Self::Voice(_) | Self::Vision(_) | Self::PostNorm(_) => 0,
             }
         }
 
@@ -3242,6 +3415,17 @@ mod imp {
             match *device {}
         }
 
+        pub(crate) fn cut_post_norm(
+            device: &PlatformDevice,
+            _metadata: &tenta_execution_artifact::ResidentMetadata,
+            _weights: (usize, usize),
+            _constants: &[u8],
+            _seats_window: (usize, usize),
+            _account: (u64, u64),
+        ) -> crate::refusal::AppleResult<Self> {
+            match *device {}
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn cut(
             device: &PlatformDevice,
@@ -3391,6 +3575,10 @@ mod imp {
             _output: u32,
             _selected: &[u32],
         ) -> crate::refusal::AppleResult<Vec<f32>> {
+            match *self {}
+        }
+
+        pub(crate) const fn lays_out_first(&self) -> bool {
             match *self {}
         }
 

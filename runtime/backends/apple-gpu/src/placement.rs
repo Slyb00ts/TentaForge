@@ -1271,6 +1271,66 @@ pub fn working_set(
     working_set_and_parts(mode, shape, seats, positions, chunk, page).map(|(priced, _)| priced)
 }
 
+/// **The buffers of the post-norm encoder** (profile kind 15, `crate::post_norm`), in the order it allocates them: the
+/// sixteen bytes that stand in for the arena, the vectors it copies out of the constants (`(layers (9 hidden +
+/// feed_forward) + 2 hidden)` values: each layer's four attention biases, its two norms, its two feed-forward biases,
+/// and the embedding norm), and one pass's rows at `rows` rows rounded up to the product's tile of 64: the residual stream, the sum a norm reads, the query,
+/// key and value rows and the attention's context (`6 rows hidden` values), the feed-forward's wide rows (`rows
+/// feed_forward`), and the two row maps of two words a row. `None` past sixty-four bits.
+#[must_use]
+pub fn post_norm_buffers(
+    hidden: u64,
+    feed_forward: u64,
+    layers: u64,
+    rows: u64,
+) -> Option<[u64; 11]> {
+    let vectors = layers
+        .checked_mul(hidden.checked_mul(9)?.checked_add(feed_forward)?)?
+        .checked_add(hidden.checked_mul(2)?)?
+        .checked_mul(4)?;
+    // the product's tiles are 64 rows: the row buffers hold the rows rounded up to them
+    let tiled = rows.checked_next_multiple_of(64)?;
+    let narrow = tiled.checked_mul(hidden)?.checked_mul(4)?;
+    let wide = tiled.checked_mul(feed_forward)?.checked_mul(4)?;
+    let map = rows.checked_mul(8)?;
+    Some([
+        16, vectors, narrow, narrow, narrow, narrow, narrow, narrow, wide, map, map,
+    ])
+}
+
+/// **The working set of the post-norm encoder at a window of `rows`, for `seats` seats**: [`post_norm_buffers`], the
+/// vectors and the seats' table (a seat holds no position: [`block_table_bytes`] at one) as code, the rest as the
+/// pass's kept scratch, each buffer charged in whole pages; the same under either accounting.
+///
+/// # Errors
+///
+/// Sizes past sixty-four bits.
+pub fn post_norm_working_set(
+    shape: &ModelShapeRepr,
+    seats: u64,
+    rows: u64,
+    page: u64,
+) -> AppleResult<WorkingSetRepr> {
+    let past = || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
+    let buffers =
+        post_norm_buffers(shape.hidden, shape.feed_forward, shape.layers, rows).ok_or_else(past)?;
+    let table = block_table_bytes(seats, 1).ok_or_else(past)?.max(4);
+    let parts = tenta_pool_runtime::WorkingParts {
+        code: vec![buffers[1], table],
+        pass_scratch: [&buffers[..1], &buffers[2..]].concat(),
+        ..tenta_pool_runtime::WorkingParts::default()
+    };
+    let mut priced = tenta_pool_runtime::price(
+        &parts,
+        tenta_pool_runtime::Pricing::charge(&ApplePricing { page }),
+    )?;
+    priced.bytes = buffers
+        .iter()
+        .try_fold(table, |sum, bytes| sum.checked_add(*bytes))
+        .ok_or_else(past)?;
+    Ok(priced)
+}
+
 /// [`working_set`] and the parts the shared model priced it from (the whole charge under [`PoolMode::OneBudget`]).
 fn working_set_and_parts(
     mode: PoolMode,
