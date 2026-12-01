@@ -51,16 +51,16 @@ fn open_card() -> Arc<Card> {
 
 /// A model file's bytes loaded as a graph of `seats` seats, as `begin_graph_load` plans it: admitted by the backend's own table and folded.
 fn load_file(card: &Arc<Card>, file: &[u8], bindings: &[(&str, u64)], seats: usize) -> Loaded {
-    load_file_planned(card, file, bindings, seats, true)
+    load_file_planned(card, file, bindings, seats, Rules::ALL)
 }
 
-/// [`load_file`], with every copy a dispatch where `placing` is off (the control of the placed copies).
+/// [`load_file`] under `rules` (the control of a rule of the shared planner is the load without it).
 fn load_file_planned(
     card: &Arc<Card>,
     file: &[u8],
     bindings: &[(&str, u64)],
     seats: usize,
-    placing: bool,
+    rules: Rules,
 ) -> Loaded {
     use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
     let bindings = bindings
@@ -88,7 +88,7 @@ fn load_file_planned(
         .expect("a ledger")
         .span_length() as usize;
     let offsets = weight_offsets(&head, &manifest).expect("offsets");
-    let plan = Arc::new(plan_of(&program, &fold.ports, offsets.clone(), placing).expect("a plan"));
+    let plan = Arc::new(plan_of(&program, &fold.ports, offsets.clone(), rules).expect("a plan"));
     let card = Arc::clone(card);
     assert_eq!(
         artifact.weights().len(),
@@ -196,7 +196,36 @@ impl Loaded {
         inputs: &[Vec<u8>],
         which: &[usize],
     ) -> Vec<Vec<Vec<u8>>> {
-        let (tensor, _) = self.input_tensor(0);
+        let ported: Vec<Vec<Vec<u8>>> = inputs.iter().map(|input| vec![input.clone()]).collect();
+        self.call_ports(claim, &ported, which)
+    }
+
+    /// One request's inputs for a graph of any number of ports: pseudo-random values in `(0, 1)` at an `f32` port, the value one at any other.
+    fn port_frames(&self, rng: &mut Rng) -> Vec<Vec<u8>> {
+        (0..self.program.input_count)
+            .map(|port| {
+                let (tensor, elements) = self.input_tensor(port);
+                if tensor.dtype == 66 {
+                    return frame(elements, rng);
+                }
+                let width = onnx_graph_dtype_width(tensor.dtype).expect("a width") as usize;
+                let mut one = vec![0_u8; width];
+                one[0] = 1;
+                (0..elements).flat_map(|_| one.clone()).collect()
+            })
+            .collect()
+    }
+
+    /// The answers of one call of the requests `which` (request `k`'s inputs `inputs[k]`, a port each), every output port's bytes.
+    fn call_ports(
+        &self,
+        claim: &mut NvidiaGraphClaim,
+        inputs: &[Vec<Vec<u8>>],
+        which: &[usize],
+    ) -> Vec<Vec<Vec<u8>>> {
+        let tensors: Vec<GraphTensorRepr> = (0..self.program.input_count)
+            .map(|port| self.input_tensor(port).0)
+            .collect();
         let symbols = Symbols::new();
         let mut buffers: Vec<Vec<(GraphOutputRepr, Vec<u8>)>> = which
             .iter()
@@ -230,7 +259,11 @@ impl Loaded {
             .iter()
             .zip(buffers.iter_mut())
             .map(|(k, buffer)| NvidiaRequestIo {
-                inputs: vec![(tensor, inputs[*k].as_slice())],
+                inputs: tensors
+                    .iter()
+                    .zip(&inputs[*k])
+                    .map(|(tensor, bytes)| (*tensor, bytes.as_slice()))
+                    .collect(),
                 outputs: buffer
                     .iter_mut()
                     .map(|(repr, bytes)| (*repr, bytes.as_mut_slice()))
@@ -478,140 +511,250 @@ fn the_fused_detector_answers_the_same_bits_at_any_seat_count_and_placement() {
     }
 }
 
-/// **On the real detector the list with its Conv tails is planned by the shared planner inside the seat, and the load runs that plan**: the
-/// dispatches the load prepares, the Conv tails found in them and the plan of the list stated with them; no dispatch of the planned list writes a
-/// byte it reads, every arena place lies below the seat's inputs, and the plan is the same when it is asked again.
+/// The bytes a launch reads and the bytes it writes.
+type Accesses = (Vec<(Place, u64)>, (Place, u64));
+
+/// The launches a claim of `model` runs for `inputs[0]`, on the matrix unit with `half`.
+fn launches_of(model: &Loaded, inputs: &[Vec<u8>], half: bool) -> Vec<(Which, Accesses)> {
+    let mut claim = model.claim(1, false, half);
+    model.call(&mut claim, inputs, &[0]);
+    claim
+        .run
+        .as_ref()
+        .and_then(|run| run.prepared.as_ref())
+        .expect("prepared")
+        .launches
+        .iter()
+        .map(|launch| (launch.kernel, (launch.reads.clone(), launch.write)))
+        .collect()
+}
+
+/// **On the real detector the load's plan holds every launch inside the seat and no launch writes a byte it reads**: the launches a binding
+/// runs name only places below the seat's end, an arena place ends below the inputs, no result a group holds in a register is named, and the
+/// Convs run their tails (a Conv launch with more than its three reads).
 ///
-/// **Mutation.** State a fused Conv without its tail's reads or with its own result, or run the launches at the load's places: a dispatch writes
-/// what it reads, or the launches the load runs are not the planned ones.
+/// **Mutation.** Leave a group's intermediate result in a launch, or place a group's result on a value a member reads: an assertion fails.
 #[test]
 #[ignore = "opens the card"]
-fn the_detectors_list_with_its_tails_is_the_planners_plan() {
+fn the_detectors_launches_are_the_loads_plan() {
     let Some(model) = load(DET, DET_BINDINGS, false, 2) else {
         skipped!("the pinned detector model is not cached");
         return;
     };
-    let symbols = Symbols::new();
-    let target = Target::Sm86;
-    let room = model.plan.input_at;
-    let prepared = || {
-        let launches =
-            prepare(&model.card, &model.program, &model.plan, &symbols, true).expect("launches");
-        fuse_chains(&model.card, target, launches, room).expect("chains")
-    };
-    let launches = prepared();
-    let tails = conv_tails(&launches, room);
-    assert!(tails.len() >= 10, "{} Conv tails", tails.len());
-    let stated = stated_list(&launches, &tails);
-    let (elided, arena) =
-        plan_list(&model.program, &model.plan, &stated, true, room).expect("the planner's plan");
-    assert_eq!(
-        plan_list(&model.program, &model.plan, &stated, true, room),
-        Some((elided.clone(), arena.clone())),
-        "the plan is a function of the list"
-    );
-    let fused = fuse_conv_tails(&model.card, target, launches, tails).expect("the tails");
-    assert_eq!(fused.len(), stated.len());
-    let planned = placed_launches(&model.plan, fused, &elided, &arena).expect("the launches");
-    for launch in &planned {
-        for place in launch.reads.iter().chain([&launch.write]) {
-            if let Place::Seat(o) = place.0
-                && launch.named.write.is_some()
-                && o < room
-            {
-                assert!(o + place.1 <= room);
-            }
-        }
-        assert!(
-            !launch
-                .reads
-                .iter()
-                .any(|read| overlaps(*read, launch.write)),
-            "a dispatch writes what it reads"
-        );
-    }
-    let accesses = |launches: &[Launch]| -> Vec<Accesses> {
-        launches
-            .iter()
-            .map(|launch| (launch.reads.clone(), launch.write))
-            .collect()
-    };
-    let mut claim = model.claim(2, false, true);
     let mut rng = Rng(7);
     let (_, elements) = model.input_tensor(0);
     let inputs = vec![frame(elements, &mut rng)];
-    model.call(&mut claim, &inputs, &[0]);
-    let run = claim
-        .run
-        .as_ref()
-        .and_then(|run| run.prepared.as_ref())
-        .expect("prepared");
-    assert_eq!(accesses(&run.launches), accesses(&planned));
+    let meets = |a: (Place, u64), b: (Place, u64)| match (a.0, b.0) {
+        (Place::Seat(x), Place::Seat(y)) => x < y + b.1 && y < x + a.1,
+        _ => false,
+    };
+    for half in [false, true] {
+        let launches = launches_of(&model, &inputs, half);
+        let mut tails = 0;
+        for (kernel, (reads, write)) in &launches {
+            for place in reads.iter().chain([write]) {
+                assert!(
+                    place.0 != UNSTORED,
+                    "{kernel:?} names a result no dispatch stores"
+                );
+                if let Place::Seat(offset) = place.0 {
+                    assert!(offset + place.1 <= model.plan.seat_bytes, "{kernel:?}");
+                    if offset < model.plan.input_at {
+                        assert!(offset + place.1 <= model.plan.input_at, "{kernel:?}");
+                    }
+                }
+            }
+            assert!(
+                !reads.iter().any(|read| meets(*read, *write)),
+                "{kernel:?} writes what it reads"
+            );
+            let conv = matches!(
+                kernel,
+                Which::Conv
+                    | Which::ConvDense
+                    | Which::ConvDirect3
+                    | Which::ConvTile3(_)
+                    | Which::ConvPointwise
+                    | Which::ConvPointwiseNarrow
+                    | Which::ConvPointwiseHalf
+                    | Which::ConvDepthwise3
+                    | Which::ConvMma
+            );
+            tails += usize::from(conv && reads.len() > 3);
+        }
+        assert!(
+            tails >= 10,
+            "half {half}: {tails} Convs run a tail with an input in memory"
+        );
+    }
 }
 
-/// The bytes a launch reads and the bytes it writes.
-type Accesses = (Vec<(Place, u64)>, (Place, u64));
+/// A graph of the planner's card test: its file under the test models, its bindings, and the launches a request is under no rule, with the
+/// groups alone, with the placed copies alone and with both.
+type PlannedModel = (&'static str, &'static [(&'static str, u64)], [usize; 4]);
 
-/// A detector of the placed copies' card test: its file under the test models, its bindings, and the dispatches a request is with every copy a
-/// dispatch and with the copies placed, the same in the `f32` kernels and on the matrix unit.
-type CopiedModel = (&'static str, &'static [(&'static str, u64)], usize, usize);
-
-/// **The placed copies answer the copy dispatches' bytes** (the ADR-0045 amendment of 2026-11-30, placed copies, on this backend): each real
-/// detector and the recognizer loaded with every Slice and Concat operand a copy dispatch and with the copies the shared planner places; three
-/// different frames alone and two of them in one call on two seats answer every output port byte for byte, in the `f32` kernels and on the
-/// matrix unit, and the placed load runs the dispatches this test names.
+/// **Each rule of the shared planner answers the bytes of the plan without it** (the ADR-0045 amendments of 2026-11-30, grouped steps and
+/// placed copies, on this backend): each real detector and the recognizer loaded with every dispatch its own launch and every copy a dispatch,
+/// with the groups alone, with the placed copies alone, and with both, as a load is served; three different frames alone and two of them in
+/// one call on two seats answer every output port byte for byte under all four, in the `f32` kernels and on the matrix unit, and each load
+/// runs the launches this test names.
 ///
-/// **Mutation.** Run a launch the plan elided, drop one it kept, place a read by another value's place, or keep the load's places under the
-/// placed list: an output differs or the count does.
+/// **Mutation.** Number a group's held result by another step, read a group's input where another member read its own, run a launch the plan
+/// elided, or keep a place of the plan before a rule: an output differs or a count does.
 #[test]
 #[ignore = "opens the card"]
-fn the_placed_copies_answer_the_copy_dispatches_bytes() {
-    let models: [CopiedModel; 6] = [
-        ("onnx/yolox-tiny/yolox_tiny.onnx", &[], 151, 115),
-        ("onnx/yolov8n-pose/model.onnx", &[], 176, 110),
-        ("onnx/yolov11n-face/model.onnx", &[], 264, 191),
-        ("onnx/yunet/face_detection_yunet_2023mar.onnx", &[], 85, 85),
-        ("onnx/ppocrv5/ppocrv5_det.onnx", DET_BINDINGS, 157, 153),
-        ("onnx/ppocrv5/ppocrv5_rec.onnx", REC_BINDINGS, 175, 167),
+fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
+    let models: [PlannedModel; 6] = [
+        ("onnx/yolox-tiny/yolox_tiny.onnx", &[], [302, 141, 266, 105]),
+        ("onnx/yolov8n-pose/model.onnx", &[], [304, 169, 238, 103]),
+        ("onnx/yolov11n-face/model.onnx", &[], [360, 191, 287, 118]),
+        (
+            "onnx/yunet/face_detection_yunet_2023mar.onnx",
+            &[],
+            [100, 85, 100, 85],
+        ),
+        (
+            "onnx/ppocrv5/ppocrv5_det.onnx",
+            DET_BINDINGS,
+            [337, 99, 333, 95],
+        ),
+        (
+            "onnx/ppocrv5/ppocrv5_rec.onnx",
+            REC_BINDINGS,
+            [361, 134, 353, 126],
+        ),
     ];
+    let rules = [(false, false), (true, false), (false, true), (true, true)]
+        .map(|(grouping, placing)| Rules { placing, grouping });
     let card = open_card();
     let mut rng = Rng(0x00c0_91e5_a2e0_b17e);
     let mut counted = Vec::new();
-    for (path, bindings, copied_count, placed_count) in models {
+    for (path, bindings, named) in models {
         let Ok(file) = std::fs::read(tenta_test_models::path(path)) else {
-            skipped!("a detector of the placed copies' test is not under the test models");
+            skipped!("a graph of the planner's card test is not under the test models");
             continue;
         };
-        let copied = load_file_planned(&card, &file, bindings, 2, false);
-        let placed = load_file_planned(&card, &file, bindings, 2, true);
-        let (_, elements) = copied.input_tensor(0);
+        let loads = rules.map(|rules| load_file_planned(&card, &file, bindings, 2, rules));
+        let (_, elements) = loads[0].input_tensor(0);
         let inputs: Vec<Vec<u8>> = (0..3).map(|_| frame(elements, &mut rng)).collect();
         for half in [false, true] {
-            let want = copied.solo(&inputs, half);
+            let want = loads[0].solo(&inputs, half);
             assert!(want[0] != want[1], "{path}: the frames answer differently");
-            assert!(
-                placed.solo(&inputs, half) == want,
-                "{path}, half {half}: the placed copies answer other bytes"
-            );
-            let count = |model: &Loaded| {
+            let mut counts = [0; 4];
+            for (at, model) in loads.iter().enumerate() {
+                assert!(
+                    model.solo(&inputs, half) == want,
+                    "{path}, half {half}, {:?}: other bytes than the plan under no rule",
+                    rules[at]
+                );
                 let mut claim = model.claim(2, false, half);
                 let pair = model.call(&mut claim, &inputs, &[2, 0]);
                 assert!(
                     pair[0] == want[2] && pair[1] == want[0],
-                    "{path}, half {half}: two requests of one call differ"
+                    "{path}, half {half}, {:?}: two requests of one call differ",
+                    rules[at]
                 );
-                claim
+                counts[at] = claim
                     .run
                     .as_ref()
                     .and_then(|run| run.prepared.as_ref())
                     .expect("prepared")
                     .launches
-                    .len()
-            };
-            let (copies, places) = (count(&copied), count(&placed));
-            eprintln!("{path} half {half}: {copies} dispatches with every copy, {places} placed");
-            counted.push((path, (copies, places), (copied_count, placed_count)));
+                    .len();
+            }
+            eprintln!(
+                "{path} half {half}: launches {counts:?}, seat arena {:?}",
+                loads.each_ref().map(|model| model.plan.input_at)
+            );
+            counted.push((path, counts, named));
         }
+    }
+    for (path, counted, named) in counted {
+        assert_eq!(counted, named, "{path}");
+    }
+}
+
+/// **The Supertonic voice's four graphs answer the same bytes under each rule of the shared planner**: the duration predictor and the text
+/// encoder at 128 ids, the vector estimator and the vocoder at the first latent bucket, each loaded under no rule, with the groups alone, with
+/// the placed copies alone and with both; two requests of pseudo-random inputs at every port answer every output byte for byte, and each load
+/// runs the launches this test names.
+///
+/// **Mutation.** As [`each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it`]'s.
+#[test]
+#[ignore = "opens the card"]
+fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
+    const TEXT: &[(&str, u64)] = &[("batch_size", 1), ("text_length", 128)];
+    let models: [PlannedModel; 4] = [
+        (
+            "onnx/tts-supertonic-3/duration_predictor.onnx",
+            TEXT,
+            [218, 172, 212, 166],
+        ),
+        (
+            "onnx/tts-supertonic-3/text_encoder.onnx",
+            TEXT,
+            [359, 303, 335, 279],
+        ),
+        (
+            "onnx/tts-supertonic-3/vector_estimator.onnx",
+            &[
+                ("batch_size", 1),
+                ("text_length", 128),
+                ("latent_length", 96),
+            ],
+            [913, 673, 875, 635],
+        ),
+        (
+            "onnx/tts-supertonic-3/vocoder.onnx",
+            &[("batch_size", 1), ("latent_length", 96)],
+            [153, 102, 153, 102],
+        ),
+    ];
+    let rules = [(false, false), (true, false), (false, true), (true, true)]
+        .map(|(grouping, placing)| Rules { placing, grouping });
+    let card = open_card();
+    let mut rng = Rng(0x5eed_0f7e_701c_e5a1);
+    let mut counted = Vec::new();
+    for (path, bindings, named) in models {
+        let Ok(file) = std::fs::read(tenta_test_models::path(path)) else {
+            skipped!("a graph of the voice is not under the test models");
+            continue;
+        };
+        let loads = rules.map(|rules| load_file_planned(&card, &file, bindings, 1, rules));
+        let inputs: Vec<Vec<Vec<u8>>> = (0..2).map(|_| loads[0].port_frames(&mut rng)).collect();
+        let mut answers = Vec::new();
+        let mut counts = [0; 4];
+        for (at, model) in loads.iter().enumerate() {
+            let mut claim = model.claim(1, false, false);
+            answers.push(
+                (0..inputs.len())
+                    .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+                    .collect::<Vec<_>>(),
+            );
+            counts[at] = claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches
+                .len();
+        }
+        assert!(
+            answers[0][0] != answers[0][1],
+            "{path}: the requests answer differently"
+        );
+        for (at, answer) in answers.iter().enumerate() {
+            assert!(
+                *answer == answers[0],
+                "{path}, {:?}: other bytes than the plan under no rule",
+                rules[at]
+            );
+        }
+        eprintln!(
+            "{path}: launches {counts:?}, seat arena {:?}",
+            loads.each_ref().map(|model| model.plan.input_at)
+        );
+        counted.push((path, counts, named));
     }
     for (path, counted, named) in counted {
         assert_eq!(counted, named, "{path}");
