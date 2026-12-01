@@ -2641,6 +2641,8 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
 
 /// Output channels one wave of [`pointwise`] accumulates (each lane all of them).
 pub const POINTWISE_WAVE_CHANNELS: u32 = 8;
+/// Output channels one wave of [`pointwise_narrow`] accumulates.
+pub const POINTWISE_WAVE_NARROW_CHANNELS: u32 = 4;
 /// Output pixels a lane of [`pointwise`] accumulates: two consecutive ones of the plane.
 pub const POINTWISE_WAVE_PIXELS: u32 = 2;
 /// Lanes of one [`pointwise`] workgroup: one wave.
@@ -2680,9 +2682,37 @@ const POINTWISE_WAVE_AHEAD: u32 = 3;
 /// [`POINTWISE_WAVE_CHANNELS`] and the pixel blocks in 64 pixels. The tile is the fastest index of the
 /// workgroup, so the waves that read one block of pixels are launched together.
 pub fn pointwise() -> String {
+    pointwise_wave("graph_conv_pointwise_gfx1201_v1.s", POINTWISE_WAVE_CHANNELS)
+}
+
+/// [`pointwise`] with [`POINTWISE_WAVE_NARROW_CHANNELS`] output channels a wave: twice the waves, each
+/// half as long, for a plane whose waves do not fill the card. A wave of four channels walks a chunk in
+/// half the instructions, so the weights of the next chunk alone would not be in when it ends: a load
+/// brings an output channel the weights of two chunks (the row `w[m][c0 .. c0 + 8]`, eight scalars),
+/// issued two chunks before its first is walked, and a last whole chunk with no whole chunk behind it
+/// is loaded as four. Scalar loads may return out of order, so a walk still waits for every one
+/// issued; the wait falls on every second chunk. The same terms in the same order, so the same bits.
+pub fn pointwise_narrow() -> String {
+    pointwise_wave(
+        "graph_conv_pointwise_narrow_gfx1201_v1.s",
+        POINTWISE_WAVE_NARROW_CHANNELS,
+    )
+}
+
+/// [`pointwise`]'s program for a channel tile.
+fn pointwise_wave(file: &str, channels: u32) -> String {
+    assert!(matches!(
+        channels,
+        POINTWISE_WAVE_CHANNELS | POINTWISE_WAVE_NARROW_CHANNELS
+    ));
+    let narrow = channels == POINTWISE_WAVE_NARROW_CHANNELS;
     let mut out = Source::new(
-        "graph_conv_pointwise_gfx1201_v1.s",
-        "Project-owned gfx1201 tensor-graph Conv-11, 1x1 pointwise, NCHW f32, as a wave product: a wave is eight output channels by 64 pixels, two pixels and all eight channels a lane, the weights of four input channels an output channel in scalars, the input values read from the tensor three chunks ahead, no local memory; input channels ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept.",
+        file,
+        if narrow {
+            "Project-owned gfx1201 tensor-graph Conv-11, 1x1 pointwise, NCHW f32, as a wave product: a wave is four output channels by 64 pixels, two pixels and all four channels a lane, the weights of eight input channels an output channel in scalars, issued two chunks of four ahead, the input values read from the tensor three chunks ahead, no local memory; input channels ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept."
+        } else {
+            "Project-owned gfx1201 tensor-graph Conv-11, 1x1 pointwise, NCHW f32, as a wave product: a wave is eight output channels by 64 pixels, two pixels and all eight channels a lane, the weights of four input channels an output channel in scalars, the input values read from the tensor three chunks ahead, no local memory; input channels ascending with one rounded product and one rounded sum a term (dual-issue pairs), then the bias and the F1 Relu select or the SiLU epilogue; single-precision denormals kept."
+        },
     );
     // the scalars the walk keeps: everything below s12 and above s91, the weights' registers between
     // s2, not s0: the block's address stays in s[0:1] for the tail's records
@@ -2708,15 +2738,22 @@ pub fn pointwise() -> String {
     const V_OFFSET: u32 = 2;
     const V_WORK: u32 = 3;
     const V_SIGMOID: u32 = 8;
-    let (channels, pixels, chunk, ahead) = (
-        POINTWISE_WAVE_CHANNELS,
+    let (pixels, chunk, ahead) = (
         POINTWISE_WAVE_PIXELS,
         POINTWISE_WAVE_CHUNK,
         POINTWISE_WAVE_AHEAD,
     );
-    // the weights of a chunk: set `s` of two, four scalars an output channel (aligned groups of four)
+    // the weights of a chunk: set `s` of two, four scalars an output channel (aligned groups of four);
+    // the narrow wave's set holds two chunks, eight scalars an output channel (aligned groups of
+    // eight, two of them where the wide wave keeps its last four row pointers)
     let weight = |s: u32, i: u32| -> u32 {
-        if s == 0 {
+        if narrow {
+            match s * channels + i {
+                group @ 0..=5 => 12 + 8 * group,
+                6 => 72,
+                _ => 80,
+            }
+        } else if s == 0 {
             12 + 4 * i
         } else if i < 5 {
             44 + 4 * i
@@ -2739,7 +2776,11 @@ pub fn pointwise() -> String {
     out.line("s_load_dwordx16 s[20:35], s[0:1], 0x40");
     out.line("s_load_dwordx2 s[36:37], s[0:1], 0x80");
     out.line("s_waitcnt lgkmcnt(0)");
-    out.comment("the flags leave the block's words: the weights take s12 to s63 and s80 to s91");
+    out.comment(if narrow {
+        "the flags leave the block's words: the weights take s12 to s59 and s72 to s87"
+    } else {
+        "the flags leave the block's words: the weights take s12 to s63 and s80 to s91"
+    });
     out.line(&format!("s_mov_b32 s{S_FLAGS}, s{FLAGS}"));
     out.comment(
         "the workgroup's tile s39, block s41 and batch s40: (n * blocks + block) * tiles + tile",
@@ -2863,10 +2904,50 @@ pub fn pointwise() -> String {
     };
     out.line(&format!("s_cmp_lt_u32 s{S_CHANNEL}, s{S_WHOLE}"));
     out.line("s_cbranch_scc0 .Lwhole_done");
+    // the narrow wave's weights of the two chunks `further` channels on, into set `s`: eight scalars an
+    // output channel where both chunks are whole, four where the first alone is, none past them
+    let weights_of_two = |out: &mut Source, s: u32, further: u32, tag: &str| {
+        if further > 0 {
+            out.line(&format!("s_add_u32 s{S_WORK}, s{S_CHANNEL}, {further}"));
+            out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_WHOLE}"));
+            out.line(&format!("s_cbranch_scc0 .Lweights_none_{tag}"));
+        }
+        out.line(&format!(
+            "s_add_u32 s{S_WORK}, s{S_CHANNEL}, {}",
+            further + chunk
+        ));
+        out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_WHOLE}"));
+        out.line(&format!("s_cbranch_scc0 .Lweights_one_{tag}"));
+        for (words, label) in [(2 * chunk, "none"), (chunk, "one")] {
+            if words == chunk {
+                out.label(&format!(".Lweights_one_{tag}"));
+            }
+            for i in 0..channels {
+                let (to, pair) = (weight(s, i), S_ROWS + 2 * i);
+                out.line(&format!(
+                    "s_load_dwordx{words} s[{to}:{}], s[{pair}:{}], s{S_WEIGHT_OFFSET}",
+                    to + words - 1,
+                    pair + 1
+                ));
+            }
+            out.line(&format!(
+                "s_add_u32 s{S_WEIGHT_OFFSET}, s{S_WEIGHT_OFFSET}, {}",
+                4 * words
+            ));
+            if words != chunk {
+                out.line(&format!("s_branch .Lweights_{label}_{tag}"));
+            }
+        }
+        out.label(&format!(".Lweights_none_{tag}"));
+    };
     for first in 0..ahead {
         values(&mut out, first, first, &format!("first_{first}"));
     }
-    weights(&mut out, 0);
+    if narrow {
+        weights_of_two(&mut out, 0, 0, "first");
+    } else {
+        weights(&mut out, 0);
+    }
     // four bodies: the value sets turn over four chunks, the weight sets over two
     let sets = ahead + 1;
     for body in 0..sets {
@@ -2875,25 +2956,43 @@ pub fn pointwise() -> String {
             "this chunk's values are in once only the later chunks' are in flight; its weights",
         );
         out.line(&format!("s_wait_loadcnt 0x{:x}", chunk * (ahead - 1)));
-        out.line("s_wait_kmcnt 0x0");
+        // the narrow wave's set is two chunks: its second chunk waits for nothing
+        if !narrow || body % 2 == 0 {
+            out.line("s_wait_kmcnt 0x0");
+        }
         values(
             &mut out,
             (body + ahead) % sets,
             ahead,
             &format!("next_{body}"),
         );
-        out.line(&format!("s_add_u32 s{S_WORK}, s{S_CHANNEL}, {chunk}"));
-        out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_WHOLE}"));
-        out.line(&format!("s_cbranch_scc0 .Lwalk_{body}"));
-        weights(&mut out, (body + 1) % 2);
-        out.label(&format!(".Lwalk_{body}"));
+        if narrow {
+            if body % 2 == 0 {
+                weights_of_two(
+                    &mut out,
+                    (body / 2 + 1) % 2,
+                    2 * chunk,
+                    &format!("next_{body}"),
+                );
+            }
+        } else {
+            out.line(&format!("s_add_u32 s{S_WORK}, s{S_CHANNEL}, {chunk}"));
+            out.line(&format!("s_cmp_lt_u32 s{S_WORK}, s{S_WHOLE}"));
+            out.line(&format!("s_cbranch_scc0 .Lwalk_{body}"));
+            weights(&mut out, (body + 1) % 2);
+            out.label(&format!(".Lwalk_{body}"));
+        }
         for u in 0..chunk {
             let q = u % 2;
             for &(i, j) in &outputs {
                 out.line(&format!(
                     "v_dual_mul_f32 v{}, s{}, v{} :: v_dual_add_f32 v{}, v{}, v{}",
                     product(q, i, j),
-                    weight(body % 2, i) + u,
+                    if narrow {
+                        weight(body / 2, i) + chunk * (body % 2) + u
+                    } else {
+                        weight(body % 2, i) + u
+                    },
                     pixel(body, u, j),
                     acc(i, j),
                     acc(i, j),

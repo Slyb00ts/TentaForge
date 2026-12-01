@@ -2799,6 +2799,71 @@ fn a_residual_sum_in_a_convs_tail_answers_the_adds_bytes() {
     );
 }
 
+/// **A plan with the narrow wave answers the wide wave's bytes** (TF-P02-104): the written graphs of
+/// [`super::graph_tests::tail_sum_graph`] (five pointwise Convs with residual sums in their tails, NaNs of
+/// several payloads in their weights) and [`super::graph_tests::silu_graph`] (pointwise Convs and a product
+/// over a patch matrix with their SiLU epilogues), and the real models whose Convs the rule moves (HSEmotion:
+/// 61 of its 64 wave products; YOLOX-tiny, YuNet, YOLO pose and YOLO face), each loaded with every wave product
+/// on the wide wave ([`graph::WideWaves`]) and with the wave the Conv's own outputs choose
+/// (`graph::POINTWISE_WAVE_WIDE_OUTPUTS`; [`plans_answer_the_same_bytes`]). Only the program changes, so the
+/// dispatch counts are equal, and `graph_tests::a_convs_own_outputs_choose_its_wave` holds that the switch
+/// changes it. The tails are the wide wave's own code, so its sums are held here against the narrow wave's,
+/// which [`a_residual_sum_in_a_convs_tail_answers_the_adds_bytes`] holds against the Adds.
+///
+/// **Mutations**: those of `emitter::graph_device_tests::the_pointwise_wave_answers_the_direct_and_the_tiled_bits`.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_narrow_wave_answers_the_wide_waves_bytes() {
+    plans_answer_the_same_bytes(
+        "narrow-wave-sums",
+        (super::graph_tests::tail_sum_graph(), &[&[2, 11, 13, 13]], 0),
+        &[],
+        &|lock| Box::new(graph::WideWaves::for_a_test(lock)),
+    );
+    let real: [RealModel; 5] = [
+        (
+            tenta_test_models::path("onnx/hsemotion/enet_b0_8_best_afew.onnx"),
+            &[("batch_size", 1)],
+            [1, 3, 224, 224],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolox-tiny/yolox_tiny.onnx"),
+            &[],
+            [1, 3, 416, 416],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yunet/face_detection_yunet_2023mar.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov8n-pose/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+        (
+            tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
+            &[],
+            [1, 3, 640, 640],
+            0,
+        ),
+    ];
+    #[allow(clippy::cast_precision_loss)]
+    let written = super::graph_tests::silu_graph(|k| {
+        ((k.wrapping_mul(2_654_435_761) % 2001) as f32 - 1000.0) / 2000.0
+    });
+    plans_answer_the_same_bytes(
+        "narrow-wave",
+        (written, &[&[1, 8, 16, 16], &[1, 64, 16, 16]], 0),
+        &real,
+        &|lock| Box::new(graph::WideWaves::for_a_test(lock)),
+    );
+}
+
 /// **A Pad read as its Conv's padding answers the Pad's bytes** (the ADR-0045 amendment of 2026-11-30, a Pad
 /// is its Conv's padding): the written graph of [`super::graph_tests::pad_graph`] (a Pad by `+0.0` before every
 /// Conv program: the four walks, the direct program, the patch matrix, the two depthwise programs, one of them

@@ -5429,6 +5429,18 @@ fn host_patches(conv: &Conv<'_>, out: [u64; 4]) -> Vec<f32> {
 /// infinities, signed zeros, subnormals) and calm values, the wave's outputs equal the direct
 /// program's and the tiled product's NaN-aware bit for bit: each output's sum takes the input channels
 /// ascending from `+0` with one rounded product and one rounded sum a term on all three.
+///
+/// **The narrow wave answers the wide wave's bits, a NaN's payload among them** (the same instructions
+/// on the same operands in the same order): every case runs on `ConvPointwiseNarrow` too. The plan
+/// chooses between the two waves by a Conv's own outputs (`plugin::graph::POINTWISE_WAVE_WIDE_OUTPUTS`),
+/// so this test is what holds every choice to one answer. Its shapes reach every road of the narrow
+/// wave's loads: a set of two chunks loaded whole, a last whole chunk loaded alone, at the first turn
+/// and after it (six to twelve whole chunks), and output channels below, at and past its four.
+///
+/// **Mutations** (the generator's narrow wave): the second chunk of a set walked with the first's
+/// weights; a set loaded into the registers of the set being walked; the lone last chunk loaded into
+/// the other set; the walk's wait on its weights dropped. The host's tile of the narrow wave counted
+/// in eight channels.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_pointwise_wave_answers_the_direct_and_the_tiled_bits() {
@@ -5442,10 +5454,12 @@ fn the_pointwise_wave_answers_the_direct_and_the_tiled_bits() {
     };
     // (n, c, m, h, w)
     let mut shapes: Vec<[u64; 5]> = Vec::new();
-    for c in [1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 37] {
+    for c in [
+        1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 25, 28, 29, 33, 37, 41, 45, 49,
+    ] {
         shapes.push([1, c, 11, 5, 7]);
     }
-    for m in [1, 7, 8, 9, 16, 51] {
+    for m in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 51] {
         shapes.push([1, 22, m, 3, 9]);
     }
     for (h, w) in [(1, 1), (1, 2), (1, 3), (7, 9), (8, 8), (5, 13), (1, 129)] {
@@ -5503,6 +5517,7 @@ fn the_pointwise_wave_answers_the_direct_and_the_tiled_bits() {
                     GraphKernel::ConvPointwise,
                     GraphKernel::ConvDirect,
                     GraphKernel::ConvPointwiseTile,
+                    GraphKernel::ConvPointwiseNarrow,
                 ] {
                     assert!(shape.admits(program, &x_dims, &w_dims));
                     let dst = card.output((n * m * h * w) as usize * 4).expect("dst");
@@ -5543,13 +5558,22 @@ fn the_pointwise_wave_answers_the_direct_and_the_tiled_bits() {
                             .all(|(a, b)| a.is_nan() == b.is_nan())
                     );
                 }
+                // the narrow wave: every bit, a NaN's payload too
+                let wrong = outputs[0]
+                    .iter()
+                    .zip(&outputs[3])
+                    .position(|(a, b)| a.to_bits() != b.to_bits());
+                assert_eq!(
+                    wrong, None,
+                    "n={n} c={c} m={m} {h}x{w} planted={planted} bias={biased} relu={relu} silu={silu:?}: the narrow wave against the wide one"
+                );
                 compared += outputs[0].len();
             }
             card.release();
         }
     }
     println!(
-        "pointwise-wave compared_outputs={compared} against the direct and the tiled programs"
+        "pointwise-wave compared_outputs={compared} against the direct and the tiled programs and the narrow wave"
     );
 }
 

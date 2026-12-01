@@ -55,6 +55,8 @@ pub(crate) const GRAPH_DIRECT_TILE_PIXELS: u32 = 4;
 pub(crate) const GRAPH_DIRECT_TILE_THREADS: u32 = 32;
 /// Output channels one wave of the pointwise Conv accumulates; bound to the generator.
 pub(crate) const GRAPH_POINTWISE_WAVE_CHANNELS: u32 = 8;
+/// Output channels one wave of the narrow pointwise Conv accumulates; bound to the generator.
+pub(crate) const GRAPH_POINTWISE_WAVE_NARROW_CHANNELS: u32 = 4;
 /// Output pixels a lane of the pointwise Conv accumulates; bound to the generator.
 pub(crate) const GRAPH_POINTWISE_WAVE_PIXELS: u32 = 2;
 /// Lanes of one pointwise Conv workgroup, one wave; bound to the generator.
@@ -78,11 +80,11 @@ const _: () = assert!(GRAPH_POOL_TREE_PARTIALS == GRAPH_THREADS);
 /// Bytes one graph program's code object is given: the shared list's slot, so a module fits.
 pub(crate) const GRAPH_MODULE_BYTES: u64 = crate::kernels::program::MODULE_BYTES;
 
-/// **The per-load graph code buffer**: one slot a program, `24 × 36,864 = 884,736` bytes (the S6
+/// **The per-load graph code buffer**: one slot a program, `28 × 36,864 = 1,032,192` bytes (the S6
 /// packet's eight, profile version 3's three, version 4's two, version 6's four, version 7's two, the
 /// elementwise chain and the tiled Transpose of the TF-P02-082 performance slice, the row pick of
-/// TF-P02-104, the Conv patch matrix of the YOLOX lowering and the tiled direct Conv of the PP-OCR
-/// detector); still one 2 MiB granule of the card.
+/// TF-P02-104, the Conv patch matrix of the YOLOX lowering, the tiled direct Conv of the PP-OCR
+/// detector and the narrow pointwise wave); still one 2 MiB granule of the card.
 /// Slice S6-AMD-2 allocates it per load.
 pub(crate) const GRAPH_CODE_BYTES: u64 = GRAPH_MODULE_BYTES * GraphKernel::COUNT as u64;
 
@@ -103,7 +105,7 @@ pub(crate) const GRAPH_ELEMENT_LIMIT: u64 = 1 << 30;
 /// hundred entries. A geometry past it is refused before any map exists.
 pub(crate) const GRAPH_TABLE_ENTRY_LIMIT: u64 = 1 << 24;
 
-const _: () = assert!(GRAPH_CODE_BYTES == 995_328);
+const _: () = assert!(GRAPH_CODE_BYTES == 1_032_192);
 
 /// **Every tensor-graph program**, one realization each (the S6 packet's table, section 4).
 ///
@@ -180,10 +182,13 @@ pub(crate) enum GraphKernel {
     ConvDirectTileStrided,
     /// [`Self::ConvDirectTileStrided`] with four output channels a wave.
     ConvDirectTileStridedNarrow,
+    /// [`Self::ConvPointwise`] with four output channels a wave (TF-P02-104): twice the waves, each
+    /// half as long, the weights of two chunks a load. The same sums, so the same bits.
+    ConvPointwiseNarrow,
 }
 
 impl GraphKernel {
-    pub const COUNT: usize = 27;
+    pub const COUNT: usize = 28;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ConvPointwise,
@@ -213,6 +218,7 @@ impl GraphKernel {
         Self::ConvDirectTileNarrow,
         Self::ConvDirectTileStrided,
         Self::ConvDirectTileStridedNarrow,
+        Self::ConvPointwiseNarrow,
     ];
 
     /// Whether the program runs a Conv's tail ([`GRAPH_CONV_TAIL`]): the pointwise wave, the direct
@@ -229,7 +235,18 @@ impl GraphKernel {
                 | Self::ConvDirectTileNarrow
                 | Self::ConvDirectTileStrided
                 | Self::ConvDirectTileStridedNarrow
+                | Self::ConvPointwiseNarrow
         )
+    }
+
+    /// A pointwise wave product's output channels a wave (`None`: no such program).
+    #[must_use]
+    pub const fn pointwise_wave(self) -> Option<u32> {
+        match self {
+            Self::ConvPointwise => Some(GRAPH_POINTWISE_WAVE_CHANNELS),
+            Self::ConvPointwiseNarrow => Some(GRAPH_POINTWISE_WAVE_NARROW_CHANNELS),
+            _ => None,
+        }
     }
 
     /// A tiled direct walk's output channels a wave and its stride (`None`: no such program).
@@ -275,6 +292,7 @@ impl GraphKernel {
             Self::ConvDirectTileNarrow => 24,
             Self::ConvDirectTileStrided => 25,
             Self::ConvDirectTileStridedNarrow => 26,
+            Self::ConvPointwiseNarrow => 27,
         }
     }
 
@@ -309,6 +327,7 @@ impl GraphKernel {
             Self::ConvDirectTileNarrow => "graph_conv_direct_tile_narrow",
             Self::ConvDirectTileStrided => "graph_conv_direct_tile_strided",
             Self::ConvDirectTileStridedNarrow => "graph_conv_direct_tile_strided_narrow",
+            Self::ConvPointwiseNarrow => "graph_conv_pointwise_narrow",
         }
     }
 
@@ -345,6 +364,7 @@ impl GraphKernel {
             Self::ConvDirectTileStridedNarrow => {
                 "graph_conv_direct_tile_strided_narrow_gfx1201_v1.s"
             }
+            Self::ConvPointwiseNarrow => "graph_conv_pointwise_narrow_gfx1201_v1.s",
         }
     }
 
@@ -361,7 +381,8 @@ impl GraphKernel {
             | Self::ConvDirectTile
             | Self::ConvDirectTileNarrow
             | Self::ConvDirectTileStrided
-            | Self::ConvDirectTileStridedNarrow => ConvArguments::BYTES as u16,
+            | Self::ConvDirectTileStridedNarrow
+            | Self::ConvPointwiseNarrow => ConvArguments::BYTES as u16,
             Self::MaxPool => PoolArguments::BYTES as u16,
             Self::ResizeNearest | Self::Add | Self::CopyStrided => GatherArguments::BYTES as u16,
             Self::Unary => UnaryArguments::BYTES as u16,
@@ -390,7 +411,7 @@ impl GraphKernel {
             | Self::ConvDirectTileNarrow
             | Self::ConvDirectTileStrided
             | Self::ConvDirectTileStridedNarrow => GRAPH_DIRECT_TILE_THREADS as u16,
-            Self::ConvPointwise => GRAPH_POINTWISE_WAVE_THREADS as u16,
+            Self::ConvPointwise | Self::ConvPointwiseNarrow => GRAPH_POINTWISE_WAVE_THREADS as u16,
             _ => GRAPH_THREADS as u16,
         }
     }
@@ -439,6 +460,7 @@ impl GraphKernel {
             Self::ConvDirectTileNarrow => b"tf.graph.convdtn",
             Self::ConvDirectTileStrided => b"tf.graph.convdts",
             Self::ConvDirectTileStridedNarrow => b"tf.graph.convdsn",
+            Self::ConvPointwiseNarrow => b"tf.graph.convpwn",
         };
         tag[..name.len()].copy_from_slice(name);
         let mut bytes = [0_u8; 24];
@@ -483,6 +505,7 @@ impl GraphKernel {
             Self::ConvDirectTileStridedNarrow => {
                 emitter.emit_graph_conv_direct_tile_strided_narrow()
             }
+            Self::ConvPointwiseNarrow => emitter.emit_graph_conv_pointwise_narrow(),
         }
     }
 
@@ -518,6 +541,7 @@ impl GraphKernel {
             Self::ConvDirectTileStridedNarrow => {
                 super::graph_conv_direct_tile_strided_narrow::program()
             }
+            Self::ConvPointwiseNarrow => super::graph_conv_pointwise_narrow::program(),
         }
     }
 }
@@ -2324,7 +2348,7 @@ pub(crate) fn conv_tail_sums_a_tensor(
     dims: &[u64],
     out_dims: &[u64; 4],
 ) -> bool {
-    program == GraphKernel::ConvPointwise
+    program.pointwise_wave().is_some()
         && kind == ChainKind::Add
         && dims == out_dims.as_slice()
         && conv_tail_operand_bytes(dims, out_dims[1]).is_none()
@@ -2370,7 +2394,7 @@ impl GraphConvShape {
         match program {
             GraphKernel::ConvDirect => true,
             // a 1x1 kernel reads tap zero only, whatever its dilation
-            GraphKernel::ConvPointwise => pointwise,
+            GraphKernel::ConvPointwise | GraphKernel::ConvPointwiseNarrow => pointwise,
             // the tiled product also runs a row convolution (one input row, a kernel of one row, stride
             // one, any width, dilation and left/right padding) over the virtual channels `c · kw + t`
             GraphKernel::ConvPointwiseTile => {
@@ -2503,8 +2527,8 @@ impl ConvArguments {
                     .map_or(1, |(channels, _)| u64::from(channels)),
                 GRAPH_DIRECT_TILE_THREADS * GRAPH_DIRECT_TILE_PIXELS,
             ),
-            GraphKernel::ConvPointwise => (
-                u64::from(GRAPH_POINTWISE_WAVE_CHANNELS),
+            GraphKernel::ConvPointwise | GraphKernel::ConvPointwiseNarrow => (
+                program.pointwise_wave().map_or(1, u64::from),
                 GRAPH_POINTWISE_WAVE_THREADS * GRAPH_POINTWISE_WAVE_PIXELS,
             ),
             _ => (u64::from(GRAPH_CONV_TILE), GRAPH_THREADS),
@@ -2666,6 +2690,7 @@ impl ConvArguments {
                 | GraphKernel::ConvDirectTileNarrow
                 | GraphKernel::ConvDirectTileStrided
                 | GraphKernel::ConvDirectTileStridedNarrow
+                | GraphKernel::ConvPointwiseNarrow
         ) || self.words[25] & (GRAPH_CONV_RELU | GRAPH_CONV_TAIL) != 0
         {
             return Err(GraphArgumentError::Program(
@@ -4251,7 +4276,9 @@ mod tests {
                 | GraphKernel::ConvDirectTileNarrow
                 | GraphKernel::ConvDirectTileStrided
                 | GraphKernel::ConvDirectTileStridedNarrow => GRAPH_DIRECT_TILE_THREADS,
-                GraphKernel::ConvPointwise => GRAPH_POINTWISE_WAVE_THREADS,
+                GraphKernel::ConvPointwise | GraphKernel::ConvPointwiseNarrow => {
+                    GRAPH_POINTWISE_WAVE_THREADS
+                }
                 _ => GRAPH_THREADS,
             };
             assert_eq!(u32::from(program.threads()), threads);

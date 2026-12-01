@@ -787,7 +787,8 @@ fn scales_of(bits: &[u32]) -> Vec<f32> {
 }
 
 /// **Which program runs a Conv**: the pointwise program, a wave product, on a 1x1 group-one Conv
-/// ([`wave_products`]); the tiled pointwise product on a group-one row convolution (one input
+/// ([`wave_products`]; the wide wave or the narrow one by the Conv's own outputs,
+/// [`wave_product_of`]); the tiled pointwise product on a group-one row convolution (one input
 /// row, a kernel of one row, stride one) of at least [`TILED_POINTWISE_CHANNELS`] virtual channels
 /// `C · kw` (the TF-P02-082 performance slice: the vocoder's dense `[2048, 512, 1, 3]`); the 3x3
 /// depthwise one on its, the
@@ -799,7 +800,11 @@ fn conv_kernel(shape: &GraphConvShape, x: &[u64], w: &[u64]) -> GraphKernel {
         .zip(w.get(3))
         .map_or(0, |(c, kw)| c.saturating_mul(*kw));
     if wave_products() && shape.admits(GraphKernel::ConvPointwise, x, w) {
-        GraphKernel::ConvPointwise
+        // a pointwise Conv's output plane is its input's
+        let outputs = [w.first(), x.get(2), x.get(3)]
+            .into_iter()
+            .try_fold(1_u64, |all, extent| all.checked_mul(*extent?));
+        wave_product_of(outputs.unwrap_or(u64::MAX))
     } else if shape.admits(GraphKernel::ConvPointwiseTile, x, w)
         && virtual_channels >= TILED_POINTWISE_CHANNELS
     {
@@ -1255,8 +1260,9 @@ fn patch_steps(
             return None;
         }
         let bias = step.reads.get(2).map(|_| 0);
+        let kernel = patched_product(w.first()?.saturating_mul(dims[2]).saturating_mul(dims[3]));
         let product = ConvArguments::new(
-            patched_product(),
+            kernel,
             0,
             0,
             0,
@@ -1285,7 +1291,7 @@ fn patch_steps(
         };
         let second = CardStep {
             node: step.node,
-            kernel: patched_product(),
+            kernel,
             op: CardOp::PatchedConv {
                 shape: *shape,
                 relu: *relu,
@@ -1351,12 +1357,60 @@ fn wave_products() -> bool {
     answer
 }
 
-/// The program of a product over a patch matrix.
-fn patched_product() -> GraphKernel {
+/// The program of a product over a patch matrix that answers `outputs` elements an image.
+fn patched_product(outputs: u64) -> GraphKernel {
     if wave_products() {
-        GraphKernel::ConvPointwise
+        wave_product_of(outputs)
     } else {
         GraphKernel::ConvPointwiseTile
+    }
+}
+
+/// Outputs of one image (`M · Ho · Wo`) from which a Conv's wave product keeps eight output channels a
+/// wave; below it the narrow wave of four runs. A wave's length is the Conv's input channels whatever
+/// its width, and a wave of four walks a chunk in half the instructions: where the wide waves are few
+/// (under four hundred of 512 outputs: a squeeze-and-excitation block's Convs on a plane of one pixel,
+/// a network's last stages, a head's few channels) twice the waves, each sooner through its channels,
+/// answer sooner, while past it the wide wave's fewer reads of the input win. Measured on the R9700
+/// (the evidence note of 2026-12-01); both waves answer the same bits
+/// (`emitter::graph_device_tests::the_pointwise_wave_answers_the_direct_and_the_tiled_bits`).
+pub(crate) const POINTWISE_WAVE_WIDE_OUTPUTS: u64 = 204_800;
+
+#[cfg(test)]
+static WIDE_WAVES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// **Every wave product kept on the wide wave while the guard lives** (the A/B of the narrow wave's
+/// bit-identity controls), in this test process; dropping the guard, on a panic too, gives the narrow
+/// wave back. Taken under [`crate::plugin::executor::plugin_lock`].
+#[cfg(test)]
+pub(crate) struct WideWaves(());
+
+#[cfg(test)]
+impl WideWaves {
+    pub(crate) fn for_a_test(_lock: &std::sync::MutexGuard<'static, ()>) -> Self {
+        WIDE_WAVES.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for WideWaves {
+    fn drop(&mut self) {
+        WIDE_WAVES.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The wave product of a Conv that answers `outputs` elements an image: by the Conv's own shape
+/// alone, against [`POINTWISE_WAVE_WIDE_OUTPUTS`] (never by a batch or a seat count).
+pub(crate) fn wave_product_of(outputs: u64) -> GraphKernel {
+    #[cfg(test)]
+    let narrow = !WIDE_WAVES.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let narrow = true;
+    if narrow && outputs < POINTWISE_WAVE_WIDE_OUTPUTS {
+        GraphKernel::ConvPointwiseNarrow
+    } else {
+        GraphKernel::ConvPointwise
     }
 }
 
@@ -1746,9 +1800,10 @@ fn takes_tail(program: &GraphProgram, step: &CardStep) -> bool {
         return false;
     }
     match step.kernel {
-        GraphKernel::ConvPointwise | GraphKernel::ConvDepthwise3 | GraphKernel::ConvDepthwise => {
-            true
-        }
+        GraphKernel::ConvPointwise
+        | GraphKernel::ConvPointwiseNarrow
+        | GraphKernel::ConvDepthwise3
+        | GraphKernel::ConvDepthwise => true,
         GraphKernel::ConvDirect => {
             let dims = |position: usize| {
                 step.reads
@@ -1815,6 +1870,7 @@ fn takes_silu(step: &CardStep) -> bool {
                 | GraphKernel::ConvDirectTileNarrow
                 | GraphKernel::ConvDirectTileStrided
                 | GraphKernel::ConvDirectTileStridedNarrow
+                | GraphKernel::ConvPointwiseNarrow
         )
 }
 

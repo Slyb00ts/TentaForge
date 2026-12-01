@@ -779,6 +779,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::graph_conv::pointwise(),
             "graph_conv_pointwise_gfx1201_v1.s",
         ),
+        "graph-conv-pointwise-narrow" => (
+            kernels::graph_conv::pointwise_narrow(),
+            "graph_conv_pointwise_narrow_gfx1201_v1.s",
+        ),
         "graph-conv-depthwise3" => (
             kernels::graph_conv::depthwise3(),
             "graph_conv_depthwise3_gfx1201_v1.s",
@@ -1328,6 +1332,7 @@ const EVERY: &[(&str, &str)] = &[
     // **The tensor-graph programs** (TF-P02-080 S6), bound here like every other program; the
     // backend lists them apart from `Program`, in `emitter::graph_program::GraphKernel`.
     ("graph-conv-pointwise", "graph_conv_pointwise"),
+    ("graph-conv-pointwise-narrow", "graph_conv_pointwise_narrow"),
     ("graph-conv-depthwise3", "graph_conv_depthwise3"),
     ("graph-conv-direct", "graph_conv_direct"),
     ("graph-maxpool", "graph_maxpool"),
@@ -3674,6 +3679,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::graph_conv::POINTWISE_WAVE_CHANNELS),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_POINTWISE_WAVE_CHANNELS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::POINTWISE_WAVE_NARROW_CHANNELS),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_POINTWISE_WAVE_NARROW_CHANNELS",
         },
         HostConstant {
             generated: u64::from(kernels::graph_conv::POINTWISE_WAVE_PIXELS),

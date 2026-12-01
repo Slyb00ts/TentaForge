@@ -124,12 +124,14 @@ fn yunet_plans_into_the_shared_fused_program_with_its_kernels_and_barriers() {
     assert_eq!(
         counts.into_iter().collect::<Vec<_>>(),
         [
-            (GraphKernel::ConvPointwise, 26),
+            // eight of the 1x1 Convs answer 204,800 elements or more and keep the wide wave
+            (GraphKernel::ConvPointwise, 8),
             (GraphKernel::ConvDepthwise3, 26),
             (GraphKernel::MaxPool, 4),
             (GraphKernel::Add, 2),
             (GraphKernel::CopyStrided, 12),
             (GraphKernel::ConvDirectTileStrided, 1),
+            (GraphKernel::ConvPointwiseNarrow, 18),
         ]
     );
     let sites = plan.sites();
@@ -272,9 +274,9 @@ fn the_answered_arena_carries_the_per_load_device_bytes() {
     const G: u64 = 2 * 1024 * 1024;
     // A context-save area of 30 MiB (the R9700 reports its own; this is arithmetic).
     let cwsr = 30 * 1024 * 1024;
-    let executor = G /* code, 995,328 B */ + G /* EOP */ + (30 * G / 2 + G);
+    let executor = G /* code, 1,032,192 B */ + G /* EOP */ + (30 * G / 2 + G);
     let geometry = G;
-    assert_eq!(GRAPH_CODE_BYTES, 995_328);
+    assert_eq!(GRAPH_CODE_BYTES, 1_032_192);
     // YuNet's seat buffer: the arena, the input copy and one copy's tail page — 21,303,296 bytes,
     // 23,068,672 granule-charged (eleven granules).
     let seat = 16_384_000 + 4_915_200 + 4_096;
@@ -958,9 +960,9 @@ fn written_wide_convs_run_as_their_patch_matrix_and_the_product() {
         kernels[..6],
         [
             GraphKernel::ConvPatches,
-            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPointwiseNarrow,
             GraphKernel::ConvPatches,
-            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPointwiseNarrow,
             GraphKernel::ConvDirectTileNarrow,
             GraphKernel::ConvDirect,
         ]
@@ -1728,6 +1730,108 @@ pub(super) fn tail_sum_graph() -> Vec<u8> {
     )
 }
 
+/// **A Conv's own outputs choose its wave** (TF-P02-104): a pointwise Conv that answers fewer than
+/// [`graph::POINTWISE_WAVE_WIDE_OUTPUTS`] elements an image runs the narrow wave of four output channels,
+/// one that answers as many or more the wide wave of eight. The count is the Conv's own (`M · Ho · Wo`):
+/// the first Conv here answers 203,200 elements an image and twice that for the batch of two, and is
+/// narrow. A wave's tile is its program's channels, so the narrow wave runs twice the workgroups; it
+/// admits what the wide wave admits and takes the tail's sum as it does.
+///
+/// **Mutations.** The outputs compared with `<=`; the batch counted among them; the narrow wave's tile
+/// counted in the wide wave's eight channels; the switch of the A/B controls not read.
+#[test]
+fn a_convs_own_outputs_choose_its_wave() {
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    use crate::emitter::graph_program::{ChainKind, ConvArguments, GraphConvShape};
+    let lock = crate::plugin::executor::plugin_lock();
+    let values = |count: usize| -> Vec<f32> { (0..count).map(|k| (k % 17) as f32 / 8.0).collect() };
+    let pointwise = || conv2d(1, 0, 1, 1);
+    let bytes = model(
+        &[
+            node("Conv", &["x", "wa"], &["a"], &pointwise()),
+            node("Conv", &["a", "wb"], &["y"], &pointwise()),
+        ],
+        &[
+            floats("wa", &[127, 8, 1, 1], &values(127 * 8)),
+            floats("wb", &[128, 127, 1, 1], &values(128 * 127)),
+        ],
+        &[value_info("x", &[2, 8, 40, 40])],
+        &value_info("y", &[2, 128, 40, 40]),
+    );
+    let (program, offsets) = onnx_program(&bytes, &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    assert_eq!(
+        plan.kernels(),
+        [GraphKernel::ConvPointwiseNarrow, GraphKernel::ConvPointwise]
+    );
+    let wide = {
+        let _switch = graph::WideWaves::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    assert_eq!(
+        wide.kernels(),
+        [GraphKernel::ConvPointwise, GraphKernel::ConvPointwise]
+    );
+    assert_eq!(graph::POINTWISE_WAVE_WIDE_OUTPUTS, 204_800);
+    assert_eq!(
+        graph::wave_product_of(204_799),
+        GraphKernel::ConvPointwiseNarrow
+    );
+    assert_eq!(graph::wave_product_of(204_800), GraphKernel::ConvPointwise);
+    assert_eq!(graph::wave_product_of(0), GraphKernel::ConvPointwiseNarrow);
+    assert_eq!(graph::wave_product_of(u64::MAX), GraphKernel::ConvPointwise);
+    // the blocks: a tile is the program's channels, a block 64 pixels
+    let shape = GraphConvShape {
+        group: 1,
+        kernel: [1, 1],
+        pads: [0; 4],
+        strides: [1, 1],
+        dilations: [1, 1],
+    };
+    let block = |program: GraphKernel| {
+        ConvArguments::new(
+            program,
+            0,
+            0,
+            0,
+            None,
+            false,
+            &[2, 8, 40, 40],
+            &[127, 8, 1, 1],
+            shape,
+        )
+        .expect("a pointwise Conv's block")
+    };
+    assert_eq!(block(GraphKernel::ConvPointwise).workgroups(), 2 * 16 * 25);
+    assert_eq!(
+        block(GraphKernel::ConvPointwiseNarrow).workgroups(),
+        2 * 32 * 25
+    );
+    assert_eq!(
+        block(GraphKernel::ConvPointwiseNarrow).out_dims(),
+        [2, 127, 40, 40]
+    );
+    assert_eq!(GraphKernel::ConvPointwiseNarrow.pointwise_wave(), Some(4));
+    assert_eq!(GraphKernel::ConvPointwise.pointwise_wave(), Some(8));
+    assert_eq!(GraphKernel::ConvDirect.pointwise_wave(), None);
+    assert!(GraphKernel::ConvPointwiseNarrow.runs_a_tail());
+    let three = GraphConvShape {
+        kernel: [3, 3],
+        ..shape
+    };
+    assert!(!three.admits(
+        GraphKernel::ConvPointwiseNarrow,
+        &[1, 8, 9, 9],
+        &[4, 8, 3, 3]
+    ));
+    assert!(crate::emitter::graph_program::conv_tail_sums_a_tensor(
+        GraphKernel::ConvPointwiseNarrow,
+        ChainKind::Add,
+        &[2, 127, 40, 40],
+        &[2, 127, 40, 40]
+    ));
+}
+
 /// **A pointwise Conv takes the residual sum behind it as its tail** (TF-P02-104): an Add whose
 /// operand is a tensor of the Conv's own result's dimensions, a value the seat computes or an
 /// input, is the tail's sum, the tensor's address in the Conv's block ([`tail_sum_graph`]: four
@@ -1756,11 +1860,11 @@ fn a_pointwise_conv_takes_the_residual_sum_as_its_tail() {
         chained.kernels()
     );
     // the five Convs and the second sum behind the last
-    assert_eq!(count_of(&plan, GraphKernel::ConvPointwise), 5);
+    assert_eq!(count_of(&plan, GraphKernel::ConvPointwiseNarrow), 5);
     assert_eq!(count_of(&plan, GraphKernel::Add), 1);
     assert_eq!(count_of(&plan, GraphKernel::Chain), 0);
     assert_eq!(plan.dispatches(), 6);
-    assert_eq!(count_of(&chained, GraphKernel::ConvPointwise), 5);
+    assert_eq!(count_of(&chained, GraphKernel::ConvPointwiseNarrow), 5);
     assert_eq!(count_of(&chained, GraphKernel::Add), 4);
     assert_eq!(count_of(&chained, GraphKernel::Chain), 1);
     assert_eq!(count_of(&chained, GraphKernel::Unary), 1);
@@ -1943,7 +2047,7 @@ fn convs_take_a_sigmoid_as_their_tail() {
         (GraphKernel::ConvDirectTile, 1),
         (GraphKernel::ConvDirectTileStridedNarrow, 1),
         (GraphKernel::ConvDirectTileNarrow, 1),
-        (GraphKernel::ConvPointwise, 2),
+        (GraphKernel::ConvPointwiseNarrow, 2),
         (GraphKernel::ConvDepthwise3, 1),
         (GraphKernel::ConvDepthwise, 1),
         (GraphKernel::Chain, 0),
@@ -2058,7 +2162,7 @@ fn convs_take_their_tails() {
         (GraphKernel::ConvDirectTile, 1),
         (GraphKernel::ConvDirectTileStridedNarrow, 1),
         (GraphKernel::ConvDirectTileNarrow, 1),
-        (GraphKernel::ConvPointwise, 2),
+        (GraphKernel::ConvPointwiseNarrow, 2),
         (GraphKernel::ConvDepthwise3, 1),
         (GraphKernel::ConvDepthwise, 1),
         (GraphKernel::Chain, 0),
@@ -2332,14 +2436,14 @@ fn a_convs_silu_runs_as_its_epilogue() {
     assert_eq!(
         kernels[..9],
         [
-            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPointwiseNarrow,
             GraphKernel::ConvPatches,
-            GraphKernel::ConvPointwise,
-            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPointwiseNarrow,
+            GraphKernel::ConvPointwiseNarrow,
             GraphKernel::ConvDepthwise3,
             GraphKernel::ConvDepthwise,
             GraphKernel::ConvDirect,
-            GraphKernel::ConvPointwise,
+            GraphKernel::ConvPointwiseNarrow,
             GraphKernel::Chain,
         ]
     );

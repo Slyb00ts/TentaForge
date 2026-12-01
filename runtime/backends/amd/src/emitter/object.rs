@@ -187,8 +187,8 @@ use super::{
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
-    graph_conv_pointwise_program, graph_copy_strided_program, graph_maxpool_program,
-    graph_resize_nearest_program, graph_unary_program,
+    graph_conv_pointwise_narrow_program, graph_conv_pointwise_program, graph_copy_strided_program,
+    graph_maxpool_program, graph_resize_nearest_program, graph_unary_program,
 };
 use super::{
     graph_batchnorm_program, graph_chain_program, graph_conv_depthwise_program,
@@ -1118,6 +1118,12 @@ pub(super) fn build_copy_list(emitter: Emitter) -> Result<NativeModule, EmitterE
 
 pub(super) fn build_graph_conv_pointwise(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, graph_conv_pointwise_spec())
+}
+
+pub(super) fn build_graph_conv_pointwise_narrow(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, graph_conv_pointwise_narrow_spec())
 }
 
 pub(super) fn build_graph_conv_depthwise3(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -3946,6 +3952,18 @@ fn graph_conv_pointwise_spec() -> ModuleSpec {
     }
 }
 
+/// The narrow pointwise wave: the wide wave's register banks, so its granules.
+fn graph_conv_pointwise_narrow_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001f,
+        program: graph_conv_pointwise_narrow_program().to_vec(),
+        ..graph_spec(
+            GraphKernel::ConvPointwiseNarrow,
+            "gfx1201-graph-conv-pointwise-narrow-v1",
+        )
+    }
+}
+
 fn graph_conv_depthwise3_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0003,
@@ -6010,6 +6028,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-chain-ids-v1" => Ok(chain_ids_spec()),
         "gfx1201-copy-list-v1" => Ok(copy_list_spec()),
         "gfx1201-graph-conv-pointwise-v1" => Ok(graph_conv_pointwise_spec()),
+        "gfx1201-graph-conv-pointwise-narrow-v1" => Ok(graph_conv_pointwise_narrow_spec()),
         "gfx1201-graph-conv-depthwise3-v1" => Ok(graph_conv_depthwise3_spec()),
         "gfx1201-graph-conv-direct-v1" => Ok(graph_conv_direct_spec()),
         "gfx1201-graph-maxpool-v1" => Ok(graph_maxpool_spec()),
