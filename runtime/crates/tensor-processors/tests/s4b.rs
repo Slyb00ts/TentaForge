@@ -860,7 +860,10 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
                 s.layout,
             ))],
             DecoderKind::Yolox(_) => vec![bytes(&yolox_values(6301))],
-            DecoderKind::YuNet | DecoderKind::Db(_) | DecoderKind::Classes(_) => unreachable!(),
+            DecoderKind::YuNet
+            | DecoderKind::Db(_)
+            | DecoderKind::Classes(_)
+            | DecoderKind::CentrePose(_) => unreachable!(),
         };
         let views: Vec<&[u8]> = outputs.iter().map(Vec::as_slice).collect();
         let g = geometry_for(&profile, 1280, 720);
@@ -875,7 +878,10 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
             DecoderKind::Yolox(Some(keep)) if keep == YOLOX_VEHICLES => "yolox-vehicles",
             DecoderKind::Yolox(Some(_)) => "yolox-persons",
             DecoderKind::Yolox(None) => "yolox-all",
-            DecoderKind::YuNet | DecoderKind::Db(_) | DecoderKind::Classes(_) => unreachable!(),
+            DecoderKind::YuNet
+            | DecoderKind::Db(_)
+            | DecoderKind::Classes(_)
+            | DecoderKind::CentrePose(_) => unreachable!(),
         };
         let golden = text("s4-goldens.txt");
         let expected = golden

@@ -37,6 +37,7 @@ ONNX Runtime:
 | Piper | text to speech | ✅ | ✅ | ✅ | ✅ |
 | Supertonic-3 | text to speech, selectable voices | 🟡 | 🟡 | 🟡 | 🟡 |
 | YuNet, SCRFD, YOLO face / pose, YOLOX, HSEmotion, PaddleOCR (ONNX) | face, person and pose detection, emotion classification, OCR | 🟡 | 🟡 | 🟡 | ✅ |
+| MoveNet Lightning (ONNX, the export as downloaded) | single-person pose, 17 keypoints | 🟡 | — | — | ✅ |
 
 ✅ supported · 🟡 runs, not fully qualified yet · — not supported
 

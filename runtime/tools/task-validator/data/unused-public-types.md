@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-01, the graph cut (TF-P02-104, ADR-0045 amendment of 2026-12-01, the graph cut).** `tenta-tensor-processors`
+  25 → **27**: `cut_graph::GraphCut`, a profile's cut of an export, and `centre_pose::CentrePoseSpec`, the constants of
+  `decode-centre-pose` v1. Both are fields of the profile `movenet-v1`, which serving reads through `Profile::cut_of` and
+  `Profile::answer` without naming either type.
 - **2026-12-01, the linear Resize on AMD (TF-P02-104, ADR-0045 amendment of 2026-12-01).** `tenta-schedule` 6 → **5**:
   AMD's tap block (`emitter::graph_program::resize_linear_block`) names `graph::LinearTap`, as the step of the same
   day said it would.
@@ -1188,7 +1192,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
 - `tenta-tensor-parallel` — 20
-- `tenta-tensor-processors` — 25
+- `tenta-tensor-processors` — 27
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57
 - `tenta-tts` — 3

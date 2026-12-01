@@ -75,8 +75,8 @@ use tenta_model_runtime::{
 };
 use tenta_quant::BackendId;
 use tenta_tensor_processors::{
-    GraphPort, HSEMOTION, IMAGE_LIMITS, PPOCR_DET, PortElement, PortMismatch, Profile, SCRFD,
-    TensorProcessorRefusal, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
+    GraphPort, HSEMOTION, IMAGE_LIMITS, MOVENET, PPOCR_DET, PortElement, PortMismatch, Profile,
+    SCRFD, TensorProcessorRefusal, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
 };
 
 /// **The id the CPU backend's ONNX realizations are registered under** (S4-3), for the binary's
@@ -708,7 +708,7 @@ pub fn largest_route_body(inputs: &[GraphPortRepr], profile: Option<&Profile>) -
 /// `onnx-graph` version 2 (Concat, Mul and Slice; ADR-0045 amendment of 2026-11-01); the other detector profiles join
 /// when their graphs do.
 pub const DETECTION_PROFILES: &[&Profile] = &[
-    &YUNET, &YOLOX, &SCRFD, &PPOCR_DET, &YOLO_FACE, &YOLO_POSE, &HSEMOTION,
+    &YUNET, &YOLOX, &SCRFD, &PPOCR_DET, &YOLO_FACE, &YOLO_POSE, &HSEMOTION, &MOVENET,
 ];
 
 /// **The input symbols a detector file leaves free, bound to the profile's frame side** when a load names no bindings
@@ -776,7 +776,9 @@ pub fn pick_recognizer_symbols() -> Vec<(String, u64)> {
     ]
 }
 
-/// **The bytes a graph file is loaded as** on the backend `realization`: the pinned recognition model (`PPOCR_REC_SOURCE`) with the CTC pick appended
+/// **The bytes a graph file is loaded as** on the backend `realization`: an export a profile cuts, cut on every backend
+/// ([`tenta_tensor_processors::cut_graph::with_cut`]; ADR-0045 amendment of 2026-12-01, the graph cut), and from there as the cut file; the pinned
+/// recognition model (`PPOCR_REC_SOURCE`) with the CTC pick appended
 /// to its graph ([`tenta_tensor_processors::pick_graph::with_device_pick`]); a detector a profile lists, on a backend whose row of
 /// [`BYTE_INPUT_DETECTORS`] names it, with its input handed as the canvas's bytes ([`tenta_tensor_processors::byte_graph::with_byte_input`] with the
 /// profile's normalisation: the same model, the same profile, its input stage writing bytes); any other file as it was read. The second answer says whether the pick was appended,
@@ -786,10 +788,22 @@ pub fn pick_recognizer_symbols() -> Vec<(String, u64)> {
 ///
 /// # Errors
 /// The pinned file is not a model the pick can be appended to (its operator set is outside [`tenta_tensor_processors::pick_graph::PICK_OPSETS`] included);
-/// a listed detector is not a model the byte input can be written into.
+/// a listed detector is not a model the byte input can be written into; a listed export is not a model its cut can be made in.
 pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, bool)> {
     use sha2::Digest as _;
+    let mut file = file;
     let digest: [u8; 32] = sha2::Sha256::digest(&file).into();
+    // an export a profile cuts is loaded cut, on every backend; its digest finds the profile its cut file is pinned by
+    if let Some(cut) = DETECTION_PROFILES
+        .iter()
+        .find_map(|profile| profile.cut_of(&digest))
+    {
+        file = tenta_tensor_processors::cut_graph::with_cut(&file, cut).map_err(|refusal| {
+            ServingRefusal::Processor {
+                rule: refusal.rule(),
+            }
+        })?;
+    }
     if digest != tenta_tensor_processors::PPOCR_REC_SOURCE {
         let Some(profile) = byte_input_profile(&digest, realization) else {
             return Ok((file, false));

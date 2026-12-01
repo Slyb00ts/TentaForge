@@ -48,6 +48,9 @@ pub enum TensorProcessorRefusal {
     ByteGraph,
     /// The model imports an operator set the byte input cannot be given in (see [`crate::byte_graph::BYTE_INPUT_OPSETS`]).
     ByteGraphOpset,
+    /// The graph is not one the profile's cut can be made in (a malformed model, a named value no node writes, an output that is not
+    /// computed from the cut's input, or a kept node that reads the model's own input; see [`crate::cut_graph::with_cut`]).
+    CutGraph,
     /// The dictionary is not UTF-8.
     DictionaryEncoding,
     /// The dictionary file exceeds 1 MiB.
@@ -75,6 +78,7 @@ impl TensorProcessorRefusal {
             Self::PickGraphOpset => "PickGraphOpset",
             Self::ByteGraph => "ByteGraph",
             Self::ByteGraphOpset => "ByteGraphOpset",
+            Self::CutGraph => "CutGraph",
             Self::DictionaryEncoding => "DictionaryEncoding",
             Self::DictionaryExtent => "DictionaryExtent",
             Self::Override => "Override",

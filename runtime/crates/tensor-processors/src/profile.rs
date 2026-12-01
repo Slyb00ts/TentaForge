@@ -66,6 +66,8 @@ pub enum DecoderKind {
     Db(crate::db::DbSpec),
     /// `decode-classes` v1: a classifier's scores of this many classes, one detection a class over the whole image, no NMS.
     Classes(u32),
+    /// `decode-centre-pose` v1: one person's keypoints from a centre map, heatmaps, regressions and offsets, no NMS.
+    CentrePose(crate::centre_pose::CentrePoseSpec),
 }
 
 /// The thresholds of one request: the profile's, or an override admitted once (§4.3, §5.5).
@@ -145,6 +147,10 @@ pub struct Profile {
     /// ([`crate::byte_graph::with_byte_input`] with [`Self::normalise`]; ADR-0045 amendment of
     /// 2026-11-30): the same model fed the canvas's bytes, so the same profile.
     pub byte_fingerprints: &'static [[u8; 32]],
+    /// The cut a listed export is loaded with ([`crate::cut_graph::with_cut`]; ADR-0045 amendment of 2026-12-01, the
+    /// graph cut): the export's own input stage and decode are this profile's stages, so [`Self::fingerprints`] are the
+    /// cut files and the cut's sources the exports. `None` for a file loaded as it is.
+    pub cut: Option<&'static crate::cut_graph::GraphCut>,
 }
 
 /// `face_detection_yunet_2023mar.onnx`, the YuNet file of S3 and of TentaFlow
@@ -244,6 +250,7 @@ pub const YUNET: Profile = Profile {
     ports: &YUNET_PORT_SPECS,
     fingerprints: &[YUNET_2023MAR],
     byte_fingerprints: &[YUNET_2023MAR_BYTES],
+    cut: None,
 };
 
 /// The most candidates a decoder of `side` can produce, and the keypoints each carries.
@@ -258,6 +265,7 @@ fn candidates_and_keypoints(decoder: DecoderKind, side: u32) -> (u64, u64) {
         DecoderKind::Yolox(_) => (pyramid, 0),
         DecoderKind::Db(spec) => (spec.max_candidates as u64, 4),
         DecoderKind::Classes(classes) => (u64::from(classes), 0),
+        DecoderKind::CentrePose(spec) => (1, u64::from(spec.keypoints)),
     }
 }
 
@@ -308,10 +316,20 @@ impl Profile {
             + anchors * (detection + detection_points)
     }
 
-    /// Whether this profile is checked for the model file with this SHA-256 (decision S4-17).
+    /// Whether this profile is checked for the model file with this SHA-256 (decision S4-17): a listed file, a listed
+    /// file with the byte input, or an export this profile's cut is made in.
     #[must_use]
     pub fn applies_to(&self, sha256: &[u8; 32]) -> bool {
-        self.fingerprints.iter().any(|f| f == sha256) || self.takes_bytes(sha256)
+        self.fingerprints.iter().any(|f| f == sha256)
+            || self.takes_bytes(sha256)
+            || self.cut_of(sha256).is_some()
+    }
+
+    /// The cut the model file with this SHA-256 is loaded with: this profile's, where the file is one of its sources.
+    #[must_use]
+    pub fn cut_of(&self, sha256: &[u8; 32]) -> Option<&'static crate::cut_graph::GraphCut> {
+        self.cut
+            .filter(|cut| cut.sources.iter().any(|source| source == sha256))
     }
 
     /// Whether the model file with this SHA-256 is a listed file with the byte input: its input
@@ -552,6 +570,22 @@ impl Profile {
                     thresholds,
                 });
             }
+            DecoderKind::CentrePose(spec) => {
+                // one person at most: nothing to suppress
+                let person = crate::centre_pose::decode_centre_pose(
+                    outputs,
+                    self.fit.side,
+                    &spec,
+                    thresholds.score,
+                )?;
+                let count = person.len();
+                return Ok(Answer {
+                    detections: finish(&person, geometry)?,
+                    candidates: count,
+                    cut: 0,
+                    thresholds,
+                });
+            }
         };
         let count = candidates.len();
         let Suppressed { kept, cut } = nms(candidates, thresholds.iou, MAX_CANDIDATES);
@@ -693,6 +727,7 @@ pub const SCRFD: Profile = Profile {
     ports: &SCRFD_PORT_SPECS,
     fingerprints: &[SCRFD_SOURCE],
     byte_fingerprints: &[SCRFD_BYTES],
+    cut: None,
 };
 
 /// `ppocr-det-v1` (ADR-0045 profile version 3; `decode-db` v1): rgb8, bgr8 or nv12; centred letterbox on a 960 canvas padded
@@ -729,6 +764,7 @@ pub const PPOCR_DET: Profile = Profile {
     }],
     fingerprints: &[PPOCR_DET_SOURCE],
     byte_fingerprints: &[PPOCR_DET_BYTES],
+    cut: None,
 };
 
 /// `yolo-face-v1`, with exact census output ports and original file identity (§7, S4-17).
@@ -767,6 +803,7 @@ pub const YOLO_FACE: Profile = Profile {
     }],
     fingerprints: &[YOLO_FACE_SOURCE],
     byte_fingerprints: &[YOLO_FACE_BYTES],
+    cut: None,
 };
 
 /// `yolo-pose-v1`, with exact census output ports and original file identity (§7, S4-17).
@@ -805,6 +842,7 @@ pub const YOLO_POSE: Profile = Profile {
     }],
     fingerprints: &[YOLO_POSE_SOURCE],
     byte_fingerprints: &[YOLO_POSE_BYTES],
+    cut: None,
 };
 
 /// `yolox-v1`, with exact census output ports and original file identity (§7, S4-17).
@@ -840,6 +878,7 @@ pub const YOLOX: Profile = Profile {
     }],
     fingerprints: &[YOLOX_SOURCE],
     byte_fingerprints: &[YOLOX_BYTES],
+    cut: None,
 };
 
 /// The deployment's vehicle keep set: car, bus and truck share one output-label group.
@@ -926,6 +965,96 @@ pub const HSEMOTION: Profile = Profile {
     ports: &HSEMOTION_PORT_SPECS,
     fingerprints: &[HSEMOTION_SOURCE],
     byte_fingerprints: &[HSEMOTION_BYTES],
+    cut: None,
+};
+
+/// MoveNet lightning's export (`movenet_singlepose_lightning`, opset 11, `int32` `[1, 192, 192, 3]` in, `[1, 1, 17, 3]` out), the
+/// file of TentaFlow's gesture pipeline.
+const MOVENET_EXPORT: [u8; 32] = [
+    0x1a, 0xd4, 0xf8, 0xd6, 0xc2, 0xf7, 0x76, 0xa9, 0x96, 0x7d, 0xb3, 0x99, 0x3c, 0x9c, 0xa7, 0x40,
+    0xbc, 0x35, 0x01, 0x04, 0xf9, 0xd3, 0x7c, 0x15, 0x1d, 0xc1, 0x83, 0xfc, 0x29, 0xa4, 0x64, 0xad,
+];
+
+/// The SHA-256 of that export cut by [`MOVENET_CUT`].
+const MOVENET_SOURCE: [u8; 32] = [
+    0x50, 0x4f, 0xd8, 0x97, 0xea, 0x25, 0x93, 0x17, 0x04, 0x5d, 0x9a, 0x40, 0xbb, 0x2b, 0xe9, 0x1e,
+    0xa9, 0xca, 0x74, 0xcf, 0xe0, 0x6d, 0xfd, 0xad, 0xcd, 0x40, 0x6a, 0x24, 0x3a, 0xc2, 0x98, 0x57,
+];
+
+/// The SHA-256 of the cut file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const MOVENET_BYTES: [u8; 32] = [
+    0xa2, 0x6e, 0x3e, 0x9a, 0xda, 0xae, 0x51, 0xf0, 0xf3, 0x41, 0x8b, 0xac, 0xff, 0x80, 0x4a, 0x14,
+    0x75, 0x87, 0x02, 0xce, 0xe4, 0x69, 0xbb, 0x73, 0x8a, 0xd3, 0x18, 0xc8, 0x5d, 0x13, 0x94, 0x46,
+];
+
+const MOVENET_PORT_SPECS: [PortSpec; 4] = [
+    PortSpec {
+        name: "StatefulPartitionedCall/truediv_2:0",
+        dims: &[1, 48, 48, 1],
+    },
+    PortSpec {
+        name: "StatefulPartitionedCall/Sigmoid:0",
+        dims: &[1, 17, 48, 48],
+    },
+    PortSpec {
+        name: "StatefulPartitionedCall/kpt_regress_0/conv2d_6/BiasAdd:0",
+        dims: &[1, 34, 48, 48],
+    },
+    PortSpec {
+        name: "StatefulPartitionedCall/kpt_offset_0/conv2d_7/BiasAdd:0",
+        dims: &[1, 34, 48, 48],
+    },
+];
+
+/// **MoveNet's cut**: the device is handed the network between the first convolution's input (the image normalised, planes first)
+/// and the four maps of [`crate::centre_pose`]. Before it the export casts and normalises an `int32` image and moves its channels;
+/// after it the export decodes (an `ArgMax` over a flattened map, `GatherND` by computed cells). Both are this profile's stages.
+pub const MOVENET_CUT: crate::cut_graph::GraphCut = crate::cut_graph::GraphCut {
+    sources: &[MOVENET_EXPORT],
+    input: PortSpec {
+        name: "StatefulPartitionedCall/center_net_mobile_net_v2fpn_feature_extractor/model_1/model/Conv1/Conv2D__7:0",
+        dims: &[1, 3, 192, 192],
+    },
+    outputs: &MOVENET_PORT_SPECS,
+};
+
+/// `movenet-v1` (`decode-centre-pose` v1): rgb8, bgr8 or nv12; the image stretched to 192; R G B, `p / 127.5 - 1`; the export cut
+/// by [`MOVENET_CUT`]; one person's seventeen keypoints (COCO order), a keypoint below 0.2 absent. The answer is one detection, or
+/// none: its score the mean of the present keypoints' scores, its box their bounds.
+pub const MOVENET: Profile = Profile {
+    name: "movenet-v1",
+    stages: &[
+        "nv12-rgb/1",
+        "resize-q8/1",
+        "fit/1",
+        "normalise/1",
+        "graph-cut/1",
+        "decode-centre-pose/1",
+    ],
+    accepts: [true; 3],
+    fit: FitSpec {
+        kind: FitKind::Stretch,
+        side: 192,
+        pad: 0,
+    },
+    normalise: NormaliseSpec {
+        order: ChannelOrder::Rgb,
+        divisor: 127.5,
+        mean: [1.0; 3],
+        std: [1.0; 3],
+    },
+    decoder: DecoderKind::CentrePose(crate::centre_pose::CentrePoseSpec {
+        grid: 48,
+        keypoints: 17,
+        reach: 1.8,
+        keypoint_minimum: 0.2,
+    }),
+    score_threshold: 0.2,
+    iou_threshold: 1.0,
+    ports: &MOVENET_PORT_SPECS,
+    fingerprints: &[MOVENET_SOURCE],
+    byte_fingerprints: &[MOVENET_BYTES],
+    cut: Some(&MOVENET_CUT),
 };
 
 #[cfg(test)]
