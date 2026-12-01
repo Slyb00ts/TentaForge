@@ -30,7 +30,6 @@ impl Rng {
 
 /// A cached model file loaded as a graph of `seats` seats, `None` when the file is not cached.
 fn load(path: &str, bindings: &[(&str, u64)], pick: bool, seats: usize) -> Option<Loaded> {
-    use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
     let file = cached(path)?;
     let file = if pick {
         tenta_serving::graph::graph_file(file, tenta_serving::graph::NVIDIA_REALIZATION_ID)
@@ -39,31 +38,47 @@ fn load(path: &str, bindings: &[(&str, u64)], pick: bool, seats: usize) -> Optio
     } else {
         file
     };
+    Some(load_file(&open_card(), &file, bindings, seats))
+}
+
+/// The card the tests run on, opened once a test.
+fn open_card() -> Arc<Card> {
+    crate::driver::Driver::load()
+        .expect("the driver")
+        .open(0)
+        .expect("a card")
+}
+
+/// A model file's bytes loaded as a graph of `seats` seats, as `begin_graph_load` plans it: admitted by the backend's own table and folded.
+fn load_file(card: &Arc<Card>, file: &[u8], bindings: &[(&str, u64)], seats: usize) -> Loaded {
+    use tenta_model_runtime::{OnnxGraphAllowance, build_onnx_graph, prepare_onnx_graph};
     let bindings = bindings
         .iter()
         .map(|(name, extent)| ((*name).to_owned(), *extent))
         .collect();
     let mut construction =
-        prepare_onnx_graph(&file, bindings, &OnnxGraphAllowance::DEFAULT).expect("a graph");
+        prepare_onnx_graph(file, bindings, &OnnxGraphAllowance::DEFAULT).expect("a graph");
     build_onnx_graph(&mut construction).expect("built");
     let artifact = construction.result().expect("an artifact");
     let profile = artifact.profile().clone();
     let (head, _) = decode_onnx_graph_head(artifact.head(), &profile, &OnnxGraphParseLimits::FIXED)
         .expect("a head");
-    let program = Arc::new(
-        admit(profile.version, &head, &GPU_F32_REALIZATIONS, seats as u32)
-            .expect("an admitted program"),
-    );
+    let admitted = admit(
+        profile.version,
+        &head,
+        &backend_realizations(NVIDIA_GRAPH_BACKEND_ID),
+        seats as u32,
+    )
+    .expect("an admitted program");
+    let fold = fold_byte_ports(&admitted).expect("a program that folds");
+    let program = Arc::new(fold.program);
     let manifest = ExecutionManifest::decode(&head.manifest).expect("a manifest");
     let span = LeafLedger::of_span(&manifest, 0)
         .expect("a ledger")
         .span_length() as usize;
     let offsets = weight_offsets(&head, &manifest).expect("offsets");
-    let plan = Arc::new(plan_of(&program, offsets.clone()).expect("a plan"));
-    let card = crate::driver::Driver::load()
-        .expect("the driver")
-        .open(0)
-        .expect("a card");
+    let plan = Arc::new(plan_of(&program, &fold.ports, offsets.clone()).expect("a plan"));
+    let card = Arc::clone(card);
     assert_eq!(
         artifact.weights().len(),
         offsets.len(),
@@ -76,13 +91,13 @@ fn load(path: &str, bindings: &[(&str, u64)], pick: bool, seats: usize) -> Optio
     }
     let weights = card.alloc(span.max(16)).expect("weights");
     weights.write(&span_bytes).expect("written");
-    Some(Loaded {
+    Loaded {
         card,
         program,
         plan,
         weights,
         seats,
-    })
+    }
 }
 
 impl Loaded {
@@ -123,6 +138,13 @@ impl Loaded {
                 kernels: Kernels::build(&self.card, Target::Sm86, half).expect("kernels"),
                 seats: buffers,
                 streams,
+                byte_tables: byte_tables(
+                    &self.card,
+                    &self.program,
+                    &self.plan,
+                    Some(&self.weights),
+                )
+                .expect("the tables"),
                 prepared: None,
             }),
             in_flight: false,
@@ -141,7 +163,12 @@ impl Loaded {
             GraphTensorRepr {
                 struct_size: std::mem::size_of::<GraphTensorRepr>(),
                 port,
-                dtype: self.program.dtypes[port as usize],
+                // a folded port of bytes is carried as bytes
+                dtype: if self.plan.bytes.iter().any(|byte| byte.fold.port == port) {
+                    BYTE_PORT_DTYPE
+                } else {
+                    self.program.dtypes[port as usize]
+                },
                 rank: dims.len() as u32,
                 reserved: 0,
                 shape,
@@ -638,5 +665,81 @@ fn a_shared_scratch_is_caught_on_the_detectors() {
         );
     } else {
         skipped!("the pinned detector model is not cached");
+    }
+}
+
+/// **A detector fed an image's bytes answers the bits it answers fed the host's normalised tensor** (ADR-0045 amendment of 2026-11-30, the byte
+/// input): PP-OCR detection as its file has it, fed `((b / 255) - mean[c]) / std[c]` computed by the profile's stage, and the same file edited by
+/// `with_byte_input`, fed `b` as three planes. The planner folds the four added nodes into a table the host computes and one dispatch looks every
+/// byte up, so every output is equal bit for bit: three images that answer differently, alone, and two of them in one call on two seats; in the
+/// `f32` kernels and on the matrix unit. The byte graph's port is carried as bytes and its plan holds one lookup.
+///
+/// **Mutation.** Read channel 0's table for every channel (the kernel's channel index dropped), stage the bytes where the float port lives, or
+/// give the lookup a plane of another size: an output differs.
+#[test]
+#[ignore = "opens the card"]
+fn a_port_of_bytes_answers_the_float_ports_bits_on_the_card() {
+    use tenta_tensor_processors::byte_graph::with_byte_input;
+    use tenta_tensor_processors::normalise::{ChannelOrder, NormaliseSpec, normalise};
+    let Some(plain) = cached(DET) else {
+        skipped!("the pinned detector model is not cached");
+        return;
+    };
+    let spec = NormaliseSpec {
+        divisor: 255.0,
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+        order: ChannelOrder::Rgb,
+    };
+    let edited = with_byte_input(&plain, &spec).expect("the detector takes a byte input");
+    let card = open_card();
+    let float_model = load_file(&card, &plain, DET_BINDINGS, 2);
+    let byte_model = load_file(&card, &edited, DET_BINDINGS, 2);
+    assert!(float_model.plan.bytes.is_empty());
+    assert_eq!(byte_model.plan.bytes.len(), 1, "one port of bytes, folded");
+    assert_eq!(byte_model.input_tensor(0).0.dtype, BYTE_PORT_DTYPE);
+    assert_eq!(float_model.input_tensor(0).0.dtype, 66);
+    let side = 960_usize;
+    let mut rng = Rng(0x00b1_7e50_fa11_1a6e);
+    // interleaved canvases, as the stage reads them
+    let canvases: Vec<Vec<u8>> = (0..3)
+        .map(|_| {
+            (0..side * side * 3)
+                .map(|_| ((rng.unit() + 0.5) * 256.0) as u8)
+                .collect()
+        })
+        .collect();
+    let floats: Vec<Vec<u8>> = canvases
+        .iter()
+        .map(|canvas| normalise(canvas, ChannelOrder::Rgb, side, side, &spec).expect("a canvas"))
+        .collect();
+    // three planes of the canvas's bytes, in the canvas's own channel order
+    let planes: Vec<Vec<u8>> = canvases
+        .iter()
+        .map(|canvas| {
+            (0..3)
+                .flat_map(|c| canvas.iter().skip(c).step_by(3).copied())
+                .collect()
+        })
+        .collect();
+    for half in [false, true] {
+        let want = float_model.solo(&floats, half);
+        assert!(
+            want[0] != want[1] && want[1] != want[2],
+            "the images answer differently"
+        );
+        let got = byte_model.solo(&planes, half);
+        for k in 0..want.len() {
+            assert!(
+                got[k] == want[k],
+                "half {half}: image {k} differs between the bytes and the float tensor"
+            );
+        }
+        let mut together = byte_model.claim(2, false, half);
+        let pair = byte_model.call(&mut together, &planes, &[2, 0]);
+        assert!(
+            pair[0] == want[2] && pair[1] == want[0],
+            "half {half}: two requests of one call differ from the float tensor's answers"
+        );
     }
 }

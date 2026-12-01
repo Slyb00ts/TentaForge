@@ -5323,7 +5323,8 @@ pub fn where_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
-/// Builds `graph_cast_f32_u8_f32` style kernels (version 6): pointers `x out`, word `total`; `from`/`to` are the ADR codes 66 (f32) and 100 (bool byte).
+/// Builds `graph_cast_f32_u8_f32` style kernels (version 6): pointers `x out`, word `total`; `from`/`to` are the ADR codes 66 (f32) and 100 (the byte; a bool is
+/// the byte 0 or 1). A byte cast to `f32` is the byte's value (ADR-0045 amendment of 2026-11-30, the byte input, decision 5): 0.0 or 1.0 for a bool.
 ///
 /// # Errors
 /// Only a builder error.
@@ -5347,8 +5348,7 @@ pub fn cast_f32(target: Target, from: u32, to: u32) -> Result<PtxKernel, EmitErr
         (100, 66) => {
             let xp = byte_address(&mut k, x, idx);
             k.line(format!("ld.global.u8 {byte}, [{xp}];"));
-            k.line(format!("setp.ne.u32 {on}, {byte}, 0;"));
-            k.line(format!("selp.f32 {o}, 0f3F800000, 0f00000000, {on};"));
+            k.line(format!("cvt.rn.f32.u32 {o}, {byte};"));
             let op = element_address(&mut k, out, idx);
             k.line(format!("st.global.f32 [{op}], {o};"));
         }
@@ -5367,6 +5367,41 @@ pub fn cast_f32(target: Target, from: u32, to: u32) -> Result<PtxKernel, EmitErr
             k.line(format!("st.global.u8 [{op}], {byte};"));
         }
     }
+    k.line("ret;");
+    k.finish()
+}
+
+/// Builds `graph_byte_table_f32` (ADR-0045 amendment of 2026-11-30, the byte input, decision 7): pointers `x out table`, words `plane channels total`.
+/// `x` holds `total` bytes, an image's planes back to back (`plane` bytes a channel, `channels` channels an image); `table` holds 256 `f32` a
+/// channel, the planner's ([`tenta_schedule::byte_input::byte_table`]). Element `i` is `table[((i / plane) % channels) * 256 + x[i]]`: a load and
+/// a store, no arithmetic on the value.
+///
+/// # Errors
+/// Only a builder error.
+pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        "graph_byte_table_f32",
+        target,
+        &["x", "out", "table"],
+        &["plane", "channels", "total"],
+    )?;
+    let (x, table, out) = (k.ld_param("x")?, k.ld_param("table")?, k.ld_param("out")?);
+    let (plane, channels, total) = (
+        k.ld_param("plane")?,
+        k.ld_param("channels")?,
+        k.ld_param("total")?,
+    );
+    let idx = thread_index(&mut k, total);
+    let (byte, at, value) = (r32(&mut k), r32(&mut k), f32r(&mut k));
+    let xp = byte_address(&mut k, x, idx);
+    k.line(format!("ld.global.u8 {byte}, [{xp}];"));
+    k.line(format!("div.u32 {at}, {idx}, {plane};"));
+    k.line(format!("rem.u32 {at}, {at}, {channels};"));
+    k.line(format!("mad.lo.u32 {at}, {at}, 256, {byte};"));
+    let tp = element_address(&mut k, table, at);
+    k.line(format!("ld.global.f32 {value}, [{tp}];"));
+    let op = element_address(&mut k, out, idx);
+    k.line(format!("st.global.f32 [{op}], {value};"));
     k.line("ret;");
     k.finish()
 }

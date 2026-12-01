@@ -646,6 +646,7 @@ dependencies = [
  "tenta-schedule",
  "tenta-serving",
  "tenta-tensor-parallel",
+ "tenta-tensor-processors",
  "tenta-test-models",
  "tenta-tts",
  "tenta-vision-tower",

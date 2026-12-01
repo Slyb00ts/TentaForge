@@ -8,7 +8,7 @@
 // =============================================================================
 
 //! **What runs is the shared program** ([`tenta_schedule::graph`]): a head is admitted with
-//! [`GPU_F32_REALIZATIONS`], the unfused [`fuse`] gives the dispatches in order and the arena plan of exactly those
+//! the backend's row of [`backend_realizations`], the unfused [`fuse`] gives the dispatches in order and the arena plan of exactly those
 //! dispatches, and every value's place (an input, a weight of the span, a slot of the seat's arena or an output
 //! port) is read from that plan. The kernels are the NV-1 ones, bit for bit the CPU backend's (Sigmoid within the
 //! `ulp4-or-flush` class).
@@ -51,9 +51,12 @@ use tenta_execution_artifact::{
     OnnxGraphPortRow, ProfileDescriptor, decode_onnx_graph_head, onnx_graph_body_hash,
     onnx_graph_dtype_width, onnx_graph_identity,
 };
+use tenta_schedule::byte_input::{
+    BYTE_PORT_DTYPE, BYTE_VALUES, BytePort, byte_table, fold_byte_ports,
+};
 use tenta_schedule::graph::{
-    FusedProgram, FusedStep, GPU_F32_REALIZATIONS, GraphOp, GraphProgram, GraphRefusal,
-    StagingLayout, ValueLocation, admit, fuse_views,
+    FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, NVIDIA_GRAPH_BACKEND_ID,
+    StagingLayout, ValueLocation, admit, backend_realizations, fuse_views,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -229,6 +232,16 @@ struct Plan {
     input_at: u64,
     output_at: u64,
     seat_bytes: u64,
+    /// The folded ports of bytes (ADR-0045 amendment of 2026-11-30, the byte input), in port order.
+    bytes: Vec<ByteLookup>,
+}
+
+/// One folded port of bytes: a request's bytes are staged as they are carried, a byte an element, at `staged_at` of the seat's buffer, and one
+/// dispatch writes the table's values where the nodes read the port.
+#[derive(Debug)]
+struct ByteLookup {
+    fold: BytePort,
+    staged_at: u64,
 }
 
 const fn round_up(bytes: u64, unit: u64) -> Option<u64> {
@@ -238,7 +251,23 @@ const fn round_up(bytes: u64, unit: u64) -> Option<u64> {
     }
 }
 
-fn plan_of(program: &GraphProgram, weight_offsets: Vec<u64>) -> Result<Plan, NvidiaGraphError> {
+/// **A load's plan** over `program`, a fold whose ports of bytes are `byte_ports` (none for a program with no such port): everything a dispatch
+/// reads and writes is the folded program's, and each port of bytes has a part of the seat's buffer after the outputs, where a request's bytes
+/// are staged.
+fn plan_of(
+    program: &GraphProgram,
+    byte_ports: &[BytePort],
+    weight_offsets: Vec<u64>,
+) -> Result<Plan, NvidiaGraphError> {
+    // a table's values live in the seat's copy of the inputs, which no output is read from
+    if byte_ports
+        .iter()
+        .any(|byte| program.outputs.contains(&byte.port))
+    {
+        return Err(NvidiaGraphError::Unsupported(
+            "an output port that is a port of bytes' table",
+        ));
+    }
     let fused = fuse_views(program).map_err(NvidiaGraphError::Admission)?;
     let layout = StagingLayout::of(program).ok_or(NvidiaGraphError::Unsupported("staging size"))?;
     // the kernels take values of at most four axes that are not units: a unit axis is dropped from a copy, a transposition, a
@@ -276,7 +305,21 @@ fn plan_of(program: &GraphProgram, weight_offsets: Vec<u64>) -> Result<Plan, Nvi
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
     let input_at = size(round_up(fused.arena.arena_bytes_per_seat, 256))?;
     let output_at = size(round_up(input_at.saturating_add(layout.input_bytes), 256))?;
-    let seat_bytes = size(round_up(output_at.saturating_add(layout.output_bytes), 256))?;
+    let mut seat_bytes = size(round_up(output_at.saturating_add(layout.output_bytes), 256))?;
+    let mut bytes = Vec::with_capacity(byte_ports.len());
+    for fold in byte_ports {
+        let elements = program
+            .max_dims(fold.port)
+            .and_then(|dims| dims.iter().try_fold(1_u64, |a, d| a.checked_mul(*d)));
+        let staged_at = seat_bytes;
+        // a dispatch's view of a value is four bytes at least
+        seat_bytes =
+            size(elements.and_then(|count| round_up(staged_at.checked_add(count.max(4))?, 256)))?;
+        bytes.push(ByteLookup {
+            fold: fold.clone(),
+            staged_at,
+        });
+    }
     Ok(Plan {
         fused,
         layout,
@@ -284,6 +327,7 @@ fn plan_of(program: &GraphProgram, weight_offsets: Vec<u64>) -> Result<Plan, Nvi
         input_at,
         output_at,
         seat_bytes: seat_bytes.max(256),
+        bytes,
     })
 }
 
@@ -410,6 +454,8 @@ enum Which {
     CastFU,
     CastUF,
     CastUU,
+    /// A port of bytes read through its table (ADR-0045 amendment of 2026-11-30, the byte input).
+    ByteTable,
     /// Pad-19, `constant`: the source offset and the window mask through eight tables.
     Pad,
     /// ConstantOfShape-9, float: every element the value.
@@ -501,6 +547,7 @@ struct Kernels {
     cast_fu: Function,
     cast_uf: Function,
     cast_uu: Function,
+    byte_table: Function,
 }
 
 impl Kernels {
@@ -590,6 +637,7 @@ impl Kernels {
             cast_fu: load(kernels::cast_f32(target, 66, 100))?,
             cast_uf: load(kernels::cast_f32(target, 100, 66))?,
             cast_uu: load(kernels::cast_f32(target, 100, 100))?,
+            byte_table: load(kernels::byte_table_f32(target))?,
         })
     }
 
@@ -659,6 +707,7 @@ impl Kernels {
             Which::CastFU => &self.cast_fu,
             Which::CastUF => &self.cast_uf,
             Which::CastUU => &self.cast_uu,
+            Which::ByteTable => &self.byte_table,
             // a chain carries its own function (`Launch::function`); never asked here
             Which::Chain => &self.mul,
         }
@@ -672,6 +721,8 @@ struct Run {
     seats: Vec<DeviceBuffer>,
     /// One stream a seat: the seat's dispatches are captured on it and its captured graph replayed on it, so seats own no state in common.
     streams: Vec<Stream>,
+    /// The table of each folded port of bytes ([`byte_tables`]), in the plan's order: the load's own constants, the same for every seat.
+    byte_tables: Vec<DeviceBuffer>,
     prepared: Option<Prepared>,
 }
 
@@ -1535,7 +1586,7 @@ fn launch_all(
                 // the inputs of the elementwise tail the ConvTranspose absorbed, after the result
                 args.extend(reads[3..].iter().map(Arg::View));
             }
-            Which::Gather | Which::Pad => {
+            Which::Gather | Which::Pad | Which::ByteTable => {
                 args.extend([Arg::View(&reads[0]), Arg::View(&write)]);
                 args.extend(launch.tables.iter().map(Arg::Ptr));
             }
@@ -1824,8 +1875,16 @@ pub(crate) fn begin(
     {
         return Err(NvidiaGraphError::Invalid("signature"));
     }
-    let program = admit(version, &head, &GPU_F32_REALIZATIONS, load.max_requests)
-        .map_err(NvidiaGraphError::Admission)?;
+    let admitted = admit(
+        version,
+        &head,
+        &backend_realizations(NVIDIA_GRAPH_BACKEND_ID),
+        load.max_requests,
+    )
+    .map_err(NvidiaGraphError::Admission)?;
+    // a port of bytes runs folded: the dispatches read the port as the `f32` its table holds
+    let fold = fold_byte_ports(&admitted).map_err(NvidiaGraphError::Admission)?;
+    let program = fold.program;
     let manifest = ExecutionManifest::decode(&head.manifest)
         .map_err(|_| NvidiaGraphError::Invalid("manifest"))?;
     let ledger =
@@ -1836,7 +1895,7 @@ pub(crate) fn begin(
         .find(|span| span.ordinal == 0)
         .map(|span| span.hash.clone());
     let offsets = weight_offsets(&head, &manifest)?;
-    let plan = plan_of(&program, offsets)?;
+    let plan = plan_of(&program, &fold.ports, offsets)?;
     // memory, charged before it is taken: the span and one buffer a seat, each at the card's granule
     let span = ledger.span_length();
     let span_charge = if span == 0 {
@@ -2163,7 +2222,7 @@ pub(crate) fn seal(
     context: &ModelLoadContextRepr,
 ) -> Result<ModelHandle, NvidiaGraphError> {
     let generation = load.generation();
-    let (card, seats, seat_bytes, matrix_unit_conv) = {
+    let (card, seats, seat_bytes, matrix_unit_conv, program, plan, weights) = {
         let mut state = graphs();
         let record = load_of(
             &mut state,
@@ -2182,11 +2241,21 @@ pub(crate) fn seal(
         if !record.shared && !record.ledger.is_complete() {
             return Err(NvidiaGraphError::Invalid("a weight leaf was not written"));
         }
+        let (program, plan, span) = (
+            Arc::clone(&record.program),
+            Arc::clone(&record.plan),
+            record.span,
+        );
         (
             Arc::clone(&record.dev.card),
             record.seats,
             record.plan.seat_bytes,
             record.conv_half,
+            program,
+            plan,
+            // the span is whole at the seal: the load's own leaves written, or a sealed load's it shares
+            span.and_then(|span| state.spans.get(&span))
+                .and_then(|span| span.buffer.alias(0, span.buffer.len()).ok()),
         )
     };
     let target = if card.info().compute_capability.0 >= 12 {
@@ -2211,6 +2280,7 @@ pub(crate) fn seal(
                     .map_err(|e| NvidiaGraphError::device(&e))
             })
             .collect::<Result<_, _>>()?,
+        byte_tables: byte_tables(&card, &program, &plan, weights.as_ref())?,
         prepared: None,
     };
     let mut state = graphs();
@@ -2487,7 +2557,7 @@ pub(crate) fn run(
     let program = Arc::clone(&claim.program);
     let mut symbols_of = Vec::with_capacity(requests.len());
     for request in requests.iter() {
-        symbols_of.push(check_request(&program, request)?);
+        symbols_of.push(check_request(&program, &claim.plan, request)?);
     }
     let seats = claim.run.as_ref().map_or(0, |run| run.seats.len());
     if requests.len() > 1 {
@@ -2579,6 +2649,7 @@ pub fn serial_fallbacks() -> [(&'static str, u64, u64); 3] {
 
 fn check_request(
     program: &GraphProgram,
+    plan: &Plan,
     request: &NvidiaRequestIo<'_>,
 ) -> Result<Symbols, NvidiaGraphError> {
     let invalid = NvidiaGraphError::Invalid("request");
@@ -2589,7 +2660,16 @@ fn check_request(
     }
     let mut shapes: Vec<&[u64]> = Vec::with_capacity(request.inputs.len());
     for (port, (tensor, bytes)) in request.inputs.iter().enumerate() {
-        let dtype = *program.dtypes.get(port).ok_or(invalid.clone())?;
+        // a folded port of bytes is carried as the bytes it was admitted as
+        let dtype = if plan
+            .bytes
+            .iter()
+            .any(|byte| byte.fold.port as usize == port)
+        {
+            BYTE_PORT_DTYPE
+        } else {
+            *program.dtypes.get(port).ok_or(invalid.clone())?
+        };
         let rank = program.dims.get(port).map_or(0, Vec::len);
         if tensor.port as usize != port
             || tensor.dtype != dtype
@@ -3554,14 +3634,24 @@ fn stage_inputs(
         .and_then(|run| run.seats.get(slot))
         .ok_or(NvidiaGraphError::Invalid("slot past the seats"))?;
     for (port, (_, bytes)) in request.inputs.iter().enumerate() {
-        let at = claim.plan.input_at
-            + claim
-                .plan
-                .layout
-                .inputs
-                .get(port)
-                .copied()
-                .ok_or(NvidiaGraphError::Invalid("input"))?;
+        let folded = claim
+            .plan
+            .bytes
+            .iter()
+            .find(|byte| byte.fold.port as usize == port);
+        let at = match folded {
+            Some(byte) => byte.staged_at,
+            None => {
+                claim.plan.input_at
+                    + claim
+                        .plan
+                        .layout
+                        .inputs
+                        .get(port)
+                        .copied()
+                        .ok_or(NvidiaGraphError::Invalid("input"))?
+            }
+        };
         let at = usize::try_from(at).map_err(|_| NvidiaGraphError::Invalid("input"))?;
         if !bytes.is_empty() {
             seat.view(at, bytes.len())
@@ -3570,6 +3660,87 @@ fn stage_inputs(
         }
     }
     Ok(())
+}
+
+/// **The tables of a load's folded ports of bytes** (ADR-0045 amendment of 2026-11-30, the byte input), on the card: the planner's
+/// [`byte_table`] (the host's own operations over the chain's constants, read back from the load's weights), 256 `f32` a channel. Computed once,
+/// at the seal, where a load whose constants cannot be read is refused.
+fn byte_tables(
+    card: &Arc<Card>,
+    program: &GraphProgram,
+    plan: &Plan,
+    weights: Option<&DeviceBuffer>,
+) -> Result<Vec<DeviceBuffer>, NvidiaGraphError> {
+    let constant = |value: u32| -> Option<Vec<f32>> {
+        let weight = usize::try_from(value.checked_sub(program.input_count)?).ok()?;
+        let offset = usize::try_from(*plan.weight_offsets.get(weight)?).ok()?;
+        let count = program
+            .max_dims(value)?
+            .iter()
+            .try_fold(1_u64, |a, d| a.checked_mul(*d))?;
+        let mut raw = vec![0_u8; usize::try_from(count.checked_mul(4)?).ok()?];
+        weights?.view(offset, raw.len()).ok()?.read(&mut raw).ok()?;
+        Some(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect(),
+        )
+    };
+    plan.bytes
+        .iter()
+        .map(|byte| {
+            let table = byte_table(&byte.fold, constant)
+                .filter(|table| table.len() as u64 == byte.fold.channels * BYTE_VALUES as u64)
+                .ok_or(NvidiaGraphError::Invalid("a port of bytes' constants"))?;
+            let host: Vec<u8> = table.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let on_card = card
+                .alloc(host.len())
+                .map_err(|e| NvidiaGraphError::device(&e))?;
+            on_card
+                .write(&host)
+                .map_err(|e| NvidiaGraphError::device(&e))?;
+            Ok(on_card)
+        })
+        .collect()
+}
+
+/// **The dispatches that read a load's ports of bytes**, one a port, before every other: each reads the request's staged bytes and writes the
+/// table's value of each where the nodes read the port. `tables` are the load's ([`byte_tables`]), the same for every seat.
+fn byte_lookups(
+    program: &GraphProgram,
+    plan: &Plan,
+    symbols: &Symbols,
+    tables: &[DeviceBuffer],
+) -> Result<Vec<Launch>, NvidiaGraphError> {
+    let mut launches = Vec::with_capacity(plan.bytes.len());
+    for (at, byte) in plan.bytes.iter().enumerate() {
+        let table = tables
+            .get(at)
+            .and_then(|table| table.alias(0, table.len()).ok())
+            .ok_or(NvidiaGraphError::Invalid("a port of bytes' table"))?;
+        let dims = program
+            .dims_with(byte.fold.port, symbols)
+            .ok_or(NvidiaGraphError::Invalid("a dimension cannot be evaluated"))?;
+        let total = dims.iter().product::<u64>();
+        // the bytes a channel of one image: everything past axis 1
+        let plane = dims.iter().skip(2).product::<u64>().max(1);
+        launches.push(Launch {
+            kernel: Which::ByteTable,
+            words: vec![word(plane)?, word(byte.fold.channels)?, word(total)?],
+            reads: vec![(Place::Seat(byte.staged_at), total)],
+            write: (place(plan, byte.fold.port)?, total * 4),
+            tables: vec![table],
+            total,
+            shared: 0,
+            ew: None,
+            block: 0,
+            function: None,
+            steps: Vec::new(),
+        });
+    }
+    Ok(launches)
 }
 
 /// Makes the dispatches of `symbols` ready; a new binding drops the captured graphs of every seat.
@@ -3592,7 +3763,8 @@ fn ensure_prepared(
                 .ok_or(NvidiaGraphError::Invalid("run state"))?
                 .card(),
         );
-        let mut launches = prepare(&card, &program, &plan, symbols, conv_half)?;
+        let mut launches = byte_lookups(&program, &plan, symbols, &run.byte_tables)?;
+        launches.extend(prepare(&card, &program, &plan, symbols, conv_half)?);
         for launch in &mut launches {
             if matches!(launch.kernel, Which::ConvMma) {
                 launch.function =
@@ -4635,13 +4807,136 @@ mod tests {
             symbol_bounds: BTreeMap::new(),
             work_per_request: 0,
         };
-        assert!(plan_of(&program(vec![1, 2]), Vec::new()).is_ok());
+        assert!(plan_of(&program(vec![1, 2]), &[], Vec::new()).is_ok());
         assert!(matches!(
-            plan_of(&program(vec![2, 1]), Vec::new()),
+            plan_of(&program(vec![2, 1]), &[], Vec::new()),
             Err(NvidiaGraphError::Unsupported(
                 "a port that does not start at a multiple of its element width"
             ))
         ));
+    }
+
+    /// **A port of bytes plans its staging after the outputs, is carried as bytes, and is refused where its table would be an output** (ADR-0045
+    /// amendment of 2026-11-30, the byte input): a `[1, 3, 5, 7]` port of bytes behind a `Cast` and a Relu folds to an `f32` port; the plan keeps
+    /// the float layout for the port's values (420 bytes) and gives the request's 105 bytes a part of the seat's buffer past the outputs, inside
+    /// the seat; a request is held to the byte's dtype and to one byte an element. A program whose output is the `Cast`'s result folds to a port
+    /// that is an output, which the plan refuses by name. The same program planned with no port of bytes has no such part.
+    ///
+    /// **Mutation.** Stage the bytes inside the float layout, size the part by the float tensor's bytes or by nothing, hold a request to the
+    /// folded dtype, or drop the refusal: an assertion fails.
+    #[test]
+    fn a_port_of_bytes_plans_its_staging_and_is_carried_as_bytes() {
+        use tenta_device::plugin::repr::{MutSliceRepr, SliceRepr};
+        use tenta_schedule::graph::{Dim, GraphNode};
+        let admitted = |outputs: Vec<u32>| GraphProgram {
+            input_count: 1,
+            weight_count: 0,
+            dtypes: vec![BYTE_PORT_DTYPE, 66, 66],
+            dims: vec![
+                vec![
+                    Dim::Static(1),
+                    Dim::Static(3),
+                    Dim::Static(5),
+                    Dim::Static(7)
+                ];
+                3
+            ],
+            expressions: Vec::new(),
+            nodes: vec![
+                GraphNode {
+                    op: GraphOp::Cast {
+                        from: BYTE_PORT_DTYPE,
+                        to: 66,
+                    },
+                    dtype: 66,
+                    operands: vec![0],
+                    result: 1,
+                },
+                GraphNode {
+                    op: GraphOp::Relu,
+                    dtype: 66,
+                    operands: vec![1],
+                    result: 2,
+                },
+            ],
+            outputs,
+            input_symbols: vec![vec![0; 4]],
+            symbol_bounds: BTreeMap::new(),
+            work_per_request: 0,
+        };
+        let fold = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
+        assert_eq!(fold.ports.len(), 1);
+        let plan = plan_of(&fold.program, &fold.ports, Vec::new()).expect("a plan");
+        let [byte] = &plan.bytes[..] else {
+            panic!("one port of bytes");
+        };
+        assert_eq!(plan.layout.input_bytes, 420, "the port's values are f32");
+        assert!(
+            byte.staged_at >= plan.output_at + plan.layout.output_bytes,
+            "the bytes are staged past the outputs"
+        );
+        assert_eq!(byte.staged_at % 256, 0);
+        assert_eq!(
+            plan.seat_bytes,
+            byte.staged_at + 256,
+            "105 bytes, to the granule"
+        );
+        // a request: the port's bytes under the byte's dtype
+        let tensor = |dtype: u32| GraphTensorRepr {
+            struct_size: std::mem::size_of::<GraphTensorRepr>(),
+            port: 0,
+            dtype,
+            rank: 4,
+            reserved: 0,
+            shape: [1, 3, 5, 7, 0, 0, 0, 0],
+            bytes: SliceRepr::empty(),
+        };
+        let output = GraphOutputRepr {
+            struct_size: std::mem::size_of::<GraphOutputRepr>(),
+            port: 0,
+            dtype: 66,
+            rank: 0,
+            reserved: 0,
+            shape: [0; 8],
+            bytes: MutSliceRepr::empty(),
+            written: 0,
+        };
+        let checked = |dtype: u32, bytes: usize| {
+            let (input, mut out) = (vec![0_u8; bytes], vec![0_u8; 420]);
+            check_request(
+                &fold.program,
+                &plan,
+                &NvidiaRequestIo {
+                    inputs: vec![(tensor(dtype), input.as_slice())],
+                    outputs: vec![(output, out.as_mut_slice())],
+                },
+            )
+            .is_ok()
+        };
+        assert!(checked(BYTE_PORT_DTYPE, 105));
+        assert!(!checked(BYTE_PORT_DTYPE, 420), "one byte an element");
+        assert!(!checked(66, 420), "the port is carried as bytes");
+        assert!(!checked(66, 105));
+        // the Cast's result as the output: the folded port would be the output
+        let fold = fold_byte_ports(&admitted(vec![1]));
+        assert!(
+            match fold {
+                Err(GraphRefusal::PortDtype { port: 0 }) => true,
+                Ok(fold) => matches!(
+                    plan_of(&fold.program, &fold.ports, Vec::new()),
+                    Err(NvidiaGraphError::Unsupported(
+                        "an output port that is a port of bytes' table"
+                    ))
+                ),
+                Err(_) => false,
+            },
+            "a table that would be the model's output is refused"
+        );
+        // the same program with no port of bytes plans no part for them: the seat ends where the bytes began
+        let folded = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
+        let plain = plan_of(&folded.program, &[], Vec::new()).expect("a plan");
+        assert!(plain.bytes.is_empty());
+        assert_eq!(plain.seat_bytes, byte.staged_at);
     }
 
     /// **ArgMax and ReduceMax run through the graph executor and answer `GreedyPickRepr::of_row` bit for bit** (a program of the two nodes over
@@ -4685,7 +4980,7 @@ mod tests {
                 symbol_bounds: BTreeMap::new(),
                 work_per_request: 0,
             });
-            let plan = Arc::new(plan_of(&program, Vec::new()).expect("a plan"));
+            let plan = Arc::new(plan_of(&program, &[], Vec::new()).expect("a plan"));
             let mut claim = NvidiaGraphClaim {
                 load: 0,
                 slot: 0,
@@ -4701,6 +4996,7 @@ mod tests {
                         card.create_stream(crate::driver::StreamKind::blocking())
                             .expect("a stream"),
                     ],
+                    byte_tables: Vec::new(),
                     prepared: None,
                 }),
                 in_flight: false,
@@ -4838,14 +5134,25 @@ mod tests {
         let (head, _) = decode_onnx_graph_head(&bytes, &descriptor, &OnnxGraphParseLimits::FIXED)
             .expect("a head");
         let program = Arc::new(
-            admit(1, &head, &GPU_F32_REALIZATIONS, SEATS as u32).expect("an admitted program"),
+            admit(
+                1,
+                &head,
+                &backend_realizations(NVIDIA_GRAPH_BACKEND_ID),
+                SEATS as u32,
+            )
+            .expect("an admitted program"),
         );
         let manifest = ExecutionManifest::decode(&head.manifest).expect("a manifest");
         let span = LeafLedger::of_span(&manifest, 0)
             .expect("a ledger")
             .span_length() as usize;
         let plan = Arc::new(
-            plan_of(&program, weight_offsets(&head, &manifest).expect("offsets")).expect("a plan"),
+            plan_of(
+                &program,
+                &[],
+                weight_offsets(&head, &manifest).expect("offsets"),
+            )
+            .expect("a plan"),
         );
         let card = crate::driver::Driver::load()
             .expect("the driver")
@@ -4888,6 +5195,7 @@ mod tests {
                     kernels: Kernels::build(&card, Target::Sm86, false).expect("kernels"),
                     seats,
                     streams,
+                    byte_tables: Vec::new(),
                     prepared: None,
                 }),
                 in_flight: false,

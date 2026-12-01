@@ -48,6 +48,8 @@ tenta-quant = { path = "../../crates/quant" }
 # The drafter's converter, for the example that checks the drafter against the target's own continuation.
 tenta-serving = { path = "../../crates/serving" }
 tenta-model-runtime = { path = "../../crates/model-runtime" }
+# The model edit that gives a detector its byte input and the stage it replaces, for the card test that compares the two.
+tenta-tensor-processors = { path = "../../crates/tensor-processors" }
 # The crate's own matrix profile, for the tests, without turning it on for the shipped library.
 tenta-backend-nvidia = { path = ".", features = ["matrix"] }
 # The Whisper engine's real-file controls (TF-P02-081), run by hand: TF-P02-090's original GGML reader admits the pinned
