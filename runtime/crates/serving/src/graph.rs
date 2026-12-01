@@ -861,6 +861,8 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
             "scrfd-v1",
             "hsemotion-v1",
             "movenet-v1",
+            "mediapipe-palm-v1",
+            "mediapipe-hand-v1",
         ],
     ),
     (
@@ -929,7 +931,8 @@ fn admitted_width(
 /// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86, and MoveNet's cut,
 /// 11 to 13 % less a request with eight and 32 clients on the GB10; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
 /// a request on the three YOLO graphs, and since 2026-12-01 on MoveNet's cut, 16 to 19 % less a request with eight and 32
-/// clients, and nothing or a loss on the others, whose dispatches are the card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
+/// clients, and on the palm detector's and the hand landmarks' cuts, with the byte input, 17 to 29 % less with eight and 32 clients
+/// and 6 to 16 % to one, and nothing or a loss on the others, whose dispatches are the card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
 /// the seats side by side in one command buffer, on its five detectors of one frame size, and since 2026-12-01 on
 /// HSEmotion, 35 to 44 % less a request with eight and 32 clients and nothing to one). The CPU
 /// backend runs a call's requests one after another, so seats beyond one buy nothing there and are
@@ -991,6 +994,8 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
             "yolo-face-v1",
             "hsemotion-v1",
             "movenet-v1",
+            "mediapipe-palm-v1",
+            "mediapipe-hand-v1",
         ],
     ),
     (
@@ -3293,7 +3298,9 @@ mod tests {
                 "yolo-face-v1",
                 "yolo-pose-v1",
                 "hsemotion-v1",
-                "movenet-v1"
+                "movenet-v1",
+                "mediapipe-palm-v1",
+                "mediapipe-hand-v1"
             ]
         );
         let apple = super::APPLE_GPU_REALIZATION_ID;
@@ -3774,7 +3781,12 @@ mod tests {
             ]
         );
         // AMD's row: every detector it measured, MoveNet's cut file included (its served cells, 2026-12-01)
-        assert!(by_bytes(super::AMD_REALIZATION_ID).contains(&"movenet-v1"));
+        for name in ["movenet-v1", "mediapipe-palm-v1", "mediapipe-hand-v1"] {
+            assert!(
+                by_bytes(super::AMD_REALIZATION_ID).contains(&name),
+                "{name}"
+            );
+        }
         // NVIDIA's row: MoveNet's cut file by the GB10's served cells (2026-12-01)
         assert!(by_bytes(super::NVIDIA_REALIZATION_ID).contains(&"movenet-v1"));
         assert_eq!(by_bytes("cpu"), [""; 0]);

@@ -336,7 +336,7 @@ struct KeptList {
     symbols: BTreeMap<u32, (u64, u64)>,
     input_lengths: Vec<usize>,
     steps: Vec<(usize, [u32; WORDS], usize)>,
-    geometry: Vec<u32>,
+    geometry: std::sync::Arc<[u32]>,
 }
 
 /// **What a load keeps between its runs** so a request does not pay for what the one before it
@@ -354,6 +354,10 @@ pub(crate) struct KeptRun {
     inputs: Vec<Option<MetalBuffer>>,
     outputs: Vec<Option<MetalBuffer>>,
     geometry: Option<MetalBuffer>,
+    /// **The words `geometry` holds**, where they are a kept list's: a run of that list again writes nothing there (no
+    /// kernel writes the geometry, and only a run of another list or a wipe changes it). A pose request's list is 1.4 MB
+    /// of words that were cloned and written again at every run.
+    geometry_holds: Option<std::sync::Arc<[u32]>>,
     stand_ins: Vec<MetalBuffer>,
     /// The load's filters with the taps outermost ([`tap_weights`]), one after another, for the
     /// convolutions `g_conv_mu` and `g_conv_mu_s2` may run ([`tap_filters`]): where each lies and the buffer that
@@ -405,6 +409,7 @@ impl KeptRun {
             inputs: inputs.into_iter().map(Some).collect(),
             outputs: outputs.into_iter().map(Some).collect(),
             geometry: None,
+            geometry_holds: None,
             stand_ins,
             tap_homes,
             taps: Some(taps),
@@ -470,7 +475,7 @@ impl KeptRun {
         symbols: &BTreeMap<u32, (u64, u64)>,
         input_lengths: Vec<usize>,
         steps: Vec<(usize, [u32; WORDS], usize)>,
-        geometry: Vec<u32>,
+        geometry: std::sync::Arc<[u32]>,
     ) {
         self.lists.truncate(Self::LISTS - 1);
         self.lists.insert(
@@ -520,6 +525,7 @@ impl KeptRun {
         {
             buffer.as_bytes_mut().fill(0);
         }
+        self.geometry_holds = None;
     }
 }
 
@@ -684,7 +690,7 @@ impl GraphEngine {
                     threads: *threads,
                 });
             }
-            (steps, Vec::new(), list.geometry.clone())
+            (steps, Vec::new(), std::sync::Arc::clone(&list.geometry))
         } else {
             let homes = Homes {
                 fused: job.fused,
@@ -849,6 +855,7 @@ impl GraphEngine {
                 LAST_LIST_OWN_PIPELINES.store(own, std::sync::atomic::Ordering::Relaxed);
             }
             kept.name_tap_weights(self, &mut steps)?;
+            let geometry: std::sync::Arc<[u32]> = geometry.into();
             if !profile {
                 // the chains' own pipelines this list asked for are listed by now
                 let pipelines = self.pipelines();
@@ -862,7 +869,12 @@ impl GraphEngine {
                         })?;
                     list.push((pipeline, step.words, step.threads));
                 }
-                kept.keep(job.symbols, input_lengths.to_vec(), list, geometry.clone());
+                kept.keep(
+                    job.symbols,
+                    input_lengths.to_vec(),
+                    list,
+                    std::sync::Arc::clone(&geometry),
+                );
             }
             (steps, labels, geometry)
         };
@@ -1282,12 +1294,21 @@ impl GraphEngine {
         }
         let (steps, labels, geometry) =
             self.dispatch_list(job, kept, &input_lengths, &layout, profile, None)?;
-        let geometry_buffer = KeptRun::hold(&mut kept.geometry, device, geometry.len() * 4)?;
-        for (word, chunk) in geometry
-            .iter()
-            .zip(geometry_buffer.as_bytes_mut().as_chunks_mut::<4>().0)
-        {
-            *chunk = word.to_le_bytes();
+        let written = kept.geometry.is_some()
+            && kept
+                .geometry_holds
+                .as_ref()
+                .is_some_and(|held| std::sync::Arc::ptr_eq(held, &geometry));
+        if !written {
+            kept.geometry_holds = None;
+            let geometry_buffer = KeptRun::hold(&mut kept.geometry, device, geometry.len() * 4)?;
+            for (word, chunk) in geometry
+                .iter()
+                .zip(geometry_buffer.as_bytes_mut().as_chunks_mut::<4>().0)
+            {
+                *chunk = word.to_le_bytes();
+            }
+            kept.geometry_holds = Some(std::sync::Arc::clone(&geometry));
         }
         // Slots: 0 arena, 1 outputs, 2 weights, 3 inputs, 4 geometry, 5 the tap weights, of the
         // first request; then an arena, outputs and inputs for each request after it
@@ -2808,7 +2829,7 @@ fn fill_tables(
 }
 
 /// A request's dispatches, their labels in a profiled run, and the geometry words they read.
-type DispatchList<'e> = (Vec<Step<'e>>, Vec<String>, Vec<u32>);
+type DispatchList<'e> = (Vec<Step<'e>>, Vec<String>, std::sync::Arc<[u32]>);
 
 /// Where a request's inputs, outputs and folded byte tables lie in its seat's buffers: the same
 /// offsets for every request of a call.
