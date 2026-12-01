@@ -1024,10 +1024,50 @@ impl HttpServer {
                                         message, entry, ports, graphs, clock, audit, slots,
                                         &mut queue, report,
                                     );
+                                    if !queue.is_empty() {
+                                        pump_queue(
+                                            &mut queue, entry, ports, graphs, slots, clock, audit,
+                                            bounds,
+                                        );
+                                    }
                                 }
                                 Ok(message) => backlog.push_back(message),
                                 Err(RecvTimeoutError::Timeout) => {}
                                 Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        // **a held call that has finished is answered before a short call goes**: the device is idle
+                        // either way, and the requests its answers release join the next call instead of following it
+                        // in a narrow one (the GB10's YOLOX-tiny at eight clients, run widths of one beside four). The
+                        // gathering goes on while each tick brings a request.
+                        if group.len() < width && held.is_some() && backlog.is_empty() {
+                            settle_held(entry, graphs, clock, audit, &mut held);
+                            while group.len() < width && backlog.is_empty() {
+                                match from_readers.recv_timeout(GATHER_TICK) {
+                                    Ok(ToLoop::Run {
+                                        index: other,
+                                        prepared,
+                                        reply,
+                                    }) if other == index && !reply.gone() => {
+                                        group.push((prepared, reply));
+                                    }
+                                    Ok(message) if message.runs_nothing() => {
+                                        self.handle(
+                                            message, entry, ports, graphs, clock, audit, slots,
+                                            &mut queue, report,
+                                        );
+                                        // a released client's grant goes at once, so its upload can join this call
+                                        if !queue.is_empty() {
+                                            pump_queue(
+                                                &mut queue, entry, ports, graphs, slots, clock,
+                                                audit, bounds,
+                                            );
+                                        }
+                                    }
+                                    Ok(message) => backlog.push_back(message),
+                                    Err(RecvTimeoutError::Timeout)
+                                    | Err(RecvTimeoutError::Disconnected) => break,
+                                }
                             }
                         }
                         let next = submit_together(entry, graphs, clock, audit, index, group);

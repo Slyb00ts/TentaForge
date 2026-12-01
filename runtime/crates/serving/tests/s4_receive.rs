@@ -1277,14 +1277,16 @@ fn requests_gathered_into_one_call_answer_what_they_answer_alone_in_both_modes()
 }
 
 /// **The loop keeps one detection call in flight while it puts the next on its way, and every answer is the one its
-/// request has alone, in both hosting modes** (ABI 67, group 47). YuNet is loaded with two sets of a call of two (four
-/// seats): in process, where the CPU declares the group, the served graph keeps calls in flight; through a worker it
+/// request has alone, in both hosting modes** (ABI 67, group 47). YuNet is loaded with two sets of a call of one (two
+/// seats; a call shorter than its width answers a finished held call before it goes, and the CPU's calls finish at their
+/// enqueue, so only full calls show the held road here): in process, where the CPU declares the group, the served graph
+/// keeps calls in flight; through a worker it
 /// does not and answers as before. Six photographs are served alone, then at once, six rounds; every answer equals its
 /// solo one but for the timings and the request number. In process at least one round had two calls on the device at
 /// once (`in_flight_peak`), which proves the held road ran; a lone upload is answered, not held, since nothing waits
 /// behind it; the seats and every byte of funding come back.
 ///
-/// **Mutation.** Settle the held call before the next is put on its way: the peak stays one. Hold a call when nothing
+/// **Mutation.** Settle the held call before a full call is put on its way: the peak stays one. Hold a call when nothing
 /// waits: the lone upload's client waits for the next message and the round times out.
 #[test]
 fn the_loop_keeps_a_call_in_flight_and_answers_what_each_request_has_alone() {
@@ -1308,7 +1310,7 @@ fn the_loop_keeps_a_call_in_flight_and_answers_what_each_request_has_alone() {
             let graph = {
                 let source = loan.current().expect("the original operation");
                 session
-                    .load_onnx(&source, &bytes, Vec::new(), 4, 2)
+                    .load_onnx(&source, &bytes, Vec::new(), 2, 1)
                     .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause))
             };
             ServedGraph::new(
