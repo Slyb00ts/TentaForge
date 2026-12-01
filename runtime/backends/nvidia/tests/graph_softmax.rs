@@ -57,11 +57,8 @@ struct Kernels {
 
 fn open() -> Kernels {
     let card = Driver::load().unwrap().open(0).unwrap();
-    let target = if card.info().compute_capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    };
+    let target = Target::of_capability(card.info().compute_capability)
+        .expect("a card of a profile the backend has kernels for");
     let mut modules = Vec::new();
     let mut load = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         let module = card.load_ptx(kernel.image.text()).unwrap();

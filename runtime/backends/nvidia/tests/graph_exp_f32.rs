@@ -2,9 +2,10 @@
 // File: graph_exp_f32.rs
 // Description: The device exponential of a binary32 value (`graph_exp_f32`, the road every Softmax kernel and the Exp node take) against its
 //              definition for EVERY input: all 4,294,967,296 binary32 values through the kernel on the card, each answer compared bit for
-//              bit with the host's `tenta_numerics::tenta_exp` of the value, rounded once to binary32. The kernel answers most inputs by a
-//              binary32 road and the others by the definition in binary64; this test is what makes the choice between them certain.
-//              Ignored by default (a GPU process on card 0, about a minute); run by name with `--ignored`.
+//              bit with the host's `tenta_numerics::tenta_exp` of the value, rounded once to binary32. The binary32 road answers most inputs and
+//              the definition in binary64 the others; this test is what makes the choice between them certain, and what turns a target's
+//              row of `binary32_exp_road` on (off, the graphs' kernel runs the definition for every element).
+//              Ignored by default (a GPU process on card 0, about two minutes); run by name with `--ignored`.
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia --features nvidia
 //          --test graph_exp_f32 -- --ignored --nocapture --test-threads=1
 // =============================================================================
@@ -14,7 +15,7 @@ use std::sync::Arc;
 
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
-    GRAPH_KERNEL_BLOCK, exp_f32, exp_road_f32,
+    GRAPH_KERNEL_BLOCK, binary32_exp_road, exp_binary32_f32, exp_f32, exp_road_f32,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -23,7 +24,9 @@ const CHUNK: usize = 1 << 24;
 
 struct Device {
     card: Arc<Card>,
+    target: Target,
     exp: Function,
+    binary32: Function,
     road: Function,
     input: DeviceBuffer,
     output: DeviceBuffer,
@@ -32,11 +35,8 @@ struct Device {
 
 fn open() -> Device {
     let card = Driver::load().unwrap().open(0).unwrap();
-    let target = if card.info().compute_capability.0 >= 12 {
-        Target::Sm121a
-    } else {
-        Target::Sm86
-    };
+    let target = Target::of_capability(card.info().compute_capability)
+        .expect("a card of a profile the backend has kernels for");
     let mut modules = Vec::new();
     let mut load = |kernel: tenta_backend_nvidia::emitter::PtxKernel| {
         let module = card.load_ptx(kernel.image.text()).unwrap();
@@ -45,12 +45,15 @@ fn open() -> Device {
         function
     };
     let exp = load(exp_f32(target).unwrap());
+    let binary32 = load(exp_binary32_f32(target).unwrap());
     let road = load(exp_road_f32(target).unwrap());
     let input = card.alloc(CHUNK * 4).unwrap();
     let output = card.alloc(CHUNK * 4).unwrap();
     Device {
         card,
+        target,
         exp,
+        binary32,
         road,
         input,
         output,
@@ -143,30 +146,42 @@ fn mismatches(first: u32, device: &[u32]) -> Mismatches {
 }
 
 /// **The device exponential is the definition for every binary32 value**: all 2^32 inputs, 2^24 a launch, each answer the bits of
-/// `tenta_exp` of the value rounded once (a NaN a NaN). The binary32 road answers where it is certain and the definition's binary64 code
-/// everywhere else, so one input the road rounded otherwise is a failure here, named with its bits.
+/// `tenta_exp` of the value rounded once (a NaN a NaN), for two kernels: `graph_exp_binary32_f32`, the binary32 road on whatever the
+/// target's row of `binary32_exp_road` says (this run is what turns a row on), and `graph_exp_f32`, the kernel the graphs run on this
+/// target. The binary32 road answers where it is certain and the definition's binary64 code everywhere else, so one input the road rounded
+/// otherwise is a failure here, named with its bits.
 ///
 /// **Mutations** (run on the GB10, 2026-12-01). Failing: the doubt margin taken away (a doubtful input answered by the road: 4 inputs,
 /// `bae0e25c` the first); the subnormal results left to the road (the range's lower bound moved to -200: 10,009,372 inputs); the last bit
 /// of `1/3!`'s high part (151,483 inputs). Not failing, so not held by this test: the margin halved (`2^-11` to `2^-12` of the half unit:
 /// the error bound has that slack), the last bit of `1/5!`'s low part and the third part of `ln 2` dropped (below what the margin absorbs).
 #[test]
-#[ignore = "opens card 0; every binary32 value"]
+#[ignore = "opens card 0; every binary32 value, twice"]
 fn the_device_exponential_is_the_definition_for_every_input() {
     let device = open();
-    let mut failed = Vec::new();
-    let mut total = 0;
-    for chunk in 0..=255_u32 {
-        let first = chunk << 24;
-        let (shown, count) = mismatches(first, &device.run(&device.exp, first));
-        total += count;
-        failed.extend(shown);
-    }
-    assert!(
-        total == 0,
-        "{total} inputs differ from the definition; the first (input, device, definition): {:08x?}",
-        &failed[..failed.len().min(8)]
+    eprintln!(
+        "{:?}: the graphs' exponential takes the binary32 road: {}",
+        device.target,
+        binary32_exp_road(device.target)
     );
+    for (name, function) in [
+        ("graph_exp_binary32_f32", &device.binary32),
+        ("graph_exp_f32", &device.exp),
+    ] {
+        let mut failed = Vec::new();
+        let mut total = 0;
+        for chunk in 0..=255_u32 {
+            let first = chunk << 24;
+            let (shown, count) = mismatches(first, &device.run(function, first));
+            total += count;
+            failed.extend(shown);
+        }
+        assert!(
+            total == 0,
+            "{name}: {total} inputs differ from the definition; the first (input, device, definition): {:08x?}",
+            &failed[..failed.len().min(8)]
+        );
+    }
 }
 
 /// **The share of the inputs each road answers** (printed; the instrument kernel `graph_exp_road_f32`): over the arguments a Softmax has,

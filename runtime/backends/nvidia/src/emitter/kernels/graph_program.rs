@@ -4254,20 +4254,50 @@ const EXP_F32_COEFFICIENTS: [(&str, &str); 13] = [
 /// result, a positive argument) and for a NaN, the thread runs the definition.
 ///
 /// The argument has 32 bits: `tests/graph_exp_f32.rs` runs every one of them through the kernel on the card against the host's
-/// `tenta_numerics::tenta_exp`, so the road's certainty is a tested fact and not this comment's arithmetic.
+/// `tenta_numerics::tenta_exp`, so the road's certainty is a tested fact and not this comment's arithmetic. A target takes the road only
+/// where that test has passed on its card ([`binary32_exp_road`]); elsewhere every element runs the definition.
 fn emit_exp_f32(k: &mut KernelBuilder, d: Reg, e: Reg, tag: &str) -> Result<(), EmitError> {
-    emit_exp_f32_probed(k, d, e, tag, None)
+    let road = binary32_exp_road(k.target());
+    emit_exp_f32_probed(k, d, e, tag, road, None)
 }
 
-/// [`emit_exp_f32`], with a `u32` register that is set to one where the element takes the definition's road (`probe`, for the kernel that
-/// counts them).
+/// **Whether `target` takes the binary32 road of [`emit_exp_f32`]**: a row a target, on only where `tests/graph_exp_f32.rs` has answered
+/// the definition's bits for every input on that architecture's card. Off, every element runs the definition in binary64 (the bits are
+/// the same; only the time differs).
+///
+/// | Target | Road | Why |
+/// |---|---|---|
+/// | `Sm121a` | binary32 | all 2^32 inputs on the GB10, 2026-12-01 |
+/// | `Sm86` | binary64 | the exhaustive test has not run on a 3090 yet |
+/// | `Sm89` | binary64 | the exhaustive test has not run on a 4090 yet |
+#[must_use]
+pub const fn binary32_exp_road(target: Target) -> bool {
+    match target {
+        Target::Sm121a => true,
+        Target::Sm86 | Target::Sm89 => false,
+    }
+}
+
+/// [`emit_exp_f32`] with the road stated (`road`: the binary32 road where it is certain; off, the definition for every element), and a
+/// `u32` register that is set to one where the element takes the definition's road (`probe`, for the kernel that counts them).
 fn emit_exp_f32_probed(
     k: &mut KernelBuilder,
     d: Reg,
     e: Reg,
     tag: &str,
+    road: bool,
     probe: Option<Reg>,
 ) -> Result<(), EmitError> {
+    if !road {
+        let (d64, e64) = (k.reg(RegClass::F64), k.reg(RegClass::F64));
+        if let Some(probe) = probe {
+            k.line(format!("mov.u32 {probe}, 1;"));
+        }
+        k.line(format!("cvt.f64.f32 {d64}, {d};"));
+        emit_tenta_exp(k, d64, e64, &format!("{tag}X"))?;
+        k.line(format!("cvt.rn.f32.f64 {e}, {e64};"));
+        return Ok(());
+    }
     let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
     let (in_range, upper, unsafe_low, below_one) = (pred(k), pred(k), pred(k), pred(k));
     let (t, kf, p, pe, s, bb, x0, x1) = (f(k), f(k), f(k), f(k), f(k), f(k), f(k), f(k));
@@ -5084,8 +5114,20 @@ pub fn exp_f32(target: Target) -> Result<PtxKernel, EmitError> {
     })
 }
 
+/// Builds `graph_exp_binary32_f32`, [`exp_f32`] with the binary32 road on whatever [`binary32_exp_road`] says of `target`: the kernel the
+/// card test holds to the definition on an architecture before its row is turned on. No graph runs it.
+///
+/// # Errors
+/// Only a builder error.
+pub fn exp_binary32_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    unary_f32_labelled(target, "graph_exp_binary32_f32", |k, v, y| {
+        emit_exp_f32_probed(k, v, y, "B", true, None)
+    })
+}
+
 /// Builds `graph_exp_road_f32`, the instrument of [`emit_exp_f32`]'s card test: pointers `x out`, word `total`; `out[i]` is `1.0` where
-/// element `i` takes the definition's binary64 road and `0.0` where the binary32 road answers. No graph runs it.
+/// element `i` takes the definition's binary64 road and `0.0` where the binary32 road answers, the road on whatever [`binary32_exp_road`]
+/// says of `target`. No graph runs it.
 ///
 /// # Errors
 /// Only a builder error.
@@ -5093,7 +5135,7 @@ pub fn exp_road_f32(target: Target) -> Result<PtxKernel, EmitError> {
     unary_f32_labelled(target, "graph_exp_road_f32", |k, v, y| {
         let (taken, slow, scratch) = (r32(k), pred(k), f32r(k));
         k.line(format!("mov.u32 {taken}, 0;"));
-        emit_exp_f32_probed(k, v, scratch, "R", Some(taken))?;
+        emit_exp_f32_probed(k, v, scratch, "R", true, Some(taken))?;
         k.line(format!("setp.ne.u32 {slow}, {taken}, 0;"));
         k.line(format!("mov.f32 {y}, 0f00000000;"));
         k.line(format!("@{slow} mov.f32 {y}, 0f3F800000;"));
@@ -5724,6 +5766,39 @@ pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A target takes the exponential's binary32 road only where its row says so**: the GB10's Exp and softmax kernels carry the road's
+    /// doubt margin, the 3090's and the 4090's carry none and run the definition, and the test kernel carries the road on every target.
+    ///
+    /// **Mutation caught.** A row turned on for `Sm86` or `Sm89`, the road emitted whatever the row, or the test kernel built by the row.
+    #[test]
+    fn the_exponential_road_follows_the_targets_row() {
+        let margin = "0f32FFE000";
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            let on = binary32_exp_road(target);
+            assert_eq!(on, target == Target::Sm121a, "{target:?}");
+            for kernel in [
+                exp_f32(target).unwrap(),
+                softmax_f32(target).unwrap(),
+                softmax_rows_f32(target).unwrap(),
+                softmax_thread_f32(target).unwrap(),
+            ] {
+                assert_eq!(
+                    kernel.image.text().contains(margin),
+                    on,
+                    "{target:?} {}",
+                    kernel.descriptor.name
+                );
+            }
+            assert!(
+                exp_binary32_f32(target)
+                    .unwrap()
+                    .image
+                    .text()
+                    .contains(margin)
+            );
+        }
+    }
 
     /// **A chain operand is read where the broadcast would read it.** A periodic operand keeps `outer = u32::MAX`; a `[A, 1, C]` mask against `[A, B, C]` reads
     /// `(i / (B C)) C + i % C`; a shape that is neither (an outer product, a transposed broadcast) has no words.
