@@ -227,6 +227,11 @@ pub enum WeightTransformation {
     /// moved to the tiled order; the norms widened to `f32` (plus one where llama.cpp's `qwen35`
     /// converter adds it). Converter version 1.
     CompressedNvfp4,
+    /// **Nothing done to a number** (TF-P02-104, the Polish reranker): every tensor `F32` as released; the one row
+    /// of the token-type table added into every row of the word table (HF's own first sum, in its order, so every
+    /// embedding sum is the same `f32`); the position table's two rows below the padding offset dropped, so position
+    /// `p` is row `p`. Converter version 1.
+    F32AsReleased,
 }
 
 /// **The measured quality a lossy weight transformation was admitted under** — the accepted rule
@@ -554,6 +559,46 @@ const NEMOTRON_EMBED_LINEAGE: WeightLineage = WeightLineage {
         evidence: Q8_EVIDENCE,
     },
 };
+
+const POLISH_RERANKER_LINEAGE: WeightLineage = WeightLineage {
+    repository: "sdadas/polish-reranker-roberta-v3",
+    revision: "8943df3d4ffa6b829bd80acf3a9aca17c553da4e",
+    files: &[
+        PinnedSourceFile {
+            path: "config.json",
+            bytes: 732,
+            sha256: hex_digest(b"9b6f62df65b527f7323e16e7135e6df0887a43ca8de4de452ab1f60d0589e648"),
+        },
+        PinnedSourceFile {
+            path: "tokenizer.json",
+            bytes: 8_598_455,
+            sha256: hex_digest(b"5220e6ece9473a6e3ccd333b33e75d81a9487c90d6da13bfb4b23b076cd4b239"),
+        },
+        PinnedSourceFile {
+            path: "tokenizer_config.json",
+            bytes: 12_715,
+            sha256: hex_digest(b"2531fb40950c200471ca88efd441163498453faf6651e49149c629576047cfad"),
+        },
+        PinnedSourceFile {
+            path: "model.safetensors",
+            bytes: 1_771_613_516,
+            sha256: hex_digest(b"3043a8d96704ebec7dc9921ba4bc97dee6ba24b9ced9c8ca9813b79e8ec2b535"),
+        },
+    ],
+    transformation: WeightTransformation::F32AsReleased,
+    quality: WeightQualityProfile {
+        evaluation: "polish-reranker-reference-20261130",
+        rule: "exact: no lossy step; the served logits are held to the frozen reference's",
+        measured_worst: 0.0,
+        evidence: "evidence/TF-P02-104/polish-reranker-reference-20261130/README.md",
+    },
+};
+
+/// The converted Polish reranker's identity, pinned after the first conversion.
+const POLISH_RERANKER_F32: (u64, [u8; 32]) = (
+    1_774_951_104,
+    hex_digest(b"25fdb33eca6329ca47bbad49a4b6545e406fdce7e977956413716aec50f8afed"),
+);
 
 const NEMOTRON_RERANK_LINEAGE: WeightLineage = WeightLineage {
     repository: "nvidia/llama-nemotron-rerank-1b-v2",
@@ -1086,6 +1131,11 @@ pub enum FrozenModelProfile {
     /// a layer (the experts' three are three-dimensional, `[in, out, 64]`), the embedding, the
     /// output norm and an untied head.
     Olmoe1b7bQ4Km,
+    /// **`sdadas/polish-reranker-roberta-v3` with its weights as released** (TF-P02-104, ADR-0043 amendment of
+    /// 2026-12-01): a RoBERTa-large post-norm cross-encoder, 24 layers of width 1024, learned absolute positions
+    /// and no rotary. Every tensor `F32` as published; its one token type folded into the word table. Its answer is
+    /// the first position's final hidden state through the two-layer classifier the file carries for the host.
+    PolishRerankerRobertaV3F32,
 }
 
 impl FrozenModelProfile {
@@ -1094,7 +1144,8 @@ impl FrozenModelProfile {
     pub const fn has_vocabulary_head(self) -> bool {
         !matches!(
             self,
-            Self::EmbeddingGemma2Q8
+            Self::PolishRerankerRobertaV3F32
+                | Self::EmbeddingGemma2Q8
                 | Self::EmbeddingGemma2UdQ4KXl
                 | Self::EmbeddingGemma2UdQ5KXl
                 | Self::EmbeddingGemma2UdQ6KXlQ8Ple
@@ -1171,6 +1222,20 @@ impl FrozenModelProfile {
         }
     }
 
+    /// **Whether this identity's positions rotate** (a rotary base in the file). A post-norm encoder with
+    /// learned absolute positions declares no base, and admission refuses a file that does.
+    #[must_use]
+    pub const fn has_rotary(self) -> bool {
+        !matches!(self, Self::PolishRerankerRobertaV3F32)
+    }
+
+    /// **Whether the file carries a sequence classifier for the host** (`cls.dense.*`, `cls.output.*`): RoBERTa's
+    /// `tanh` layer and one-logit row over the first position's final hidden state.
+    #[must_use]
+    pub const fn has_classifier_head(self) -> bool {
+        matches!(self, Self::PolishRerankerRobertaV3F32)
+    }
+
     /// Whether the file carries a one-row score head for the host (`cls.output.weight`).
     #[must_use]
     pub const fn has_score_head(self) -> bool {
@@ -1200,6 +1265,7 @@ impl FrozenModelProfile {
     #[must_use]
     pub const fn lineage(self) -> Option<&'static WeightLineage> {
         match self {
+            Self::PolishRerankerRobertaV3F32 => Some(&POLISH_RERANKER_LINEAGE),
             Self::JinaV5SmallRetrievalQ8 => Some(&JINA_V5_SMALL_RETRIEVAL_LINEAGE),
             Self::Qwen3827BMxfp4 => Some(&QWEN_38_27B_MXFP4_LINEAGE),
             Self::Qwen3827BNvfp4 => Some(&QWEN_38_27B_NVFP4_LINEAGE),
@@ -1240,6 +1306,7 @@ impl FrozenModelProfile {
     #[must_use]
     pub const fn rebuilt_from(self) -> Option<&'static PublishedRebuild> {
         match self {
+            Self::PolishRerankerRobertaV3F32 => None,
             Self::Qwen3827BMxfp4 => Some(&QWEN_38_27B_MXFP4_PUBLISHED),
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
@@ -1281,6 +1348,7 @@ impl FrozenModelProfile {
     #[must_use]
     pub const fn activation_format(self) -> ActivationFormat {
         match self {
+            Self::PolishRerankerRobertaV3F32 => ActivationFormat::Working,
             Self::Qwen3827BMxfp4 => ActivationFormat::Mxfp4Block32,
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
@@ -1335,6 +1403,7 @@ impl FrozenModelProfile {
 
     pub const fn file_len(self) -> u64 {
         match self {
+            Self::PolishRerankerRobertaV3F32 => POLISH_RERANKER_F32.0,
             Self::BielikQ4Km => 6_724_051_584,
             Self::Bielik7BQ4Km => 4_501_556_256,
             Self::Qwen36Nvfp4 => 18_207_473_312,
@@ -1372,6 +1441,7 @@ impl FrozenModelProfile {
 
     pub const fn sha256(self) -> [u8; 32] {
         match self {
+            Self::PolishRerankerRobertaV3F32 => POLISH_RERANKER_F32.1,
             Self::BielikQ4Km => BIELIK_SHA256,
             Self::Bielik7BQ4Km => BIELIK_7B_SHA256,
             Self::Qwen36Nvfp4 => QWEN_SHA256,
@@ -1429,6 +1499,7 @@ impl FrozenModelProfile {
 
     pub const fn tensor_count(self) -> usize {
         match self {
+            Self::PolishRerankerRobertaV3F32 => 392,
             Self::BielikQ4Km => 453,
             Self::Bielik7BQ4Km => 363,
             Self::Qwen36Nvfp4 => 1_378,
@@ -1485,6 +1556,7 @@ impl FrozenModelProfile {
     /// instead, so a third family costs one line here rather than one arm in every accessor.
     pub const fn architecture(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1528,6 +1600,7 @@ impl FrozenModelProfile {
     /// reason the other two do — the architecture prefix differs between the families.
     pub const fn attention_head_count_key(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta.attention.head_count",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1570,6 +1643,7 @@ impl FrozenModelProfile {
     /// file says what it is. A command that names no extent takes this one.
     pub const fn context_length_key(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta.context_length",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1608,6 +1682,7 @@ impl FrozenModelProfile {
     /// Metadata key carrying this profile's model width.
     pub const fn embedding_length_key(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta.embedding_length",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1646,6 +1721,7 @@ impl FrozenModelProfile {
     /// Metadata key carrying this profile's grouped key-and-value head count.
     pub const fn kv_head_count_key(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta.attention.head_count_kv",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1684,6 +1760,7 @@ impl FrozenModelProfile {
     /// Metadata key carrying the elements one key head occupies.
     pub const fn key_length_key(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta.attention.key_length",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1725,6 +1802,7 @@ impl FrozenModelProfile {
     /// families, so the key travels with the profile.
     pub const fn rms_norm_epsilon_key(self) -> &'static str {
         match self {
+            Self::PolishRerankerRobertaV3F32 => "roberta.attention.layer_norm_epsilon",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1771,6 +1849,7 @@ impl FrozenModelProfile {
     /// that from mattering.
     pub const fn rms_norm_epsilon(self) -> f32 {
         match self {
+            Self::PolishRerankerRobertaV3F32 => 1.0e-5,
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1811,6 +1890,8 @@ impl FrozenModelProfile {
     /// at each call site.
     pub const fn rope_frequency_base_key(self) -> &'static str {
         match self {
+            // a key the file must not declare ([`Self::has_rotary`])
+            Self::PolishRerankerRobertaV3F32 => "roberta.rope.freq_base",
             Self::BielikQ4Km
             | Self::Bielik7BQ4Km
             | Self::NemotronEmbed1bQ8
@@ -1857,6 +1938,8 @@ impl FrozenModelProfile {
     /// the defect, so they agreed with each other and not with the model.
     pub const fn rope_frequency_base(self) -> f32 {
         match self {
+            // no rotary: learned absolute positions; the key is absent and admission requires it so ([`Self::has_rotary`])
+            Self::PolishRerankerRobertaV3F32 => 0.0,
             Self::BielikQ4Km | Self::Bielik7BQ4Km => 1_000_000.0,
             // Llama 3.2's base; its Llama-3 scaling travels as `rope_freqs.weight`.
             Self::NemotronEmbed1bQ8 | Self::NemotronRerank1bQ8 => 500_000.0,
@@ -1928,7 +2011,7 @@ impl FrozenModelProfile {
     /// **Every frozen profile, in declaration order.** [`Self::ordinal`] is an exhaustive `match`, so a variant added to the enum does not compile until it
     /// has an ordinal, and `every_profile_is_listed_once_in_order` holds this list to those ordinals: nothing that walks the profiles (the model catalogue)
     /// can miss one.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::BielikQ4Km,
         Self::Bielik7BQ4Km,
         Self::Qwen36Nvfp4,
@@ -1961,12 +2044,14 @@ impl FrozenModelProfile {
         Self::EmbeddingGemma2Mlx8Bit,
         Self::Olmoe1b7bQ4Km,
         Self::Qwen3827BNvfp4,
+        Self::PolishRerankerRobertaV3F32,
     ];
 
     /// The position of this profile in [`Self::ALL`].
     #[must_use]
     pub const fn ordinal(self) -> usize {
         match self {
+            Self::PolishRerankerRobertaV3F32 => 32,
             Self::BielikQ4Km => 0,
             Self::Bielik7BQ4Km => 1,
             Self::Qwen36Nvfp4 => 2,

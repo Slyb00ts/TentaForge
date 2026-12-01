@@ -1271,6 +1271,11 @@ pub fn convert_pinned_release(
             "{profile:?} is admitted as published, not converted"
         ))
     })?;
+    if lineage.transformation == WeightTransformation::F32AsReleased {
+        return crate::convert_post_norm::convert_post_norm_encoder(
+            profile, lineage, source, output,
+        );
+    }
     if profile == FrozenModelProfile::EmbeddingGemma2SafetensorsQ8 {
         return convert_gemma_safetensors(profile, lineage, source, output);
     }
@@ -1300,6 +1305,11 @@ pub fn convert_pinned_release(
         WeightTransformation::MlxAffineExact => true,
         WeightTransformation::QuarkMxfp4Exact | WeightTransformation::CompressedNvfp4 => {
             return Err(refused("the 27B hybrid took its own conversion above"));
+        }
+        WeightTransformation::F32AsReleased => {
+            return Err(refused(
+                "the post-norm encoder took its own conversion above",
+            ));
         }
         WeightTransformation::QuarkFlashNextExact => {
             return Err(refused(

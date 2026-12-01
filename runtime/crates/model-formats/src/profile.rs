@@ -20,6 +20,17 @@ pub fn frozen_rope_frequency_base(
 ) -> Result<f32, ProfileError> {
     let key = profile.rope_frequency_base_key();
     let expected = profile.rope_frequency_base();
+    // learned absolute positions: the file states no base, and one it states is refused
+    if !profile.has_rotary() {
+        return match document.metadata(key) {
+            None => Ok(expected),
+            Some(value) => Err(ProfileError::RopeFrequencyBaseMismatch {
+                key,
+                expected,
+                actual: value.as_f64().map_or(f32::NAN, |value| value as f32),
+            }),
+        };
+    }
     match document.metadata(key).and_then(MetadataValue::as_f64) {
         Some(value) => {
             let actual = value as f32;
@@ -143,6 +154,9 @@ pub fn validate_frozen_profile(
             | FrozenModelProfile::JinaV5SmallRetrievalMlx8Bit => {
                 qwen3_affine_tensor(&tensor.name, tensor.quantization)
             }
+            FrozenModelProfile::PolishRerankerRobertaV3F32 => {
+                roberta_f32_tensor(&tensor.name, tensor.quantization)
+            }
             FrozenModelProfile::NemotronEmbed1bQ8 | FrozenModelProfile::NemotronRerank1bQ8 => {
                 llama_bidirectional_q8_tensor(
                     &tensor.name,
@@ -159,6 +173,51 @@ pub fn validate_frozen_profile(
         }
     }
     Ok(())
+}
+
+/// **The tensors of the converted Polish reranker** (`roberta`): every one `F32`. The word, position and embedding
+/// norm tables; each of the 24 layers' query, key, value and output products with their biases, the two LayerNorms
+/// and the feed-forward pair with biases; the host's classifier (`cls.dense`, `cls.output`). Any other name is refused.
+fn roberta_f32_tensor(name: &str, quantization: QuantizationType) -> bool {
+    if quantization != QuantizationType::F32 {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix("blk.") {
+        let Some((layer, suffix)) = rest.split_once('.') else {
+            return false;
+        };
+        return layer.parse::<u32>().is_ok_and(|layer| layer < 24)
+            && matches!(
+                suffix,
+                "attn_q.weight"
+                    | "attn_q.bias"
+                    | "attn_k.weight"
+                    | "attn_k.bias"
+                    | "attn_v.weight"
+                    | "attn_v.bias"
+                    | "attn_output.weight"
+                    | "attn_output.bias"
+                    | "attn_output_norm.weight"
+                    | "attn_output_norm.bias"
+                    | "ffn_up.weight"
+                    | "ffn_up.bias"
+                    | "ffn_down.weight"
+                    | "ffn_down.bias"
+                    | "layer_output_norm.weight"
+                    | "layer_output_norm.bias"
+            );
+    }
+    matches!(
+        name,
+        "token_embd.weight"
+            | "position_embd.weight"
+            | "token_embd_norm.weight"
+            | "token_embd_norm.bias"
+            | "cls.dense.weight"
+            | "cls.dense.bias"
+            | "cls.output.weight"
+            | "cls.output.bias"
+    )
 }
 
 /// **The tensors of the `unsloth` `UD-Q4_K_XL` EmbeddingGemma 2 file, as published**: the norms and

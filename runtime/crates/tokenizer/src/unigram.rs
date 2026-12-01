@@ -59,8 +59,13 @@ pub(crate) enum UnigramRefusal {
 }
 
 impl Unigram {
-    /// `pieces` are `(spelling, score)` in id order; `unknown` is the id a character no piece covers becomes.
-    pub(crate) fn new(pieces: &[(String, f64)], unknown: u32) -> Result<Self, UnigramRefusal> {
+    /// `pieces` are `(spelling, score, admitted)` in id order; `unknown` is the id a character no piece covers
+    /// becomes. Every score counts toward the unknown piece's (the lowest less ten, as `tokenizers` takes it
+    /// over its whole vocabulary); only an admitted piece is offered in a word.
+    pub(crate) fn new(
+        pieces: &[(String, f64, bool)],
+        unknown: u32,
+    ) -> Result<Self, UnigramRefusal> {
         if pieces.is_empty() {
             return Err(UnigramRefusal::Empty);
         }
@@ -70,15 +75,18 @@ impl Unigram {
         let mut ids = HashMap::with_capacity(pieces.len());
         let mut longest = 0;
         let mut lowest = f64::INFINITY;
-        for (id, (spelling, score)) in (0_u32..).zip(pieces) {
+        for (id, (spelling, score, admitted)) in (0_u32..).zip(pieces) {
             if !score.is_finite() {
                 return Err(UnigramRefusal::Score(id));
+            }
+            lowest = lowest.min(*score);
+            if !admitted {
+                continue;
             }
             if ids.insert(spelling.clone(), (id, *score)).is_some() {
                 return Err(UnigramRefusal::Duplicate(id));
             }
             longest = longest.max(spelling.len());
-            lowest = lowest.min(*score);
         }
         Ok(Self {
             ids,
@@ -170,10 +178,10 @@ impl Unigram {
 mod tests {
     use super::{Unigram, UnigramRefusal};
 
-    fn vocabulary(pieces: &[(&str, f64)]) -> Vec<(String, f64)> {
+    fn vocabulary(pieces: &[(&str, f64)]) -> Vec<(String, f64, bool)> {
         pieces
             .iter()
-            .map(|(text, score)| ((*text).to_owned(), *score))
+            .map(|(text, score)| ((*text).to_owned(), *score, true))
             .collect()
     }
 
@@ -234,6 +242,14 @@ mod polish_reranker {
         "/tests/fixtures/polish-reranker-pairs-v1.tsv"
     );
 
+    /// The file's pieces, every one offered: the reference texts hold no special spelling.
+    fn admitted(pieces: &[(String, f64)]) -> Vec<(String, f64, bool)> {
+        pieces
+            .iter()
+            .map(|(text, score)| (text.clone(), *score, true))
+            .collect()
+    }
+
     fn unescape(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         let mut chars = text.chars();
@@ -274,7 +290,7 @@ mod polish_reranker {
         assert_eq!(digest, TOKENIZER_SHA256, "the pinned tokenizer.json");
         let file =
             tenta_model_formats::read_hf_unigram_tokenizer(&bytes).expect("the Unigram tokenizer");
-        let unigram = Unigram::new(&file.pieces, file.unk_id).expect("the vocabulary");
+        let unigram = Unigram::new(&admitted(&file.pieces), file.unk_id).expect("the vocabulary");
         let (bos, eos) = (0_u32, 2_u32);
         let mut rows = 0;
         for line in std::fs::read_to_string(PAIRS).expect("the pairs").lines() {
@@ -296,6 +312,69 @@ mod polish_reranker {
             ids.extend([eos, eos]);
             unigram.encode(&unescape(document), &mut ids);
             ids.push(eos);
+            assert_eq!(ids, want, "{query} / {document}");
+            rows += 1;
+        }
+        assert_eq!(rows, 13);
+    }
+
+    /// The converted GGUF (`convert-safetensors --profile polish-reranker-roberta-v3`), its tokenizer read back
+    /// through the frozen contract, as serving admits it.
+    fn converted_tokenizer() -> Option<crate::Tokenizer> {
+        use crate::{
+            Tokenizer, TokenizerConstruction, TokenizerConstructionOutcome,
+            TokenizerConstructionPurpose, TokenizerOpenInput, VocabularyLimits,
+        };
+        let path = tenta_test_models::path("bench/polish-reranker-roberta-v3-f32.gguf");
+        if !std::path::Path::new(path).exists() {
+            eprintln!("skipped: the converted Polish reranker is not present at {path}");
+            return None;
+        }
+        let mut body = TokenizerConstruction::prepare(
+            TokenizerOpenInput::prepare(path.into(), tenta_model_formats::GgufLimits::default()),
+            tenta_model_formats::FrozenModelProfile::PolishRerankerRobertaV3F32,
+            TokenizerConstructionPurpose::Tokenizer {
+                vocabulary_limits: VocabularyLimits::default(),
+            },
+        );
+        assert!(
+            Tokenizer::open_frozen(&mut body),
+            "the converted tokenizer: {:?}",
+            body.refusal()
+        );
+        let TokenizerConstructionOutcome::TokenizerReady(ready) = body.into_ready() else {
+            panic!("the converted tokenizer did not become ready");
+        };
+        Some(ready.tokenizer().expect("the ready tokenizer").clone())
+    }
+
+    /// **The converted file's tokenizer frames a pair as the model's own does**: `query</s></s>document`, its two
+    /// markers parsed as markup, framed `<s> … </s>` by the file's own declarations, is the reference's ids for every
+    /// pair.
+    #[test]
+    fn the_converted_files_tokenizer_frames_the_reference_pairs() {
+        let Some(tokenizer) = converted_tokenizer() else {
+            return;
+        };
+        let mut rows = 0;
+        for line in std::fs::read_to_string(PAIRS).expect("the pairs").lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split('\t');
+            let (Some(query), Some(document), Some(want)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                panic!("a row of three fields: {line}");
+            };
+            let want: Vec<u32> = want
+                .split(',')
+                .map(|id| id.parse().expect("an id"))
+                .collect();
+            let text = format!("{}</s></s>{}", unescape(query), unescape(document));
+            let ids = tokenizer
+                .encode(text.as_bytes(), crate::EncodeOptions::as_model_declares())
+                .expect("the pair encodes");
             assert_eq!(ids, want, "{query} / {document}");
             rows += 1;
         }
@@ -326,7 +405,7 @@ mod polish_reranker {
                 *score = f64::from(*score as f32);
             }
         }
-        let unigram = Unigram::new(&file.pieces, file.unk_id).expect("the vocabulary");
+        let unigram = Unigram::new(&admitted(&file.pieces), file.unk_id).expect("the vocabulary");
         let mut misses = Vec::new();
         let mut rows = 0;
         for line in std::fs::read_to_string(CORPUS).expect("the corpus").lines() {

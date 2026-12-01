@@ -5305,6 +5305,8 @@ fn is_qwen(
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx5Bit
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx6Bit
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx8Bit => true,
+        // The post-norm encoder (kind 15) holds no prefix store, as the other encoders hold none.
+        tenta_serving::FrozenModelProfile::PolishRerankerRobertaV3F32 => true,
     })
 }
 
@@ -7958,6 +7960,7 @@ fn measurement_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel
         FrozenModelProfile::EmbeddingGemma2Mlx5Bit => "embeddinggemma-2-mlx-5bit",
         FrozenModelProfile::EmbeddingGemma2Mlx6Bit => "embeddinggemma-2-mlx-6bit",
         FrozenModelProfile::EmbeddingGemma2Mlx8Bit => "embeddinggemma-2-mlx-8bit",
+        FrozenModelProfile::PolishRerankerRobertaV3F32 => "polish-reranker-roberta-v3",
     };
     EnvironmentLabel::new(name).map_err(|error| {
         io::Error::other(format!("{name} is not a label a record can carry: {error}"))

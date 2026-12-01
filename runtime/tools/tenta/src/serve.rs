@@ -1600,6 +1600,10 @@ impl EncoderDeclaration {
                 hidden: model.declared_shape().map_err(refusal_as_io)?.hidden,
             }),
             Profile::NemotronRerank1bQ8 => Ok(Self::ScoreRow),
+            // the first position's classifier waits for ABI 68's encode output (ADR-0043 amendment of 2026-12-01)
+            Profile::PolishRerankerRobertaV3F32 => Err(io::Error::other(
+                "the Polish reranker's first-position classifier is not served yet",
+            )),
             Profile::EmbeddingGemma2Q8
             | Profile::EmbeddingGemma2UdQ4KXl
             | Profile::EmbeddingGemma2UdQ5KXl

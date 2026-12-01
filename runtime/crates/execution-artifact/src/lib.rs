@@ -1058,6 +1058,11 @@ pub enum ResidentProfileKind {
     /// place from its files; metadata version 8 carries the stream block. Kind 14 (13 is the
     /// transducer draft's), schedule class 5 and the `decode-routed-stream` binding schema.
     RoutedStream,
+    /// **A post-norm cross-encoder** (ADR-0043 amendment of 2026-12-01, TF-P02-104): RoBERTa's block, LayerNorm with
+    /// bias after each residual sum, biased products, a GELU feed-forward and learned absolute positions, every
+    /// tensor `F32` as released (the Polish reranker). Its answer is the first position's final hidden state; the
+    /// classifier stays on the host. Kind 15.
+    PostNormEncoder,
 }
 
 impl ResidentProfileKind {
@@ -1077,6 +1082,7 @@ impl ResidentProfileKind {
             Self::RoutedExperts => 11,
             Self::Qwen3Asr => 12,
             Self::RoutedStream => 14,
+            Self::PostNormEncoder => 15,
         }
     }
 
@@ -1096,6 +1102,7 @@ impl ResidentProfileKind {
             11 => Ok(Self::RoutedExperts),
             12 => Ok(Self::Qwen3Asr),
             14 => Ok(Self::RoutedStream),
+            15 => Ok(Self::PostNormEncoder),
             _ => Err(refusal("resident profile kind is unknown")),
         }
     }
@@ -1114,7 +1121,8 @@ impl ResidentProfileKind {
             | Self::QwenVisionTower
             | Self::RoutedExperts
             | Self::Qwen3Asr
-            | Self::RoutedStream => false,
+            | Self::RoutedStream
+            | Self::PostNormEncoder => false,
             Self::Qwen38Mixed | Self::Qwen36Nvfp4Mixed | Self::Qwen35Hybrid | Self::Qwen38Mxfp4 => {
                 true
             }
@@ -1134,6 +1142,7 @@ impl ResidentProfileKind {
                 | Self::PiperVits
                 | Self::QwenVisionTower
                 | Self::RoutedStream
+                | Self::PostNormEncoder
         )
     }
 
@@ -1149,7 +1158,9 @@ impl ResidentProfileKind {
             | Self::LlamaBidirectional
             | Self::Qwen35Hybrid
             | Self::GemmaEmbedding2
-            | Self::Qwen38Mxfp4 => 1,
+            | Self::Qwen38Mxfp4
+            // the text encoders' schedule: one bidirectional pass an input, answered by the encode word
+            | Self::PostNormEncoder => 1,
             // The encoder-decoder speech schedule (ADR-0060), which the vision tower shares
             // (ADR-0065 §1).
             Self::WhisperEncoderDecoder | Self::QwenVisionTower | Self::Qwen3Asr => 2,
@@ -1587,6 +1598,7 @@ fn profile_recipe(profile_kind: ResidentProfileKind) -> (u32, Vec<ResidentFormat
         ResidentProfileKind::RoutedExperts => (11, moe_format_recipes()),
         ResidentProfileKind::Qwen3Asr => (12, asr_format_recipes()),
         ResidentProfileKind::RoutedStream => (14, stream_format_recipes()),
+        ResidentProfileKind::PostNormEncoder => (15, post_norm_format_recipes()),
     }
 }
 
@@ -1934,6 +1946,12 @@ fn piper_format_recipes() -> Vec<ResidentFormatRecipe> {
         padding_byte: 0,
         group_shift: 0,
     }]
+}
+
+/// **The post-norm encoder's one row** (ADR-0043 amendment of 2026-12-01): an `F32` tensor kept row-major as the
+/// release stores it, one element a block.
+fn post_norm_format_recipes() -> Vec<ResidentFormatRecipe> {
+    piper_format_recipes()
 }
 
 /// **The vision tower's one row** (ADR-0016 amendment of 2026-11-01): a `BF16` matrix kept

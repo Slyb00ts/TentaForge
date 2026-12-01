@@ -135,6 +135,7 @@ pub mod convert;
 pub mod convert_asr;
 pub mod convert_flash_next;
 pub mod convert_hybrid;
+pub(crate) mod convert_post_norm;
 pub mod device_room;
 pub mod dflash;
 pub mod drain;

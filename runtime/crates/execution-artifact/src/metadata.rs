@@ -1115,6 +1115,7 @@ fn validate_shape(
         | ResidentProfileKind::QwenVisionTower
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
+        | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own shape rule"));
         }
@@ -1544,6 +1545,7 @@ fn expected_source(
             | ResidentProfileKind::QwenVisionTower
             | ResidentProfileKind::RoutedExperts
             | ResidentProfileKind::RoutedStream
+            | ResidentProfileKind::PostNormEncoder
             | ResidentProfileKind::Qwen3Asr => false,
         } {
         4
@@ -1657,6 +1659,7 @@ fn expected_source(
         | ResidentProfileKind::QwenVisionTower
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
+        | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own source rule"));
         }
@@ -2160,6 +2163,7 @@ fn expected_destination_encoding(
         | ResidentProfileKind::QwenVisionTower
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
+        | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Qwen3Asr => {
             Err(refusal("source encoding is invalid for the profile"))
         }
@@ -2266,6 +2270,7 @@ fn expected_layer_kind(profile: ResidentProfileKind, ordinal: u32) -> u32 {
         | ResidentProfileKind::QwenVisionTower
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
+        | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Qwen3Asr => u32::MAX,
     }
 }
@@ -2494,6 +2499,7 @@ fn validate_regions(
         | ResidentProfileKind::QwenVisionTower
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
+        | ResidentProfileKind::PostNormEncoder
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own region rule"));
         }
@@ -2917,6 +2923,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::QwenVisionTower
             | ResidentProfileKind::RoutedExperts
             | ResidentProfileKind::RoutedStream
+            | ResidentProfileKind::PostNormEncoder
             | ResidentProfileKind::Qwen3Asr,
             _,
         ) => (&[], &[]),
@@ -3662,6 +3669,9 @@ mod tests {
             }
             ResidentProfileKind::WhisperEncoderDecoder => {
                 panic!("Whisper has its own fixture (speech_tests)")
+            }
+            ResidentProfileKind::PostNormEncoder => {
+                panic!("the post-norm encoder has no resident layout yet")
             }
         };
         let converted = converted_qwen3.is_some();

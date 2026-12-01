@@ -1087,6 +1087,12 @@ pub const CATALOGUE: &[ModelEntry] = &[
         "nemotron",
         P::NemotronRerank1bQ8,
     ),
+    converted(
+        "polish-reranker-roberta-v3",
+        Rerank,
+        "polish-roberta",
+        P::PolishRerankerRobertaV3F32,
+    ),
     // speech to text: the GGML files of whisper.cpp
     ModelEntry {
         id: "whisper-tiny",

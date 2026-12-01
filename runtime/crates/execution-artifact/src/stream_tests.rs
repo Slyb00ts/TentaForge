@@ -387,7 +387,11 @@ fn the_routed_stream_profile_is_kind_fourteen_on_schedule_class_five() {
     );
     assert_eq!(ResidentProfileKind::from_code(14), Ok(kind));
     assert!(ResidentProfileKind::from_code(13).is_err());
-    assert!(ResidentProfileKind::from_code(15).is_err());
+    assert_eq!(
+        ResidentProfileKind::from_code(15),
+        Ok(ResidentProfileKind::PostNormEncoder)
+    );
+    assert!(ResidentProfileKind::from_code(16).is_err());
     for code in 0..13 {
         let other = ResidentProfileKind::from_code(code).expect("registered kind");
         assert_ne!(other.schedule_class(), STREAM_SCHEDULE_CLASS, "kind {code}");

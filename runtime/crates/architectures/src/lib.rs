@@ -695,8 +695,7 @@ const QWEN35_SMALL_HAS_NO_P01_CONTRACT: &str =
 /// The refusal of the P01 architecture contract for the dense `qwen3` encoder identities
 /// (TF-P02-079): the contract describes the two P01 generator families, and an encoder's typed
 /// contract is not written. Refused by name rather than read as either family.
-const QWEN3_ENCODER_HAS_NO_P01_CONTRACT: &str =
-    "the encoder identities (qwen3 and Llama bidirectional) have no P01 architecture contract";
+const QWEN3_ENCODER_HAS_NO_P01_CONTRACT: &str = "the encoder identities (qwen3, Llama bidirectional and RoBERTa) have no P01 architecture contract";
 
 /// The original `from_gguf` statement order, each lookup charged before it runs.
 fn read_architecture(
@@ -794,7 +793,8 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
         | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8 => {
+        | FrozenModelProfile::NemotronRerank1bQ8
+        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
             return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
         }
         FrozenModelProfile::Qwen35_08BQ4Km
@@ -851,7 +851,8 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
         | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8 => {
+        | FrozenModelProfile::NemotronRerank1bQ8
+        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
             return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
         }
         FrozenModelProfile::Qwen35_08BQ4Km
@@ -907,7 +908,8 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
         | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8 => {
+        | FrozenModelProfile::NemotronRerank1bQ8
+        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
             return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
         }
         FrozenModelProfile::Qwen35_08BQ4Km
@@ -952,7 +954,8 @@ fn read_architecture(
         | FrozenModelProfile::JinaRerankerV3MlxQ8
         | FrozenModelProfile::Qwen3Reranker4BQ8
         | FrozenModelProfile::NemotronEmbed1bQ8
-        | FrozenModelProfile::NemotronRerank1bQ8 => {
+        | FrozenModelProfile::NemotronRerank1bQ8
+        | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
             return Err(ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into());
         }
         FrozenModelProfile::Qwen35_08BQ4Km
@@ -1134,7 +1137,8 @@ fn read_architecture(
             | FrozenModelProfile::JinaRerankerV3MlxQ8
             | FrozenModelProfile::Qwen3Reranker4BQ8
             | FrozenModelProfile::NemotronEmbed1bQ8
-            | FrozenModelProfile::NemotronRerank1bQ8 => {
+            | FrozenModelProfile::NemotronRerank1bQ8
+            | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
                 return Err(
                     ArchitectureError::InvalidConfig(QWEN3_ENCODER_HAS_NO_P01_CONTRACT).into(),
                 );

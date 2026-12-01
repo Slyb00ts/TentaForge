@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "embeddinggemma-2-mlx-8bit" => FrozenModelProfile::EmbeddingGemma2Mlx8Bit,
         "qwen38-27b-mxfp4" => FrozenModelProfile::Qwen3827BMxfp4,
         "qwen38-27b-nvfp4" => FrozenModelProfile::Qwen3827BNvfp4,
+        "polish-reranker-roberta-v3" => FrozenModelProfile::PolishRerankerRobertaV3F32,
         other => return Err(format!("no converted profile is called `{other}`").into()),
     };
     let source = PathBuf::from(value(&arguments, "--source").ok_or("`--source` is required")?);

@@ -57,6 +57,11 @@ pub enum TokenizerKind {
 /// For this model alone the key may be absent; every other model must still declare it.
 pub(crate) const GEMMA4_MODEL: &str = "gemma4";
 
+/// The `tokenizer.ggml.model` and `tokenizer.ggml.pre` of a Unigram vocabulary behind NFKC and a
+/// `Metaspace` that prepends nothing (the Polish reranker's file, written by this project's converter).
+pub(crate) const UNIGRAM_MODEL: &str = "unigram";
+pub(crate) const UNIGRAM_PRE: &str = "nfkc-metaspace";
+
 /// Which tokenizer arrays and framing keys a frozen profile's file must declare.
 ///
 /// The profile chooses the rule; the file's own `tokenizer.ggml.model` and `tokenizer.ggml.pre`
@@ -64,7 +69,7 @@ pub(crate) const GEMMA4_MODEL: &str = "gemma4";
 /// fit the rule. [`Self::Gemma4`] is selected by the frozen EmbeddingGemma 2 identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContractRule {
-    /// Scores for every token, no merges, BOS and EOS framing declared (Bielik).
+    /// Scores for every token, no merges, BOS and EOS framing declared (Bielik; the Polish reranker's Unigram).
     ScoredPieces,
     /// Merges, no scores, framing optional (the byte-level Qwen and jina files).
     RankedByteLevel,
@@ -86,7 +91,9 @@ impl ContractRule {
             | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => Self::Gemma4,
-            FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => Self::ScoredPieces,
+            FrozenModelProfile::BielikQ4Km
+            | FrozenModelProfile::Bielik7BQ4Km
+            | FrozenModelProfile::PolishRerankerRobertaV3F32 => Self::ScoredPieces,
             FrozenModelProfile::Qwen36Nvfp4
             | FrozenModelProfile::Qwen3827BQ4Km
             | FrozenModelProfile::Qwen3827BStockQ4Km
@@ -572,7 +579,9 @@ mod tests {
             | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
                 return gemma4_metadata();
             }
-            FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
+            FrozenModelProfile::BielikQ4Km
+            | FrozenModelProfile::Bielik7BQ4Km
+            | FrozenModelProfile::PolishRerankerRobertaV3F32 => {
                 metadata.extend([
                     entry(
                         "tokenizer.ggml.scores",

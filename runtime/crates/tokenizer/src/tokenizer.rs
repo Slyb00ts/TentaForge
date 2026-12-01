@@ -14,7 +14,7 @@
 //! trained on, and that failure is silent.
 
 use crate::bpe;
-use crate::contract::{GEMMA4_MODEL, TokenizerContract, TokenizerKind};
+use crate::contract::{GEMMA4_MODEL, TokenizerContract, TokenizerKind, UNIGRAM_MODEL, UNIGRAM_PRE};
 use crate::decode::{
     DecodeOptions, DecodeStream, PieceRole, SpecialTokenRendering, token_bytes, token_piece,
     unescape_run,
@@ -23,6 +23,7 @@ use crate::error::TokenizerError;
 use crate::gemma4;
 use crate::source::{VocabularyLimits, read_vocabulary};
 use crate::spm;
+use crate::unigram::Unigram;
 use crate::vocabulary::Vocabulary;
 use tenta_model_formats::{FrozenModelProfile, GgufDocument, GgufLimits};
 
@@ -59,6 +60,10 @@ pub enum TokenizerAlgorithm {
     /// U+2581 with no prefix space, the whole text between two markers merged by rank, and a
     /// character no piece covers spelled by its `<0xNN>` byte tokens. See `gemma4.rs`.
     Gemma4,
+    /// `unigram` + `nfkc-metaspace` (the Polish reranker, `sdadas/polish-reranker-roberta-v3`; ADR-0043
+    /// amendment of 2026-12-01): NFKC, spaces written as U+2581 with no prefix, each word segmented by
+    /// the best sum of its pieces' scores. See `unigram.rs`.
+    Unigram,
 }
 
 impl TokenizerAlgorithm {
@@ -77,6 +82,7 @@ impl TokenizerAlgorithm {
             // for `gemma4` alone. A `gemma4` file that does declare one names something this crate
             // has not compared against the model's own tokenizer, and is refused below.
             (GEMMA4_MODEL, "") => Self::Gemma4,
+            (UNIGRAM_MODEL, UNIGRAM_PRE) => Self::Unigram,
             _ => {
                 return Err(Self::unsupported(contract, model_reply, pre_reply));
             }
@@ -94,6 +100,11 @@ impl TokenizerAlgorithm {
             Self::Llama3ByteLevel => ("gpt2/llama-bpe", TokenizerKind::BytePairEncoding, true),
             Self::Gpt2ByteLevel => ("gpt2/olmo", TokenizerKind::BytePairEncoding, true),
             Self::Gemma4 => ("gemma4", TokenizerKind::SentencePiece, true),
+            Self::Unigram => (
+                "unigram/nfkc-metaspace",
+                TokenizerKind::SentencePiece,
+                false,
+            ),
         };
         if contract.kind != expected || contract.merge_count.is_some() != merges {
             return Err(TokenizerError::AlgorithmDisagreesWithProfile {
@@ -132,6 +143,7 @@ impl TokenizerAlgorithm {
     const fn refused_decode(self) -> Option<&'static str> {
         match self {
             Self::Gemma4 => Some(GEMMA4_MODEL),
+            Self::Unigram => Some(UNIGRAM_MODEL),
             Self::LlamaSentencePiece
             | Self::QwenByteLevel
             | Self::Qwen2ByteLevel
@@ -149,7 +161,7 @@ impl TokenizerAlgorithm {
 
     const fn kind(self) -> TokenizerKind {
         match self {
-            Self::LlamaSentencePiece | Self::Gemma4 => TokenizerKind::SentencePiece,
+            Self::LlamaSentencePiece | Self::Gemma4 | Self::Unigram => TokenizerKind::SentencePiece,
             Self::QwenByteLevel
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
@@ -374,6 +386,8 @@ pub struct Tokenizer {
     add_bos: AddedTokenDeclaration,
     add_eos: AddedTokenDeclaration,
     add_space_prefix: bool,
+    /// The segmenter of a [`TokenizerAlgorithm::Unigram`] vocabulary, built once at admission.
+    unigram: Option<Unigram>,
 }
 
 mod source_seal {
@@ -811,7 +825,7 @@ impl Tokenizer {
                 // The model's own pipeline adds no prefix space (EmbeddingGemma 2's file says
                 // `false`, and its `tokenizer.json` has no prepend step). A file that asks for one
                 // asks for a pipeline nobody has compared this crate against.
-                TokenizerAlgorithm::Gemma4 => {
+                TokenizerAlgorithm::Gemma4 | TokenizerAlgorithm::Unigram => {
                     if raw.declared_add_space_prefix == Some(true) {
                         return Err(TokenizerAlgorithm::unsupported(
                             contract,
@@ -825,6 +839,12 @@ impl Tokenizer {
             if !Vocabulary::build(&mut original.vocabulary, contract) {
                 return Ok(());
             }
+            let unigram = match (algorithm, original.vocabulary.completed.as_ref()) {
+                (TokenizerAlgorithm::Unigram, Some(vocabulary)) => {
+                    Some(unigram_of(vocabulary, contract.special_tokens.unknown)?)
+                }
+                _ => None,
+            };
             let parts = (
                 original.contract.completed.take(),
                 original.vocabulary.completed.take(),
@@ -838,6 +858,7 @@ impl Tokenizer {
                         add_bos,
                         add_eos,
                         add_space_prefix,
+                        unigram,
                     })
                 }
                 (contract, vocabulary) => {
@@ -1067,6 +1088,27 @@ impl Tokenizer {
                     }
                 }
             }
+            TokenizerAlgorithm::Unigram => {
+                let unigram = self
+                    .unigram
+                    .as_ref()
+                    .ok_or(TokenizerError::MalformedSource(
+                        "the Unigram segmenter is absent",
+                    ))?;
+                for fragment in fragments {
+                    match fragment {
+                        Fragment::Marker(token) => output.push(token),
+                        Fragment::Text { start, length } => {
+                            let piece = std::str::from_utf8(&text[start..start + length]).map_err(
+                                |error| TokenizerError::InvalidUtf8 {
+                                    offset: start + error.valid_up_to(),
+                                },
+                            )?;
+                            unigram.encode(piece, &mut output);
+                        }
+                    }
+                }
+            }
             TokenizerAlgorithm::Gemma4 => {
                 for fragment in fragments {
                     match fragment {
@@ -1289,6 +1331,31 @@ pub mod test_support {
             }
         }
     }
+}
+
+/// The Unigram segmenter of an admitted vocabulary: every normal piece at its score, the unknown id
+/// as the file declares it. A control, unknown, unused or user-defined entry is no piece of a word: a
+/// user-defined piece is split out of the text before the segmenter, and a control spelling in a
+/// client's text is text (ADR-0051), never the marker.
+fn unigram_of(vocabulary: &Vocabulary, declared: Option<u32>) -> Result<Unigram, TokenizerError> {
+    // the declared id, and it must be the vocabulary's unknown entry
+    let unknown = declared
+        .filter(|&token| matches!(vocabulary.kind(token), Ok(crate::TokenKind::Unknown)))
+        .ok_or(TokenizerError::MissingKey(
+            "tokenizer.ggml.unknown_token_id",
+        ))?;
+    let mut pieces = Vec::with_capacity(vocabulary.token_count() as usize);
+    for token in 0..vocabulary.token_count() {
+        let spelling = std::str::from_utf8(vocabulary.token_spelling(token)?)
+            .map_err(|_| TokenizerError::MalformedSource("a Unigram piece is not UTF-8"))?;
+        let score = vocabulary
+            .score(token)
+            .ok_or(TokenizerError::InvalidCardinality("scores"))?;
+        let admitted = matches!(vocabulary.kind(token)?, crate::TokenKind::Normal);
+        pieces.push((spelling.to_owned(), f64::from(score), admitted));
+    }
+    Unigram::new(&pieces, unknown)
+        .map_err(|_| TokenizerError::MalformedSource("the Unigram vocabulary is refused"))
 }
 
 #[cfg(test)]

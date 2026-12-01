@@ -106,6 +106,9 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     // OLMoE-1B-7B (ADR-0066): admitted by exact identity, tokenizer and version pins; its resident
     // profile is routed-experts (kind 11), loaded only where the backend declares that engine.
     FrozenModelProfile::Olmoe1b7bQ4Km,
+    // The Polish reranker converted with its weights as released (ADR-0043 amendment of 2026-12-01): admitted by
+    // identity and tokenizer; its resident layout is kind 15's, which no backend loads yet.
+    FrozenModelProfile::PolishRerankerRobertaV3F32,
 ];
 
 /// The first original admission phase that refused; it carries no financial authority.
@@ -1197,6 +1200,8 @@ pub const fn resident_profile_kind(profile: FrozenModelProfile) -> ResidentProfi
         // snapshot are `moe_artifact`'s, and whether a backend may load it is the host's
         // per-backend decision (`moe_artifact::routed_admission`, ADR-0066 amendment Q3).
         FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
+        // The Polish reranker's post-norm block (ADR-0043 amendment of 2026-12-01): kind 15.
+        FrozenModelProfile::PolishRerankerRobertaV3F32 => ResidentProfileKind::PostNormEncoder,
     }
 }
 
@@ -1777,6 +1782,7 @@ const fn profile_code(profile: FrozenModelProfile) -> u8 {
         FrozenModelProfile::Qwen3827BStockQ4Km => 30,
         FrozenModelProfile::Olmoe1b7bQ4Km => 31,
         FrozenModelProfile::Qwen3827BNvfp4 => 32,
+        FrozenModelProfile::PolishRerankerRobertaV3F32 => 33,
     }
 }
 
