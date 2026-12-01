@@ -849,6 +849,7 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
             "yunet-v1",
             "scrfd-v1",
             "hsemotion-v1",
+            "movenet-v1",
         ],
     ),
     (
@@ -915,8 +916,8 @@ fn admitted_width(
 /// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
 /// per request, and since 2026-12-01 the pose and face graphs, 13 to 15 % less a request with eight
 /// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
-/// a request on the three YOLO graphs and nothing or a loss on the others, whose dispatches are the
-/// card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
+/// a request on the three YOLO graphs, and since 2026-12-01 on MoveNet's cut, 16 to 19 % less a request with eight and 32
+/// clients, and nothing or a loss on the others, whose dispatches are the card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
 /// the seats side by side in one command buffer, on its five detectors of one frame size, and since 2026-12-01 on
 /// HSEmotion, 35 to 44 % less a request with eight and 32 clients and nothing to one). The CPU
 /// backend runs a call's requests one after another, so seats beyond one buy nothing there and are
@@ -971,7 +972,13 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
     (
         AMD_REALIZATION_ID,
         4,
-        &["yolox-v1", "yolo-pose-v1", "yolo-face-v1", "hsemotion-v1"],
+        &[
+            "yolox-v1",
+            "yolo-pose-v1",
+            "yolo-face-v1",
+            "hsemotion-v1",
+            "movenet-v1",
+        ],
     ),
     (
         APPLE_GPU_REALIZATION_ID,
@@ -3267,7 +3274,13 @@ mod tests {
         );
         assert_eq!(
             wide(amd),
-            ["yolox-v1", "yolo-face-v1", "yolo-pose-v1", "hsemotion-v1"]
+            [
+                "yolox-v1",
+                "yolo-face-v1",
+                "yolo-pose-v1",
+                "hsemotion-v1",
+                "movenet-v1"
+            ]
         );
         let apple = super::APPLE_GPU_REALIZATION_ID;
         assert_eq!(
@@ -3745,6 +3758,8 @@ mod tests {
                 "hsemotion-v1"
             ]
         );
+        // AMD's row: every detector it measured, MoveNet's cut file included (its served cells, 2026-12-01)
+        assert!(by_bytes(super::AMD_REALIZATION_ID).contains(&"movenet-v1"));
         assert_eq!(by_bytes("cpu"), [""; 0]);
         for (backend, names) in super::BYTE_INPUT_DETECTORS {
             assert!(

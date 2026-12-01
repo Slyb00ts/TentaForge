@@ -60,7 +60,7 @@ impl FileExt for std::fs::File {
 
 use tenta_tensor_processors::{
     Detection, DetectionPayload, Geometry, HSEMOTION, IMAGE_LIMITS, ImageHeader, ImageInput,
-    PPOCR_DET, Profile, REC_CANVAS, REC_HEIGHT, SCRFD, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
+    MOVENET, PPOCR_DET, Profile, REC_CANVAS, REC_HEIGHT, SCRFD, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
     crop_quad, ctc::recognition_width_on, decode_rgb, recognition_input,
 };
 
@@ -84,6 +84,7 @@ fn profile_named(name: &str) -> Option<&'static Profile> {
         "hsemotion" => &HSEMOTION,
         "yolo-pose" => &YOLO_POSE,
         "ppocr-det" => &PPOCR_DET,
+        "movenet" => &MOVENET,
         _ => return None,
     })
 }
