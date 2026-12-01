@@ -1,0 +1,342 @@
+// =============================================================================
+// File: pointwise_rows.rs
+// Description: Times the pointwise (1x1) Conv kernels (`conv_pointwise_f32`, `conv_pointwise_narrow_f32`, `conv_pointwise_half_f32`) on the
+//              shapes of one Supertonic-3 request (the vector estimator's five steps at the 96 bucket, two images a step; the vocoder; the
+//              text encoder) and of four vision graphs at one and four images, alone on the card, and prints each shape's times, the kernel
+//              the plugin's rule names, and each set's sum under the rule, under the fastest kernel of every shape and under one kernel for
+//              every shape. Diagnostic: one launch at a time, no graph, no tail; a kernel's time is the median of five alternated rounds of 100
+//              launches.
+// Example: cargo run --release -p tenta-backend-nvidia --example pointwise_rows
+// =============================================================================
+
+/// `(set, launches in one request, images, channels, filters, pixels of an image)`: one Supertonic-3 request at the 96 bucket, five flow steps
+/// (the vector estimator's two images a step, the vocoder, the text encoder), and the pointwise Convs of four vision graphs at their served
+/// sizes, one image and four images a launch (the four seats' call).
+#[cfg(any(target_os = "linux", windows))]
+const SHAPES: [(&str, u32, u64, u64, u64, u64); 193] = [
+    ("pose-1", 1, 1, 16, 1, 33600),
+    ("pose-1", 1, 1, 32, 32, 25600),
+    ("pose-1", 1, 1, 48, 32, 25600),
+    ("pose-1", 1, 1, 51, 51, 400),
+    ("pose-1", 1, 1, 51, 51, 1600),
+    ("pose-1", 1, 1, 51, 51, 6400),
+    ("pose-1", 1, 1, 64, 1, 400),
+    ("pose-1", 1, 1, 64, 1, 1600),
+    ("pose-1", 1, 1, 64, 1, 6400),
+    ("pose-1", 1, 1, 64, 64, 400),
+    ("pose-1", 1, 1, 64, 64, 1600),
+    ("pose-1", 2, 1, 64, 64, 6400),
+    ("pose-1", 1, 1, 96, 64, 6400),
+    ("pose-1", 1, 1, 128, 64, 6400),
+    ("pose-1", 1, 1, 128, 128, 1600),
+    ("pose-1", 1, 1, 192, 64, 6400),
+    ("pose-1", 3, 1, 192, 128, 1600),
+    ("pose-1", 1, 1, 256, 128, 400),
+    ("pose-1", 1, 1, 256, 128, 1600),
+    ("pose-1", 1, 1, 256, 256, 400),
+    ("pose-1", 1, 1, 384, 128, 1600),
+    ("pose-1", 3, 1, 384, 256, 400),
+    ("pose-1", 1, 1, 512, 256, 400),
+    ("pose-4", 1, 4, 16, 1, 33600),
+    ("pose-4", 1, 4, 32, 32, 25600),
+    ("pose-4", 1, 4, 48, 32, 25600),
+    ("pose-4", 1, 4, 51, 51, 400),
+    ("pose-4", 1, 4, 51, 51, 1600),
+    ("pose-4", 1, 4, 51, 51, 6400),
+    ("pose-4", 1, 4, 64, 1, 400),
+    ("pose-4", 1, 4, 64, 1, 1600),
+    ("pose-4", 1, 4, 64, 1, 6400),
+    ("pose-4", 1, 4, 64, 64, 400),
+    ("pose-4", 1, 4, 64, 64, 1600),
+    ("pose-4", 2, 4, 64, 64, 6400),
+    ("pose-4", 1, 4, 96, 64, 6400),
+    ("pose-4", 1, 4, 128, 64, 6400),
+    ("pose-4", 1, 4, 128, 128, 1600),
+    ("pose-4", 1, 4, 192, 64, 6400),
+    ("pose-4", 3, 4, 192, 128, 1600),
+    ("pose-4", 1, 4, 256, 128, 400),
+    ("pose-4", 1, 4, 256, 128, 1600),
+    ("pose-4", 1, 4, 256, 256, 400),
+    ("pose-4", 1, 4, 384, 128, 1600),
+    ("pose-4", 3, 4, 384, 256, 400),
+    ("pose-4", 1, 4, 512, 256, 400),
+    ("yoloface-1", 1, 1, 16, 1, 33600),
+    ("yoloface-1", 1, 1, 32, 32, 25600),
+    ("yoloface-1", 1, 1, 48, 64, 25600),
+    ("yoloface-1", 1, 1, 64, 1, 400),
+    ("yoloface-1", 1, 1, 64, 1, 1600),
+    ("yoloface-1", 1, 1, 64, 1, 6400),
+    ("yoloface-1", 2, 1, 64, 32, 1600),
+    ("yoloface-1", 2, 1, 64, 64, 400),
+    ("yoloface-1", 3, 1, 64, 64, 1600),
+    ("yoloface-1", 4, 1, 64, 64, 6400),
+    ("yoloface-1", 1, 1, 96, 64, 6400),
+    ("yoloface-1", 1, 1, 96, 128, 6400),
+    ("yoloface-1", 4, 1, 128, 64, 400),
+    ("yoloface-1", 1, 1, 128, 64, 1600),
+    ("yoloface-1", 3, 1, 128, 128, 400),
+    ("yoloface-1", 1, 1, 128, 128, 1600),
+    ("yoloface-1", 2, 1, 128, 256, 400),
+    ("yoloface-1", 4, 1, 192, 128, 1600),
+    ("yoloface-1", 1, 1, 256, 64, 400),
+    ("yoloface-1", 1, 1, 256, 64, 6400),
+    ("yoloface-1", 2, 1, 256, 128, 400),
+    ("yoloface-1", 3, 1, 256, 256, 400),
+    ("yoloface-1", 1, 1, 384, 128, 1600),
+    ("yoloface-1", 3, 1, 384, 256, 400),
+    ("yoloface-1", 1, 1, 512, 256, 400),
+    ("yoloface-4", 1, 4, 16, 1, 33600),
+    ("yoloface-4", 1, 4, 32, 32, 25600),
+    ("yoloface-4", 1, 4, 48, 64, 25600),
+    ("yoloface-4", 1, 4, 64, 1, 400),
+    ("yoloface-4", 1, 4, 64, 1, 1600),
+    ("yoloface-4", 1, 4, 64, 1, 6400),
+    ("yoloface-4", 2, 4, 64, 32, 1600),
+    ("yoloface-4", 2, 4, 64, 64, 400),
+    ("yoloface-4", 3, 4, 64, 64, 1600),
+    ("yoloface-4", 4, 4, 64, 64, 6400),
+    ("yoloface-4", 1, 4, 96, 64, 6400),
+    ("yoloface-4", 1, 4, 96, 128, 6400),
+    ("yoloface-4", 4, 4, 128, 64, 400),
+    ("yoloface-4", 1, 4, 128, 64, 1600),
+    ("yoloface-4", 3, 4, 128, 128, 400),
+    ("yoloface-4", 1, 4, 128, 128, 1600),
+    ("yoloface-4", 2, 4, 128, 256, 400),
+    ("yoloface-4", 4, 4, 192, 128, 1600),
+    ("yoloface-4", 1, 4, 256, 64, 400),
+    ("yoloface-4", 1, 4, 256, 64, 6400),
+    ("yoloface-4", 2, 4, 256, 128, 400),
+    ("yoloface-4", 3, 4, 256, 256, 400),
+    ("yoloface-4", 1, 4, 384, 128, 1600),
+    ("yoloface-4", 3, 4, 384, 256, 400),
+    ("yoloface-4", 1, 4, 512, 256, 400),
+    ("yolox-1", 1, 1, 24, 24, 10816),
+    ("yolox-1", 2, 1, 48, 24, 10816),
+    ("yolox-1", 4, 1, 48, 48, 2704),
+    ("yolox-1", 1, 1, 48, 48, 10816),
+    ("yolox-1", 1, 1, 96, 1, 169),
+    ("yolox-1", 1, 1, 96, 1, 676),
+    ("yolox-1", 1, 1, 96, 1, 2704),
+    ("yolox-1", 1, 1, 96, 4, 169),
+    ("yolox-1", 1, 1, 96, 4, 676),
+    ("yolox-1", 1, 1, 96, 4, 2704),
+    ("yolox-1", 2, 1, 96, 48, 2704),
+    ("yolox-1", 1, 1, 96, 80, 169),
+    ("yolox-1", 1, 1, 96, 80, 676),
+    ("yolox-1", 1, 1, 96, 80, 2704),
+    ("yolox-1", 5, 1, 96, 96, 676),
+    ("yolox-1", 3, 1, 96, 96, 2704),
+    ("yolox-1", 2, 1, 192, 48, 2704),
+    ("yolox-1", 6, 1, 192, 96, 676),
+    ("yolox-1", 2, 1, 192, 192, 169),
+    ("yolox-1", 3, 1, 192, 192, 676),
+    ("yolox-1", 1, 1, 384, 96, 169),
+    ("yolox-1", 2, 1, 384, 96, 676),
+    ("yolox-1", 6, 1, 384, 192, 169),
+    ("yolox-1", 2, 1, 384, 384, 169),
+    ("yolox-1", 1, 1, 768, 384, 169),
+    ("yolox-4", 1, 4, 24, 24, 10816),
+    ("yolox-4", 2, 4, 48, 24, 10816),
+    ("yolox-4", 4, 4, 48, 48, 2704),
+    ("yolox-4", 1, 4, 48, 48, 10816),
+    ("yolox-4", 1, 4, 96, 1, 169),
+    ("yolox-4", 1, 4, 96, 1, 676),
+    ("yolox-4", 1, 4, 96, 1, 2704),
+    ("yolox-4", 1, 4, 96, 4, 169),
+    ("yolox-4", 1, 4, 96, 4, 676),
+    ("yolox-4", 1, 4, 96, 4, 2704),
+    ("yolox-4", 2, 4, 96, 48, 2704),
+    ("yolox-4", 1, 4, 96, 80, 169),
+    ("yolox-4", 1, 4, 96, 80, 676),
+    ("yolox-4", 1, 4, 96, 80, 2704),
+    ("yolox-4", 5, 4, 96, 96, 676),
+    ("yolox-4", 3, 4, 96, 96, 2704),
+    ("yolox-4", 2, 4, 192, 48, 2704),
+    ("yolox-4", 6, 4, 192, 96, 676),
+    ("yolox-4", 2, 4, 192, 192, 169),
+    ("yolox-4", 3, 4, 192, 192, 676),
+    ("yolox-4", 1, 4, 384, 96, 169),
+    ("yolox-4", 2, 4, 384, 96, 676),
+    ("yolox-4", 6, 4, 384, 192, 169),
+    ("yolox-4", 2, 4, 384, 384, 169),
+    ("yolox-4", 1, 4, 768, 384, 169),
+    ("ppocr-1", 1, 1, 12, 96, 25600),
+    ("ppocr-1", 1, 1, 16, 32, 102400),
+    ("ppocr-1", 1, 1, 18, 96, 6400),
+    ("ppocr-1", 1, 1, 32, 48, 25600),
+    ("ppocr-1", 1, 1, 42, 96, 1600),
+    ("ppocr-1", 1, 1, 48, 12, 25600),
+    ("ppocr-1", 1, 1, 48, 48, 25600),
+    ("ppocr-1", 1, 1, 48, 96, 6400),
+    ("ppocr-1", 1, 1, 96, 18, 6400),
+    ("ppocr-1", 1, 1, 96, 96, 6400),
+    ("ppocr-1", 1, 1, 96, 192, 1600),
+    ("ppocr-1", 1, 1, 192, 42, 1600),
+    ("ppocr-1", 4, 1, 192, 192, 1600),
+    ("ppocr-1", 1, 1, 192, 384, 400),
+    ("ppocr-1", 1, 1, 360, 96, 400),
+    ("ppocr-1", 1, 1, 384, 360, 400),
+    ("ppocr-1", 3, 1, 384, 384, 400),
+    ("ppocr-4", 1, 4, 12, 96, 25600),
+    ("ppocr-4", 1, 4, 16, 32, 102400),
+    ("ppocr-4", 1, 4, 18, 96, 6400),
+    ("ppocr-4", 1, 4, 32, 48, 25600),
+    ("ppocr-4", 1, 4, 42, 96, 1600),
+    ("ppocr-4", 1, 4, 48, 12, 25600),
+    ("ppocr-4", 1, 4, 48, 48, 25600),
+    ("ppocr-4", 1, 4, 48, 96, 6400),
+    ("ppocr-4", 1, 4, 96, 18, 6400),
+    ("ppocr-4", 1, 4, 96, 96, 6400),
+    ("ppocr-4", 1, 4, 96, 192, 1600),
+    ("ppocr-4", 1, 4, 192, 42, 1600),
+    ("ppocr-4", 4, 4, 192, 192, 1600),
+    ("ppocr-4", 1, 4, 192, 384, 400),
+    ("ppocr-4", 1, 4, 360, 96, 400),
+    ("ppocr-4", 1, 4, 384, 360, 400),
+    ("ppocr-4", 3, 4, 384, 384, 400),
+    ("supertonic-pair", 70, 4, 512, 2048, 96),
+    ("supertonic-pair", 70, 4, 2048, 512, 96),
+    ("supertonic-pair", 5, 4, 144, 512, 96),
+    ("supertonic-pair", 5, 4, 512, 144, 96),
+    ("supertonic", 140, 2, 512, 2048, 96),
+    ("supertonic", 140, 2, 2048, 512, 96),
+    ("supertonic", 5, 2, 144, 512, 96),
+    ("supertonic", 5, 2, 512, 144, 96),
+    ("supertonic", 10, 1, 512, 2048, 96),
+    ("supertonic", 11, 1, 2048, 512, 96),
+    ("supertonic", 12, 1, 256, 256, 90),
+    ("supertonic", 10, 1, 256, 1024, 90),
+    ("supertonic", 10, 1, 1024, 256, 90),
+];
+
+#[cfg(any(target_os = "linux", windows))]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use tenta_backend_nvidia::driver::{Arg, Driver};
+    use tenta_backend_nvidia::emitter::kernels::graph_program::{
+        GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_pointwise_half_f32, conv_pointwise_narrow_f32,
+        pointwise_half_block, pointwise_half_threads, pointwise_narrow_threads,
+        pointwise_small_shape, pointwise_threads, pointwise_wide_long_sum,
+    };
+    use tenta_backend_nvidia::kernel::Target;
+
+    let card = Driver::load()?.open(0)?;
+    let target = Target::of_capability(card.info().compute_capability)
+        .ok_or("a card of a profile the backend has no kernels for")?;
+    let sms = u64::from(card.info().multiprocessors.max(1));
+    let kernels = [
+        ("wide", conv_pointwise_f32(target, None)),
+        ("narrow", conv_pointwise_narrow_f32(target, None)),
+        ("half", conv_pointwise_half_f32(target, None)),
+    ];
+    let mut keep = Vec::new();
+    let mut functions = Vec::new();
+    for (label, kernel) in kernels {
+        let kernel = kernel.map_err(|e| format!("{e:?}"))?;
+        let module = card.load_ptx(kernel.image.text())?;
+        functions.push((label.to_owned(), module.function(&kernel.descriptor.name)?));
+        keep.push(module);
+    }
+    // operands of ones: the time of a launch does not depend on its values
+    // the buffers hold the largest input, weights and output of any shape
+    let xs = SHAPES.iter().map(|s| s.2 * s.3 * s.5).max().unwrap_or(1) as usize;
+    let ws = SHAPES.iter().map(|s| s.3 * s.4).max().unwrap_or(1) as usize;
+    let outs = SHAPES.iter().map(|s| s.2 * s.4 * s.5).max().unwrap_or(1) as usize;
+    let x = card.alloc(xs * 4)?;
+    x.write(&1.0_f32.to_le_bytes().repeat(xs))?;
+    let w = card.alloc(ws * 4)?;
+    w.write(&1.0_f32.to_le_bytes().repeat(ws))?;
+    let out = card.alloc(outs * 4)?;
+    let (start, stop) = (card.create_event()?, card.create_event()?);
+    let (mut rule_sum, mut best_sum) = (0.0_f64, 0.0_f64);
+    let mut each = [0.0_f64; 3];
+    println!("target {target:?}, {sms} multiprocessors; median us of one launch by kernel");
+    for (set, count, images, c, m, plane) in SHAPES {
+        let total = images * m * plane;
+        // the plugin's rule (`plugin::graph`, a pointwise Conv): the half block on a target whose row takes it always (but a long sum over
+        // waves of wide blocks, the wide tile); elsewhere the narrow tile
+        // under half a wave of wide blocks, or under a wave and a quarter with a sum of at most 512 channels, the half block under a wave
+        let wide_blocks = pointwise_threads(total, m) / 256;
+        let long_sum = pointwise_wide_long_sum(target)
+            .is_some_and(|(channels, waves)| c >= channels && wide_blocks >= waves * sms);
+        let rule = if pointwise_small_shape(target).1 {
+            if long_sum { 0 } else { 2 }
+        } else if wide_blocks < sms / 2
+            || (wide_blocks < sms * 5 / 4 && c <= 512/* the plugin's POINTWISE_NARROW_MAX_CHANNELS */)
+        {
+            1
+        } else if wide_blocks < sms {
+            2
+        } else {
+            0
+        };
+        let words: Vec<u32> = [
+            c, 1, plane, m, c, m, 1, 1, 1, plane, 0, 0, 1, 1, 1, total, 1, 1,
+        ]
+        .iter()
+        .map(|v| *v as u32)
+        .collect();
+        let mut args = vec![Arg::Ptr(&x), Arg::Ptr(&w), Arg::Ptr(&w), Arg::Ptr(&out)];
+        args.extend(words.iter().map(|v| Arg::U32(*v)));
+        let launch = |slot: usize| -> (u32, u32) {
+            match slot {
+                0 => (
+                    (pointwise_threads(total, m) / u64::from(GRAPH_KERNEL_BLOCK)) as u32,
+                    GRAPH_KERNEL_BLOCK,
+                ),
+                1 => (
+                    (pointwise_narrow_threads(total, m) / u64::from(GRAPH_KERNEL_BLOCK)) as u32,
+                    GRAPH_KERNEL_BLOCK,
+                ),
+                _ => (
+                    (pointwise_half_threads(target, total, m)
+                        / u64::from(pointwise_half_block(target))) as u32,
+                    pointwise_half_block(target),
+                ),
+            }
+        };
+        let mut samples = vec![Vec::new(); functions.len()];
+        for _ in 0..5 {
+            for (slot, (_, function)) in functions.iter().enumerate() {
+                let (blocks, block) = launch(slot);
+                for _ in 0..10 {
+                    function.launch([blocks, 1, 1], [block, 1, 1], 0, &args, None)?;
+                }
+                start.record(None)?;
+                for _ in 0..100 {
+                    function.launch([blocks, 1, 1], [block, 1, 1], 0, &args, None)?;
+                }
+                stop.record(None)?;
+                stop.synchronize()?;
+                samples[slot].push(f64::from(stop.elapsed_ms_since(&start)?) * 10.0);
+            }
+        }
+        let mut line = format!("{set} {count:3} x {images} x {c:4} -> {m:4} at {plane:6}:");
+        let mut best = f64::MAX;
+        for (slot, (label, _)) in functions.iter().enumerate() {
+            samples[slot].sort_by(f64::total_cmp);
+            let us = samples[slot][2];
+            line += &format!(" {label} {us:7.1} ({} blocks)", launch(slot).0);
+            best = best.min(us);
+            each[slot] += us * f64::from(count);
+            if slot == rule {
+                rule_sum += us * f64::from(count);
+            }
+        }
+        best_sum += best * f64::from(count);
+        println!("{line}  rule {}", functions[rule].0);
+    }
+    let each: Vec<String> = functions
+        .iter()
+        .zip(&each)
+        .map(|((label, _), sum)| format!("{label} {sum:.0}"))
+        .collect();
+    println!(
+        "every set's launches together: the rule {rule_sum:.0} us, the fastest kernel of every shape {best_sum:.0} us; one kernel for every shape: {}",
+        each.join(", ")
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn main() {}

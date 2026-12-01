@@ -849,6 +849,15 @@ fn the_dense_tail_answers_the_conv_then_the_chain() {
 #[test]
 #[ignore = "opens card 0"]
 fn the_pointwise_tails_answer_the_conv_then_the_chain() {
+    // the half tile's block is a row of the card's target
+    let target = target_of(
+        Driver::load()
+            .unwrap()
+            .open(0)
+            .unwrap()
+            .info()
+            .compute_capability,
+    );
     let shapes = [
         (1, 96, 26, 26, 96, 1, 1, 1, 0),
         (2, 37, 13, 7, 70, 1, 1, 1, 0),
@@ -875,7 +884,123 @@ fn the_pointwise_tails_answer_the_conv_then_the_chain() {
     check_f32_conv(
         "pointwise half",
         &|target, tail| conv_pointwise_half_f32(target, tail).unwrap(),
-        &|outputs, m| (pointwise_half_threads(outputs, m), pointwise_half_block()),
+        &|outputs, m| {
+            (
+                pointwise_half_threads(target, outputs, m),
+                pointwise_half_block(target),
+            )
+        },
         &shapes,
     );
+}
+
+/// **Every pointwise tile answers the general Conv's bits**: the wide, the narrow and the half tile (its block the card's target's row) against
+/// `graph_conv_f32` over shapes that leave partial tiles and chunks, a batch of images, Supertonic-3's long sums (2048 channels) and its wide
+/// filter counts, with a bias and without one. Every tile sums the channels of an output in order from `+0.0` and adds the bias last, so the
+/// tile a launch takes moves no bit.
+///
+/// **Mutation.** Start a tile's sum from a staged chunk other than the first, add the bias before the channels, or skip the last partial chunk:
+/// a comparison fails.
+#[test]
+#[ignore = "opens card 0"]
+#[allow(clippy::cast_possible_truncation)]
+fn the_pointwise_tiles_answer_the_general_conv() {
+    let card = Driver::load().unwrap().open(0).unwrap();
+    let target = target_of(card.info().compute_capability);
+    let mut keep = Vec::new();
+    let general = load(&card, conv_f32(target, None).unwrap(), &mut keep).unwrap();
+    let tiles = [
+        (
+            "wide",
+            load(&card, conv_pointwise_f32(target, None).unwrap(), &mut keep).unwrap(),
+        ),
+        (
+            "narrow",
+            load(
+                &card,
+                conv_pointwise_narrow_f32(target, None).unwrap(),
+                &mut keep,
+            )
+            .unwrap(),
+        ),
+        (
+            "half",
+            load(
+                &card,
+                conv_pointwise_half_f32(target, None).unwrap(),
+                &mut keep,
+            )
+            .unwrap(),
+        ),
+    ];
+    // (images, channels, height, width, filters)
+    let shapes = [
+        (2_u64, 2048_u64, 1_u64, 96_u64, 512_u64),
+        (2, 512, 1, 96, 2048),
+        (1, 1024, 1, 90, 256),
+        (2, 144, 1, 96, 512),
+        (3, 37, 13, 7, 70),
+        (1, 130, 9, 11, 33),
+        (4, 64, 20, 20, 64),
+    ];
+    for ((n, c, h, w, m), has_bias) in shapes.iter().flat_map(|s| [(*s, 1_u64), (*s, 0)]) {
+        let mut rng = Rng(0x51ed_270b_a5c3_9e11 ^ (c * 131 + w * 7 + m));
+        let x: Vec<f32> = (0..n * c * h * w).map(|_| rng.unit() * 3.0).collect();
+        let wt: Vec<f32> = (0..m * c).map(|_| rng.unit() * 0.2).collect();
+        let bias: Vec<f32> = (0..m).map(|_| rng.unit()).collect();
+        let (xb, wb, bb) = (
+            upload(&card, &x).unwrap(),
+            upload(&card, &wt).unwrap(),
+            upload(&card, &bias).unwrap(),
+        );
+        let outputs = n * m * h * w;
+        let words: Vec<u32> = [
+            c, h, w, m, c, m, 1, 1, h, w, 0, 0, 1, 1, has_bias, outputs, 1, 1,
+        ]
+        .iter()
+        .map(|v| *v as u32)
+        .collect();
+        let run = |function: &Function, (threads, block): (u64, u32)| -> Vec<u32> {
+            let out = card.alloc(outputs as usize * 4).unwrap();
+            let mut args = vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
+            args.extend(words.iter().map(|v| Arg::U32(*v)));
+            function
+                .launch(
+                    [threads.div_ceil(u64::from(block)) as u32, 1, 1],
+                    [block, 1, 1],
+                    0,
+                    &args,
+                    None,
+                )
+                .unwrap();
+            card.synchronize().unwrap();
+            download(&out, outputs as usize).unwrap()
+        };
+        let want = run(
+            &general,
+            (
+                conv_threads(ConvVariant::General, outputs, m),
+                GRAPH_KERNEL_BLOCK,
+            ),
+        );
+        for (label, function) in &tiles {
+            let launch = match *label {
+                "wide" => (
+                    conv_threads(ConvVariant::Pointwise, outputs, m),
+                    GRAPH_KERNEL_BLOCK,
+                ),
+                "narrow" => (pointwise_narrow_threads(outputs, m), GRAPH_KERNEL_BLOCK),
+                _ => (
+                    pointwise_half_threads(target, outputs, m),
+                    pointwise_half_block(target),
+                ),
+            };
+            let got = run(function, launch);
+            let first = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert!(
+                first.is_none(),
+                "{label} {n}x{c}x{h}x{w} -> {m} bias {has_bias}: output {first:?} differs from the general Conv"
+            );
+        }
+    }
 }

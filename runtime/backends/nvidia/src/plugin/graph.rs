@@ -3335,20 +3335,30 @@ fn prepare(
                             launch.kernel = Which::ConvRow;
                             launch.total = kernels::pointwise_threads(total, m);
                         }
-                        // a wide tile count that leaves multiprocessors idle gets the narrow tile
+                        // a wide tile count that leaves multiprocessors idle gets the narrow tile; a target whose row says so runs the small
+                        // block for every pointwise Conv but a long sum over waves of wide blocks (every tile answers the same bits)
                         if variant == kernels::ConvVariant::Pointwise {
                             let wide_blocks = launch.total / 256;
-                            let narrow = wide_blocks < sms / 2
-                                || (wide_blocks < sms * 5 / 4
-                                    && c <= POINTWISE_NARROW_MAX_CHANNELS);
-                            let half = !narrow && wide_blocks < sms;
+                            let long_sum = kernels::pointwise_wide_long_sum(target).is_some_and(
+                                |(channels, waves)| c >= channels && wide_blocks >= waves * sms,
+                            );
+                            let always = kernels::pointwise_small_shape(target).1;
+                            let narrow = !always
+                                && (wide_blocks < sms / 2
+                                    || (wide_blocks < sms * 5 / 4
+                                        && c <= POINTWISE_NARROW_MAX_CHANNELS));
+                            let half = if always {
+                                !long_sum
+                            } else {
+                                !narrow && wide_blocks < sms
+                            };
                             if narrow {
                                 launch.kernel = Which::ConvPointwiseNarrow;
                                 launch.total = kernels::pointwise_narrow_threads(total, m);
                             } else if half {
                                 launch.kernel = Which::ConvPointwiseHalf;
-                                launch.total = kernels::pointwise_half_threads(total, m);
-                                launch.block = kernels::pointwise_half_block();
+                                launch.total = kernels::pointwise_half_threads(target, total, m);
+                                launch.block = kernels::pointwise_half_block(target);
                             }
                         }
                         // a one-group Conv with a sum long enough to fill a 16-step runs on the matrix unit when the plan asks for operand
@@ -3776,7 +3786,7 @@ fn prepare(
                         {
                             let batches = total / (m * n).max(1);
                             launch.kernel = Which::MatMulTiled;
-                            launch.block = kernels::pointwise_half_block();
+                            launch.block = kernels::matmul_tiled_block();
                             launch.total = kernels::matmul_tiled_blocks(m, n, batches)
                                 * u64::from(launch.block);
                         }

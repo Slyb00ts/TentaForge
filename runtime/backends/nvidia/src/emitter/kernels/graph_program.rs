@@ -1354,31 +1354,67 @@ pub fn conv_pointwise_narrow_f32(
     )
 }
 
-/// The shape `(groups of four filters, groups of two pixels)` of a small-block pointwise tile: 8 x 16 is 128 threads over 32 filters by 32 pixels, 8 x 8 is 64 threads
-/// over 32 filters by 16 pixels.
-const POINTWISE_SMALL_SHAPE: (u32, u32) = (8, 8);
+/// The shape `(groups of four filters, groups of two pixels)` of [`matmul_tiled_f32`]'s block: 8 x 8 is 64 threads over 32 rows by 16 columns.
+const MATMUL_TILED_SHAPE: (u32, u32) = (8, 8);
 
-/// Threads of one block of [`conv_pointwise_half_f32`].
+/// Threads of one block of [`matmul_tiled_f32`].
 #[must_use]
-pub fn pointwise_half_block() -> u32 {
-    let (groups, pairs) = POINTWISE_SMALL_SHAPE;
+pub fn matmul_tiled_block() -> u32 {
+    let (groups, pairs) = MATMUL_TILED_SHAPE;
     groups * pairs
 }
 
-/// The threads a launch of [`conv_pointwise_half_f32`] needs (see [`pointwise_threads`]): a block of [`pointwise_half_block`] threads for each tile of
-/// 32 filters by the shape's pixels.
+/// **The shape `(groups of four filters, groups of two pixels)` of [`conv_pointwise_half_f32`]'s block on `target`**, and whether every
+/// pointwise Conv of that target takes it: a row a target. Every shape computes the same ordered sums, so the row moves only the time.
+/// Measured by `--example pointwise_rows` (the launches of one Supertonic-3 request and of four vision graphs' pointwise Convs at one and four
+/// images, the median of five alternated rounds):
+///
+/// | Target | Shape | Always | Why |
+/// |---|---|---|---|
+/// | `Sm121a` | 8 x 16: 128 threads over 32 filters by 32 pixels | yes, but a long sum (see [`pointwise_wide_long_sum`]) | the GB10, 2026-12-01: against the rule of the three tiles, 5.5 to 29.6 % less time a set (Supertonic 9.0 %, YOLOv8n-pose 29.3 % at one image and 14.6 % at four) |
+/// | `Sm86`, `Sm89` | 8 x 8: 64 threads over 32 filters by 16 pixels | no | the 3090's rule of the three tiles: the narrow tile under half a wave of wide blocks (or a wave and a quarter over a short sum), this one under a wave, the wide one past it |
 #[must_use]
-pub fn pointwise_half_threads(total: u64, filters: u64) -> u64 {
-    let (groups, pairs) = POINTWISE_SMALL_SHAPE;
+pub const fn pointwise_small_shape(target: Target) -> ((u32, u32), bool) {
+    match target {
+        Target::Sm121a => ((8, 16), true),
+        Target::Sm86 | Target::Sm89 => ((8, 8), false),
+    }
+}
+
+/// **Where a target whose [`pointwise_small_shape`] row takes the small block always gives the wide tile back**: `(channels, waves)`, a sum of
+/// at least that many channels whose wide tile fills at least that many waves of the card. The GB10, 2026-12-01: Supertonic-3's paired flow
+/// step (four images, 2048 channels to 512 filters, two waves of wide blocks) runs 102.8 us on the wide tile against 106.5 on the small block;
+/// no vision graph's pointwise Conv sums 1,024 channels. `None` on a target whose rule already chooses the tile by waves.
+#[must_use]
+pub const fn pointwise_wide_long_sum(target: Target) -> Option<(u64, u64)> {
+    match target {
+        Target::Sm121a => Some((1024, 2)),
+        Target::Sm86 | Target::Sm89 => None,
+    }
+}
+
+/// Threads of one block of [`conv_pointwise_half_f32`] on `target`.
+#[must_use]
+pub const fn pointwise_half_block(target: Target) -> u32 {
+    let ((groups, pairs), _) = pointwise_small_shape(target);
+    groups * pairs
+}
+
+/// The threads a launch of [`conv_pointwise_half_f32`] needs on `target` (see [`pointwise_threads`]): a block of [`pointwise_half_block`] threads
+/// for each tile of the shape's filters by its pixels.
+#[must_use]
+pub fn pointwise_half_threads(target: Target, total: u64, filters: u64) -> u64 {
+    let ((groups, pairs), _) = pointwise_small_shape(target);
     let pixels = total / filters.max(1);
     pixels.div_ceil(u64::from(2 * pairs))
         * filters.div_ceil(u64::from(4 * groups))
         * u64::from(groups * pairs)
 }
 
-/// Builds `graph_conv_pointwise_half_f32`: [`conv_pointwise_f32`] with a **smaller block** (see [`pointwise_small_shape`]: a thread still four filters by two pixels),
-/// for a Conv whose wide grid fills under a wave of the card, so the work spreads over more multiprocessors. The same ordered sums, so the same bits. Launch
-/// [`pointwise_half_threads`] threads in blocks of [`pointwise_half_block`].
+/// Builds `graph_conv_pointwise_half_f32`: [`conv_pointwise_f32`] with a **smaller block**, the target's row of [`pointwise_small_shape`] (a thread still
+/// four filters by two pixels): for a Conv whose wide grid fills under a wave of the card, so the work spreads over more multiprocessors, and on a target
+/// whose row says so for every pointwise Conv. The same ordered sums, so the same bits. Launch [`pointwise_half_threads`] threads in blocks of
+/// [`pointwise_half_block`].
 ///
 /// # Errors
 /// Only a builder error.
@@ -1392,14 +1428,14 @@ pub fn conv_pointwise_half_f32(
         2,
         false,
         false,
-        POINTWISE_SMALL_SHAPE,
+        pointwise_small_shape(target).0,
         tail,
     )
 }
 
 /// Builds `graph_matmul_tiled_f32`: the arguments of `graph_matmul_f32` (pointers here `x` the right operand, `w` the left, `out`; the same words), the sum
 /// tiled as the pointwise Conv is: the left operand is the weight tile and the right the input tile, a block 32 rows by 16 columns of one batch, each output the
-/// ordered `acc + f32(a * b)` over `k` from `+0.0`. Launch blocks of [`pointwise_half_block`] threads, one a tile ([`matmul_tiled_blocks`]).
+/// ordered `acc + f32(a * b)` over `k` from `+0.0`. Launch blocks of [`matmul_tiled_block`] threads, one a tile ([`matmul_tiled_blocks`]).
 ///
 /// # Errors
 /// Only a builder error.
@@ -1410,7 +1446,7 @@ pub fn matmul_tiled_f32(target: Target) -> Result<PtxKernel, EmitError> {
         2,
         false,
         true,
-        POINTWISE_SMALL_SHAPE,
+        MATMUL_TILED_SHAPE,
         None,
     )
 }
@@ -1418,7 +1454,7 @@ pub fn matmul_tiled_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// The blocks (tiles over all batches) of [`matmul_tiled_f32`] for a matmul of `m` rows, `n` columns and `batches` batches.
 #[must_use]
 pub fn matmul_tiled_blocks(m: u64, n: u64, batches: u64) -> u64 {
-    let (groups, pairs) = POINTWISE_SMALL_SHAPE;
+    let (groups, pairs) = MATMUL_TILED_SHAPE;
     batches * m.div_ceil(u64::from(4 * groups)) * n.div_ceil(u64::from(2 * pairs))
 }
 
@@ -6078,6 +6114,44 @@ pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The pointwise Conv's small block is a row of its target**: 8 x 16 (128 threads, 32 filters by 32 pixels) for every pointwise Conv on the
+    /// GB10 but a sum of 1,024 channels over two waves of wide blocks, 8 x 8 (64 threads, 32 filters by 16 pixels) under the rule of the three
+    /// tiles on the 3090 and the 4090; the launch covers every
+    /// filter and pixel; the tiled matmul keeps its own 8 x 8 block on every target.
+    ///
+    /// **Mutation caught.** A row moved for any target, the launch counted by another target's shape, or the matmul's block taken from the
+    /// Conv's row.
+    #[test]
+    fn the_pointwise_small_block_follows_the_targets_row() {
+        assert_eq!(pointwise_small_shape(Target::Sm121a), ((8, 16), true));
+        assert_eq!(pointwise_small_shape(Target::Sm86), ((8, 8), false));
+        assert_eq!(pointwise_small_shape(Target::Sm89), ((8, 8), false));
+        assert_eq!(pointwise_wide_long_sum(Target::Sm121a), Some((1024, 2)));
+        assert_eq!(pointwise_wide_long_sum(Target::Sm86), None);
+        assert_eq!(pointwise_wide_long_sum(Target::Sm89), None);
+        assert_eq!(pointwise_half_block(Target::Sm121a), 128);
+        assert_eq!(pointwise_half_block(Target::Sm86), 64);
+        // 512 filters of 192 pixels: 16 x 6 tiles of 32 by 32 on the GB10, 16 x 12 of 32 by 16 elsewhere
+        assert_eq!(
+            pointwise_half_threads(Target::Sm121a, 512 * 192, 512),
+            16 * 6 * 128
+        );
+        assert_eq!(
+            pointwise_half_threads(Target::Sm86, 512 * 192, 512),
+            16 * 12 * 64
+        );
+        // a partial tile of filters and of pixels still has its block
+        assert_eq!(
+            pointwise_half_threads(Target::Sm121a, 33 * 33, 33),
+            2 * 2 * 128
+        );
+        assert_eq!(matmul_tiled_block(), 64);
+        assert_eq!(matmul_tiled_blocks(32, 16, 1), 1);
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            assert!(conv_pointwise_half_f32(target, None).is_ok(), "{target:?}");
+        }
+    }
 
     /// **The longest softmax row a thread runs is its target's row**: 32 on the 3090, 16 on the GB10 and the 4090, and every row inside the
     /// block-a-row kernel's reach, so a length past a target's row still has a kernel that holds its row in shared memory.

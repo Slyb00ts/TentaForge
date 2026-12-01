@@ -2064,7 +2064,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut failures,
         );
         // the tiled kernel (the right operand first), a block a tile of one batch
-        let block = g::pointwise_half_block();
+        let block = g::matmul_tiled_block();
         let blocks = g::matmul_tiled_blocks(m, n, no / (m * n));
         matmul_tiled.launch(
             [blocks as u32, 1, 1],
