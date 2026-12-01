@@ -1378,9 +1378,9 @@ enum HeadWord {
     CollectShort(u64),
 }
 
-/// **Two graph calls in flight answer what each answers alone** (ABI 67, group 47; check 58's script on the `onnx-graph`
-/// conformance head, since the suite's own check loads the `fixture-graph` profile this plugin does not implement, and
-/// check 27 on the same head): one-request calls on seats 0 and 1 and two-request calls on seats 0 to 1 and 2 to 3, each
+/// **Two graph calls in flight answer what each answers alone** (ABI 67, group 47): checks 27 and 58 on the `onnx-graph`
+/// conformance head (`onnx_graph_check`, `onnx_graph_async_check`), then check 58's script again with what it does not
+/// reach (the calls held on the device, calls of two requests, four distinct inputs, a short collect): one-request calls on seats 0 and 1 and two-request calls on seats 0 to 1 and 2 to 3, each
 /// pair with different inputs and collected in the other order, answer the bytes of the requests run alone; while two are
 /// in flight a third call, a run and a release of the load are `BUSY` with no effect; a poll answers; a collected ticket
 /// is `INVALID`; a collect into a short destination is `INVALID` and leaves its ticket live. The first call of each pair is
@@ -1397,7 +1397,7 @@ fn two_graph_calls_in_flight_answer_the_runs_alone() {
     use tenta_device::plugin::conformance::{
         CheckOutcome, onnx_conformance_chunk_hash, onnx_conformance_head,
         onnx_conformance_head_hash, onnx_conformance_load, onnx_conformance_ports,
-        onnx_conformance_weight, onnx_graph_check,
+        onnx_conformance_weight, onnx_graph_async_check, onnx_graph_check,
     };
     use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
     use tenta_device::plugin::repr::{
@@ -1446,6 +1446,11 @@ fn two_graph_calls_in_flight_answer_the_runs_alone() {
         onnx_graph_check(&mut adapter, device, &context),
         CheckOutcome::Held,
         "check 27 on the onnx-graph conformance head"
+    );
+    assert_eq!(
+        onnx_graph_async_check(&mut adapter, device, &context),
+        CheckOutcome::Held,
+        "check 58 on the onnx-graph conformance head"
     );
     let (inputs, outputs) = onnx_conformance_ports();
     let load = onnx_conformance_load(&inputs, &outputs, 4, 4);
