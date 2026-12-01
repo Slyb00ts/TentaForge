@@ -810,8 +810,10 @@ pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, b
 /// **The detectors a backend is served with a byte input**, by the backend's own measurement through the production path:
 /// `(realization, profile names)` (ADR-0045 amendment of 2026-11-30, decision 8). The backend's admission table takes a port of
 /// bytes ([`tenta_schedule::graph::backend_realizations`]) and its kernel reads the planner's table; a backend that is not here,
-/// and a detector its row does not name, are fed the normalised tensor as before.
-const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 2] = [
+/// and a detector its row does not name, are fed the normalised tensor as before. The Apple GPU's row is the graphs whose
+/// median request of three alternated rounds was shorter at one, eight and 32 clients (1 to 10 %); YOLOX-tiny and
+/// yolov8n-pose were not and keep the tensor (`evidence/TF-P02-104/apple-graphs-against-coreml-20261130.md`, step 18).
+const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
     (
         NVIDIA_REALIZATION_ID,
         &[
@@ -830,6 +832,16 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 2] = [
             "yolo-pose-v1",
             "yolo-face-v1",
             "yolox-v1",
+            "yunet-v1",
+            "scrfd-v1",
+            "hsemotion-v1",
+        ],
+    ),
+    (
+        APPLE_GPU_REALIZATION_ID,
+        &[
+            "ppocr-det-v1",
+            "yolo-face-v1",
             "yunet-v1",
             "scrfd-v1",
             "hsemotion-v1",
@@ -890,7 +902,8 @@ fn admitted_width(
 /// per request; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
 /// a request on the three YOLO graphs and nothing or a loss on the others, whose dispatches are the
 /// card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
-/// the seats side by side in one command buffer, on its five detectors of one frame size). The CPU
+/// the seats side by side in one command buffer, on its five detectors of one frame size, and since 2026-12-01 on
+/// HSEmotion, 35 to 44 % less a request with eight and 32 clients and nothing to one). The CPU
 /// backend runs a call's requests one after another, so seats beyond one buy nothing there and are
 /// not taken; the PP-OCR detector keeps one seat on the Apple GPU, where four of its seats do not fit
 /// the graph account beside the other models. The recognition
@@ -948,6 +961,7 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
             "yolox-v1",
             "yolo-pose-v1",
             "yolo-face-v1",
+            "hsemotion-v1",
         ],
     ),
 ];
@@ -3233,7 +3247,8 @@ mod tests {
                 "yolox-v1",
                 "scrfd-v1",
                 "yolo-face-v1",
-                "yolo-pose-v1"
+                "yolo-pose-v1",
+                "hsemotion-v1"
             ]
         );
         assert_eq!(
@@ -3639,7 +3654,12 @@ mod tests {
             "a second backend's row writes the same file"
         );
         assert_eq!(
-            super::graph_file(yunet.clone(), apple).expect("as it was read"),
+            super::graph_file(yunet.clone(), apple).expect("edited"),
+            (edited.clone(), false),
+            "a third backend's row writes the same file"
+        );
+        assert_eq!(
+            super::graph_file(yunet.clone(), "cpu").expect("as it was read"),
             (yunet.clone(), false),
             "a backend with no row"
         );
@@ -3675,6 +3695,27 @@ mod tests {
             ],
             "the detectors measured on sm_86, and no other"
         );
+        // the Apple GPU's row: the graphs it measured faster, and the two it did not keep the tensor
+        let by_bytes = |realization: &str| -> Vec<&str> {
+            super::DETECTION_PROFILES
+                .iter()
+                .filter(|profile| {
+                    super::byte_input_profile(&profile.fingerprints[0], realization).is_some()
+                })
+                .map(|profile| profile.name)
+                .collect()
+        };
+        assert_eq!(
+            by_bytes(super::APPLE_GPU_REALIZATION_ID),
+            [
+                "yunet-v1",
+                "scrfd-v1",
+                "ppocr-det-v1",
+                "yolo-face-v1",
+                "hsemotion-v1"
+            ]
+        );
+        assert_eq!(by_bytes("cpu"), [""; 0]);
         for (backend, names) in super::BYTE_INPUT_DETECTORS {
             assert!(
                 tenta_schedule::graph::backend_realizations(backend)
@@ -3694,7 +3735,7 @@ mod tests {
     }
 
     /// **A classifier is a detection profile with its own rows** (ADR-0045 amendment of 2026-11-30, a classifier's answer): HSEmotion's file and
-    /// that file with the byte input are both `hsemotion-v1`; a load of either binds the free batch symbol to 1, one image a run; AMD loads it
+    /// that file with the byte input are both `hsemotion-v1`; a load of either binds the free batch symbol to 1, one image a run; AMD and the Apple GPU load it
     /// with four seats and a call as wide, a backend with no row with one; and every name a row of the three tables lists is a listed profile.
     ///
     /// **Mutations.** Take `hsemotion-v1` out of `DETECTION_PROFILES`, out of `PROFILE_SYMBOLS`, or out of AMD's row of
