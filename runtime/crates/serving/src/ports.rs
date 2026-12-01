@@ -1130,6 +1130,28 @@ impl GraphSeats {
         *seat = true;
         Some(GraphSeatLease {
             slot: u32::try_from(slot).ok()?,
+            span: 1,
+            seats: Arc::clone(self),
+        })
+    }
+
+    /// **A free set of `width` seats for a call in flight** (ABI 67): the lowest set `k * width .. (k + 1) * width` none
+    /// of whose seats is leased, or `None`. Request `i` of the call runs in seat `k * width + i`.
+    #[must_use]
+    pub fn lease_set(self: &Arc<Self>, width: u32) -> Option<GraphSeatLease> {
+        let width = width.max(1) as usize;
+        let mut busy = self.busy.lock().ok()?;
+        let sets = busy.len() / width;
+        let set = (0..sets).find(|set| {
+            busy.get(set * width..(set + 1) * width)
+                .is_some_and(|seats| seats.iter().all(|busy| !*busy))
+        })?;
+        for seat in busy.get_mut(set * width..(set + 1) * width)? {
+            *seat = true;
+        }
+        Some(GraphSeatLease {
+            slot: u32::try_from(set * width).ok()?,
+            span: u32::try_from(width).ok()?,
             seats: Arc::clone(self),
         })
     }
@@ -1147,6 +1169,8 @@ impl GraphSeats {
 #[derive(Debug)]
 pub struct GraphSeatLease {
     slot: u32,
+    /// The seats from `slot` it holds: one, or a call's set in flight ([`GraphSeats::lease_set`]).
+    span: u32,
     seats: Arc<GraphSeats>,
 }
 
@@ -1166,10 +1190,14 @@ impl GraphSeatLease {
 
 impl Drop for GraphSeatLease {
     fn drop(&mut self) {
+        let start = self.slot as usize;
+        let end = start.saturating_add(self.span as usize);
         if let Ok(mut busy) = self.seats.busy.lock()
-            && let Some(seat) = busy.get_mut(self.slot as usize)
+            && let Some(seats) = busy.get_mut(start..end)
         {
-            *seat = false;
+            for seat in seats {
+                *seat = false;
+            }
         }
     }
 }
@@ -1268,6 +1296,76 @@ pub trait GraphModel {
             .zip(bodies)
             .map(|(frame, body)| self.run(seat, frame, *body))
             .collect()
+    }
+
+    /// **Whether this graph keeps a call in flight** (ABI 67, group 47): its device declares the group and it holds two
+    /// sets of seats, so [`Self::submit_many`] answers before the device has finished. A graph that does not runs every
+    /// call to its end there.
+    fn keeps_calls_in_flight(&self) -> bool {
+        false
+    }
+
+    /// **Leases the seats of one call of `width` requests**: a set of `width` where calls are kept in flight
+    /// ([`GraphSeats::lease_set`]), else one seat as [`Self::lease_seat`].
+    fn lease_call(&mut self, width: usize) -> ServingResult<GraphSeatLease> {
+        let _ = width;
+        self.lease_seat()
+    }
+
+    /// **Puts one call of several requests on its way** on the seats `seat` leases: a graph that keeps calls in flight
+    /// answers before the device has finished, any other runs the call ([`Self::run_many`]). Its answers are
+    /// [`Self::settle`]'s, which the caller owes it before any other word of this graph.
+    fn submit_many(
+        &mut self,
+        seat: GraphSeatLease,
+        frames: &[crate::tensor_frame::TensorFrame<'_>],
+        bodies: &[Option<&crate::graph_charges::TransientCharge>],
+    ) -> PendingGraphRun {
+        let answered = self.run_many(&seat, frames, bodies);
+        PendingGraphRun::answered(answered)
+    }
+
+    /// **The answers of a submitted call**, in its requests' order; the seats it held are given back.
+    fn settle(&mut self, pending: PendingGraphRun) -> ServingResult<Vec<GraphRun>> {
+        match pending.state {
+            PendingState::Answered(answered) => answered,
+            PendingState::InFlight(_) => Err(ServingRefusal::GraphRunFault {
+                subject: "a call in flight on a graph that keeps none",
+            }),
+        }
+    }
+}
+
+/// **A submitted graph call** ([`GraphModel::submit_many`]): its answers already, or a call in flight on the seats it holds,
+/// owed its [`GraphModel::settle`] on the graph that submitted it.
+#[derive(Debug)]
+pub struct PendingGraphRun {
+    pub(crate) state: PendingState,
+    /// The seats the call holds until it is settled (none for a call answered at its submit).
+    pub(crate) seat: Option<GraphSeatLease>,
+}
+
+/// Where a submitted call stands.
+#[derive(Debug)]
+pub(crate) enum PendingState {
+    Answered(ServingResult<Vec<GraphRun>>),
+    InFlight(crate::graph::GraphCallInFlight),
+}
+
+impl PendingGraphRun {
+    /// A call answered at its submit.
+    #[must_use]
+    pub fn answered(answered: ServingResult<Vec<GraphRun>>) -> Self {
+        Self {
+            state: PendingState::Answered(answered),
+            seat: None,
+        }
+    }
+
+    /// Whether the call is still in flight on the device.
+    #[must_use]
+    pub const fn in_flight(&self) -> bool {
+        matches!(self.state, PendingState::InFlight(_))
     }
 }
 

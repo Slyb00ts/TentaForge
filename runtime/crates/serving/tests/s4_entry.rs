@@ -649,6 +649,111 @@ fn a_graph_run_is_funded_before_it_allocates_in_both_modes() {
     });
 }
 
+/// **Two graph calls in flight answer what each request answers alone** (ABI 67, group 47), in both hosting modes:
+/// YuNet loaded with four seats and calls of two keeps calls in flight in process, where the CPU declares the group, and
+/// not through a worker, whose bridge declares it absent. In process two calls are put on their way on the seat sets
+/// [0, 2) and [2, 4) and are both in flight, all four seats leased and a third call refused for its seats; collected in
+/// the other order, every request answers its golden; the seats and every byte of funding come back. Through a worker the
+/// same submits answer at once with the same goldens.
+///
+/// **Mutation.** Collect a ticket into the other call's storage, or run request `i` of a set on its first seat: a digest
+/// differs. Return a set's seats at the submit: the third call is leased.
+#[test]
+fn two_graph_calls_in_flight_answer_their_goldens_in_both_modes() {
+    // the two golden seeds, the second set in the other order: a call collected into the other's storage answers the
+    // other's digests
+    let golden = yunet_seeds();
+    assert!(golden.len() >= 2, "two golden seeds");
+    let seeds: Vec<(u64, String)> = [0, 1, 1, 0].iter().map(|i| golden[*i].clone()).collect();
+    let bytes = yunet();
+    both_modes(|hosted, mode| {
+        let in_process =
+            hosted.execution.hosting() == tenta_device::plugin::hosting::HostingMode::InProcess;
+        let loan = hosted.source();
+        let charges = Arc::new(GraphCharges::new(AMPLE));
+        let mut session = hosted.session(Arc::clone(&charges));
+        assert_eq!(session.declares_calls_in_flight(), in_process, "{mode}");
+        assert_eq!(
+            session.seats_for_calls(1, 2),
+            if in_process { 4 } else { 1 },
+            "{mode}"
+        );
+        let graph = {
+            let source = loan.current().expect("the original operation");
+            session
+                .load_onnx(&source, &bytes, Vec::new(), 4, 2)
+                .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause))
+        };
+        let mut served = ServedGraph::new(
+            session,
+            graph,
+            &loan,
+            "yunet",
+            tenant(),
+            processors(),
+            deployment(),
+        );
+        assert_eq!(served.keeps_calls_in_flight(), in_process, "{mode}");
+        let pixels: Vec<Vec<u8>> = seeds
+            .iter()
+            .map(|(seed, _)| pixels(*seed, 3 * 640 * 640))
+            .collect();
+        let bodies: Vec<Vec<u8>> = pixels
+            .iter()
+            .map(|data| frame_body("yunet", &[tensor(0, F32, &[1, 3, 640, 640], data)]))
+            .collect();
+        let frames: Vec<TensorFrame<'_>> = bodies
+            .iter()
+            .map(|body| TensorFrame::decode(body).expect("a canonical frame"))
+            .collect();
+        let held = charges.charged();
+        let first = served.lease_call(2).expect("the first set");
+        let first = served.submit_many(first, &frames[..2], &[None, None]);
+        let second = served.lease_call(2).expect("the second set");
+        let second = served.submit_many(second, &frames[2..], &[None, None]);
+        assert_eq!(first.in_flight(), in_process, "{mode}");
+        assert_eq!(second.in_flight(), in_process, "{mode}");
+        if in_process {
+            assert_eq!(served.seats().leased(), 4, "{mode}: both sets are held");
+            assert!(
+                matches!(
+                    served.lease_call(2),
+                    Err(ServingRefusal::GraphSeatsBusy { .. })
+                ),
+                "{mode}: a third call finds no set"
+            );
+        }
+        let late = served
+            .settle(second)
+            .unwrap_or_else(|r| panic!("{mode}: {r:?}"));
+        let early = served
+            .settle(first)
+            .unwrap_or_else(|r| panic!("{mode}: {r:?}"));
+        assert_eq!(served.seats().leased(), 0, "{mode}: every seat came back");
+        let answered: Vec<String> = early
+            .iter()
+            .chain(&late)
+            .map(|run| digest(&run.outputs))
+            .collect();
+        let expected: Vec<String> = seeds.iter().map(|(_, digest)| digest.clone()).collect();
+        assert_eq!(
+            answered, expected,
+            "{mode}: every request answers its golden"
+        );
+        drop((early, late));
+        assert_eq!(charges.transient(), 0, "{mode}: every byte given back");
+        assert_eq!(charges.charged(), held, "{mode}");
+        let (mut session, graph) = served.into_parts();
+        let source = loan.current().expect("the original operation");
+        session
+            .release(&source, graph)
+            .map_err(|(_, r)| r)
+            .expect("released");
+        assert_eq!((charges.charged(), charges.transient()), (0, 0), "{mode}");
+        assert!(loan.settle().is_ok(), "the original loan settles");
+    });
+}
+
 /// **A load's transients are reserved once, for the whole load** (S4-4 revision 4; S4d review
 /// findings 1, 2 and 6; E2), in both hosting modes: the construction before B1–B3, the transport
 /// staging (through a worker, the bridge's own figure for the load's larger frame; nothing in

@@ -312,6 +312,121 @@ impl HostTensor {
     }
 }
 
+/// **A graph call in flight** (ABI 67, group 47), or a run's answer before it is cut: the call's seats, its ticket while it
+/// is in flight, each request's written outputs once answered, the outputs' storage, and each request's funding, given back
+/// when this is dropped. Owed its collect ([`GraphSession::collect_many_on`]) before any other word of its load.
+pub struct GraphCallInFlight {
+    slot: u32,
+    ticket: Option<u64>,
+    rows: Vec<Vec<WrittenOutput>>,
+    output_storage: Vec<Vec<Aligned>>,
+    alignment_copies: Vec<usize>,
+    fundings: Vec<TransientCharge>,
+    started: std::time::Instant,
+}
+
+impl std::fmt::Debug for GraphCallInFlight {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GraphCallInFlight")
+            .field("slot", &self.slot)
+            .field("ticket", &self.ticket)
+            .field("requests", &self.output_storage.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GraphCallInFlight {
+    /// How many requests the call carries.
+    #[must_use]
+    pub fn requests(&self) -> usize {
+        self.output_storage.len()
+    }
+}
+
+/// What an `OK` answer wrote of one output: its type, its extents and its byte count.
+type WrittenOutput = (u32, Vec<u64>, usize);
+
+/// **A collect's refusal** ([`GraphSession::collect_many_on`]): the cause, and the call itself where the refusal came
+/// before the plugin's collect, so its ticket is still in flight and is owed a collect again.
+#[derive(Debug)]
+pub struct CollectRefusal {
+    /// Why the collect did not answer.
+    pub refusal: GraphSessionRefusal,
+    /// The call, still in flight on the device, or `None` once the plugin's collect retired its ticket.
+    pub in_flight: Option<Box<GraphCallInFlight>>,
+}
+
+impl CollectRefusal {
+    fn collected(refusal: GraphSessionRefusal) -> Self {
+        Self {
+            refusal,
+            in_flight: None,
+        }
+    }
+
+    fn in_flight(refusal: GraphSessionRefusal, call: GraphCallInFlight) -> Self {
+        Self {
+            refusal,
+            in_flight: Some(Box::new(call)),
+        }
+    }
+}
+
+/// The outputs a call lends its plugin: one per port of each request, over the request's own storage.
+fn graph_outputs<'s>(
+    graph: &LoadedGraph,
+    storage: &'s mut [Vec<Aligned>],
+) -> Vec<Vec<GraphOutput<'s>>> {
+    storage
+        .iter_mut()
+        .map(|storage| {
+            graph
+                .outputs
+                .iter()
+                .zip(storage.iter_mut())
+                .enumerate()
+                .map(|(port, (row, storage))| GraphOutput {
+                    port: port as u32,
+                    dtype: row.dtype,
+                    bytes: storage.bytes_mut(),
+                    rank: 0,
+                    shape: [0; 8],
+                    written: 0,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// What an `OK` answer wrote of each output: its type, its extents and its bytes, held to the output's storage.
+fn written_rows(
+    outputs: &[Vec<GraphOutput<'_>>],
+) -> Result<Vec<Vec<WrittenOutput>>, GraphSessionRefusal> {
+    outputs
+        .iter()
+        .map(|outputs| {
+            outputs
+                .iter()
+                .map(|output| {
+                    let written = usize::try_from(output.written)
+                        .map_err(|_| GraphSessionRefusal::Request("written"))?;
+                    if written > output.bytes.len() {
+                        return Err(GraphSessionRefusal::Request("written"));
+                    }
+                    let dims: Vec<u64> = output
+                        .shape
+                        .iter()
+                        .take(output.rank as usize)
+                        .copied()
+                        .collect();
+                    Ok((output.dtype, dims, written))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// A loaded, sealed graph.
 #[derive(Debug)]
 pub struct LoadedGraph {
@@ -2186,6 +2301,31 @@ impl<'t> GraphSession<'t> {
         })
     }
 
+    /// **Whether the device keeps graph calls in flight** (ABI 67): the capability blob declares `tensor-graph-async`
+    /// beside `tensor-graph`. An unreadable blob declares nothing.
+    #[must_use]
+    pub fn declares_calls_in_flight(&self) -> bool {
+        use tenta_device::plugin::groups::CapabilityPredicate;
+        self.execution.capabilities(self.device).is_ok_and(|blob| {
+            crate::execute::declares_predicate(blob.predicates, CapabilityPredicate::TensorGraph)
+                && crate::execute::declares_predicate(
+                    blob.predicates,
+                    CapabilityPredicate::TensorGraphAsync,
+                )
+        })
+    }
+
+    /// **The seats a graph of `width` requests a call loads with** (ABI 67): two sets of the width where the device keeps
+    /// calls in flight, so one call runs while the next is staged; `seats` otherwise.
+    #[must_use]
+    pub fn seats_for_calls(&self, seats: u32, width: u32) -> u32 {
+        if self.declares_calls_in_flight() {
+            seats.max(width.saturating_mul(2))
+        } else {
+            seats
+        }
+    }
+
     /// Whether the plugin's capability blob declares `shared-graph-weights` (bit 39) beside
     /// `tensor-graph`. An unreadable blob declares nothing.
     fn declares_sharing(&self) -> bool {
@@ -2619,12 +2759,119 @@ impl<'t> GraphSession<'t> {
         slot: u32,
         batch: &[(&[FrameTensor<'_>], Option<&TransientCharge>)],
     ) -> Result<Vec<GraphRun>, GraphSessionRefusal> {
+        let run = self.call_many_on(source, graph, slot, batch, None)?;
+        self.answers_of(run)
+    }
+
+    /// **Several requests of one graph enqueued under `ticket`** (ABI 67, group 47): admitted and funded as
+    /// [`Self::run_many_on`] admits and funds them, request `i` on seat `slot + i`; answered before the device has finished.
+    /// The outputs are [`Self::collect_many_on`]'s, which the caller owes the ticket before any other word of the load.
+    ///
+    /// # Errors
+    /// As [`Self::run_many_on`]; nothing is in flight after a refusal.
+    pub fn enqueue_many_on<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        slot: u32,
+        batch: &[(&[FrameTensor<'_>], Option<&TransientCharge>)],
+        ticket: u64,
+    ) -> Result<GraphCallInFlight, GraphSessionRefusal> {
+        self.call_many_on(source, graph, slot, batch, Some(ticket))
+    }
+
+    /// **The answers of a call [`Self::enqueue_many_on`] put in flight**, waited for and cut as [`Self::run_many_on`] cuts a
+    /// run's; the ticket is retired.
+    ///
+    /// # Errors
+    /// The call's refusal, or the collect's; the call's funding is given back either way.
+    pub fn collect_many_on<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        mut call: GraphCallInFlight,
+    ) -> Result<Vec<GraphRun>, CollectRefusal> {
+        let failed = |refusal| GraphSessionRefusal::Plugin {
+            step: GraphStep::Run,
+            refusal,
+        };
+        if call.ticket.is_none() {
+            return Err(CollectRefusal::collected(GraphSessionRefusal::Request(
+                "a call collected twice",
+            )));
+        }
+        // a refusal before the plugin's collect leaves the call in flight: it is handed back, never dropped
+        let prepared = match self.port.try_begin_call(ModelOperation::RunGraph) {
+            Ok(ModelCall::RunGraph(prepared)) => prepared,
+            Ok(_) => {
+                return Err(CollectRefusal::in_flight(
+                    GraphSessionRefusal::Request("run operation"),
+                    call,
+                ));
+            }
+            Err(refusal) => return Err(CollectRefusal::in_flight(failed(refusal), call)),
+        };
+        let mut prepared = match prepared.prepare(
+            source,
+            self.security,
+            &graph.model,
+            &graph.workspace,
+            call.slot,
+        ) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Err(CollectRefusal::in_flight(failed(refusal), call)),
+        };
+        if let Err(refusal) = prepared.check_authenticated_owner() {
+            return Err(CollectRefusal::in_flight(failed(refusal), call));
+        }
+        let Some(ticket) = call.ticket.take() else {
+            return Err(CollectRefusal::collected(GraphSessionRefusal::Request(
+                "a call collected twice",
+            )));
+        };
+        let count = call.requests();
+        let mut outputs = graph_outputs(graph, &mut call.output_storage);
+        let mut requests: Vec<GraphRequest<'_, '_>> = outputs
+            .iter_mut()
+            .map(|outputs| GraphRequest {
+                inputs: &[],
+                outputs,
+            })
+            .collect();
+        let answered = prepared
+            .collect(ticket, &mut requests)
+            .settle_with(|answer| {
+                if answer.map_err(failed)? as usize != count {
+                    return Err(GraphSessionRefusal::Request("answered count"));
+                }
+                Ok(())
+            });
+        drop(requests);
+        answered.map_err(CollectRefusal::collected)?;
+        call.rows = written_rows(&outputs).map_err(CollectRefusal::collected)?;
+        drop(outputs);
+        self.answers_of(call).map_err(CollectRefusal::collected)
+    }
+
+    /// **The one admission, funding and plugin call of [`Self::run_many_on`] and [`Self::enqueue_many_on`]**: a run
+    /// (`ticket` `None`) answers its outputs into the call's own storage; an enqueue leaves them to the collect.
+    fn call_many_on<B>(
+        &mut self,
+        source: &CurrentSourceOperation<'_, B>,
+        graph: &LoadedGraph,
+        slot: u32,
+        batch: &[(&[FrameTensor<'_>], Option<&TransientCharge>)],
+        ticket: Option<u64>,
+    ) -> Result<GraphCallInFlight, GraphSessionRefusal> {
         let failed = |refusal| GraphSessionRefusal::Plugin {
             step: GraphStep::Run,
             refusal,
         };
         let started = std::time::Instant::now();
-        if slot >= graph.seats
+        let end = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| slot.checked_add(if ticket.is_some() { batch.len() } else { 1 }));
+        if end.is_none_or(|end| end > graph.seats as usize)
             || graph.workspace_released
             || batch.is_empty()
             || batch.len() > graph.max_requests as usize
@@ -2706,70 +2953,60 @@ impl<'t> GraphSession<'t> {
                     .collect()
             })
             .collect();
-        let mut outputs: Vec<Vec<GraphOutput<'_>>> = output_storage
-            .iter_mut()
-            .map(|storage| {
-                graph
-                    .outputs
-                    .iter()
-                    .zip(storage.iter_mut())
-                    .enumerate()
-                    .map(|(port, (row, storage))| GraphOutput {
-                        port: port as u32,
-                        dtype: row.dtype,
-                        bytes: storage.bytes_mut(),
-                        rank: 0,
-                        shape: [0; 8],
-                        written: 0,
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut outputs = graph_outputs(graph, &mut output_storage);
         let mut requests: Vec<GraphRequest<'_, '_>> = tensors
             .iter()
             .zip(outputs.iter_mut())
             .map(|(inputs, outputs)| GraphRequest { inputs, outputs })
             .collect();
         let count = batch.len();
-        let answered = prepared.dispatch(&mut requests).settle_with(|answer| {
-            if answer.map_err(failed)? as usize != count {
-                return Err(GraphSessionRefusal::Request("answered count"));
-            }
-            Ok(())
-        });
+        let answered = match ticket {
+            None => prepared.dispatch(&mut requests).settle_with(|answer| {
+                if answer.map_err(failed)? as usize != count {
+                    return Err(GraphSessionRefusal::Request("answered count"));
+                }
+                Ok(())
+            }),
+            Some(ticket) => prepared
+                .enqueue(&mut requests, ticket)
+                .settle_with(|answer| answer.map_err(failed)),
+        };
         drop(requests);
         answered?;
-        let mut answered = Vec::with_capacity(count);
-        for outputs in &outputs {
-            let mut rows = Vec::with_capacity(outputs.len());
-            for output in outputs {
-                let written = usize::try_from(output.written)
-                    .map_err(|_| GraphSessionRefusal::Request("written"))?;
-                if written > output.bytes.len() {
-                    return Err(GraphSessionRefusal::Request("written"));
-                }
-                let dims: Vec<u64> = output
-                    .shape
-                    .iter()
-                    .take(output.rank as usize)
-                    .copied()
-                    .collect();
-                rows.push((output.dtype, dims, written));
-            }
-            answered.push(rows);
-        }
+        // a run's outputs are written; an enqueue's are the collect's
+        let rows = match ticket {
+            None => written_rows(&outputs)?,
+            Some(_) => Vec::new(),
+        };
         // The staging goes first; only then is its reservation given back (refunds follow the
         // real owner's drop). `requests` held only borrows and had no drop of its own.
         drop(outputs);
         drop(tensors);
         drop(copies);
         drop(sizes);
-        let wall = started.elapsed();
-        Ok(answered
+        Ok(GraphCallInFlight {
+            slot,
+            ticket,
+            rows,
+            output_storage,
+            alignment_copies,
+            fundings,
+            started,
+        })
+    }
+
+    /// **A call's answers**, each cut to the extents and bytes its own `OK` wrote and its funding shrunk to them.
+    fn answers_of(&self, call: GraphCallInFlight) -> Result<Vec<GraphRun>, GraphSessionRefusal> {
+        if call.ticket.is_some() || call.rows.len() != call.output_storage.len() {
+            return Err(GraphSessionRefusal::Request("answered count"));
+        }
+        let wall = call.started.elapsed();
+        Ok(call
+            .rows
             .into_iter()
-            .zip(output_storage)
-            .zip(alignment_copies)
-            .zip(fundings)
+            .zip(call.output_storage)
+            .zip(call.alignment_copies)
+            .zip(call.fundings)
             .map(|(((rows, storage), alignment_copies), mut funding)| {
                 let answers: Vec<HostTensor> = rows
                     .into_iter()
@@ -2929,6 +3166,13 @@ pub struct ServedGraph<'t, 's, B> {
     seats: Arc<GraphSeats>,
     /// [`GraphModel::frame_bound`], from the loaded input ports and the served name.
     frame_bound: u64,
+    /// [`GraphModel::keeps_calls_in_flight`]: the device declares group 47 and the load holds two sets of its call width.
+    calls_in_flight: bool,
+    /// The ticket of the next call put in flight.
+    next_ticket: u64,
+    /// **A call a collect could not reach** (refused before the plugin's collect), with the seats it holds: collected,
+    /// its answers dropped, before any other word of this graph ([`Self::collect_stranded`]).
+    stranded: Option<(GraphCallInFlight, GraphSeatLease)>,
 }
 
 impl<'t, 's, B> ServedGraph<'t, 's, B> {
@@ -2950,6 +3194,8 @@ impl<'t, 's, B> ServedGraph<'t, 's, B> {
         // frames would be refused by the port admission anyway.
         let frame_bound = frame_body_bound(model.len(), &graph.inputs)
             .map_or(0, |bound| bound.min(ONNX_GRAPH_TRANSPORT_BOUND));
+        let calls_in_flight = session.declares_calls_in_flight()
+            && graph.seats >= graph.max_requests.saturating_mul(2);
         Self {
             session,
             graph,
@@ -2959,6 +3205,9 @@ impl<'t, 's, B> ServedGraph<'t, 's, B> {
             pins,
             seats,
             frame_bound,
+            calls_in_flight,
+            next_ticket: 1,
+            stranded: None,
         }
     }
 
@@ -2976,8 +3225,40 @@ impl<'t, 's, B> ServedGraph<'t, 's, B> {
 
     /// The session and the graph back, for their release through the same source.
     #[must_use]
-    pub fn into_parts(self) -> (GraphSession<'t>, LoadedGraph) {
+    pub fn into_parts(mut self) -> (GraphSession<'t>, LoadedGraph) {
+        // a stranded call still holds the load: one more collect, so the release can go through
+        let _collected = self.collect_stranded();
         (self.session, self.graph)
+    }
+
+    /// **Collects a call a collect could not reach**, its answers dropped and its seats given back. A graph that holds one
+    /// refuses every other word until this succeeds: its load is `BUSY` to the device while the ticket lives.
+    ///
+    /// # Errors
+    /// The collect's refusal; the call stays stranded where the refusal came before the plugin's collect.
+    fn collect_stranded(&mut self) -> ServingResult<()> {
+        let Some((call, seat)) = self.stranded.take() else {
+            return Ok(());
+        };
+        let current = match self.source.current() {
+            Ok(current) => current,
+            Err(refusal) => {
+                self.stranded = Some((call, seat));
+                return Err(ServingRefusal::GraphSource(refusal));
+            }
+        };
+        match self.session.collect_many_on(&current, &self.graph, call) {
+            Ok(_dropped) => Ok(()),
+            Err(CollectRefusal { refusal, in_flight }) => {
+                if let Some(call) = in_flight {
+                    self.stranded = Some((*call, seat));
+                }
+                Err(stranded_refusal(run_refusal(
+                    refusal,
+                    self.session.execution.terminally_fenced(),
+                )))
+            }
+        }
     }
 }
 
@@ -3029,6 +3310,19 @@ impl GraphDeclaration {
 
 /// Maps a session refusal of an admitted run onto the entry's typed causes, keeping the plugin's
 /// own refusal. An ordinary `BUSY` (the session not terminally fenced, ADR-0023) is retryable.
+/// **A refusal while a call is stranded on the device**: never contention, since a retry would run into a load whose
+/// ticket still lives; a fault keeps its own cause.
+fn stranded_refusal(refusal: ServingRefusal) -> ServingRefusal {
+    match refusal {
+        ServingRefusal::GraphBusy(_)
+        | ServingRefusal::GraphMemoryBusy(_)
+        | ServingRefusal::GraphSeatsBusy { .. } => ServingRefusal::GraphRunFault {
+            subject: "a graph call in flight not yet collected",
+        },
+        other => other,
+    }
+}
+
 fn run_refusal(cause: GraphSessionRefusal, terminal: bool) -> ServingRefusal {
     match cause {
         GraphSessionRefusal::Plugin { refusal, .. } if is_busy(&refusal) && !terminal => {
@@ -3144,6 +3438,109 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
         self.graph.max_requests as usize
     }
 
+    fn keeps_calls_in_flight(&self) -> bool {
+        self.calls_in_flight
+    }
+
+    fn lease_call(&mut self, width: usize) -> ServingResult<GraphSeatLease> {
+        let lease = if self.calls_in_flight {
+            u32::try_from(width)
+                .ok()
+                .and_then(|width| self.seats.lease_set(width))
+        } else {
+            self.seats.lease()
+        };
+        lease.ok_or(ServingRefusal::GraphSeatsBusy {
+            seats: self.graph.seats,
+        })
+    }
+
+    fn submit_many(
+        &mut self,
+        seat: GraphSeatLease,
+        frames: &[TensorFrame<'_>],
+        bodies: &[Option<&TransientCharge>],
+    ) -> crate::ports::PendingGraphRun {
+        use crate::ports::{PendingGraphRun, PendingState};
+        if let Err(refusal) = self.collect_stranded() {
+            return PendingGraphRun::answered(Err(refusal));
+        }
+        if !self.calls_in_flight {
+            let answered = self.run_many(&seat, frames, bodies);
+            return PendingGraphRun::answered(answered);
+        }
+        if !seat.issued_by(&self.seats) {
+            return PendingGraphRun::answered(Err(ServingRefusal::GraphRunFault {
+                subject: "a seat of another graph",
+            }));
+        }
+        let views: Vec<([FrameTensor<'_>; MAX_TENSORS], usize)> =
+            frames.iter().map(frame_inputs).collect();
+        let batch: Vec<(&[FrameTensor<'_>], Option<&TransientCharge>)> = views
+            .iter()
+            .zip(bodies)
+            .map(|((inputs, count), body)| (inputs.get(..*count).unwrap_or_default(), *body))
+            .collect();
+        let current = match self.source.current() {
+            Ok(current) => current,
+            Err(refusal) => {
+                return PendingGraphRun::answered(Err(ServingRefusal::GraphSource(refusal)));
+            }
+        };
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        match self
+            .session
+            .enqueue_many_on(&current, &self.graph, seat.slot(), &batch, ticket)
+        {
+            Ok(call) => PendingGraphRun {
+                state: PendingState::InFlight(call),
+                seat: Some(seat),
+            },
+            Err(cause) => PendingGraphRun::answered(Err(run_refusal(
+                cause,
+                self.session.execution.terminally_fenced(),
+            ))),
+        }
+    }
+
+    fn settle(&mut self, pending: crate::ports::PendingGraphRun) -> ServingResult<Vec<GraphRun>> {
+        use crate::ports::PendingState;
+        let crate::ports::PendingGraphRun { state, seat } = pending;
+        let call = match state {
+            PendingState::Answered(answered) => return answered,
+            PendingState::InFlight(call) => call,
+        };
+        let Some(seat) = seat else {
+            return Err(ServingRefusal::GraphRunFault {
+                subject: "a call in flight without its seats",
+            });
+        };
+        let current = match self.source.current() {
+            Ok(current) => current,
+            Err(refusal) => {
+                self.stranded = Some((call, seat));
+                return Err(stranded_refusal(ServingRefusal::GraphSource(refusal)));
+            }
+        };
+        match self.session.collect_many_on(&current, &self.graph, call) {
+            // the seats go back once the call is collected
+            Ok(runs) => Ok(runs),
+            Err(CollectRefusal { refusal, in_flight }) => {
+                let refusal = run_refusal(refusal, self.session.execution.terminally_fenced());
+                match in_flight {
+                    // the ticket is still on the device: the call and its seats are kept, and the requests are answered a
+                    // fault, never contention a retry would run into a load still busy
+                    Some(call) => {
+                        self.stranded = Some((*call, seat));
+                        Err(stranded_refusal(refusal))
+                    }
+                    None => Err(refusal),
+                }
+            }
+        }
+    }
+
     fn run_many(
         &mut self,
         seat: &GraphSeatLease,
@@ -3155,6 +3552,7 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
                 subject: "a seat of another graph",
             });
         }
+        self.collect_stranded()?;
         let views: Vec<([FrameTensor<'_>; MAX_TENSORS], usize)> =
             frames.iter().map(frame_inputs).collect();
         let batch: Vec<(&[FrameTensor<'_>], Option<&TransientCharge>)> = views

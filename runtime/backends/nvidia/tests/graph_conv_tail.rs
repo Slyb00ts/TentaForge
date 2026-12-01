@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-    CONV_MMA_BLOCK, ConvTail, TailInput, conv_mma, conv_mma_threads,
+    CONV_MMA_BLOCK, ConvMmaOperands, ConvTail, TailInput, conv_mma, conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
     ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK, chain_f32, conv_dense_f32,
@@ -269,7 +269,7 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
     let mut keep = Vec::new();
     let plain = load(
         card,
-        conv_mma(target, None).map_err(|e| format!("{e:?}"))?,
+        conv_mma(target, ConvMmaOperands::HalfPair, None).map_err(|e| format!("{e:?}"))?,
         &mut keep,
     )?;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (c * 131 + m));
@@ -286,7 +286,8 @@ fn check_shape(card: &Arc<Card>, shape: (u64, u64, u64, u64, u64, u64, u64)) -> 
         };
         let fused = load(
             card,
-            conv_mma(target, Some(&tail)).map_err(|e| format!("{e:?}"))?,
+            conv_mma(target, ConvMmaOperands::HalfPair, Some(&tail))
+                .map_err(|e| format!("{e:?}"))?,
             &mut keep,
         )?;
         let chain_kernel = load(

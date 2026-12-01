@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-    CONV_MMA_BLOCK, conv_mma, conv_mma_threads,
+    CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{conv_f32, launch_config};
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
@@ -212,8 +212,12 @@ fn target_of(capability: (u32, u32)) -> Target {
 
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 fn run_shapes(card: &Arc<Card>) -> R<Vec<u64>> {
-    let kernel =
-        conv_mma(target_of(card.info().compute_capability), None).map_err(|e| format!("{e:?}"))?;
+    let kernel = conv_mma(
+        target_of(card.info().compute_capability),
+        ConvMmaOperands::HalfPair,
+        None,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let module: Arc<LoadedModule> = card.load_ptx(kernel.image.text())?;
     let function: Function = module.function(&kernel.descriptor.name)?;
     let exact =

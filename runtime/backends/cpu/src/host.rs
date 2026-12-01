@@ -45,6 +45,7 @@ pub fn plugin_lock() -> MutexGuard<'static, ()> {
 /// `destroy` and a new `create`, and `destroy` cannot clear what an earlier incarnation leaked.
 pub fn reset() {
     executor::reset();
+    crate::plugin::forget_graph_tickets();
 }
 
 /// Where the backend is in its life.

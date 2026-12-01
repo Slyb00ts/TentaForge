@@ -2745,6 +2745,242 @@ extern "C" fn run_graph(
     })
 }
 
+/// **A graph call the CPU ran at its enqueue** (ABI 67, group 47): what each request answered of each output, and the
+/// bytes it wrote, which the collect copies into the destinations it is given.
+struct CpuGraphTicket {
+    outputs: Vec<Vec<(graph::OutputAnswer, Vec<u8>)>>,
+}
+
+/// The calls in flight, by `(workspace raw, workspace generation, ticket)`: at most
+/// [`tenta_device::plugin::graph::GRAPH_MAX_IN_FLIGHT`]. A key is taken under the lock before its call runs (`None`
+/// while it runs), so two enqueues can never pass the bound together.
+static GRAPH_TICKETS: std::sync::Mutex<
+    std::collections::BTreeMap<(u64, u64, u64), Option<CpuGraphTicket>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn graph_tickets() -> std::sync::MutexGuard<
+    'static,
+    std::collections::BTreeMap<(u64, u64, u64), Option<CpuGraphTicket>>,
+> {
+    GRAPH_TICKETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forgets every call in flight (the test host's reset).
+pub(crate) fn forget_graph_tickets() {
+    graph_tickets().clear();
+}
+
+/// **Group 47's enqueue** (ABI 67): the CPU runs the call at once, as `run_graph` runs it, into storage of its own of the
+/// capacities named, and keeps the answers under the ticket. A refused run is refused here and leaves nothing in
+/// flight; a third call is the ordinary `BUSY`; a ticket already in flight is `INVALID`.
+extern "C" fn enqueue_graph(
+    seat: *const SeatContextRepr,
+    requests: SliceRepr<GraphRequestRepr>,
+    ticket: u64,
+) -> Status {
+    word(|| {
+        let function = GroupFunction::EnqueueGraph;
+        if let Some(status) = drain_gate(function) {
+            return status;
+        }
+        let Some(seat) = ffi::read_in(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(function).is_err() {
+            return Status::INVALID;
+        }
+        let key = (seat.workspace.0.raw, seat.workspace.0.generation, ticket);
+        {
+            let mut tickets = graph_tickets();
+            if tickets.contains_key(&key) {
+                return Status::INVALID;
+            }
+            if tickets.len() >= tenta_device::plugin::graph::GRAPH_MAX_IN_FLIGHT {
+                return Status::BUSY;
+            }
+            tickets.insert(key, None);
+        }
+        let status = enqueue_claimed(&seat, requests, key);
+        if status != Status::OK {
+            graph_tickets().remove(&key);
+        }
+        status
+    })
+}
+
+/// [`enqueue_graph`]'s run, on a key already taken: the call's answers kept under it.
+fn enqueue_claimed(
+    seat: &SeatContextRepr,
+    requests: SliceRepr<GraphRequestRepr>,
+    key: (u64, u64, u64),
+) -> Status {
+    {
+        let mut claimed = {
+            let mut backend = executor::backend();
+            match graph::claim(&mut backend, seat) {
+                Ok(claimed) => claimed,
+                Err(refusal) => return graph_refusal(refusal),
+            }
+        };
+        let max = claimed.max_requests();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ffi::with_graph_requests(requests, max, |lent| {
+                let mut storage: Vec<Vec<Vec<u8>>> = lent
+                    .iter()
+                    .map(|request| {
+                        request
+                            .io
+                            .outputs
+                            .iter()
+                            .map(|(_, bytes)| vec![0_u8; bytes.len()])
+                            .collect()
+                    })
+                    .collect();
+                let answers = {
+                    let mut owned: Vec<graph::RequestIo<'_>> = lent
+                        .iter()
+                        .zip(storage.iter_mut())
+                        .map(|(request, storage)| graph::RequestIo {
+                            inputs: request.io.inputs.clone(),
+                            outputs: request
+                                .io
+                                .outputs
+                                .iter()
+                                .map(|(descriptor, _)| *descriptor)
+                                .zip(storage.iter_mut())
+                                .map(|(descriptor, bytes)| (descriptor, bytes.as_mut_slice()))
+                                .collect(),
+                        })
+                        .collect();
+                    let mut ios: Vec<&mut graph::RequestIo<'_>> = owned.iter_mut().collect();
+                    graph::run(&mut claimed, &mut ios)?
+                };
+                Ok(answers
+                    .into_iter()
+                    .zip(storage)
+                    .map(|(answers, storage)| {
+                        answers
+                            .into_iter()
+                            .zip(storage)
+                            .map(|(answer, mut bytes)| {
+                                bytes.truncate(usize::try_from(answer.2).unwrap_or(0));
+                                (answer, bytes)
+                            })
+                            .collect()
+                    })
+                    .collect::<Vec<Vec<_>>>())
+            })
+        }));
+        graph::unclaim(&mut executor::backend(), claimed);
+        match outcome {
+            Err(_) => Status::PANIC,
+            Ok(None) => Status::INVALID,
+            Ok(Some(Err(refusal))) => graph_refusal(refusal),
+            Ok(Some(Ok(outputs))) => {
+                graph_tickets().insert(key, Some(CpuGraphTicket { outputs }));
+                Status::OK
+            }
+        }
+    }
+}
+
+/// **Group 47's poll** (ABI 67): a call the CPU holds was run at its enqueue, so it is done.
+extern "C" fn poll_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    out: *mut tenta_device::plugin::repr::StepStateRepr,
+) -> Status {
+    word(|| {
+        let function = GroupFunction::PollGraph;
+        let Some(seat) = ffi::read_in(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(function).is_err() || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let key = (seat.workspace.0.raw, seat.workspace.0.generation, ticket);
+        if !matches!(graph_tickets().get(&key), Some(Some(_))) {
+            return Status::INVALID;
+        }
+        answer(out, tenta_device::plugin::repr::StepStateRepr::done())
+    })
+}
+
+/// **Group 47's collect** (ABI 67): the outputs the enqueue computed, copied into the destinations given, their extents
+/// answered, and the ticket retired. Destinations that cannot hold them are `INVALID` and keep the ticket in flight.
+extern "C" fn collect_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    requests: SliceRepr<GraphRequestRepr>,
+    out: *mut u64,
+) -> Status {
+    word(|| {
+        let function = GroupFunction::CollectGraph;
+        let Some(seat) = ffi::read_in(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(function).is_err() || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let key = (seat.workspace.0.raw, seat.workspace.0.generation, ticket);
+        let mut tickets = graph_tickets();
+        let Some(Some(live)) = tickets.get(&key) else {
+            return Status::INVALID;
+        };
+        let max = tenta_device::plugin::graph::GRAPH_MAX_REQUESTS as usize;
+        let written = ffi::with_graph_requests(requests, max, |lent| {
+            if lent.len() != live.outputs.len() {
+                return false;
+            }
+            for (request, answers) in lent.iter_mut().zip(&live.outputs) {
+                if request.io.outputs.len() != answers.len()
+                    || request
+                        .io
+                        .outputs
+                        .iter()
+                        .zip(answers)
+                        .any(|((_, into), (_, bytes))| into.len() < bytes.len())
+                {
+                    return false;
+                }
+            }
+            for (request, answers) in lent.iter_mut().zip(&live.outputs) {
+                for ((_, into), (_, bytes)) in request.io.outputs.iter_mut().zip(answers) {
+                    if let Some(into) = into.get_mut(..bytes.len()) {
+                        into.copy_from_slice(bytes);
+                    }
+                }
+                let rows: Vec<graph::OutputAnswer> =
+                    answers.iter().map(|(answer, _)| *answer).collect();
+                if !request.answer(&rows) {
+                    return false;
+                }
+            }
+            true
+        });
+        if written != Some(true) {
+            return Status::INVALID;
+        }
+        let count = live.outputs.len() as u64;
+        tickets.remove(&key);
+        drop(tickets);
+        answer(out, count)
+    })
+}
+
+/// Group 47, graph calls in flight (ABI 67).
+#[must_use]
+pub fn tensor_graph_async_table() -> tenta_device::plugin::api::TensorGraphAsyncApi {
+    tenta_device::plugin::api::TensorGraphAsyncApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::TensorGraphAsyncApi>(),
+        enqueue_graph: Some(enqueue_graph),
+        poll_graph: Some(poll_graph),
+        collect_graph: Some(collect_graph),
+    }
+}
+
 /// Group 13 loads specialized ONNX graph heads and verified native kind4/kind6 encoders through
 /// their distinct grammar and ownership paths.
 #[must_use]
@@ -2856,6 +3092,7 @@ pub fn tables() -> PluginTables {
         model_artifact_load: OptionalApiTable::present(model_artifact_load_table()),
         tensor_graph: OptionalApiTable::present(tensor_graph_table()),
         shared_graph_weights: OptionalApiTable::present(shared_graph_weights_table()),
+        tensor_graph_async: OptionalApiTable::present(tensor_graph_async_table()),
         model_execution_state: OptionalApiTable::present(model_execution_state_table()),
         model_encode: OptionalApiTable::present(ModelEncodeApi {
             struct_size: std::mem::size_of::<ModelEncodeApi>(),

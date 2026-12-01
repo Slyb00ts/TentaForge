@@ -1474,11 +1474,26 @@ impl ServingEntry {
     /// ([`TensorGraphAnswer::complete`]).
     pub fn run_detections<R: std::borrow::Borrow<ServingRequest>>(
         &mut self,
-        mut batch: Vec<PreparedDetection<R>>,
+        batch: Vec<PreparedDetection<R>>,
         graph: &mut dyn GraphModel,
         clock: &dyn SecureClock,
         audit: &mut dyn AuditSink,
     ) -> Vec<ServingResult<TensorGraphAnswer>> {
+        let held = self.submit_detections(batch, graph, clock, audit);
+        self.finish_detections(held, graph, clock, audit)
+    }
+
+    /// **[`Self::run_detections`]'s first half** (ABI 67): every request checked, and the ones that pass put on their way
+    /// on the graph ([`GraphModel::submit_many`], at most the graph's call width a call). On a graph that keeps calls in
+    /// flight the last call is still running on the device when this returns; [`Self::finish_detections`] collects it
+    /// and finishes every request, and is owed before any other word of this graph.
+    pub(crate) fn submit_detections<R: std::borrow::Borrow<ServingRequest>>(
+        &mut self,
+        mut batch: Vec<PreparedDetection<R>>,
+        graph: &mut dyn GraphModel,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> HeldDetections<R> {
         let mut slots: Vec<RunSlot> = batch
             .iter_mut()
             .map(
@@ -1488,25 +1503,42 @@ impl ServingEntry {
                 },
             )
             .collect();
-        let mut ready: Vec<(&mut RunSlot, &PreparedDetection<R>)> = slots
-            .iter_mut()
-            .zip(&batch)
-            .filter(|(slot, _)| matches!(slot, RunSlot::Ready))
+        let ready: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| matches!(slot, RunSlot::Ready))
+            .map(|(index, _)| index)
             .collect();
-        for group in ready.chunks_mut(graph.run_width().max(1)) {
-            let members: Vec<&PreparedDetection<R>> =
-                group.iter().map(|(_, prepared)| *prepared).collect();
-            let outcomes = run_frames(
-                graph,
-                &members,
-                &|prepared| detection_frame(prepared),
-                &|prepared| Some(&prepared.input_charge),
-            );
-            for ((slot, _), outcome) in group.iter_mut().zip(outcomes) {
-                **slot = RunSlot::of(outcome);
+        let mut held: Option<(Vec<usize>, crate::ports::PendingGraphRun)> = None;
+        for group in ready.chunks(graph.run_width().max(1)) {
+            // one call in flight at a time from here: the one before is collected before the next is put on its way
+            if let Some((members, pending)) = held.take() {
+                settle_into(graph, &batch, &mut slots, &members, pending);
             }
+            let members: Vec<&PreparedDetection<R>> =
+                group.iter().filter_map(|index| batch.get(*index)).collect();
+            held = Some((group.to_vec(), submit_frames(graph, &members)));
         }
-        drop(ready);
+        HeldDetections { batch, slots, held }
+    }
+
+    /// **[`Self::run_detections`]'s second half** (ABI 67): the call [`Self::submit_detections`] left in flight collected,
+    /// and every request finished, settled or refunded on its own, in the batch's order.
+    pub(crate) fn finish_detections<R: std::borrow::Borrow<ServingRequest>>(
+        &mut self,
+        held: HeldDetections<R>,
+        graph: &mut dyn GraphModel,
+        clock: &dyn SecureClock,
+        audit: &mut dyn AuditSink,
+    ) -> Vec<ServingResult<TensorGraphAnswer>> {
+        let HeldDetections {
+            batch,
+            mut slots,
+            held,
+        } = held;
+        if let Some((members, pending)) = held {
+            settle_into(graph, &batch, &mut slots, &members, pending);
+        }
         batch
             .into_iter()
             .zip(slots)
@@ -3216,6 +3248,84 @@ impl RunSlot {
         match outcome {
             Ok((run, width)) => Self::Ran(run, width),
             Err(refusal) => Self::Stopped(refusal),
+        }
+    }
+}
+
+/// **Detection requests on their way** ([`ServingEntry::submit_detections`]): the batch, each request's slot so far, and the
+/// call still in flight with the batch indices it carries. Owed [`ServingEntry::finish_detections`] on the same graph.
+pub(crate) struct HeldDetections<R> {
+    batch: Vec<PreparedDetection<R>>,
+    slots: Vec<RunSlot>,
+    held: Option<(Vec<usize>, crate::ports::PendingGraphRun)>,
+}
+
+/// **One detection call put on its way**: its seats leased and its frames submitted ([`GraphModel::submit_many`]).
+fn submit_frames<R: std::borrow::Borrow<ServingRequest>>(
+    graph: &mut dyn GraphModel,
+    members: &[&PreparedDetection<R>],
+) -> crate::ports::PendingGraphRun {
+    let submitted = (|| {
+        let seat = graph.lease_call(members.len())?;
+        let frames = members
+            .iter()
+            .map(|member| detection_frame(member))
+            .collect::<ServingResult<Vec<_>>>()?;
+        let bodies: Vec<Option<&TransientCharge>> = members
+            .iter()
+            .map(|member| Some(&member.input_charge))
+            .collect();
+        Ok(graph.submit_many(seat, &frames, &bodies))
+    })();
+    submitted.unwrap_or_else(|refusal| crate::ports::PendingGraphRun::answered(Err(refusal)))
+}
+
+/// **A submitted detection call's answers, each into its request's slot** ([`GraphModel::settle`]), as [`run_frames`] answers a
+/// call it ran: a call refused for contention is run again one request at a time, so a batch refuses nothing a single
+/// request would not.
+fn settle_into<R: std::borrow::Borrow<ServingRequest>>(
+    graph: &mut dyn GraphModel,
+    batch: &[PreparedDetection<R>],
+    slots: &mut [RunSlot],
+    members: &[usize],
+    pending: crate::ports::PendingGraphRun,
+) {
+    let outcomes: Vec<ServingResult<(crate::ports::GraphRun, usize)>> = match graph.settle(pending)
+    {
+        Ok(runs) if runs.len() == members.len() => {
+            let width = runs.len();
+            runs.into_iter().map(|run| Ok((run, width))).collect()
+        }
+        Ok(_) => members
+            .iter()
+            .map(|_| {
+                Err(ServingRefusal::GraphRunFault {
+                    subject: "answered count",
+                })
+            })
+            .collect(),
+        Err(ref refusal) if is_contention(refusal) && members.len() > 1 => {
+            let prepared: Vec<&PreparedDetection<R>> = members
+                .iter()
+                .filter_map(|index| batch.get(*index))
+                .collect();
+            prepared
+                .iter()
+                .flat_map(|member| {
+                    run_frames(
+                        graph,
+                        std::slice::from_ref(member),
+                        &|prepared| detection_frame(prepared),
+                        &|prepared| Some(&prepared.input_charge),
+                    )
+                })
+                .collect()
+        }
+        Err(refusal) => members.iter().map(|_| Err(refusal.clone())).collect(),
+    };
+    for (index, outcome) in members.iter().zip(outcomes) {
+        if let Some(slot) = slots.get_mut(*index) {
+            *slot = RunSlot::of(outcome);
         }
     }
 }

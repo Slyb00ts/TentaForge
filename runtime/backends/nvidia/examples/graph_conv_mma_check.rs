@@ -43,7 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_m1, conv_pw) = load(g::conv_pointwise_f32(target, None).map_err(e)?)?;
     let (_m2, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
     let (_m3, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
-    let (_m4, kernel) = load(mma::conv_mma(target, None).map_err(e)?)?;
+    let (_m4, kernel) =
+        load(mma::conv_mma(target, mma::ConvMmaOperands::HalfPair, None).map_err(e)?)?;
     let up = |bytes: &[u8]| -> Result<Buffer, Box<dyn std::error::Error>> {
         let b = card.alloc(bytes.len().max(16))?;
         b.write(bytes)?;

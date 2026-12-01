@@ -114,6 +114,10 @@ pub fn cpu_capabilities() -> DeviceCapabilities {
     capabilities.tensor_graph = true;
     // ABI 39 group 37: several loads of one graph file hold one weights span (ADR-0013 amendment of 2026-11-01).
     capabilities.shared_graph_weights = true;
+    // ABI 67 group 47: a graph call is run at its enqueue and its outputs kept until the collect, so the host's road of
+    // calls in flight runs here as on a GPU (ADR-0013 amendment of 2026-12-01 on graph calls in flight). The CPU loads one
+    // seat, so its server keeps no call in flight; it buys nothing here.
+    capabilities.tensor_graph_async = true;
     // Native resident encoders implement vacant-seat hidden/mean and model-authorized selected-head outputs.
     capabilities.model_execution_state = true;
     capabilities.serving_support = true;

@@ -95,6 +95,32 @@ pub fn conv_mma_applies(
             || (pixels * filters).saturating_mul(taps) >= CONV_MMA_MIN_POINTWISE_MACS)
 }
 
+/// **How the operands are carried on the matrix unit.** Every mode multiplies two values whose product is exact in `f32` and sums
+/// in `f32`, the 16-steps of `k` ascending into one accumulator; they differ in how much of an operand they keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConvMmaOperands {
+    /// Two binary16 terms an operand (the module's definition): three products a 16-step, near the exact kernels. The graph's
+    /// Conv road (`graph_conv_mma_f16x3`).
+    HalfPair,
+    /// One binary16 term, `rn16(v)` with `v` clamped to the binary16 range first: one product a 16-step (`graph_conv_mma_f16`).
+    Half,
+    /// One bfloat16 term, `v` rounded to nearest even (`cvt.rn.bf16x2.f32`, the `f32` range): one product a 16-step
+    /// (`graph_conv_mma_bf16`).
+    Brain,
+}
+
+impl ConvMmaOperands {
+    /// The kernel's name without a tail.
+    #[must_use]
+    pub const fn kernel_name(self) -> &'static str {
+        match self {
+            Self::HalfPair => "graph_conv_mma_f16x3",
+            Self::Half => "graph_conv_mma_f16",
+            Self::Brain => "graph_conv_mma_bf16",
+        }
+    }
+}
+
 struct Residual {
     h: [Reg; 2],
     f: [Reg; 2],
@@ -154,7 +180,7 @@ pub struct ConvTail {
     pub steps: Vec<ChainStep>,
 }
 
-/// Builds `graph_conv_mma_f16` (NCHW, weights `[M][C][kh][kw]`, one group): pointers `x w bias
+/// Builds the matrix unit's Conv of `operands` ([`ConvMmaOperands::kernel_name`]; NCHW, weights `[M][C][kh][kw]`, one group): pointers `x w bias
 /// out`, words [`CONV_WORDS`]; launch [`conv_mma_threads`] threads in blocks of [`CONV_MMA_BLOCK`]. With a `tail` the kernel also runs that chain on
 /// each output element and writes the chain's result (see [`ConvTail`]); the Conv's sums and the chain's operations are exactly those of the two
 /// kernels it replaces.
@@ -162,8 +188,13 @@ pub struct ConvTail {
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn conv_mma(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
-    let name = tail.map_or("graph_conv_mma_f16x3", |tail| tail.name.as_str());
+pub fn conv_mma(
+    target: Target,
+    operands: ConvMmaOperands,
+    tail: Option<&ConvTail>,
+) -> Result<PtxKernel, EmitError> {
+    let pair = operands == ConvMmaOperands::HalfPair;
+    let name = tail.map_or(operands.kernel_name(), |tail| tail.name.as_str());
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([CONV_MMA_BLOCK, 1, 1])?;
     for pointer in ["x", "w", "bias", "out"] {
@@ -444,32 +475,43 @@ pub fn conv_mma(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, Em
     k.label("LK")?;
     k.line(format!("setp.ge.u32 {done}, {kbase}, {ktot};"));
     k.line(format!("@{done} bra LKEND;"));
-    // round the loaded values into the staged half pairs
+    // round the loaded values into the staged terms (a half pair: the value's term and its remainder's)
     let packed = r32(&mut k);
     let clamp = [f32r(&mut k), f32r(&mut k)];
-    let cvt = "cvt.rn.f16x2.f32";
-    let lo_regs = Residual {
+    let lo_regs = pair.then(|| Residual {
         h: [k.reg(RegClass::B16), k.reg(RegClass::B16)],
         f: [f32r(&mut k), f32r(&mut k)],
         packed: r32(&mut k),
-    };
+    });
     for (values, tile, lo_tile) in [(&loaded_x, 0, 2), (&loaded_w, 1, 3)] {
-        for (i, pair) in values.iter().enumerate() {
-            for (clamped, value) in clamp.iter().zip(pair) {
-                k.line(format!("min.NaN.f32 {clamped}, {value}, 0f477fe000;"));
-                k.line(format!("max.NaN.f32 {clamped}, {clamped}, 0fc77fe000;"));
+        for (i, two) in values.iter().enumerate() {
+            if operands == ConvMmaOperands::Brain {
+                k.line(format!(
+                    "cvt.rn.bf16x2.f32 {packed}, {}, {};",
+                    two[1], two[0]
+                ));
+            } else {
+                for (clamped, value) in clamp.iter().zip(two) {
+                    k.line(format!("min.NaN.f32 {clamped}, {value}, 0f477fe000;"));
+                    k.line(format!("max.NaN.f32 {clamped}, {clamped}, 0fc77fe000;"));
+                }
+                k.line(format!(
+                    "cvt.rn.f16x2.f32 {packed}, {}, {};",
+                    clamp[1], clamp[0]
+                ));
             }
-            k.line(format!("{cvt} {packed}, {}, {};", clamp[1], clamp[0]));
             k.line(format!(
                 "st.shared.b32 [{stage_a}+{}], {packed};",
                 tile * TILE_BYTES + i as u32 * 8 * ROW_BYTES
             ));
-            emit_residual(&mut k, pair, packed, &lo_regs);
-            k.line(format!(
-                "st.shared.b32 [{stage_a}+{}], {};",
-                lo_tile * TILE_BYTES + i as u32 * 8 * ROW_BYTES,
-                lo_regs.packed
-            ));
+            if let Some(lo_regs) = &lo_regs {
+                emit_residual(&mut k, two, packed, lo_regs);
+                k.line(format!(
+                    "st.shared.b32 [{stage_a}+{}], {};",
+                    lo_tile * TILE_BYTES + i as u32 * 8 * ROW_BYTES,
+                    lo_regs.packed
+                ));
+            }
         }
     }
     k.line("bar.sync 0;");
@@ -496,6 +538,7 @@ pub fn conv_mma(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, Em
         [r32(&mut k), r32(&mut k)],
         [r32(&mut k), r32(&mut k)],
     ];
+
     for ks in 0..(STAGE_K / 16) {
         for (mt, frag) in a.iter().enumerate() {
             let base = mt as u32 * 16 * ROW_BYTES + ks * 32;
@@ -524,6 +567,18 @@ pub fn conv_mma(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, Em
                 frag[1],
                 base + 16
             ));
+        }
+        if !pair {
+            for mt in 0..2 {
+                for nt in 0..4 {
+                    if operands == ConvMmaOperands::Brain {
+                        k.mma_bf16_m16n8k16(acc[mt][nt], a[mt], b[nt])?;
+                    } else {
+                        k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b[nt], acc[mt][nt])?;
+                    }
+                }
+            }
+            continue;
         }
         for (mt, frag) in a_lo.iter().enumerate() {
             let base = 2 * TILE_BYTES + mt as u32 * 16 * ROW_BYTES + ks * 32;
@@ -673,7 +728,7 @@ mod tests {
     /// modifier below fails.
     #[test]
     fn the_kernel_is_forty_eight_mma_a_stage_of_two_half_terms() {
-        let kernel = conv_mma(Target::Sm86, None).expect("kernel");
+        let kernel = conv_mma(Target::Sm86, ConvMmaOperands::HalfPair, None).expect("kernel");
         let text = kernel.image.text();
         assert_eq!(
             text.matches("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
@@ -686,6 +741,43 @@ mod tests {
         assert!(text.contains("add.rn.f32"));
         assert!(!text.contains("fma"));
         assert_eq!(kernel.descriptor.name, "graph_conv_mma_f16x3");
+    }
+
+    /// **A one-term mode is sixteen `mma` a stage of its own type**: f16 operands clamped to the binary16 range then rounded to
+    /// nearest even, bf16 operands rounded to nearest even with no clamp, no remainder term and no subtraction in either.
+    ///
+    /// **Mutation.** Keep the remainder's products, take the other type's instruction or conversion, or drop the f16 clamp: a count
+    /// or a pattern below fails.
+    #[test]
+    fn a_one_term_mode_is_sixteen_mma_a_stage_of_its_type() {
+        for (operands, mma, cvt, clamped) in [
+            (
+                ConvMmaOperands::Half,
+                "m16n8k16.row.col.f32.f16.f16.f32",
+                "cvt.rn.f16x2.f32",
+                true,
+            ),
+            (
+                ConvMmaOperands::Brain,
+                "m16n8k16.row.col.f32.bf16.bf16.f32",
+                "cvt.rn.bf16x2.f32",
+                false,
+            ),
+        ] {
+            let kernel = conv_mma(Target::Sm121a, operands, None).expect("kernel");
+            let text = kernel.image.text();
+            assert_eq!(
+                text.matches("mma.sync.aligned.").count(),
+                16,
+                "{operands:?}"
+            );
+            assert_eq!(text.matches(mma).count(), 16, "{operands:?}");
+            assert!(text.contains(cvt), "{operands:?}");
+            assert_eq!(text.contains("min.NaN.f32"), clamped, "{operands:?}");
+            assert!(!text.contains("sub.rn.f32"), "{operands:?}");
+            assert!(!text.contains("fma"), "{operands:?}");
+            assert_eq!(kernel.descriptor.name, operands.kernel_name());
+        }
     }
 
     #[test]

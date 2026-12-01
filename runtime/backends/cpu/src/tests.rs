@@ -464,8 +464,9 @@ fn probe_reports_no_false_support() {
         ),
         (
             CapabilityPredicate::TensorGraphAsync,
-            false,
-            "the CPU runs every graph call to its end (ABI 67, ADR-0013 amendment of 2026-12-01 on graph calls in flight)",
+            true,
+            "the CPU runs a graph call at its enqueue and keeps its outputs to the collect (ABI 67, ADR-0013 amendment \
+             of 2026-12-01 on graph calls in flight)",
         ),
     ];
     for (predicate, expected, why) in expectations {
@@ -515,10 +516,11 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
         }
     }
     assert_eq!(
-        offered, 27,
+        offered, 28,
         "the offered group count moved: core, telemetry, memory, queues/events, executable, state, \
          placement capabilities, model-artifact load, tensor graph, model execution state, serving support, model step rows, \
-         model encode, batched prefill, speech window, speech synthesis, speech batch, shared graph weights, tower attachment, compute precision, seat lifecycle, greedy rows, cache sharing, recurrent snapshots, refusal reason, async step, disk directory"
+         model encode, batched prefill, speech window, speech synthesis, speech batch, shared graph weights, tower attachment, compute precision, seat lifecycle, greedy rows, cache sharing, recurrent snapshots, refusal reason, async step, disk directory, \
+         tensor graph async"
     );
 }
 
@@ -2537,6 +2539,15 @@ fn every_offered_new_work_function_is_refused_while_draining() {
         observed.push((
             GroupFunction::RunGraph,
             (graphs.run_graph.unwrap())(std::ptr::null(), SliceRepr::empty(), std::ptr::null_mut()),
+        ));
+        let in_flight = tables
+            .tensor_graph_async
+            .as_ref()
+            .expect("valid tables")
+            .expect("graph calls in flight");
+        observed.push((
+            GroupFunction::EnqueueGraph,
+            (in_flight.enqueue_graph.unwrap())(std::ptr::null(), SliceRepr::empty(), 1),
         ));
         let sharing = tables
             .shared_graph_weights

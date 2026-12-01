@@ -414,7 +414,15 @@ pub fn through_adapter(
         ),
     );
 
-    let expected = world.expected_predicates();
+    // a worker's bridge declares group 47 absent (ABI 67: two calls in flight hold host buffers across words), so the
+    // worker answers the declaration without it
+    let expected = if adapter.hosting() == tenta_device::plugin::hosting::HostingMode::WorkerProcess
+    {
+        world.expected_predicates()
+            & !(1_u64 << tenta_device::plugin::groups::CapabilityPredicate::TensorGraphAsync.bit())
+    } else {
+        world.expected_predicates()
+    };
     let expected_scopes = world.expected_scopes();
     row(
         ConformanceArea::CapabilityVerifier,

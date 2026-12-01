@@ -1081,7 +1081,14 @@ impl Kernels {
                 .map(|tile| Ok((tile, load(kernels::conv_tile3_f32(target, tile, None))?)))
                 .collect::<Result<_, NvidiaGraphError>>()?,
             conv_mma: matrix_unit_conv
-                .then(|| load(conv_mma::conv_mma(target, None)).map(Arc::new))
+                .then(|| {
+                    load(conv_mma::conv_mma(
+                        target,
+                        conv_mma::ConvMmaOperands::HalfPair,
+                        None,
+                    ))
+                    .map(Arc::new)
+                })
                 .transpose()?,
             pool: load(kernels::maxpool_f32(target))?,
             relu: load(kernels::relu_f32(target))?,
@@ -1668,7 +1675,7 @@ fn tail_kernel(
         }
         Which::ConvMma => {
             tail.name = format!("graph_conv_mma_f16x3_tail_{}", built.len());
-            conv_mma::conv_mma(target, Some(&tail))
+            conv_mma::conv_mma(target, conv_mma::ConvMmaOperands::HalfPair, Some(&tail))
         }
         _ => return Err(NvidiaGraphError::Invalid("a Conv kernel with no epilogue")),
     }
