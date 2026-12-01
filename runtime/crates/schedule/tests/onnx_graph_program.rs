@@ -437,7 +437,11 @@ fn a_linear_resize_is_admitted_from_version_eight_by_a_table_of_it() {
     );
     assert_eq!(
         RESIZE_LINEAR_BACKENDS,
-        [AMD_QUEUE_BACKEND_ID, NVIDIA_GRAPH_BACKEND_ID]
+        [
+            AMD_QUEUE_BACKEND_ID,
+            NVIDIA_GRAPH_BACKEND_ID,
+            APPLE_GRAPH_BACKEND_ID
+        ]
     );
     for backend in [
         AMD_QUEUE_BACKEND_ID,

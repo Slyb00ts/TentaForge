@@ -1295,6 +1295,42 @@ kernel void g_maxpool(GRAPH_ARGS) {
     DST(0, 1)[id] = nan ? NAN : best;
 }
 
+// The linear Resize of a plane (profile version 8; the host's taps, `tenta_schedule::graph::resize_linear_axis`), one
+// result element a thread: (a00 * wx0 + a01 * wx1) * wy0 + (a10 * wx0 + a11 * wx1) * wy1, each product and each sum
+// one binary32 rounding (the file contracts nothing), the first tap's term the left operand of every sum. w: 0/1
+// destination, 2/3 source, 6 result rows, 7 result columns, 8 a source plane's elements, 9 total, 10 the taps of the
+// result rows in geometry (four words a row: the first tap's element offset, already a row of the source's width, the
+// second's, the first weight's bits, the second's), 11 the taps of the result columns (the same four words, offsets
+// in elements).
+// A product and a sum that answer their first NaN operand, quieted, as the host's binary32 does (the Apple GPU's own
+// arithmetic answers one NaN whatever its operands carry); a NaN they make of numbers is the device's.
+inline float resize_product(float a, float w) {
+    return isnan(a) ? as_type<float>(as_type<uint>(a) | 0x00400000u) : a * w;
+}
+inline float resize_sum(float a, float b) {
+    return isnan(a) ? a : (isnan(b) ? b : a + b);
+}
+
+kernel void g_resize_linear(GRAPH_ARGS) {
+    if (id >= g.w[9]) {
+        return;
+    }
+    const uint columns = g.w[7];
+    const uint per_plane = g.w[6] * columns;
+    const uint plane = id / per_plane;
+    const uint at = id - plane * per_plane;
+    const uint row = at / columns;
+    const uint column = at - row * columns;
+    device const uint *y = geometry + g.w[10] + 4u * row;
+    device const uint *x = geometry + g.w[11] + 4u * column;
+    device const float *src = SRC(2, 3) + plane * g.w[8];
+    const float wx0 = as_type<float>(x[2]);
+    const float wx1 = as_type<float>(x[3]);
+    const float upper = resize_sum(resize_product(src[y[0] + x[0]], wx0), resize_product(src[y[0] + x[1]], wx1));
+    const float lower = resize_sum(resize_product(src[y[1] + x[0]], wx0), resize_product(src[y[1] + x[1]], wx1));
+    DST(0, 1)[id] = resize_sum(resize_product(upper, as_type<float>(y[2])), resize_product(lower, as_type<float>(y[3])));
+}
+
 // One element a thread, read through per-axis offset maps: element i of the result has the
 // multi-index (i_0 .. i_{r-1}) over the result extents, and reads the source at the sum of
 // geometry[map_k + i_k]. w: 0/1 destination, 2/3 source a, 4/5 source b, 6 rank, 7 total, 8 op

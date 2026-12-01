@@ -156,13 +156,15 @@ fn c1_the_original_entries_resolve_with_the_golden_identities_and_rules() {
             .map(|r| r.target.clone())
             .collect()
     };
-    // the wider entry is the CPU's and the backends' whose kernel holds the definition's bits: AMD and NVIDIA
+    // the wider entry is the CPU's and the backends' whose kernel holds the definition's bits: AMD, NVIDIA and the Apple GPU
     let amd = BackendId::new(tenta_ir::onnx_registry::AMD_BACKEND_ID).expect("backend");
     let nvidia = BackendId::new(tenta_ir::onnx_registry::NVIDIA_BACKEND_ID).expect("backend");
+    let apple = BackendId::new(tenta_ir::onnx_registry::APPLE_GPU_BACKEND_ID).expect("backend");
     assert_eq!(
         natives(wide),
         [
             RealizationTarget::NativeRegion(amd),
+            RealizationTarget::NativeRegion(apple),
             RealizationTarget::NativeRegion(cpu.clone()),
             RealizationTarget::NativeRegion(nvidia)
         ]
@@ -171,7 +173,11 @@ fn c1_the_original_entries_resolve_with_the_golden_identities_and_rules() {
         tenta_ir::onnx_registry::RESIZE_LINEAR_GPU_CLASSES,
         [
             (tenta_ir::onnx_registry::AMD_BACKEND_ID, "exact"),
-            (tenta_ir::onnx_registry::NVIDIA_BACKEND_ID, "exact")
+            (tenta_ir::onnx_registry::NVIDIA_BACKEND_ID, "exact"),
+            (
+                tenta_ir::onnx_registry::APPLE_GPU_BACKEND_ID,
+                "exact-or-flush"
+            )
         ]
     );
     // the original keeps every backend's claim

@@ -271,6 +271,7 @@ pub(crate) struct GraphEngine {
     conv_tap: MetalPipeline,
     conv_row: MetalPipeline,
     conv_row_chained: MetalPipeline,
+    resize_linear: MetalPipeline,
     conv_matrix: MetalPipeline,
     conv_matrix_chained: MetalPipeline,
     conv_strided: MetalPipeline,
@@ -583,6 +584,7 @@ impl GraphEngine {
             conv_tap: device.pipeline(&library, "g_conv_tap")?,
             conv_row: device.pipeline(&library, "g_conv_row")?,
             conv_row_chained: device.pipeline_with(&library, "g_conv_row_chained", &[])?,
+            resize_linear: device.pipeline(&library, "g_resize_linear")?,
             conv_matrix: device.pipeline(&library, "g_conv_mu")?,
             conv_matrix_chained: device.pipeline_with(&library, "g_conv_mu_chained", &[])?,
             conv_strided: device.pipeline(&library, "g_conv_mu_s2")?,
@@ -1606,6 +1608,7 @@ impl GraphEngine {
             &self.byte_table,
             &self.conv_row,
             &self.conv_row_chained,
+            &self.resize_linear,
         ]);
         all.extend(
             self.fixed
@@ -1614,6 +1617,62 @@ impl GraphEngine {
                 .map(|held| &held.pipeline),
         );
         all
+    }
+
+    /// **A linear Resize's dispatch** (profile version 8): the taps of the result rows and columns are the host's
+    /// (`tenta_schedule::graph::resize_linear_axis`), written into the geometry as four words a coordinate (the two
+    /// taps' element offsets, a row's already multiplied by the source's width, and the two weights' bits), one thread
+    /// a result element. Only the plane's two axes are interpolated: the batch and channel extents stay.
+    pub(crate) fn resize_linear_step<'e>(
+        &'e self,
+        mut words: [u32; WORDS],
+        x_dims: &[u64],
+        out_dims: &[u64],
+        scales: &[u32],
+        geometry: &mut Vec<u32>,
+    ) -> Result<Step<'e>, MetalError> {
+        let (&[n, c, height, width], &[on, oc, rows, columns], &[sn, sc, sh, sw]) =
+            (x_dims, out_dims, scales)
+        else {
+            return Err(invalid("a linear Resize that is not of a plane"));
+        };
+        if on != n || oc != c || sn != 1.0_f32.to_bits() || sc != 1.0_f32.to_bits() {
+            return Err(invalid("a linear Resize across the batch or the channels"));
+        }
+        let (Some(row_taps), Some(column_taps)) = (
+            tenta_schedule::graph::resize_linear_axis(height, rows, f32::from_bits(sh)),
+            tenta_schedule::graph::resize_linear_axis(width, columns, f32::from_bits(sw)),
+        ) else {
+            return Err(invalid("a linear Resize's scale"));
+        };
+        let total = word(n * c * rows * columns)?;
+        words[6] = word(rows)?;
+        words[7] = word(columns)?;
+        words[8] = word(height * width)?;
+        words[9] = total;
+        words[10] = word(geometry.len() as u64)?;
+        for tap in &row_taps {
+            geometry.extend_from_slice(&[
+                word(tap.first * width)?,
+                word(tap.second * width)?,
+                tap.first_weight.to_bits(),
+                tap.second_weight.to_bits(),
+            ]);
+        }
+        words[11] = word(geometry.len() as u64)?;
+        for tap in &column_taps {
+            geometry.extend_from_slice(&[
+                word(tap.first)?,
+                word(tap.second)?,
+                tap.first_weight.to_bits(),
+                tap.second_weight.to_bits(),
+            ]);
+        }
+        Ok(Step {
+            pipeline: &self.resize_linear,
+            words,
+            threads: total as usize,
+        })
     }
 
     /// The dispatches of node `node`: one, except a Concat's, which writes each operand into its
@@ -2069,11 +2128,12 @@ impl GraphEngine {
                 })
             }
             GraphOp::Resize { scales, linear } => {
-                // admission refuses it below profile 8, which this backend does not declare
-                if *linear {
-                    return Err(invalid("a linear Resize"));
-                }
                 let x = read(0)?;
+                if *linear {
+                    let x_dims = dims(x)?;
+                    set_home(&mut words, 2, homes.of(x)?);
+                    return self.resize_linear_step(words, &x_dims, &out_dims, scales, geometry);
+                }
                 let x_dims = dims(x)?;
                 set_home(&mut words, 2, homes.of(x)?);
                 let strides = row_major_strides(&x_dims);

@@ -625,10 +625,15 @@ pub fn onnx_declaration(
 /// 2026-12-01), each with the class of its sums against the CPU oracle. A backend is written here when its kernel holds
 /// the definition's bits (`tenta_schedule::graph::resize_linear_axis`) on its device: AMD since 2026-12-01
 /// (`emitter::graph_device_tests::the_linear_resize_is_the_definition_on_the_card`), NVIDIA since 2026-12-01 (its
-/// `tests/graph_resize_linear.rs`, on the GB10). The shared admission's table of
+/// `tests/graph_resize_linear.rs`, on the GB10), the Apple GPU since 2026-12-01, whose arithmetic flushes a subnormal, so its
+/// class is the flush variant (`graph_resize_tests::the_linear_resize_is_the_definition_on_the_device`: every other bit, a
+/// NaN's payload included). The shared admission's table of
 /// the same backends is `tenta_schedule::graph::RESIZE_LINEAR_BACKENDS`, held equal to this one by a control there.
-pub const RESIZE_LINEAR_GPU_CLASSES: [(&str, &str); 2] =
-    [(AMD_BACKEND_ID, "exact"), (NVIDIA_BACKEND_ID, "exact")];
+pub const RESIZE_LINEAR_GPU_CLASSES: [(&str, &str); 3] = [
+    (AMD_BACKEND_ID, "exact"),
+    (NVIDIA_BACKEND_ID, "exact"),
+    (APPLE_GPU_BACKEND_ID, "exact-or-flush"),
+];
 
 /// Registers a schema table's entries with the realizations listed for them.
 ///

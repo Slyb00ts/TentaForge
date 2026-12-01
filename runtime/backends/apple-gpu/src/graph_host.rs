@@ -78,7 +78,7 @@ impl From<AppleRefusal> for MetalGraphError {
 }
 
 /// The versions of the `onnx-graph` profile this backend runs.
-const VERSIONS: [u32; 7] = [1, 2, 3, 4, 5, 6, 7];
+const VERSIONS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 pub(crate) fn hash_repr(hash: &ContentHash) -> Result<ContentHashRepr, MetalGraphError> {
     ContentHashRepr::of(hash).map_err(|_| MetalGraphError::Invalid("content hash"))
