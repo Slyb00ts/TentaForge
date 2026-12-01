@@ -990,6 +990,8 @@ const QWEN3_ASR_PROFILE_NAME: &str = "qwen3-asr";
 /// The routed-stream profile (ADR-0016 amendment of 2026-11-12, ADR-0068 §13.4): the device crate's
 /// `stream_profile::NAME`, which `tenta-serving`'s test compares with this one.
 pub const ROUTED_STREAM_PROFILE_NAME: &str = "qwen4-exp";
+/// The post-norm cross-encoder's profile (ADR-0043 amendment of 2026-12-01): kind 15, every tensor `F32` as released.
+pub const POST_NORM_PROFILE_NAME: &str = "post-norm-encoder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentProfileKind {
@@ -1394,8 +1396,8 @@ impl ResidentProfile {
     }
 }
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 15]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 15]>> =
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 16]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 16]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1415,6 +1417,7 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
             let routed_body = fixed_profile_body(ResidentProfileKind::RoutedExperts)?;
             let asr_body = fixed_profile_body(ResidentProfileKind::Qwen3Asr)?;
             let stream_body = fixed_profile_body(ResidentProfileKind::RoutedStream)?;
+            let post_norm_body = fixed_profile_body(ResidentProfileKind::PostNormEncoder)?;
             Ok([
                 ResidentProfile {
                     name: DENSE_PROFILE_NAME,
@@ -1572,6 +1575,16 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     body: stream_body,
                     body_hash: profile_hash(
                         "69e5c66060f66dc6757bb175adde2d28ed2eea696e6e6724a8d2eebd0dcdee75",
+                    )?,
+                    schema_ref: profile_schema_ref()?,
+                },
+                // ADR-0043 amendment of 2026-12-01: the post-norm cross-encoder, one `F32` row.
+                ResidentProfile {
+                    name: POST_NORM_PROFILE_NAME,
+                    version: 1,
+                    body: post_norm_body,
+                    body_hash: profile_hash(
+                        "a9c5c42bfe92383d5781c28aa6f194731076bc5c2b219fc1137a5631570658b1",
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
@@ -2509,7 +2522,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 15);
+        assert_eq!(profiles.len(), 16);
         let expected = [
             (
                 "amd-dense-native",
@@ -2586,9 +2599,14 @@ mod tests {
                 include_bytes!("../goldens/qwen4-exp-v1.bin").as_slice(),
                 "69e5c66060f66dc6757bb175adde2d28ed2eea696e6e6724a8d2eebd0dcdee75",
             ),
+            (
+                "post-norm-encoder",
+                include_bytes!("../goldens/post-norm-encoder-v1.bin").as_slice(),
+                "a9c5c42bfe92383d5781c28aa6f194731076bc5c2b219fc1137a5631570658b1",
+            ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2; the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {

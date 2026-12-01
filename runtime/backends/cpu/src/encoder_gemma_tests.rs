@@ -251,6 +251,7 @@ pub(crate) fn gemma_literal() -> (ResidentMetadata, Vec<u8>, Vec<u8>) {
         vision: None,
         audio: None,
         routed_stream: None,
+        post_norm: None,
         moe: None,
         sources,
         layers,

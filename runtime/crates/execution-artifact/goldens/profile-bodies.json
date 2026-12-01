@@ -904,6 +904,33 @@
       "body_bytes": 205,
       "body_sha256": "69e5c66060f66dc6757bb175adde2d28ed2eea696e6e6724a8d2eebd0dcdee75",
       "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000e0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000e00000003000000010000000100000001000000020000000100000001000000000000000200000000000000005e0000005f0000002000000011000000100000001000000000000000100000000004000000b40000005f000000200000001100000010000000100000000000000010000000000400000000000000"
+    },
+    {
+      "name": "post-norm-encoder",
+      "version": 1,
+      "body_schema_name": "tentaforge-amd-resident-profile",
+      "body_schema_version": 1,
+      "schema_ref_name": "tentaforge-profile-schema",
+      "schema_ref_version": 1,
+      "schema_ref_sha256": "4ec20ed43805bdb6db73c4ea8276216bd51235e6959b996d93bd885b36a21a8a",
+      "format_rows": [
+        [
+          0,
+          0,
+          1,
+          4,
+          1,
+          1,
+          0,
+          4,
+          0,
+          0
+        ]
+      ],
+      "name_len": 17,
+      "body_bytes": 131,
+      "body_sha256": "a9c5c42bfe92383d5781c28aa6f194731076bc5c2b219fc1137a5631570658b1",
+      "body_hex": "74656e7461666f7267652d616d642d7265736964656e742d70726f66696c652f31010000000f0000001f0074656e7461666f7267652d616d642d7265736964656e742d70726f66696c6501000000010000000f000000010000000000000000000000010000000400000001000000010000000000000004000000000000000000000000"
     }
   ],
   "gemma_attention_v2": {
@@ -1157,5 +1184,20 @@
     },
     "body_bytes": 532,
     "body_sha256": "80de9ce487c8768280b85b33f3319e1747678eaad02f282ea7afb01398a444e6"
+  },
+  "post_norm_v9": {
+    "note": "the post-norm block of metadata version 9 for the Polish reranker's geometry: hidden, heads, feed_forward, layers, positions, vocabulary, then the f32 bits of the LayerNorm epsilon, then the classifier's outputs",
+    "fields": [
+      1024,
+      16,
+      4096,
+      24,
+      8192,
+      128064
+    ],
+    "epsilon": 1e-05,
+    "classes": 1,
+    "body_bytes": 32,
+    "body_sha256": "9ed0908fa1255250291ed7fb10699a62e0af4dd211fd1a22268480f1f9e98add"
   }
 }

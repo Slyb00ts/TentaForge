@@ -916,6 +916,7 @@ pub fn whisper_resident_metadata(
         vision: None,
         audio: None,
         routed_stream: None,
+        post_norm: None,
         moe: None,
         sources,
         layers,

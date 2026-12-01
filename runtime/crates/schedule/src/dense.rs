@@ -529,6 +529,7 @@ mod geometry_tests {
             vision: None,
             audio: None,
             routed_stream: None,
+            post_norm: None,
             moe: None,
             model_snapshot_hash: hash(2),
             architecture_name: "llama".to_owned(),

@@ -94,6 +94,11 @@ pub use voice::*;
 mod vision;
 pub use vision::*;
 
+/// The post-norm cross-encoder's metadata version 9 (ADR-0043 amendment of 2026-12-01).
+#[path = "post_norm.rs"]
+mod post_norm;
+pub use post_norm::*;
+
 /// The Qwen3-ASR profile's metadata version 7 (ADR-0016 amendment of 2026-11-05, TF-P02-104).
 #[path = "asr.rs"]
 mod asr;
@@ -243,6 +248,8 @@ pub struct ResidentMetadata {
     pub moe: Option<MoeMetadata>,
     /// Metadata version 8's stream block: present exactly under `qwen4-exp`.
     pub routed_stream: Option<StreamMetadata>,
+    /// Metadata version 9's post-norm block: present exactly under `post-norm-encoder`.
+    pub post_norm: Option<PostNormMetadata>,
     pub sources: Vec<ResidentMetadataSource>,
     pub layers: Vec<ResidentLayerMetadata>,
     pub head_source_index: u32,
@@ -273,6 +280,7 @@ impl ResidentMetadata {
             6 => MOE_METADATA_DOMAIN,
             7 => ASR_METADATA_DOMAIN,
             8 => STREAM_METADATA_DOMAIN,
+            9 => POST_NORM_METADATA_DOMAIN,
             _ => RESIDENT_METADATA_DOMAIN,
         });
         writer.u32(self.metadata_version);
@@ -343,6 +351,12 @@ impl ResidentMetadata {
                 .as_ref()
                 .ok_or_else(|| refusal("metadata version 8 carries the stream block"))?
                 .encode(&mut writer)?;
+        }
+        if self.metadata_version == 9 {
+            self.post_norm
+                .as_ref()
+                .ok_or_else(|| refusal("metadata version 9 carries the post-norm block"))?
+                .encode(&mut writer);
         }
         writer.u32(self.sources.len() as u32);
         for source in &self.sources {
@@ -452,6 +466,7 @@ impl ResidentMetadata {
             domain if domain == MOE_METADATA_DOMAIN => 6,
             domain if domain == ASR_METADATA_DOMAIN => 7,
             domain if domain == STREAM_METADATA_DOMAIN => 8,
+            domain if domain == POST_NORM_METADATA_DOMAIN => 9,
             _ => return Err(refusal("resident metadata domain is invalid")),
         };
         let metadata_version = reader.u32()?;
@@ -534,6 +549,11 @@ impl ResidentMetadata {
         } else {
             None
         };
+        let post_norm = if metadata_version == 9 {
+            Some(PostNormMetadata::decode(&mut reader)?)
+        } else {
+            None
+        };
         let source_count = bounded_count(&mut reader, MAX_SOURCES, 152, "source")?;
         let mut sources = try_vec_with_capacity(source_count, "source allocation failed")?;
         for _ in 0..source_count {
@@ -605,6 +625,7 @@ impl ResidentMetadata {
             audio,
             moe,
             routed_stream,
+            post_norm,
             sources,
             layers,
             head_source_index: reader.u32()?,
@@ -653,6 +674,16 @@ impl ResidentMetadata {
             .first()
             .map(|recipe| recipe.formats.as_slice())
             .unwrap_or_default();
+        // **A post-norm encoder is held to its own table** (ADR-0043 amendment of 2026-12-01): the post-norm block
+        // decides its sources; it has no layers and no regions. Its block belongs to it alone.
+        if profile_kind == ResidentProfileKind::PostNormEncoder {
+            return post_norm::validate_structure(self, context, formats);
+        }
+        if self.post_norm.is_some() {
+            return Err(refusal(
+                "the post-norm block is not admitted under this profile",
+            ));
+        }
         // **Whisper is held to its own table** (ADR-0016 amendment of 2026-10-27): the speech block
         // decides its shape, sources, layers and regions, and no rule below applies to it.
         if profile_kind == ResidentProfileKind::WhisperEncoderDecoder {
@@ -3059,6 +3090,9 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
     if metadata.vision.is_some() && metadata.metadata_version == 5 {
         checked_add(&mut length, VisionMetadata::encoded_len())?;
     }
+    if metadata.post_norm.is_some() && metadata.metadata_version == 9 {
+        checked_add(&mut length, PostNormMetadata::encoded_len())?;
+    }
     if metadata.audio.is_some() && metadata.metadata_version == 7 {
         checked_add(&mut length, AsrMetadata::encoded_len())?;
     }
@@ -3671,7 +3705,7 @@ mod tests {
                 panic!("Whisper has its own fixture (speech_tests)")
             }
             ResidentProfileKind::PostNormEncoder => {
-                panic!("the post-norm encoder has no resident layout yet")
+                panic!("the post-norm encoder has its own fixture (post_norm_tests)")
             }
         };
         let converted = converted_qwen3.is_some();
@@ -3794,6 +3828,7 @@ mod tests {
             vision: None,
             audio: None,
             routed_stream: None,
+            post_norm: None,
             moe: None,
             model_snapshot_hash: model_snapshot_hash.clone(),
             architecture_name,
@@ -4162,6 +4197,7 @@ mod tests {
             vision: None,
             audio: None,
             routed_stream: None,
+            post_norm: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 43),
             architecture_name: String::new(),

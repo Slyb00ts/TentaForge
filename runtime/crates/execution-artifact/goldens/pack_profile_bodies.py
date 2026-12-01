@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # File: pack_profile_bodies.py
-# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block and the qwen4-exp stream block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
+# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block and the post-norm encoder block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
 # Example: python3 pack_profile_bodies.py --write
 # =============================================================================
 
@@ -37,6 +37,7 @@ PROFILE_KINDS = {
     "routed-experts": 11,
     "qwen3-asr": 12,
     "qwen4-exp": 14,
+    "post-norm-encoder": 15,
 }
 
 MASK64 = (1 << 64) - 1
@@ -278,6 +279,24 @@ def main() -> None:
     elif golden.read_bytes() != block:
         raise SystemExit("qwen4-exp-stream-v8.bin differs from the packed block")
     print(f"qwen4-exp-stream-v8 bytes={len(block)} sha256={digest}")
+    post_norm = data["post_norm_v9"]
+    block = struct.pack("<6I", *post_norm["fields"])
+    block += struct.pack("<f", post_norm["epsilon"])
+    block += struct.pack("<I", post_norm["classes"])
+    digest = hashlib.sha256(block).hexdigest()
+    if "body_sha256" not in post_norm:
+        if not arguments.write:
+            raise SystemExit("the post-norm block has no recorded digest; run with --write")
+        post_norm["body_bytes"] = len(block)
+        post_norm["body_sha256"] = digest
+    if len(block) != post_norm["body_bytes"] or digest != post_norm["body_sha256"]:
+        raise SystemExit("the post-norm block differs from the recorded one")
+    golden = here / "post-norm-v9.bin"
+    if arguments.write:
+        golden.write_bytes(block)
+    elif golden.read_bytes() != block:
+        raise SystemExit("post-norm-v9.bin differs from the packed block")
+    print(f"post-norm-v9 bytes={len(block)} sha256={digest}")
     if arguments.write:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 

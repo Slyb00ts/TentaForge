@@ -388,6 +388,7 @@ mod tests {
             vision: None,
             audio: None,
             routed_stream: None,
+            post_norm: None,
             moe: None,
             model_snapshot_hash: tenta_core_types::ContentHash::new(
                 tenta_core_types::SchemaId::new("model-snapshot", 1).expect("a schema"),

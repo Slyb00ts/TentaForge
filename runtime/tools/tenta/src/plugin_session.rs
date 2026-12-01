@@ -1970,10 +1970,14 @@ impl PreparedModelConstruction {
                 self.refuse(SourceSlotCause::Producer);
                 return false;
             }
-            if let Some(ProducerPass::Sequential(cause)) = production
-                .pass()
-                .filter(|pass| **pass != ProducerPass::Sequential(SequentialCause::RoutedExperts))
-            {
+            if let Some(ProducerPass::Sequential(cause)) = production.pass().filter(|pass| {
+                !matches!(
+                    **pass,
+                    ProducerPass::Sequential(
+                        SequentialCause::RoutedExperts | SequentialCause::PostNormEncoder
+                    )
+                )
+            }) {
                 eprintln!("tenta load warning: the manifest was produced sequentially ({cause:?})");
             }
             true
@@ -2057,6 +2061,17 @@ impl PreparedModelConstruction {
                 // a routed-experts load begins with its resident metadata's snapshot, the one
                 // `produce_routed`'s manifest names
                 match tenta_serving::moe_artifact::routed_load_snapshot(model) {
+                    Ok(snapshot) => self.snapshot_repr = Some(snapshot),
+                    Err(refusal) => {
+                        self.snapshot_refusal = Some(refusal);
+                        self.refuse(SourceSlotCause::Snapshot);
+                        return false;
+                    }
+                }
+            } else if tenta_serving::post_norm_artifact::is_post_norm(model.profile()) {
+                // a post-norm load begins with its resident metadata's snapshot, the one
+                // `produce_post_norm`'s manifest names
+                match tenta_serving::post_norm_artifact::post_norm_load_snapshot(model) {
                     Ok(snapshot) => self.snapshot_repr = Some(snapshot),
                     Err(refusal) => {
                         self.snapshot_refusal = Some(refusal);
@@ -8549,13 +8564,19 @@ impl PluginSession {
     /// began with): `AdmittedModel::snapshot` refuses a routed file by name, and since the composition reads this
     /// shape (26e76fdd2, 2026-11-07) that refusal ended every `serve` and `run` of a routed model after its load
     /// (`the admitted model's snapshot: ... a routed-experts model's load snapshot is its resident metadata's`; found
-    /// by the first served start of OLMoE with a host key/value store, 2026-11-25).
+    /// by the first served start of OLMoE with a host key/value store, 2026-11-25). **A post-norm encoder's** is its
+    /// load snapshot's for the same reason (`post_norm_artifact::post_norm_load_snapshot`).
     pub(crate) fn model_shape(&self) -> io::Result<ModelShapeRepr> {
         let model = self.model_handle()?;
         if tenta_serving::moe_artifact::is_routed(model.profile()) {
             return tenta_serving::moe_artifact::routed_load_snapshot(&model)
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the routed model's load snapshot", &refusal));
+        }
+        if tenta_serving::post_norm_artifact::is_post_norm(model.profile()) {
+            return tenta_serving::post_norm_artifact::post_norm_load_snapshot(&model)
+                .map(|snapshot| snapshot.shape)
+                .map_err(|refusal| refused("the post-norm model's load snapshot", &refusal));
         }
         let snapshot = model
             .snapshot()
@@ -12578,6 +12599,15 @@ mod tests {
             .count(),
             1,
             "the session's shape of a routed model is not its load snapshot's"
+        );
+        assert_eq!(
+            flat.matches(
+                "if tenta_serving::post_norm_artifact::is_post_norm(model.profile()) { return \
+                 tenta_serving::post_norm_artifact::post_norm_load_snapshot(&model) .map(|snapshot| snapshot.shape)"
+            )
+            .count(),
+            1,
+            "the session's shape of a post-norm model is not its load snapshot's"
         );
     }
 

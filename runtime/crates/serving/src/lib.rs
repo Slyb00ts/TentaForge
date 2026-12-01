@@ -169,6 +169,7 @@ pub(crate) mod osfs;
 pub mod piper_artifact;
 pub mod placement;
 pub mod ports;
+pub mod post_norm_artifact;
 pub mod prefix_cache;
 pub mod prefix_cache_server;
 pub mod prefix_persist;

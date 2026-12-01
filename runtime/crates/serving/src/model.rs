@@ -965,6 +965,15 @@ impl AdmittedModel {
 
     /// Creates the immutable identity used by a production manifest.
     pub fn snapshot(&self) -> ServingResult<AdmittedModelSnapshot> {
+        if crate::post_norm_artifact::is_post_norm(self.profile) {
+            // one snapshot a model: a post-norm file's is its resident metadata's
+            return Err(ServingRefusal::ModelAdmissionRefused {
+                subject: "model snapshot",
+                reason: "a post-norm encoder's load snapshot is its resident metadata's \
+                         (post_norm_artifact::post_norm_load_snapshot)"
+                    .to_owned(),
+            });
+        }
         if crate::moe_artifact::is_routed(self.profile) {
             // one snapshot a model: a routed file's is its resident metadata's
             return Err(ServingRefusal::ModelAdmissionRefused {

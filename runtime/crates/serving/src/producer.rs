@@ -569,6 +569,59 @@ impl ManifestProducer {
         })
     }
 
+    /// **The post-norm manifest of an admitted file** (kind 15, ADR-0043 amendment of 2026-12-01):
+    /// [`crate::post_norm_artifact::post_norm_resident`]'s metadata of the admitted document under `binding_schema`
+    /// (`decode-v1`), every source copied as the file stores it (`F32`), cut into leaves through the same pass every
+    /// other manifest's leaves come from, then the manifest [`tenta_execution_artifact::post_norm_manifest`] finalizes
+    /// over them. The writes it describes are [`ProducedManifest::upload`]'s, as for any other manifest.
+    ///
+    /// # Errors
+    ///
+    /// A document that is not a post-norm encoder the profile admits, or a tensor whose bytes are not the ones
+    /// admission hashed.
+    pub fn produce_post_norm(
+        model: &AdmittedModel,
+        binding_schema: &BindingSchema,
+    ) -> ServingResult<ProducedManifest> {
+        let expected = BindingSchemaExpectation {
+            id: binding_schema.id().as_str().to_owned(),
+            version: binding_schema.version().get(),
+            hash: binding_schema.canonical_hash().clone(),
+        };
+        let resident = crate::post_norm_artifact::post_norm_resident_of(model, &expected)?;
+        let sources = resident.metadata.sources.clone();
+        let leaves = leaves_of(model, &sources, None)?;
+        let profile = crate::post_norm_artifact::post_norm_profile()?;
+        let manifest = tenta_execution_artifact::post_norm_manifest(
+            &resident.metadata,
+            &resident.metadata_bytes,
+            profile,
+            &expected,
+            leaves,
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let decoded = ResidentMetadata::decode(
+            &resident.metadata_bytes,
+            &ResidentMetadataContext {
+                profile,
+                manifest: Some(&manifest),
+                admitted_source: &resident.admitted,
+                expected_model_snapshot: &resident.metadata.model_snapshot_hash,
+                expected_binding_schema: &expected,
+            },
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let content_address = manifest
+            .content_address()
+            .map_err(|error| refusal(error.to_string()))?;
+        Ok(ProducedManifest {
+            manifest,
+            metadata: resident.metadata_bytes,
+            resident: decoded,
+            content_address,
+        })
+    }
+
     /// **The binding schema a routed-stream manifest is produced against**: `decode-routed-stream`,
     /// version 1, with no fields (ADR-0068 §13.4, the ADR-0016 amendment of 2026-11-12: schedule
     /// class 5 has a binding schema of its own). `tenta-execution-artifact` pins its canonical hash
@@ -681,6 +734,11 @@ impl ManifestProducer {
         early: Option<EarlyPass>,
         bridges: WeightBridges,
     ) -> ServingResult<ProducedManifest> {
+        // a post-norm encoder places its tensors by its own table (ADR-0043 amendment of 2026-12-01); it has no
+        // overlapped pass and no weight bridge (every tensor is `F32` as released)
+        if crate::post_norm_artifact::is_post_norm(model.profile()) {
+            return Self::produce_post_norm(model, binding_schema);
+        }
         let snapshot = model.snapshot()?;
         let descriptors = sorted_descriptors(model);
         let profile_kind = profile_kind(snapshot.profile())?;
@@ -724,6 +782,7 @@ impl ManifestProducer {
             vision: None,
             audio: None,
             routed_stream: None,
+            post_norm: None,
             moe: None,
             model_snapshot_hash: snapshot.hash().clone(),
             architecture_name: architecture_name(profile_kind).to_owned(),
@@ -851,6 +910,9 @@ pub enum SequentialCause {
     /// A routed-experts file: its producer converts the expert tensors plane by plane after
     /// admission, so no overlapped pass runs (by design, not a fallback).
     RoutedExperts,
+    /// A post-norm encoder (ADR-0043 amendment of 2026-12-01): its producer places the file's tensors by its own
+    /// table after admission, so no overlapped pass runs (by design, not a fallback).
+    PostNormEncoder,
 }
 
 /// The one early-pass shape [`overlap_admission`] runs: [`early_pass`] in production.
@@ -993,6 +1055,10 @@ fn overlap_admission<M, E>(
                 }
                 if crate::moe_artifact::is_routed(directory.profile) {
                     cause = SequentialCause::RoutedExperts;
+                    return;
+                }
+                if crate::post_norm_artifact::is_post_norm(directory.profile) {
+                    cause = SequentialCause::PostNormEncoder;
                     return;
                 }
                 // A Windows duplicate shares the file cursor (`seek_read` moves it), so the
@@ -4265,6 +4331,60 @@ mod tests {
         assert_eq!(weights_end(&tensors[2..]), 0, "no weights, no arena");
     }
 
+    /// **The converted Polish reranker is admitted by its frozen identity and produced through the post-norm road**
+    /// (ignored: it reads the 1.77 GB file twice). The admitted file's general snapshot is refused by name (one snapshot
+    /// a model), the manifest decodes back to itself with one tensor a source, its snapshot is the load snapshot the
+    /// session begins with, and every leaf covers its tensor's `F32` bytes.
+    #[test]
+    #[ignore = "reads the converted 1.77 GB Polish reranker without a device"]
+    fn producer_emits_and_decodes_the_post_norm_manifest_of_the_reranker() {
+        let path = tenta_test_models::path("bench/polish-reranker-roberta-v3-f32.gguf");
+        let mut original = crate::model::ModelAdmissionBody::prepare();
+        assert!(
+            crate::model::AdmittedModel::admit(&mut original, Path::new(path)),
+            "admitted: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = original.model().expect("admitted reranker");
+        assert_eq!(
+            model.profile(),
+            FrozenModelProfile::PolishRerankerRobertaV3F32
+        );
+        assert!(
+            model
+                .snapshot()
+                .expect_err("one snapshot a model")
+                .to_string()
+                .contains("post_norm_load_snapshot")
+        );
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        let produced = ManifestProducer::produce(model, &schema).expect("produced manifest");
+        let manifest = produced.manifest();
+        let decoded = ExecutionManifest::decode(&manifest.encode().expect("encoded"))
+            .expect("decoded manifest");
+        assert_eq!(&decoded, manifest);
+        assert_eq!(manifest.tensors.len(), 392);
+        assert_eq!(manifest.schedule_class, 1);
+        assert_eq!(produced.resident_metadata().metadata_version, 9);
+        let load =
+            crate::post_norm_artifact::post_norm_load_snapshot(model).expect("load snapshot");
+        assert_eq!(
+            load.snapshot_hash,
+            tenta_device::plugin::repr::ContentHashRepr::of(&manifest.model_snapshot_hash)
+                .expect("a hash")
+        );
+        for tensor in &manifest.tensors {
+            assert_eq!(
+                u64::try_from(tensor.chunks.len()).expect("a count"),
+                tensor
+                    .length
+                    .div_ceil(tenta_execution_artifact::TREE_CHUNK_BYTES),
+                "{}",
+                tensor.name
+            );
+        }
+    }
+
     #[test]
     #[ignore = "reads the canonical 290 MiB Gemma text model without a device"]
     fn producer_emits_and_decodes_a_gemma_manifest_from_the_retained_file() {
@@ -4636,6 +4756,7 @@ mod tests {
             vision: None,
             audio: None,
             routed_stream: None,
+            post_norm: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 3),
             architecture_name: architecture_name(profile).to_owned(),
