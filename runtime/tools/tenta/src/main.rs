@@ -15185,6 +15185,19 @@ const fn weights_in_host_of(
 /// # Errors
 ///
 /// A written `--vram` or `--ram` on a backend whose device has memory of its own.
+/// **The device ceiling a graph or voice command holds** (the ADR-0047 amendment of 2026-12-01): `serve`'s `--vram`
+/// always, a one-shot command's by [`one_shot_ceiling_of`].
+///
+/// # Errors
+///
+/// As [`one_shot_ceiling_of`].
+fn graph_ceiling_of(arguments: &Arguments) -> io::Result<Option<memory_ceiling::MemoryCeiling>> {
+    if matches!(arguments.command, Command::Serve) {
+        return Ok(Some(memory_ceiling::MemoryCeiling::device(arguments.vram)));
+    }
+    one_shot_ceiling_of(arguments)
+}
+
 fn one_shot_ceiling_of(arguments: &Arguments) -> io::Result<Option<memory_ceiling::MemoryCeiling>> {
     if !one_shot_under_a_ceiling(arguments.command) {
         return Ok(None);
@@ -19062,8 +19075,16 @@ fn execute_graphs(
     }
     let quota = backend::graph_class_quota(arguments.backend);
     let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?;
+    // **The ceiling over everything this server holds on the device** (`--vram`, owner decision of
+    // 2026-11-12), as a text server sets it: the report the graph account reads holds the device's
+    // free memory under it (the ADR-0047 amendment of 2026-12-01: no class cap stands in for it). A
+    // one-shot `run` holds one only where the device's memory is the host's own (owner decision of
+    // 2026-11-19), as every one-shot command does.
+    if let Some(ceiling) = graph_ceiling_of(arguments)? {
+        host.hold_under(ceiling);
+    }
     let device = host.open_graph_device()?;
-    let capabilities = device.capabilities()?;
+    let capabilities = host.graph_report_under_the_ceiling(device.capabilities()?)?;
     // One tier (the CPU, Apple's unified memory): one limit. Two tiers (AMD): a device limit for
     // what the graphs hold on the card and a host limit for the host side (S6 packet §8).
     let limits = tenta_serving::placement::graph_limit_of_report(
@@ -26819,7 +26840,11 @@ mod ",
             "if one_shot_ceiling.is_some() { host.read_the_loading_card_under_the_ceiling()?; \
              hold_a_one_shots_ram_ceiling(arguments, &host)?; }"
         ));
-        assert_eq!(flat.matches("host.hold_under(ceiling);").count(), 1);
+        // (twice: a one-shot's, and a graph command's, `graph_ceiling_of`, which is `serve`'s `--vram` or this one)
+        assert_eq!(flat.matches("host.hold_under(ceiling);").count(), 2);
+        assert!(flat.contains(
+            "if let Some(ceiling) = graph_ceiling_of(arguments)? { host.hold_under(ceiling); }"
+        ));
         // `serve` asks its card about a withdrawn prompt right after its ceiling is set, before anything reads the pass
         assert!(flat.contains(concat!(
             "host.hold_under(memory_ceiling::MemoryCeiling::device(arguments.vram)); ",
@@ -33769,8 +33794,9 @@ fn one_budget_applies(",
     }
 
     /// **What each backend brings to a graph server** (TF-P02-080 S6-A): the realization id the
-    /// IR registry claims for it, the class quota its account is capped by (1 GiB for a GPU,
-    /// decision S6-3) and whether it declares the tensor graph group. The CPU does, and AMD does
+    /// IR registry claims for it, the class quota its account is capped by (none for AMD's
+    /// graphs since the ADR-0047 amendment of 2026-12-01: its room and `--vram` bound them) and
+    /// whether it declares the tensor graph group. The CPU does, and AMD does
     /// since its group 21 slice (TF-P02-080 S6-AMD-2).
     ///
     /// **Mutation.** Flip AMD's answer without its table, or take a GPU's quota from the CPU's:
@@ -33779,7 +33805,7 @@ fn one_budget_applies(",
     fn each_backend_names_its_realization_quota_and_graph_group() {
         assert_eq!(backend::Backend::Cpu.realization_id(), "cpu");
         assert_eq!(backend::Backend::Amd.realization_id(), "amd-gfx1201");
-        assert_eq!(backend::graph_class_quota(backend::Backend::Amd), 1 << 30);
+        assert_eq!(backend::graph_class_quota(backend::Backend::Amd), u64::MAX);
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         assert_eq!(
             backend::graph_class_quota(backend::Backend::Nvidia),

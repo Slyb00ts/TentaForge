@@ -896,16 +896,18 @@ pub fn conv_tile3_threads(tile: Tile3, images: u64, filters: u64, ho: u64, wo: u
         * u64::from(GRAPH_KERNEL_BLOCK)
 }
 
-/// Builds the tiled 3x3 Conv of one group (`graph_conv_tile3_s{stride}f{filters}p{rows}{columns}_f32`): the parameters of [`conv_f32`], for a
-/// 3x3 kernel, one group, no dilation and the tile's stride on both axes, any padding. **Each output is the sum [`conv_direct3_f32`] computes,
-/// bit for bit**: `acc + f32(x * w)` from `+0.0` over the channels, kernel rows and kernel columns in that order, one rounded product and one
-/// rounded sum a term, a padding tap the product `+0.0 * w`, the bias last. **A block of 256 threads computes sixteen groups of the tile's
-/// filters by a tile of outputs of one image four patches high and four wide**: a stage of [`TILE3_CHUNK`] input channels (the block's
-/// weights, twelve floats a filter, and the input window the tile reads, an even count of floats a row, a position outside the image a staged
-/// `+0.0`) is held in shared memory, a thread owns its filters by its patch of outputs and reads its window by pairs and its weights by quads
-/// from there, and the next stage's loads are in flight while this stage's products run. A thread's sums are its own chains, so the tile
-/// changes no bit. Launch [`conv_tile3_threads`] threads. With a `tail` the kernel also runs that chain on each result before its store (see
-/// [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// Builds the tiled 3x3 Conv of one group (`graph_conv_tile3_s{stride}f{filters}p{rows}{columns}_f32`): the parameters of [`conv_f32`], for
+/// a 3x3 kernel, one group, no dilation and the tile's stride on both axes, any padding. **Each output is the sum [`conv_direct3_f32`]
+/// computes, bit for bit**: `acc + f32(x * w)` from `+0.0` over the channels, kernel rows and kernel columns in that order, one rounded
+/// product and one rounded sum a term, a padding tap the product `+0.0 * w`, the bias last. **A block of 256 threads computes sixteen
+/// groups of the tile's filters by a tile of outputs of one image four patches high and four wide**: a stage of [`TILE3_CHUNK`] input
+/// channels (the block's weights, twelve floats a filter, and the input window the tile reads, an even count of floats a row, a position
+/// outside the image a staged `+0.0`) is held in shared memory, a thread owns its filters by its patch of outputs and reads its window by
+/// pairs and its weights by quads from there (a warp is eight filter groups by one row of four patches, so its weight quads take one pass
+/// of the banks), a whole stage runs as one straight body so a channel's reads and products overlap the sums before them, and the next
+/// stage's loads are in flight while this stage's products run. A thread's sums are its own chains, so the tile changes no bit. Launch
+/// [`conv_tile3_threads`] threads. With a `tail` the kernel also runs that chain on each result before its store (see [`ConvTail`]); its
+/// pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// A tile outside the rows a table may name, or a builder error.
@@ -997,10 +999,16 @@ pub fn conv_tile3_f32(
         u(&mut k),
         u(&mut k),
     );
-    k.line(format!("and.b32 {fgi}, {tid}, 15;"));
-    k.line(format!("shr.u32 {t}, {tid}, 4;"));
-    k.line(format!("shr.u32 {ppy}, {t}, 2;"));
-    k.line(format!("and.b32 {ppx}, {t}, 3;"));
+    // a warp is eight filter groups by one row of four patches, so its four quarter warps read the same eight weight quads and a warp reads
+    // its weights in one pass of the banks: thread bits 0-2 the group's low bits, 3-4 the patch column, 5 the group's high bit, 6-7 the
+    // patch row
+    k.line(format!("and.b32 {fgi}, {tid}, 7;"));
+    k.line(format!("shr.u32 {t}, {tid}, 2;"));
+    k.line(format!("and.b32 {t}, {t}, 8;"));
+    k.line(format!("or.b32 {fgi}, {fgi}, {t};"));
+    k.line(format!("shr.u32 {ppx}, {tid}, 3;"));
+    k.line(format!("and.b32 {ppx}, {ppx}, 3;"));
+    k.line(format!("shr.u32 {ppy}, {tid}, 6;"));
     // the window's first row and column in the image, wrapped below zero: a position is inside when it is below the extent unsigned
     k.line(format!("mul.lo.u32 {by0}, {ty}, {};", side_h * s));
     k.line(format!("sub.u32 {by0}, {by0}, {pt};"));
@@ -1151,56 +1159,69 @@ pub fn conv_tile3_f32(
     k.line(format!("mov.u32 {kk}, 0;"));
     k.line(format!("mov.u64 {px}, {read_x};"));
     k.line(format!("mov.u64 {pw}, {read_w};"));
-    k.label("LCH")?;
-    k.line(format!("setp.ge.u32 {done}, {kk}, {cn};"));
-    k.line(format!("@{done} bra LCHEND;"));
-    for i in 0..ws_h {
-        for j in (0..ws_w).step_by(2) {
-            let first = xv[(i * ws_w + j) as usize];
-            // an odd window's last pair reads one float past it into a register no product reads
-            let second = if j + 1 < ws_w {
-                xv[(i * ws_w + j + 1) as usize]
-            } else {
-                spare
-            };
+    // one channel's terms, its window and weights `x_at` and `w_at` bytes past the thread's reads
+    let channel = |k: &mut KernelBuilder, x_at: u32, w_at: u32| {
+        for i in 0..ws_h {
+            for j in (0..ws_w).step_by(2) {
+                let first = xv[(i * ws_w + j) as usize];
+                // an odd window's last pair reads one float past it into a register no product reads
+                let second = if j + 1 < ws_w {
+                    xv[(i * ws_w + j + 1) as usize]
+                } else {
+                    spare
+                };
+                k.line(format!(
+                    "ld.shared.v2.f32 {{{first}, {second}}}, [{px}+{}];",
+                    x_at + (i * pitch + j) * 4
+                ));
+            }
+        }
+        for (q, r) in wv.chunks(4).enumerate() {
             k.line(format!(
-                "ld.shared.v2.f32 {{{first}, {second}}}, [{px}+{}];",
-                (i * pitch + j) * 4
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{pw}+{}];",
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                w_at as usize + q * 16
             ));
         }
-    }
-    for (q, r) in wv.chunks(4).enumerate() {
-        k.line(format!(
-            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{pw}+{}];",
-            r[0],
-            r[1],
-            r[2],
-            r[3],
-            q * 16
-        ));
-    }
-    // each tap's products over the patch first, then its sums: a sum's terms stay in the reference's order (kernel row, then column)
-    for f in 0..ft {
-        for i in 0..3 {
-            for j in 0..3 {
-                let weight = wv[(f * 12 + i * 3 + j) as usize];
-                for p in 0..patch {
-                    let (py, pxo) = (p / patch_w, p % patch_w);
-                    let value = xv[((i + py * s) * ws_w + j + pxo * s) as usize];
-                    k.line(format!(
-                        "mul.rn.f32 {}, {value}, {weight};",
-                        prods[p as usize]
-                    ));
-                }
-                for p in 0..patch as usize {
-                    let sum = acc[(f * patch) as usize + p];
-                    k.line(format!("add.rn.f32 {sum}, {sum}, {};", prods[p]));
+        // each tap's products over the patch first, then its sums: a sum's terms stay in the reference's order (kernel row, then column)
+        for f in 0..ft {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let weight = wv[(f * 12 + i * 3 + j) as usize];
+                    for p in 0..patch {
+                        let (py, pxo) = (p / patch_w, p % patch_w);
+                        let value = xv[((i + py * s) * ws_w + j + pxo * s) as usize];
+                        k.line(format!(
+                            "mul.rn.f32 {}, {value}, {weight};",
+                            prods[p as usize]
+                        ));
+                    }
+                    for p in 0..patch as usize {
+                        let sum = acc[(f * patch) as usize + p];
+                        k.line(format!("add.rn.f32 {sum}, {sum}, {};", prods[p]));
+                    }
                 }
             }
         }
+    };
+    let (x_step, w_step) = (wsb_h * pitch * 4, 16 * gs * 4);
+    // a whole stage runs its channels as one straight body, so a channel's reads and products overlap the sums before them; a stage short
+    // of channels (the last) runs them one at a time
+    k.line(format!("setp.lt.u32 {done}, {cn}, {chunk};"));
+    k.line(format!("@{done} bra LCH;"));
+    for c in 0..chunk {
+        channel(&mut k, c * x_step, c * w_step);
     }
-    k.line(format!("add.u64 {px}, {px}, {};", wsb_h * pitch * 4));
-    k.line(format!("add.u64 {pw}, {pw}, {};", 16 * gs * 4));
+    k.line("bra LCHEND;");
+    k.label("LCH")?;
+    k.line(format!("setp.ge.u32 {done}, {kk}, {cn};"));
+    k.line(format!("@{done} bra LCHEND;"));
+    channel(&mut k, 0, 0);
+    k.line(format!("add.u64 {px}, {px}, {x_step};"));
+    k.line(format!("add.u64 {pw}, {pw}, {w_step};"));
     k.line(format!("add.u32 {kk}, {kk}, 1;"));
     k.line("bra LCH;");
     k.label("LCHEND")?;

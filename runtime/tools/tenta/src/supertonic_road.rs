@@ -752,8 +752,12 @@ pub(crate) fn execute_supertonic(
     // the graphs' device, account and source row, as `execute_graphs` opens them
     let quota = crate::backend::graph_class_quota(arguments.backend);
     let host = plugin_session::PluginHost::opened_on(opening, arguments.backend)?;
+    // the device ceiling `--vram`, as `execute_graphs` holds it (the ADR-0047 amendment of 2026-12-01)
+    if let Some(ceiling) = crate::graph_ceiling_of(arguments)? {
+        host.hold_under(ceiling);
+    }
     let device = host.open_graph_device()?;
-    let capabilities = device.capabilities()?;
+    let capabilities = host.graph_report_under_the_ceiling(device.capabilities()?)?;
     let limits = tenta_serving::placement::graph_limit_of_report(
         &capabilities,
         &crate::memory_ceiling::under_the_device_or_ram(crate::backend::system_memory_or_os()),

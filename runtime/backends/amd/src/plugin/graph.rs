@@ -36,8 +36,9 @@
 //!   areas) and the code buffer of the graph programs ([`GRAPH_CODE_BYTES`], decision S6-4), shared
 //!   by every graph load of that card, envelope and incarnation (the ADR-0039 amendment of
 //!   2026-11-02, [`crate::plugin::graph_queue`]). Each is charged at the card's 2 MiB granule, as KFD
-//!   charges it, against [`AMD_GRAPH_CLASS_CAP`] and the card's free memory less its driver
-//!   headroom, all before the first allocation; the executor by the load that finds its key without
+//!   charges it, to the card's graph account (no cap of its own since the ADR-0047 amendment of
+//!   2026-12-01: the host's account holds the graphs to the card's room under `--vram`), all before
+//!   the first allocation; the executor by the load that finds its key without
 //!   one, refunded with its last holder (a fenced one's once its queue is proven destroyed). **The host sees every one of them** (PM decision (3)): the answered
 //!   `arena_bytes_per_seat` is the backend's whole per-seat cost (the ADR-0045 note of 2026-10-13)
 //!   — the granule-charged fused arena plus this seat's share of what this load's begin charged
@@ -135,10 +136,11 @@ use tenta_schedule::graph::FusionSite;
 #[cfg(doc)]
 use tenta_schedule::graph::plan;
 
-/// **The AMD graph class cap** (packet §8 rule 1, decision S6-3): every live graph load's device
-/// bytes, granule-charged, together. A cap, not a reservation — nothing is set aside until a graph
-/// is loaded — and the same 1 GiB the host's `graph_class_quota` answers for this backend.
-pub(crate) const AMD_GRAPH_CLASS_CAP: u64 = 1 << 30;
+/// **The cap of a card's graph account: none** (the ADR-0047 amendment of 2026-12-01 retired
+/// decision S6-3's 1 GiB). The account counts every live graph load's device bytes, granule-charged,
+/// on the card's one ledger; the host's graph account holds them to the card's room under `--vram`
+/// before a begin, and KFD refuses what the card cannot back.
+const AMD_GRAPH_ACCOUNT_UNCAPPED: u64 = u64::MAX;
 
 /// The longest a request's batch may take before its completion is declared unproven.
 const RUN_DEADLINE: Duration = Duration::from_secs(60);
@@ -4689,7 +4691,7 @@ pub(crate) struct CardGraphs {
     /// Workspace handle raw → load raw.
     workspaces: BTreeMap<u64, u64>,
     /// **Each card's graph class account** (ADR-0069 step 2a), by `gpu_id`: an account
-    /// `Graph { cap: AMD_GRAPH_CLASS_CAP }` of the card's one ledger
+    /// `Graph { cap: AMD_GRAPH_ACCOUNT_UNCAPPED }` of the card's one ledger
     /// ([`NativeContext::device_ledger`]), opened at the card's first graph load, holding the
     /// card's graph loads' device bytes, granule-charged. It was one count over every card.
     accounts: BTreeMap<u32, tenta_cache::device_ledger::Account>,
@@ -4781,7 +4783,7 @@ impl CardGraphs {
 
 impl CardGraphs {
     /// **Card `card`'s graph class account**, opened on `ledger` (the card's one ledger) at its first
-    /// use: every graph load on the card charges it, under [`AMD_GRAPH_CLASS_CAP`].
+    /// use: every graph load on the card charges it, with no cap of its own.
     fn class_account(
         &mut self,
         card: u32,
@@ -4791,7 +4793,7 @@ impl CardGraphs {
             match ledger.open(
                 tenta_cache::device_ledger::OwnerKey::UNNAMED,
                 tenta_cache::device_ledger::AccountClass::Graph {
-                    cap: AMD_GRAPH_CLASS_CAP,
+                    cap: AMD_GRAPH_ACCOUNT_UNCAPPED,
                 },
                 DEVICE_ALLOCATION_GRANULE_BYTES,
             ) {
@@ -5165,24 +5167,8 @@ pub(crate) fn begin(
     let offsets = weight_offsets(&head, &manifest)?;
     // a port of bytes folds into its table; the folded program is the one this load runs
     let (program, plan) = card_plan_of(&admitted, offsets, load.seats, fused_variant())?;
-    // 8. Memory, charged before it is taken. A load the cap can never hold is refused before the
-    // card is opened: its demand with the executor of an empty context-save area (the card reports
-    // the real size) is a lower bound.
+    // 8. Memory, charged before it is taken.
     let span = ledger.span_length();
-    if device_parts(&plan, span)
-        .and_then(|(span, per_load, arena)| {
-            arena
-                .checked_mul(u64::from(load.seats))?
-                .checked_add(per_load)?
-                .checked_add(span)?
-                .checked_add(executor_bytes(0)?)
-        })
-        .is_none_or(|lower| lower > AMD_GRAPH_CLASS_CAP)
-    {
-        return Err(CardGraphError::Unsupported(
-            "the graph class cap can never hold this load",
-        ));
-    }
     let card = backend
         .graph_context()
         .map_err(|refusal| CardGraphError::backend(&refusal))?;
@@ -5216,14 +5202,6 @@ pub(crate) fn begin(
     let whole = span_charge
         .checked_add(workspace_charge)
         .ok_or(never.clone())?;
-    if whole
-        .checked_add(executor_charge)
-        .is_none_or(|ever| ever > AMD_GRAPH_CLASS_CAP)
-    {
-        return Err(CardGraphError::Unsupported(
-            "the graph class cap can never hold this load",
-        ));
-    }
     // **A span a live graph of this device already holds is not taken at the begin** (ABI 39): a
     // load whose manifest span root hash is that of a sealed, live graph of the same device and
     // envelope is the one `share_graph_weights` will be asked about, so its span is charged and
@@ -5260,6 +5238,19 @@ pub(crate) fn begin(
             return Err(CardGraphError::Device(error.to_string()));
         }
     };
+    // **a load the card could never hold is refused for good** (the ADR-0047 amendment of
+    // 2026-12-01): past the card's whole memory less its headroom no wait frees room, so it is
+    // `UNSUPPORTED`, where a demand only past what is free now is the ordinary `BUSY`
+    if card
+        .memory_totals()
+        .device_total
+        .is_some_and(|total| demand > total.saturating_sub(DRIVER_HEADROOM_BYTES))
+    {
+        backend.graphs().cancel_class(card_id, grant);
+        return Err(CardGraphError::Unsupported(
+            "the card's memory can never hold this load",
+        ));
+    }
     if demand > free {
         backend.graphs().cancel_class(card_id, grant);
         return Err(CardGraphError::Busy("the card's free memory is held"));
@@ -5433,8 +5424,8 @@ pub(crate) fn write_chunk(
 }
 
 /// **Takes the span a load's begin deferred** (ABI 39), at its first chunk: the load did not
-/// share, so it holds its own span after all, charged against the class cap and the card's free
-/// memory before it is allocated, exactly as the begin would have.
+/// share, so it holds its own span after all, charged to the card's graph account and against
+/// the card's free memory before it is allocated, exactly as the begin would have.
 ///
 /// # Errors
 /// `BUSY` when the class or the card cannot hold the span now; the load stays as it was.
@@ -7384,46 +7375,46 @@ pub(crate) fn claimed_barriers_and_workgroups(claim: &CardClaim) -> (Vec<usize>,
 
 #[cfg(test)]
 mod class_tests {
-    use super::{AMD_GRAPH_CLASS_CAP, CardGraphError, CardGraphs, DEVICE_ALLOCATION_GRANULE_BYTES};
+    use super::{CardGraphs, DEVICE_ALLOCATION_GRANULE_BYTES};
     use tenta_cache::device_ledger::DeviceLedger;
 
-    /// **The graph class is a card's** (ADR-0069 step 2a): each card's graph loads are charged to
-    /// a `Graph` account of that card's ledger under [`AMD_GRAPH_CLASS_CAP`], so a load past the cap
-    /// on one card is the same `BUSY` it was, another card's loads do not count against it, and a
-    /// refund gives back to the card it was charged on. The account takes nothing of `P`.
+    /// **The graph class is a card's, with no cap of its own** (ADR-0069 step 2a; the ADR-0047
+    /// amendment of 2026-12-01): each card's graph loads are charged to a `Graph` account of that
+    /// card's ledger, past the 1 GiB decision S6-3 once set, another card's loads do not count
+    /// against it, and a refund gives back to the card it was charged on. The account takes
+    /// nothing of `P`.
     ///
-    /// **Mutation.** Open one account for every card, or refund on another card than the charge's:
-    /// an assertion below fails.
+    /// **Mutation.** Open one account for every card, refund on another card than the charge's, or
+    /// give the account a 1 GiB cap again: an assertion below fails.
     #[test]
     fn the_graph_class_is_charged_to_the_card_the_load_lives_on() {
+        const PAST_THE_OLD_CAP: u64 = 3 << 30;
         let (first, second) = (DeviceLedger::new(), DeviceLedger::new());
         let mut graphs = CardGraphs::default();
         let granule = DEVICE_ALLOCATION_GRANULE_BYTES;
         let whole = graphs
-            .ask_class(1, &first, AMD_GRAPH_CLASS_CAP)
-            .expect("the first card's whole class");
+            .ask_class(1, &first, PAST_THE_OLD_CAP)
+            .expect("the first card holds graphs past 1 GiB");
         graphs.hold_class(1, whole);
-        assert!(matches!(
-            graphs.ask_class(1, &first, granule),
-            Err(CardGraphError::Busy(
-                "the graph class is held by other loads"
-            ))
-        ));
+        let more = graphs
+            .ask_class(1, &first, granule)
+            .expect("and more beside them");
+        graphs.hold_class(1, more);
         let other = graphs
-            .ask_class(2, &second, AMD_GRAPH_CLASS_CAP)
+            .ask_class(2, &second, PAST_THE_OLD_CAP)
             .expect("the second card's own class");
         graphs.hold_class(2, other);
-        assert_eq!(first.backed(), AMD_GRAPH_CLASS_CAP);
-        assert_eq!(second.backed(), AMD_GRAPH_CLASS_CAP);
-        assert_eq!(graphs.charged(), 2 * AMD_GRAPH_CLASS_CAP);
-        graphs.refund(1, AMD_GRAPH_CLASS_CAP - granule);
+        assert_eq!(first.backed(), PAST_THE_OLD_CAP + granule);
+        assert_eq!(second.backed(), PAST_THE_OLD_CAP);
+        assert_eq!(graphs.charged(), 2 * PAST_THE_OLD_CAP + granule);
+        graphs.refund(1, PAST_THE_OLD_CAP);
         assert_eq!(graphs.charged_on(1), granule);
-        assert_eq!(graphs.charged_on(2), AMD_GRAPH_CLASS_CAP);
+        assert_eq!(graphs.charged_on(2), PAST_THE_OLD_CAP);
         assert_eq!(first.backed(), granule);
         // a cancelled ask gives everything back; a refund past what the card holds gives what it holds
         let asked = graphs.ask_class(1, &first, granule).expect("room again");
         graphs.cancel_class(1, asked);
-        graphs.refund(1, AMD_GRAPH_CLASS_CAP);
+        graphs.refund(1, PAST_THE_OLD_CAP);
         assert_eq!(graphs.charged_on(1), 0);
         assert_eq!(first.promised(), 0);
         assert_eq!(first.accounts(), 0, "a class account is no pool account");

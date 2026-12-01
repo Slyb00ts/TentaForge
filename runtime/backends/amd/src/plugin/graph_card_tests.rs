@@ -1381,12 +1381,13 @@ fn c15_c16_a_held_load_is_busy_and_a_short_request_invalid() {
     assert!(loan.settle().is_ok());
 }
 
-/// **C24**: a YuNet load whose device demand is past the 1 GiB graph class cap (64 seats) is
-/// refused `UNSUPPORTED` at `begin_graph_load`, before any allocation: the card's free
-/// memory is unchanged and nothing stays charged. In either hosting mode.
+/// **C24**: a YuNet load of 64 seats, whose device demand is past the 1 GiB graph class cap decision
+/// S6-3 once set, loads and answers since the ADR-0047 amendment of 2026-12-01 (a card's graphs have
+/// no class cap: the host's account under `--vram` and the card's memory hold them); its release
+/// gives everything back. In either hosting mode.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
-fn c24_a_load_past_the_class_cap_is_refused_before_any_allocation() {
+fn c24_a_load_past_the_old_class_cap_loads() {
     let (head_bytes, weights) = yunet_head_and_weights();
     let refs: Vec<&[u8]> = weights.iter().map(Vec::as_slice).collect();
     both_modes(|hosted, mode| {
@@ -1398,37 +1399,27 @@ fn c24_a_load_past_the_class_cap_is_refused_before_any_allocation() {
         }));
         let before = hosted.device_free();
         let mut session = hosted.session(Arc::clone(&charges));
-        let failure = session
+        let graph = session
             .load_head(&source, &head_bytes, &refs, 64, 1)
-            .expect_err("past the cap");
-        assert!(
-            matches!(
-                failure.cause,
-                GraphSessionRefusal::Plugin {
-                    step: tenta_serving::graph::GraphStep::Begin,
-                    ref refusal,
-                } if refusal.status() == tenta_device::plugin::status::Status::UNSUPPORTED
-            ),
-            "{mode}: {:?}",
-            failure.cause
-        );
-        drop(failure);
+            .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause));
         println!(
-            "s6-amd-2 c24 {mode} refused UNSUPPORTED; device_free {before} -> {}",
+            "s6-amd-2 c24 {mode} loaded 64 seats; device part {}; device_free {before} -> {}",
+            graph.charged_device(),
             hosted.device_free()
         );
-        assert_eq!(
-            hosted.device_free(),
-            before,
-            "{mode}: nothing was allocated"
+        assert!(
+            graph.charged_device() > 1 << 30,
+            "{mode}: the load is past the old cap"
         );
+        run_host(&mut session, &source, &graph, 0, &[yunet_input(1001)]).expect("a run");
+        session
+            .release(&source, graph)
+            .map_err(|(_, r)| r)
+            .expect("released");
         assert_eq!(
-            (
-                charges.charged(),
-                charges.transient(),
-                charges.device_charged()
-            ),
-            (0, 0, 0)
+            (charges.charged(), charges.device_charged()),
+            (0, 0),
+            "{mode}: everything given back"
         );
         assert!(loan.settle().is_ok(), "{mode}");
     });

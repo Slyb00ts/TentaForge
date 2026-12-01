@@ -367,11 +367,13 @@ fn the_graph_capability_row_is_f32_only() {
 /// and no context, `begin_graph_load` refuses each of the eleven integer S3 cases `UNSUPPORTED`
 /// (`DtypeNotRealized`), and every hostile S3 head with its golden status — Constant
 /// (`NotExecutable`), dilations 2 and MaxPool pads reaching the kernel (`RecordNotAdmitted`,
-/// `RecordValue`), a head past the work cap, a head past the graph class cap (h32, refused here by
-/// the AMD class cap) — and the card's context is never opened, so no device memory was taken.
+/// `RecordValue`), a head past the work cap — and the card's context is never opened, so no device
+/// memory was taken. h32, a head past the CPU's 1 GiB graph budget, is no refusal of AMD's plan since
+/// the ADR-0047 amendment of 2026-12-01 (a card's graphs have no class cap: its room decides, at
+/// the card), so it is left to the CPU's run of the goldens.
 ///
-/// **Mutation.** Admit with the CPU's table, or check the class cap only after opening the card: a
-/// head is admitted and the begin opens the card, which this test sees.
+/// **Mutation.** Admit with the CPU's table: a head is admitted and the begin opens the card, which
+/// this test sees.
 #[test]
 fn integer_and_hostile_heads_are_refused_before_the_card_is_touched() {
     use tenta_device::plugin::status::Status;
@@ -426,7 +428,7 @@ fn integer_and_hostile_heads_are_refused_before_the_card_is_touched() {
     for line in goldens.lines().filter(|l| l.starts_with("hostile ")) {
         let words: Vec<&str> = line.split_whitespace().collect();
         let (name, outcome) = (words[1], words[5]);
-        if outcome == "Ok" {
+        if outcome == "Ok" || name == "h32_arena_past_budget" {
             continue;
         }
         let want = match outcome {
@@ -449,7 +451,7 @@ fn integer_and_hostile_heads_are_refused_before_the_card_is_touched() {
         );
         hostile += 1;
     }
-    assert_eq!(hostile, 46);
+    assert_eq!(hostile, 45);
     assert!(!backend.has_retained_context(), "no card was opened");
     assert_eq!(backend.graphs().charged(), 0);
 }

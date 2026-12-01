@@ -4418,6 +4418,29 @@ impl PluginHost {
         .map(|_| ())
     }
 
+    /// **A graph device's report with its free memory held under this host's ceiling** (`--vram`; the ADR-0047
+    /// amendment of 2026-12-01): the reading the graph account's limits are read off, as a text server's plan reads
+    /// every report ([`Self::free_under_ceiling`] on the loading card's ordinal). The report as it is with no ceiling set.
+    ///
+    /// # Errors
+    ///
+    /// A written ceiling past the device's total memory, naming both.
+    pub(crate) fn graph_report_under_the_ceiling(
+        &self,
+        mut report: tenta_serving::plugin::PlacementCapabilitiesRepr,
+    ) -> io::Result<tenta_serving::plugin::PlacementCapabilitiesRepr> {
+        report.device_free = self.free_under_ceiling(
+            self.ordinal.get(),
+            (
+                report.device_free,
+                report.device_total,
+                report.driver_headroom,
+            ),
+            report.tier_count == tenta_serving::plugin::PlacementCapabilitiesRepr::ONE_TIER,
+        )?;
+        Ok(report)
+    }
+
     /// **What the loading card leaves this server under its ceiling, at its first reading**, for a decision made before
     /// the plan reads it (a withdrawn prompt given back, `give_back_withdrawn_prompts`): the reading
     /// [`Self::read_the_loading_card_under_the_ceiling`] takes, answered; none where the card's memory is the host's own.
