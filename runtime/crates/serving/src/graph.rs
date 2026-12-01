@@ -811,18 +811,31 @@ pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, b
 /// `(realization, profile names)` (ADR-0045 amendment of 2026-11-30, decision 8). The backend's admission table takes a port of
 /// bytes ([`tenta_schedule::graph::backend_realizations`]) and its kernel reads the planner's table; a backend that is not here,
 /// and a detector its row does not name, are fed the normalised tensor as before.
-const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 1] = [(
-    AMD_REALIZATION_ID,
-    &[
-        "ppocr-det-v1",
-        "yolo-pose-v1",
-        "yolo-face-v1",
-        "yolox-v1",
-        "yunet-v1",
-        "scrfd-v1",
-        "hsemotion-v1",
-    ],
-)];
+const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 2] = [
+    (
+        NVIDIA_REALIZATION_ID,
+        &[
+            "ppocr-det-v1",
+            "yolo-pose-v1",
+            "yolo-face-v1",
+            "yolox-v1",
+            "yunet-v1",
+            "scrfd-v1",
+        ],
+    ),
+    (
+        AMD_REALIZATION_ID,
+        &[
+            "ppocr-det-v1",
+            "yolo-pose-v1",
+            "yolo-face-v1",
+            "yolox-v1",
+            "yunet-v1",
+            "scrfd-v1",
+            "hsemotion-v1",
+        ],
+    ),
+];
 
 /// The profile that lists the source file with SHA-256 `digest`, where `realization`'s row serves it with a byte input.
 fn byte_input_profile(digest: &[u8; 32], realization: &str) -> Option<&'static Profile> {
@@ -3604,7 +3617,11 @@ mod tests {
         ))
         .expect("the YuNet file");
         let source: [u8; 32] = sha2::Sha256::digest(&yunet).into();
-        let (amd, nvidia) = ("amd-gfx1201", super::NVIDIA_REALIZATION_ID);
+        let (amd, nvidia, apple) = (
+            "amd-gfx1201",
+            super::NVIDIA_REALIZATION_ID,
+            super::APPLE_GPU_REALIZATION_ID,
+        );
         let (edited, picked) = super::graph_file(yunet.clone(), amd).expect("edited");
         assert!(!picked);
         let digest: [u8; 32] = sha2::Sha256::digest(&edited).into();
@@ -3617,11 +3634,16 @@ mod tests {
             "an edited file is not edited again"
         );
         assert_eq!(
-            super::graph_file(yunet.clone(), nvidia).expect("as it was read"),
+            super::graph_file(yunet.clone(), nvidia).expect("edited"),
+            (edited.clone(), false),
+            "a second backend's row writes the same file"
+        );
+        assert_eq!(
+            super::graph_file(yunet.clone(), apple).expect("as it was read"),
             (yunet.clone(), false),
             "a backend with no row"
         );
-        for realization in [amd, nvidia, super::APPLE_GPU_REALIZATION_ID, "cpu"] {
+        for realization in [amd, nvidia, apple, "cpu"] {
             assert_eq!(
                 super::family_of_digest(&digest, realization),
                 super::family_of_digest(&source, realization),
@@ -3635,6 +3657,23 @@ mod tests {
         assert_eq!(
             super::profile_bindings(&edited),
             super::profile_bindings(&yunet)
+        );
+        let nvidias = super::BYTE_INPUT_DETECTORS
+            .iter()
+            .find(|(backend, _)| *backend == nvidia)
+            .expect("NVIDIA's row")
+            .1;
+        assert_eq!(
+            nvidias,
+            [
+                "ppocr-det-v1",
+                "yolo-pose-v1",
+                "yolo-face-v1",
+                "yolox-v1",
+                "yunet-v1",
+                "scrfd-v1"
+            ],
+            "the detectors measured on sm_86, and no other"
         );
         for (backend, names) in super::BYTE_INPUT_DETECTORS {
             assert!(
