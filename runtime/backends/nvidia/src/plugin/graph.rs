@@ -66,7 +66,8 @@ use tenta_schedule::graph::{
     CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember,
     GroupRole, GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, PadFold, PadFolding, PadStep,
     PlacedCopy, PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations,
-    concat_part_run, fold_pads, fuse_views, group_steps, place_copies, slice_run,
+    concat_part_run, fold_pads, fuse_views, group_steps, place_copies, resize_linear_axis,
+    slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -185,7 +186,7 @@ fn profile_of(version: u32) -> Result<(ProfileDescriptor, ProfileRefRepr), Nvidi
 
 /// The profile version (1 or 2) `requested` names, if it names one this backend loads.
 fn graph_profile_version(requested: &ProfileRefRepr) -> Option<u32> {
-    [1, 2, 3, 4, 5, 6, 7]
+    [1, 2, 3, 4, 5, 6, 7, 8]
         .into_iter()
         .find(|version| profile_of(*version).is_ok_and(|(_, own)| own == *requested))
 }
@@ -881,6 +882,8 @@ enum Which {
     Relu,
     Sigmoid,
     Gather,
+    /// The linear Resize of profile version 8 (`graph_resize_linear_f32`): the planes of `[N, C, H, W]` through the host's taps.
+    ResizeLinear,
     Add,
     HardSigmoid,
     BatchNorm,
@@ -965,6 +968,7 @@ struct Kernels {
     relu: Function,
     sigmoid: Function,
     gather: Function,
+    resize_linear: Function,
     add: Function,
     hardsigmoid: Function,
     batchnorm: Function,
@@ -1056,6 +1060,7 @@ impl Kernels {
             relu: load(kernels::relu_f32(target))?,
             sigmoid: load(kernels::sigmoid_f32(target))?,
             gather: load(kernels::gather_f32(target))?,
+            resize_linear: load(kernels::resize_linear_f32(target))?,
             add: load(kernels::add_f32(target))?,
             hardsigmoid: load(kernels::hardsigmoid_f32(target))?,
             batchnorm: load(kernels::batchnorm_f32(target))?,
@@ -1127,6 +1132,7 @@ impl Kernels {
             Which::Relu => &self.relu,
             Which::Sigmoid => &self.sigmoid,
             Which::Gather => &self.gather,
+            Which::ResizeLinear => &self.resize_linear,
             Which::Add => &self.add,
             Which::HardSigmoid => &self.hardsigmoid,
             Which::BatchNorm => &self.batchnorm,
@@ -1873,7 +1879,7 @@ fn launch_all(
                 // the inputs of the elementwise tail the ConvTranspose absorbed, after the result
                 args.extend(reads[3..].iter().map(Arg::View));
             }
-            Which::Gather | Which::Pad | Which::ByteTable => {
+            Which::Gather | Which::Pad | Which::ByteTable | Which::ResizeLinear => {
                 args.extend([Arg::View(&reads[0]), Arg::View(&write)]);
                 args.extend(launch.tables.iter().map(Arg::Ptr));
             }
@@ -3367,9 +3373,38 @@ fn prepare(
                         }
                     }
                     GraphOp::Resize { scales, linear } => {
-                        // admission refuses it below profile 8, which this backend does not declare
                         if *linear {
-                            return Err(NvidiaGraphError::Unsupported("a linear Resize"));
+                            // the plane alone is interpolated (the admission holds the batch and the channels' scales to one)
+                            let x =
+                                dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
+                            let (&[n, c, h, w], &[.., sh, sw], &[out_n, out_c, rows, columns]) =
+                                (x.as_slice(), scales.as_slice(), out_dims.as_slice())
+                            else {
+                                return Err(NvidiaGraphError::Invalid(
+                                    "a linear Resize takes NCHW",
+                                ));
+                            };
+                            if (n, c) != (out_n, out_c) {
+                                return Err(NvidiaGraphError::Invalid(
+                                    "a linear Resize's result is not its value's planes",
+                                ));
+                            }
+                            let (Some(row_taps), Some(column_taps)) = (
+                                resize_linear_axis(h, rows, f32::from_bits(sh)),
+                                resize_linear_axis(w, columns, f32::from_bits(sw)),
+                            ) else {
+                                return Err(NvidiaGraphError::Invalid("a linear Resize's scale"));
+                            };
+                            launch.kernel = Which::ResizeLinear;
+                            launch.tables = vec![upload(&kernels::resize_linear_table(
+                                w,
+                                &row_taps,
+                                &column_taps,
+                            )?)?];
+                            launch.words =
+                                kernels::resize_linear_words(&x, rows, columns)?.to_vec();
+                            launches.push(launch);
+                            continue;
                         }
                         let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
                         let (d, t) = kernels::gather_words(&out_dims)?;

@@ -1203,3 +1203,170 @@ fn a_port_of_bytes_answers_the_float_ports_bits_on_the_card() {
         );
     }
 }
+
+/// **A linear Resize runs through the executor and answers the definition** (profile version 8; ADR-0045 amendment of 2026-12-01): a
+/// written graph whose input `[2, 3, 5, 7]` is resized linearly by 2 and 3 on its plane (the first output) and, beside it, by the
+/// nearest rule, the two summed by one Add (the second output). Two requests alone and both in one call on two seats answer the CPU
+/// oracle (`resize_linear_f32`, `resize_nearest`, the sum in binary32) in every bit of every number, a NaN a NaN; the values carry NaN,
+/// both infinities, both zeros and subnormals. The linear Resize is its own dispatch (`Which::ResizeLinear`).
+///
+/// **Mutation.** Exchange the two scales, or dispatch the linear node as the nearest gather: an output differs.
+#[test]
+#[ignore = "opens the card"]
+fn a_linear_resize_runs_through_the_executor_and_answers_the_definition() {
+    use tenta_backend_cpu::graph_kernels as cpu;
+    use tenta_schedule::graph::{Dim, GraphNode};
+    let card = open_card();
+    let (input, result) = ([2_u64, 3, 5, 7], [2_u64, 3, 10, 21]);
+    let scales: Vec<u32> = [1.0_f32, 1.0, 2.0, 3.0]
+        .iter()
+        .map(|s| s.to_bits())
+        .collect();
+    let resize = |linear: bool, result: u32| GraphNode {
+        op: GraphOp::Resize {
+            scales: scales.clone(),
+            linear,
+        },
+        dtype: 66,
+        operands: vec![0],
+        result,
+    };
+    let program = GraphProgram {
+        input_count: 1,
+        weight_count: 0,
+        dtypes: vec![66; 4],
+        dims: [
+            input.to_vec(),
+            result.to_vec(),
+            result.to_vec(),
+            result.to_vec(),
+        ]
+        .iter()
+        .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+        .collect(),
+        expressions: Vec::new(),
+        nodes: vec![
+            resize(true, 1),
+            resize(false, 2),
+            GraphNode {
+                op: GraphOp::Add,
+                dtype: 66,
+                operands: vec![1, 2],
+                result: 3,
+            },
+        ],
+        outputs: vec![1, 3],
+        input_symbols: vec![vec![0; 4]],
+        symbol_bounds: BTreeMap::new(),
+        work_per_request: 0,
+    };
+    let plan = Arc::new(plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan"));
+    let model = Loaded {
+        card: Arc::clone(&card),
+        program: Arc::new(program),
+        plan,
+        weights: card.alloc(16).expect("weights"),
+        seats: 2,
+    };
+    // SplitMix64 values over several binades with NaN (two payloads), infinities, signed zeros and subnormals planted
+    let values = |seed: u64| -> Vec<f32> {
+        let mut state = seed;
+        (0..input.iter().product::<u64>())
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                match z % 29 {
+                    0 => f32::NAN,
+                    1 => f32::from_bits(0x7fc0_1234),
+                    2 => f32::INFINITY,
+                    3 => f32::NEG_INFINITY,
+                    4 => -0.0,
+                    5 => f32::from_bits(1 + (z >> 8) as u32 % 0x007f_ffff),
+                    _ => {
+                        ((z >> 40) as f32 / 8_388_608.0 - 1.0)
+                            * 2_f32.powi((z >> 20) as i32 % 9 - 4)
+                    }
+                }
+            })
+            .collect()
+    };
+    let bytes_of = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let floats_of = |b: &[u8]| -> Vec<f32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    let (xd, od) = (
+        cpu::Dims::of(&input).expect("dims"),
+        cpu::Dims::of(&result).expect("dims"),
+    );
+    let count = result.iter().product::<u64>() as usize * 4;
+    let oracle = |x: &[f32]| -> [Vec<f32>; 2] {
+        let mut linear = vec![0_u8; count];
+        assert!(cpu::resize_linear_f32(
+            &bytes_of(x),
+            xd,
+            &scales,
+            &mut linear,
+            od
+        ));
+        let mut nearest = vec![0_u8; count];
+        cpu::resize_nearest(&bytes_of(x), xd, &scales, 4, &mut nearest, od);
+        let linear = floats_of(&linear);
+        let sum = linear
+            .iter()
+            .zip(floats_of(&nearest))
+            .map(|(a, b)| a + b)
+            .collect();
+        [linear, sum]
+    };
+    let same = |got: &[u8], want: &[f32]| {
+        floats_of(got)
+            .iter()
+            .zip(want)
+            .all(|(g, w)| g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()))
+    };
+    let xs = [values(0x0071_a7e5), values(0x0071_a7e6)];
+    let inputs: Vec<Vec<Vec<u8>>> = xs.iter().map(|x| vec![bytes_of(x)]).collect();
+    let mut claim = model.claim(1, false, false);
+    let alone: Vec<Vec<Vec<u8>>> = (0..2)
+        .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+        .collect();
+    let kernels: Vec<Which> = claim
+        .run
+        .as_ref()
+        .and_then(|run| run.prepared.as_ref())
+        .expect("prepared")
+        .launches
+        .iter()
+        .map(|launch| launch.kernel)
+        .collect();
+    assert!(
+        kernels
+            .iter()
+            .any(|kernel| matches!(kernel, Which::ResizeLinear)),
+        "{kernels:?}"
+    );
+    let mut pair = model.claim(2, false, false);
+    let together = model.call_ports(&mut pair, &inputs, &[1, 0]);
+    for (k, x) in xs.iter().enumerate() {
+        let want = oracle(x);
+        let nans = want[0].iter().filter(|v| v.is_nan()).count();
+        assert!(nans > 0 && nans < want[0].len(), "request {k}: {nans} NaN");
+        for port in 0..2 {
+            assert!(
+                same(&alone[k][port], &want[port]),
+                "request {k}, output {port}: not the oracle's"
+            );
+            assert!(
+                together[1 - k][port] == alone[k][port],
+                "request {k}, output {port}: in one call of two, not the bytes alone"
+            );
+        }
+    }
+}

@@ -3393,6 +3393,166 @@ pub fn resize_tables(
     Ok(tables)
 }
 
+/// **The tap table of a linear Resize** (profile version 8; ADR-0045 amendment of 2026-12-01): the shared plan's four entries
+/// (`tenta_schedule::graph::RESIZE_LINEAR_ENTRIES`) a result row, then four a result column, each the first tap's element offset, the
+/// second's, and the two weights' bits. A row's offsets are in elements of the input plane (`tap · width`), a column's in elements of a
+/// row: the layout of AMD's block, so the two backends read one table. The taps are the host's
+/// (`tenta_schedule::graph::resize_linear_axis`).
+///
+/// # Errors
+/// An offset at or past [`ELEMENT_LIMIT`].
+pub fn resize_linear_table(
+    width: u64,
+    rows: &[tenta_schedule::graph::LinearTap],
+    columns: &[tenta_schedule::graph::LinearTap],
+) -> Result<Vec<u32>, GraphKernelError> {
+    let mut table = Vec::with_capacity((rows.len() + columns.len()) * 4);
+    for (taps, stride) in [(rows, width), (columns, 1)] {
+        for tap in taps {
+            for element in [tap.first, tap.second] {
+                let offset = element
+                    .checked_mul(stride)
+                    .filter(|offset| *offset < ELEMENT_LIMIT)
+                    .ok_or(GraphKernelError::Extent)?;
+                table.push(u32::try_from(offset).map_err(|_| GraphKernelError::Extent)?);
+            }
+            table.push(tap.first_weight.to_bits());
+            table.push(tap.second_weight.to_bits());
+        }
+    }
+    Ok(table)
+}
+
+/// Builds `graph_resize_linear_f32`, **the linear Resize over the planes of `[N, C, H, W]`** (profile version 8; ADR-0045 amendment
+/// of 2026-12-01): pointers `src out taps`, words `rows columns in_plane total` (the result plane's extents, the input plane's element
+/// count, the result's). A thread an element: plane `p`, row `r`, column `c`; with the row's entry `(y0, y1, wy0, wy1)` and the
+/// column's `(x0, x1, wx0, wx1)` of [`resize_linear_table`] and `a = src + p · in_plane`,
+/// `out = (a[y0 + x0] · wx0 + a[y0 + x1] · wx1) · wy0 + (a[y1 + x0] · wx0 + a[y1 + x1] · wx1) · wy1`: every product and every sum
+/// rounded to binary32 on its own (`mul.rn`, `add.rn`, no fused multiply-add), the first tap's term the left operand of every sum,
+/// the rows first. The bits of `tenta_schedule::graph::resize_linear_plane` for every number; a NaN answers a NaN, its payload the
+/// device's (PTX arithmetic answers the canonical NaN; the ADR-0045 amendment of 2026-12-01, NVIDIA's kernel).
+///
+/// # Errors
+/// Only a builder error.
+pub fn resize_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        "graph_resize_linear_f32",
+        target,
+        &["src", "out", "taps"],
+        &["rows", "columns", "in_plane", "total"],
+    )?;
+    let (src, out, taps) = (k.ld_param("src")?, k.ld_param("out")?, k.ld_param("taps")?);
+    let (rows, columns, in_plane) = (
+        k.ld_param("rows")?,
+        k.ld_param("columns")?,
+        k.ld_param("in_plane")?,
+    );
+    let total = k.ld_param("total")?;
+    let idx = thread_index(&mut k, total);
+    let (plane, p, rest, r, c, base, column_entry) = (
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+    );
+    k.line(format!("mul.lo.u32 {plane}, {rows}, {columns};"));
+    k.line(format!("div.u32 {p}, {idx}, {plane};"));
+    k.line(format!("mul.lo.u32 {rest}, {p}, {plane};"));
+    k.line(format!("sub.u32 {rest}, {idx}, {rest};"));
+    k.line(format!("div.u32 {r}, {rest}, {columns};"));
+    k.line(format!("mul.lo.u32 {c}, {r}, {columns};"));
+    k.line(format!("sub.u32 {c}, {rest}, {c};"));
+    k.line(format!("mul.lo.u32 {base}, {p}, {in_plane};"));
+    k.line(format!("add.u32 {column_entry}, {rows}, {c};"));
+    // the row's entry and the column's: four words each, sixteen bytes
+    let entry = |k: &mut KernelBuilder, at: Reg| -> [Reg; 4] {
+        let address = k.reg(RegClass::B64);
+        k.line(format!("mad.wide.u32 {address}, {at}, 16, {taps};"));
+        let words = [r32(k), r32(k), r32(k), r32(k)];
+        k.line(format!(
+            "ld.global.v4.u32 {{{}, {}, {}, {}}}, [{address}];",
+            words[0], words[1], words[2], words[3]
+        ));
+        words
+    };
+    let [y0, y1, wy0, wy1] = entry(&mut k, r);
+    let [x0, x1, wx0, wx1] = entry(&mut k, column_entry);
+    let weight = |k: &mut KernelBuilder, bits: Reg| -> Reg {
+        let w = f32r(k);
+        k.line(format!("mov.b32 {w}, {bits};"));
+        w
+    };
+    let (wy0, wy1, wx0, wx1) = (
+        weight(&mut k, wy0),
+        weight(&mut k, wy1),
+        weight(&mut k, wx0),
+        weight(&mut k, wx1),
+    );
+    let read = |k: &mut KernelBuilder, row: Reg, column: Reg| -> Reg {
+        let (at, v) = (r32(k), f32r(k));
+        k.line(format!("add.u32 {at}, {base}, {row};"));
+        k.line(format!("add.u32 {at}, {at}, {column};"));
+        let address = element_address(k, src, at);
+        k.line(format!("ld.global.f32 {v}, [{address}];"));
+        v
+    };
+    let (a00, a01, a10, a11) = (
+        read(&mut k, y0, x0),
+        read(&mut k, y0, x1),
+        read(&mut k, y1, x0),
+        read(&mut k, y1, x1),
+    );
+    // a row of the plane: the first tap's product the left operand of the sum
+    let pair = |k: &mut KernelBuilder, a: Reg, wa: Reg, b: Reg, wb: Reg| -> Reg {
+        let (pa, pb, sum) = (f32r(k), f32r(k), f32r(k));
+        k.line(format!("mul.rn.f32 {pa}, {a}, {wa};"));
+        k.line(format!("mul.rn.f32 {pb}, {b}, {wb};"));
+        k.line(format!("add.rn.f32 {sum}, {pa}, {pb};"));
+        sum
+    };
+    let upper = pair(&mut k, a00, wx0, a01, wx1);
+    let lower = pair(&mut k, a10, wx0, a11, wx1);
+    let y = pair(&mut k, upper, wy0, lower, wy1);
+    let op = element_address(&mut k, out, idx);
+    k.line(format!("st.global.f32 [{op}], {y};"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// The words of [`resize_linear_f32`] over `x` (`[N, C, H, W]`) into a result of `rows` by `columns` planes: `rows columns in_plane
+/// total`.
+///
+/// # Errors
+/// A rank other than four, a zero extent, or a count of the input or of the result at or past [`ELEMENT_LIMIT`].
+pub fn resize_linear_words(
+    x: &[u64],
+    rows: u64,
+    columns: u64,
+) -> Result<[u32; 4], GraphKernelError> {
+    let &[n, c, h, w] = x else {
+        return Err(GraphKernelError::Shape);
+    };
+    let count = |extents: &[u64]| -> Result<u32, GraphKernelError> {
+        extents
+            .iter()
+            .try_fold(1_u64, |a, &e| a.checked_mul(e))
+            .filter(|t| *t != 0 && *t < ELEMENT_LIMIT)
+            .and_then(|t| u32::try_from(t).ok())
+            .ok_or(GraphKernelError::Extent)
+    };
+    // the input's whole count bounds every offset the kernel forms (a plane's base and its taps)
+    count(&[n, c, h, w])?;
+    Ok([
+        count(&[rows])?,
+        count(&[columns])?,
+        count(&[h, w])?,
+        count(&[n, c, rows, columns])?,
+    ])
+}
+
 /// The four tables of a Transpose-1: output axis `a` runs input axis `perm[a]`.
 ///
 /// # Errors

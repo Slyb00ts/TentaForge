@@ -624,9 +624,11 @@ pub fn onnx_declaration(
 /// **The GPU backends that run the linear Resize** (the wider Resize-11 of profile version 8; ADR-0045 amendment of
 /// 2026-12-01), each with the class of its sums against the CPU oracle. A backend is written here when its kernel holds
 /// the definition's bits (`tenta_schedule::graph::resize_linear_axis`) on its device: AMD since 2026-12-01
-/// (`emitter::graph_device_tests::the_linear_resize_is_the_definition_on_the_card`). The shared admission's table of
+/// (`emitter::graph_device_tests::the_linear_resize_is_the_definition_on_the_card`), NVIDIA since 2026-12-01 (its
+/// `tests/graph_resize_linear.rs`, on the GB10). The shared admission's table of
 /// the same backends is `tenta_schedule::graph::RESIZE_LINEAR_BACKENDS`, held equal to this one by a control there.
-pub const RESIZE_LINEAR_GPU_CLASSES: [(&str, &str); 1] = [(AMD_BACKEND_ID, "exact")];
+pub const RESIZE_LINEAR_GPU_CLASSES: [(&str, &str); 2] =
+    [(AMD_BACKEND_ID, "exact"), (NVIDIA_BACKEND_ID, "exact")];
 
 /// Registers a schema table's entries with the realizations listed for them.
 ///
