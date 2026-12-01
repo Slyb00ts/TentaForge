@@ -838,7 +838,9 @@ pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, b
 /// median request of three alternated rounds was shorter at one, eight and 32 clients (1 to 10 %); YOLOX-tiny was not
 /// and keeps the tensor (`evidence/TF-P02-104/apple-graphs-against-coreml-20261130.md`, step 18); yolov8n-pose was not at
 /// eight body readers and is with sixteen (1.2 to 3 % at eight clients, 2.6 % at 32 by the median, step 22); the palm
-/// detector's and the hand landmarks' cuts 1 to 2.5 % at 32 clients (step 23).
+/// detector's and the hand landmarks' cuts 1 to 2.5 % at 32 clients (step 23). On the GB10 the hand landmarks' cut gained 1.7 % at 32
+/// clients over its four seats in both passes (+1.0 and +2.3 %), at eight in one pass of two, and the palm detector's nothing (0.0 to
+/// -2.0 %), so it keeps the tensor there (`evidence/TF-P02-104/gb10-hand-20261201.md`).
 const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
     (
         NVIDIA_REALIZATION_ID,
@@ -850,6 +852,7 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
             "yunet-v1",
             "scrfd-v1",
             "movenet-v1",
+            "mediapipe-hand-v1",
         ],
     ),
     (
@@ -934,7 +937,8 @@ fn admitted_width(
 /// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
 /// per request, and since 2026-12-01 the pose and face graphs, 13 to 15 % less a request with eight
 /// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86, and MoveNet's cut,
-/// 11 to 13 % less a request with eight and 32 clients on the GB10; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
+/// 11 to 13 % less a request with eight and 32 clients on the GB10, and the palm detector's and the hand landmarks' cuts, 14 to 32 %
+/// less with eight and 32 clients on the GB10 (the hand's with the byte input); AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
 /// a request on the three YOLO graphs, and since 2026-12-01 on MoveNet's cut, 16 to 19 % less a request with eight and 32
 /// clients, and on the palm detector's and the hand landmarks' cuts, with the byte input, 17 to 29 % less with eight and 32 clients
 /// and 6 to 16 % to one, and nothing or a loss on the others, whose dispatches are the card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
@@ -992,6 +996,8 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 4] = [
             "yolo-pose-v1",
             "yolo-face-v1",
             "movenet-v1",
+            "mediapipe-palm-v1",
+            "mediapipe-hand-v1",
         ],
     ),
     (
@@ -3301,7 +3307,9 @@ mod tests {
                 "ppocr-det-v1",
                 "yolo-face-v1",
                 "yolo-pose-v1",
-                "movenet-v1"
+                "movenet-v1",
+                "mediapipe-palm-v1",
+                "mediapipe-hand-v1"
             ]
         );
         assert_eq!(
@@ -3774,9 +3782,10 @@ mod tests {
                 "yolox-v1",
                 "yunet-v1",
                 "scrfd-v1",
-                "movenet-v1"
+                "movenet-v1",
+                "mediapipe-hand-v1"
             ],
-            "the detectors measured on sm_86, and MoveNet's cut on the GB10"
+            "the detectors measured on sm_86, and MoveNet's and the hand landmarks' cuts on the GB10"
         );
         // the Apple GPU's row: the graphs it measured faster; YOLOX-tiny did not and keeps the tensor
         let by_bytes = |realization: &str| -> Vec<&str> {
@@ -3808,8 +3817,15 @@ mod tests {
                 "{name}"
             );
         }
-        // NVIDIA's row: MoveNet's cut file by the GB10's served cells (2026-12-01)
-        assert!(by_bytes(super::NVIDIA_REALIZATION_ID).contains(&"movenet-v1"));
+        // NVIDIA's row: MoveNet's and the hand landmarks' cut files by the GB10's served cells (2026-12-01); the palm detector's gained
+        // nothing there (its four seats did) and keeps the tensor
+        for name in ["movenet-v1", "mediapipe-hand-v1"] {
+            assert!(
+                by_bytes(super::NVIDIA_REALIZATION_ID).contains(&name),
+                "{name}"
+            );
+        }
+        assert!(!by_bytes(super::NVIDIA_REALIZATION_ID).contains(&"mediapipe-palm-v1"));
         assert_eq!(by_bytes("cpu"), [""; 0]);
         for (backend, names) in super::BYTE_INPUT_DETECTORS {
             assert!(

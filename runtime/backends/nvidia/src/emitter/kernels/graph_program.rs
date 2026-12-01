@@ -2751,7 +2751,7 @@ pub fn div_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// | Target | Longest row | Why |
 /// |---|---|---|
 /// | `Sm121a` | 16 | the GB10, 2026-12-01: rows of 16 (YOLOv8n-pose's distribution) 70 against 148 us; rows of 32, 102 against 94 |
-/// | `Sm86` | 32 | a 3090 with the binary32 road on, 2026-12-01: rows of 32, 57 against 71 us |
+/// | `Sm86` | 32 | a 3090 with the binary32 road on, 2026-12-01: rows of 32, 58 against 72 us; rows of 64, 69 against 54 |
 /// | `Sm89` | 16 | not measured on a 4090; the bound before the table |
 #[must_use]
 pub const fn softmax_thread_max_n(target: Target) -> u64 {
