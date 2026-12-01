@@ -13,6 +13,13 @@
 //! port) is read from that plan. The kernels are the NV-1 ones, bit for bit the CPU backend's (Sigmoid within the
 //! `ulp4-or-flush` class).
 //!
+//! **The places of the list a binding runs are the shared planner's** (the ADR-0045 amendment of 2026-11-30, placed copies): after this
+//! backend's own fusions (`fuse_chains`, `conv_tails`) the list is stated by value and `place_copies` answers the copies that go (a Slice that
+//! is one run of its source's bytes, an operand of a Concat that lands as one run of the result's, as `slice_run` and `concat_part_run` say
+//! them) and the arena plan of the dispatches that stay; a list with a Conv tail and no copy to place is planned as stated
+//! (`plan_stated_steps`). The seat is the load's own plan, so a planned list that needs more arena than that keeps the load's places
+//! (`plan_list`). Which dispatches run as one (`group_steps`) and which Pads fold (`fold_pads`) are not adopted here yet.
+//!
 //! **A seat is one device buffer**: its arena, then the request inputs at the staging layout's offsets, then the
 //! output ports. A request writes its inputs into the buffer, launches every dispatch on the default stream (so
 //! they run in order with no barrier), waits once and reads each output port back into the caller's buffer.
@@ -55,8 +62,9 @@ use tenta_schedule::byte_input::{
     BYTE_PORT_DTYPE, BYTE_VALUES, BytePort, byte_table, fold_byte_ports,
 };
 use tenta_schedule::graph::{
-    FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, NVIDIA_GRAPH_BACKEND_ID,
-    StagingLayout, ValueLocation, admit, backend_realizations, fuse_views,
+    ArenaPlan, CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
+    NVIDIA_GRAPH_BACKEND_ID, PlacedCopy, PlacedStep, StagingLayout, ValueLocation, admit,
+    backend_realizations, concat_part_run, fuse_views, place_copies, plan_stated_steps, slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -234,6 +242,12 @@ struct Plan {
     seat_bytes: u64,
     /// The folded ports of bytes (ADR-0045 amendment of 2026-11-30, the byte input), in port order.
     bytes: Vec<ByteLookup>,
+    /// Each elided view's result and the value whose bytes it is (`fuse_views`'s own rule).
+    views: BTreeMap<u32, u32>,
+    /// The dispatches that copy one run of bytes, as the planner's `slice_run` and `concat_part_run` say it, by `(the step of
+    /// fused.steps, the dispatch of that step)` (a Concat is a dispatch an operand, every other node one). Empty on a load that
+    /// places no copy.
+    copies: BTreeMap<(usize, usize), PlacedCopy>,
 }
 
 /// One folded port of bytes: a request's bytes are staged as they are carried, a byte an element, at `staged_at` of the seat's buffer, and one
@@ -254,10 +268,15 @@ const fn round_up(bytes: u64, unit: u64) -> Option<u64> {
 /// **A load's plan** over `program`, a fold whose ports of bytes are `byte_ports` (none for a program with no such port): everything a dispatch
 /// reads and writes is the folded program's, and each port of bytes has a part of the seat's buffer after the outputs, where a request's bytes
 /// are staged.
+///
+/// With `placing` (every load outside a test's control) the plan names the copies that are one run of bytes ([`stated_steps`]). The shared
+/// `place_copies` (the ADR-0045 amendment of 2026-11-30, placed copies) is asked at each binding, over the list that binding runs
+/// ([`plan_list`]), and its plan must fit the arena of the seat the load allocates, which is this plan's.
 fn plan_of(
     program: &GraphProgram,
     byte_ports: &[BytePort],
     weight_offsets: Vec<u64>,
+    placing: bool,
 ) -> Result<Plan, NvidiaGraphError> {
     // a table's values live in the seat's copy of the inputs, which no output is read from
     if byte_ports
@@ -302,6 +321,17 @@ fn plan_of(
             "a port that does not start at a multiple of its element width",
         ));
     }
+    let views = views_of(program, &fused);
+    let stated = if placing {
+        stated_steps(program, &fused)
+    } else {
+        Vec::new()
+    };
+    let copies: BTreeMap<(usize, usize), PlacedCopy> = stated
+        .iter()
+        .filter(|(_, step)| step.copy != PlacedCopy::None)
+        .map(|(name, step)| (*name, step.copy))
+        .collect();
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
     let input_at = size(round_up(fused.arena.arena_bytes_per_seat, 256))?;
     let output_at = size(round_up(input_at.saturating_add(layout.input_bytes), 256))?;
@@ -328,7 +358,119 @@ fn plan_of(
         output_at,
         seat_bytes: seat_bytes.max(256),
         bytes,
+        views,
+        copies,
     })
+}
+
+/// Each elided view's result and the value whose bytes it is, by `fuse_views`'s rule: a Reshape, Squeeze, Unsqueeze or Identity of one operand
+/// that the fused list does not run.
+fn views_of(program: &GraphProgram, fused: &FusedProgram) -> BTreeMap<u32, u32> {
+    let run: std::collections::BTreeSet<usize> = fused
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            FusedStep::Node { node, .. } => Some(*node),
+            FusedStep::PortCopy { .. } => None,
+        })
+        .collect();
+    let mut views: BTreeMap<u32, u32> = BTreeMap::new();
+    for (index, node) in program.nodes.iter().enumerate() {
+        let view = matches!(
+            node.op,
+            GraphOp::Reshape
+                | GraphOp::Squeeze { .. }
+                | GraphOp::Unsqueeze { .. }
+                | GraphOp::Identity
+        );
+        if view
+            && !run.contains(&index)
+            && let [source] = node.operands.as_slice()
+        {
+            let bytes = *views.get(source).unwrap_or(source);
+            views.insert(node.result, bytes);
+        }
+    }
+    views
+}
+
+/// **The dispatches [`prepare`] writes for a load, by value**, each with its `(step of fused.steps, dispatch of that step)`: a Concat is a
+/// dispatch an operand, each reading its own operand's bytes alone, every other node one dispatch and a port's copy one. A Slice that takes one
+/// run of its source's bytes and an operand of a Concat that lands as one run of the result's are named as the shared planner says them
+/// (`slice_run` over the node's four lists entry by entry, `concat_part_run`); this backend keeps no rule of its own.
+fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<((usize, usize), PlacedStep)> {
+    let mut stated = Vec::with_capacity(fused.steps.len());
+    for (index, step) in fused.steps.iter().enumerate() {
+        match step {
+            FusedStep::PortCopy { value, .. } => stated.push((
+                (index, 0),
+                PlacedStep {
+                    reads: vec![*value],
+                    write: None,
+                    copy: PlacedCopy::None,
+                },
+            )),
+            FusedStep::Node {
+                node, reads, write, ..
+            } => match program.nodes.get(*node).map(|node| &node.op) {
+                Some(GraphOp::Concat { axis }) => {
+                    for (part, operand) in reads.iter().enumerate() {
+                        stated.push((
+                            (index, part),
+                            PlacedStep {
+                                reads: vec![*operand],
+                                write: Some(*write),
+                                copy: concat_part_run(program, *write, *axis, reads, part).map_or(
+                                    PlacedCopy::None,
+                                    |at| PlacedCopy::Part {
+                                        operand: *operand,
+                                        at,
+                                    },
+                                ),
+                            },
+                        ));
+                    }
+                }
+                op => {
+                    let window = match (op, reads.as_slice()) {
+                        (
+                            Some(GraphOp::Slice {
+                                starts,
+                                ends,
+                                axes,
+                                steps,
+                            }),
+                            [source],
+                        ) if [starts.len(), ends.len(), steps.len()] == [axes.len(); 3] => {
+                            let selection: Vec<(i64, i64, i64, i64)> = axes
+                                .iter()
+                                .zip(starts)
+                                .zip(ends)
+                                .zip(steps)
+                                .map(|(((axis, start), end), step)| (*axis, *start, *end, *step))
+                                .collect();
+                            slice_run(program, *source, *write, &selection).map(|at| {
+                                PlacedCopy::Window {
+                                    source: *source,
+                                    at,
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    stated.push((
+                        (index, 0),
+                        PlacedStep {
+                            reads: reads.clone(),
+                            write: Some(*write),
+                            copy: window.unwrap_or(PlacedCopy::None),
+                        },
+                    ));
+                }
+            },
+        }
+    }
+    stated
 }
 
 fn chain_op_of(op: &GraphOp) -> kernels::ChainOp {
@@ -341,9 +483,12 @@ fn chain_op_of(op: &GraphOp) -> kernels::ChainOp {
 }
 
 fn place(plan: &Plan, value: u32) -> Result<Place, NvidiaGraphError> {
-    let located = plan
-        .fused
-        .arena
+    place_in(plan, &plan.fused.arena, value)
+}
+
+/// Where `value` lives under the arena plan `arena` (the load's own, or the one a binding's list was planned with).
+fn place_in(plan: &Plan, arena: &ArenaPlan, value: u32) -> Result<Place, NvidiaGraphError> {
+    let located = arena
         .locations
         .get(value as usize)
         .copied()
@@ -389,6 +534,39 @@ struct Launch {
     function: Option<Arc<Function>>,
     /// The steps of a fused chain (`Which::Chain`), which a matrix-unit Conv before it may take into its epilogue.
     steps: Vec<kernels::ChainStep>,
+    /// The dispatch by value, as the shared planner reads it.
+    named: Named,
+}
+
+/// A dispatch by value: what the shared planner's `PlacedStep` says of it, one entry a read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Named {
+    /// The value at each read, in the reads' order (`None`: bytes no value of the plan names, the staging of a port of bytes).
+    reads: Vec<Option<u32>>,
+    /// The value written (`None`: an output port's staging by a copy).
+    write: Option<u32>,
+    /// Whether the dispatch copies one run of bytes ([`Plan::copies`]).
+    copy: PlacedCopy,
+}
+
+impl Named {
+    /// A dispatch that computes, reading `reads` and writing `write`.
+    fn of(reads: &[u32], write: Option<u32>) -> Self {
+        Self {
+            reads: reads.iter().copied().map(Some).collect(),
+            write,
+            copy: PlacedCopy::None,
+        }
+    }
+
+    /// The dispatch as the planner reads it.
+    fn step(&self) -> PlacedStep {
+        PlacedStep {
+            reads: self.reads.iter().flatten().copied().collect(),
+            write: self.write,
+            copy: self.copy,
+        }
+    }
 }
 
 /// An elementwise dispatch a chain can absorb.
@@ -763,18 +941,23 @@ const MATMUL_TILED_MIN_MACS: u64 = 2_000_000;
 const CHAIN_MAX_STEPS: usize = 12;
 const CHAIN_MAX_INPUTS: usize = 8;
 
-type ChainInput = ((Place, u64), [u32; 3]);
+/// An input of a chain: the bytes read, the three words of the operand, and the value those bytes are (`None`: no value of the plan).
+type ChainInput = ((Place, u64), [u32; 3], Option<u32>);
 
-/// The chain input `read` with `words` names: its index in `inputs`, appended when new.
+/// The chain input `read` with `words` names: its index in `inputs`, appended when new (as the value `value`).
 fn chain_source(
     inputs: &mut Vec<ChainInput>,
     read: (Place, u64),
     words: [u32; 3],
+    value: Option<u32>,
 ) -> kernels::ChainSrc {
-    if let Some(at) = inputs.iter().position(|(r, w)| *r == read && *w == words) {
+    if let Some(at) = inputs
+        .iter()
+        .position(|(r, w, _)| *r == read && *w == words)
+    {
         kernels::ChainSrc::In(at)
     } else {
-        inputs.push((read, words));
+        inputs.push((read, words, value));
         kernels::ChainSrc::In(inputs.len() - 1)
     }
 }
@@ -820,7 +1003,7 @@ fn fuse_chains(
             built.insert(signature, Arc::clone(&function));
             function
         };
-        let mut words: Vec<u32> = chain.inputs.iter().flat_map(|(_, w)| *w).collect();
+        let mut words: Vec<u32> = chain.inputs.iter().flat_map(|(_, w, _)| *w).collect();
         words.push(word(chain.total)?);
         for slot in launches.iter_mut().take(chain.last + 1).skip(i) {
             *slot = None;
@@ -828,7 +1011,7 @@ fn fuse_chains(
         out.push(Launch {
             kernel: Which::Chain,
             words,
-            reads: chain.inputs.iter().map(|(r, _)| *r).collect(),
+            reads: chain.inputs.iter().map(|(r, _, _)| *r).collect(),
             write: chain.write,
             tables: Vec::new(),
             total: chain.total,
@@ -837,6 +1020,11 @@ fn fuse_chains(
             block: 0,
             function: Some(function),
             steps: chain.steps.clone(),
+            named: Named {
+                reads: chain.inputs.iter().map(|(_, _, value)| *value).collect(),
+                write: chain.target,
+                copy: PlacedCopy::None,
+            },
         });
         i = chain.last + 1;
     }
@@ -848,6 +1036,8 @@ fn fuse_chains(
 struct ConvTailPlan {
     tail: conv_mma::ConvTail,
     inputs: Vec<(Place, u64)>,
+    /// The value at each of `inputs`.
+    values: Vec<Option<u32>>,
 }
 
 /// The tail class of one chain input of a Conv with `filters` filters and `hw` pixels an image producing `total` elements, or none when the tail
@@ -945,7 +1135,8 @@ fn plan_conv_tail(
     }
     let mut classes = Vec::with_capacity(chain.reads.len());
     let mut inputs = Vec::new();
-    for (read, words) in chain.reads.iter().zip(chain_words) {
+    let mut values = Vec::new();
+    for (at, (read, words)) in chain.reads.iter().zip(chain_words).enumerate() {
         let class = tail_class(words, total, filters, hw);
         if *read == conv_out {
             if class != Some(conv_mma::TailInput::Element) {
@@ -957,6 +1148,7 @@ fn plan_conv_tail(
         } else {
             classes.push(class?);
             inputs.push(*read);
+            values.push(chain.named.reads.get(at).copied().flatten());
         }
     }
     if classes
@@ -982,158 +1174,12 @@ fn plan_conv_tail(
             steps,
         },
         inputs,
+        values,
     })
 }
 
-/// The reads and the write of one dispatch, the part of it the arena plan moves.
-type Accesses = (Vec<(Place, u64)>, (Place, u64));
-
-/// Why the arena could not be planned again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReplanRefusal {
-    /// An arena read is not exactly the bytes of one live value.
-    PartialRead,
-    /// A write overlaps a value no one has read in some way but exactly its bytes (a partial or accumulating write).
-    PartialWrite,
-    /// A value does not fit below the arena bound the host charged.
-    Unfit,
-}
-
-/// **Plans the arena again over `dispatches`**, which no longer write the values a fusion absorbed: each write defines a value that lives until its last
-/// reader, a result is placed (the planner's first fit, aligned like its slots) while the dispatch's own reads are still held, so no dispatch reads what it
-/// writes, and the places below `arena_end` are rewritten. Refuses (the places are then unchanged) when an arena read is not exactly the bytes of one live
-/// value, or when a value does not fit below `arena_end`.
-fn replan_arena(dispatches: &mut [Accesses], arena_end: u64) -> Result<(), ReplanRefusal> {
-    struct Def {
-        len: u64,
-        offset: u64,
-        last_use: Option<usize>,
-    }
-    let in_arena = |place: (Place, u64)| match place.0 {
-        Place::Seat(o) => o < arena_end,
-        Place::Weights(_) => false,
-    };
-    let mut defs: Vec<Def> = Vec::new();
-    let mut live: Vec<usize> = Vec::new();
-    let mut read_defs: Vec<Vec<Option<usize>>> = Vec::with_capacity(dispatches.len());
-    let mut write_defs: Vec<Option<usize>> = Vec::with_capacity(dispatches.len());
-    for (at, (reads, write)) in dispatches.iter().enumerate() {
-        let mut found = Vec::with_capacity(reads.len());
-        for read in reads {
-            if !in_arena(*read) {
-                found.push(None);
-                continue;
-            }
-            let Place::Seat(o) = read.0 else {
-                return Err(ReplanRefusal::PartialRead);
-            };
-            let mut covering = live.iter().copied().filter(|d| {
-                let def = &defs[*d];
-                def.offset < o + read.1 && o < def.offset + def.len
-            });
-            let (Some(d), None) = (covering.next(), covering.next()) else {
-                return Err(ReplanRefusal::PartialRead);
-            };
-            if (defs[d].offset, defs[d].len) != (o, read.1) {
-                return Err(ReplanRefusal::PartialRead);
-            }
-            defs[d].last_use = Some(at);
-            found.push(Some(d));
-        }
-        read_defs.push(found);
-        if in_arena(*write) {
-            let Place::Seat(o) = write.0 else {
-                return Err(ReplanRefusal::PartialRead);
-            };
-            // the bytes of a value no one has read yet written again are one value built by several dispatches (a Concat copies each operand into the
-            // destination); a write that overlaps such a value any other way is a partial or accumulating write, which is refused
-            let unread: Vec<usize> = live
-                .iter()
-                .copied()
-                .filter(|d| {
-                    let def = &defs[*d];
-                    def.last_use.is_none() && def.offset < o + write.1 && o < def.offset + def.len
-                })
-                .collect();
-            match unread.as_slice() {
-                [] => {}
-                [d] if (defs[*d].offset, defs[*d].len) == (o, write.1) => {
-                    write_defs.push(Some(*d));
-                    continue;
-                }
-                _ => return Err(ReplanRefusal::PartialWrite),
-            }
-            live.retain(|d| {
-                let def = &defs[*d];
-                !(def.offset < o + write.1 && o < def.offset + def.len)
-            });
-            defs.push(Def {
-                len: write.1,
-                offset: o,
-                last_use: None,
-            });
-            live.push(defs.len() - 1);
-            write_defs.push(Some(defs.len() - 1));
-        } else {
-            write_defs.push(None);
-        }
-    }
-    // each value lives from the dispatch that writes it to its last reader; values are placed largest first, each at the lowest offset where no value
-    // of an overlapping life holds bytes (the greedy-by-size offline plan, which packs better than placing as the dispatches come)
-    let align = tenta_schedule::graph::GRAPH_ARENA_ALIGN;
-    let life: Vec<(usize, usize)> = (0..defs.len())
-        .map(|d| {
-            let born = write_defs.iter().position(|w| *w == Some(d)).unwrap_or(0);
-            (born, defs[d].last_use.unwrap_or(born).max(born))
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..defs.len()).collect();
-    order.sort_by_key(|d| (std::cmp::Reverse(defs[*d].len), life[*d].0, *d));
-    let mut placed: Vec<Option<u64>> = vec![None; defs.len()];
-    for d in order {
-        let size = defs[d].len.div_ceil(align) * align;
-        let mut busy: Vec<(u64, u64)> = (0..defs.len())
-            .filter_map(|other| {
-                let offset = placed[other]?;
-                let overlap = life[other].0 <= life[d].1 && life[d].0 <= life[other].1;
-                overlap.then(|| (offset, offset + defs[other].len.div_ceil(align) * align))
-            })
-            .collect();
-        busy.sort_unstable();
-        let mut offset = 0_u64;
-        for (start, end) in busy {
-            if offset + size <= start {
-                break;
-            }
-            offset = offset.max(end);
-        }
-        if offset + size > arena_end {
-            return Err(ReplanRefusal::Unfit);
-        }
-        placed[d] = Some(offset);
-    }
-    for (at, (reads, write)) in dispatches.iter_mut().enumerate() {
-        for (read, def) in reads.iter_mut().zip(&read_defs[at]) {
-            if let Some(d) = def {
-                read.0 = Place::Seat(placed[*d].ok_or(ReplanRefusal::Unfit)?);
-            }
-        }
-        if let Some(d) = write_defs[at] {
-            write.0 = Place::Seat(placed[d].ok_or(ReplanRefusal::Unfit)?);
-        }
-    }
-    Ok(())
-}
-
-/// The Conv tails a list of dispatches can take, and the fused dispatches' accesses once the arena is planned again over them (`None` when no Conv has a
-/// tail).
-///
-/// # Errors
-/// The reason the arena could not be planned again (nothing is then fused).
-fn plan_conv_tails(
-    launches: &[Launch],
-    arena_end: u64,
-) -> Result<Option<TailPlans>, ReplanRefusal> {
+/// The Conv tails a list of dispatches can take, by the Conv's index: the chain dispatch after each joins it ([`plan_conv_tail`]).
+fn conv_tails(launches: &[Launch], arena_end: u64) -> BTreeMap<usize, ConvTailPlan> {
     let mut plans: BTreeMap<usize, ConvTailPlan> = BTreeMap::new();
     let mut i = 0;
     while i + 1 < launches.len() {
@@ -1149,65 +1195,108 @@ fn plan_conv_tails(
             i += 1;
         }
     }
-    if plans.is_empty() {
-        return Ok(None);
-    }
-    let mut after = fused_accesses(launches, &plans);
-    replan_arena(&mut after, arena_end)?;
-    Ok(Some(TailPlans { plans, after }))
+    plans
 }
 
-/// The accesses of `launches` as they are once the Conv tails of `plans` are fused: a fused Conv reads the tail's other inputs and writes the chain's result,
-/// and the chain dispatch after it is gone. The places are those of the host's plan.
-fn fused_accesses(launches: &[Launch], plans: &BTreeMap<usize, ConvTailPlan>) -> Vec<Accesses> {
-    let mut accesses: Vec<Accesses> = Vec::with_capacity(launches.len());
+/// **The list `launches` is once the Conv tails of `plans` are fused, by value**: a fused Conv reads what it read and the tail's other inputs
+/// and writes the chain's result, and the chain dispatch after it is gone; every other dispatch is itself. One entry a dispatch of the list
+/// [`fuse_conv_tails`] gives.
+fn stated_list(launches: &[Launch], plans: &BTreeMap<usize, ConvTailPlan>) -> Vec<PlacedStep> {
+    let mut stated = Vec::with_capacity(launches.len());
     let mut at = 0;
-    while at < launches.len() {
-        if let Some(plan) = plans.get(&at) {
-            let mut reads = launches[at].reads.clone();
-            reads.extend(plan.inputs.iter().copied());
-            accesses.push((reads, launches[at + 1].write));
-            at += 2;
-        } else {
-            accesses.push((launches[at].reads.clone(), launches[at].write));
-            at += 1;
+    while let Some(launch) = launches.get(at) {
+        let mut step = launch.named.step();
+        match (plans.get(&at), launches.get(at + 1)) {
+            (Some(plan), Some(chain)) => {
+                step.reads.extend(plan.values.iter().flatten());
+                step.write = chain.named.write;
+                at += 2;
+            }
+            _ => at += 1,
         }
+        stated.push(step);
     }
-    accesses
+    stated
 }
 
-/// What [`plan_conv_tails`] found.
-struct TailPlans {
-    plans: BTreeMap<usize, ConvTailPlan>,
-    /// The fused dispatches' accesses with the arena planned again.
-    after: Vec<Accesses>,
+/// **The plan of the list a binding runs, the shared planner's** (the ADR-0045 amendment of 2026-11-30, placed copies): the dispatches that go
+/// (ascending) and the arena plan of those that stay. `place_copies` answers both where a copy of the list is one run of bytes; a list with
+/// nothing to place is planned as it is stated (`plan_stated_steps`) where `restated` says the plan the launches hold is not this list's (a
+/// Conv that took a tail writes the chain's result while its own input is live). `None` where the planner gives no plan or its arena passes
+/// `room`, the arena of the seat the load allocated: the launches then keep the places they have.
+fn plan_list(
+    program: &GraphProgram,
+    plan: &Plan,
+    stated: &[PlacedStep],
+    restated: bool,
+    room: u64,
+) -> Option<(Vec<usize>, ArenaPlan)> {
+    let fits = |arena: &ArenaPlan| arena.arena_bytes_per_seat <= room;
+    if let Ok(Some(CopyPlacement { elided, arena, .. })) =
+        place_copies(program, &plan.fused.arena, &plan.views, stated)
+        && fits(&arena)
+    {
+        return Some((elided, arena));
+    }
+    if !restated {
+        return None;
+    }
+    plan_stated_steps(program, &plan.fused.arena, &plan.views, stated)
+        .ok()
+        .flatten()
+        .filter(fits)
+        .map(|arena| (Vec::new(), arena))
 }
 
-/// **Runs the chain dispatches that follow a matrix-unit Conv in the Conv's epilogue** ([`plan_conv_tail`]), so the Conv's result is never written nor
-/// read back. A value no dispatch writes any more frees its bytes, and the result of the fused dispatch may land on bytes the Conv itself reads, so the
-/// arena is planned again over the dispatches ([`replan_arena`]); when it cannot be, nothing is fused and the dispatches are returned as they came.
+/// **The launches of a planned list**: those the plan elided are dropped (the indices of [`plan_list`]'s answer) and every other reads and
+/// writes each value where `arena` places it. A place no value names (a port of bytes' staging, an output port's own staging) stays.
+fn placed_launches(
+    plan: &Plan,
+    launches: Vec<Launch>,
+    elided: &[usize],
+    arena: &ArenaPlan,
+) -> Result<Vec<Launch>, NvidiaGraphError> {
+    let mut out = Vec::with_capacity(launches.len().saturating_sub(elided.len()));
+    for (index, mut launch) in launches.into_iter().enumerate() {
+        if elided.binary_search(&index).is_ok() {
+            continue;
+        }
+        // one value a read: a launch named any other way would be placed by another read's value
+        if launch.reads.len() != launch.named.reads.len() {
+            return Err(NvidiaGraphError::Invalid("a dispatch's values"));
+        }
+        for (read, value) in launch.reads.iter_mut().zip(&launch.named.reads) {
+            if let Some(value) = value {
+                read.0 = place_in(plan, arena, *value)?;
+            }
+        }
+        if let Some(value) = launch.named.write {
+            launch.write.0 = place_in(plan, arena, value)?;
+        }
+        out.push(launch);
+    }
+    Ok(out)
+}
+
+/// **Runs the chain dispatches that follow a Conv in the Conv's epilogue** (the tails of `plans`, [`conv_tails`]), so the Conv's result is never
+/// written nor read back: the Conv takes the tail's kernel, the tail's other inputs after its own and the chain's result as its write, and the
+/// chain's dispatch goes. The list is [`stated_list`]'s, one launch an entry; its places are the caller's to plan ([`plan_list`]), since the
+/// fused dispatch's result may lie on bytes the Conv itself reads.
 fn fuse_conv_tails(
     card: &Arc<Card>,
     target: Target,
     launches: Vec<Launch>,
-    arena_end: u64,
+    mut plans: BTreeMap<usize, ConvTailPlan>,
 ) -> Result<Vec<Launch>, NvidiaGraphError> {
-    let Ok(Some(TailPlans {
-        mut plans,
-        after: projected,
-        ..
-    })) = plan_conv_tails(&launches, arena_end)
-    else {
+    if plans.is_empty() {
         return Ok(launches);
-    };
+    }
     let mut built: BTreeMap<String, Arc<Function>> = BTreeMap::new();
-    let mut out = Vec::with_capacity(projected.len());
-    let mut projected = projected.into_iter();
+    let mut out = Vec::with_capacity(launches.len());
     let mut iterator = launches.into_iter().enumerate();
     while let Some((at, mut launch)) = iterator.next() {
-        let (reads, write) = projected.next().ok_or(NvidiaGraphError::Invalid("plan"))?;
         if let Some(plan) = plans.get_mut(&at) {
-            iterator.next();
+            let (_, chain) = iterator.next().ok_or(NvidiaGraphError::Invalid("plan"))?;
             let signature = format!(
                 "{:?}:{:?}:{:?}",
                 launch.kernel, plan.tail.inputs, plan.tail.steps
@@ -1272,9 +1361,11 @@ fn fuse_conv_tails(
                 function
             };
             launch.function = Some(function);
+            launch.reads.extend(plan.inputs.iter().copied());
+            launch.named.reads.extend(plan.values.iter().copied());
+            launch.write = chain.write;
+            launch.named.write = chain.named.write;
         }
-        launch.reads = reads;
-        launch.write = write;
         out.push(launch);
     }
     Ok(out)
@@ -1285,6 +1376,8 @@ struct Chain {
     inputs: Vec<ChainInput>,
     steps: Vec<kernels::ChainStep>,
     write: (Place, u64),
+    /// The value the last dispatch it absorbs writes.
+    target: Option<u32>,
     total: u64,
     /// The index of the last dispatch it absorbs.
     last: usize,
@@ -1354,9 +1447,10 @@ fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> 
     };
     let mut inputs: Vec<ChainInput> = Vec::new();
     let mut sources = Vec::new();
+    let value_at = |launch: &Launch, n: usize| launch.named.reads.get(n).copied().flatten();
     for (n, read) in first.reads.iter().enumerate() {
         let words = head.operands.get(n).copied().unwrap_or(identity);
-        sources.push(chain_source(&mut inputs, *read, words));
+        sources.push(chain_source(&mut inputs, *read, words, value_at(first, n)));
     }
     let lhs = *sources.first()?;
     let mut steps = vec![kernels::ChainStep {
@@ -1365,6 +1459,7 @@ fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> 
         rhs: *sources.get(1).unwrap_or(&lhs),
     }];
     let mut current = first.write;
+    let mut target = first.named.write;
     // the bytes each earlier step's result would hold, with its step: a read of exactly these bytes is that register while no later step writes over them
     let mut held: Vec<((Place, u64), usize)> = vec![(first.write, 0)];
     let mut written: Vec<(Place, u64)> = vec![first.write];
@@ -1405,7 +1500,7 @@ fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> 
                     stale = true;
                 }
                 let words = words.copied().unwrap_or(identity);
-                operands.push(chain_source(&mut extra, *read, words));
+                operands.push(chain_source(&mut extra, *read, words, value_at(next, n)));
             }
         }
         if stale || extra.len() > CHAIN_MAX_INPUTS {
@@ -1413,7 +1508,7 @@ fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> 
         }
         // the result must not overlap what a member reads from memory (the running result is a register), except an operand read whole and in
         // order at exactly the result's bytes: each thread reads its element before it writes it, and no other thread reads that element
-        let in_place = |(read, words): &ChainInput| {
+        let in_place = |(read, words, _): &ChainInput| {
             *read == next.write
                 && words[0] == 1
                 && u64::from(words[1]) == total
@@ -1436,6 +1531,7 @@ fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> 
         held.push((next.write, steps.len() - 1));
         written.push(next.write);
         current = next.write;
+        target = next.named.write;
         last = j;
         j += 1;
     }
@@ -1443,6 +1539,7 @@ fn grow_chain_to(launches: &[Option<Launch>], start: usize, max_last: usize) -> 
         inputs,
         steps,
         write: current,
+        target,
         total,
         last,
     })
@@ -1895,7 +1992,7 @@ pub(crate) fn begin(
         .find(|span| span.ordinal == 0)
         .map(|span| span.hash.clone());
     let offsets = weight_offsets(&head, &manifest)?;
-    let plan = plan_of(&program, &fold.ports, offsets)?;
+    let plan = plan_of(&program, &fold.ports, offsets, true)?;
     // memory, charged before it is taken: the span and one buffer a seat, each at the card's granule
     let span = ledger.span_length();
     let span_charge = if span == 0 {
@@ -2767,7 +2864,13 @@ fn prepare(
         Ok((place(plan, value)?, bytes(value)?))
     };
     let mut launches = Vec::with_capacity(plan.fused.steps.len());
-    for step in &plan.fused.steps {
+    let copy_of = |step: usize, dispatch: usize| {
+        plan.copies
+            .get(&(step, dispatch))
+            .copied()
+            .unwrap_or(PlacedCopy::None)
+    };
+    for (index, step) in plan.fused.steps.iter().enumerate() {
         match step {
             FusedStep::PortCopy { port, value } => {
                 let out_value = *program
@@ -2789,6 +2892,7 @@ fn prepare(
                     block: 0,
                     function: None,
                     steps: Vec::new(),
+                    named: Named::of(&[*value], None),
                 });
             }
             FusedStep::Node {
@@ -2817,7 +2921,7 @@ fn prepare(
                     let axis = usize::try_from(if *axis < 0 { *axis + rank } else { *axis })
                         .map_err(|_| NvidiaGraphError::Invalid("concat axis"))?;
                     let mut before = 0_u64;
-                    for (value, read) in reads.iter().zip(&read_at) {
+                    for (part, (value, read)) in reads.iter().zip(&read_at).enumerate() {
                         let operand = dims(*value)?;
                         let words = kernels::concat_words(&operand, &out_dims, axis, before)?;
                         launches.push(Launch {
@@ -2832,6 +2936,10 @@ fn prepare(
                             block: 0,
                             function: None,
                             steps: Vec::new(),
+                            named: Named {
+                                copy: copy_of(index, part),
+                                ..Named::of(&[*value], Some(*write))
+                            },
                         });
                         before += operand[axis];
                     }
@@ -2860,6 +2968,10 @@ fn prepare(
                     block: 0,
                     function: None,
                     steps: Vec::new(),
+                    named: Named {
+                        copy: copy_of(index, 0),
+                        ..Named::of(reads, Some(*write))
+                    },
                 };
                 match &node.op {
                     GraphOp::Conv {
@@ -2992,6 +3104,7 @@ fn prepare(
                         if reads.len() < 3 {
                             // the kernel reads `bias` only when told; point it at the weights (any live buffer)
                             launch.reads.push(launch.reads[1]);
+                            launch.named.reads.push(Some(reads[1]));
                         }
                     }
                     GraphOp::MaxPool {
@@ -3089,6 +3202,7 @@ fn prepare(
                         .collect::<Result<_, _>>()?;
                         if reads.len() < 3 {
                             launch.reads.push(launch.reads[1]);
+                            launch.named.reads.push(Some(reads[1]));
                         }
                     }
                     GraphOp::Resize { scales } => {
@@ -3738,7 +3852,51 @@ fn byte_lookups(
             block: 0,
             function: None,
             steps: Vec::new(),
+            named: Named {
+                reads: vec![None],
+                write: Some(byte.fold.port),
+                copy: PlacedCopy::None,
+            },
         });
+    }
+    Ok(launches)
+}
+
+/// **The list a binding runs, planned**: the Conv tails ([`conv_tails`]) are taken where the shared planner plans the list with them inside
+/// the seat's arena ([`plan_list`]); where it does not, no Conv takes a tail and the list is planned without them, for its placed copies
+/// alone. A list the planner gives no plan keeps the places of the load's plan, every copy a dispatch.
+fn planned_launches(
+    card: &Arc<Card>,
+    target: Target,
+    program: &GraphProgram,
+    plan: &Plan,
+    launches: Vec<Launch>,
+) -> Result<Vec<Launch>, NvidiaGraphError> {
+    let room = plan.input_at;
+    let before = launches.len();
+    let mut tails = conv_tails(&launches, room);
+    let mut chosen = (!tails.is_empty())
+        .then(|| plan_list(program, plan, &stated_list(&launches, &tails), true, room))
+        .flatten();
+    if chosen.is_none() {
+        tails.clear();
+        chosen = plan_list(program, plan, &stated_list(&launches, &tails), false, room);
+    }
+    let fused = tails.len();
+    let launches = fuse_conv_tails(card, target, launches, tails)?;
+    let (launches, placed, arena) = match chosen {
+        Some((elided, arena)) => (
+            placed_launches(plan, launches, &elided, &arena)?,
+            elided.len(),
+            arena.arena_bytes_per_seat,
+        ),
+        None => (launches, 0, plan.fused.arena.arena_bytes_per_seat),
+    };
+    if crate::diagnostics::graph_profile_on() {
+        eprintln!(
+            "graph plan: {before} dispatches after the chains, {fused} Conv tails, {placed} copies placed, {} run; arena {arena} of {room} bytes a seat",
+            launches.len()
+        );
     }
     Ok(launches)
 }
@@ -3779,7 +3937,7 @@ fn ensure_prepared(
             Target::Sm86
         };
         let launches = fuse_chains(&card, target, launches, plan.input_at)?;
-        let launches = fuse_conv_tails(&card, target, launches, plan.input_at)?;
+        let launches = planned_launches(&card, target, &program, &plan, launches)?;
         run.prepared = Some(Prepared {
             symbols: symbols.clone(),
             launches,
@@ -4069,44 +4227,6 @@ fn execute_overlapped(
 #[cfg(test)]
 mod seat_tests;
 
-/// For each read of `dispatches` below `arena_end`, the index of the dispatch that wrote the value it reads, or none when the read is not exactly the
-/// bytes of one value still live at that dispatch (a write over a value's bytes ends it), and none for a read beyond the arena: the data flow of the
-/// dispatches, independent of where the arena puts the values.
-#[cfg(test)]
-fn data_flow(dispatches: &[Accesses], arena_end: u64) -> Option<Vec<Vec<Option<usize>>>> {
-    let mut live: Vec<(u64, u64, usize)> = Vec::new();
-    let mut flow = Vec::new();
-    for (at, (reads, write)) in dispatches.iter().enumerate() {
-        let mut found = Vec::new();
-        for read in reads {
-            let Place::Seat(o) = read.0 else {
-                found.push(None);
-                continue;
-            };
-            if o >= arena_end {
-                found.push(None);
-                continue;
-            }
-            let mut hit = live.iter().filter(|v| v.0 < o + read.1 && o < v.0 + v.1);
-            let (Some(v), None) = (hit.next(), hit.next()) else {
-                return None;
-            };
-            if (v.0, v.1) != (o, read.1) {
-                return None;
-            }
-            found.push(Some(v.2));
-        }
-        flow.push(found);
-        if let Place::Seat(o) = write.0
-            && o < arena_end
-        {
-            live.retain(|v| !(v.0 < o + write.1 && o < v.0 + v.1));
-            live.push((o, write.1, at));
-        }
-    }
-    Some(flow)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4134,6 +4254,7 @@ mod tests {
             block: 0,
             function: None,
             steps: Vec::new(),
+            named: Named::of(&[], None),
         }
     }
 
@@ -4171,6 +4292,7 @@ mod tests {
             block: 0,
             function: None,
             steps: Vec::new(),
+            named: Named::of(&[], None),
         }
     }
 
@@ -4197,6 +4319,7 @@ mod tests {
             block: 0,
             function: None,
             steps,
+            named: Named::of(&[], None),
         }
     }
 
@@ -4405,6 +4528,7 @@ mod tests {
             block: 0,
             function: None,
             steps: Vec::new(),
+            named: Named::of(&[], None),
         };
         for (kernel, op) in [
             (Which::Relu, kernels::ChainOp::Relu),
@@ -4505,171 +4629,6 @@ mod tests {
             kernels::ChainSrc::Acc,
         ));
         assert!(plan_conv_tail(&conv, &chain(erf, channel), &[], arena_end).is_none());
-    }
-
-    /// **Planning the arena again keeps the data flow of every value and uses no byte twice at one time**, on random programs: each read still names the
-    /// value the same dispatch wrote, whatever the places (no value is read after another overwrote it, and none is read in part), every value lies below
-    /// the bound, and the plan is the same on a second run.
-    ///
-    /// **Mutation.** End a value's life before its last reader, let a result share bytes with a read that is still held, or order the placement by anything but
-    /// the dispatches: a data flow differs or a read is no longer one live value.
-    #[test]
-    fn planning_the_arena_again_keeps_the_data_flow_of_random_programs() {
-        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = move |bound: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % bound
-        };
-        for _ in 0..200 {
-            // a program the host's plan would make: first fit among the values alive, results placed while their reads are held
-            let dispatches_count = 12 + next(40) as usize;
-            let mut live: Vec<(u64, u64)> = Vec::new();
-            let mut program: Vec<Accesses> = Vec::new();
-            for _ in 0..dispatches_count {
-                let mut reads = Vec::new();
-                let mut read_values = Vec::new();
-                if !live.is_empty() {
-                    for _ in 0..1 + next(3) {
-                        let v = live[next(live.len() as u64) as usize];
-                        if !read_values.contains(&v) {
-                            read_values.push(v);
-                            reads.push((Place::Seat(v.0), v.1 - v.0));
-                        }
-                    }
-                }
-                reads.push((Place::Weights(next(4) * 256), 256));
-                reads.push((Place::Seat(1 << 40), 64));
-                let size = (1 + next(64)) * 64;
-                live.sort_unstable();
-                let mut offset = 0_u64;
-                for (start, end) in &live {
-                    if offset + size <= *start {
-                        break;
-                    }
-                    offset = offset.max(*end);
-                }
-                program.push((reads, (Place::Seat(offset), size)));
-                // each value read here dies with this dispatch on a coin
-                for value in read_values {
-                    if next(2) == 0 {
-                        live.retain(|v| *v != value);
-                    }
-                }
-                live.push((offset, offset + size));
-            }
-            let bound = 1 << 20;
-            let before = data_flow(&program, bound).expect("a program of exact reads");
-            let mut after = program.clone();
-            assert_eq!(replan_arena(&mut after, bound), Ok(()));
-            assert_eq!(data_flow(&after, bound), Some(before));
-            for (reads, write) in &after {
-                for place in reads.iter().chain([write]) {
-                    if let Place::Seat(o) = place.0
-                        && o < bound
-                    {
-                        assert!(o + place.1 <= bound);
-                    }
-                }
-            }
-            let mut again = program.clone();
-            assert_eq!(replan_arena(&mut again, bound), Ok(()));
-            assert_eq!(again, after, "the plan is a function of the dispatches");
-        }
-    }
-
-    /// **A value built by several dispatches (a Concat copies each operand into the destination, one launch an operand, each naming the whole destination) is
-    /// one value**: after planning again every one of those dispatches writes the same bytes and the reader of the whole destination reads them. A write that
-    /// overlaps a value no one has read in any other way than exactly is refused.
-    ///
-    /// **Mutation.** Take each of the writes for a value of its own: the pieces land on other bytes than the reader's and the data flow differs.
-    #[test]
-    fn a_value_written_by_several_dispatches_stays_one_value() {
-        let seat = |offset: u64, len: u64| (Place::Seat(offset), len);
-        let destination = seat(1024, 512);
-        let program: Vec<Accesses> = vec![
-            (Vec::new(), seat(0, 256)),
-            (Vec::new(), seat(256, 256)),
-            (vec![seat(0, 256)], destination),
-            (vec![seat(256, 256)], destination),
-            (vec![destination], seat(2048, 256)),
-        ];
-        let mut after = program.clone();
-        assert_eq!(replan_arena(&mut after, 1 << 16), Ok(()));
-        assert_eq!(
-            after[2].1, after[3].1,
-            "both operands are copied into the same destination"
-        );
-        assert_eq!(
-            after[4].0[0], after[2].1,
-            "the reader reads that destination"
-        );
-        assert_eq!(data_flow(&after, 1 << 16), data_flow(&program, 1 << 16));
-        // the destination is written in part by a second dispatch: refused
-        let mut partial = program;
-        partial[3].1 = seat(1024, 256);
-        assert_eq!(
-            replan_arena(&mut partial, 1 << 16),
-            Err(ReplanRefusal::PartialWrite)
-        );
-    }
-
-    /// **The arena planned again over the dispatches that remain after a fusion**: the values of the surviving dispatches keep the data flow, a result lands
-    /// on bytes none of its own reads holds, bytes of values no one reads any more are used again, and the plan refuses a read that is not exactly one live
-    /// value or a value that does not fit.
-    ///
-    /// **Mutation.** Place a result while its reads are already released, skip the release of a value after its last reader, or accept a partial read: an
-    /// assertion below fails.
-    #[test]
-    fn the_arena_is_planned_again_over_the_remaining_dispatches() {
-        let seat = |offset: u64, len: u64| (Place::Seat(offset), len);
-        // d0 writes A (0..256), d1 reads A writes B (256..512), d2 reads B writes C over A's old bytes (0..256) -- the old plan
-        let mut dispatches: Vec<Accesses> = vec![
-            (Vec::new(), seat(0, 256)),
-            (vec![seat(0, 256)], seat(256, 256)),
-            (vec![seat(256, 256)], seat(0, 256)),
-            (vec![seat(0, 256), seat(1 << 20, 64)], seat(2 << 20, 256)),
-        ];
-        // fuse d1 into d2 (the value B is gone): d2 now reads A and writes C, which must not land on A
-        let fused: Vec<Accesses> = vec![
-            dispatches[0].clone(),
-            (vec![seat(0, 256)], seat(0, 256)),
-            dispatches[3].clone(),
-        ];
-        let mut planned = fused;
-        assert_eq!(replan_arena(&mut planned, 1 << 19), Ok(()));
-        let (a, c) = (planned[0].1, planned[1].1);
-        assert_eq!(
-            planned[1].0[0], a,
-            "the reader names the same bytes as the writer"
-        );
-        assert!(
-            !overlaps(a, c),
-            "the result is placed while its read is held"
-        );
-        assert_eq!(planned[2].0[0], c, "the last reader names the fused result");
-        assert_eq!(
-            planned[2].0[1],
-            seat(1 << 20, 64),
-            "a place beyond the arena is not moved"
-        );
-        assert_eq!(planned[2].1, seat(2 << 20, 256));
-        // the bytes of A are free again after its last reader: a value written next may use them
-        let mut again = planned.clone();
-        again.push((vec![planned[2].1], seat(0, 256)));
-        assert_eq!(replan_arena(&mut again, 1 << 19), Ok(()));
-        // a read of half a value is refused, and so is a plan that does not fit
-        dispatches[1].0[0] = seat(0, 128);
-        assert_eq!(
-            replan_arena(&mut dispatches, 1 << 19),
-            Err(ReplanRefusal::PartialRead)
-        );
-        let mut tight: Vec<Accesses> = vec![
-            (Vec::new(), seat(0, 256)),
-            (vec![seat(0, 256)], seat(256, 256)),
-        ];
-        assert_eq!(replan_arena(&mut tight, 300), Err(ReplanRefusal::Unfit));
     }
 
     /// **A chain may write over its own first input when every thread reads that element, whole and in order, before it writes it** (the arena of a
@@ -4773,6 +4732,273 @@ mod tests {
         assert_eq!(chain.write, zero);
     }
 
+    /// A program of `f32` values for the plan tests: `dims` a value (the one input first), `nodes` as `(operation, operands)` in order, each
+    /// writing the next value, the last value the output port.
+    fn written_program(dims: &[[u64; 4]], nodes: Vec<(GraphOp, Vec<u32>)>) -> GraphProgram {
+        use tenta_schedule::graph::{Dim, GraphNode};
+        let last = u32::try_from(dims.len() - 1).unwrap();
+        GraphProgram {
+            input_count: 1,
+            weight_count: 0,
+            dtypes: vec![66; dims.len()],
+            dims: dims
+                .iter()
+                .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+                .collect(),
+            expressions: Vec::new(),
+            nodes: nodes
+                .into_iter()
+                .enumerate()
+                .map(|(index, (op, operands))| GraphNode {
+                    op,
+                    dtype: 66,
+                    operands,
+                    result: u32::try_from(index + 1).unwrap(),
+                })
+                .collect(),
+            outputs: vec![last],
+            input_symbols: vec![vec![0; 4]],
+            symbol_bounds: BTreeMap::new(),
+            work_per_request: 0,
+        }
+    }
+
+    /// The launches of a written program as `prepare` names and places them (no kernel words and no table: the plan reads neither).
+    fn written_launches(program: &GraphProgram, plan: &Plan) -> Vec<Launch> {
+        let at = |value: u32| {
+            (
+                place(plan, value).expect("a place"),
+                program
+                    .bytes_with(value, &program.symbol_bounds)
+                    .expect("bytes"),
+            )
+        };
+        stated_steps(program, &plan.fused)
+            .into_iter()
+            .map(|(name, step)| {
+                let write = step.write.unwrap_or(*program.outputs.first().unwrap());
+                Launch {
+                    kernel: Which::Relu,
+                    words: Vec::new(),
+                    reads: step.reads.iter().map(|value| at(*value)).collect(),
+                    write: at(write),
+                    tables: Vec::new(),
+                    total: 0,
+                    shared: 0,
+                    ew: None,
+                    block: 0,
+                    function: None,
+                    steps: Vec::new(),
+                    named: Named {
+                        copy: plan.copies.get(&name).copied().unwrap_or(PlacedCopy::None),
+                        ..Named::of(&step.reads, step.write)
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// The channel Slice `[from, to)` of a `[1, C, H, W]` value.
+    fn channels(from: i64, to: i64) -> GraphOp {
+        GraphOp::Slice {
+            starts: vec![from],
+            ends: vec![to],
+            axes: vec![1],
+            steps: vec![1],
+        }
+    }
+
+    /// **A split block runs no copy** (the ADR-0045 amendment of 2026-11-30, placed copies, on this backend's list): a value, its two halves, a
+    /// computation on the second and the Concat of the three are eight dispatches as `prepare` writes them (a Concat is one an operand), and three
+    /// under the shared planner's plan: both Slices and the three parts go, the halves are the value's own bytes, the value is written where the
+    /// result holds it and the computed part where the result holds that. A load that places no copy keeps the eight and the load's places, and a
+    /// seat too small for the placed plan keeps them too. A Slice with a step stays a dispatch.
+    ///
+    /// **Mutation.** Drop a launch the plan kept or keep one it elided (`placed_launches` by another index), place a launch's read by its
+    /// write's value, state a part as reading every operand, or take a plan past the room: an assertion fails.
+    #[test]
+    fn a_split_block_runs_no_copy_under_the_planners_plan() {
+        let whole = [1, 64, 8, 8];
+        let half = [1, 32, 8, 8];
+        let program = written_program(
+            &[whole, whole, half, half, half, [1, 96, 8, 8], [1, 96, 8, 8]],
+            vec![
+                (GraphOp::Relu, vec![0]),
+                (channels(0, 32), vec![1]),
+                (channels(32, 64), vec![1]),
+                (GraphOp::Sigmoid, vec![3]),
+                (GraphOp::Concat { axis: 1 }, vec![2, 3, 4]),
+                (GraphOp::Relu, vec![5]),
+            ],
+        );
+        let plan = plan_of(&program, &[], Vec::new(), true).expect("a plan");
+        assert_eq!(
+            plan.copies.keys().copied().collect::<Vec<_>>(),
+            [(1, 0), (2, 0), (4, 0), (4, 1), (4, 2)]
+        );
+        assert_eq!(
+            plan.copies.get(&(2, 0)),
+            Some(&PlacedCopy::Window {
+                source: 1,
+                at: 8192
+            })
+        );
+        assert_eq!(
+            plan.copies.get(&(4, 2)),
+            Some(&PlacedCopy::Part {
+                operand: 4,
+                at: 16384
+            })
+        );
+        let launches = written_launches(&program, &plan);
+        assert_eq!(launches.len(), 8);
+        // a part reads its own operand's bytes alone
+        assert_eq!(launches[5].named.reads, [Some(3)]);
+        let stated = stated_list(&launches, &BTreeMap::new());
+        let (elided, arena) =
+            plan_list(&program, &plan, &stated, false, plan.input_at).expect("the planner's plan");
+        assert_eq!(elided, [1, 2, 4, 5, 6]);
+        assert!(arena.arena_bytes_per_seat <= plan.input_at);
+        let ran = placed_launches(&plan, launches, &elided, &arena).expect("the launches");
+        let [first, sigmoid, last] = ran.as_slice() else {
+            panic!("{} launches", ran.len());
+        };
+        let (Place::Seat(result), 24576) = last.reads[0] else {
+            panic!("the result: {:?}", last.reads[0]);
+        };
+        assert_eq!(first.write, (Place::Seat(result), 16384));
+        assert_eq!(sigmoid.reads, [(Place::Seat(result + 8192), 8192)]);
+        assert_eq!(sigmoid.write, (Place::Seat(result + 16384), 8192));
+        assert_eq!(
+            (first.named.write, sigmoid.named.write, last.named.reads[0]),
+            (Some(1), Some(4), Some(5))
+        );
+        // the input and the output port are no arena values: their places do not move
+        assert_eq!(first.reads, [(place(&plan, 0).unwrap(), 16384)]);
+        assert_eq!(last.write, (place(&plan, 6).unwrap(), 24576));
+        // a seat with no room for the placed plan keeps the list
+        let launches = written_launches(&program, &plan);
+        let stated = stated_list(&launches, &BTreeMap::new());
+        assert!(
+            plan_list(
+                &program,
+                &plan,
+                &stated,
+                false,
+                arena.arena_bytes_per_seat - 1
+            )
+            .is_none()
+        );
+        // a load that places none
+        let unplaced = plan_of(&program, &[], Vec::new(), false).expect("a plan");
+        assert!(unplaced.copies.is_empty());
+        let launches = written_launches(&program, &unplaced);
+        let stated = stated_list(&launches, &BTreeMap::new());
+        assert!(plan_list(&program, &unplaced, &stated, false, unplaced.input_at).is_none());
+        assert_eq!(
+            unplaced.input_at, plan.input_at,
+            "the seat is the load's plan either way"
+        );
+        // every second channel is no run of bytes
+        let strided = written_program(
+            &[whole, whole, half, half],
+            vec![
+                (GraphOp::Relu, vec![0]),
+                (
+                    GraphOp::Slice {
+                        starts: vec![0],
+                        ends: vec![64],
+                        axes: vec![1],
+                        steps: vec![2],
+                    },
+                    vec![1],
+                ),
+                (GraphOp::Relu, vec![2]),
+            ],
+        );
+        assert!(
+            plan_of(&strided, &[], Vec::new(), true)
+                .expect("a plan")
+                .copies
+                .is_empty()
+        );
+    }
+
+    /// **A Conv that takes its tail is planned as the one dispatch it is** (the placed-copies amendment's stated plan): the load's plan gives the
+    /// activation's result the bytes of the Conv's input, free once the Conv alone has run; the fused Conv reads that input while it writes the
+    /// result, so the list is stated with the pair's reads on one dispatch and the shared planner places the result beside the input. The other
+    /// dispatches read each value where its writer wrote it, and a seat with no room for that plan gets none (no tail is then taken).
+    ///
+    /// **Mutation.** State the fused dispatch with the chain's reads alone or with the Conv's own write, or take the load's places for the fused
+    /// list: the result lies on the input or a reader reads other bytes than its writer wrote.
+    #[test]
+    fn a_conv_with_its_tail_is_planned_as_one_dispatch() {
+        let value = [1, 16, 8, 8];
+        // a Relu stands for the Conv: the plan reads values and sizes alone
+        let program = written_program(
+            &[value; 6],
+            vec![
+                (GraphOp::Relu, vec![0]),
+                (GraphOp::Relu, vec![1]),
+                (GraphOp::Sigmoid, vec![2]),
+                (GraphOp::Relu, vec![3]),
+                (GraphOp::Relu, vec![4]),
+            ],
+        );
+        let plan = plan_of(&program, &[], Vec::new(), true).expect("a plan");
+        let launches = written_launches(&program, &plan);
+        assert_eq!(
+            launches[2].write, launches[1].reads[0],
+            "the load's plan puts the activation's result on the Conv's input"
+        );
+        let tails: BTreeMap<usize, ConvTailPlan> = [(
+            1,
+            ConvTailPlan {
+                tail: conv_mma::ConvTail {
+                    name: String::new(),
+                    inputs: vec![conv_mma::TailInput::Conv],
+                    steps: Vec::new(),
+                },
+                inputs: Vec::new(),
+                values: Vec::new(),
+            },
+        )]
+        .into();
+        let stated = stated_list(&launches, &tails);
+        assert_eq!(stated.len(), 4);
+        assert_eq!(
+            (stated[1].reads.as_slice(), stated[1].write),
+            (&[1][..], Some(3))
+        );
+        let (elided, arena) =
+            plan_list(&program, &plan, &stated, true, plan.input_at).expect("the stated plan");
+        assert!(elided.is_empty());
+        // the launches as the fusion leaves them: the Conv writes the chain's result
+        let mut fused = launches;
+        let chain = fused.remove(2);
+        fused[1].write = chain.write;
+        fused[1].named.write = chain.named.write;
+        let ran = placed_launches(&plan, fused, &elided, &arena).expect("the launches");
+        assert!(!overlaps(ran[1].reads[0], ran[1].write));
+        assert_eq!(ran[1].reads[0], ran[0].write);
+        assert_eq!(ran[2].reads[0], ran[1].write);
+        assert_eq!(ran[3].reads[0], ran[2].write);
+        // without the restatement nothing is planned (the list has no copy), and a seat one value short has no plan
+        let launches = written_launches(&program, &plan);
+        assert!(plan_list(&program, &plan, &stated, false, plan.input_at).is_none());
+        assert!(plan_list(&program, &plan, &stated, true, 4096).is_none());
+        assert!(
+            plan_list(
+                &program,
+                &plan,
+                &stated_list(&launches, &BTreeMap::new()),
+                false,
+                plan.input_at
+            )
+            .is_none()
+        );
+    }
+
     /// **A port that would start off its element width is refused at load**: a pick's `int64` result after an `f32` port of one element would start
     /// at byte 4 of the output area, where the kernel's 8-byte store faults; the same two ports the other way round start at 0 and 8.
     #[test]
@@ -4807,9 +5033,9 @@ mod tests {
             symbol_bounds: BTreeMap::new(),
             work_per_request: 0,
         };
-        assert!(plan_of(&program(vec![1, 2]), &[], Vec::new()).is_ok());
+        assert!(plan_of(&program(vec![1, 2]), &[], Vec::new(), true).is_ok());
         assert!(matches!(
-            plan_of(&program(vec![2, 1]), &[], Vec::new()),
+            plan_of(&program(vec![2, 1]), &[], Vec::new(), true),
             Err(NvidiaGraphError::Unsupported(
                 "a port that does not start at a multiple of its element width"
             ))
@@ -4866,7 +5092,7 @@ mod tests {
         };
         let fold = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
         assert_eq!(fold.ports.len(), 1);
-        let plan = plan_of(&fold.program, &fold.ports, Vec::new()).expect("a plan");
+        let plan = plan_of(&fold.program, &fold.ports, Vec::new(), true).expect("a plan");
         let [byte] = &plan.bytes[..] else {
             panic!("one port of bytes");
         };
@@ -4923,7 +5149,7 @@ mod tests {
             match fold {
                 Err(GraphRefusal::PortDtype { port: 0 }) => true,
                 Ok(fold) => matches!(
-                    plan_of(&fold.program, &fold.ports, Vec::new()),
+                    plan_of(&fold.program, &fold.ports, Vec::new(), true),
                     Err(NvidiaGraphError::Unsupported(
                         "an output port that is a port of bytes' table"
                     ))
@@ -4934,7 +5160,7 @@ mod tests {
         );
         // the same program with no port of bytes plans no part for them: the seat ends where the bytes began
         let folded = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
-        let plain = plan_of(&folded.program, &[], Vec::new()).expect("a plan");
+        let plain = plan_of(&folded.program, &[], Vec::new(), true).expect("a plan");
         assert!(plain.bytes.is_empty());
         assert_eq!(plain.seat_bytes, byte.staged_at);
     }
@@ -4980,7 +5206,7 @@ mod tests {
                 symbol_bounds: BTreeMap::new(),
                 work_per_request: 0,
             });
-            let plan = Arc::new(plan_of(&program, &[], Vec::new()).expect("a plan"));
+            let plan = Arc::new(plan_of(&program, &[], Vec::new(), true).expect("a plan"));
             let mut claim = NvidiaGraphClaim {
                 load: 0,
                 slot: 0,
@@ -5151,6 +5377,7 @@ mod tests {
                 &program,
                 &[],
                 weight_offsets(&head, &manifest).expect("offsets"),
+                true,
             )
             .expect("a plan"),
         );
