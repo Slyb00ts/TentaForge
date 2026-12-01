@@ -568,6 +568,38 @@ impl AppleBackend {
                 });
             }
         };
+        // The chains' own pipelines are built now, with the list of a request at the largest extents
+        // the load admits, so its first request builds nothing. A refusal here is no refusal of the
+        // load: its chains then run on the kernels that read their words, the same bits.
+        let mut kept = kept;
+        // (both were found above; nothing here returns before the promise is settled)
+        if let Some((record, device)) = self.graphs.loads.get(&raw).and_then(|record| {
+            self.devices
+                .get(&record.device)
+                .map(|device| (record, device))
+        }) {
+            let prepared = device.device.graph_prepare(
+                &record.program,
+                &record.fused,
+                &record.elided,
+                &record.groups,
+                &record.pads,
+                &record.weight_offsets,
+                &byte_inputs,
+                &mut kept,
+            );
+            #[cfg(all(
+                test,
+                feature = "apple-gpu",
+                any(target_os = "macos", target_os = "ios"),
+                target_arch = "aarch64"
+            ))]
+            PREPARED_CHAINS.store(
+                prepared.as_ref().map_or(usize::MAX, |count| *count),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let _ = prepared;
+        }
         let (model, generation) = self.raw();
         let record = self
             .graphs
@@ -950,6 +982,17 @@ fn note_serial(reason: InTurnReason, requests: usize) {
 ))]
 static SEAL_PROMISE_LEFT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The chain pipelines the last seal built ([`crate::graph_engine::GraphEngine::prepare`]),
+/// `usize::MAX` where its plan was refused.
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub(crate) static PREPARED_CHAINS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// What was left of the last sealed load's promise once its seal had made everything the load
 /// holds (zero where the promise prices exactly that; `u64::MAX` before any seal).

@@ -272,6 +272,13 @@ fn a_port_of_bytes_answers_the_float_ports_bits_on_the_device() {
             let graph = session
                 .load_onnx(source, document, Vec::new(), SEATS, SEATS)
                 .unwrap_or_else(|refused| panic!("{name}: refused {:?}", refused.cause));
+            // the seal planned a request at the load's extents, a port of bytes a byte an element
+            assert_ne!(
+                crate::executor::graph_words::PREPARED_CHAINS
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::MAX,
+                "{name}: the seal's plan was refused"
+            );
             let inputs: Vec<[HostTensor; 2]> = firsts
                 .iter()
                 .zip(&shifts)

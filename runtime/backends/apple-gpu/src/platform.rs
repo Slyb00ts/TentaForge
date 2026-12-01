@@ -539,6 +539,44 @@ mod imp {
             self.0.allocate_as(holding, bytes).map(PlatformBuffer)
         }
 
+        /// **Builds a sealed graph load's chain pipelines** ([`crate::graph_engine::GraphEngine::prepare`])
+        /// with the list of a request at the largest extents the program admits, and keeps that list
+        /// in `kept`. Answers how many pipelines were built.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn graph_prepare(
+            &self,
+            program: &tenta_schedule::graph::GraphProgram,
+            fused: &tenta_schedule::graph::FusedProgram,
+            elided: &[(usize, usize)],
+            groups: &[Vec<tenta_schedule::graph::GroupMember>],
+            pads: &[(usize, [u64; 4])],
+            weight_offsets: &[u64],
+            bytes: &[crate::graph_host::ByteInput],
+            kept: &mut PlatformKeptRun,
+        ) -> Result<usize, MetalError> {
+            if self.1.get().is_none() {
+                let engine = crate::graph_engine::GraphEngine::new(&self.0)?;
+                let _ = self.1.set(engine);
+            }
+            let engine = self.1.get().ok_or(MetalError::NoDevice)?;
+            let symbols: std::collections::BTreeMap<u32, (u64, u64)> = program
+                .symbol_bounds
+                .iter()
+                .map(|(symbol, (_, most))| (*symbol, (*most, *most)))
+                .collect();
+            let job = crate::graph_engine::GraphJob {
+                program,
+                fused,
+                elided,
+                groups,
+                pads,
+                symbols: &symbols,
+                weight_offsets,
+                bytes,
+            };
+            engine.prepare(&self.0, &job, &mut kept.0)
+        }
+
         /// **What a graph load holds for its runs, made at its seal**
         /// ([`crate::graph_engine::KeptRun::at_load`]): the tap weights of `filters` in a buffer of
         /// `tap` bytes, for each of `seats` seats an inputs buffer of `inputs` bytes and an
@@ -2928,6 +2966,21 @@ mod imp {
             _holding: super::HeldAs,
             _bytes: usize,
         ) -> Result<PlatformBuffer, MetalError> {
+            match *self {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn graph_prepare(
+            &self,
+            _program: &tenta_schedule::graph::GraphProgram,
+            _fused: &tenta_schedule::graph::FusedProgram,
+            _elided: &[(usize, usize)],
+            _groups: &[Vec<tenta_schedule::graph::GroupMember>],
+            _pads: &[(usize, [u64; 4])],
+            _weight_offsets: &[u64],
+            _bytes: &[crate::graph_host::ByteInput],
+            _kept: &mut PlatformKeptRun,
+        ) -> Result<usize, MetalError> {
             match *self {}
         }
 

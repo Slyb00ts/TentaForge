@@ -727,9 +727,35 @@ impl MetalDevice {
             .library
             .function(function)
             .ok_or_else(|| MetalError::MissingFunction(function.to_owned()))?;
+        self.pipeline_of(function, &compiled)
+    }
+
+    /// A compute pipeline for `function` of `library` built for `constants`, its function
+    /// constants in order (each a `uint`).
+    pub fn pipeline_with(
+        &self,
+        library: &MetalLibrary,
+        function: &str,
+        constants: &[u32],
+    ) -> Result<MetalPipeline, MetalError> {
+        let compiled = library
+            .library
+            .function_with(function, constants)
+            .map_err(|reason| MetalError::Pipeline {
+                function: function.to_owned(),
+                reason,
+            })?;
+        self.pipeline_of(function, &compiled)
+    }
+
+    fn pipeline_of(
+        &self,
+        function: &str,
+        compiled: &ffi::MtlFunction,
+    ) -> Result<MetalPipeline, MetalError> {
         let (pipeline, buffer_sizes) =
             self.device
-                .new_pipeline(&compiled)
+                .new_pipeline(compiled)
                 .map_err(|reason| MetalError::Pipeline {
                     function: function.to_owned(),
                     reason,

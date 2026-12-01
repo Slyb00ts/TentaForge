@@ -112,10 +112,53 @@ struct ChainSpan {
 
 // `chain_values` runs the chain on a thread's ROWS * PX values at once, each operation decoded once for
 // all of them.
+// A chain as its kernel's function constants: constant 0 the head word, constant 1 + k word 0 of operation k
+// without its operand's space (bits 12 and 13, which the dispatch's word still carries). A pipeline built
+// with them runs that one chain with no operation decoded by a thread; a pipeline built without them reads
+// the words. Either way every expression is the same one.
+#define CHAIN_FIXED(n) \
+    constant uint chain_given_##n [[function_constant(n)]]; \
+    constant uint chain_fixed_##n = is_function_constant_defined(chain_given_##n) ? chain_given_##n : 0u;
+CHAIN_FIXED(0)
+CHAIN_FIXED(1)
+CHAIN_FIXED(2)
+CHAIN_FIXED(3)
+CHAIN_FIXED(4)
+CHAIN_FIXED(5)
+CHAIN_FIXED(6)
+CHAIN_FIXED(7)
+CHAIN_FIXED(8)
+CHAIN_FIXED(9)
+CHAIN_FIXED(10)
+CHAIN_FIXED(11)
+CHAIN_FIXED(12)
+CHAIN_FIXED(13)
+CHAIN_FIXED(14)
+constant bool chain_is_fixed = is_function_constant_defined(chain_given_0);
+
+inline uint chain_fixed_op(uint k) {
+    switch (k) {
+        case 0: return chain_fixed_1;
+        case 1: return chain_fixed_2;
+        case 2: return chain_fixed_3;
+        case 3: return chain_fixed_4;
+        case 4: return chain_fixed_5;
+        case 5: return chain_fixed_6;
+        case 6: return chain_fixed_7;
+        case 7: return chain_fixed_8;
+        case 8: return chain_fixed_9;
+        case 9: return chain_fixed_10;
+        case 10: return chain_fixed_11;
+        case 11: return chain_fixed_12;
+        case 12: return chain_fixed_13;
+        default: return chain_fixed_14;
+    }
+}
+
 template <uint ROWS, uint PX>
 inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan span, device uchar *arena,
                          device uchar *outputs, device const uchar *weights, device const uchar *inputs) {
-    const uint head = g.w[base];
+    const uint head = chain_is_fixed ? chain_fixed_0 : g.w[base];
     const uint count = head & 255u;
     // A SiLU (the first value held back, a Sigmoid, a Mul by the held value: what follows most convolutions)
     // runs as its two expressions with no operation decoded: the Sigmoid's own expression and the product,
@@ -137,7 +180,7 @@ inline void chain_values(constant G &g, uint base, thread float *x, ChainSpan sp
     }
     for (uint k = 0; k < count; ++k) {
         const uint at_word = base + 1 + 4 * k;
-        const uint op = g.w[at_word];
+        const uint op = chain_is_fixed ? (chain_fixed_op(k) | (g.w[at_word] & 0x3000u)) : g.w[at_word];
         const uint code = op & 255u;
         if (code == 1u) {
             for (uint n = 0; n < ROWS * PX; ++n) {

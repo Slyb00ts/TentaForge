@@ -176,6 +176,11 @@ pub(crate) const fn softmax_rows_take_a_thread(rows: u64) -> bool {
 pub(crate) static LAST_LIST_DISPATCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Of those, the dispatches on a pipeline built for their chain ([`GraphEngine::prepare`]).
+#[cfg(test)]
+pub(crate) static LAST_LIST_OWN_PIPELINES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The most cells a block of a cell's sum (a tap's eight input channels) at which a matrix-unit
 /// convolution splits each cell's sum over a threadgroup. Measured on the M5-class device, one
 /// convolution on the card: a 1x1 of 384 > 384 at 13x13 (264 cells of 48 blocks, 5.5 a block) is
@@ -250,6 +255,11 @@ fn invalid(reason: impl Into<String>) -> MetalError {
 
 /// The kernels of the graph programs, compiled once per load.
 pub(crate) struct GraphEngine {
+    /// The compiled kernels, from which a chain's own pipeline is built ([`GraphEngine::fixed_chain`]).
+    library: crate::device::MetalLibrary,
+    /// The pipelines built for one chain each, in the order they were asked for; a place is filled
+    /// once and never emptied, so a kept list names one by its place after the engine's own.
+    fixed: Vec<std::sync::OnceLock<FixedChain>>,
     /// The one-thread-per-output reference convolution, run by the tests beside the tiled ones.
     #[cfg(test)]
     pub(crate) conv_reference: MetalPipeline,
@@ -520,6 +530,23 @@ struct Home {
     offset: u32,
 }
 
+/// A chain's shape as its kernels' function constants: the head word, then word 0 of each
+/// operation without the space of its operand (which a dispatch still carries).
+pub(crate) type ChainShape = [u32; FIXED_CHAIN_WORDS];
+pub(crate) const FIXED_CHAIN_WORDS: usize = 1 + crate::graph_host::CHAIN_OPS;
+/// The pipelines an engine builds for chains: a chain past them runs on the kernel that reads its
+/// words.
+const FIXED_CHAINS: usize = 256;
+
+/// A chain kernel built for one chain: the kernel it was built from, the chain, and whether it
+/// reads the tap weights.
+struct FixedChain {
+    function: String,
+    shape: ChainShape,
+    taps: bool,
+    pipeline: MetalPipeline,
+}
+
 /// One dispatch to encode: its pipeline, its parameter words and the threads it needs.
 pub(crate) struct Step<'e> {
     pub(crate) pipeline: &'e MetalPipeline,
@@ -531,6 +558,9 @@ impl GraphEngine {
     pub(crate) fn new(device: &MetalDevice) -> Result<Self, MetalError> {
         let library = device.compile(SOURCE)?;
         Ok(Self {
+            fixed: (0..FIXED_CHAINS)
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
             #[cfg(test)]
             conv_reference: device.pipeline(&library, "g_conv_ref")?,
             conv_tiles: CONV_TILES
@@ -540,27 +570,35 @@ impl GraphEngine {
                         *co,
                         *px,
                         device.pipeline(&library, &format!("g_conv_c{co}p{px}"))?,
-                        device.pipeline(&library, &format!("g_conv_c{co}p{px}_chained"))?,
+                        device.pipeline_with(
+                            &library,
+                            &format!("g_conv_c{co}p{px}_chained"),
+                            &[],
+                        )?,
                     ))
                 })
                 .collect::<Result<_, MetalError>>()?,
             conv_pointwise: device.pipeline(&library, "g_conv_pw")?,
-            conv_pointwise_chained: device.pipeline(&library, "g_conv_pw_chained")?,
+            conv_pointwise_chained: device.pipeline_with(&library, "g_conv_pw_chained", &[])?,
             conv_tap: device.pipeline(&library, "g_conv_tap")?,
             conv_row: device.pipeline(&library, "g_conv_row")?,
-            conv_row_chained: device.pipeline(&library, "g_conv_row_chained")?,
+            conv_row_chained: device.pipeline_with(&library, "g_conv_row_chained", &[])?,
             conv_matrix: device.pipeline(&library, "g_conv_mu")?,
-            conv_matrix_chained: device.pipeline(&library, "g_conv_mu_chained")?,
+            conv_matrix_chained: device.pipeline_with(&library, "g_conv_mu_chained", &[])?,
             conv_strided: device.pipeline(&library, "g_conv_mu_s2")?,
-            conv_strided_chained: device.pipeline(&library, "g_conv_mu_s2_chained")?,
+            conv_strided_chained: device.pipeline_with(&library, "g_conv_mu_s2_chained", &[])?,
             conv_split: device.pipeline(&library, "g_conv_mu_split")?,
-            conv_split_chained: device.pipeline(&library, "g_conv_mu_split_chained")?,
+            conv_split_chained: device.pipeline_with(&library, "g_conv_mu_split_chained", &[])?,
             conv_strided_split: device.pipeline(&library, "g_conv_mu_s2_split")?,
-            conv_strided_split_chained: device.pipeline(&library, "g_conv_mu_s2_split_chained")?,
+            conv_strided_split_chained: device.pipeline_with(
+                &library,
+                "g_conv_mu_s2_split_chained",
+                &[],
+            )?,
             maxpool: device.pipeline(&library, "g_maxpool")?,
             map: device.pipeline(&library, "g_map")?,
             unary: device.pipeline(&library, "g_unary")?,
-            chain: device.pipeline(&library, "g_chain")?,
+            chain: device.pipeline_with(&library, "g_chain", &[])?,
             batchnorm: device.pipeline(&library, "g_batchnorm")?,
             gap: device.pipeline(&library, "g_gap")?,
             convt: device.pipeline(&library, "g_convt")?,
@@ -577,7 +615,371 @@ impl GraphEngine {
             embedding: device.pipeline(&library, "g_embedding")?,
             layernorm: device.pipeline(&library, "g_layernorm")?,
             layernorm_row: device.pipeline(&library, "g_layernorm_row")?,
+            library,
         })
+    }
+
+    /// **The pipeline the load built for the chain `shape` on `base`** ([`GraphEngine::prepare`]), or
+    /// `base` itself, which reads the chain's words: the same expressions either way. Where none
+    /// was built and `wanted` is given, the chain is named there for the load to build.
+    pub(crate) fn fixed_chain<'e>(
+        &'e self,
+        base: &'e MetalPipeline,
+        shape: ChainShape,
+        wanted: Option<&std::cell::RefCell<Vec<(&'e MetalPipeline, ChainShape)>>>,
+    ) -> &'e MetalPipeline {
+        for held in self.fixed.iter().map_while(std::sync::OnceLock::get) {
+            if held.function == base.function() && held.shape == shape {
+                return &held.pipeline;
+            }
+        }
+        if let Some(wanted) = wanted {
+            let mut wanted = wanted.borrow_mut();
+            if !wanted
+                .iter()
+                .any(|(known, held)| std::ptr::eq(*known, base) && *held == shape)
+            {
+                wanted.push((base, shape));
+            }
+        }
+        base
+    }
+
+    /// **The dispatch list of a request of `input_lengths`** under `job`'s symbols: the list a
+    /// request like it made before (`kept`), or a new one, kept unless `profile`. Every chain of a
+    /// group the engine runs on a pipeline built for it at the load ([`GraphEngine::prepare`]) runs
+    /// on that pipeline; one built for no chain of its shape runs on the kernel that reads the
+    /// words (the same expressions, so the same bits). A list never builds a pipeline: `wanted`,
+    /// where given, collects the chains a list would run on their own pipelines, for the load.
+    fn dispatch_list<'e>(
+        &'e self,
+        job: &GraphJob<'_>,
+        kept: &mut KeptRun,
+        input_lengths: &[usize],
+        layout: &RequestLayout,
+        profile: bool,
+        wanted: Option<&std::cell::RefCell<Vec<(&'e MetalPipeline, ChainShape)>>>,
+    ) -> Result<DispatchList<'e>, MetalError> {
+        let program = job.program;
+        // The dispatch list is a function of the load and of what the key names (the request's
+        // symbols and its inputs' lengths): a request like one before it takes the list that one
+        // made. A profiled run makes its own, for the kernels' names.
+        let known = if profile {
+            None
+        } else {
+            kept.list_of(job.symbols, input_lengths)
+        };
+        let pipelines = self.pipelines();
+        let (steps, labels, geometry) = if let Some(list) = known {
+            let mut steps = Vec::with_capacity(list.steps.len());
+            for (pipeline, words, threads) in &list.steps {
+                steps.push(Step {
+                    pipeline: pipelines
+                        .get(*pipeline)
+                        .copied()
+                        .ok_or_else(|| invalid("a kept dispatch names no kernel"))?,
+                    words: *words,
+                    threads: *threads,
+                });
+            }
+            (steps, Vec::new(), list.geometry.clone())
+        } else {
+            let homes = Homes {
+                fused: job.fused,
+                inputs: &layout.input_offsets,
+                folded: &layout.folded,
+                outputs: &layout.output_offsets,
+                weights: job.weight_offsets,
+                in_a_group: std::cell::Cell::new(false),
+            };
+            let mut geometry: Vec<u32> = vec![0];
+            let mut steps: Vec<Step<'_>> = Vec::new();
+            let mut labels: Vec<String> = Vec::new();
+            for (byte, (port, place)) in job.bytes.iter().zip(&layout.folded) {
+                let dims = program
+                    .dims_with(word(*port as u64)?, job.symbols)
+                    .ok_or_else(|| invalid("a dimension that cannot be evaluated"))?;
+                let total = product(&dims);
+                let plane = product(dims.get(2..).unwrap_or(&[]));
+                if dims.get(1) != Some(&u64::from(byte.channels))
+                    || byte.table.len() != byte.channels as usize * 256
+                    || input_lengths.get(*port).map(|bytes| *bytes as u64) != Some(total)
+                    || plane == 0
+                {
+                    return Err(invalid("a port of bytes that is not its table's"));
+                }
+                let table = word(geometry.len() as u64)?;
+                geometry.extend_from_slice(&byte.table);
+                steps.push(self.byte_table_step(
+                    [1, word(*place as u64)?],
+                    [3, word(layout.input_offsets[*port] as u64)?],
+                    table,
+                    [byte.channels, word(plane)?, word(total)?],
+                ));
+                if profile {
+                    labels.push("ByteTable".to_owned());
+                }
+            }
+            // each group's place by its members' steps, and the members' dispatches as they are made
+            let mut member_of: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (group, members) in job.groups.iter().enumerate() {
+                for (index, member) in members.iter().enumerate() {
+                    member_of.insert(member.step, (group, index));
+                }
+            }
+            let mut members_made: Vec<Vec<Step<'_>>> =
+                job.groups.iter().map(|_| Vec::new()).collect();
+            for (step_index, step) in job.fused.steps.iter().enumerate() {
+                match step {
+                    FusedStep::Node {
+                        node, reads, write, ..
+                    } => {
+                        if let Some((group, index)) = member_of.get(&step_index).copied() {
+                            // A member of a group is no dispatch of its own: the group runs as one
+                            // at its last member's place.
+                            homes.in_a_group.set(true);
+                            let made =
+                                self.node_steps(job, &homes, *node, reads, *write, &mut geometry);
+                            homes.in_a_group.set(false);
+                            let (members, held) = job
+                                .groups
+                                .get(group)
+                                .zip(members_made.get_mut(group))
+                                .ok_or_else(|| invalid("a group the load lacks"))?;
+                            match <[Step<'_>; 1]>::try_from(made?) {
+                                Ok([step]) if held.len() == index => held.push(step),
+                                _ => {
+                                    return Err(invalid("a group member that is not one dispatch"));
+                                }
+                            }
+                            if held.len() < members.len() {
+                                continue;
+                            }
+                            let with: Vec<(Step<'_>, &[GroupSource])> = std::mem::take(held)
+                                .into_iter()
+                                .zip(members)
+                                .map(|(step, member)| (step, member.operands.as_slice()))
+                                .collect();
+                            let made = chain::group_step(self, &with, wanted).ok_or_else(|| {
+                                invalid("a group the chain kernels do not run at this shape")
+                            })?;
+                            steps.push(made.step);
+                            if profile {
+                                let head = members
+                                    .first()
+                                    .and_then(|member| job.fused.steps.get(member.step))
+                                    .and_then(|step| match step {
+                                        FusedStep::Node { node: head, .. } => {
+                                            program.nodes.get(*head)
+                                        }
+                                        FusedStep::PortCopy { .. } => None,
+                                    })
+                                    .map(|node| format!("{:?}", node.op))
+                                    .unwrap_or_default();
+                                let head = head.split([' ', '{', '(']).next().unwrap_or("");
+                                labels.resize(steps.len() - 1, String::new());
+                                labels.push(if made.epilogue {
+                                    format!("{head}+Chain{}", made.operations)
+                                } else {
+                                    format!("Chain{}", made.operations)
+                                });
+                            }
+                            continue;
+                        }
+                        let mut made =
+                            self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
+                        // A dispatch the load placed is not run: its bytes already lie where it would copy them.
+                        let mut part = 0;
+                        made.retain(|_| {
+                            part += 1;
+                            job.elided.binary_search(&(step_index, part - 1)).is_err()
+                        });
+                        if made.is_empty() {
+                            continue;
+                        }
+                        steps.extend(made);
+                        if profile {
+                            let op = format!("{:?}", program.nodes[*node].op);
+                            let op = op.split([' ', '{', '(']).next().unwrap_or("").to_owned();
+                            labels.resize(steps.len(), op);
+                        }
+                    }
+                    FusedStep::PortCopy { port, value } => {
+                        let count = element_count(job, *value)?;
+                        let mut words = [0_u32; WORDS];
+                        let to =
+                            Home {
+                                space: 1,
+                                offset: *homes.outputs.get(*port).ok_or_else(|| {
+                                    invalid("a port copy to a port the program lacks")
+                                })? as u32,
+                            };
+                        set_home(&mut words, 0, to);
+                        set_home(&mut words, 2, homes.of(*value)?);
+                        words[4] = count;
+                        words[5] = 0;
+                        steps.push(Step {
+                            pipeline: &self.unary,
+                            words,
+                            threads: count as usize,
+                        });
+                    }
+                }
+            }
+            if profile {
+                labels.resize(steps.len(), String::new());
+            }
+            if members_made.iter().any(|held| !held.is_empty()) {
+                return Err(invalid("a group whose last member the list does not run"));
+            }
+            #[cfg(test)]
+            {
+                LAST_LIST_DISPATCHES.store(steps.len(), std::sync::atomic::Ordering::Relaxed);
+                let own = steps
+                    .iter()
+                    .filter(|step| {
+                        self.fixed
+                            .iter()
+                            .map_while(std::sync::OnceLock::get)
+                            .any(|held| std::ptr::eq(step.pipeline, &held.pipeline))
+                    })
+                    .count();
+                LAST_LIST_OWN_PIPELINES.store(own, std::sync::atomic::Ordering::Relaxed);
+            }
+            kept.name_tap_weights(self, &mut steps)?;
+            if !profile {
+                // the chains' own pipelines this list asked for are listed by now
+                let pipelines = self.pipelines();
+                let mut list = Vec::with_capacity(steps.len());
+                for step in &steps {
+                    let pipeline = pipelines
+                        .iter()
+                        .position(|known| std::ptr::eq(*known, step.pipeline))
+                        .ok_or_else(|| {
+                            invalid("a dispatch on a kernel the engine does not list")
+                        })?;
+                    list.push((pipeline, step.words, step.threads));
+                }
+                kept.keep(job.symbols, input_lengths.to_vec(), list, geometry.clone());
+            }
+            (steps, labels, geometry)
+        };
+        Ok((steps, labels, geometry))
+    }
+
+    /// **Builds, at a load, the pipelines its chains run on** (a chain of a group as the constants of
+    /// its kernel's build, [`chain::chain_runs_on_its_own_pipeline`]): the dispatch list of a request at the
+    /// largest extents the load admits is planned, the chains it names are compiled side by side, and
+    /// the list is kept, so the load's first request builds nothing. A request of other extents
+    /// takes the pipelines its chains share with that list and the kernel that reads the words for
+    /// the rest. Answers how many pipelines were built.
+    pub(crate) fn prepare(
+        &self,
+        device: &MetalDevice,
+        job: &GraphJob<'_>,
+        kept: &mut KeptRun,
+    ) -> Result<usize, MetalError> {
+        let program = job.program;
+        let input_lengths = (0..program.input_count)
+            .map(|port| {
+                // a port of bytes is carried a byte an element
+                let bytes = if job.bytes.iter().any(|byte| byte.port == port as usize) {
+                    program
+                        .dims_with(word(port as u64)?, job.symbols)
+                        .map(|dims| product(&dims))
+                } else {
+                    program.bytes_with(port, job.symbols)
+                };
+                bytes
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .ok_or_else(|| invalid("an input size that cannot be evaluated"))
+            })
+            .collect::<Result<Vec<usize>, MetalError>>()?;
+        let layout = request_layout(job, &input_lengths)?;
+        let wanted = std::cell::RefCell::new(Vec::new());
+        // a profiled list is not kept: this one only names the chains
+        self.dispatch_list(job, kept, &input_lengths, &layout, true, Some(&wanted))?;
+        let count = self.build_chains(device, wanted.into_inner());
+        self.dispatch_list(job, kept, &input_lengths, &layout, false, None)?;
+        Ok(count)
+    }
+
+    /// **Builds the pipelines of `wanted`**, each its kernel with a chain as the constants of its build,
+    /// the distinct ones the engine does not hold yet, side by side on at most as many host threads as
+    /// the host runs at once, and keeps them in the engine's places. A build the device refuses, one
+    /// whose threadgroup is narrower than the graph's dispatches, and one past the places are left to
+    /// the kernel that reads the words. Answers how many were built.
+    pub(crate) fn build_chains(
+        &self,
+        device: &MetalDevice,
+        wanted: Vec<(&MetalPipeline, ChainShape)>,
+    ) -> usize {
+        let held = |function: &str, shape: &ChainShape| {
+            self.fixed
+                .iter()
+                .map_while(std::sync::OnceLock::get)
+                .any(|chain| chain.function == function && chain.shape == *shape)
+        };
+        let mut distinct: Vec<(&MetalPipeline, ChainShape)> = Vec::new();
+        for (base, shape) in wanted {
+            if !held(base.function(), &shape)
+                && !distinct
+                    .iter()
+                    .any(|(other, seen)| other.function() == base.function() && *seen == shape)
+            {
+                distinct.push((base, shape));
+            }
+        }
+        let free = self
+            .fixed
+            .iter()
+            .filter(|place| place.get().is_none())
+            .count();
+        distinct.truncate(free);
+        let lanes = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let mut count = 0;
+        for batch in distinct.chunks(lanes.max(1)) {
+            let built: Vec<Option<MetalPipeline>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(base, shape)| {
+                        scope.spawn(move || {
+                            device
+                                .pipeline_with(&self.library, base.function(), shape)
+                                .ok()
+                                .filter(|built| {
+                                    built.max_threads_per_threadgroup() >= GROUP_THREADS
+                                })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().ok().flatten())
+                    .collect()
+            });
+            for ((base, shape), pipeline) in batch.iter().zip(built) {
+                let Some(pipeline) = pipeline else {
+                    continue;
+                };
+                if held(base.function(), shape) {
+                    continue;
+                }
+                let Some(place) = self.fixed.iter().find(|place| place.get().is_none()) else {
+                    return count;
+                };
+                let made = FixedChain {
+                    function: base.function().to_owned(),
+                    shape: *shape,
+                    taps: self.reads_tap_weights(base),
+                    pipeline,
+                };
+                if place.set(made).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// The elementwise chain kernel, which the tests drive with words of their own.
@@ -847,12 +1249,11 @@ impl GraphEngine {
         }) {
             return Err(invalid("requests of one call with inputs of other lengths"));
         }
-        let mut input_offsets = Vec::with_capacity(input_lengths.len());
-        let mut total = 0_usize;
-        for length in &input_lengths {
-            input_offsets.push(total);
-            total += length.next_multiple_of(16);
-        }
+        let layout = request_layout(job, &input_lengths)?;
+        let input_offsets = layout.input_offsets.clone();
+        let output_offsets = layout.output_offsets.clone();
+        let output_needs = layout.output_needs.clone();
+        let total = layout.inputs;
         if kept.inputs.len() < requests || kept.outputs.len() < requests {
             return Err(invalid("more requests than the load made buffers for"));
         }
@@ -865,20 +1266,6 @@ impl GraphEngine {
             }
         }
         let inputs_written = (before_inputs.elapsed(), input_lengths.iter().sum::<usize>());
-        let mut output_offsets = Vec::with_capacity(program.outputs.len());
-        let mut output_needs = Vec::with_capacity(program.outputs.len());
-        let mut total = 0_usize;
-        for value in &program.outputs {
-            output_offsets.push(total);
-            let need = usize::try_from(
-                program
-                    .bytes_with(*value, job.symbols)
-                    .ok_or_else(|| invalid("an output size that cannot be evaluated"))?,
-            )
-            .map_err(|_| invalid("an output size"))?;
-            output_needs.push(need);
-            total += need.next_multiple_of(16);
-        }
         if outputs.iter().any(|ports| {
             ports
                 .iter()
@@ -887,208 +1274,12 @@ impl GraphEngine {
         }) {
             return Err(invalid("an output buffer shorter than its port"));
         }
-        // A folded port of bytes: its table's values lie behind the outputs in the seat's outputs
-        // buffer (4 bytes an element), written there by the lookup before any node runs.
-        let mut folded = Vec::with_capacity(job.bytes.len());
-        for byte in job.bytes {
-            let count = *input_lengths
-                .get(byte.port)
-                .ok_or_else(|| invalid("a port of bytes the request lacks"))?;
-            folded.push((byte.port, total));
-            total += (count * 4).next_multiple_of(16);
-        }
+        let total = layout.outputs;
         for held in kept.outputs.iter_mut().take(requests) {
             KeptRun::seat_buffer(held, total)?;
         }
-        // The dispatch list is a function of the load and of what the key names (the request's
-        // symbols and its inputs' lengths): a request like one before it takes the list that one
-        // made. A profiled run makes its own, for the kernels' names.
-        let known = if profile {
-            None
-        } else {
-            kept.list_of(job.symbols, &input_lengths)
-        };
-        let pipelines = self.pipelines();
-        let (steps, labels, geometry) = if let Some(list) = known {
-            let mut steps = Vec::with_capacity(list.steps.len());
-            for (pipeline, words, threads) in &list.steps {
-                steps.push(Step {
-                    pipeline: pipelines
-                        .get(*pipeline)
-                        .copied()
-                        .ok_or_else(|| invalid("a kept dispatch names no kernel"))?,
-                    words: *words,
-                    threads: *threads,
-                });
-            }
-            (steps, Vec::new(), list.geometry.clone())
-        } else {
-            let homes = Homes {
-                fused: job.fused,
-                inputs: &input_offsets,
-                folded: &folded,
-                outputs: &output_offsets,
-                weights: job.weight_offsets,
-                in_a_group: std::cell::Cell::new(false),
-            };
-            let mut geometry: Vec<u32> = vec![0];
-            let mut steps: Vec<Step<'_>> = Vec::new();
-            let mut labels: Vec<String> = Vec::new();
-            for (byte, (port, place)) in job.bytes.iter().zip(&folded) {
-                let dims = program
-                    .dims_with(word(*port as u64)?, job.symbols)
-                    .ok_or_else(|| invalid("a dimension that cannot be evaluated"))?;
-                let total = product(&dims);
-                let plane = product(dims.get(2..).unwrap_or(&[]));
-                if dims.get(1) != Some(&u64::from(byte.channels))
-                    || byte.table.len() != byte.channels as usize * 256
-                    || input_lengths.get(*port).map(|bytes| *bytes as u64) != Some(total)
-                    || plane == 0
-                {
-                    return Err(invalid("a port of bytes that is not its table's"));
-                }
-                let table = word(geometry.len() as u64)?;
-                geometry.extend_from_slice(&byte.table);
-                steps.push(self.byte_table_step(
-                    [1, word(*place as u64)?],
-                    [3, word(input_offsets[*port] as u64)?],
-                    table,
-                    [byte.channels, word(plane)?, word(total)?],
-                ));
-                if profile {
-                    labels.push("ByteTable".to_owned());
-                }
-            }
-            // each group's place by its members' steps, and the members' dispatches as they are made
-            let mut member_of: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-            for (group, members) in job.groups.iter().enumerate() {
-                for (index, member) in members.iter().enumerate() {
-                    member_of.insert(member.step, (group, index));
-                }
-            }
-            let mut members_made: Vec<Vec<Step<'_>>> =
-                job.groups.iter().map(|_| Vec::new()).collect();
-            for (step_index, step) in job.fused.steps.iter().enumerate() {
-                match step {
-                    FusedStep::Node {
-                        node, reads, write, ..
-                    } => {
-                        if let Some((group, index)) = member_of.get(&step_index).copied() {
-                            // A member of a group is no dispatch of its own: the group runs as one
-                            // at its last member's place.
-                            homes.in_a_group.set(true);
-                            let made =
-                                self.node_steps(job, &homes, *node, reads, *write, &mut geometry);
-                            homes.in_a_group.set(false);
-                            let (members, held) = job
-                                .groups
-                                .get(group)
-                                .zip(members_made.get_mut(group))
-                                .ok_or_else(|| invalid("a group the load lacks"))?;
-                            match <[Step<'_>; 1]>::try_from(made?) {
-                                Ok([step]) if held.len() == index => held.push(step),
-                                _ => {
-                                    return Err(invalid("a group member that is not one dispatch"));
-                                }
-                            }
-                            if held.len() < members.len() {
-                                continue;
-                            }
-                            let with: Vec<(Step<'_>, &[GroupSource])> = std::mem::take(held)
-                                .into_iter()
-                                .zip(members)
-                                .map(|(step, member)| (step, member.operands.as_slice()))
-                                .collect();
-                            let made = chain::group_step(self, &with).ok_or_else(|| {
-                                invalid("a group the chain kernels do not run at this shape")
-                            })?;
-                            steps.push(made.step);
-                            if profile {
-                                let head = members
-                                    .first()
-                                    .and_then(|member| job.fused.steps.get(member.step))
-                                    .and_then(|step| match step {
-                                        FusedStep::Node { node: head, .. } => {
-                                            program.nodes.get(*head)
-                                        }
-                                        FusedStep::PortCopy { .. } => None,
-                                    })
-                                    .map(|node| format!("{:?}", node.op))
-                                    .unwrap_or_default();
-                                let head = head.split([' ', '{', '(']).next().unwrap_or("");
-                                labels.resize(steps.len() - 1, String::new());
-                                labels.push(if made.epilogue {
-                                    format!("{head}+Chain{}", made.operations)
-                                } else {
-                                    format!("Chain{}", made.operations)
-                                });
-                            }
-                            continue;
-                        }
-                        let mut made =
-                            self.node_steps(job, &homes, *node, reads, *write, &mut geometry)?;
-                        // A dispatch the load placed is not run: its bytes already lie where it would copy them.
-                        let mut part = 0;
-                        made.retain(|_| {
-                            part += 1;
-                            job.elided.binary_search(&(step_index, part - 1)).is_err()
-                        });
-                        if made.is_empty() {
-                            continue;
-                        }
-                        steps.extend(made);
-                        if profile {
-                            let op = format!("{:?}", program.nodes[*node].op);
-                            let op = op.split([' ', '{', '(']).next().unwrap_or("").to_owned();
-                            labels.resize(steps.len(), op);
-                        }
-                    }
-                    FusedStep::PortCopy { port, value } => {
-                        let count = element_count(job, *value)?;
-                        let mut words = [0_u32; WORDS];
-                        let to =
-                            Home {
-                                space: 1,
-                                offset: *homes.outputs.get(*port).ok_or_else(|| {
-                                    invalid("a port copy to a port the program lacks")
-                                })? as u32,
-                            };
-                        set_home(&mut words, 0, to);
-                        set_home(&mut words, 2, homes.of(*value)?);
-                        words[4] = count;
-                        words[5] = 0;
-                        steps.push(Step {
-                            pipeline: &self.unary,
-                            words,
-                            threads: count as usize,
-                        });
-                    }
-                }
-            }
-            if profile {
-                labels.resize(steps.len(), String::new());
-            }
-            if members_made.iter().any(|held| !held.is_empty()) {
-                return Err(invalid("a group whose last member the list does not run"));
-            }
-            #[cfg(test)]
-            LAST_LIST_DISPATCHES.store(steps.len(), std::sync::atomic::Ordering::Relaxed);
-            kept.name_tap_weights(self, &mut steps)?;
-            if !profile {
-                let mut list = Vec::with_capacity(steps.len());
-                for step in &steps {
-                    let pipeline = pipelines
-                        .iter()
-                        .position(|known| std::ptr::eq(*known, step.pipeline))
-                        .ok_or_else(|| {
-                            invalid("a dispatch on a kernel the engine does not list")
-                        })?;
-                    list.push((pipeline, step.words, step.threads));
-                }
-                kept.keep(job.symbols, input_lengths, list, geometry.clone());
-            }
-            (steps, labels, geometry)
-        };
+        let (steps, labels, geometry) =
+            self.dispatch_list(job, kept, &input_lengths, &layout, profile, None)?;
         let geometry_buffer = KeptRun::hold(&mut kept.geometry, device, geometry.len() * 4)?;
         for (word, chunk) in geometry
             .iter()
@@ -1366,6 +1557,11 @@ impl GraphEngine {
             || std::ptr::eq(pipeline, &self.conv_split_chained)
             || std::ptr::eq(pipeline, &self.conv_strided_split)
             || std::ptr::eq(pipeline, &self.conv_strided_split_chained)
+            || self
+                .fixed
+                .iter()
+                .map_while(std::sync::OnceLock::get)
+                .any(|held| held.taps && std::ptr::eq(pipeline, &held.pipeline))
     }
 
     /// Every kernel a dispatch list may name, in one fixed order: a kept list names a kernel by
@@ -1411,6 +1607,12 @@ impl GraphEngine {
             &self.conv_row,
             &self.conv_row_chained,
         ]);
+        all.extend(
+            self.fixed
+                .iter()
+                .map_while(std::sync::OnceLock::get)
+                .map(|held| &held.pipeline),
+        );
         all
     }
 
@@ -2543,4 +2745,65 @@ fn fill_tables(
         words[25 + axis] = zero_at;
     }
     Ok(())
+}
+
+/// A request's dispatches, their labels in a profiled run, and the geometry words they read.
+type DispatchList<'e> = (Vec<Step<'e>>, Vec<String>, Vec<u32>);
+
+/// Where a request's inputs, outputs and folded byte tables lie in its seat's buffers: the same
+/// offsets for every request of a call.
+pub(crate) struct RequestLayout {
+    input_offsets: Vec<usize>,
+    output_offsets: Vec<usize>,
+    output_needs: Vec<usize>,
+    /// A folded port of bytes: its table's values lie behind the outputs in the seat's outputs
+    /// buffer (4 bytes an element), written there by the lookup before any node runs.
+    folded: Vec<(usize, usize)>,
+    /// The bytes of the inputs' buffer and of the outputs' (the tables included).
+    inputs: usize,
+    outputs: usize,
+}
+
+/// A request's inputs and its output buffers, packed at 16-byte offsets.
+fn request_layout(
+    job: &GraphJob<'_>,
+    input_lengths: &[usize],
+) -> Result<RequestLayout, MetalError> {
+    let program = job.program;
+    let mut input_offsets = Vec::with_capacity(input_lengths.len());
+    let mut inputs = 0_usize;
+    for length in input_lengths {
+        input_offsets.push(inputs);
+        inputs += length.next_multiple_of(16);
+    }
+    let mut output_offsets = Vec::with_capacity(program.outputs.len());
+    let mut output_needs = Vec::with_capacity(program.outputs.len());
+    let mut outputs = 0_usize;
+    for value in &program.outputs {
+        output_offsets.push(outputs);
+        let need = usize::try_from(
+            program
+                .bytes_with(*value, job.symbols)
+                .ok_or_else(|| invalid("an output size that cannot be evaluated"))?,
+        )
+        .map_err(|_| invalid("an output size"))?;
+        output_needs.push(need);
+        outputs += need.next_multiple_of(16);
+    }
+    let mut folded = Vec::with_capacity(job.bytes.len());
+    for byte in job.bytes {
+        let count = *input_lengths
+            .get(byte.port)
+            .ok_or_else(|| invalid("a port of bytes the request lacks"))?;
+        folded.push((byte.port, outputs));
+        outputs += (count * 4).next_multiple_of(16);
+    }
+    Ok(RequestLayout {
+        input_offsets,
+        output_offsets,
+        output_needs,
+        folded,
+        inputs,
+        outputs,
+    })
 }

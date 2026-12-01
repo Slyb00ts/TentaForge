@@ -849,6 +849,51 @@ mod metal {
         }
     }
 
+    /// `MTLDataTypeUInt`.
+    const DATA_TYPE_UINT: usize = 33;
+
+    impl MtlLibrary {
+        /// `name` with its function constants set, constant `k` to `constants[k]` (each a `uint`):
+        /// the compiler builds the function for those values.
+        pub(crate) fn function_with(
+            &self,
+            name: &str,
+            constants: &[u32],
+        ) -> Result<MtlFunction, String> {
+            let _pool = Pool::push();
+            let text = string(name).ok_or_else(|| "the name is not a valid NSString".to_owned())?;
+            let values_class = class(c"MTLFunctionConstantValues")
+                .ok_or_else(|| "MTLFunctionConstantValues is missing".to_owned())?;
+            // SAFETY: `+new` answers an owned instance.
+            let values = unsafe { Object::owned(send(values_class, c"new", ())) }
+                .ok_or_else(|| "MTLFunctionConstantValues could not be created".to_owned())?;
+            for (index, value) in constants.iter().enumerate() {
+                // SAFETY: `-setConstantValue:type:atIndex:` takes a pointer to the value, which it
+                // copies during the call, an `MTLDataType` and an index, both `NSUInteger`.
+                unsafe {
+                    send::<_, ()>(
+                        values.raw(),
+                        c"setConstantValue:type:atIndex:",
+                        (ptr::from_ref(value).cast::<c_void>(), DATA_TYPE_UINT, index),
+                    )
+                };
+            }
+            let mut error: RawId = ptr::null_mut();
+            // SAFETY: `-newFunctionWithName:constantValues:error:` answers an owned function or nil
+            // and, on nil, an autoreleased `NSError` through the out pointer, read inside this pool.
+            let function = unsafe {
+                Object::owned(send(
+                    self.0.raw(),
+                    c"newFunctionWithName:constantValues:error:",
+                    (text.raw(), values.raw(), &raw mut error),
+                ))
+            };
+            function
+                .map(MtlFunction)
+                .ok_or_else(|| describe_error(error, "the function was not specialised"))
+        }
+    }
+
     /// `id<MTLFunction>`.
     pub(crate) struct MtlFunction(Object);
 

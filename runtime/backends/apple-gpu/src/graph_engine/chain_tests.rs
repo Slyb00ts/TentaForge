@@ -510,6 +510,7 @@ mod device {
             ),
             ([1, 1152, 1, 1, 48, 1152, 1, 0], silu, (true, 2)),
         ];
+        let mut fixed_runs = 0;
         for (index, ([n, c, h, wd, m, cg, k, pad], members, wanted)) in
             cases.into_iter().enumerate()
         {
@@ -658,8 +659,30 @@ mod device {
                     )
                 })
                 .collect();
-            let group = group_step(&engine, &with)
+            let group = group_step(&engine, &with, None)
                 .unwrap_or_else(|| panic!("case {index}: the chain kernels refuse the group"));
+            // the same group on the pipeline built for its chain, where the backend's row builds one
+            // (the chain as its kernel's constants): the same bits
+            let chains = std::cell::RefCell::new(Vec::new());
+            let _ = group_step(&engine, &with, Some(&chains));
+            let chains = chains.into_inner();
+            let measured =
+                has_convolution && super::chain_runs_on_its_own_pipeline(specs.len(), true);
+            assert_eq!(chains.len(), usize::from(measured), "case {index}");
+            if measured {
+                engine.build_chains(&device, chains);
+                let fixed = group_step(&engine, &with, None).expect("the group again");
+                assert!(
+                    !std::ptr::eq(fixed.step.pipeline, group.step.pipeline),
+                    "case {index}: the group runs on its own pipeline"
+                );
+                let got = execute(&device, vec![fixed.step], 16, &weights, &inputs, total);
+                assert_eq!(
+                    plain, got,
+                    "case {index}: the pipeline built for the chain differs from the members one by one"
+                );
+                fixed_runs += 1;
+            }
             assert_eq!((group.epilogue, group.operations), wanted, "case {index}");
             // one dispatch, in an arena too small for any intermediate: nothing of them is stored
             let got = execute(&device, vec![group.step], 16, &weights, &inputs, total);
@@ -709,13 +732,17 @@ mod device {
                     })
                     .collect();
                 assert!(
-                    group_step(&engine, &with).is_none(),
+                    group_step(&engine, &with, None).is_none(),
                     "case {index}: past the limit"
                 );
             }
         }
+        assert!(
+            fixed_runs >= 6,
+            "{fixed_runs} groups ran on their own pipelines"
+        );
         eprintln!(
-            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values, four SiLU epilogues, the binary forms over NaNs, and behind the row product of a plane of one position an epilogue of 8 and one of operands a channel in a batch of three, a held value and a SiLU (operands a channel behind the register tiles too) give the bits of their members one by one"
+            "graph groups: a chain of 14, two convolutions with epilogues of 8, three groups with held values, four SiLU epilogues, the binary forms over NaNs, and behind the row product of a plane of one position an epilogue of 8 and one of operands a channel in a batch of three, a held value and a SiLU (operands a channel behind the register tiles too) give the bits of their members one by one, and so do the epilogues of at most four operations on the pipelines built for their chains"
         );
     }
 }

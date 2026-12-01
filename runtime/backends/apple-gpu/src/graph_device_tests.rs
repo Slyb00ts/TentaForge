@@ -831,12 +831,19 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
             let mut answers = Vec::new();
             let mut plans = [(0_usize, 0_u64); 2];
             let mut dispatches = [0_usize; 2];
+            let mut own = [0_usize; 2];
             for (k, grouping) in [false, true].into_iter().enumerate() {
                 crate::executor::graph_words::group_steps_at_loads(grouping);
                 let graph = session
                     .load_onnx(source, document, bindings.clone(), 1, 1)
                     .unwrap_or_else(|f| panic!("{name}: {:?}", f.cause));
                 plans[k] = crate::executor::graph_words::last_load_grouped();
+                assert_ne!(
+                    crate::executor::graph_words::PREPARED_CHAINS
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    usize::MAX,
+                    "{name}: the seal's plan was refused"
+                );
                 assert_eq!(
                     crate::executor::graph_words::seal_promise_left(),
                     0,
@@ -857,6 +864,8 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
                     .collect();
                 dispatches[k] = crate::graph_engine::LAST_LIST_DISPATCHES
                     .load(std::sync::atomic::Ordering::Relaxed);
+                own[k] = crate::graph_engine::LAST_LIST_OWN_PIPELINES
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 session
                     .release(source, graph)
                     .map_err(|(_, r)| r)
@@ -864,6 +873,13 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
                 answers.push(bytes);
             }
             assert_eq!(plans[0].0, 0, "{name}: the ungrouped load has no group");
+            // the grouped list's epilogues of at most four operations run on the pipelines the
+            // seal built for their chains, and their bytes are the ungrouped list's below
+            assert_eq!(own[0], 0, "{name}: an ungrouped list has no chain");
+            assert!(
+                own[1] > 0,
+                "{name}: no chain runs on a pipeline built for it"
+            );
             assert!(plans[1].0 > 0, "{name}: no group was made");
             assert!(
                 dispatches[1] < dispatches[0],
@@ -886,8 +902,8 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
                 "{name}: the grouped list's bytes differ from the ungrouped list's"
             );
             eprintln!(
-                "{name}: {} groups, {} -> {} dispatches, arena {} -> {} bytes a seat, bytes equal",
-                plans[1].0, dispatches[0], dispatches[1], plans[0].1, plans[1].1
+                "{name}: {} groups, {} -> {} dispatches ({} on their chains' own pipelines), arena {} -> {} bytes a seat, bytes equal",
+                plans[1].0, dispatches[0], dispatches[1], own[1], plans[0].1, plans[1].1
             );
         }
     });

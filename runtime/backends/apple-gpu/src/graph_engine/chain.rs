@@ -1,7 +1,7 @@
 // =============================================================================
 // File: chain.rs
 // Description: The words of an elementwise chain of a Metal graph program in one dispatch: Add, Sub, Mul and Div with a stream operand and a scalar, same-shape or periodic one (or a result the chain held back), HardSigmoid and the parameterless unary operators; a chain that follows a convolution runs in that convolution's epilogue. Which dispatches run as one is the load's (the shared `group_steps`).
-// Example: let made = chain::group_step(engine, &members).ok_or_else(|| invalid("a group the chain kernels do not run"))?;
+// Example: let made = chain::group_step(engine, &members, None).ok_or_else(|| invalid("a group the chain kernels do not run"))?;
 // =============================================================================
 
 //! **A chain is one thread an element running its operations in order**, each the expression the
@@ -24,7 +24,8 @@
 //! that sum then the chain's operations (`graph_chain_tests.rs`, each tile and each element of a
 //! batch) and the separate chain kernel is those operations too (same file).
 
-use super::{GraphEngine, Step, WORDS};
+use super::{ChainShape, FIXED_CHAIN_WORDS, GraphEngine, Step, WORDS};
+use crate::device::MetalPipeline;
 use crate::graph_host::{
     CHAIN_OPS, ChainMember, ChainOpKind, ChainSide, EPILOGUE_OPS, SIDE_CHANNEL, SIDE_INNER,
     SIDE_SAME, SIDE_SCALAR, chain_plan,
@@ -54,6 +55,8 @@ const SAVED: u32 = 4;
 const HARD_SIGMOID: u32 = 3;
 /// Bit of an operation word: hold the result back after this operation.
 const SAVE_AFTER: u32 = 1 << 15;
+/// The bits of an operation word that name its operand's space.
+const SIDE_SPACE: u32 = 3 << 12;
 /// Bit of a chain's head word: hold the stream's first value back.
 const SAVE_HEAD: u32 = 1 << 8;
 
@@ -231,6 +234,7 @@ pub(super) struct GroupDispatch<'e> {
 pub(super) fn group_step<'e>(
     engine: &'e GraphEngine,
     members: &[(Step<'e>, &[GroupSource])],
+    wanted: Option<&std::cell::RefCell<Vec<(&'e MetalPipeline, ChainShape)>>>,
 ) -> Option<GroupDispatch<'e>> {
     let (head, _) = members.first()?;
     let chained = engine.chained(head.pipeline);
@@ -346,6 +350,14 @@ pub(super) fn group_step<'e>(
             .words(),
         );
     }
+    let mut shape: ChainShape = [0; FIXED_CHAIN_WORDS];
+    shape[0] = step.words[base];
+    for k in 0..elems.len() {
+        shape[1 + k] = step.words[base + 1 + 4 * k] & !SIDE_SPACE;
+    }
+    if chain_runs_on_its_own_pipeline(elems.len(), chained.is_some()) {
+        step.pipeline = engine.fixed_chain(step.pipeline, shape, wanted);
+    }
     Some(GroupDispatch {
         step,
         epilogue: chained.is_some(),
@@ -356,3 +368,17 @@ pub(super) fn group_step<'e>(
 #[cfg(test)]
 #[path = "chain_tests.rs"]
 mod tests;
+
+/// **Which chains run on a pipeline built for them** (a measured row of this backend): an epilogue of
+/// at most four operations. The load builds them ([`super::GraphEngine::prepare`]); a run builds
+/// none. On the Apple M5 Max (three calm rounds, device time a request) such chains take 1.7 to 5.6 %
+/// off the detectors and HSEmotion with the OCR graphs within 0.5 %, where one for every chain made
+/// PP-OCR's detection 4.2 % and its recognition 2.6 % slower (evidence/TF-P02-104,
+/// apple-graphs-against-coreml-20261130.md, step 19). A function of the chain's own shape, so a row's
+/// bits never depend on it (both pipelines run the same expressions).
+pub(crate) fn chain_runs_on_its_own_pipeline(
+    operations: usize,
+    behind_a_convolution: bool,
+) -> bool {
+    behind_a_convolution && operations <= 4
+}
