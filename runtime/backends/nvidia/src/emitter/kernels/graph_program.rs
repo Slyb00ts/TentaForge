@@ -2405,6 +2405,12 @@ pub enum ChainOp {
         alpha: u32,
         beta: u32,
     },
+    /// `sqrt(x + addend)`, the two operations rounded one after the other (`add.rn`, then `sqrt.rn`): the denominator of
+    /// [`batchnorm_f32`] with `addend` the bits of its `epsilon`, so a batch normalization is five steps of a chain with
+    /// the kernel's bits (`x - mean`, this step on `var`, the division, the product by `scale`, the sum with `bias`).
+    SqrtPlus {
+        addend: u32,
+    },
 }
 
 /// Where a chain step reads an operand: the previous step's result, the result of the earlier step `j` (a value two steps read), or chain input `k`.
@@ -2415,7 +2421,7 @@ pub enum ChainSrc {
     In(usize),
 }
 
-/// One step of a fused chain: `acc = op(lhs, rhs)` (`Erf`, `Relu`, `Sigmoid` and `HardSigmoid` read `lhs` alone).
+/// One step of a fused chain: `acc = op(lhs, rhs)` (`Erf`, `Relu`, `Sigmoid`, `HardSigmoid` and `SqrtPlus` read `lhs` alone).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChainStep {
     pub op: ChainOp,
@@ -2442,7 +2448,11 @@ pub(crate) fn emit_chain_steps(
         let mut operands = Vec::with_capacity(2);
         let sources: &[ChainSrc] = if matches!(
             step.op,
-            ChainOp::Erf | ChainOp::Relu | ChainOp::Sigmoid | ChainOp::HardSigmoid { .. }
+            ChainOp::Erf
+                | ChainOp::Relu
+                | ChainOp::Sigmoid
+                | ChainOp::HardSigmoid { .. }
+                | ChainOp::SqrtPlus { .. }
         ) {
             &[step.lhs]
         } else {
@@ -2489,6 +2499,11 @@ pub(crate) fn emit_chain_steps(
             k.line(format!("mov.b32 {b}, 0x{beta:08X};"));
             k.line(format!("mov.f32 {result}, {};", operands[0]));
             emit_hardsigmoid_f32(k, result, a, b);
+        } else if let ChainOp::SqrtPlus { addend } = step.op {
+            let e = f32r(k);
+            k.line(format!("mov.b32 {e}, 0x{addend:08X};"));
+            k.line(format!("add.rn.f32 {result}, {}, {e};", operands[0]));
+            k.line(format!("sqrt.rn.f32 {result}, {result};"));
         } else {
             let instruction = match step.op {
                 ChainOp::Add => "add.rn.f32",
@@ -2510,7 +2525,7 @@ pub(crate) fn emit_chain_steps(
 }
 
 /// Builds a **fused elementwise chain**: the steps run in order for each result element, each exactly the operation of the kernel it replaces
-/// (`add.rn`, `sub.rn`, `mul.rn`, `div.rn`, [`emit_erf_f32`]), the intermediate held in a register instead of a round trip through memory. Pointers
+/// (`add.rn`, `sub.rn`, `mul.rn`, `div.rn`, [`emit_erf_f32`], `add.rn` then `sqrt.rn` for [`ChainOp::SqrtPlus`]), the intermediate held in a register instead of a round trip through memory. Pointers
 /// `in0 .. in{inputs-1} out`, words `[inner, period, outer]` for each input ([`chain_operand_words`]) then `total`; every input element is read at
 /// `(i / outer) * period + (i / inner) % period`. Launch: the graph kernels' launch configuration over `total`.
 ///
@@ -6023,6 +6038,63 @@ mod tests {
             assert_eq!(text.matches("setp.gt.f32").count(), 2);
             assert!(text.contains("mul.rn.f32") && text.contains("add.rn.f32"));
             assert!(!text.contains("fma"));
+        }
+    }
+
+    /// **A batch normalization as five chain steps builds on both targets with the standalone kernel's operations in its
+    /// order**: `sub.rn`, `add.rn` of the epsilon's bits, `sqrt.rn`, `div.rn`, `mul.rn`, `add.rn`, and no fused multiply-add.
+    ///
+    /// **Mutation.** Emit the square root before the sum, or contract the product and the sum: an assertion fails.
+    #[test]
+    fn a_batch_normalization_of_five_chain_steps_builds_with_the_kernels_operations() {
+        let epsilon = 1e-5_f32.to_bits();
+        let steps = [
+            ChainStep {
+                op: ChainOp::Sub,
+                lhs: ChainSrc::In(0),
+                rhs: ChainSrc::In(1),
+            },
+            ChainStep {
+                op: ChainOp::SqrtPlus { addend: epsilon },
+                lhs: ChainSrc::In(2),
+                rhs: ChainSrc::In(2),
+            },
+            ChainStep {
+                op: ChainOp::Div,
+                lhs: ChainSrc::Step(0),
+                rhs: ChainSrc::Acc,
+            },
+            ChainStep {
+                op: ChainOp::Mul,
+                lhs: ChainSrc::Acc,
+                rhs: ChainSrc::In(3),
+            },
+            ChainStep {
+                op: ChainOp::Add,
+                lhs: ChainSrc::Acc,
+                rhs: ChainSrc::In(4),
+            },
+        ];
+        for target in [Target::Sm86, Target::Sm121a] {
+            let kernel = chain_f32(target, "graph_chain_bn_test", 5, &steps).unwrap();
+            let text = kernel.image.text();
+            let order: Vec<usize> = [
+                "sub.rn.f32".to_owned(),
+                format!("0x{epsilon:08X}"),
+                "add.rn.f32".to_owned(),
+                "sqrt.rn.f32".to_owned(),
+                "div.rn.f32".to_owned(),
+                "mul.rn.f32".to_owned(),
+            ]
+            .iter()
+            .map(|needle| text.find(needle.as_str()).expect(needle))
+            .collect();
+            assert!(
+                order.windows(2).all(|w| w[0] < w[1]),
+                "{target:?}: {order:?}"
+            );
+            assert_eq!(text.matches("add.rn.f32").count(), 2, "{target:?}");
+            assert!(!text.contains("fma") && !text.contains("sqrt.approx"));
         }
     }
 

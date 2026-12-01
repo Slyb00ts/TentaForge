@@ -837,6 +837,7 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
             "yolox-v1",
             "yunet-v1",
             "scrfd-v1",
+            "movenet-v1",
         ],
     ),
     (
@@ -915,7 +916,8 @@ fn admitted_width(
 /// faster that way with four seats and a call of four, memory linear in the seats
 /// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
 /// per request, and since 2026-12-01 the pose and face graphs, 13 to 15 % less a request with eight
-/// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
+/// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86, and MoveNet's cut,
+/// 11 to 13 % less a request with eight and 32 clients on the GB10; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
 /// a request on the three YOLO graphs, and since 2026-12-01 on MoveNet's cut, 16 to 19 % less a request with eight and 32
 /// clients, and nothing or a loss on the others, whose dispatches are the card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
 /// the seats side by side in one command buffer, on its five detectors of one frame size, and since 2026-12-01 on
@@ -967,6 +969,7 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
             "yunet-v1",
             "yolo-pose-v1",
             "yolo-face-v1",
+            "movenet-v1",
         ],
     ),
     (
@@ -3269,7 +3272,8 @@ mod tests {
                 "yolox-v1",
                 "ppocr-det-v1",
                 "yolo-face-v1",
-                "yolo-pose-v1"
+                "yolo-pose-v1",
+                "movenet-v1"
             ]
         );
         assert_eq!(
@@ -3734,9 +3738,10 @@ mod tests {
                 "yolo-face-v1",
                 "yolox-v1",
                 "yunet-v1",
-                "scrfd-v1"
+                "scrfd-v1",
+                "movenet-v1"
             ],
-            "the detectors measured on sm_86, and no other"
+            "the detectors measured on sm_86, and MoveNet's cut on the GB10"
         );
         // the Apple GPU's row: the graphs it measured faster, and the two it did not keep the tensor
         let by_bytes = |realization: &str| -> Vec<&str> {
@@ -3760,6 +3765,8 @@ mod tests {
         );
         // AMD's row: every detector it measured, MoveNet's cut file included (its served cells, 2026-12-01)
         assert!(by_bytes(super::AMD_REALIZATION_ID).contains(&"movenet-v1"));
+        // NVIDIA's row: MoveNet's cut file by the GB10's served cells (2026-12-01)
+        assert!(by_bytes(super::NVIDIA_REALIZATION_ID).contains(&"movenet-v1"));
         assert_eq!(by_bytes("cpu"), [""; 0]);
         for (backend, names) in super::BYTE_INPUT_DETECTORS {
             assert!(

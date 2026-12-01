@@ -2,7 +2,7 @@
 // File: graph_conv_tail.rs
 // Description: The matrix-unit Conv with an elementwise chain in its epilogue (`conv_mma` given a `ConvTail`) on a real card: the fused kernel answers,
 //              bit for bit, the plain Conv followed by the chain kernel over the Conv's result, for every class of tail input (the Conv's result, a
-//              tensor of the output's shape, one value a filter, one value) and chains of Add, Sub, Mul, Div and the hard sigmoid, over shapes whose pixel
+//              tensor of the output's shape, one value a filter, one value) and chains of Add, Sub, Mul, Div, the hard sigmoid and a batch normalization's `SqrtPlus`, over shapes whose pixel
 //              and filter counts leave partial tiles and over batches; and each image of a batch is bit-equal to the same image alone. Ignored by default
 //              (a GPU process on card 0); run by name with `--ignored`. The guard on the tail's loads of a partial tile (the elements past the last pixel
 //              or filter) is held by `compute-sanitizer --tool memcheck` over the same test, not by the comparison: an unguarded load reads a byte past
@@ -117,7 +117,9 @@ const SHAPES: [(u64, u64, u64, u64, u64, u64, u64); 5] = [
 ];
 
 /// A chain of the classes the tail kernel indexes: `acc = conv + per-filter`, `acc = scale * acc`, `acc = acc + offset`, then (second chain) a hard
-/// sigmoid and a product with the Conv's own result, a subtraction of a tensor of the output's shape and a division by the per-filter value.
+/// sigmoid and a product with the Conv's own result, a subtraction of a tensor of the output's shape and a division by the per-filter value; and
+/// the five steps of a batch normalization (the per-filter values all one tensor here, its statistics each in their own in
+/// `graph_chain_batchnorm.rs`).
 fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
     use TailInput::{Channel, Conv, Element, Scalar};
     let step = |op, lhs, rhs| ChainStep { op, lhs, rhs };
@@ -194,6 +196,23 @@ fn chains() -> Vec<(&'static str, Vec<TailInput>, Vec<ChainStep>)> {
                 step(ChainOp::Mul, ChainSrc::In(0), ChainSrc::Acc),
             ],
         ),
+        (
+            "a batch normalization, its square root read from a second per-filter input",
+            vec![Conv, Channel, Channel, Channel, Channel],
+            vec![
+                step(ChainOp::Sub, ChainSrc::In(0), ChainSrc::In(1)),
+                step(
+                    ChainOp::SqrtPlus {
+                        addend: 1e-5_f32.to_bits(),
+                    },
+                    ChainSrc::In(2),
+                    ChainSrc::In(2),
+                ),
+                step(ChainOp::Div, ChainSrc::Step(0), ChainSrc::Acc),
+                step(ChainOp::Mul, ChainSrc::Acc, ChainSrc::In(3)),
+                step(ChainOp::Add, ChainSrc::Acc, ChainSrc::In(4)),
+            ],
+        ),
     ]
 }
 
@@ -237,6 +256,7 @@ fn host_chain(steps: &[ChainStep], inputs: &[f32], sigmoid_of_conv: f32) -> f32 
                 assert_eq!(step.lhs, ChainSrc::In(0), "a sigmoid of the Conv's result");
                 sigmoid_of_conv
             }
+            ChainOp::SqrtPlus { addend } => (a + f32::from_bits(addend)).sqrt(),
             ChainOp::Erf => unreachable!("no erf in a tail"),
         });
     }
