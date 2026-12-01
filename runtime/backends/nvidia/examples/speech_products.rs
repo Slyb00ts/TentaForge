@@ -6,7 +6,8 @@
 //              a call, and each mode's error against the f32 kernel (the norm of the difference over the norm of the f32 answer).
 //              Diagnostic: one launch at a time, no graph, no tail; a time is the median of five alternated rounds of 50 launches.
 //              A MatMul `[.., m, k] x [k, n]` is timed as a 1x1 Conv of `k` channels, `m` filters and `n` pixels, its batch as
-//              images (one weight for every image); the f32 time of a 1x1 product is the plugin's pointwise rule, of a one-row
+//              images (one weight for every image), and again as a MatMul (`MATMULS`: the plugin's f32 MatMul road against
+//              `matmul_mma` in each mode); the f32 time of a 1x1 product is the plugin's pointwise rule, of a one-row
 //              kernel the row Conv over its padded input (the plugin's `graph_conv_row_f32`, the Pad before it folded out). The grouped (depthwise) Convs are not products of the matrix unit and are not listed.
 // Example: cargo run --release -p tenta-backend-nvidia --features nvidia --example speech_products
 // =============================================================================
@@ -36,21 +37,38 @@ const PRODUCTS: [(&str, u32, u64, u64, u64, u64, u64); 18] = [
     ("vocoder", 1, 1, 512, 2048, 576, 3),
 ];
 
+/// The estimator's MatMuls as MatMuls, `(launches a row, batches, m, n, k)` (the same release's shape inference): timed on the plugin's
+/// `f32` road (the tiled kernel from a sum of 32 and 2,000,000 multiply-adds, else the thread-an-output kernel) and on `matmul_mma`.
+#[cfg(any(target_os = "linux", windows))]
+const MATMULS: [(u32, u64, u64, u64, u64); 10] = [
+    (8, 1, 50, 256, 256),
+    (8, 1, 90, 512, 256),
+    (8, 2, 96, 512, 512),
+    (4, 2, 1, 512, 64),
+    (4, 16, 96, 90, 64),
+    (4, 16, 96, 64, 90),
+    (4, 2, 96, 256, 512),
+    (4, 4, 96, 50, 128),
+    (4, 4, 96, 128, 50),
+    (4, 2, 96, 512, 256),
+];
+
 #[cfg(any(target_os = "linux", windows))]
 #[allow(
     clippy::too_many_lines,
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::type_complexity
 )]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
-        CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_threads,
+        CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_threads, matmul_mma, matmul_mma_blocks,
     };
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
-        GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_pointwise_half_f32, conv_row_f32,
-        pointwise_half_block, pointwise_half_threads, pointwise_small_shape, pointwise_threads,
-        pointwise_wide_long_sum,
+        GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_pointwise_half_f32, conv_row_f32, matmul_f32,
+        matmul_tiled_block, matmul_tiled_blocks, matmul_tiled_f32, pointwise_half_block,
+        pointwise_half_threads, pointwise_small_shape, pointwise_threads, pointwise_wide_long_sum,
     };
     use tenta_backend_nvidia::kernel::Target;
 
@@ -225,6 +243,124 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         println!("{line}");
     }
+    // the MatMuls as MatMuls: one batch axis, operands contiguous a batch
+    let plain = load(matmul_f32(target))?;
+    let tiled = load(matmul_tiled_f32(target))?;
+    let matmul_modes = [
+        ("f16", load(matmul_mma(target, ConvMmaOperands::Half))?),
+        ("bf16", load(matmul_mma(target, ConvMmaOperands::Brain))?),
+        (
+            "f16x3",
+            load(matmul_mma(target, ConvMmaOperands::HalfPair))?,
+        ),
+    ];
+    let mut matmul_sums: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
+    for (count, batches, m, n, kk) in MATMULS {
+        let total = batches * m * n;
+        let words: Vec<u32> = [m, n, kk, batches, 0, m * kk, 0, kk * n, total]
+            .iter()
+            .map(|v| *v as u32)
+            .collect();
+        let mut left_first = vec![Arg::Ptr(&w), Arg::Ptr(&x), Arg::Ptr(&out)];
+        left_first.extend(words.iter().map(|v| Arg::U32(*v)));
+        let mut right_first = vec![Arg::Ptr(&x), Arg::Ptr(&w), Arg::Ptr(&out)];
+        right_first.extend(words.iter().map(|v| Arg::U32(*v)));
+        // the plain kernel takes the left operand first, the tiled ones the right first
+        let is_tiled = kk >= 32 && total * kk >= 2_000_000;
+        let mut runs: Vec<(
+            &str,
+            &tenta_backend_nvidia::driver::Function,
+            (u32, u32),
+            &Vec<Arg>,
+        )> = vec![if is_tiled {
+            (
+                "tiled",
+                &tiled,
+                (
+                    matmul_tiled_blocks(m, n, batches) as u32,
+                    matmul_tiled_block(),
+                ),
+                &right_first,
+            )
+        } else {
+            (
+                "plain",
+                &plain,
+                (
+                    total.div_ceil(u64::from(GRAPH_KERNEL_BLOCK)) as u32,
+                    GRAPH_KERNEL_BLOCK,
+                ),
+                &left_first,
+            )
+        }];
+        let mma_launch = (matmul_mma_blocks(m, n, batches) as u32, CONV_MMA_BLOCK);
+        runs.extend(
+            matmul_modes
+                .iter()
+                .map(|(label, function)| (*label, function, mma_launch, &right_first)),
+        );
+        let mut answers = Vec::new();
+        for (_, function, (blocks, block), args) in &runs {
+            function.launch([*blocks, 1, 1], [*block, 1, 1], 0, args, None)?;
+            card.synchronize()?;
+            answers.push(read(total as usize)?);
+        }
+        let norm = answers[0]
+            .iter()
+            .map(|v| f64::from(*v).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let mut samples = vec![Vec::new(); runs.len()];
+        for _ in 0..5 {
+            for (slot, (_, function, (blocks, block), args)) in runs.iter().enumerate() {
+                for _ in 0..5 {
+                    function.launch([*blocks, 1, 1], [*block, 1, 1], 0, args, None)?;
+                }
+                start.record(None)?;
+                for _ in 0..50 {
+                    function.launch([*blocks, 1, 1], [*block, 1, 1], 0, args, None)?;
+                }
+                stop.record(None)?;
+                stop.synchronize()?;
+                samples[slot].push(f64::from(stop.elapsed_ms_since(&start)?) * 20.0);
+            }
+        }
+        let mut line =
+            format!("matmul    {count:2} x {batches:2} x [{m:3} x {kk:4}] x [{kk:4} x {n:3}]:");
+        for (slot, (label, _, _, _)) in runs.iter().enumerate() {
+            samples[slot].sort_by(f64::total_cmp);
+            let us = samples[slot][2];
+            let error = if slot == 0 {
+                String::new()
+            } else {
+                let diff = answers[slot]
+                    .iter()
+                    .zip(&answers[0])
+                    .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                format!(" err {:.1e}", diff / norm.max(f64::MIN_POSITIVE))
+            };
+            line += &format!(" {label} {us:7.1}{error}");
+            *matmul_sums
+                .entry(if slot == 0 { "f32" } else { *label })
+                .or_default() += us * f64::from(count);
+        }
+        println!("{line}");
+    }
+    let f32_sum = matmul_sums["f32"];
+    println!(
+        "estimator's MatMuls a row as MatMuls: {}",
+        ["f32", "f16", "bf16", "f16x3"]
+            .iter()
+            .map(|k| format!(
+                "{k} {:.0} us ({:.2}x)",
+                matmul_sums[k],
+                f32_sum / matmul_sums[k]
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     for graph in ["estimator", "vocoder"] {
         let f32_sum = sums[&(graph, "f32")];
         let row: Vec<String> = ["f32", "f16", "bf16", "f16x3"]

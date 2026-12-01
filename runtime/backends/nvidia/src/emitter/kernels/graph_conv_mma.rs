@@ -110,13 +110,23 @@ pub enum ConvMmaOperands {
 }
 
 impl ConvMmaOperands {
-    /// The kernel's name without a tail.
+    /// The Conv kernel's name without a tail.
     #[must_use]
     pub const fn kernel_name(self) -> &'static str {
         match self {
             Self::HalfPair => "graph_conv_mma_f16x3",
             Self::Half => "graph_conv_mma_f16",
             Self::Brain => "graph_conv_mma_bf16",
+        }
+    }
+
+    /// The MatMul kernel's name ([`matmul_mma`]).
+    #[must_use]
+    pub const fn matmul_kernel_name(self) -> &'static str {
+        match self {
+            Self::HalfPair => "graph_matmul_mma_f16x3",
+            Self::Half => "graph_matmul_mma_f16",
+            Self::Brain => "graph_matmul_mma_bf16",
         }
     }
 }
@@ -193,11 +203,56 @@ pub fn conv_mma(
     operands: ConvMmaOperands,
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
+    mma_kernel(
+        target,
+        operands,
+        tail,
+        false,
+        tail.map_or(operands.kernel_name(), |tail| tail.name.as_str()),
+    )
+}
+
+/// The words of [`matmul_mma`], `graph_matmul_f32`'s: `m` rows, `n` columns, `k` the sum's length, `batch0` the output's last batch
+/// extent, the element strides `a1 a0 b1 b0` of the two batch axes (zero for a broadcast axis) and `total` outputs.
+pub const MATMUL_MMA_WORDS: [&str; 9] = ["m", "n", "k", "batch0", "a1", "a0", "b1", "b0", "total"];
+
+/// Builds the matrix unit's MatMul of `operands` ([`ConvMmaOperands::matmul_kernel_name`]): pointers `x` (the right operand, `[k][n]`
+/// row-major a batch), `w` (the left, `[m][k]` row-major a batch) and `out` (`[m][n]` a batch, batches in order), words
+/// [`MATMUL_MMA_WORDS`]. The sums are [`conv_mma`]'s for a 1x1 Conv of `k` channels, `m` filters and `n` pixels: each output's `k` in
+/// 16-steps ascending into one `f32` accumulator, no bias. A block computes a tile of 64 rows by 64 columns of one batch; launch
+/// [`matmul_mma_blocks`] blocks of [`CONV_MMA_BLOCK`] threads.
+///
+/// # Errors
+/// Only a builder error.
+pub fn matmul_mma(target: Target, operands: ConvMmaOperands) -> Result<PtxKernel, EmitError> {
+    mma_kernel(target, operands, None, true, operands.matmul_kernel_name())
+}
+
+/// The blocks of [`matmul_mma`] for `m` rows, `n` columns and `batches` batches: a block a 64 x 64 tile of one batch.
+#[must_use]
+pub fn matmul_mma_blocks(m: u64, n: u64, batches: u64) -> u64 {
+    batches * m.div_ceil(CONV_MMA_FILTERS) * n.div_ceil(CONV_MMA_PIXELS)
+}
+
+/// The kernel behind [`conv_mma`] and [`matmul_mma`]: a MatMul is a 1x1 Conv of one batch a block, its batch's operand offsets added
+/// to the input's and the weights' addresses and its output offset to the store's.
+#[allow(clippy::too_many_lines)]
+fn mma_kernel(
+    target: Target,
+    operands: ConvMmaOperands,
+    tail: Option<&ConvTail>,
+    matmul: bool,
+    name: &str,
+) -> Result<PtxKernel, EmitError> {
     let pair = operands == ConvMmaOperands::HalfPair;
-    let name = tail.map_or(operands.kernel_name(), |tail| tail.name.as_str());
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([CONV_MMA_BLOCK, 1, 1])?;
-    for pointer in ["x", "w", "bias", "out"] {
+    let pointers: &[&str] = if matmul {
+        &["x", "w", "out"]
+    } else {
+        &["x", "w", "bias", "out"]
+    };
+    for pointer in pointers {
         k.param(pointer, ArgKind::Ptr)?;
     }
     if let Some(tail) = tail {
@@ -207,17 +262,17 @@ pub fn conv_mma(
             }
         }
     }
-    for word in CONV_WORDS {
+    for word in if matmul {
+        &MATMUL_MMA_WORDS[..]
+    } else {
+        &CONV_WORDS[..]
+    } {
         k.param(word, ArgKind::U32)?;
     }
     k.shared(4 * TILE_BYTES, 0);
-    let (x, w, bias, out) = (
-        k.ld_param("x")?,
-        k.ld_param("w")?,
-        k.ld_param("bias")?,
-        k.ld_param("out")?,
-    );
-    let mut word = |name: &str| k.ld_param(name);
+    let (x, w, out) = (k.ld_param("x")?, k.ld_param("w")?, k.ld_param("out")?);
+    // a MatMul has no bias: its pointer is the output's and `has_bias` is zero
+    let bias = if matmul { out } else { k.ld_param("bias")? };
     let (
         channels,
         height,
@@ -236,25 +291,42 @@ pub fn conv_mma(
         total,
         dh,
         dw,
-    ) = (
-        word("channels")?,
-        word("height")?,
-        word("width")?,
-        word("filters")?,
-        word("per_channels")?,
-        word("kernel_h")?,
-        word("kernel_w")?,
-        word("out_h")?,
-        word("out_w")?,
-        word("pad_top")?,
-        word("pad_left")?,
-        word("stride_h")?,
-        word("stride_w")?,
-        word("has_bias")?,
-        word("total")?,
-        word("dilation_h")?,
-        word("dilation_w")?,
-    );
+    ) = if matmul {
+        // a MatMul read as a 1x1 Conv of `k` channels, `m` filters and a one-row input of `n` pixels
+        let (kk, n, m, total) = (
+            k.ld_param("k")?,
+            k.ld_param("n")?,
+            k.ld_param("m")?,
+            k.ld_param("total")?,
+        );
+        let (zero, one) = (r32(&mut k), r32(&mut k));
+        k.line(format!("mov.u32 {zero}, 0;"));
+        k.line(format!("mov.u32 {one}, 1;"));
+        (
+            kk, one, n, m, kk, one, one, one, n, zero, zero, one, one, zero, total, one, one,
+        )
+    } else {
+        let mut word = |name: &str| k.ld_param(name);
+        (
+            word("channels")?,
+            word("height")?,
+            word("width")?,
+            word("filters")?,
+            word("per_channels")?,
+            word("kernel_h")?,
+            word("kernel_w")?,
+            word("out_h")?,
+            word("out_w")?,
+            word("pad_top")?,
+            word("pad_left")?,
+            word("stride_h")?,
+            word("stride_w")?,
+            word("has_bias")?,
+            word("total")?,
+            word("dilation_h")?,
+            word("dilation_w")?,
+        )
+    };
     let (tid, blk) = (r32(&mut k), r32(&mut k));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mov.u32 {blk}, %ctaid.x;"));
@@ -270,9 +342,42 @@ pub fn conv_mma(
         r32(&mut k),
         r32(&mut k),
     );
-    k.line(format!("div.u32 {npix}, {total}, {filters};"));
+    // a MatMul's batch is the block's: its tile index, its operands' offsets and its output's
+    let (a_off, b_off, out_off) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    if matmul {
+        k.line(format!("mov.u32 {npix}, {width};"));
+    } else {
+        k.line(format!("div.u32 {npix}, {total}, {filters};"));
+    }
     k.line(format!("add.u32 {nbx}, {npix}, {};", CONV_MMA_PIXELS - 1));
     k.line(format!("div.u32 {nbx}, {nbx}, {CONV_MMA_PIXELS};"));
+    if matmul {
+        let (nby, tiles, bi, t) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
+        let (batch0, a1, a0, b1, b0) = (
+            k.ld_param("batch0")?,
+            k.ld_param("a1")?,
+            k.ld_param("a0")?,
+            k.ld_param("b1")?,
+            k.ld_param("b0")?,
+        );
+        k.line(format!(
+            "add.u32 {nby}, {filters}, {};",
+            CONV_MMA_FILTERS - 1
+        ));
+        k.line(format!("div.u32 {nby}, {nby}, {CONV_MMA_FILTERS};"));
+        k.line(format!("mul.lo.u32 {tiles}, {nbx}, {nby};"));
+        k.line(format!("div.u32 {bi}, {blk}, {tiles};"));
+        k.line(format!("rem.u32 {blk}, {blk}, {tiles};"));
+        // the batch indices: bb0 = bi % batch0 (strides a0, b0), bb1 = bi / batch0 (strides a1, b1)
+        k.line(format!("rem.u32 {t}, {bi}, {batch0};"));
+        k.line(format!("mul.lo.u32 {a_off}, {t}, {a0};"));
+        k.line(format!("mul.lo.u32 {b_off}, {t}, {b0};"));
+        k.line(format!("div.u32 {t}, {bi}, {batch0};"));
+        k.line(format!("mad.lo.u32 {a_off}, {t}, {a1}, {a_off};"));
+        k.line(format!("mad.lo.u32 {b_off}, {t}, {b1}, {b_off};"));
+        k.line(format!("mul.lo.u32 {out_off}, {filters}, {width};"));
+        k.line(format!("mul.lo.u32 {out_off}, {out_off}, {bi};"));
+    }
     k.line(format!("div.u32 {by}, {blk}, {nbx};"));
     k.line(format!("rem.u32 {bx}, {blk}, {nbx};"));
     k.line(format!("mul.lo.u32 {hw}, {ho}, {wo};"));
@@ -325,9 +430,15 @@ pub fn conv_mma(
         k.line(format!("mul.lo.u32 {c0}, {ow}, {sw};"));
         k.line(format!("sub.u32 {c0}, {c0}, {pl_pad};"));
         k.line(format!("mul.lo.u32 {nb}, {n}, {image};"));
+        if matmul {
+            k.line(format!("add.u32 {nb}, {nb}, {b_off};"));
+        }
         k.line(format!("add.u32 {t0}, {tile_filter0}, {};", 8 * i));
         k.line(format!("setp.lt.u32 {fvalid}, {t0}, {filters};"));
         k.line(format!("mul.lo.u32 {fb}, {t0}, {ktot};"));
+        if matmul {
+            k.line(format!("add.u32 {fb}, {fb}, {a_off};"));
+        }
         pixel_valid.push(valid);
         row0.push(r0);
         col0.push(c0);
@@ -651,6 +762,9 @@ pub fn conv_mma(
             let off = row_off[mt as usize][h as usize];
             k.line(format!("mul.lo.u32 {off}, {nimg}, {filters};"));
             k.line(format!("mad.lo.u32 {off}, {off}, {hw}, {pix};"));
+            if matmul {
+                k.line(format!("add.u32 {off}, {off}, {out_off};"));
+            }
         }
     }
     for nt in 0..4_u32 {
@@ -778,6 +892,37 @@ mod tests {
             assert!(!text.contains("fma"), "{operands:?}");
             assert_eq!(kernel.descriptor.name, operands.kernel_name());
         }
+    }
+
+    /// **Mutation caught.** The MatMul mode reading a Conv's words or a bias, its batch offsets left off an operand or the output, its
+    /// launch counted without its batches, or its mode's products changed.
+    #[test]
+    fn the_matmul_mode_is_the_conv_of_one_batch_a_block() {
+        for (operands, mmas) in [
+            (ConvMmaOperands::HalfPair, 48),
+            (ConvMmaOperands::Half, 16),
+            (ConvMmaOperands::Brain, 16),
+        ] {
+            let kernel = matmul_mma(Target::Sm121a, operands).expect("kernel");
+            let text = kernel.image.text();
+            assert_eq!(kernel.descriptor.name, operands.matmul_kernel_name());
+            assert_eq!(
+                text.matches("mma.sync.aligned.").count(),
+                mmas,
+                "{operands:?}"
+            );
+            for word in MATMUL_MMA_WORDS {
+                assert!(
+                    text.contains(&format!("_param_{word}")) || text.contains(&format!("{word}]")),
+                    "{word}"
+                );
+            }
+            assert!(!text.contains("has_bias"), "{operands:?}");
+            assert!(!text.contains("_bias"), "{operands:?}");
+        }
+        assert_eq!(matmul_mma_blocks(96, 90, 8), 8 * 2 * 2);
+        assert_eq!(matmul_mma_blocks(1, 1, 1), 1);
+        assert_eq!(matmul_mma_blocks(65, 64, 3), 3 * 2);
     }
 
     #[test]
