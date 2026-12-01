@@ -248,6 +248,77 @@ struct Plan {
     /// The Pads the shared planner folded (`fold_pads`): each Conv node that reads its Pad's input, with the padding it runs with,
     /// `[top, left, bottom, right]`.
     pads: BTreeMap<usize, [u64; 4]>,
+    /// The part of a seat's buffer a split pointwise Conv writes its parts to (`kernels::pointwise_split`), `(offset, bytes)`: the largest any
+    /// Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none splits ([`with_split_region`]).
+    split_region: (u64, u64),
+}
+
+/// **A load's plan with the part of the seat a split pointwise Conv writes its parts to**, on `target`: every pointwise Conv of the list at
+/// its largest dimensions bounds its parts ([`kernels::pointwise_split_elements`] an image, times its largest image count), and the largest
+/// of them is placed after the ports. One part of the seat serves every split, since a seat's launches run one after another.
+fn with_split_region(
+    mut plan: Plan,
+    program: &GraphProgram,
+    target: Target,
+) -> Result<Plan, NvidiaGraphError> {
+    let mut most = 0_u64;
+    for step in &plan.fused.steps {
+        let FusedStep::Node {
+            node, reads, write, ..
+        } = step
+        else {
+            continue;
+        };
+        let Some(GraphOp::Conv {
+            group,
+            kernel,
+            pads,
+            strides,
+            dilations,
+        }) = program.nodes.get(*node).map(|node| &node.op)
+        else {
+            continue;
+        };
+        let pads = plan.pads.get(node).unwrap_or(pads);
+        let largest = |value: Option<&u32>| value.and_then(|value| program.max_dims(*value));
+        let (Some(x), Some(w), Some(out)) = (
+            largest(reads.first()),
+            largest(reads.get(1)),
+            program.max_dims(*write),
+        ) else {
+            continue;
+        };
+        let (&[images, c, _, _], &[m, _, _, _], &[_, _, ho, wo]) =
+            (x.as_slice(), w.as_slice(), out.as_slice())
+        else {
+            continue;
+        };
+        if kernels::conv_variant_dilated(*group, *kernel, *pads, *strides, *dilations, c, m)
+            != kernels::ConvVariant::Pointwise
+        {
+            continue;
+        }
+        // the fewest positions split most (a split's tiles grow with the image), so a Conv no binding of which splits holds no region
+        let fewest = program
+            .min_dims(*write)
+            .and_then(|out| Some(out.get(2)?.saturating_mul(*out.get(3)?)));
+        if fewest.is_some_and(|pixels| kernels::pointwise_split(target, c, m, pixels).is_none()) {
+            continue;
+        }
+        let elements = kernels::pointwise_split_elements(target, c, m, ho.saturating_mul(wo))
+            .saturating_mul(images);
+        most = most.max(elements.saturating_mul(4));
+    }
+    if most > 0 {
+        let at =
+            round_up(plan.seat_bytes, 256).ok_or(NvidiaGraphError::Unsupported("seat size"))?;
+        plan.seat_bytes = at
+            .checked_add(most)
+            .and_then(|end| round_up(end, 256))
+            .ok_or(NvidiaGraphError::Unsupported("seat size"))?;
+        plan.split_region = (at, most);
+    }
+    Ok(plan)
 }
 
 /// One group of a load's plan: dispatches of the stated list ([`stated_steps`]) that run as one launch.
@@ -304,12 +375,14 @@ const fn round_up(bytes: u64, unit: u64) -> Option<u64> {
 ///
 ///
 /// The list the load runs and its arena are the shared planner's ([`plan_graph_list`]), under `rules` (every rule outside a test): the seat
-/// is sized from that plan, and every binding runs it.
+/// is sized from that plan, with the part a split pointwise Conv of `target` writes its parts to ([`with_split_region`]), and every binding
+/// runs it.
 fn plan_of(
     program: &GraphProgram,
     byte_ports: &[BytePort],
     weight_offsets: Vec<u64>,
     rules: Rules,
+    target: Target,
 ) -> Result<Plan, NvidiaGraphError> {
     // a table's values live in the seat's copy of the inputs, which no output is read from
     if byte_ports
@@ -378,19 +451,24 @@ fn plan_of(
             staged_at,
         });
     }
-    Ok(Plan {
-        fused,
-        layout,
-        weight_offsets,
-        input_at,
-        output_at,
-        seat_bytes: seat_bytes.max(256),
-        bytes,
-        groups,
-        elided,
-        unstored,
-        pads,
-    })
+    with_split_region(
+        Plan {
+            fused,
+            layout,
+            weight_offsets,
+            input_at,
+            output_at,
+            seat_bytes: seat_bytes.max(256),
+            bytes,
+            groups,
+            elided,
+            unstored,
+            pads,
+            split_region: (0, 0),
+        },
+        program,
+        target,
+    )
 }
 
 /// What [`plan_graph_list`] decided, as [`Plan`] keeps it.
@@ -852,6 +930,8 @@ struct Launch {
     block: u32,
     /// The kernel of a fused chain (`Which::Chain`), built for the load's binding.
     function: Option<Arc<Function>>,
+    /// Where a split pointwise Conv (`Which::ConvPointwiseSplit`) writes its parts, and their bytes.
+    scratch: Option<(Place, u64)>,
 }
 
 /// An elementwise dispatch a chain can absorb: the steps it is, in order, and the three words of each of the node's operands
@@ -908,6 +988,9 @@ enum Which {
     ConvPointwiseNarrow,
     /// The pointwise kernel with blocks of 128 threads (32 filters by 32 pixels).
     ConvPointwiseHalf,
+    /// A pointwise Conv whose sum runs in parts (`kernels::pointwise_split`): the tile's split kernel over the parts, then the combine (the
+    /// launch's function, which takes the Conv's epilogue).
+    ConvPointwiseSplit(kernels::PointwiseTile, u32),
     /// The tiled kernel for a one-group Conv over a one-row input with a one-row kernel (the vocoder's `[2048, 512, 1, 3]`).
     ConvRow,
     ConvDepthwise3,
@@ -989,6 +1072,12 @@ struct Kernels {
     conv_pointwise: Function,
     conv_pointwise_narrow: Function,
     conv_pointwise_half: Function,
+    /// The split pointwise kernels, one for each tile the target's split rows name ([`kernels::pointwise_split_tiles`]).
+    conv_pointwise_split: Vec<(kernels::PointwiseTile, Function)>,
+    /// The sum of a split pointwise Conv's parts, with no epilogue.
+    conv_split_combine: Function,
+    /// The target the kernels were built for.
+    target: Target,
     conv_row: Function,
     conv_depthwise3: Function,
     conv_dense: Function,
@@ -1072,6 +1161,12 @@ impl Kernels {
             conv_pointwise: load(kernels::conv_pointwise_f32(target, None))?,
             conv_pointwise_narrow: load(kernels::conv_pointwise_narrow_f32(target, None))?,
             conv_pointwise_half: load(kernels::conv_pointwise_half_f32(target, None))?,
+            conv_pointwise_split: kernels::pointwise_split_tiles(target)
+                .iter()
+                .map(|&tile| Ok((tile, load(kernels::conv_pointwise_split_f32(target, tile))?)))
+                .collect::<Result<_, NvidiaGraphError>>()?,
+            conv_split_combine: load(kernels::conv_split_combine_f32(target, None))?,
+            target,
             conv_row: load(kernels::conv_row_f32(target))?,
             conv_depthwise3: load(kernels::conv_depthwise3_f32(target, None))?,
             conv_dense: load(kernels::conv_dense_f32(target, None))?,
@@ -1152,6 +1247,8 @@ impl Kernels {
             Which::ConvPointwise => &self.conv_pointwise,
             Which::ConvPointwiseNarrow => &self.conv_pointwise_narrow,
             Which::ConvPointwiseHalf => &self.conv_pointwise_half,
+            // the combine: the split kernel is looked up by its tile where the launch is issued (`launch_all`)
+            Which::ConvPointwiseSplit(..) => &self.conv_split_combine,
             Which::ConvRow => &self.conv_row,
             Which::ConvDepthwise3 => &self.conv_depthwise3,
             Which::ConvDense => &self.conv_dense,
@@ -1632,7 +1729,11 @@ fn tail_kernel(
     which: Which,
     mut tail: conv_mma::ConvTail,
 ) -> Result<Arc<Function>, NvidiaGraphError> {
-    let signature = format!("tail:{which:?}:{:?}:{:?}", tail.inputs, tail.steps);
+    let kind = match which {
+        Which::ConvPointwiseSplit(..) => "ConvPointwiseSplit".to_owned(),
+        _ => format!("{which:?}"),
+    };
+    let signature = format!("tail:{kind}:{:?}:{:?}", tail.inputs, tail.steps);
     if let Some(function) = built.get(&signature) {
         return Ok(Arc::clone(function));
     }
@@ -1672,6 +1773,11 @@ fn tail_kernel(
         Which::ConvPointwiseHalf => {
             tail.name = format!("graph_conv_pointwise_half_f32_tail_{}", built.len());
             kernels::conv_pointwise_half_f32(target, Some(&tail))
+        }
+        // a split Conv's epilogue runs in its combine, which does not depend on the parts or the tile
+        Which::ConvPointwiseSplit(..) => {
+            tail.name = format!("graph_conv_split_combine_f32_tail_{}", built.len());
+            kernels::conv_split_combine_f32(target, Some(&tail))
         }
         Which::ConvMma => {
             tail.name = format!("graph_conv_mma_f16x3_tail_{}", built.len());
@@ -1788,6 +1894,7 @@ fn grouped_launches(
                     chain.inputs.len(),
                     &chain.steps,
                 )?),
+                scratch: None,
             }
         };
         *slots.get_mut(last_at).ok_or_else(refused)? = Some(launch);
@@ -1868,6 +1975,18 @@ fn launch_all(
             .map(|r| view_of(*r))
             .collect::<Result<_, _>>()?;
         let write = view_of(launch.write)?;
+        if let Which::ConvPointwiseSplit(tile, parts) = launch.kernel {
+            split_pointwise(
+                kernels,
+                launch,
+                (tile, parts),
+                &reads,
+                &write,
+                view_of,
+                stream,
+            )?;
+            continue;
+        }
         let mut args: Vec<Arg<'_>> = Vec::new();
         if matches!(launch.kernel, Which::ConvMma) && launch.function.is_none() {
             return Err(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"));
@@ -1889,6 +2008,7 @@ fn launch_all(
             | Which::ConvPointwise
             | Which::ConvPointwiseNarrow
             | Which::ConvPointwiseHalf
+            | Which::ConvPointwiseSplit(..)
             | Which::ConvRow
             | Which::ConvDepthwise3
             | Which::ConvDense
@@ -2039,6 +2159,82 @@ fn launch_all(
             .map_err(|e| NvidiaGraphError::device(&e))?;
     }
     Ok(())
+}
+
+/// **A split pointwise Conv's two launches** (`Which::ConvPointwiseSplit`): the tile's split kernel writes the parts of every output to the
+/// launch's scratch (`x w parts`, the Conv's words, the channels a part), then the combine (`launch.function`, which carries the epilogue,
+/// or the plain one) adds them in order with the bias and the tail into the Conv's result (`parts bias out`, the tail's inputs, the words,
+/// the count of parts).
+fn split_pointwise<'a>(
+    kernels: &Kernels,
+    launch: &Launch,
+    (tile, parts): (kernels::PointwiseTile, u32),
+    reads: &[crate::driver::DeviceView<'a>],
+    write: &crate::driver::DeviceView<'a>,
+    view_of: impl Fn((Place, u64)) -> Result<crate::driver::DeviceView<'a>, NvidiaGraphError>,
+    stream: Option<&Stream>,
+) -> Result<(), NvidiaGraphError> {
+    let function = kernels
+        .conv_pointwise_split
+        .iter()
+        .find(|(row, _)| *row == tile)
+        .map(|(_, function)| function)
+        .ok_or(NvidiaGraphError::Invalid(
+            "a split tile the load did not build",
+        ))?;
+    let scratch = view_of(
+        launch
+            .scratch
+            .ok_or(NvidiaGraphError::Invalid("a split's parts"))?,
+    )?;
+    let (Some(x), Some(w), Some(bias)) = (reads.first(), reads.get(1), reads.get(2)) else {
+        return Err(NvidiaGraphError::Invalid("a split's operands"));
+    };
+    // the words are the Conv's (`CONV_WORDS`): the channels first, the filters fourth, the outputs sixteenth
+    let (Some(&channels), Some(&filters), Some(&total)) = (
+        launch.words.first(),
+        launch.words.get(3),
+        launch.words.get(15),
+    ) else {
+        return Err(NvidiaGraphError::Invalid("a split's words"));
+    };
+    let span = u32::try_from(kernels::pointwise_split_span(
+        u64::from(channels),
+        u64::from(parts),
+    ))
+    .map_err(|_| NvidiaGraphError::Invalid("a split's span"))?;
+    let (_, _, block) = tile.shape(kernels.target);
+    let blocks = u64::from(parts)
+        * tile.threads(kernels.target, u64::from(total), u64::from(filters))
+        / u64::from(block);
+    let mut args = vec![Arg::View(x), Arg::View(w), Arg::View(&scratch)];
+    args.extend(launch.words.iter().map(|word| Arg::U32(*word)));
+    args.push(Arg::U32(span));
+    function
+        .launch(
+            [
+                u32::try_from(blocks).map_err(|_| NvidiaGraphError::Invalid("grid"))?,
+                1,
+                1,
+            ],
+            [block, 1, 1],
+            0,
+            &args,
+            stream,
+        )
+        .map_err(|e| NvidiaGraphError::device(&e))?;
+    let combine = launch
+        .function
+        .as_deref()
+        .unwrap_or(&kernels.conv_split_combine);
+    let mut args = vec![Arg::View(&scratch), Arg::View(bias), Arg::View(write)];
+    args.extend(reads[3..].iter().map(Arg::View));
+    args.extend(launch.words.iter().map(|word| Arg::U32(*word)));
+    args.push(Arg::U32(parts));
+    let config = kernels::launch_config(launch.total)?;
+    combine
+        .launch(config.grid, config.block, 0, &args, stream)
+        .map_err(|e| NvidiaGraphError::device(&e))
 }
 
 struct Load {
@@ -2308,7 +2504,13 @@ pub(crate) fn begin(
         .find(|span| span.ordinal == 0)
         .map(|span| span.hash.clone());
     let offsets = weight_offsets(&head, &manifest)?;
-    let plan = plan_of(&program, &fold.ports, offsets, Rules::ALL)?;
+    let plan = plan_of(
+        &program,
+        &fold.ports,
+        offsets,
+        Rules::ALL,
+        card_target(&dev.card)?,
+    )?;
     // memory, charged before it is taken: the span and one buffer a seat, each at the card's granule
     let span = ledger.span_length();
     let span_charge = if span == 0 {
@@ -3211,6 +3413,7 @@ fn prepare(
                     ew: None,
                     block: 0,
                     function: None,
+                    scratch: None,
                 });
             }
             FusedStep::Node {
@@ -3254,6 +3457,7 @@ fn prepare(
                             ew: None,
                             block: 0,
                             function: None,
+                            scratch: None,
                         });
                         before += operand[axis];
                     }
@@ -3285,6 +3489,7 @@ fn prepare(
                     ew: chain_form(&node.op, &operand_dims, &out_dims),
                     block: 0,
                     function: None,
+                    scratch: None,
                 };
                 match &node.op {
                     GraphOp::Conv {
@@ -3382,6 +3587,31 @@ fn prepare(
                                 launch.total = kernels::pointwise_half_threads(target, total, m);
                                 launch.block = kernels::pointwise_half_block(target);
                             }
+                        }
+                        // a pointwise Conv whose sum is long beside the tiles of one image runs in parts, then their ordered sum: the parts are a
+                        // function of the target and the shape of one image only (`kernels::pointwise_split`; `tests/graph_conv_split.rs`)
+                        if variant == kernels::ConvVariant::Pointwise
+                            && let Some((tile, parts)) =
+                                kernels::pointwise_split(target, c, m, ho * wo)
+                        {
+                            let bytes = parts
+                                .checked_mul(total)
+                                .and_then(|elements| elements.checked_mul(4))
+                                .filter(|bytes| {
+                                    *bytes <= plan.split_region.1
+                                        && parts * total <= u64::from(u32::MAX)
+                                })
+                                .ok_or(NvidiaGraphError::Invalid(
+                                    "a split's parts past the seat's region",
+                                ))?;
+                            launch.kernel = Which::ConvPointwiseSplit(
+                                tile,
+                                u32::try_from(parts)
+                                    .map_err(|_| NvidiaGraphError::Invalid("parts"))?,
+                            );
+                            launch.total = total;
+                            launch.block = 0;
+                            launch.scratch = Some((Place::Seat(plan.split_region.0), bytes));
                         }
                         // a one-group Conv with a sum long enough to fill a 16-step runs on the matrix unit when the plan asks for operand
                         // pairs; the choice follows the shape of one image, never the batch, so an image's bits do not depend on it
@@ -4170,6 +4400,7 @@ fn byte_lookups(
             ew: None,
             block: 0,
             function: None,
+            scratch: None,
         });
     }
     Ok(launches)
@@ -4642,7 +4873,7 @@ mod tests {
                 at: 16384
             }
         );
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         // the group ahead of the copies is one dispatch of the list the planner places: the elided are named by the stated list's own indices
         assert_eq!(plan.groups.len(), 1);
         assert_eq!(
@@ -4665,6 +4896,7 @@ mod tests {
                 placing: false,
                 ..Rules::ALL
             },
+            Target::Sm86,
         )
         .expect("a plan");
         assert!(unplaced.elided.is_empty());
@@ -4688,7 +4920,7 @@ mod tests {
             ],
         );
         assert!(
-            plan_of(&strided, &[], Vec::new(), Rules::ALL)
+            plan_of(&strided, &[], Vec::new(), Rules::ALL, Target::Sm86)
                 .expect("a plan")
                 .elided
                 .is_empty()
@@ -4754,7 +4986,7 @@ mod tests {
         };
         let (acc, input) = (kernels::ChainSrc::Acc, kernels::ChainSrc::In);
         let program = conv_and_swish(GraphOp::Relu);
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         let [group] = plan.groups.as_slice() else {
             panic!("{} groups", plan.groups.len());
         };
@@ -4836,7 +5068,7 @@ mod tests {
         );
         // an erf is no step of an epilogue: the group ends before it
         let erf = conv_and_swish(GraphOp::Erf);
-        let plan = plan_of(&erf, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let plan = plan_of(&erf, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         assert_eq!(plan.groups.len(), 1);
         assert_eq!(plan.groups[0].members.len(), 4);
         assert_eq!(plan.unstored.iter().copied().collect::<Vec<_>>(), [4, 5, 6]);
@@ -4849,11 +5081,12 @@ mod tests {
                 grouping: false,
                 ..Rules::ALL
             },
+            Target::Sm86,
         )
         .expect("a plan");
         assert!(ungrouped.groups.is_empty() && ungrouped.unstored.is_empty());
         assert!(place(&ungrouped, 5).is_ok());
-        let grouped = plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let grouped = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         assert!(grouped.input_at <= ungrouped.input_at);
     }
 
@@ -4892,7 +5125,7 @@ mod tests {
                 (GraphOp::Sigmoid, vec![5]),
             ],
         );
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         let [group] = plan.groups.as_slice() else {
             panic!("{} groups", plan.groups.len());
         };
@@ -4956,7 +5189,7 @@ mod tests {
             )
         };
         let program = padded(false, [3, 3], &[1, 16, 12, 14]);
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         assert_eq!(
             plan.pads.iter().collect::<Vec<_>>(),
             [(&1, &[1, 2, 3, 4])],
@@ -4983,13 +5216,14 @@ mod tests {
                 folding: false,
                 ..Rules::ALL
             },
+            Target::Sm86,
         )
         .expect("a plan");
         assert!(unfolded.pads.is_empty());
         assert_eq!(unfolded.fused.steps.len(), 3);
         // the Pads that stay
         let pads_of = |program: &GraphProgram| {
-            plan_of(program, &[], Vec::new(), Rules::ALL)
+            plan_of(program, &[], Vec::new(), Rules::ALL, Target::Sm86)
                 .expect("a plan")
                 .pads
                 .len()
@@ -5348,9 +5582,24 @@ mod tests {
             symbol_bounds: BTreeMap::new(),
             work_per_request: 0,
         };
-        assert!(plan_of(&program(vec![1, 2]), &[], Vec::new(), Rules::ALL).is_ok());
+        assert!(
+            plan_of(
+                &program(vec![1, 2]),
+                &[],
+                Vec::new(),
+                Rules::ALL,
+                Target::Sm86
+            )
+            .is_ok()
+        );
         assert!(matches!(
-            plan_of(&program(vec![2, 1]), &[], Vec::new(), Rules::ALL),
+            plan_of(
+                &program(vec![2, 1]),
+                &[],
+                Vec::new(),
+                Rules::ALL,
+                Target::Sm86
+            ),
             Err(NvidiaGraphError::Unsupported(
                 "a port that does not start at a multiple of its element width"
             ))
@@ -5407,7 +5656,14 @@ mod tests {
         };
         let fold = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
         assert_eq!(fold.ports.len(), 1);
-        let plan = plan_of(&fold.program, &fold.ports, Vec::new(), Rules::ALL).expect("a plan");
+        let plan = plan_of(
+            &fold.program,
+            &fold.ports,
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+        )
+        .expect("a plan");
         let [byte] = &plan.bytes[..] else {
             panic!("one port of bytes");
         };
@@ -5464,7 +5720,13 @@ mod tests {
             match fold {
                 Err(GraphRefusal::PortDtype { port: 0 }) => true,
                 Ok(fold) => matches!(
-                    plan_of(&fold.program, &fold.ports, Vec::new(), Rules::ALL),
+                    plan_of(
+                        &fold.program,
+                        &fold.ports,
+                        Vec::new(),
+                        Rules::ALL,
+                        Target::Sm86
+                    ),
                     Err(NvidiaGraphError::Unsupported(
                         "an output port that is a port of bytes' table"
                     ))
@@ -5475,7 +5737,8 @@ mod tests {
         );
         // the same program with no port of bytes plans no part for them: the seat ends where the bytes began
         let folded = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
-        let plain = plan_of(&folded.program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        let plain =
+            plan_of(&folded.program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
         assert!(plain.bytes.is_empty());
         assert_eq!(plain.seat_bytes, byte.staged_at);
     }
@@ -5521,7 +5784,9 @@ mod tests {
                 symbol_bounds: BTreeMap::new(),
                 work_per_request: 0,
             });
-            let plan = Arc::new(plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan"));
+            let plan = Arc::new(
+                plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan"),
+            );
             let mut claim = NvidiaGraphClaim {
                 load: 0,
                 slot: 0,
@@ -5694,6 +5959,7 @@ mod tests {
                 &[],
                 weight_offsets(&head, &manifest).expect("offsets"),
                 Rules::ALL,
+                Target::Sm86,
             )
             .expect("a plan"),
         );

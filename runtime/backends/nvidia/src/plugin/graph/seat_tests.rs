@@ -88,7 +88,16 @@ fn load_file_planned(
         .expect("a ledger")
         .span_length() as usize;
     let offsets = weight_offsets(&head, &manifest).expect("offsets");
-    let plan = Arc::new(plan_of(&program, &fold.ports, offsets.clone(), rules).expect("a plan"));
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &fold.ports,
+            offsets.clone(),
+            rules,
+            card_target(card).expect("a known card"),
+        )
+        .expect("a plan"),
+    );
     let card = Arc::clone(card);
     assert_eq!(
         artifact.weights().len(),
@@ -778,6 +787,177 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
     }
 }
 
+/// A graph of the voice, its bindings and the seats it is run on.
+type VoiceGraph = (&'static str, &'static [(&'static str, u64)], usize);
+
+/// **The Supertonic voice's graphs on several seats answer each request's bytes alone**, the vector estimator at one and two rows a request
+/// (its pointwise Convs of 2,048 channels run split on a target whose table splits them, `kernels::pointwise_split`), the text encoder at
+/// 128 ids and the vocoder at the first latent bucket: requests of pseudo-random inputs in one call over four seats (two for the estimator
+/// of two rows), in two orders, answer every output byte as each does alone. On a target whose table splits, the estimator's load runs split launches.
+///
+/// **Mutation.** Choose the parts by the seats, let a seat's parts share another seat's region, or combine the parts in another order on
+/// one road: the requests differ from alone. (The parts chosen by the images of a launch are
+/// [`a_row_of_the_estimators_two_row_request_answers_its_one_row_request`]'s.)
+#[test]
+#[ignore = "opens the card"]
+fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
+    let text: &[(&str, u64)] = &[("batch_size", 1), ("text_length", 128)];
+    // `(graph, bindings, seats)`: the estimator of two rows a request takes two seats, inside the admission's work a call
+    let graphs: [VoiceGraph; 4] = [
+        ("onnx/tts-supertonic-3/text_encoder.onnx", text, 4),
+        (
+            "onnx/tts-supertonic-3/vector_estimator.onnx",
+            &[
+                ("batch_size", 1),
+                ("text_length", 128),
+                ("latent_length", 96),
+            ],
+            4,
+        ),
+        (
+            "onnx/tts-supertonic-3/vector_estimator.onnx",
+            &[
+                ("batch_size", 2),
+                ("text_length", 128),
+                ("latent_length", 96),
+            ],
+            2,
+        ),
+        (
+            "onnx/tts-supertonic-3/vocoder.onnx",
+            &[("batch_size", 1), ("latent_length", 96)],
+            4,
+        ),
+    ];
+    let card = open_card();
+    let target = card_target(&card).expect("a known card");
+    let mut rng = Rng(0x5eed_5917_c0de_0004);
+    for (path, bindings, seats) in graphs {
+        let Ok(file) = std::fs::read(tenta_test_models::path(path)) else {
+            skipped!("a graph of the voice is not under the test models");
+            continue;
+        };
+        let model = load_file(&card, &file, bindings, seats);
+        let inputs: Vec<Vec<Vec<u8>>> = (0..seats).map(|_| model.port_frames(&mut rng)).collect();
+        let mut alone_claim = model.claim(1, false, false);
+        let alone: Vec<Vec<Vec<u8>>> = (0..seats)
+            .map(|k| model.call_ports(&mut alone_claim, &inputs, &[k]).remove(0))
+            .collect();
+        let splits = alone_claim
+            .run
+            .as_ref()
+            .and_then(|run| run.prepared.as_ref())
+            .expect("prepared")
+            .launches
+            .iter()
+            .filter(|launch| matches!(launch.kernel, Which::ConvPointwiseSplit(..)))
+            .count();
+        if path.ends_with("vector_estimator.onnx")
+            && !kernels::pointwise_split_tiles(target).is_empty()
+        {
+            assert!(
+                splits > 0,
+                "{path} {bindings:?}: the estimator's long sums run split"
+            );
+        }
+        let forward: Vec<usize> = (0..seats).collect();
+        let shuffled: Vec<usize> = forward.iter().rev().copied().collect();
+        for order in [forward, shuffled] {
+            let mut claim = model.claim(seats, false, false);
+            let answers = model.call_ports(&mut claim, &inputs, &order);
+            for (position, request) in order.iter().enumerate() {
+                assert!(
+                    alone[*request] == answers[position],
+                    "{path} {bindings:?}: request {request} at seat {position} of {order:?} differs from alone"
+                );
+            }
+        }
+        assert!(
+            alone[0] != alone[1],
+            "{path}: different requests answer different bytes"
+        );
+        eprintln!("{path} {bindings:?}: {splits} split launches, {seats} seats equal alone");
+    }
+}
+
+/// **A row of the vector estimator's two-row request answers its own one-row request's bytes**: the host serves a voice's rows as one
+/// request of `batch_size` rows (`supertonic_road`, "a row of a batch is its own request's call"), so a split's parts must be a function of
+/// one image, not of the images of a launch. A two-row request of pseudo-random inputs is cut by its first axis into its two rows, each
+/// called alone on the one-row load; each answers its half of the two-row output, byte for byte. The two-row load runs split launches on a
+/// target whose table splits.
+///
+/// **Mutation.** Choose the parts by the pixels of every image of the launch (`total / filters`): the one-row load splits where the two-row
+/// load does not, and a row differs.
+#[test]
+#[ignore = "opens the card"]
+fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
+    let path = "onnx/tts-supertonic-3/vector_estimator.onnx";
+    let Ok(file) = std::fs::read(tenta_test_models::path(path)) else {
+        skipped!("the voice's estimator is not under the test models");
+        return;
+    };
+    let card = open_card();
+    let target = card_target(&card).expect("a known card");
+    let load = |rows: u64| {
+        load_file(
+            &card,
+            &file,
+            &[
+                ("batch_size", rows),
+                ("text_length", 128),
+                ("latent_length", 96),
+            ],
+            1,
+        )
+    };
+    let (one, two) = (load(1), load(2));
+    let mut rng = Rng(0x5eed_5917_c0de_0005);
+    let pair = two.port_frames(&mut rng);
+    for port in 0..two.program.input_count {
+        assert_eq!(
+            two.input_tensor(port).0.shape[0],
+            2,
+            "input {port} leads with the rows"
+        );
+    }
+    let mut claim = two.claim(1, false, false);
+    let together = two
+        .call_ports(&mut claim, std::slice::from_ref(&pair), &[0])
+        .remove(0);
+    let splits = claim
+        .run
+        .as_ref()
+        .and_then(|run| run.prepared.as_ref())
+        .expect("prepared")
+        .launches
+        .iter()
+        .filter(|launch| matches!(launch.kernel, Which::ConvPointwiseSplit(..)))
+        .count();
+    if !kernels::pointwise_split_tiles(target).is_empty() {
+        assert!(splits > 0, "the two-row estimator runs split launches");
+    }
+    let mut alone_claim = one.claim(1, false, false);
+    for row in 0..2 {
+        let half: Vec<Vec<u8>> = pair
+            .iter()
+            .map(|frame| frame[row * frame.len() / 2..(row + 1) * frame.len() / 2].to_vec())
+            .collect();
+        let alone = one.call_ports(&mut alone_claim, &[half], &[0]).remove(0);
+        for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
+            assert_eq!(
+                whole.len(),
+                own.len() * 2,
+                "output {port} leads with the rows"
+            );
+            assert!(
+                whole[row * own.len()..(row + 1) * own.len()] == own[..],
+                "row {row} of output {port} differs from its one-row request"
+            );
+        }
+    }
+    eprintln!("{path}: {splits} split launches, both rows equal their one-row requests");
+}
+
 /// A graph of seven Pads, each before a Conv of another kernel, loaded under `rules`: a `[1, 32, 46, 46]` and a `[1, 8, 46, 46]` input, each
 /// Pad one row above, two columns left, three rows below and four columns right by `+0.0`, then the dense kernel (eight channels, 3x3), the
 /// tiled 3x3 at stride one, the depthwise 3x3, the general kernel (5x5), the direct 3x3 (stride three), the tiled 3x3 at stride two (two
@@ -865,7 +1045,16 @@ fn padded_convs(card: &Arc<Card>, rules: Rules) -> Loaded {
         span.extend(values.iter().flat_map(|value| value.to_le_bytes()));
         span.resize(span.len().next_multiple_of(64), 0);
     }
-    let plan = Arc::new(plan_of(&program, &[], offsets, rules).expect("a plan"));
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &[],
+            offsets,
+            rules,
+            card_target(card).expect("a known card"),
+        )
+        .expect("a plan"),
+    );
     let weights = card.alloc(span.len()).expect("weights");
     weights.write(&span).expect("written");
     Loaded {
@@ -1262,7 +1451,16 @@ fn a_linear_resize_runs_through_the_executor_and_answers_the_definition() {
         symbol_bounds: BTreeMap::new(),
         work_per_request: 0,
     };
-    let plan = Arc::new(plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan"));
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            card_target(&card).expect("a known card"),
+        )
+        .expect("a plan"),
+    );
     let model = Loaded {
         card: Arc::clone(&card),
         program: Arc::new(program),
@@ -1426,7 +1624,16 @@ fn a_batch_normalization_runs_as_a_chain_and_answers_the_oracle() {
         symbol_bounds: BTreeMap::new(),
         work_per_request: 0,
     };
-    let plan = Arc::new(plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan"));
+    let plan = Arc::new(
+        plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            card_target(&card).expect("a known card"),
+        )
+        .expect("a plan"),
+    );
     let model = Loaded {
         card: Arc::clone(&card),
         program: Arc::new(program),

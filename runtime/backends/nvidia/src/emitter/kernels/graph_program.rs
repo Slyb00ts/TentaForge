@@ -7,7 +7,9 @@
 // =============================================================================
 
 //! **Bit for bit with the CPU backend's `graph_kernels`**, the oracle of the other backends (the AMD graph programs
-//! are held to the same). Every kernel gives one thread one output element.
+//! are held to the same), but for a pointwise Conv whose sum the target's table splits into parts
+//! ([`pointwise_split`]): its parts change the order of the sum, within the Conv's `dot-bound` class. Every kernel gives
+//! one thread one output element.
 //!
 //! - **Conv** accumulates `acc = f32(acc + f32(x · w))` from `+0.0`, over the channels of the output's group, the
 //!   kernel rows, the kernel columns (that order), then `acc + bias`; a padding position is the product `+0.0 · w`
@@ -23,7 +25,9 @@
 //!   host-built index tables (an index already multiplied by its input stride); Resize, Transpose, Reshape and
 //!   Identity are tables, Add reads two gathers.
 //!
-//! Every extent, offset and element count is below 2³⁰ ([`ELEMENT_LIMIT`]), so the 32-bit index arithmetic cannot wrap.
+//! Every extent, offset and element count is below 2³⁰ ([`ELEMENT_LIMIT`]), so the 32-bit index arithmetic cannot wrap;
+//! a split's parts are `parts` copies of the output, so its launch keeps `parts * total` below 2³² (the plugin refuses
+//! one past it).
 
 use super::graph_conv_mma::{ConvTail, TailInput};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -1405,6 +1409,7 @@ pub fn conv_pointwise_f32(target: Target, tail: Option<&ConvTail>) -> Result<Ptx
         false,
         false,
         (16, 16),
+        false,
         tail,
     )
 }
@@ -1438,8 +1443,259 @@ pub fn conv_pointwise_narrow_f32(
         false,
         false,
         (16, 16),
+        false,
         tail,
     )
+}
+
+/// **A tile of the pointwise Conv's split sum** ([`conv_pointwise_split_f32`]): the block of one of the three pointwise kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PointwiseTile {
+    /// [`conv_pointwise_f32`]'s block: 64 filters by 32 pixels.
+    Wide,
+    /// [`conv_pointwise_half_f32`]'s block, the target's row of [`pointwise_small_shape`].
+    Half,
+    /// [`conv_pointwise_narrow_f32`]'s block: 64 filters by 16 pixels.
+    Narrow,
+}
+
+impl PointwiseTile {
+    /// Every tile, in a fixed order.
+    pub const ALL: [Self; 3] = [Self::Wide, Self::Half, Self::Narrow];
+
+    /// `(pixels a thread, (groups of four filters, groups of pixels), threads a block)` on `target`.
+    #[must_use]
+    pub const fn shape(self, target: Target) -> (u32, (u32, u32), u32) {
+        match self {
+            Self::Wide => (2, (16, 16), 256),
+            Self::Narrow => (1, (16, 16), 256),
+            Self::Half => {
+                let (groups, pairs) = pointwise_small_shape(target).0;
+                (2, (groups, pairs), groups * pairs)
+            }
+        }
+    }
+
+    /// The threads one part of a launch of this tile needs for a Conv with `total` outputs and `filters` output channels (a block a tile).
+    #[must_use]
+    pub fn threads(self, target: Target, total: u64, filters: u64) -> u64 {
+        match self {
+            Self::Wide => pointwise_threads(total, filters),
+            Self::Narrow => pointwise_narrow_threads(total, filters),
+            Self::Half => pointwise_half_threads(target, total, filters),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Wide => "wide",
+            Self::Half => "half",
+            Self::Narrow => "narrow",
+        }
+    }
+}
+
+/// The channels a part of a split sum of `channels` over `parts` parts takes: an equal share rounded up to whole chunks of the kernel's staging
+/// (16), so every part but the last sums whole chunks; the last takes what is left, and a share past the sum leaves later parts empty (an
+/// empty part writes `+0.0`).
+#[must_use]
+pub fn pointwise_split_span(channels: u64, parts: u64) -> u64 {
+    channels
+        .div_ceil(parts.max(1))
+        .div_ceil(u64::from(POINTWISE_CHUNK))
+        * u64::from(POINTWISE_CHUNK)
+}
+
+/// Builds `graph_conv_pointwise_split_{wide,half,narrow}_f32`: one part of a **split sum** of the pointwise Conv. The pointers `x w out` (no bias)
+/// and [`CONV_WORDS`], then `kspan`. The grid is `parts` times the tile's ([`PointwiseTile::threads`]); block `b` is tile `b % tiles` of part
+/// `p = b / tiles`, which sums channels `[p kspan, min((p + 1) kspan, channels))` in order, each `acc + f32(x * w)` from `+0.0` as the unsplit
+/// kernels do, and stores the sum at `out[p total + element]`. [`conv_split_combine_f32`] adds the parts. The parts' count is a function of the
+/// shape of one image only, so an output's bits do not depend on the images of the launch or on the seats. The part's index `p total + element`
+/// is 32-bit: a launch keeps `parts * total` below 2³².
+///
+/// # Errors
+/// Only a builder error.
+pub fn conv_pointwise_split_f32(
+    target: Target,
+    tile: PointwiseTile,
+) -> Result<PtxKernel, EmitError> {
+    let (per_thread_pixels, shape, _) = tile.shape(target);
+    conv_pointwise_shaped(
+        target,
+        &format!("graph_conv_pointwise_split_{}_f32", tile.label()),
+        per_thread_pixels,
+        false,
+        false,
+        shape,
+        true,
+        None,
+    )
+}
+
+/// The shortest sum the 3090's rows split ([`pointwise_split`]).
+const AMPERE_SPLIT_MIN_CHANNELS: u64 = 512;
+/// The most [`PointwiseTile::Half`] tiles one image may have for the 3090's rows to split it: past it the unsplit grid fills the card.
+const AMPERE_SPLIT_MAX_TILES: u64 = 96;
+/// The half tiles a split launch of one image aims at on the 3090's rows: parts are `this / tiles`, so a split's partial sums of one image are
+/// at most `this` half tiles (32 filters by 16 pixels) of the output.
+const AMPERE_SPLIT_TILES: u64 = 288;
+/// The fewest channels a part of the 3090's rows sums.
+const AMPERE_SPLIT_MIN_SPAN: u64 = 128;
+/// The most parts of the 3090's rows.
+const AMPERE_SPLIT_MAX_PARTS: u64 = 8;
+/// The fewest filters the 3090's rows split with the wide tile; fewer take the half tile.
+const AMPERE_SPLIT_WIDE_MIN_FILTERS: u64 = 512;
+
+/// **The split of a pointwise Conv's sum on `target`**: `Some((tile, parts))` where a Conv of `channels` input channels to `filters` filters
+/// over `pixels` positions **of one image** runs [`conv_pointwise_split_f32`] over `parts` parts and [`conv_split_combine_f32`], `None` where it
+/// runs one of the unsplit kernels. A constant table of the target and the shape of one image: never of the images of the launch, the seats or
+/// the card's multiprocessors, so an output's bits are one function of its own row on every card of an architecture (the parts change the
+/// order of the sum, a split is not the unsplit kernels' bits; `tests/graph_conv_split.rs` holds every row to the definition, alone and among
+/// other images).
+///
+/// | target | rows |
+/// | --- | --- |
+/// | `Sm86` | a sum of at least 512 channels whose one image is at most 96 half tiles: parts `min(288 / tiles, channels / 128, 8)`, from 2; the wide tile from 512 filters, else the half tile. Measured on a 3090 (`--example pointwise_rows -- split`, 2026-12-01): Supertonic-3's 2048 to 512 at 96 positions two images a launch 97.6 to 63.9 us (wide, 3 parts, the combine included), 1024 to 256 at 90 45.3 to 14.8 us (half, 6), 512 to 144 at 96 24.3 to 11.2 us (half, 4); no vision graph's Conv splits (their gains at one image turn to losses at four). |
+/// | `Sm89` | none until a 4090 measures its rows (a split changes the bits of a Conv) |
+/// | `Sm121a` | none yet: the GB10's session times its rows |
+#[must_use]
+pub fn pointwise_split(
+    target: Target,
+    channels: u64,
+    filters: u64,
+    pixels: u64,
+) -> Option<(PointwiseTile, u64)> {
+    match target {
+        Target::Sm86 => {
+            let tiles = pixels.div_ceil(16) * filters.div_ceil(32);
+            if channels < AMPERE_SPLIT_MIN_CHANNELS || tiles == 0 || tiles > AMPERE_SPLIT_MAX_TILES
+            {
+                return None;
+            }
+            let parts = (AMPERE_SPLIT_TILES / tiles)
+                .min(channels / AMPERE_SPLIT_MIN_SPAN)
+                .min(AMPERE_SPLIT_MAX_PARTS);
+            let tile = if filters >= AMPERE_SPLIT_WIDE_MIN_FILTERS {
+                PointwiseTile::Wide
+            } else {
+                PointwiseTile::Half
+            };
+            (parts >= 2).then_some((tile, parts))
+        }
+        Target::Sm89 | Target::Sm121a => None,
+    }
+}
+
+/// The tiles [`pointwise_split`] names on `target`: the split kernels a load of that target builds.
+#[must_use]
+pub const fn pointwise_split_tiles(target: Target) -> &'static [PointwiseTile] {
+    match target {
+        Target::Sm86 => &[PointwiseTile::Wide, PointwiseTile::Half],
+        Target::Sm89 | Target::Sm121a => &[],
+    }
+}
+
+/// **The most elements a split's parts hold for one image** of a pointwise Conv whose sum is `channels` long, of `filters` filters, at most
+/// `pixels` positions an image: the bound of `parts * filters * pixels` over every image size up to `pixels` that [`pointwise_split`] splits
+/// (zero where none does), so a load sizes the parts' region once, before any binding.
+#[must_use]
+pub fn pointwise_split_elements(target: Target, channels: u64, filters: u64, pixels: u64) -> u64 {
+    let tile = 16 * 32;
+    match target {
+        Target::Sm86 if channels >= AMPERE_SPLIT_MIN_CHANNELS => {
+            // parts times tiles is at most the aim, and a tile holds at most 512 elements; the parts never pass the cap
+            (AMPERE_SPLIT_TILES * tile).min(
+                AMPERE_SPLIT_MAX_PARTS
+                    .saturating_mul(filters)
+                    .saturating_mul(pixels),
+            )
+        }
+        _ => 0,
+    }
+}
+
+/// The words of [`conv_split_combine_f32`] after [`CONV_WORDS`].
+pub const SPLIT_COMBINE_WORDS: [&str; 1] = ["parts"];
+
+/// Builds `graph_conv_split_combine_f32`: the sum of a split pointwise Conv's parts. The pointers `part bias out` (`part` the
+/// [`conv_pointwise_split_f32`] launch's output, `parts` copies of the output), then a tail's own inputs `tin{k}`, then [`CONV_WORDS`] and
+/// `parts`. A thread an output: `part[0] + part[1] + ... + part[parts - 1]`, each add rounded, the parts in ascending order, then the bias
+/// (where `has_bias`), then the `tail` chain (see [`ConvTail`]), and the store. Launch `total` threads in blocks of [`GRAPH_KERNEL_BLOCK`], with
+/// `parts * total` below 2³² (a part's index is 32-bit).
+///
+/// # Errors
+/// Only a builder error.
+pub fn conv_split_combine_f32(
+    target: Target,
+    tail: Option<&ConvTail>,
+) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(
+        target,
+        tail.map_or("graph_conv_split_combine_f32", |tail| tail.name.as_str()),
+    )?;
+    k.exact_block([GRAPH_KERNEL_BLOCK, 1, 1])?;
+    for pointer in ["part", "bias", "out"] {
+        k.param(pointer, ArgKind::Ptr)?;
+    }
+    for (which, class) in tail.iter().flat_map(|tail| tail.inputs.iter().enumerate()) {
+        if *class != TailInput::Conv {
+            k.param(&format!("tin{which}"), ArgKind::Ptr)?;
+        }
+    }
+    for word in CONV_WORDS.iter().chain(&SPLIT_COMBINE_WORDS) {
+        k.param(word, ArgKind::U32)?;
+    }
+    let (part, bias, out) = (k.ld_param("part")?, k.ld_param("bias")?, k.ld_param("out")?);
+    let (filters, out_h, out_w, has_bias, total, parts) = (
+        k.ld_param("filters")?,
+        k.ld_param("out_h")?,
+        k.ld_param("out_w")?,
+        k.ld_param("has_bias")?,
+        k.ld_param("total")?,
+        k.ld_param("parts")?,
+    );
+    let idx = thread_index(&mut k, total);
+    // the output's filter: the element is (image, filter, pixel)
+    let (plane, m) = (r32(&mut k), r32(&mut k));
+    k.line(format!("mul.lo.u32 {plane}, {out_h}, {out_w};"));
+    k.line(format!("div.u32 {m}, {idx}, {plane};"));
+    k.line(format!("rem.u32 {m}, {m}, {filters};"));
+    let (acc, value, p, at, done) = (
+        f32r(&mut k),
+        f32r(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        pred(&mut k),
+    );
+    let first = element_address(&mut k, part, idx);
+    k.line(format!("ld.global.f32 {acc}, [{first}];"));
+    k.line(format!("mov.u32 {p}, 1;"));
+    k.line(format!("mov.u32 {at}, {idx};"));
+    k.label("LPART")?;
+    k.line(format!("setp.ge.u32 {done}, {p}, {parts};"));
+    k.line(format!("@{done} bra LPARTEND;"));
+    k.line(format!("add.u32 {at}, {at}, {total};"));
+    let next = element_address(&mut k, part, at);
+    k.line(format!("ld.global.f32 {value}, [{next}];"));
+    k.line(format!("add.rn.f32 {acc}, {acc}, {value};"));
+    k.line(format!("add.u32 {p}, {p}, 1;"));
+    k.line("bra LPART;");
+    k.label("LPARTEND")?;
+    let (no_bias, b) = (pred(&mut k), f32r(&mut k));
+    k.line(format!("setp.eq.u32 {no_bias}, {has_bias}, 0;"));
+    k.line(format!("@{no_bias} bra STORE;"));
+    let bp = element_address(&mut k, bias, m);
+    k.line(format!("ld.global.f32 {b}, [{bp}];"));
+    k.line(format!("add.rn.f32 {acc}, {acc}, {b};"));
+    k.label("STORE")?;
+    let result = match tail {
+        Some(tail) => emit_thread_tail(&mut k, tail, acc, idx, m)?,
+        None => acc,
+    };
+    let op = element_address(&mut k, out, idx);
+    k.line(format!("st.global.f32 [{op}], {result};"));
+    k.line("ret;");
+    k.finish()
 }
 
 /// The shape `(groups of four filters, groups of two pixels)` of [`matmul_tiled_f32`]'s block: 8 x 8 is 64 threads over 32 rows by 16 columns.
@@ -1517,6 +1773,7 @@ pub fn conv_pointwise_half_f32(
         false,
         false,
         pointwise_small_shape(target).0,
+        false,
         tail,
     )
 }
@@ -1535,6 +1792,7 @@ pub fn matmul_tiled_f32(target: Target) -> Result<PtxKernel, EmitError> {
         false,
         true,
         MATMUL_TILED_SHAPE,
+        false,
         None,
     )
 }
@@ -1553,10 +1811,19 @@ pub fn matmul_tiled_blocks(m: u64, n: u64, batches: u64) -> u64 {
 /// # Errors
 /// Only a builder error.
 pub fn conv_row_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    conv_pointwise_shaped(target, "graph_conv_row_f32", 2, true, false, (16, 16), None)
+    conv_pointwise_shaped(
+        target,
+        "graph_conv_row_f32",
+        2,
+        true,
+        false,
+        (16, 16),
+        false,
+        None,
+    )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn conv_pointwise_shaped(
     target: Target,
     name: &str,
@@ -1564,6 +1831,7 @@ fn conv_pointwise_shaped(
     rowconv: bool,
     matmul: bool,
     (groups, pairs): (u32, u32),
+    split: bool,
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
     let tp = per_thread_pixels;
@@ -1581,7 +1849,7 @@ fn conv_pointwise_shaped(
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([threads, 1, 1])?;
     // a matmul takes the arguments of `graph_matmul_f32` (the left operand is the weight tile, the right one the input tile, no bias)
-    let pointers: &[&str] = if matmul {
+    let pointers: &[&str] = if matmul || split {
         &["x", "w", "out"]
     } else {
         &["x", "w", "bias", "out"]
@@ -1603,6 +1871,14 @@ fn conv_pointwise_shaped(
     for word in words {
         k.param(word, ArgKind::U32)?;
     }
+    // a split's channels a part: a multiple of the chunk, so every part but the last sums whole chunks
+    if split {
+        k.param("kspan", ArgKind::U32)?;
+    }
+    assert!(
+        !split || (!matmul && !rowconv && tail.is_none()),
+        "a split is a pointwise Conv's, with no tail"
+    );
     assert!(
         groups.is_power_of_two()
             && block_pixels.is_power_of_two()
@@ -1617,7 +1893,11 @@ fn conv_pointwise_shaped(
     let b_stride = u32::try_from(block_pixels).unwrap_or(32);
     k.shared(b_base + POINTWISE_CHUNK * b_stride * 4, 0);
     let (x, w, out) = (k.ld_param("x")?, k.ld_param("w")?, k.ld_param("out")?);
-    let bias = if matmul { out } else { k.ld_param("bias")? };
+    let bias = if matmul || split {
+        out
+    } else {
+        k.ld_param("bias")?
+    };
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     // the sizes: a Conv's, or a matmul's read as a Conv of `k` channels, `m` filters and a one-row input of `n` pixels (and zero stand-ins for the rest)
@@ -1714,6 +1994,24 @@ fn conv_pointwise_shaped(
         k.line(format!("add.u32 {nbx}, {npix}, {};", block_pixels - 1));
         k.line(format!("div.u32 {nbx}, {nbx}, {block_pixels};"));
     }
+    // a split's block is a tile of one part: the part is the block's index over the tiles, its channels `[part kspan, part kspan + kspan)`
+    // cut at the sum's end, and its sums are written to the part's own copy of the output
+    let (kbeg, kend, part_at) = if split {
+        let (tiles, nby, part, kspan) = (r(&mut k), r(&mut k), r(&mut k), k.ld_param("kspan")?);
+        let (kbeg, kend, part_at) = (r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("add.u32 {nby}, {filters}, {};", block_filters - 1));
+        k.line(format!("div.u32 {nby}, {nby}, {block_filters};"));
+        k.line(format!("mul.lo.u32 {tiles}, {nbx}, {nby};"));
+        k.line(format!("div.u32 {part}, {blk}, {tiles};"));
+        k.line(format!("rem.u32 {blk}, {blk}, {tiles};"));
+        k.line(format!("mul.lo.u32 {kbeg}, {part}, {kspan};"));
+        k.line(format!("add.u32 {kend}, {kbeg}, {kspan};"));
+        k.line(format!("min.u32 {kend}, {kend}, {ktot};"));
+        k.line(format!("mul.lo.u32 {part_at}, {part}, {total};"));
+        (Some(kbeg), kend, Some(part_at))
+    } else {
+        (None, ktot, None)
+    };
     k.line(format!("div.u32 {by}, {blk}, {nbx};"));
     k.line(format!("rem.u32 {bx}, {blk}, {nbx};"));
     k.line(format!("mul.lo.u32 {bm0}, {by}, {block_filters};"));
@@ -1805,7 +2103,10 @@ fn conv_pointwise_shaped(
     let av: Vec<Reg> = (0..4).map(|_| f32r(&mut k)).collect();
     let bv: Vec<Reg> = (0..tp).map(|_| f32r(&mut k)).collect();
     k.line(format!("mul.wide.u32 {plane_bytes}, {plane}, 4;"));
-    k.line(format!("mov.u32 {k0}, 0;"));
+    match kbeg {
+        Some(kbeg) => k.line(format!("mov.u32 {k0}, {kbeg};")),
+        None => k.line(format!("mov.u32 {k0}, 0;")),
+    };
     // the next chunk's values are loaded into registers while this chunk computes (the loads of a chunk past the channels are all predicated off)
     let (tap_c, tap_x) = (r(&mut k), r(&mut k));
     let pre_a: Vec<Reg> = (0..a_loads).map(|_| f32r(&mut k)).collect();
@@ -1813,7 +2114,7 @@ fn conv_pointwise_shaped(
     let emit_loads = |k: &mut KernelBuilder, base: Reg| {
         for q in 0..a_loads as usize {
             k.line(format!("add.u32 {kg}, {kc}, {base};"));
-            k.line(format!("setp.lt.u32 {ok_load}, {kg}, {ktot};"));
+            k.line(format!("setp.lt.u32 {ok_load}, {kg}, {kend};"));
             k.line(format!("and.pred {ok_load}, {ok_load}, {};", a_ok[q]));
             k.line(format!("mov.f32 {}, 0f00000000;", pre_a[q]));
             k.line(format!("mad.wide.u32 {tmp64}, {base}, 4, {};", a_global[q]));
@@ -1822,7 +2123,7 @@ fn conv_pointwise_shaped(
         for q in 0..b_loads {
             k.line(format!("add.u32 {kg}, {bki}, {};", b_rows * q));
             k.line(format!("add.u32 {kg}, {kg}, {base};"));
-            k.line(format!("setp.lt.u32 {ok_load}, {kg}, {ktot};"));
+            k.line(format!("setp.lt.u32 {ok_load}, {kg}, {kend};"));
             k.line(format!("and.pred {ok_load}, {ok_load}, {b_ok};"));
             k.line(format!("mov.f32 {}, 0f00000000;", pre_b[q as usize]));
             if rowconv {
@@ -1845,7 +2146,7 @@ fn conv_pointwise_shaped(
     };
     emit_loads(&mut k, k0);
     k.label("LCHUNK")?;
-    k.line(format!("setp.ge.u32 {past}, {k0}, {ktot};"));
+    k.line(format!("setp.ge.u32 {past}, {k0}, {kend};"));
     k.line(format!("@{past} bra LEPI;"));
     // stage the weights and the input
     for q in 0..a_loads as usize {
@@ -1858,7 +2159,7 @@ fn conv_pointwise_shaped(
     k.line(format!("add.u32 {knext}, {k0}, {POINTWISE_CHUNK};"));
     emit_loads(&mut k, knext);
     // the channels of this chunk, in order
-    k.line(format!("sub.u32 {kmax}, {ktot}, {k0};"));
+    k.line(format!("sub.u32 {kmax}, {kend}, {k0};"));
     k.line(format!("min.u32 {kmax}, {kmax}, {POINTWISE_CHUNK};"));
     k.line(format!("mov.u32 {kk}, 0;"));
     k.line(format!("mov.u64 {ra}, {read_a};"));
@@ -1961,7 +2262,7 @@ fn conv_pointwise_shaped(
         k.line(format!("add.u32 {m}, {m}, {bm0};"));
         k.line(format!("add.u32 {m}, {m}, {i};"));
         k.line(format!("setp.lt.u32 {valid_m}, {m}, {filters};"));
-        if !matmul {
+        if !matmul && !split {
             k.line(format!("mad.wide.u32 {bp}, {m}, 4, {bias};"));
             k.line(format!("mov.f32 {bsum}, 0f00000000;"));
             k.line(format!("@{valid_m} ld.global.f32 {bsum}, [{bp}];"));
@@ -1969,7 +2270,7 @@ fn conv_pointwise_shaped(
         for j in 0..tp {
             let a = &acc[(i * tp + j) as usize];
             let skip = format!("NB{i}{j}");
-            if !matmul {
+            if !matmul && !split {
                 k.line(format!("@{no_bias} bra {skip};"));
                 k.line(format!("add.rn.f32 {a}, {a}, {bsum};"));
                 k.label(&skip)?;
@@ -1988,6 +2289,9 @@ fn conv_pointwise_shaped(
             }
             k.line(format!("mad.lo.u32 {oi}, {n2}, {filters}, {m};"));
             k.line(format!("mad.lo.u32 {oi}, {oi}, {plane}, {pix2};"));
+            if let Some(part_at) = part_at {
+                k.line(format!("add.u32 {oi}, {oi}, {part_at};"));
+            }
             k.line(format!("mad.wide.u32 {op}, {oi}, 4, {out};"));
             if let Some(tail) = tail {
                 // a sum past the last filter or pixel has no element: its tail loads nothing and stores nothing
@@ -6202,6 +6506,68 @@ pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The split rows of the pointwise Conv are a table of the target and one image's shape**: on the 3090's rows Supertonic-3's
+    /// 2048 to 512 at 96 positions splits wide in 3 parts, its 1024 to 256 at 90 half in 6 and its 512 to 144 at 96 half in 4; a short sum
+    /// or an image of many tiles does not split; the 4090 and the GB10 have no row yet. Every row names a tile the target builds, its parts leave no part
+    /// past the sum but the last, and its parts' elements of one image stay inside [`pointwise_split_elements`] at every image size up to
+    /// the largest.
+    ///
+    /// **Mutation.** Change a row's tile or parts, let the bound fall under a row's parts, or name a tile the target does not build: an
+    /// assertion fails.
+    #[test]
+    fn the_pointwise_split_is_a_table_of_the_target_and_one_image() {
+        assert_eq!(
+            pointwise_split(Target::Sm86, 2048, 512, 96),
+            Some((PointwiseTile::Wide, 3))
+        );
+        assert_eq!(
+            pointwise_split(Target::Sm86, 1024, 256, 90),
+            Some((PointwiseTile::Half, 6))
+        );
+        assert_eq!(
+            pointwise_split(Target::Sm86, 512, 144, 96),
+            Some((PointwiseTile::Half, 4))
+        );
+        assert_eq!(pointwise_split(Target::Sm89, 2048, 512, 96), None);
+        assert!(pointwise_split_tiles(Target::Sm89).is_empty());
+        for (c, m, p) in [
+            (511, 64, 16),
+            (512, 2048, 96),
+            (2048, 512, 576),
+            (768, 384, 169),
+            (512, 256, 400),
+        ] {
+            assert_eq!(
+                pointwise_split(Target::Sm86, c, m, p),
+                None,
+                "{c} -> {m} at {p}"
+            );
+        }
+        assert_eq!(pointwise_split(Target::Sm121a, 2048, 512, 96), None);
+        assert!(pointwise_split_tiles(Target::Sm121a).is_empty());
+        for c in [512_u64, 513, 600, 1024, 2048, 4096] {
+            for m in [1_u64, 5, 33, 144, 256, 512, 2048] {
+                for largest in [1_u64, 16, 90, 96, 300, 576] {
+                    let bound = pointwise_split_elements(Target::Sm86, c, m, largest);
+                    for p in 1..=largest {
+                        let Some((tile, parts)) = pointwise_split(Target::Sm86, c, m, p) else {
+                            continue;
+                        };
+                        assert!(pointwise_split_tiles(Target::Sm86).contains(&tile));
+                        assert!(
+                            pointwise_split_span(c, parts) * (parts - 1) < c,
+                            "{c} in {parts}: a part past the sum"
+                        );
+                        assert!(
+                            parts * m * p <= bound,
+                            "{c} -> {m} at {p} of {largest}: {parts} parts past the bound {bound}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// **The pointwise Conv's small block is a row of its target**: 8 x 16 (128 threads, 32 filters by 32 pixels) for every pointwise Conv on the
     /// GB10 but a sum of 1,024 channels over two waves of wide blocks, 8 x 8 (64 threads, 32 filters by 16 pixels) under the rule of the three

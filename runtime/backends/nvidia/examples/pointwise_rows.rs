@@ -4,9 +4,10 @@
 //              shapes of one Supertonic-3 request (the vector estimator's five steps at the 96 bucket, two images a step; the vocoder; the
 //              text encoder) and of four vision graphs at one and four images, alone on the card, and prints each shape's times, the kernel
 //              the plugin's rule names, and each set's sum under the rule, under the fastest kernel of every shape and under one kernel for
-//              every shape. Diagnostic: one launch at a time, no graph, no tail; a kernel's time is the median of five alternated rounds of 100
-//              launches.
-// Example: cargo run --release -p tenta-backend-nvidia --example pointwise_rows
+//              every shape. With `split`, a shape of at least 256 channels also times the split sums: every tile at every count of parts, the
+//              split launch and its combine together. Diagnostic: one launch at a time, no graph, no tail; a kernel's time is the median of five
+//              alternated rounds of 100 launches.
+// Example: cargo run --release -p tenta-backend-nvidia --example pointwise_rows -- split
 // =============================================================================
 
 /// `(set, launches in one request, images, channels, filters, pixels of an image)`: one Supertonic-3 request at the 96 bucket, five flow steps
@@ -214,9 +215,10 @@ const SHAPES: [(&str, u32, u64, u64, u64, u64); 193] = [
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
-        GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_pointwise_half_f32, conv_pointwise_narrow_f32,
+        GRAPH_KERNEL_BLOCK, PointwiseTile, conv_pointwise_f32, conv_pointwise_half_f32,
+        conv_pointwise_narrow_f32, conv_pointwise_split_f32, conv_split_combine_f32,
         pointwise_half_block, pointwise_half_threads, pointwise_narrow_threads,
-        pointwise_small_shape, pointwise_threads, pointwise_wide_long_sum,
+        pointwise_small_shape, pointwise_split_span, pointwise_threads, pointwise_wide_long_sum,
     };
     use tenta_backend_nvidia::kernel::Target;
 
@@ -229,8 +231,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("narrow", conv_pointwise_narrow_f32(target, None)),
         ("half", conv_pointwise_half_f32(target, None)),
     ];
+    let split = std::env::args().any(|arg| arg == "split");
+    const PARTS: [u64; 7] = [2, 3, 4, 6, 8, 12, 16];
     let mut keep = Vec::new();
     let mut functions = Vec::new();
+    let mut splits = Vec::new();
+    for tile in PointwiseTile::ALL {
+        let kernel = conv_pointwise_split_f32(target, tile).map_err(|e| format!("{e:?}"))?;
+        let module = card.load_ptx(kernel.image.text())?;
+        splits.push((tile, module.function(&kernel.descriptor.name)?));
+        keep.push(module);
+    }
+    let combine = {
+        let kernel = conv_split_combine_f32(target, None).map_err(|e| format!("{e:?}"))?;
+        let module = card.load_ptx(kernel.image.text())?;
+        let function = module.function(&kernel.descriptor.name)?;
+        keep.push(module);
+        function
+    };
     for (label, kernel) in kernels {
         let kernel = kernel.map_err(|e| format!("{e:?}"))?;
         let module = card.load_ptx(kernel.image.text())?;
@@ -247,6 +265,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let w = card.alloc(ws * 4)?;
     w.write(&1.0_f32.to_le_bytes().repeat(ws))?;
     let out = card.alloc(outs * 4)?;
+    let part = card.alloc(outs * 4 * 16)?;
+    let (mut split_rule_sum, mut split_best_sum) = (0.0_f64, 0.0_f64);
     let (start, stop) = (card.create_event()?, card.create_event()?);
     let (mut rule_sum, mut best_sum) = (0.0_f64, 0.0_f64);
     let mut each = [0.0_f64; 3];
@@ -325,6 +345,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         best_sum += best * f64::from(count);
         println!("{line}  rule {}", functions[rule].0);
+        if split && c >= 256 {
+            // every tile at every count of parts: the split launch, then the combine, a pair a sample
+            let mut timed = Vec::new();
+            for &(tile, ref function) in &splits {
+                for parts in PARTS {
+                    let span = pointwise_split_span(c, parts);
+                    if span * (parts - 1) >= c {
+                        continue;
+                    }
+                    let mut part_args = vec![Arg::Ptr(&x), Arg::Ptr(&w), Arg::Ptr(&part)];
+                    part_args.extend(words.iter().map(|v| Arg::U32(*v)));
+                    part_args.push(Arg::U32(span as u32));
+                    let mut combine_args = vec![Arg::Ptr(&part), Arg::Ptr(&w), Arg::Ptr(&out)];
+                    combine_args.extend(words.iter().map(|v| Arg::U32(*v)));
+                    combine_args.push(Arg::U32(parts as u32));
+                    let (_, _, block) = tile.shape(target);
+                    let blocks = (parts * tile.threads(target, total, m) / u64::from(block)) as u32;
+                    let combine_blocks = total.div_ceil(u64::from(GRAPH_KERNEL_BLOCK)) as u32;
+                    let mut samples = Vec::new();
+                    for round in 0..6 {
+                        if round > 0 {
+                            start.record(None)?;
+                        }
+                        for _ in 0..if round > 0 { 100 } else { 10 } {
+                            function.launch([blocks, 1, 1], [block, 1, 1], 0, &part_args, None)?;
+                            combine.launch(
+                                [combine_blocks, 1, 1],
+                                [GRAPH_KERNEL_BLOCK, 1, 1],
+                                0,
+                                &combine_args,
+                                None,
+                            )?;
+                        }
+                        if round > 0 {
+                            stop.record(None)?;
+                            stop.synchronize()?;
+                            samples.push(f64::from(stop.elapsed_ms_since(&start)?) * 10.0);
+                        }
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    timed.push((samples[2], tile, parts));
+                }
+            }
+            timed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let shown: Vec<String> = timed
+                .iter()
+                .take(4)
+                .map(|(us, tile, parts)| format!("{tile:?}/{parts} {us:.1}"))
+                .collect();
+            let unsplit = functions[rule].0.clone();
+            let rule_us = samples[rule][2];
+            let best_split = timed.first().map_or(f64::MAX, |t| t.0);
+            split_rule_sum += rule_us.min(best_split) * f64::from(count);
+            split_best_sum += best.min(best_split) * f64::from(count);
+            println!(
+                "    split: {}  (rule {unsplit} {rule_us:.1})",
+                shown.join(", ")
+            );
+        } else {
+            split_rule_sum += samples[rule][2] * f64::from(count);
+            split_best_sum += best * f64::from(count);
+        }
     }
     let each: Vec<String> = functions
         .iter()
@@ -335,6 +417,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "every set's launches together: the rule {rule_sum:.0} us, the fastest kernel of every shape {best_sum:.0} us; one kernel for every shape: {}",
         each.join(", ")
     );
+    if split {
+        println!(
+            "with the fastest split where it is faster: the rule {split_rule_sum:.0} us, the fastest of every shape {split_best_sum:.0} us"
+        );
+    }
     Ok(())
 }
 

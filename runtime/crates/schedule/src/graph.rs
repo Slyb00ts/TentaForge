@@ -2845,6 +2845,23 @@ impl GraphProgram {
         self.dims_with(value, &self.symbol_bounds)
     }
 
+    /// A value's dimensions with every expression at its lower bound (`None` where a bound is not known, a difference
+    /// whose lower bound would fall under zero included).
+    #[must_use]
+    pub fn min_dims(&self, value: u32) -> Option<Vec<u64>> {
+        self.dims
+            .get(usize::try_from(value).ok()?)?
+            .iter()
+            .map(|d| match d {
+                Dim::Static(n) => Some(*n),
+                Dim::Expr(e) => {
+                    interval(&self.expressions, *e, &self.symbol_bounds, 0).map(|(lo, _)| lo)
+                }
+                Dim::ValueDependent => None,
+            })
+            .collect()
+    }
+
     /// A value's dimensions once every symbol has a value (a run: `min == max`).
     #[must_use]
     pub fn dims_with(&self, value: u32, symbols: &BTreeMap<u32, (u64, u64)>) -> Option<Vec<u64>> {
@@ -5616,6 +5633,35 @@ mod s6_tests {
             symbol_bounds: BTreeMap::new(),
             work_per_request: 0,
         }
+    }
+
+    /// **A value's dimensions at the lower and upper bounds of its expressions**: with `latent_length` in `[16, 96]`, the dimensions
+    /// `[2, latent_length * 2, latent_length]` read `[2, 32, 16]` at the bottom and `[2, 192, 96]` at the top; `latent_length - 20`, whose
+    /// lower bound falls under zero, has no lower dimension.
+    ///
+    /// **Mutation.** Read the upper bound for `min_dims`: the bottom reads the top.
+    #[test]
+    fn min_dims_reads_every_expression_at_its_lower_bound() {
+        let mut p = program(&[&[2, 1, 1]], 1, Vec::new(), &[0]);
+        p.expressions = vec![
+            OnnxGraphExpression::Symbol(1),
+            OnnxGraphExpression::Mul(
+                OnnxGraphOperand::Expression(0),
+                OnnxGraphOperand::Constant(2),
+            ),
+            OnnxGraphExpression::Sub(
+                OnnxGraphOperand::Expression(0),
+                OnnxGraphOperand::Constant(20),
+            ),
+        ];
+        p.dims = vec![
+            vec![Dim::Static(2), Dim::Expr(1), Dim::Expr(0)],
+            vec![Dim::Expr(2)],
+        ];
+        p.symbol_bounds.insert(1, (16, 96));
+        assert_eq!(p.min_dims(0), Some(vec![2, 32, 16]));
+        assert_eq!(p.max_dims(0), Some(vec![2, 192, 96]));
+        assert_eq!(p.min_dims(1), None);
     }
 
     fn node(op: GraphOp, operands: &[u32], result: u32) -> GraphNode {

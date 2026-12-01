@@ -362,8 +362,9 @@ pub const ONNX_GPU_REALIZATIONS: [GpuRealization; 3] = [
             ("Tile", 13, "exact"),
         ],
     },
-    // NVIDIA keeps IEEE denormals in every graph kernel (no `.ftz`) and its Conv is bit-identical to the CPU's on the NV-1
-    // corpus (separate product and sum, the reference's order), so its rows are AMD's.
+    // NVIDIA keeps IEEE denormals in every graph kernel (no `.ftz`) and its Conv sums separate products and sums, so its rows
+    // are AMD's: in the reference's order the CPU's bits (the NV-1 corpus), and a pointwise Conv whose sum its target's table
+    // splits into parts (`kernels::pointwise_split`) within the `dot-bound` class (`tests/graph_conv_split.rs`).
     GpuRealization {
         backend: NVIDIA_BACKEND_ID,
         schema: "onnx-nvidia-realization",
