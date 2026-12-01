@@ -2709,7 +2709,7 @@ fn the_conv_tail_answers_its_chains_bytes() {
             tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
             &[],
             [1, 3, 640, 640],
-            0,
+            2,
         ),
     ];
     plans_answer_the_same_bytes(
@@ -2728,7 +2728,8 @@ fn the_conv_tail_answers_its_chains_bytes() {
 /// block): [`super::graph_tests::sigmoid_tail_graph`] (every program that runs a tail with a Sigmoid in it: alone,
 /// behind an Add, a Mul and the Relu, before a Mul; a stream past the sequence's clamp on both sides, an infinity
 /// and a NaN of its own payload among its values) and HSEmotion, whose sixteen gates' Sigmoids were dispatches of
-/// their own, each loaded with every tail left in its chain dispatch (`graph::ChainedTails`) and with the tails
+/// their own (and whose nine residual sums are the tails' too: 25 dispatches), each loaded with every tail left in
+/// its chain dispatch (`graph::ChainedTails`) and with the tails
 /// ([`plans_answer_the_same_bytes`], planted specials on the written graph). The tail runs the Unary program's
 /// sequence on the value the dispatch would have loaded back, so every byte is equal. The written graph is then
 /// loaded with the walks held off (`graph::DirectWalks`), where its four 3x3 Convs run the direct program with
@@ -2750,7 +2751,7 @@ fn a_sigmoid_in_a_convs_tail_answers_its_dispatchs_bytes() {
             tenta_test_models::path("onnx/hsemotion/enet_b0_8_best_afew.onnx"),
             &[("batch_size", 1)],
             [1, 3, 224, 224],
-            16,
+            25,
         )],
         &|lock| Box::new(graph::ChainedTails::for_a_test(lock)),
     );
@@ -2764,6 +2765,37 @@ fn a_sigmoid_in_a_convs_tail_answers_its_dispatchs_bytes() {
         ),
         &[],
         &|lock| Box::new(graph::DirectWalks::for_a_test(lock)),
+    );
+}
+
+/// **A residual sum in a pointwise Conv's tail answers the Add's bytes** (TF-P02-104, a residual connection):
+/// [`super::graph_tests::tail_sum_graph`] (the wave's sum with a tensor the seat computes and with an input, the
+/// stream first and second, beside a bias of the tail's list and before a Relu; two images, a plane of an odd
+/// count of pixels, a ragged tile of channels, a stream of NaNs and infinities, a NaN of the stream beside a NaN
+/// of another payload in the tensor, whichever is first) loaded with every tail left in its
+/// chain dispatch (`graph::ChainedTails`) and with the tails ([`plans_answer_the_same_bytes`], planted specials).
+/// The tail adds the element the Add would have loaded, in the Add's order, so every byte is equal. The files
+/// with residual sums behind pointwise Convs are held by the tests beside this one: HSEmotion's nine
+/// ([`a_sigmoid_in_a_convs_tail_answers_its_dispatchs_bytes`]) and the face detector's two
+/// ([`the_conv_tail_answers_its_chains_bytes`]).
+///
+/// The same graphs hold the wave's store (a lane's two pixels one run of bytes, the last lane of an odd plane its
+/// one pixel) and, in the tests of the walks, a ragged row's (a whole quad one run, the row's last lane pixel by
+/// pixel).
+///
+/// **Mutations.** In the generator: the sum's operands exchanged where the stream is second, and where it is
+/// first; the tensor not moved
+/// to the batch; not moved to the tile's first channel; the wave's store without the lanes of one pixel; a
+/// walk's ragged store without the row's last lane; the whole quads of a ragged row stored a channel off. In the
+/// host's block: the two codes exchanged; the tensor's address not written.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_residual_sum_in_a_convs_tail_answers_the_adds_bytes() {
+    plans_answer_the_same_bytes(
+        "conv-tail-sum",
+        (super::graph_tests::tail_sum_graph(), &[&[2, 11, 13, 13]], 5),
+        &[],
+        &|lock| Box::new(graph::ChainedTails::for_a_test(lock)),
     );
 }
 
@@ -3020,7 +3052,8 @@ fn the_wave_product_answers_the_tiled_products_bytes() {
             tenta_test_models::path("onnx/yolov11n-face/model.onnx"),
             &[],
             [1, 3, 640, 640],
-            0,
+            // the wave takes two residual sums as its tail's, which the tile leaves Adds
+            2,
         ),
     ];
     #[allow(clippy::cast_precision_loss)]

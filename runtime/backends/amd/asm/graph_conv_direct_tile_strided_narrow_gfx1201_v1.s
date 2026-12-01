@@ -2824,7 +2824,7 @@
         s_add_u32 s4, s4, s19
         s_addc_u32 s5, s5, 0
         s_sub_u32 s16, s12, s98
-        // a row of whole quads stores each channel's quad at once (16-byte aligned); else pixel by pixel
+        // a row of whole quads stores each channel's quad at once; a ragged row its whole quads so and its last lane pixel by pixel (a store of four words lies on a word's boundary, as the loads of two do)
         s_and_b32 s19, s15, 3
         s_cmp_lg_u32 s19, 0
         s_cbranch_scc1 .Lragged
@@ -2861,9 +2861,52 @@
         global_store_dwordx4 v21, v[140:143], s[4:5]
         s_branch .Ldone
 .Lragged:
+        // a lane whose quad lies whole in the row stores it as one run of bytes; the row's last lane pixel by pixel
         s_mov_b32 s19, exec_lo
-        v_cmp_lt_u32 vcc_lo, 0, v20
+        v_cmp_lt_u32 vcc_lo, 3, v20
         s_and_b32 exec_lo, s19, vcc_lo
+        s_cbranch_scc0 .Lragged_rest
+        v_mov_b32 v24, v21
+        s_cmp_le_u32 s16, 0
+        s_cbranch_scc1 .Lragged_rest
+        v_mov_b32 v140, v3
+        v_mov_b32 v141, v7
+        v_mov_b32 v142, v11
+        v_mov_b32 v143, v15
+        global_store_dwordx4 v24, v[140:143], s[4:5]
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 1
+        s_cbranch_scc1 .Lragged_rest
+        v_mov_b32 v140, v19
+        v_mov_b32 v141, v23
+        v_mov_b32 v142, v27
+        v_mov_b32 v143, v31
+        global_store_dwordx4 v24, v[140:143], s[4:5]
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 2
+        s_cbranch_scc1 .Lragged_rest
+        v_mov_b32 v140, v35
+        v_mov_b32 v141, v39
+        v_mov_b32 v142, v43
+        v_mov_b32 v143, v47
+        global_store_dwordx4 v24, v[140:143], s[4:5]
+        v_add_nc_u32 v24, s18, v24
+        s_cmp_le_u32 s16, 3
+        s_cbranch_scc1 .Lragged_rest
+        v_mov_b32 v140, v51
+        v_mov_b32 v141, v55
+        v_mov_b32 v142, v59
+        v_mov_b32 v143, v63
+        global_store_dwordx4 v24, v[140:143], s[4:5]
+.Lragged_rest:
+        // the compare answers the lanes of exec alone: every lane of the wave again
+        s_mov_b32 exec_lo, s19
+        v_cmp_ge_u32 vcc_lo, 3, v20
+        s_and_b32 s17, s19, vcc_lo
+        s_cbranch_scc0 .Ldone
+        v_cmp_lt_u32 vcc_lo, 0, v20
+        s_and_b32 exec_lo, s17, vcc_lo
+        s_cbranch_scc0 .Lragged_0
         v_mov_b32 v24, v21
         s_cmp_le_u32 s16, 0
         s_cbranch_scc1 .Lragged_0
@@ -2882,7 +2925,8 @@
         global_store_dword v24, v51, s[4:5] offset:0
 .Lragged_0:
         v_cmp_lt_u32 vcc_lo, 1, v20
-        s_and_b32 exec_lo, s19, vcc_lo
+        s_and_b32 exec_lo, s17, vcc_lo
+        s_cbranch_scc0 .Lragged_1
         v_mov_b32 v24, v21
         s_cmp_le_u32 s16, 0
         s_cbranch_scc1 .Lragged_1
@@ -2901,7 +2945,8 @@
         global_store_dword v24, v55, s[4:5] offset:4
 .Lragged_1:
         v_cmp_lt_u32 vcc_lo, 2, v20
-        s_and_b32 exec_lo, s19, vcc_lo
+        s_and_b32 exec_lo, s17, vcc_lo
+        s_cbranch_scc0 .Lragged_2
         v_mov_b32 v24, v21
         s_cmp_le_u32 s16, 0
         s_cbranch_scc1 .Lragged_2
@@ -2919,24 +2964,5 @@
         s_cbranch_scc1 .Lragged_2
         global_store_dword v24, v59, s[4:5] offset:8
 .Lragged_2:
-        v_cmp_lt_u32 vcc_lo, 3, v20
-        s_and_b32 exec_lo, s19, vcc_lo
-        v_mov_b32 v24, v21
-        s_cmp_le_u32 s16, 0
-        s_cbranch_scc1 .Lragged_3
-        global_store_dword v24, v15, s[4:5] offset:12
-        v_add_nc_u32 v24, s18, v24
-        s_cmp_le_u32 s16, 1
-        s_cbranch_scc1 .Lragged_3
-        global_store_dword v24, v31, s[4:5] offset:12
-        v_add_nc_u32 v24, s18, v24
-        s_cmp_le_u32 s16, 2
-        s_cbranch_scc1 .Lragged_3
-        global_store_dword v24, v47, s[4:5] offset:12
-        v_add_nc_u32 v24, s18, v24
-        s_cmp_le_u32 s16, 3
-        s_cbranch_scc1 .Lragged_3
-        global_store_dword v24, v63, s[4:5] offset:12
-.Lragged_3:
 .Ldone:
         s_endpgm

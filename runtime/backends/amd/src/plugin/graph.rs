@@ -94,7 +94,7 @@ use crate::emitter::graph_program::{
     GraphArgumentError, GraphConvShape, GraphKernel, GraphPoolShape, LayerNormArguments,
     MatMulArguments, PickResult, PoolArguments, RowPickArguments, SoftmaxArguments,
     TranscendArguments, TranscendOperation, TransposeTileArguments, UnaryArguments, UnaryOperation,
-    row_major_strides, slice_axis, swaps_last_two,
+    conv_tail_sums_a_tensor, row_major_strides, slice_axis, swaps_last_two,
 };
 use crate::kernels::chunk::{DEVICE_ALLOCATION_GRANULE_BYTES, DRIVER_HEADROOM_BYTES};
 use crate::memory::{ChargedAs, MemoryBuffer, MemoryKind};
@@ -1630,8 +1630,8 @@ fn conv_reads(step: &CardStep) -> Option<(Option<u32>, &[u32])> {
     }
 }
 
-/// A tail's own operands and operations, in order.
-type TailParts = (Vec<u32>, Vec<(ChainKind, bool)>);
+/// A tail's own operands and operations, in order, and the bytes of its list of addresses.
+type TailParts = (Vec<u32>, Vec<(ChainKind, bool)>, u64);
 
 /// **A Conv and the elementwise dispatches after it as the Conv's tail** (TF-P02-104; the PP-OCR
 /// detector's Convs, each followed by a bias, a scale, a HardSwish and a scale again as a chain
@@ -1640,7 +1640,9 @@ type TailParts = (Vec<u32>, Vec<(ChainKind, bool)>);
 /// or one for all, so the Conv's block takes it ([`ConvArguments::with_tail`] decides), **and a
 /// weight** (`is_weight`): the operands' addresses lie in the load's geometry buffer, which every
 /// seat reads, so an operand a seat computes (a value of its arena, an input) stays a chain's,
-/// whose block holds its addresses a seat. `None` for anything else.
+/// whose block holds its addresses a seat. The one exception is the tensor a pointwise Conv's sum
+/// adds ([`conv_tail_sums_a_tensor`]: an Add's operand of the result's own dimensions, a residual
+/// connection), whose address lies in the Conv's block, a seat's own. `None` for anything else.
 fn tail_of(
     program: &GraphProgram,
     steps: &[CardStep],
@@ -1661,11 +1663,15 @@ fn tail_of(
     let w = program.max_dims(*conv.reads.get(1)?)?;
     let args = ConvArguments::new(conv.kernel, 0, 0, 0, None, *relu, &x, &w, *shape).ok()?;
     let ops = stream_ops(steps, members, true)?;
-    if !ops
-        .iter()
-        .filter_map(|(_, _, operand)| *operand)
-        .all(is_weight)
-    {
+    let out_dims = args.out_dims();
+    let in_the_block = |kind: ChainKind, operand: u32| {
+        program
+            .max_dims(operand)
+            .is_some_and(|dims| conv_tail_sums_a_tensor(conv.kernel, kind, &dims, &out_dims))
+    };
+    if !ops.iter().all(|(kind, _, operand)| {
+        operand.is_none_or(|operand| is_weight(operand) || in_the_block(*kind, operand))
+    }) {
         return None;
     }
     let dims = ops
@@ -1681,10 +1687,15 @@ fn tail_of(
         .collect();
     let kinds: Vec<(ChainKind, bool)> =
         ops.iter().map(|(kind, right, _)| (*kind, *right)).collect();
-    args.with_tail(conv.kernel, 0, &kinds, &operands).ok()?;
+    let list = args
+        .with_tail(conv.kernel, 0, &kinds, &operands)
+        .ok()?
+        .tail_list()
+        .len() as u64;
     Some((
         ops.iter().filter_map(|(_, _, operand)| *operand).collect(),
         kinds,
+        list,
     ))
 }
 
@@ -1927,13 +1938,13 @@ fn group_card_steps(
         .collect();
     let is_weight = |value: u32| weights.get(value as usize).copied().unwrap_or(false);
     let tail_builds = |members: &[GroupMember]| -> Option<(TailParts, (u64, u64))> {
-        let (own, ops) = tail_of(program, &steps, members, &is_weight)?;
-        let slot = if own.is_empty() {
+        let (own, ops, list) = tail_of(program, &steps, members, &is_weight)?;
+        let slot = if list == 0 {
             steps.get(members.first()?.step)?.geometry
         } else {
-            slots_of(members.get(1..)?).filter(|slot| slot.1 >= 8 * own.len() as u64)?
+            slots_of(members.get(1..)?).filter(|slot| slot.1 >= list)?
         };
-        Some(((own, ops), slot))
+        Some(((own, ops, list), slot))
     };
     let Ok(StepGrouping { groups, arena }) = group_steps(
         program,
@@ -1979,7 +1990,7 @@ fn group_card_steps(
                 barrier,
                 geometry: first.geometry,
             }
-        } else if let Some(((own, ops), geometry)) = tail_builds(members) {
+        } else if let Some(((own, ops, _), geometry)) = tail_builds(members) {
             let mut op = first.op.clone();
             if let CardOp::Conv { tail, .. } = &mut op {
                 *tail = ops;
@@ -3765,16 +3776,23 @@ fn build_step(
                         let value = *own
                             .next()
                             .ok_or(CardGraphError::Invalid("a tail's operation has no operand"))?;
-                        // the list of these addresses is every seat's (the geometry buffer)
+                        let value_dims = dims(value)?;
+                        // the list of these addresses is every seat's (the geometry buffer); the
+                        // tensor a sum adds lies in the block, a seat's own
                         if !matches!(
                             plan.fused.arena.locations.get(value as usize),
                             Some(ValueLocation::Weight(_))
+                        ) && !conv_tail_sums_a_tensor(
+                            step.kernel,
+                            *kind,
+                            &value_dims,
+                            &args.out_dims(),
                         ) {
                             return Err(CardGraphError::Invalid(
                                 "a tail's operand is not a weight",
                             ));
                         }
-                        Some((at(value)?, dims(value)?))
+                        Some((at(value)?, value_dims))
                     });
                 }
                 let borrowed: Vec<Option<(u64, &[u64])>> = operands

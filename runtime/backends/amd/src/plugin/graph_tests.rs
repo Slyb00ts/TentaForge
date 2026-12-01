@@ -1208,7 +1208,8 @@ fn the_ppocr_detector_plan_walks_its_3x3_convs() {
 ///
 /// Eight tails. Without them seven dispatches more: each tail is a chain, an Add or a HardSigmoid of
 /// its own, but the six operations behind the narrow walk run on into the two sums as one chain,
-/// which the tail (six operations at most) leaves a chain of the two sums.
+/// which the tail (six operations at most) leaves the two sums: the first an Add of its own, the
+/// second the sum of the last pointwise Conv's tail (a tensor of its result's dimensions).
 pub(super) fn tail_graph() -> Vec<u8> {
     use super::graph_card_tests::onnx_writer::{
         float_attribute, floats, ints_attribute, model, node, value_info,
@@ -1332,7 +1333,8 @@ pub(super) fn tail_graph() -> Vec<u8> {
 ///   Conv `11 → 6` with a bias and its Relu, then a Sigmoid.
 ///
 /// Eight tails. Without them seven dispatches more: each tail is a chain or a Sigmoid of its own, but the narrow
-/// walk's Sigmoid and `s ·` run on into the two sums as one chain.
+/// walk's Sigmoid and `s ·` run on into the two sums as one chain. With them the first sum is an Add of its own
+/// and the second the sum of the last pointwise Conv's tail.
 pub(super) fn sigmoid_tail_graph() -> Vec<u8> {
     use super::graph_card_tests::onnx_writer::{floats, ints_attribute, model, node, value_info};
     let values = |count: usize, salt: usize, scale: f32| -> Vec<f32> {
@@ -1653,6 +1655,267 @@ pub(super) fn tail_computed_operand_graph() -> Vec<u8> {
     )
 }
 
+/// **A written graph of residual sums behind pointwise Convs** (TF-P02-104): `x` `[2, 11, 13, 13]`, two
+/// images of a plane of 169 pixels (odd: its last lane holds one pixel) and tiles of eleven channels
+/// (a ragged second tile). Every Conv is pointwise `11 → 11` and reads `x`, so a NaN stays in its
+/// channel through the sums.
+///
+/// - `r`: a Conv of `x`, a tensor the seat computes;
+/// - a Conv of `x`, **plus `r`** (the stream first): `s1`;
+/// - a Conv of `x` (two of whose weights are the two infinities, so a channel's stream holds NaNs
+///   and infinities), plus a bias a channel, **`s1` plus it** (the stream second), a Relu: `t3`;
+/// - a Conv of `x`, **`x` plus it** (an input, the stream second): `s3`;
+/// - a Conv of `x`, **plus `s3`**, then plus `t3`: a tail sums one tensor, so the second sum is an
+///   Add of its own, which writes the output.
+///
+/// A weight of each Conv that meets a sum's other side as a NaN is a NaN of its own payload (channel
+/// 9 of the first three, channels 1 and 6 of the fourth, as its first and as its last input
+/// channel's weight, so the channel is that NaN wherever the planted NaN of `x` is not): the two
+/// sides of a sum are NaNs of two payloads there, and the order of the sum's operands is in the
+/// bytes.
+///
+/// Four tails, four sums among them, and the one Add left. Without them five dispatches more: every
+/// sum and the Relu a dispatch, but two of the last three sums one chain.
+pub(super) fn tail_sum_graph() -> Vec<u8> {
+    use super::graph_card_tests::onnx_writer::{floats, model, node, value_info};
+    let values = |salt: usize| -> Vec<f32> {
+        (0..121)
+            .map(|k| ((k * 7 + salt * 11) % 23) as f32 / 11.0 - 1.0)
+            .collect()
+    };
+    // a Conv's weights with a NaN of the payload given at an output channel's input channel
+    let with_nans = |salt: usize, nans: &[(usize, usize, u32)]| -> Vec<f32> {
+        let mut weights = values(salt);
+        for (output, input, payload) in nans {
+            weights[11 * output + input] = f32::from_bits(0x7fc0_0000 | payload);
+        }
+        weights
+    };
+    let mut w2 = with_nans(3, &[(9, 0, 0x3303)]);
+    w2[11 * 4 + 2] = f32::INFINITY;
+    w2[11 * 4 + 7] = f32::NEG_INFINITY;
+    let bias: Vec<f32> = (0..11).map(|k| (k as f32 - 5.0) / 4.0).collect();
+    let pointwise = || conv2d(1, 0, 1, 1);
+    model(
+        &[
+            node("Conv", &["x", "wr"], &["r"], &pointwise()),
+            node("Conv", &["x", "w1"], &["c1"], &pointwise()),
+            node("Add", &["c1", "r"], &["s1"], &[]),
+            node("Conv", &["x", "w2"], &["c2"], &pointwise()),
+            node("Add", &["c2", "b2"], &["t1"], &[]),
+            node("Add", &["s1", "t1"], &["t2"], &[]),
+            node("Relu", &["t2"], &["t3"], &[]),
+            node("Conv", &["x", "w3"], &["c3"], &pointwise()),
+            node("Add", &["x", "c3"], &["s3"], &[]),
+            node("Conv", &["x", "w4"], &["c4"], &pointwise()),
+            node("Add", &["c4", "s3"], &["u"], &[]),
+            node("Add", &["u", "t3"], &["y"], &[]),
+        ],
+        &[
+            floats("wr", &[11, 11, 1, 1], &with_nans(1, &[(9, 0, 0x1101)])),
+            floats("w1", &[11, 11, 1, 1], &with_nans(2, &[(9, 0, 0x2202)])),
+            floats("w2", &[11, 11, 1, 1], &w2),
+            floats("b2", &[1, 11, 1, 1], &bias),
+            floats(
+                "w3",
+                &[11, 11, 1, 1],
+                &with_nans(5, &[(1, 0, 0x4404), (6, 10, 0x5505)]),
+            ),
+            floats("w4", &[11, 11, 1, 1], &values(6)),
+        ],
+        &[value_info("x", &[2, 11, 13, 13])],
+        &value_info("y", &[2, 11, 13, 13]),
+    )
+}
+
+/// **A pointwise Conv takes the residual sum behind it as its tail** (TF-P02-104): an Add whose
+/// operand is a tensor of the Conv's own result's dimensions, a value the seat computes or an
+/// input, is the tail's sum, the tensor's address in the Conv's block ([`tail_sum_graph`]: four
+/// tails, five dispatches fewer than with the tails held off). A tail sums one tensor; the block
+/// refuses a second, a product with a tensor, a tensor of other dimensions and a sum on any other
+/// program, and the tensor is no entry of the tail's list of addresses.
+#[test]
+fn a_pointwise_conv_takes_the_residual_sum_as_its_tail() {
+    use crate::emitter::graph_program::{
+        ChainKind, ConvArguments, GRAPH_CONV_TAIL_A_CHANNEL, GRAPH_CONV_TAIL_ADD,
+        GRAPH_CONV_TAIL_AT, GRAPH_CONV_TAIL_FIELD_BITS, GRAPH_CONV_TAIL_OPERANDS_AT,
+        GRAPH_CONV_TAIL_RELU, GRAPH_CONV_TAIL_SUM, GRAPH_CONV_TAIL_SUM_RIGHT,
+        GRAPH_CONV_TAIL_TENSOR_AT, GraphConvShape,
+    };
+    let lock = crate::plugin::executor::plugin_lock();
+    let (program, offsets) = onnx_program(&tail_sum_graph(), &[]);
+    let plan = graph::card_plan(&program, offsets.clone(), 1, true).expect("planned");
+    let chained = {
+        let _switch = graph::ChainedTails::for_a_test(&lock);
+        graph::card_plan(&program, offsets, 1, true).expect("planned")
+    };
+    println!(
+        "tail sum plan kernels={:?} operations={:?}\nchained kernels={:?}",
+        plan.kernels(),
+        plan.operations(),
+        chained.kernels()
+    );
+    // the five Convs and the second sum behind the last
+    assert_eq!(count_of(&plan, GraphKernel::ConvPointwise), 5);
+    assert_eq!(count_of(&plan, GraphKernel::Add), 1);
+    assert_eq!(count_of(&plan, GraphKernel::Chain), 0);
+    assert_eq!(plan.dispatches(), 6);
+    assert_eq!(count_of(&chained, GraphKernel::ConvPointwise), 5);
+    assert_eq!(count_of(&chained, GraphKernel::Add), 4);
+    assert_eq!(count_of(&chained, GraphKernel::Chain), 1);
+    assert_eq!(count_of(&chained, GraphKernel::Unary), 1);
+    assert_eq!(chained.dispatches(), 11);
+    assert_eq!(plan.unordered_hazards(&program), Vec::new());
+    assert_eq!(chained.unordered_hazards(&program), Vec::new());
+
+    let shape = GraphConvShape {
+        group: 1,
+        kernel: [1, 1],
+        pads: [0; 4],
+        strides: [1, 1],
+        dilations: [1, 1],
+    };
+    let conv = |kernel: GraphKernel| {
+        ConvArguments::new(
+            kernel,
+            0,
+            0,
+            0,
+            None,
+            false,
+            &[2, 6, 13, 13],
+            &[11, 6, 1, 1],
+            shape,
+        )
+        .expect("a pointwise Conv")
+    };
+    let tensor: &[u64] = &[2, 11, 13, 13];
+    let a_channel: &[u64] = &[1, 11, 1, 1];
+    let (add, add_right) = ((ChainKind::Add, false), (ChainKind::Add, true));
+    let relu = ChainKind::Unary(crate::emitter::graph_program::UnaryOperation::Relu);
+    // a bias a channel, the tensor plus the stream, a Relu: the tensor's address in the block, the
+    // bias's in the list
+    let block = conv(GraphKernel::ConvPointwise)
+        .with_tail(
+            GraphKernel::ConvPointwise,
+            4096,
+            &[add, add_right, (relu, false)],
+            &[Some((1000, a_channel)), Some((2000, tensor)), None],
+        )
+        .expect("a tail with a sum");
+    let bytes = block.kernarg();
+    let word = |at: u32| {
+        let at = at as usize;
+        u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+    };
+    let address = |at: u32| {
+        let at = at as usize;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+    };
+    assert_eq!(
+        word(GRAPH_CONV_TAIL_AT),
+        (GRAPH_CONV_TAIL_ADD | GRAPH_CONV_TAIL_A_CHANNEL)
+            | GRAPH_CONV_TAIL_SUM_RIGHT << GRAPH_CONV_TAIL_FIELD_BITS
+            | GRAPH_CONV_TAIL_RELU << (2 * GRAPH_CONV_TAIL_FIELD_BITS)
+    );
+    assert_eq!(address(GRAPH_CONV_TAIL_OPERANDS_AT), 4096);
+    assert_eq!(address(GRAPH_CONV_TAIL_TENSOR_AT), 2000);
+    assert_eq!(block.tail_list(), 1000_u64.to_le_bytes());
+    // the stream first: its own code; no list
+    let block = conv(GraphKernel::ConvPointwise)
+        .with_tail(
+            GraphKernel::ConvPointwise,
+            4096,
+            &[add],
+            &[Some((3000, tensor))],
+        )
+        .expect("a sum alone");
+    let bytes = block.kernarg();
+    assert_eq!(
+        u32::from_le_bytes(
+            bytes[GRAPH_CONV_TAIL_AT as usize..GRAPH_CONV_TAIL_AT as usize + 4]
+                .try_into()
+                .expect("four bytes")
+        ),
+        GRAPH_CONV_TAIL_SUM
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            bytes[GRAPH_CONV_TAIL_TENSOR_AT as usize..GRAPH_CONV_TAIL_TENSOR_AT as usize + 8]
+                .try_into()
+                .expect("eight bytes")
+        ),
+        3000
+    );
+    assert!(block.tail_list().is_empty());
+    // a block with no sum names no tensor
+    let block = conv(GraphKernel::ConvPointwise)
+        .with_tail(
+            GraphKernel::ConvPointwise,
+            4096,
+            &[add],
+            &[Some((1000, a_channel))],
+        )
+        .expect("a bias");
+    let bytes = block.kernarg();
+    assert_eq!(
+        bytes[GRAPH_CONV_TAIL_TENSOR_AT as usize..GRAPH_CONV_TAIL_TENSOR_AT as usize + 8],
+        [0; 8]
+    );
+    // refused: a second tensor, a product with a tensor, a tensor of other dimensions (one image
+    // of the two, another plane), and a sum on any program but the wave
+    for (ops, operands) in [
+        (
+            vec![add, add_right],
+            vec![Some((0_u64, tensor)), Some((0, tensor))],
+        ),
+        (vec![(ChainKind::Mul, false)], vec![Some((0, tensor))]),
+        (vec![add], vec![Some((0, &[1_u64, 11, 13, 13][..]))]),
+        (vec![add], vec![Some((0, &[2_u64, 11, 13, 1][..]))]),
+        (vec![add], vec![Some((0, &[2_u64, 11, 169][..]))]),
+    ] {
+        assert!(
+            conv(GraphKernel::ConvPointwise)
+                .with_tail(GraphKernel::ConvPointwise, 0, &ops, &operands)
+                .is_err(),
+            "{ops:?} {operands:?}"
+        );
+    }
+    // the block's tail is the same words on every program that runs one: each takes the bias and
+    // refuses the tensor
+    for kernel in [
+        GraphKernel::ConvDirect,
+        GraphKernel::ConvDirectTile,
+        GraphKernel::ConvDirectTileNarrow,
+        GraphKernel::ConvDirectTileStrided,
+        GraphKernel::ConvDepthwise,
+        GraphKernel::ConvDepthwise3,
+    ] {
+        assert!(
+            conv(GraphKernel::ConvPointwise)
+                .with_tail(kernel, 0, &[add], &[Some((0, a_channel))])
+                .is_ok(),
+            "{kernel:?}"
+        );
+        assert!(
+            conv(GraphKernel::ConvPointwise)
+                .with_tail(kernel, 0, &[add], &[Some((0, tensor))])
+                .is_err(),
+            "{kernel:?}"
+        );
+    }
+    assert!(
+        conv(GraphKernel::ConvPointwise)
+            .with_tail(
+                GraphKernel::ConvPointwiseTile,
+                0,
+                &[add],
+                &[Some((0, tensor))]
+            )
+            .is_err()
+    );
+}
+
 /// **A Conv takes the Sigmoid behind it as its tail** (TF-P02-104): the eight Convs of [`sigmoid_tail_graph`] run
 /// their programs (the four walks, the wave twice, both depthwise programs) with a Sigmoid in each tail, alone,
 /// behind an Add, a Mul or the Relu, and before a Mul; no Sigmoid is left a dispatch of its own. With the tails
@@ -1683,15 +1946,19 @@ fn convs_take_a_sigmoid_as_their_tail() {
         (GraphKernel::ConvPointwise, 2),
         (GraphKernel::ConvDepthwise3, 1),
         (GraphKernel::ConvDepthwise, 1),
-        (GraphKernel::Chain, 1),
+        (GraphKernel::Chain, 0),
+        (GraphKernel::Add, 1),
         (GraphKernel::Unary, 0),
     ] {
         assert_eq!(count_of(&plan, kernel), count, "{kernel:?}");
-        if !matches!(kernel, GraphKernel::Chain | GraphKernel::Unary) {
+        if !matches!(
+            kernel,
+            GraphKernel::Chain | GraphKernel::Add | GraphKernel::Unary
+        ) {
             assert_eq!(count_of(&chained, kernel), count, "chained {kernel:?}");
         }
     }
-    // the eight Convs, the MaxPool and the two sums' chain
+    // the eight Convs, the MaxPool and the first of the two sums (the second is the last Conv's)
     assert_eq!(plan.dispatches(), 10);
     assert_eq!(chained.dispatches(), 17);
     assert_eq!(plan.unordered_hazards(&program), Vec::new());
@@ -1756,14 +2023,17 @@ fn convs_take_a_sigmoid_as_their_tail() {
 }
 
 /// **A Conv takes the chain behind it as its tail**: the eight Convs of [`tail_graph`] run their
-/// programs (the four walks, the wave twice, both depthwise programs) and the one chain left is the
-/// two sums; with the tails held off (`graph::ChainedTails`) the plan has seven dispatches more. On
+/// programs (the four walks, the wave twice, both depthwise programs) and of the two sums the first
+/// is left an Add, the second being the last pointwise Conv's own (its tail's sum with a tensor of
+/// its result's dimensions); with the tails held off (`graph::ChainedTails`) the plan has seven
+/// dispatches more. On
 /// the direct program a tail is taken only by a Conv a walk runs ([`tail_lowering_graph`]): a Conv
 /// that is lowered to its patch matrix keeps its chain, and with the walks held off a Conv that took
 /// a tail stays the direct program's, never lowered (the lowered Conv's product carries no tail). An
 /// operand a seat computes ([`tail_computed_operand_graph`]) is no tail's, only a weight is: the
 /// operands' addresses lie in the geometry buffer every seat reads. A tail's operand that is neither
-/// one value a channel nor one for all is refused by the block, and so are a seventh operation and
+/// one value a channel nor one for all is refused by the block (but the tensor a pointwise Conv
+/// sums: [`a_pointwise_conv_takes_the_residual_sum_as_its_tail`]), and so are a seventh operation and
 /// a kind the tail has not.
 #[test]
 fn convs_take_their_tails() {
@@ -1791,15 +2061,19 @@ fn convs_take_their_tails() {
         (GraphKernel::ConvPointwise, 2),
         (GraphKernel::ConvDepthwise3, 1),
         (GraphKernel::ConvDepthwise, 1),
-        (GraphKernel::Chain, 1),
+        (GraphKernel::Chain, 0),
+        (GraphKernel::Add, 1),
         (GraphKernel::Unary, 0),
     ] {
         assert_eq!(count_of(&plan, kernel), count, "{kernel:?}");
-        if !matches!(kernel, GraphKernel::Chain | GraphKernel::Unary) {
+        if !matches!(
+            kernel,
+            GraphKernel::Chain | GraphKernel::Add | GraphKernel::Unary
+        ) {
             assert_eq!(count_of(&chained, kernel), count, "chained {kernel:?}");
         }
     }
-    // the eight Convs, the MaxPool and the two sums' chain
+    // the eight Convs, the MaxPool and the first of the two sums (the second is the last Conv's)
     assert_eq!(plan.dispatches(), 10);
     assert_eq!(count_of(&chained, GraphKernel::Chain), 7);
     assert_eq!(count_of(&chained, GraphKernel::Unary), 1);
@@ -1907,7 +2181,7 @@ fn convs_take_their_tails() {
             .with_tail(
                 GraphKernel::ConvPointwise,
                 0,
-                &[add],
+                &[(ChainKind::Mul, false)],
                 &[Some((0, &[1, 6, 8, 8]))]
             )
             .is_err()

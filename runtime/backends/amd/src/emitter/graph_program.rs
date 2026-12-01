@@ -2271,10 +2271,17 @@ pub(crate) const GRAPH_CONV_TAIL_HARDSIGMOID: u32 = 6;
 pub(crate) const GRAPH_CONV_TAIL_HARDSWISH: u32 = 7;
 pub(crate) const GRAPH_CONV_TAIL_HARDSWISH_SWAPPED: u32 = 8;
 pub(crate) const GRAPH_CONV_TAIL_SIGMOID: u32 = 9;
+/// The sum of the stream and a tensor of the result's dimensions, the stream first or second (the
+/// pointwise program's; a residual connection's Add); bound to the generator.
+pub(crate) const GRAPH_CONV_TAIL_SUM: u32 = 10;
+pub(crate) const GRAPH_CONV_TAIL_SUM_RIGHT: u32 = 11;
 /// Where the tail's word with the HardSigmoid's `alpha` and `beta`, and the address of its
 /// operands' addresses, lie in the Conv's block; bound to the generator.
 pub(crate) const GRAPH_CONV_TAIL_AT: u32 = 144;
 pub(crate) const GRAPH_CONV_TAIL_OPERANDS_AT: u32 = 160;
+/// Where the address of the one tensor a tail's sum adds lies in the Conv's block (a seat's own
+/// block: the tensor is a value the seat computes); bound to the generator.
+pub(crate) const GRAPH_CONV_TAIL_TENSOR_AT: u32 = 168;
 
 /// The one pair of `alpha` and `beta` a block holds: `pair`, unless another is held already.
 fn one_pair(held: Option<[u32; 2]>, pair: [u32; 2]) -> Result<[u32; 2], GraphArgumentError> {
@@ -2305,6 +2312,24 @@ pub(crate) fn conv_tail_operand_bytes(dims: &[u64], outputs: u64) -> Option<u32>
         .then_some(4)
 }
 
+/// **Whether a tail operation's own operand is the tensor its sum adds** ([`GRAPH_CONV_TAIL_SUM`]): an
+/// Add on the pointwise program whose operand has the result's own dimensions and is neither one
+/// value a channel nor one for all ([`conv_tail_operand_bytes`], which the tail's list takes). Such
+/// an operand's address lies in the Conv's block, a seat's own, so it may be a value the seat
+/// computes.
+#[must_use]
+pub(crate) fn conv_tail_sums_a_tensor(
+    program: GraphKernel,
+    kind: ChainKind,
+    dims: &[u64],
+    out_dims: &[u64; 4],
+) -> bool {
+    program == GraphKernel::ConvPointwise
+        && kind == ChainKind::Add
+        && dims == out_dims.as_slice()
+        && conv_tail_operand_bytes(dims, out_dims[1]).is_none()
+}
+
 /// A Conv's tail: the operations' word, one pair of `alpha` and `beta`, where the list of its
 /// operands' addresses lies and the list itself (`operands` of them real).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2314,6 +2339,8 @@ struct TailWords {
     list: u64,
     addresses: [u64; GRAPH_CONV_TAIL_OPERATIONS as usize],
     operands: usize,
+    /// The tensor its one sum adds ([`GRAPH_CONV_TAIL_SUM`]).
+    tensor: Option<u64>,
 }
 
 /// Conv-11's admitted parameters (B3: `auto_pad = NOTSET`, dilations 1), `[top, left, bottom,
@@ -2396,7 +2423,7 @@ pub(crate) struct ConvArguments {
 }
 
 impl ConvArguments {
-    pub const BYTES: usize = 168;
+    pub const BYTES: usize = 176;
 
     /// # Errors
     /// A program that does not admit the shape, ranks other than four, a zero extent (the batch
@@ -2573,6 +2600,11 @@ impl ConvArguments {
             GRAPH_CONV_TAIL_OPERANDS_AT as usize,
             self.tail.list,
         );
+        put_u64(
+            &mut block,
+            GRAPH_CONV_TAIL_TENSOR_AT as usize,
+            self.tail.tensor.unwrap_or(0),
+        );
         block
     }
 
@@ -2714,23 +2746,38 @@ impl ConvArguments {
             let field = match (unary, operand, right) {
                 (Some(code), None, false) => code,
                 (None, Some((address, dims)), right) => {
-                    let bytes = conv_tail_operand_bytes(dims, self.out_dims[1]).ok_or(
-                        GraphArgumentError::Shape(
-                            "a tail's operand is one value a channel or one for all",
-                        ),
-                    )?;
-                    tail.addresses[tail.operands] = *address;
-                    tail.operands += 1;
-                    let code = match (kind, right) {
-                        (ChainKind::Add, false) => GRAPH_CONV_TAIL_ADD,
-                        (ChainKind::Add, true) => GRAPH_CONV_TAIL_ADD_RIGHT,
-                        (_, false) => GRAPH_CONV_TAIL_MUL,
-                        (_, true) => GRAPH_CONV_TAIL_MUL_RIGHT,
-                    };
-                    code | if bytes == 0 {
-                        0
-                    } else {
-                        GRAPH_CONV_TAIL_A_CHANNEL
+                    match conv_tail_operand_bytes(dims, self.out_dims[1]) {
+                        Some(bytes) => {
+                            tail.addresses[tail.operands] = *address;
+                            tail.operands += 1;
+                            let code = match (kind, right) {
+                                (ChainKind::Add, false) => GRAPH_CONV_TAIL_ADD,
+                                (ChainKind::Add, true) => GRAPH_CONV_TAIL_ADD_RIGHT,
+                                (_, false) => GRAPH_CONV_TAIL_MUL,
+                                (_, true) => GRAPH_CONV_TAIL_MUL_RIGHT,
+                            };
+                            code | if bytes == 0 {
+                                0
+                            } else {
+                                GRAPH_CONV_TAIL_A_CHANNEL
+                            }
+                        }
+                        // a tensor of the result's own dimensions: the pointwise program's sum
+                        None if conv_tail_sums_a_tensor(program, *kind, dims, &self.out_dims)
+                            && tail.tensor.is_none() =>
+                        {
+                            tail.tensor = Some(*address);
+                            if *right {
+                                GRAPH_CONV_TAIL_SUM_RIGHT
+                            } else {
+                                GRAPH_CONV_TAIL_SUM
+                            }
+                        }
+                        None => {
+                            return Err(GraphArgumentError::Shape(
+                                "a tail's operand is one value a channel, one for all, or the one tensor of the result's dimensions a pointwise Conv adds",
+                            ));
+                        }
                     }
                 }
                 _ => {

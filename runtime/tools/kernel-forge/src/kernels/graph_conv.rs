@@ -150,9 +150,20 @@ pub const TAIL_HARDSWISH_SWAPPED: u32 = 8;
 /// The Sigmoid of the stream: the Unary program's sequence ([`sigmoid`]) on the value in place (the squeeze-and-excitation
 /// gate of an EfficientNet, the Conv of one pixel a channel whose Sigmoid was a dispatch of its own).
 pub const TAIL_SIGMOID: u32 = 9;
-/// Where the tail's word, `alpha` and `beta` lie in the block, and the address of its operands.
+/// The sum of the stream and a tensor of the result's own dimensions, element for element, the stream the first
+/// operand or the second (a residual connection's Add behind its block's last Conv). The tensor is a value a
+/// seat computes, so its address lies in the block ([`TAIL_TENSOR_AT`]), one a tail.
+pub const TAIL_SUM: u32 = 10;
+pub const TAIL_SUM_RIGHT: u32 = 11;
+/// Where the tail's word, `alpha` and `beta` lie in the block, the address of its operands, and the address of
+/// the one tensor a [`TAIL_SUM`] adds.
 pub const TAIL_AT: u32 = 0x90;
 pub const TAIL_OPERANDS_AT: u32 = 0xa0;
+pub const TAIL_TENSOR_AT: u32 = 0xa8;
+
+/// A program's sum of its tail's values with a tensor of the result's dimensions: the label's name
+/// and whether the stream is the first operand.
+type TailSum<'a> = &'a dyn Fn(&mut Source, &str, bool);
 
 /// The registers [`tail`] runs in.
 struct TailRegisters<'a> {
@@ -175,6 +186,11 @@ struct TailRegisters<'a> {
     work: u32,
     /// The flags word.
     flags: u32,
+    /// The program's [`TAIL_SUM`], where it has one: given the operation's label and whether the stream is the
+    /// first operand, it loads the tensor's element at each value's own place in the result and adds it. It may
+    /// spend `record`'s first pair, `operands`, `bytes` and `work`, and the vector registers are its program's to
+    /// name (the wave's spends eight from `sigmoid`, which no value of its tail holds).
+    sum: Option<TailSum<'a>>,
 }
 
 /// **The tail of a Conv** ([`TAIL`]): the operations' word is read from the block (`s[0:1]`, which
@@ -184,7 +200,8 @@ struct TailRegisters<'a> {
 /// every value with the chain program's instruction: `v_add_f32` or `v_mul_f32` with the stream
 /// first (the operand moved to a register every lane reads) or second (the operand the scalar first
 /// operand), the Relu select, the HardSigmoid sequence, the Sigmoid sequence in place, and for a HardSwish the
-/// HardSigmoid of a copy and the one product in the Mul's order. Skipped to `done` without the flag.
+/// HardSigmoid of a copy and the one product in the Mul's order; where the program has one, the sum with a tensor
+/// of the result's dimensions (`sum`). Skipped to `done` without the flag.
 fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, u32), done: &str) {
     let (ops, alpha, beta, code) = (r.head, r.head + 1, r.head + 2, r.head + 3);
     let (address, list) = (r.record, r.record + 2);
@@ -280,6 +297,12 @@ fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, 
         out.line(&format!("s_cmp_eq_u32 s{code}, {unary}"));
         out.line(&format!("s_cbranch_scc1 .Lafter_{name}"));
     }
+    if r.sum.is_some() {
+        for (binary, name) in [(TAIL_SUM, "sum"), (TAIL_SUM_RIGHT, "sum_right")] {
+            out.line(&format!("s_cmp_eq_u32 s{code}, {binary}"));
+            out.line(&format!("s_cbranch_scc1 .Lafter_{name}"));
+        }
+    }
     for value in r.values.iter().flatten() {
         relu(out, *value);
     }
@@ -294,6 +317,13 @@ fn tail(out: &mut Source, r: &TailRegisters, channel: &dyn Fn(&mut Source, u32, 
         sigmoid(out, *value, r.sigmoid);
     }
     out.line("s_branch .Lafter_next");
+    if let Some(sum) = r.sum {
+        for (name, stream_first) in [("sum", true), ("sum_right", false)] {
+            out.label(&format!(".Lafter_{name}"));
+            sum(out, name, stream_first);
+            out.line("s_branch .Lafter_next");
+        }
+    }
     for (name, value_first) in [("hardswish", true), ("hardswish_swapped", false)] {
         out.label(&format!(".Lafter_{name}"));
         for value in r.values.iter().flatten() {
@@ -787,6 +817,7 @@ fn epilogue(out: &mut Source, tile: u32) {
             bytes: OFFSETS + 8,
             work: OFFSETS + 9,
             flags: FLAGS,
+            sum: None,
         },
         &|out, t, into| {
             out.line(&format!("s_min_u32 s{into}, {t}, s{LAST}"));
@@ -2509,6 +2540,7 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
             bytes: 56,
             work: S_WORK,
             flags: FLAGS,
+            sum: None,
         },
         &|out, t, into| {
             out.line(&format!("s_add_u32 s{into}, s{S_FIRST_OUTPUT}, {t}"));
@@ -2537,7 +2569,7 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
     out.line("s_add_u32 s4, s4, s19");
     out.line("s_addc_u32 s5, s5, 0");
     out.line(&format!("s_sub_u32 s16, s12, s{S_FIRST_OUTPUT}"));
-    out.comment("a row of whole quads stores each channel's quad at once (16-byte aligned); else pixel by pixel");
+    out.comment("a row of whole quads stores each channel's quad at once; a ragged row its whole quads so and its last lane pixel by pixel (a store of four words lies on a word's boundary, as the loads of two do)");
     out.line(&format!("s_and_b32 s19, s15, {}", pixels - 1));
     out.line("s_cmp_lg_u32 s19, 0");
     out.line("s_cbranch_scc1 .Lragged");
@@ -2557,10 +2589,36 @@ fn direct_tile_walk(file: &str, channels: u32, stride: u32) -> String {
     }
     out.line("s_branch .Ldone");
     out.label(".Lragged");
+    out.comment("a lane whose quad lies whole in the row stores it as one run of bytes; the row's last lane pixel by pixel");
     out.line("s_mov_b32 s19, exec_lo");
-    for p in 0..pixels {
+    out.line(&format!("v_cmp_lt_u32 vcc_lo, {}, v{v_inside}", pixels - 1));
+    out.line("s_and_b32 exec_lo, s19, vcc_lo");
+    out.line("s_cbranch_scc0 .Lragged_rest");
+    out.line(&format!("v_mov_b32 v{v_ragged}, v{v_at}"));
+    for t in 0..channels {
+        out.line(&format!("s_cmp_le_u32 s16, {t}"));
+        out.line("s_cbranch_scc1 .Lragged_rest");
+        for p in 0..pixels {
+            out.line(&format!("v_mov_b32 v{}, v{}", V_STORE + p, acc(t, p)));
+        }
+        out.line(&format!(
+            "global_store_dwordx4 v{v_ragged}, v[{V_STORE}:{}], s[4:5]",
+            V_STORE + pixels - 1
+        ));
+        if t + 1 < channels {
+            out.line(&format!("v_add_nc_u32 v{v_ragged}, s18, v{v_ragged}"));
+        }
+    }
+    out.label(".Lragged_rest");
+    out.comment("the compare answers the lanes of exec alone: every lane of the wave again");
+    out.line("s_mov_b32 exec_lo, s19");
+    out.line(&format!("v_cmp_ge_u32 vcc_lo, {}, v{v_inside}", pixels - 1));
+    out.line("s_and_b32 s17, s19, vcc_lo");
+    out.line("s_cbranch_scc0 .Ldone");
+    for p in 0..pixels - 1 {
         out.line(&format!("v_cmp_lt_u32 vcc_lo, {p}, v{v_inside}"));
-        out.line("s_and_b32 exec_lo, s19, vcc_lo");
+        out.line("s_and_b32 exec_lo, s17, vcc_lo");
+        out.line(&format!("s_cbranch_scc0 .Lragged_{p}"));
         out.line(&format!("v_mov_b32 v{v_ragged}, v{v_at}"));
         for t in 0..channels {
             out.line(&format!("s_cmp_le_u32 s16, {t}"));
@@ -2947,6 +3005,69 @@ pub fn pointwise() -> String {
     let tiled: Vec<Vec<u32>> = (0..channels)
         .map(|i| (0..pixels).map(|j| acc(i, j)).collect())
         .collect();
+    // the sum with a tensor: a value's element lies in the tensor where its store will lie in dst
+    let sum = |out: &mut Source, name: &str, stream_first: bool| {
+        let (tensor, moved, plane, real, entry) = (56, 44, 45, 46, 47);
+        out.comment("the tensor's address in the block, moved as dst has moved to this batch, then to the tile's first channel");
+        out.line(&format!(
+            "s_load_dwordx2 s[{tensor}:{}], s[0:1], {TAIL_TENSOR_AT:#x}",
+            tensor + 1
+        ));
+        out.line(&format!(
+            "s_load_dwordx2 s[{moved}:{}], s[0:1], 0x0",
+            moved + 1
+        ));
+        out.line("s_waitcnt lgkmcnt(0)");
+        out.line(&format!("s_sub_u32 s{moved}, s{DST}, s{moved}"));
+        out.line(&format!("s_add_u32 s{tensor}, s{tensor}, s{moved}"));
+        out.line(&format!("s_addc_u32 s{}, s{}, 0", tensor + 1, tensor + 1));
+        out.line(&format!(
+            "s_mul_i32 s{moved}, s{S_FIRST_OUTPUT}, s{S_PLANE}"
+        ));
+        out.line(&format!("s_lshl_b32 s{moved}, s{moved}, 2"));
+        out.line(&format!("s_add_u32 s{tensor}, s{tensor}, s{moved}"));
+        out.line(&format!("s_addc_u32 s{}, s{}, 0", tensor + 1, tensor + 1));
+        out.line(&format!("s_lshl_b32 s{plane}, s{S_PLANE}, 2"));
+        out.line(&format!(
+            "s_sub_u32 s{real}, s{S_OUTPUTS}, s{S_FIRST_OUTPUT}"
+        ));
+        out.line(&format!("s_mov_b32 s{entry}, exec_lo"));
+        out.comment("four channels at a time: a real channel's two pixels (the second under its mask), then the sums");
+        let tile: Vec<u32> = (0..channels).collect();
+        for (batch, four) in tile.chunks(4).enumerate() {
+            for (k, &i) in four.iter().enumerate() {
+                let loaded = V_SIGMOID + pixels * k as u32;
+                out.line(&format!("s_cmp_le_u32 s{real}, {i}"));
+                out.line(&format!("s_cbranch_scc1 .Lafter_{name}_loaded_{batch}"));
+                for j in 0..pixels {
+                    if j == 1 {
+                        out.line(&format!("s_and_b32 exec_lo, s{entry}, s{S_SECOND}"));
+                    }
+                    out.line(&format!(
+                        "global_load_dword v{}, v{V_OFFSET}, s[{tensor}:{}]{}",
+                        loaded + j,
+                        tensor + 1,
+                        if j == 1 { " offset:4" } else { "" }
+                    ));
+                }
+                out.line(&format!("s_mov_b32 exec_lo, s{entry}"));
+                out.line(&format!("s_add_u32 s{tensor}, s{tensor}, s{plane}"));
+                out.line(&format!("s_addc_u32 s{}, s{}, 0", tensor + 1, tensor + 1));
+            }
+            out.label(&format!(".Lafter_{name}_loaded_{batch}"));
+            out.line("s_waitcnt vmcnt(0)");
+            for (k, &i) in four.iter().enumerate() {
+                for j in 0..pixels {
+                    let (value, loaded) = (acc(i, j), V_SIGMOID + pixels * k as u32 + j);
+                    if stream_first {
+                        out.line(&format!("v_add_f32 v{value}, v{value}, v{loaded}"));
+                    } else {
+                        out.line(&format!("v_add_f32 v{value}, v{loaded}, v{value}"));
+                    }
+                }
+            }
+        }
+    };
     tail(
         &mut out,
         &TailRegisters {
@@ -2959,6 +3080,7 @@ pub fn pointwise() -> String {
             bytes: 60,
             work: S_WORK,
             flags: S_FLAGS,
+            sum: Some(&sum),
         },
         &|out, i, into| {
             out.line(&format!("s_add_u32 s{into}, s{S_FIRST_OUTPUT}, {i}"));
@@ -2989,25 +3111,43 @@ pub fn pointwise() -> String {
     out.line(&format!("s_add_u32 s{DST}, s{DST}, s{S_WORK}"));
     out.line(&format!("s_addc_u32 s{}, s{}, 0", DST + 1, DST + 1));
     out.line(&format!("s_lshl_b32 s{S_LAST}, s{S_PLANE}, 2"));
-    for j in 0..pixels {
-        out.line(&format!("s_mov_b32 s{W}, s{DST}"));
-        out.line(&format!("s_mov_b32 s{}, s{}", W + 1, DST + 1));
-        if j == 1 {
-            out.line(&format!("s_and_b32 exec_lo, exec_lo, s{S_SECOND}"));
+    // a lane's two pixels lie side by side, so the lanes that hold both store them as one run of
+    // bytes; a lane with the first alone (the last of an odd plane) stores its one
+    out.line(&format!("s_mov_b32 s{S_WORK}, exec_lo"));
+    out.line(&format!("s_mov_b32 s{W}, s{DST}"));
+    out.line(&format!("s_mov_b32 s{}, s{}", W + 1, DST + 1));
+    out.line(&format!("s_and_b32 exec_lo, s{S_WORK}, s{S_SECOND}"));
+    out.line("s_cbranch_scc0 .Lstored_0");
+    for i in 0..channels {
+        out.line(&format!("s_cmp_le_u32 s{S_VALID}, {i}"));
+        out.line("s_cbranch_scc1 .Lstored_0");
+        for j in 0..pixels {
+            out.line(&format!("v_mov_b32 v{}, v{}", V_SIGMOID + j, acc(i, j)));
         }
-        for i in 0..channels {
-            out.line(&format!("s_cmp_le_u32 s{S_VALID}, {i}"));
-            out.line(&format!("s_cbranch_scc1 .Lstored_{j}"));
-            out.line(&format!(
-                "global_store_dword v{V_OFFSET}, v{}, s[{W}:{}]{}",
-                acc(i, j),
-                W + 1,
-                if j == 1 { " offset:4" } else { "" }
-            ));
-            out.line(&format!("s_add_u32 s{W}, s{W}, s{S_LAST}"));
-            out.line(&format!("s_addc_u32 s{}, s{}, 0", W + 1, W + 1));
-        }
-        out.label(&format!(".Lstored_{j}"));
+        out.line(&format!(
+            "global_store_dwordx2 v{V_OFFSET}, v[{}:{}], s[{W}:{}]",
+            V_SIGMOID,
+            V_SIGMOID + 1,
+            W + 1
+        ));
+        out.line(&format!("s_add_u32 s{W}, s{W}, s{S_LAST}"));
+        out.line(&format!("s_addc_u32 s{}, s{}, 0", W + 1, W + 1));
+    }
+    out.label(".Lstored_0");
+    out.line(&format!("s_mov_b32 s{W}, s{DST}"));
+    out.line(&format!("s_mov_b32 s{}, s{}", W + 1, DST + 1));
+    out.line(&format!("s_and_not1_b32 exec_lo, s{S_WORK}, s{S_SECOND}"));
+    out.line("s_cbranch_scc0 .Ldone");
+    for i in 0..channels {
+        out.line(&format!("s_cmp_le_u32 s{S_VALID}, {i}"));
+        out.line("s_cbranch_scc1 .Ldone");
+        out.line(&format!(
+            "global_store_dword v{V_OFFSET}, v{}, s[{W}:{}]",
+            acc(i, 0),
+            W + 1
+        ));
+        out.line(&format!("s_add_u32 s{W}, s{W}, s{S_LAST}"));
+        out.line(&format!("s_addc_u32 s{}, s{}, 0", W + 1, W + 1));
     }
     out.label(".Ldone");
     out.line("s_endpgm");

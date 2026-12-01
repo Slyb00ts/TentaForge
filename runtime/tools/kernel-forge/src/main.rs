@@ -3626,6 +3626,21 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GRAPH_CONV_TAIL_SIGMOID",
         },
         HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_SUM),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_SUM",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_SUM_RIGHT),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_SUM_RIGHT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_conv::TAIL_TENSOR_AT),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_CONV_TAIL_TENSOR_AT",
+        },
+        HostConstant {
             generated: u64::from(kernels::graph_conv::TAIL_AT),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_CONV_TAIL_AT",
