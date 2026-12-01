@@ -423,6 +423,38 @@ fn a_linear_resize_is_admitted_from_version_eight_by_a_table_of_it() {
             Some(GraphRefusal::DtypeNotRealized { node: 0 }),
         );
     }
+    // who runs it on a card: the backends of one table, which names the registry's backends
+    use tenta_schedule::graph::{
+        AMD_QUEUE_BACKEND_ID, APPLE_GRAPH_BACKEND_ID, NVIDIA_GRAPH_BACKEND_ID,
+        RESIZE_LINEAR_BACKENDS, backend_realizations,
+    };
+    assert_eq!(
+        RESIZE_LINEAR_BACKENDS.to_vec(),
+        tenta_ir::onnx_registry::RESIZE_LINEAR_GPU_CLASSES
+            .iter()
+            .map(|(backend, _)| *backend)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(RESIZE_LINEAR_BACKENDS, [AMD_QUEUE_BACKEND_ID]);
+    for backend in [
+        AMD_QUEUE_BACKEND_ID,
+        NVIDIA_GRAPH_BACKEND_ID,
+        APPLE_GRAPH_BACKEND_ID,
+    ] {
+        let admitted = admit(8, &head, &backend_realizations(backend), 1);
+        if RESIZE_LINEAR_BACKENDS.contains(&backend) {
+            assert_eq!(
+                admitted.expect("a backend of the table").nodes,
+                program.nodes
+            );
+        } else {
+            assert_eq!(
+                admitted.err(),
+                Some(GraphRefusal::DtypeNotRealized { node: 0 }),
+                "{backend}"
+            );
+        }
+    }
     // an integer plane is not interpolated, though the table copies a nearest Resize of it
     let mut integers = head.clone();
     for value in &mut integers.values {

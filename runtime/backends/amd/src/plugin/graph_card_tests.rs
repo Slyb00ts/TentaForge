@@ -3229,6 +3229,11 @@ pub(super) mod onnx_writer {
         body
     }
 
+    /// A text attribute (`AttributeProto.s`, field 4; type STRING = 3).
+    pub fn text_attribute(name: &str, value: &str) -> Vec<u8> {
+        [ld(1, name.as_bytes()), ld(4, value.as_bytes()), vi(20, 3)].concat()
+    }
+
     pub fn ints_attribute(name: &str, values: &[i64]) -> Vec<u8> {
         let mut body = ld(1, name.as_bytes());
         body.extend(values.iter().flat_map(|v| vi(8, *v as u64)));
@@ -4905,6 +4910,200 @@ fn a_port_of_bytes_answers_the_float_ports_bits_on_the_card() {
             (0, 0),
             "{mode}"
         );
+        assert!(loan.settle().is_ok(), "{mode}");
+    });
+}
+
+// ---- the linear Resize through the one entry (profile version 8; ADR-0045 amendment of 2026-12-01) ----
+
+/// **A linear Resize runs through the graph executor and answers the definition** in both hosting modes: by `scales` that
+/// differ by axis, by a constant `sizes` (the palm detector's form, lowered at the load), and beside a nearest Resize of the
+/// same value under one Add (the nearest one is the Add's gather, fusion F2; the linear one keeps its dispatch). Each answer
+/// is the CPU oracle's (`tenta_backend_cpu::graph_kernels::resize_linear_f32`) bit for bit, two NaNs agreeing; the values
+/// carry NaN, both infinities, both zeros and subnormals.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn a_linear_resize_runs_through_the_executor_and_answers_the_definition() {
+    use onnx_writer::{floats as float_tensor, int64s, model_at, node, text_attribute, value_info};
+    use tenta_backend_cpu::graph_kernels as cpu;
+    let linear = || {
+        vec![
+            text_attribute("coordinate_transformation_mode", "half_pixel"),
+            text_attribute("mode", "linear"),
+        ]
+    };
+    let oracle = |x: &[f32], dims: [u64; 4], (sh, sw): (u64, u64)| -> Vec<f32> {
+        let out = [dims[0], dims[1], dims[2] * sh, dims[3] * sw];
+        let mut want = vec![0_u8; out.iter().product::<u64>() as usize * 4];
+        let bits = [1.0_f32, 1.0, sh as f32, sw as f32].map(f32::to_bits);
+        assert!(cpu::resize_linear_f32(
+            &bytes_of(x),
+            cpu::Dims::of(&dims).expect("dims"),
+            &bits,
+            &mut want,
+            cpu::Dims::of(&out).expect("dims"),
+        ));
+        floats(&want)
+    };
+    let mut state = 0x8e51_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut values = |count: u64| -> Vec<f32> {
+        (0..count)
+            .map(|_| match next() % 23 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => 0.0,
+                4 => -0.0,
+                5 => f32::from_bits((next() % 0x007f_ffff) as u32 + 1),
+                6 => -f32::from_bits((next() % 0x007f_ffff) as u32 + 1),
+                _ => (next() >> 40) as f32 / (1_u64 << 20) as f32 - 8.0,
+            })
+            .collect()
+    };
+    // (the model, the input's shape, the result's shape, what the result is)
+    type Want = Box<dyn Fn(&[f32]) -> Vec<f32>>;
+    type Case = (&'static str, Vec<u8>, [u64; 4], [u64; 4], Want);
+    let mut cases: Vec<Case> = Vec::new();
+    for (dims, scales) in [
+        ([2_u64, 3, 5, 7], (2_u64, 3_u64)),
+        ([1, 24, 48, 48], (2, 2)),
+        ([1, 4, 9, 1], (1, 4)),
+    ] {
+        let out = [dims[0], dims[1], dims[2] * scales.0, dims[3] * scales.1];
+        cases.push((
+            "scales",
+            model_at(
+                11,
+                &[node("Resize", &["x", "roi", "scales"], &["y"], &linear())],
+                &[
+                    float_tensor("roi", &[0], &[]),
+                    float_tensor(
+                        "scales",
+                        &[4],
+                        &[1.0, 1.0, scales.0 as f32, scales.1 as f32],
+                    ),
+                ],
+                &[value_info("x", &dims)],
+                &value_info("y", &out),
+            ),
+            dims,
+            out,
+            Box::new(move |x| oracle(x, dims, scales)),
+        ));
+    }
+    for dims in [[1_u64, 256, 6, 6], [1, 256, 12, 12]] {
+        let out = [dims[0], dims[1], dims[2] * 2, dims[3] * 2];
+        cases.push((
+            "sizes",
+            model_at(
+                11,
+                &[node(
+                    "Resize",
+                    &["x", "roi", "scales", "sizes"],
+                    &["y"],
+                    &linear(),
+                )],
+                &[
+                    float_tensor("roi", &[0], &[]),
+                    float_tensor("scales", &[0], &[]),
+                    int64s("sizes", &[4], &out.map(|extent| extent as i64)),
+                ],
+                &[value_info("x", &dims)],
+                &value_info("y", &out),
+            ),
+            dims,
+            out,
+            Box::new(move |x| oracle(x, dims, (2, 2))),
+        ));
+    }
+    {
+        let dims = [1_u64, 3, 10, 6];
+        let out = [1_u64, 3, 20, 12];
+        let twice = || float_tensor("twice", &[4], &[1.0, 1.0, 2.0, 2.0]);
+        cases.push((
+            "beside a nearest Resize",
+            model_at(
+                11,
+                &[
+                    node(
+                        "Resize",
+                        &["x", "roi", "twice"],
+                        &["m"],
+                        &[
+                            text_attribute("coordinate_transformation_mode", "asymmetric"),
+                            text_attribute("mode", "nearest"),
+                            text_attribute("nearest_mode", "floor"),
+                        ],
+                    ),
+                    node("Resize", &["x", "roi", "twice"], &["l"], &linear()),
+                    node("Add", &["m", "l"], &["y"], &[]),
+                ],
+                &[float_tensor("roi", &[0], &[]), twice()],
+                &[value_info("x", &dims)],
+                &value_info("y", &out),
+            ),
+            dims,
+            out,
+            Box::new(move |x| {
+                let smooth = oracle(x, dims, (2, 2));
+                let (h, w) = (dims[2] as usize, dims[3] as usize);
+                smooth
+                    .iter()
+                    .enumerate()
+                    .map(|(index, l)| {
+                        let (plane, rest) = (index / (4 * h * w), index % (4 * h * w));
+                        let (row, column) = (rest / (2 * w) / 2, rest % (2 * w) / 2);
+                        x[plane * h * w + row * w + column] + l
+                    })
+                    .collect()
+            }),
+        ));
+    }
+    both_modes(|hosted, mode| {
+        let loan = hosted.source();
+        let source = loan.current().expect("the operation");
+        let charges = Arc::new(GraphCharges::of_limits(GraphAccountLimits {
+            host: UNREACHED_LIMIT,
+            device: Some(UNREACHED_LIMIT),
+        }));
+        let mut session = hosted.session(Arc::clone(&charges));
+        for (label, bytes, dims, out, want) in &cases {
+            let graph = session
+                .load_onnx(&source, bytes, Vec::new(), 1, 1)
+                .unwrap_or_else(|f| panic!("{mode}: {label} {dims:?}: {:?}", f.cause));
+            for _ in 0..2 {
+                let x = values(dims.iter().product());
+                let inputs = [HostTensor {
+                    dtype: DTYPE_F32,
+                    dims: dims.to_vec(),
+                    bytes: bytes_of(&x),
+                }];
+                let answer = run_host(&mut session, &source, &graph, 0, &inputs).expect("a run");
+                assert_eq!(answer[0].dims, out.to_vec(), "{mode}: {label}");
+                let (got, want) = (floats(&answer[0].bytes), want(&x));
+                assert_eq!(got.len(), want.len(), "{mode}: {label}");
+                for (index, (y, r)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        same(*y, *r),
+                        "{mode}: {label} {dims:?} element {index}: {y:e} ({:#010x}) against {r:e} ({:#010x})",
+                        y.to_bits(),
+                        r.to_bits()
+                    );
+                }
+            }
+            session
+                .release(&source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+        }
+        drop(session);
+        assert_eq!(charges.charged(), 0, "{mode}: every charge came back");
         assert!(loan.settle().is_ok(), "{mode}");
     });
 }

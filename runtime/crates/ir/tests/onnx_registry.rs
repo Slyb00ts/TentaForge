@@ -156,11 +156,19 @@ fn c1_the_original_entries_resolve_with_the_golden_identities_and_rules() {
             .map(|r| r.target.clone())
             .collect()
     };
+    // the wider entry is the CPU's and the backends' whose kernel holds the definition's bits: AMD
+    let amd = BackendId::new(tenta_ir::onnx_registry::AMD_BACKEND_ID).expect("backend");
     assert_eq!(
         natives(wide),
-        [RealizationTarget::NativeRegion(cpu.clone())]
+        [
+            RealizationTarget::NativeRegion(amd),
+            RealizationTarget::NativeRegion(cpu.clone())
+        ]
     );
-    assert_eq!(tenta_ir::onnx_registry::RESIZE_LINEAR_GPU_CLASSES.len(), 0);
+    assert_eq!(
+        tenta_ir::onnx_registry::RESIZE_LINEAR_GPU_CLASSES,
+        [(tenta_ir::onnx_registry::AMD_BACKEND_ID, "exact")]
+    );
     // the original keeps every backend's claim
     assert_eq!(natives(narrow).len(), 4);
     // Registering twice is idempotent: the same declarations answer the same identities.

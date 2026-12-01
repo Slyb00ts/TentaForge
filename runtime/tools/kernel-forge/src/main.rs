@@ -796,6 +796,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::graph_gather::resize_nearest(),
             "graph_resize_nearest_gfx1201_v1.s",
         ),
+        // The linear Resize (ADR-0045 amendment of 2026-12-01, profile version 8).
+        "graph-resize-linear" => (
+            kernels::graph_resize_linear::write(),
+            "graph_resize_linear_gfx1201_v1.s",
+        ),
         "graph-add" => (kernels::graph_gather::add(), "graph_add_gfx1201_v1.s"),
         "graph-unary" => (kernels::graph_unary::write(), "graph_unary_gfx1201_v1.s"),
         // Profile version 3 (BatchNormalization, GlobalAveragePool, ConvTranspose).
@@ -1337,6 +1342,7 @@ const EVERY: &[(&str, &str)] = &[
     ("graph-conv-direct", "graph_conv_direct"),
     ("graph-maxpool", "graph_maxpool"),
     ("graph-resize-nearest", "graph_resize_nearest"),
+    ("graph-resize-linear", "graph_resize_linear"),
     ("graph-add", "graph_add"),
     ("graph-unary", "graph_unary"),
     ("graph-copy-strided", "graph_copy_strided"),
@@ -3799,6 +3805,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::graph_gather::AXIS_RECORD_BYTES),
             host: "backends/amd/src/emitter/graph_program.rs",
             constant: "GRAPH_AXIS_RECORD_BYTES",
+        },
+        HostConstant {
+            generated: u64::from(kernels::graph_resize_linear::TAP_ENTRY_BYTES),
+            host: "backends/amd/src/emitter/graph_program.rs",
+            constant: "GRAPH_RESIZE_TAP_BYTES",
         },
         // **The two the geometry table did not carry until `TF-P02-047` stage five.** Both are
         // multiplied into the prefill attention's address arithmetic as immediates, and the prefill

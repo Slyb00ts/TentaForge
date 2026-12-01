@@ -44,6 +44,7 @@ pub mod graph_conv;
 pub mod graph_gather;
 pub mod graph_math;
 pub mod graph_pool;
+pub mod graph_resize_linear;
 pub mod graph_transcend;
 pub mod graph_unary;
 #[cfg(test)]

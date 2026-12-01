@@ -92,9 +92,10 @@ use crate::emitter::graph_program::{
     GRAPH_CHAIN_RECORD_BYTES, GRAPH_CODE_BYTES, GRAPH_COPY_SCATTER, GRAPH_COPY_SIGMOID,
     GRAPH_MODULE_BYTES, GRAPH_THREADS, GatherArguments, GatherGeometry, GlobalPoolArguments,
     GraphArgumentError, GraphConvShape, GraphKernel, GraphPoolShape, LayerNormArguments,
-    MatMulArguments, PickResult, PoolArguments, RowPickArguments, SoftmaxArguments,
-    TranscendArguments, TranscendOperation, TransposeTileArguments, UnaryArguments, UnaryOperation,
-    conv_tail_sums_a_tensor, row_major_strides, slice_axis, swaps_last_two,
+    MatMulArguments, PickResult, PoolArguments, ResizeLinearArguments, RowPickArguments,
+    SoftmaxArguments, TranscendArguments, TranscendOperation, TransposeTileArguments,
+    UnaryArguments, UnaryOperation, conv_tail_sums_a_tensor, resize_linear_block,
+    row_major_strides, slice_axis, swaps_last_two,
 };
 use crate::kernels::chunk::{DEVICE_ALLOCATION_GRANULE_BYTES, DRIVER_HEADROOM_BYTES};
 use crate::memory::{ChargedAs, MemoryBuffer, MemoryKind};
@@ -125,8 +126,8 @@ use tenta_schedule::graph::{
     GraphOp, GraphProgram, GraphRefusal, GroupMember, GroupRole, GroupSource, GroupStep, PadFold,
     PadFolding, PadStep, PlacedCopy, PlacedStep, Space, StagingLayout, StepGrouping, ValueLocation,
     admit, backend_realizations, dispatch_access, dispatch_order, fold_pads, fuse, fuse_views,
-    group_steps, place_copies, program_geometry_bytes, program_host_staging_bytes, slice_run,
-    step_dispatches, step_geometry_bytes,
+    group_steps, place_copies, program_geometry_bytes, program_host_staging_bytes,
+    resize_linear_axis, slice_run, step_dispatches, step_geometry_bytes,
 };
 
 #[cfg(test)]
@@ -248,10 +249,11 @@ fn hash_repr(hash: &ContentHash) -> Result<ContentHashRepr, CardGraphError> {
 /// Softmax-11, Sqrt, Squeeze, Sub and Unsqueeze added), version 5 (Softmax-13 and Split, which
 /// the shared compile expands into Transpose, Slice and the last-axis Softmax) and version 6 (Cast,
 /// Clip, Cos, Equal, Erf, Exp, PRelu, Reciprocal, Sin, Softplus, Tanh, Where and the wider Conv-11:
-/// one-dimensional, grouped and dilated; ADR-0045 amendments of 2026-11-01) and version 7 (Supertonic-3's
+/// one-dimensional, grouped and dilated; ADR-0045 amendments of 2026-11-01), version 7 (Supertonic-3's
 /// structural operators: ConstantOfShape, the constant list, Expand, Gather as an embedding lookup,
-/// Gemm, LayerNormalization, Pad, ReduceSum and Tile).
-const PROFILE_VERSIONS: [u32; 7] = [1, 2, 3, 4, 5, 6, 7];
+/// Gemm, LayerNormalization, Pad, ReduceSum and Tile) and version 8 (the linear Resize over
+/// `half_pixel`; ADR-0045 amendment of 2026-12-01).
+const PROFILE_VERSIONS: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
 /// The profile of `version` this backend loads graphs under: `onnx-graph` with the S2 grammar and
 /// that version's schema table.
@@ -297,7 +299,7 @@ pub(crate) fn is_graph_profile(requested: &ProfileRefRepr) -> bool {
     graph_profile_version(requested).is_some()
 }
 
-/// **The `onnx-graph` capability row of the requested profile** (packet §7; versions 1 to 7): fixed
+/// **The `onnx-graph` capability row of the requested profile** (packet §7; versions 1 to 8): fixed
 /// code 0 (`f32`) only, no registry code, schedule class 1.
 ///
 /// # Errors
@@ -367,6 +369,11 @@ enum CardOp {
         operand: usize,
     },
     Resize {
+        scales: Vec<f32>,
+    },
+    /// The linear Resize of profile version 8 (ADR-0045 amendment of 2026-12-01): the planes of
+    /// `[N, C, H, W]` through the host's taps (`tenta_schedule::graph::resize_linear_axis`).
+    ResizeLinear {
         scales: Vec<f32>,
     },
     /// Transpose, with F3's Sigmoid epilogue when `sigmoid`.
@@ -3101,6 +3108,18 @@ fn plan_folded(
                             scales: scales_of(scales),
                         },
                     ),
+                    (
+                        GraphOp::Resize {
+                            scales,
+                            linear: true,
+                        },
+                        Epilogue::None,
+                    ) => (
+                        GraphKernel::ResizeLinear,
+                        CardOp::ResizeLinear {
+                            scales: scales_of(scales),
+                        },
+                    ),
                     (GraphOp::Transpose { perm }, Epilogue::None | Epilogue::Sigmoid) => (
                         if *epilogue == Epilogue::None && swaps_last_two(perm) {
                             GraphKernel::TransposeTile
@@ -3538,6 +3557,7 @@ enum CardArgs {
     LayerNorm(LayerNormArguments),
     TransposeTile(TransposeTileArguments),
     RowPick(RowPickArguments),
+    ResizeLinear(ResizeLinearArguments),
 }
 
 impl CardArgs {
@@ -3558,6 +3578,7 @@ impl CardArgs {
             Self::LayerNorm(args) => args.kernarg(),
             Self::TransposeTile(args) => args.kernarg(),
             Self::RowPick(args) => args.kernarg(),
+            Self::ResizeLinear(args) => args.kernarg(),
         }
     }
 
@@ -3578,6 +3599,7 @@ impl CardArgs {
             Self::LayerNorm(args) => args.workgroups(),
             Self::TransposeTile(args) => args.workgroups(),
             Self::RowPick(args) => args.workgroups(),
+            Self::ResizeLinear(args) => args.workgroups(),
         }
     }
 }
@@ -3968,6 +3990,36 @@ fn build_step(
         CardOp::Resize { scales } => {
             let x = read(0)?;
             gather(GatherGeometry::resize(&dims(x)?, scales)?, [x, x], 1, 0)?
+        }
+        CardOp::ResizeLinear { scales } => {
+            let x = read(0)?;
+            let x_dims = dims(x)?;
+            // the plane alone is interpolated: the batch and the channels are the value's
+            let (&[n, c, h, w], &[.., sh, sw], &[out_n, out_c, rows, columns]) =
+                (x_dims.as_slice(), scales.as_slice(), out_dims.as_slice())
+            else {
+                return Err(CardGraphError::Invalid("a linear Resize takes NCHW"));
+            };
+            if (n, c) != (out_n, out_c) {
+                return Err(CardGraphError::Invalid(
+                    "a linear Resize's result is not its value's planes",
+                ));
+            }
+            let (Some(row_taps), Some(column_taps)) = (
+                resize_linear_axis(h, rows, sh),
+                resize_linear_axis(w, columns, sw),
+            ) else {
+                return Err(CardGraphError::Invalid("a linear Resize's scale"));
+            };
+            let block = resize_linear_block(w, &row_taps, &column_taps)?;
+            let args =
+                ResizeLinearArguments::new(dst, at(x)?, geometry_address, &x_dims, rows, columns)?;
+            if block.len() as u64 != args.block_bytes() || args.block_bytes() > step.geometry.1 {
+                return Err(CardGraphError::Invalid(
+                    "a linear Resize's taps are not its slot's",
+                ));
+            }
+            (CardArgs::ResizeLinear(args), Some(StepBlock::Bytes(block)))
         }
         CardOp::Mul => {
             let (a, b) = (read(0)?, read(1)?);

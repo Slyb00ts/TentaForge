@@ -24,9 +24,9 @@ use super::graph_program::{
     EmbeddingArguments, GRAPH_ADD_DIV, GRAPH_ADD_EQUAL, GRAPH_ADD_MUL, GRAPH_ADD_PRELU,
     GRAPH_ADD_SUB, GRAPH_COPY_SCATTER, GRAPH_COPY_SIGMOID, GRAPH_MODULE_BYTES, GatherArguments,
     GatherGeometry, GlobalPoolArguments, GraphConvShape, GraphKernel, GraphPoolShape,
-    LayerNormArguments, MatMulArguments, PickResult, PoolArguments, RowPickArguments,
-    SoftmaxArguments, TranscendArguments, TranscendOperation, TransposeTileArguments,
-    UnaryArguments, UnaryOperation,
+    LayerNormArguments, MatMulArguments, PickResult, PoolArguments, ResizeLinearArguments,
+    RowPickArguments, SoftmaxArguments, TranscendArguments, TranscendOperation,
+    TransposeTileArguments, UnaryArguments, UnaryOperation, resize_linear_block,
 };
 use crate::aql::{FenceScope, KernelDispatchPacket};
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -6624,4 +6624,146 @@ fn diagnostic_a_sigmoid_into_host_memory_against_a_copy() {
         into_device + copy_us
     );
     assert_eq!(differing, 0);
+}
+
+/// The linear Resize of `x` (`[N, C, H, W]`) to planes of `rows` by `columns` on the card, its taps the host's.
+fn resize_linear_on_card(
+    card: &mut Card,
+    x: &[f32],
+    dims: [u64; 4],
+    (rows, columns): (u64, u64),
+    (sh, sw): (f32, f32),
+) -> io::Result<Vec<f32>> {
+    use tenta_schedule::graph::resize_linear_axis;
+    let other = |error| io::Error::other(format!("{error:?}"));
+    let (Some(row_taps), Some(column_taps)) = (
+        resize_linear_axis(dims[2], rows, sh),
+        resize_linear_axis(dims[3], columns, sw),
+    ) else {
+        return Err(io::Error::other("a scale the definition refuses"));
+    };
+    let block = resize_linear_block(dims[3], &row_taps, &column_taps).map_err(other)?;
+    let src = card.upload(&bytes_of(x))?;
+    let taps = card.upload(&block)?;
+    let dst = card.output((dims[0] * dims[1] * rows * columns) as usize * 4)?;
+    let arguments =
+        ResizeLinearArguments::new(dst.va, src.va, taps.va, &dims, rows, columns).map_err(other)?;
+    assert_eq!(arguments.block_bytes(), block.len() as u64);
+    card.run(
+        GraphKernel::ResizeLinear,
+        arguments.workgroups(),
+        &arguments.kernarg(),
+    )?;
+    let out = floats(&card.read(dst)?);
+    card.release();
+    Ok(out)
+}
+
+/// **The linear Resize holds the definition's bits on the card** (profile version 8; ADR-0045 amendment of 2026-12-01):
+/// against the CPU oracle (`tenta_backend_cpu::graph_kernels::resize_linear_f32`, which is
+/// `tenta_schedule::graph::resize_linear_plane` plane by plane) in every bit, a NaN's payload too, on the palm detector's two planes,
+/// MoveNet's, scales that differ by axis, a scale of one, planes of one row, one column and one element, and counts on
+/// both sides of a workgroup's edge; the values carry NaN, both infinities, both zeros, subnormals and the largest
+/// numbers, so a fused product, the other association and a tap read by a zero weight would each give other bits. A
+/// plane alone is the same bits as among the planes of a batch.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_linear_resize_is_the_definition_on_the_card() {
+    use tenta_backend_cpu::graph_kernels as cpu;
+    let mut card = Card::open().expect("the card opens");
+    let dims_of = |dims: &[u64]| cpu::Dims::of(dims).expect("dims");
+    let oracle = |x: &[f32], dims: [u64; 4], scales: (u32, u32)| {
+        let out = [
+            dims[0],
+            dims[1],
+            dims[2] * u64::from(scales.0),
+            dims[3] * u64::from(scales.1),
+        ];
+        let mut want = vec![0_u8; out.iter().product::<u64>() as usize * 4];
+        let bits = [
+            1.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            (scales.0 as f32).to_bits(),
+            (scales.1 as f32).to_bits(),
+        ];
+        assert!(cpu::resize_linear_f32(
+            &bytes_of(x),
+            dims_of(&dims),
+            &bits,
+            &mut want,
+            dims_of(&out),
+        ));
+        (want, (out[2], out[3]))
+    };
+    let mut seed = 0x8e51_0000_u64;
+    for (dims, scales) in [
+        ([1_u64, 256, 6, 6], (2_u32, 2_u32)),
+        ([1, 256, 12, 12], (2, 2)),
+        ([1, 24, 48, 48], (2, 2)),
+        ([2, 3, 5, 7], (2, 3)),
+        ([2, 3, 5, 7], (3, 1)),
+        ([2, 3, 5, 7], (1, 2)),
+        ([1, 2, 7, 5], (1, 1)),
+        ([3, 1, 1, 9], (2, 2)),
+        ([1, 3, 9, 1], (4, 4)),
+        ([1, 1, 1, 1], (4, 3)),
+        ([1, 1, 8, 8], (2, 2)),
+        ([1, 1, 8, 16], (2, 1)),
+        ([1, 1, 3, 43], (1, 2)),
+        ([1, 5, 17, 13], (5, 3)),
+    ] {
+        let count = dims.iter().product::<u64>() as usize;
+        for (label, x) in [
+            ("specials", {
+                seed += 1;
+                specials(seed, count)
+            }),
+            ("finite", {
+                seed += 1;
+                finite(seed, count)
+            }),
+        ] {
+            let (want, plane) = oracle(&x, dims, scales);
+            let got = resize_linear_on_card(
+                &mut card,
+                &x,
+                dims,
+                plane,
+                (scales.0 as f32, scales.1 as f32),
+            )
+            .expect("the linear Resize");
+            // every bit, a NaN's payload included: which operand of a sum is the first is the definition's
+            bit_for_bit(
+                &format!("resize_linear_{dims:?}_x{scales:?}_{label}"),
+                GraphKernel::ResizeLinear,
+                &got,
+                &want,
+                true,
+            );
+        }
+    }
+    // a plane alone is the same bits as among the planes of a batch
+    let dims = [4_u64, 3, 9, 11];
+    let x = specials(0x8e51_ffff, dims.iter().product::<u64>() as usize);
+    let plane = (18_u64, 33_u64);
+    let all = resize_linear_on_card(&mut card, &x, dims, plane, (2.0, 3.0)).expect("the batch");
+    let (in_plane, out_plane) = (9 * 11, (plane.0 * plane.1) as usize);
+    for index in 0..12 {
+        let alone = resize_linear_on_card(
+            &mut card,
+            &x[index * in_plane..(index + 1) * in_plane],
+            [1, 1, 9, 11],
+            plane,
+            (2.0, 3.0),
+        )
+        .expect("a plane alone");
+        let among = &all[index * out_plane..(index + 1) * out_plane];
+        assert!(
+            alone
+                .iter()
+                .zip(among)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "plane {index} alone and in the batch"
+        );
+    }
 }

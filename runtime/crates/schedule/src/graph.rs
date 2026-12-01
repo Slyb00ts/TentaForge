@@ -3438,22 +3438,37 @@ pub const GPU_F32_REALIZATIONS: RealizationTable = RealizationTable {
     profile: 7,
 };
 
+/// **The GPU backends whose kernel runs the linear Resize** (ADR-0045 amendment of 2026-12-01, decision 8): each admits by
+/// profile version 8 and loads it. The registry's `tenta_ir::onnx_registry::RESIZE_LINEAR_GPU_CLASSES` names the same
+/// backends with the class of their sums (held equal by `onnx_graph_program`'s control): a backend is written into both
+/// when its kernel holds the definition's bits on its device.
+pub const RESIZE_LINEAR_BACKENDS: [&str; 1] = [AMD_QUEUE_BACKEND_ID];
+
 /// **The table a GPU backend admits by** (ADR-0045 amendment of 2026-11-30, the byte input, decision 6): the shared table, and
 /// a row a backend for what its kernels add. AMD, NVIDIA and the Apple GPU take an input port of bytes (the byte, code 100):
 /// each has the kernel that reads a byte's value from the planner's table ([`crate::byte_input`]). The host admits a head by
 /// the same table before a load begins, so a head a backend would refuse is refused before the device is asked.
 #[must_use]
 pub fn backend_realizations(backend_id: &str) -> RealizationTable {
+    let profile = if RESIZE_LINEAR_BACKENDS.contains(&backend_id) {
+        RESIZE_LINEAR_PROFILE
+    } else {
+        GPU_F32_REALIZATIONS.profile
+    };
     if backend_id == AMD_QUEUE_BACKEND_ID
         || backend_id == NVIDIA_GRAPH_BACKEND_ID
         || backend_id == APPLE_GRAPH_BACKEND_ID
     {
         RealizationTable {
             port_dtypes: &[66, 98, 100],
+            profile,
             ..GPU_F32_REALIZATIONS
         }
     } else {
-        GPU_F32_REALIZATIONS
+        RealizationTable {
+            profile,
+            ..GPU_F32_REALIZATIONS
+        }
     }
 }
 

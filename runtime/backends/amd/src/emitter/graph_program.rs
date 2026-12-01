@@ -23,6 +23,7 @@
 //! count, offset or word at or past 2³⁰, [`GRAPH_ELEMENT_LIMIT`]) is refused here, before anything is dispatched.
 
 use super::{Emitter, EmitterError, NativeModule};
+use tenta_schedule::graph::LinearTap;
 
 /// Threads of every graph program's workgroup; `kernel-forge --check` binds it to the generator.
 pub(crate) const GRAPH_THREADS: u32 = 256;
@@ -80,11 +81,12 @@ const _: () = assert!(GRAPH_POOL_TREE_PARTIALS == GRAPH_THREADS);
 /// Bytes one graph program's code object is given: the shared list's slot, so a module fits.
 pub(crate) const GRAPH_MODULE_BYTES: u64 = crate::kernels::program::MODULE_BYTES;
 
-/// **The per-load graph code buffer**: one slot a program, `28 × 36,864 = 1,032,192` bytes (the S6
+/// **The per-load graph code buffer**: one slot a program, `29 × 36,864 = 1,069,056` bytes (the S6
 /// packet's eight, profile version 3's three, version 4's two, version 6's four, version 7's two, the
 /// elementwise chain and the tiled Transpose of the TF-P02-082 performance slice, the row pick of
 /// TF-P02-104, the Conv patch matrix of the YOLOX lowering, the tiled direct Conv of the PP-OCR
-/// detector and the narrow pointwise wave); still one 2 MiB granule of the card.
+/// detector, the narrow pointwise wave and the linear Resize of profile version 8); still one 2 MiB
+/// granule of the card.
 /// Slice S6-AMD-2 allocates it per load.
 pub(crate) const GRAPH_CODE_BYTES: u64 = GRAPH_MODULE_BYTES * GraphKernel::COUNT as u64;
 
@@ -105,7 +107,7 @@ pub(crate) const GRAPH_ELEMENT_LIMIT: u64 = 1 << 30;
 /// hundred entries. A geometry past it is refused before any map exists.
 pub(crate) const GRAPH_TABLE_ENTRY_LIMIT: u64 = 1 << 24;
 
-const _: () = assert!(GRAPH_CODE_BYTES == 1_032_192);
+const _: () = assert!(GRAPH_CODE_BYTES == 1_069_056);
 
 /// **Every tensor-graph program**, one realization each (the S6 packet's table, section 4).
 ///
@@ -185,10 +187,13 @@ pub(crate) enum GraphKernel {
     /// [`Self::ConvPointwise`] with four output channels a wave (TF-P02-104): twice the waves, each
     /// half as long, the weights of two chunks a load. The same sums, so the same bits.
     ConvPointwiseNarrow,
+    /// Resize-11, linear over `half_pixel` (profile version 8; ADR-0045 amendment of 2026-12-01): four
+    /// taps a result element through the host's tap tables, the definition's sums.
+    ResizeLinear,
 }
 
 impl GraphKernel {
-    pub const COUNT: usize = 28;
+    pub const COUNT: usize = 29;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::ConvPointwise,
@@ -219,6 +224,7 @@ impl GraphKernel {
         Self::ConvDirectTileStrided,
         Self::ConvDirectTileStridedNarrow,
         Self::ConvPointwiseNarrow,
+        Self::ResizeLinear,
     ];
 
     /// Whether the program runs a Conv's tail ([`GRAPH_CONV_TAIL`]): the pointwise wave, the direct
@@ -293,6 +299,7 @@ impl GraphKernel {
             Self::ConvDirectTileStrided => 25,
             Self::ConvDirectTileStridedNarrow => 26,
             Self::ConvPointwiseNarrow => 27,
+            Self::ResizeLinear => 28,
         }
     }
 
@@ -328,6 +335,7 @@ impl GraphKernel {
             Self::ConvDirectTileStrided => "graph_conv_direct_tile_strided",
             Self::ConvDirectTileStridedNarrow => "graph_conv_direct_tile_strided_narrow",
             Self::ConvPointwiseNarrow => "graph_conv_pointwise_narrow",
+            Self::ResizeLinear => "graph_resize_linear",
         }
     }
 
@@ -365,6 +373,7 @@ impl GraphKernel {
                 "graph_conv_direct_tile_strided_narrow_gfx1201_v1.s"
             }
             Self::ConvPointwiseNarrow => "graph_conv_pointwise_narrow_gfx1201_v1.s",
+            Self::ResizeLinear => "graph_resize_linear_gfx1201_v1.s",
         }
     }
 
@@ -398,6 +407,7 @@ impl GraphKernel {
             Self::Chain => ChainArguments::BYTES as u16,
             Self::TransposeTile => TransposeTileArguments::BYTES as u16,
             Self::RowPick => RowPickArguments::BYTES as u16,
+            Self::ResizeLinear => ResizeLinearArguments::BYTES as u16,
         }
     }
 
@@ -461,6 +471,7 @@ impl GraphKernel {
             Self::ConvDirectTileStrided => b"tf.graph.convdts",
             Self::ConvDirectTileStridedNarrow => b"tf.graph.convdsn",
             Self::ConvPointwiseNarrow => b"tf.graph.convpwn",
+            Self::ResizeLinear => b"tf.graph.resizel",
         };
         tag[..name.len()].copy_from_slice(name);
         let mut bytes = [0_u8; 24];
@@ -506,6 +517,7 @@ impl GraphKernel {
                 emitter.emit_graph_conv_direct_tile_strided_narrow()
             }
             Self::ConvPointwiseNarrow => emitter.emit_graph_conv_pointwise_narrow(),
+            Self::ResizeLinear => emitter.emit_graph_resize_linear(),
         }
     }
 
@@ -542,6 +554,7 @@ impl GraphKernel {
                 super::graph_conv_direct_tile_strided_narrow::program()
             }
             Self::ConvPointwiseNarrow => super::graph_conv_pointwise_narrow::program(),
+            Self::ResizeLinear => super::graph_resize_linear::program(),
         }
     }
 }
@@ -3339,6 +3352,130 @@ impl SoftmaxArguments {
     }
 }
 
+// ---- the linear Resize (profile version 8) ----------------------------------------------------
+
+/// Bytes of one tap entry of a linear Resize's block: the two taps' element offsets and their two
+/// weights; bound to the generator. Four entries of the shared plan's geometry block
+/// (`tenta_schedule::graph::RESIZE_LINEAR_ENTRIES`).
+pub(crate) const GRAPH_RESIZE_TAP_BYTES: u64 = 16;
+
+/// **The tap block of a linear Resize**: an entry a result row, then an entry a result column
+/// ([`GRAPH_RESIZE_TAP_BYTES`] each). A row's offsets are in elements of the input plane
+/// (`tap · width`), a column's in elements of a row; the weights are the definition's bits.
+///
+/// # Errors
+/// A plane whose offsets leave the programs' 32-bit words.
+pub(crate) fn resize_linear_block(
+    width: u64,
+    rows: &[LinearTap],
+    columns: &[LinearTap],
+) -> Result<Vec<u8>, GraphArgumentError> {
+    let mut block = Vec::new();
+    block
+        .try_reserve_exact((rows.len() + columns.len()) * GRAPH_RESIZE_TAP_BYTES as usize)
+        .map_err(|_| GraphArgumentError::Allocation("a linear Resize's taps"))?;
+    for (taps, stride) in [(rows, width), (columns, 1)] {
+        for tap in taps {
+            for element in [tap.first, tap.second] {
+                let offset = element
+                    .checked_mul(stride)
+                    .ok_or(GraphArgumentError::Extent("a linear Resize's tap"))?;
+                block.extend_from_slice(&word(offset, "a linear Resize's tap")?.to_le_bytes());
+            }
+            block.extend_from_slice(&tap.first_weight.to_bits().to_le_bytes());
+            block.extend_from_slice(&tap.second_weight.to_bits().to_le_bytes());
+        }
+    }
+    Ok(block)
+}
+
+/// `GraphKernel::ResizeLinear` over the planes of `[N, C, H, W]`: the result's rows and columns, the
+/// divisors that split an element's index into them, and the tap block's address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResizeLinearArguments {
+    dst: u64,
+    src: u64,
+    taps: u64,
+    count: u32,
+    width: Divisor,
+    height: Divisor,
+    plane: u32,
+    columns: u32,
+}
+
+impl ResizeLinearArguments {
+    pub const BYTES: usize = 64;
+
+    /// `dims` the input's `[N, C, H, W]`, `rows` and `columns` the result plane's extents, `taps`
+    /// the address of [`resize_linear_block`]'s bytes.
+    ///
+    /// # Errors
+    /// A rank other than four, a zero extent, a count at or past 2³⁰, or a tap block at or past 2³⁰ bytes.
+    pub fn new(
+        dst: u64,
+        src: u64,
+        taps: u64,
+        dims: &[u64],
+        rows: u64,
+        columns: u64,
+    ) -> Result<Self, GraphArgumentError> {
+        let [n, c, h, w] = <[u64; 4]>::try_from(dims)
+            .map_err(|_| GraphArgumentError::Rank("a linear Resize takes NCHW"))?;
+        element_count(dims)?;
+        let count = element_count(&[n, c, rows, columns])?;
+        // a thread addresses an entry by a 32-bit byte offset into the block: the whole block stays a word
+        word(
+            (rows + columns) * GRAPH_RESIZE_TAP_BYTES,
+            "a linear Resize's tap block",
+        )?;
+        Ok(Self {
+            dst,
+            src,
+            taps,
+            count: positive(count, "a linear Resize's count")?,
+            width: Divisor::new(positive(columns, "a linear Resize's row")?)?,
+            height: Divisor::new(positive(rows, "a linear Resize's rows")?)?,
+            plane: positive(h * w, "a linear Resize's plane")?,
+            columns: word(
+                rows * GRAPH_RESIZE_TAP_BYTES,
+                "a linear Resize's row entries",
+            )?,
+        })
+    }
+
+    /// Bytes of the tap block these arguments address.
+    #[must_use]
+    pub fn block_bytes(&self) -> u64 {
+        (u64::from(self.height.words()[0]) + u64::from(self.width.words()[0]))
+            * GRAPH_RESIZE_TAP_BYTES
+    }
+
+    #[must_use]
+    pub fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; Self::BYTES];
+        put_u64(&mut block, 0x00, self.dst);
+        put_u64(&mut block, 0x08, self.src);
+        put_u64(&mut block, 0x10, self.taps);
+        put_u32(&mut block, 0x18, self.count);
+        let [width, width_magic, width_shift] = self.width.words();
+        put_u32(&mut block, 0x1c, width);
+        put_u32(&mut block, 0x20, width_magic);
+        put_u32(&mut block, 0x24, width_shift);
+        let [height, height_magic, height_shift] = self.height.words();
+        put_u32(&mut block, 0x28, height);
+        put_u32(&mut block, 0x2c, height_magic);
+        put_u32(&mut block, 0x30, height_shift);
+        put_u32(&mut block, 0x34, self.plane);
+        put_u32(&mut block, 0x38, self.columns);
+        block
+    }
+
+    #[must_use]
+    pub fn workgroups(&self) -> u32 {
+        workgroups_for(self.count)
+    }
+}
+
 // ---- the picks: ArgMax-11 and ReduceMax-11 over the last axis (TF-P02-104) --------------------
 
 /// Rows one pick workgroup computes, one a wave; bound to the generator.
@@ -3992,6 +4129,87 @@ impl MatMulArguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The linear Resize's arguments and tap block are the words its program reads** (profile version 8): an entry of
+    /// sixteen bytes a result row, then a result column, a row's offsets in whole rows of the input; the kernarg's
+    /// count, extents, divisors, plane and the byte offset of the columns' entries; and the shapes the program's 32-bit
+    /// words cannot carry are refused.
+    #[test]
+    fn the_linear_resize_arguments_and_taps_are_the_programs_words() {
+        use tenta_schedule::graph::resize_linear_axis;
+        let rows = resize_linear_axis(3, 6, 2.0).expect("rows");
+        let columns = resize_linear_axis(5, 15, 3.0).expect("columns");
+        let block = resize_linear_block(5, &rows, &columns).expect("the block");
+        assert_eq!(block.len(), (6 + 15) * GRAPH_RESIZE_TAP_BYTES as usize);
+        let word = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("word"))
+        };
+        for (taps, first, stride) in [(&rows, 0, 5), (&columns, 6, 1)] {
+            for (index, tap) in taps.iter().enumerate() {
+                let entry = &block[(first + index) * 16..][..16];
+                assert_eq!(u64::from(word(entry, 0)), tap.first * stride);
+                assert_eq!(u64::from(word(entry, 4)), tap.second * stride);
+                assert_eq!(word(entry, 8), tap.first_weight.to_bits());
+                assert_eq!(word(entry, 12), tap.second_weight.to_bits());
+            }
+        }
+        // the taps are not all one: the interior of the axis reads a neighbour
+        assert!(rows.iter().any(|tap| tap.second == tap.first + 1));
+
+        let new = |dims: &[u64], rows, columns| {
+            ResizeLinearArguments::new(0x1000, 0x2000, 0x3000, dims, rows, columns)
+        };
+        let args = new(&[2, 7, 3, 5], 6, 15).expect("arguments");
+        assert_eq!(args.block_bytes(), block.len() as u64);
+        assert_eq!(
+            args.workgroups(),
+            (2 * 7 * 6 * 15_u32).div_ceil(GRAPH_THREADS)
+        );
+        let kernarg = args.kernarg();
+        assert_eq!(kernarg.len(), ResizeLinearArguments::BYTES);
+        let quad = |at: usize| u64::from_le_bytes(kernarg[at..at + 8].try_into().expect("quad"));
+        assert_eq!(
+            [quad(0x00), quad(0x08), quad(0x10)],
+            [0x1000, 0x2000, 0x3000]
+        );
+        assert_eq!(word(&kernarg, 0x18), 2 * 7 * 6 * 15);
+        let (width, height) = (Divisor::new(15).expect("15"), Divisor::new(6).expect("6"));
+        assert_eq!(
+            [
+                word(&kernarg, 0x1c),
+                word(&kernarg, 0x20),
+                word(&kernarg, 0x24)
+            ],
+            width.words()
+        );
+        assert_eq!(
+            [
+                word(&kernarg, 0x28),
+                word(&kernarg, 0x2c),
+                word(&kernarg, 0x30)
+            ],
+            height.words()
+        );
+        assert_eq!(word(&kernarg, 0x34), 3 * 5);
+        assert_eq!(word(&kernarg, 0x38), 6 * 16);
+        assert_eq!(word(&kernarg, 0x3c), 0);
+        // an index splits as the program splits it: the last element of the second plane
+        let index = 2 * 6 * 15 - 1;
+        let row = width.quotient(index);
+        assert_eq!(
+            (index - row * 15, height.quotient(row), row % 6),
+            (14, 1, 5)
+        );
+
+        assert!(new(&[2, 7, 3], 6, 15).is_err());
+        assert!(new(&[2, 7, 0, 5], 6, 15).is_err());
+        assert!(new(&[2, 7, 3, 5], 0, 15).is_err());
+        assert!(new(&[1, 1, 3, 5], 1 << 15, 1 << 15).is_err());
+        // a count the programs carry whose tap block they cannot address
+        assert!(new(&[1, 1, 3, 5], 1, (1 << 26) - 2).is_ok());
+        assert!(new(&[1, 1, 3, 5], 1, 1 << 26).is_err());
+        assert!(new(&[1, 1, 3, 5], 1 << 26, 1).is_err());
+    }
 
     /// The divisor is exact over every numerator the programs give it, checked against integer
     /// division over the edges of every divisor class and a dense sweep of small ones.

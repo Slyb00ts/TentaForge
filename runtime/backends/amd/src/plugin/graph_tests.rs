@@ -274,9 +274,9 @@ fn the_answered_arena_carries_the_per_load_device_bytes() {
     const G: u64 = 2 * 1024 * 1024;
     // A context-save area of 30 MiB (the R9700 reports its own; this is arithmetic).
     let cwsr = 30 * 1024 * 1024;
-    let executor = G /* code, 1,032,192 B */ + G /* EOP */ + (30 * G / 2 + G);
+    let executor = G /* code, 1,069,056 B */ + G /* EOP */ + (30 * G / 2 + G);
     let geometry = G;
-    assert_eq!(GRAPH_CODE_BYTES, 1_032_192);
+    assert_eq!(GRAPH_CODE_BYTES, 1_069_056);
     // YuNet's seat buffer: the arena, the input copy and one copy's tail page — 21,303,296 bytes,
     // 23,068,672 granule-charged (eleven granules).
     let seat = 16_384_000 + 4_915_200 + 4_096;
@@ -319,7 +319,7 @@ fn the_graph_capability_row_is_f32_only() {
     // GlobalAveragePool, HardSigmoid), 4 (AveragePool, Div, MatMul, Pow, ReduceMean, Softmax-11,
     // Sqrt, Squeeze, Sub, Unsqueeze), 5 (Softmax-13, Split) and 6 (the Supertonic-3 elementwise
     // operators and the wider Conv-11) and 7 (the structural operators) are rows of their own, with
-    // their own schema tables; version 8 is known and not loaded.
+    // their own schema tables, and so is 8 (the linear Resize); version 9 is not known.
     let v2 = graph::profile_for_a_test(2).expect("version 2");
     assert_ne!(v1, v2);
     let row = graph::capability(&v2).expect("the version 2 row");
@@ -336,7 +336,10 @@ fn the_graph_capability_row_is_f32_only() {
     let v5 = graph::profile_for_a_test(5).expect("version 5");
     let v6 = graph::profile_for_a_test(6).expect("version 6");
     let v7 = graph::profile_for_a_test(7).expect("version 7");
-    for (version, row_profile) in [(4, v4), (5, v5), (6, v6), (7, v7)] {
+    // version 8: the linear Resize (ADR-0045 amendment of 2026-12-01), loaded since this backend's kernel holds
+    // the definition's bits
+    let v8 = graph::profile_for_a_test(8).expect("version 8");
+    for (version, row_profile) in [(4, v4), (5, v5), (6, v6), (7, v7), (8, v8)] {
         assert!([v1, v2, v3].iter().all(|other| *other != row_profile));
         let row = graph::capability(&row_profile).expect("the row");
         assert_eq!(row.profile, row_profile, "version {version}");
@@ -346,13 +349,13 @@ fn the_graph_capability_row_is_f32_only() {
     assert_ne!(v4, v5);
     assert!(v6 != v4 && v6 != v5);
     assert!(v7 != v6 && v7 != v5);
-    // version 8 (the linear Resize; ADR-0045 amendment of 2026-12-01) is a profile the crates know and this backend
-    // does not load until its kernel holds the definition's bits
-    let v8 = graph::profile_for_a_test(8).expect("version 8");
     assert_ne!(v8, v7);
-    assert!(!graph::is_graph_profile(&v8));
-    assert!(graph::capability(&v8).is_err());
     assert!(graph::profile_for_a_test(9).is_none());
+    // a version's number over another version's table is no profile
+    let mut nine = v8;
+    nine.version = 9;
+    assert!(!graph::is_graph_profile(&nine));
+    assert!(graph::capability(&nine).is_err());
     let mut eight = v7;
     eight.version = 8;
     assert!(!graph::is_graph_profile(&eight));

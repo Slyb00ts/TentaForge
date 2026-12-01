@@ -145,6 +145,7 @@ mod graph_layernorm;
 mod graph_matmul;
 mod graph_maxpool;
 pub(crate) mod graph_program;
+mod graph_resize_linear;
 mod graph_resize_nearest;
 mod graph_row_pick;
 mod graph_softmax;
@@ -617,6 +618,7 @@ pub enum Instruction {
     GraphConvDirectProgram,
     GraphMaxPoolProgram,
     GraphResizeNearestProgram,
+    GraphResizeLinearProgram,
     GraphAddProgram,
     GraphUnaryProgram,
     GraphCopyStridedProgram,
@@ -7223,6 +7225,10 @@ impl Emitter {
                 output.extend_from_slice(&graph_resize_nearest::program());
                 return Ok(());
             }
+            Instruction::GraphResizeLinearProgram => {
+                output.extend_from_slice(&graph_resize_linear::program());
+                return Ok(());
+            }
             Instruction::GraphAddProgram => {
                 output.extend_from_slice(&graph_add::program());
                 return Ok(());
@@ -8598,6 +8604,10 @@ impl Emitter {
         object::build_graph_resize_nearest(self)
     }
 
+    pub fn emit_graph_resize_linear(self) -> Result<NativeModule, EmitterError> {
+        object::build_graph_resize_linear(self)
+    }
+
     pub fn emit_graph_add(self) -> Result<NativeModule, EmitterError> {
         object::build_graph_add(self)
     }
@@ -9874,6 +9884,10 @@ fn graph_maxpool_program() -> [Instruction; 1] {
 
 fn graph_resize_nearest_program() -> [Instruction; 1] {
     [Instruction::GraphResizeNearestProgram]
+}
+
+fn graph_resize_linear_program() -> [Instruction; 1] {
+    [Instruction::GraphResizeLinearProgram]
 }
 
 fn graph_add_program() -> [Instruction; 1] {

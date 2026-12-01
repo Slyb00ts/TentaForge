@@ -188,7 +188,8 @@ use super::{
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
     graph_conv_pointwise_narrow_program, graph_conv_pointwise_program, graph_copy_strided_program,
-    graph_maxpool_program, graph_resize_nearest_program, graph_unary_program,
+    graph_maxpool_program, graph_resize_linear_program, graph_resize_nearest_program,
+    graph_unary_program,
 };
 use super::{
     graph_batchnorm_program, graph_chain_program, graph_conv_depthwise_program,
@@ -1140,6 +1141,10 @@ pub(super) fn build_graph_maxpool(emitter: Emitter) -> Result<NativeModule, Emit
 
 pub(super) fn build_graph_resize_nearest(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, graph_resize_nearest_spec())
+}
+
+pub(super) fn build_graph_resize_linear(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, graph_resize_linear_spec())
 }
 
 pub(super) fn build_graph_add(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -4002,6 +4007,15 @@ fn graph_resize_nearest_spec() -> ModuleSpec {
     }
 }
 
+/// The linear Resize (profile version 8): VGPRs up to `v17`, three granules of eight.
+fn graph_resize_linear_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0002,
+        program: graph_resize_linear_program().to_vec(),
+        ..graph_spec(GraphKernel::ResizeLinear, "gfx1201-graph-resize-linear-v1")
+    }
+}
+
 fn graph_add_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0001,
@@ -6033,6 +6047,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-graph-conv-direct-v1" => Ok(graph_conv_direct_spec()),
         "gfx1201-graph-maxpool-v1" => Ok(graph_maxpool_spec()),
         "gfx1201-graph-resize-nearest-v1" => Ok(graph_resize_nearest_spec()),
+        "gfx1201-graph-resize-linear-v1" => Ok(graph_resize_linear_spec()),
         "gfx1201-graph-add-v1" => Ok(graph_add_spec()),
         "gfx1201-graph-unary-v1" => Ok(graph_unary_spec()),
         "gfx1201-graph-copy-strided-v1" => Ok(graph_copy_strided_spec()),

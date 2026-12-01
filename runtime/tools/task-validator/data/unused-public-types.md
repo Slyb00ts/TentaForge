@@ -21,6 +21,9 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-01, the linear Resize on AMD (TF-P02-104, ADR-0045 amendment of 2026-12-01).** `tenta-schedule` 6 → **5**:
+  AMD's tap block (`emitter::graph_program::resize_linear_block`) names `graph::LinearTap`, as the step of the same
+  day said it would.
 - **2026-12-01, the linear Resize (TF-P02-104, ADR-0045 amendment of 2026-12-01).** `tenta-schedule` 5 → **6**:
   `graph::LinearTap`, one result coordinate's two taps and weights, what `resize_linear_axis` answers. The CPU oracle
   passes the taps on without naming the type; the first GPU backend that writes them into its table (AMD, the next
@@ -1174,7 +1177,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-reference` — 64
 - `tenta-request-runtime` — 56
 - `tenta-rng` — 1
-- `tenta-schedule` — 6
+- `tenta-schedule` — 5
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
 - `tenta-serving` — 148
