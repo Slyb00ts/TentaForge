@@ -168,6 +168,37 @@ fn a_stream_is_the_member_before_and_a_side_is_read_by_a_mode() {
 
 /// **Mutation.** The epilogue's limit is the chain's: nine operations behind a convolution are a plan.
 #[test]
+fn a_stream_of_one_element_read_as_a_scalar_is_the_member_before() {
+    // a classifier's head of one output (the hand landmarks' flag, `[1, 1]`): every operand of its bias Add reads as one
+    // scalar, the stream among them, and a member's result holds the stream's elements, so that scalar is the stream
+    const SCALAR: Option<u32> = Some(SIDE_SCALAR);
+    let head = [binary(Member(0), Value(7), [SCALAR; 2]), unary(Member(1))];
+    assert_eq!(
+        sides(&chain_plan(true, &head).expect("a one-output head's bias and Sigmoid")),
+        vec![
+            (true, ChainSide::Memory, false),
+            (true, ChainSide::None, false)
+        ]
+    );
+    // the stream on the right
+    assert_eq!(
+        sides(
+            &chain_plan(true, &[binary(Value(7), Member(0), [SCALAR; 2])]).expect("on the right")
+        ),
+        vec![(false, ChainSide::Memory, false)]
+    );
+    // a first operation that reads two values from memory still needs one read element for element: a scalar there is a
+    // broadcast, not the stream
+    assert_eq!(
+        chain_plan(
+            false,
+            &[binary(Value(3), Value(7), [SCALAR; 2]), unary(Member(0))]
+        ),
+        None
+    );
+}
+
+#[test]
 fn the_operation_limits_are_the_words_a_dispatch_has() {
     let run = |first: usize, count: usize| -> Vec<ChainMember> {
         (0..count)

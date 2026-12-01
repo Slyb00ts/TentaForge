@@ -199,14 +199,6 @@ pub(crate) fn conv_plane_is_one_position(words: &[u32; WORDS]) -> bool {
     (h, wd, kh, kw, ho, wo) == (1, 1, 1, 1, 1, 1) && words[21] == 0 && words[22] == 0
 }
 
-/// **Which MatMuls the row product `g_matmul_row` takes: a function of the product's own shape, nothing else.**
-/// One of one row (`m` = 1, a classifier's head): its threadgroups stage the row and a block of eight columns in
-/// threadgroup memory and add in g_matmul's order, so the bits are g_matmul's (`graph_ops_tests` holds them to the CPU
-/// oracle's). One thread an output had waited on each of its loads in turn.
-pub(crate) const fn matmul_is_one_row(m: u64) -> bool {
-    m == 1
-}
-
 /// **Whether a matrix-unit convolution splits each cell's sum over a threadgroup's eight SIMD
 /// groups** (`g_conv_mu_split`, `g_conv_mu_s2_split`): a function of the convolution's shape
 /// alone, the `cells` of one batch element against the `blocks` of a cell's sum (taps by input
@@ -309,6 +301,8 @@ pub(crate) struct GraphEngine {
     pub(crate) matmul: MetalPipeline,
     pub(crate) matmul_tile: MetalPipeline,
     pub(crate) matmul_row: MetalPipeline,
+    /// `g_matmul_row` with the chain of words 31..63 in its epilogue (a Gemm's bias and its activation).
+    matmul_row_chained: MetalPipeline,
     avgpool: MetalPipeline,
     cast: MetalPipeline,
     byte_table: MetalPipeline,
@@ -697,6 +691,7 @@ impl GraphEngine {
             matmul: device.pipeline(&library, "g_matmul")?,
             matmul_tile: device.pipeline(&library, "g_matmul_tile")?,
             matmul_row: device.pipeline(&library, "g_matmul_row")?,
+            matmul_row_chained: device.pipeline_with(&library, "g_matmul_row_chained", &[])?,
             avgpool: device.pipeline(&library, "g_avgpool")?,
             cast: device.pipeline(&library, "g_cast")?,
             byte_table: device.pipeline(&library, "g_byte_table")?,
@@ -1112,8 +1107,11 @@ impl GraphEngine {
 
     /// The kernel that runs `pipeline`'s convolution with the chain of words 31..63 in its epilogue,
     /// for the register tiles, the row product `g_conv_row` and the matrix-unit kernels `g_conv_pw`, `g_conv_mu` and
-    /// `g_conv_mu_s2`; `None` for any other pipeline.
+    /// `g_conv_mu_s2`, and the MatMul of one row `g_matmul_row`; `None` for any other pipeline.
     pub(crate) fn chained(&self, pipeline: &MetalPipeline) -> Option<&MetalPipeline> {
+        if std::ptr::eq(pipeline, &self.matmul_row) {
+            return Some(&self.matmul_row_chained);
+        }
         if std::ptr::eq(pipeline, &self.conv_pointwise) {
             return Some(&self.conv_pointwise_chained);
         }
@@ -1521,13 +1519,19 @@ impl GraphEngine {
                                     ""
                                 }
                             )
-                        } else if function == "g_matmul" || function == "g_matmul_row" {
+                        } else if function == "g_matmul" || function.starts_with("g_matmul_row") {
                             format!(
-                                "{function} m={} n={} k={} batch={}",
+                                "{} m={} n={} k={} batch={}{}",
+                                function.trim_end_matches("_chained"),
                                 step.words[6],
                                 step.words[7],
                                 step.words[8],
-                                step.words[11] / (step.words[6] * step.words[7]).max(1)
+                                step.words[11] / (step.words[6] * step.words[7]).max(1),
+                                if function.ends_with("_chained") {
+                                    " +chain"
+                                } else {
+                                    ""
+                                }
                             )
                         } else {
                             format!("{function} {label}")
@@ -1804,6 +1808,7 @@ impl GraphEngine {
             &self.matmul,
             &self.matmul_tile,
             &self.matmul_row,
+            &self.matmul_row_chained,
             &self.avgpool,
             &self.cast,
             &self.where_,
@@ -2560,7 +2565,7 @@ impl GraphEngine {
                 words[11] = total;
                 // A MatMul of one row is the row product (`matmul_is_one_row`); an empty one keeps g_matmul, whose
                 // threads stop at the total.
-                if matmul_is_one_row(m) && total > 0 {
+                if crate::graph_host::matmul_is_one_row(m) && total > 0 {
                     let blocks = n.div_ceil(8);
                     words[12] = word(blocks)?;
                     return Ok(Step {

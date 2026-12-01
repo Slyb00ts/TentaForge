@@ -1,6 +1,6 @@
 // =============================================================================
 // File: graph_chain_tests.rs
-// Description: The elementwise chains of the Metal graph engine bit for bit: a chain in the epilogue of every register tile and of the matrix-unit pointwise convolution against the plain kernel's output run through the chain's operations on the host, with per-channel (the shortcut), periodic, scalar, same-element and row sides (CHANNEL indexing off the shortcut), and the elementwise chain kernel (held-back values, HardSigmoid, Clip, per-channel, periodic and scalar sides) against the same host operations; each alone and as one element of a batch of three.
+// Description: The elementwise chains of the Metal graph engine bit for bit: a chain in the epilogue of every register tile, of the matrix-unit pointwise convolution and of the row product g_matmul_row (against the plain product then the chain kernel) against the plain kernel's output run through the chain's operations on the host, with per-channel (the shortcut), periodic, scalar, same-element and row sides (CHANNEL indexing off the shortcut), and the elementwise chain kernel (held-back values, HardSigmoid, Clip, per-channel, periodic and scalar sides) against the same host operations; each alone and as one element of a batch of three.
 // Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu graph_chain -- --nocapture --test-threads=1
 // =============================================================================
 
@@ -504,6 +504,148 @@ fn a_convolution_epilogue_chain_gives_the_plain_kernel_and_the_chain_bits_alone_
     eprintln!(
         "graph chain epilogue: {} convolutions, {launches} launches, {elements} outputs a kernel, eight operations (per-channel, periodic, scalar, same-element and row sides); every epilogue equals the plain kernel then the chain, and every batch element its run alone, to_bits (NaN by NaN-ness)",
         CONVOLUTIONS.len()
+    );
+}
+
+/// (n, k): a classifier head's two Gemms (the hand landmarks' 63 and its flag's 1, k = 672), a width of one column block
+/// and one of a partial block over a k past one staged chunk.
+const ROW_PRODUCTS: [[usize; 2]; 4] = [[63, 672], [1, 672], [8, 300], [13, 300]];
+
+#[test]
+fn a_row_product_epilogue_gives_the_plain_kernel_then_the_chain_kernel_bits_alone_and_in_a_batch() {
+    let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(device) = MetalDevice::open_default() else {
+        eprintln!("SKIPPED: no Metal device");
+        return;
+    };
+    let Some(engine) = engine_or_skip(&device) else {
+        return;
+    };
+    let mut launches = 0_usize;
+    for (index, [n, k]) in ROW_PRODUCTS.iter().copied().enumerate() {
+        let blocks = n.div_ceil(8);
+        // three rows, one a batch element, one of them with a NaN
+        let mut rows: Vec<Vec<f32>> = (0..3)
+            .map(|b| fill(800 + index as u32 * 10 + b, k))
+            .collect();
+        rows[2][k / 2] = f32::NAN;
+        let sides: Vec<Vec<f32>> = (0..3)
+            .map(|b| fill(900 + index as u32 * 10 + b, n))
+            .collect();
+        // weights: the matrix (k rows of n), the bias (n), and the clip's bounds ride in the words
+        let mut weights_f = fill(1000 + index as u32, k * n);
+        let bias_at = weights_f.len();
+        weights_f.extend(fill(1100 + index as u32, n));
+        let weights = bytes_of(&weights_f);
+        // a Gemm's bias (periodic over the columns, or the one value of a one-column head), its Sigmoid, a product by a
+        // same-element side and a Clip of both bounds: the chain's own expressions after the row product's sum
+        let ops_at = |side_at: usize| {
+            let mut ops = [
+                binary(
+                    21,
+                    true,
+                    if n == 1 { SCALAR } else { INNER },
+                    2,
+                    (bias_at * 4) as u32,
+                ),
+                unary(2, 0, 0),
+                binary(23, false, SAME, 3, (side_at * 4) as u32),
+                unary(13, 0.125_f32.to_bits(), 0.75_f32.to_bits()),
+            ];
+            ops[0].p1 = n as u32;
+            ops
+        };
+        let mut batch_out = Vec::new();
+        // the batch, then each element alone
+        for chosen in [vec![0_usize, 1, 2], vec![0], vec![1], vec![2]] {
+            let count = chosen.len();
+            let total = count * n;
+            let mut inputs_f: Vec<f32> = chosen.iter().flat_map(|b| rows[*b].clone()).collect();
+            let side_at = inputs_f.len();
+            inputs_f.extend(chosen.iter().flat_map(|b| sides[*b].clone()));
+            let mut words = [0_u32; WORDS];
+            words[0] = 1;
+            words[2] = 3;
+            words[4] = 2;
+            words[6] = 1;
+            words[7] = n as u32;
+            words[8] = k as u32;
+            words[9] = 0;
+            words[10] = count as u32;
+            words[11] = total as u32;
+            words[12] = blocks as u32;
+            let geometry: Vec<u32> = (0..count)
+                .map(|b| (b * k) as u32)
+                .chain(std::iter::repeat_n(0, count))
+                .collect();
+            let threads = count * blocks * GROUP_THREADS;
+            let plain_pipeline = &engine.matmul_row;
+            let plain = run_with_geometry(
+                &device,
+                plain_pipeline,
+                words,
+                threads,
+                [&weights, &bytes_of(&inputs_f)],
+                &geometry,
+                total,
+            );
+            let ops = ops_at(side_at);
+            let mut chained = words;
+            write_chain(&mut chained, EPILOGUE_BASE, false, &ops);
+            let got = run_with_geometry(
+                &device,
+                engine
+                    .chained(plain_pipeline)
+                    .expect("the row product's epilogue kernel"),
+                chained,
+                threads,
+                [&weights, &bytes_of(&inputs_f)],
+                &geometry,
+                total,
+            );
+            // the two dispatches the epilogue replaces: the plain product, then the chain kernel over its output
+            let mut stream_f: Vec<f32> = plain.iter().map(|bits| f32::from_bits(*bits)).collect();
+            let stream_side_at = stream_f.len();
+            stream_f.extend(chosen.iter().flat_map(|b| sides[*b].clone()));
+            let mut chain_words = [0_u32; WORDS];
+            chain_words[0] = 1;
+            chain_words[2] = 3;
+            chain_words[4] = total as u32;
+            write_chain(&mut chain_words, CHAIN_BASE, false, &ops_at(stream_side_at));
+            let want = run(
+                &device,
+                engine.chain_pipeline(),
+                chain_words,
+                total.div_ceil(CHAIN_RUN),
+                &weights,
+                &bytes_of(&stream_f),
+                total,
+            );
+            assert!(
+                first_difference(&want, &got).is_none(),
+                "row product #{index} ({n}x{k}) of {count}: the epilogue differs from the product then the chain kernel at {:?}",
+                first_difference(&want, &got)
+            );
+            assert!(
+                got.iter().any(|bits| f32::from_bits(*bits).is_nan()) == chosen.contains(&2),
+                "row product #{index}: a row's NaN reaches its outputs and no other"
+            );
+            if let [alone] = chosen.as_slice() {
+                let slice = &batch_out[alone * n..(alone + 1) * n];
+                assert!(
+                    first_difference(slice, &got).is_none(),
+                    "row product #{index}: batch element {alone} differs from the element alone at {:?}",
+                    first_difference(slice, &got)
+                );
+            } else {
+                batch_out = got;
+            }
+            launches += 3;
+        }
+    }
+    eprintln!(
+        "graph chain row product: {} products, {launches} launches; every epilogue (bias, Sigmoid, a same-element product, a Clip) equals the plain product then the chain kernel, and every batch element its run alone, to_bits (NaN by NaN-ness)",
+        ROW_PRODUCTS.len()
     );
 }
 

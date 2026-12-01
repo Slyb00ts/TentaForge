@@ -913,13 +913,15 @@ fn the_grouped_list_answers_the_ungrouped_lists_bytes() {
 /// graphs, with groups across a stream's axes of one (the ADR-0045 amendment of 2026-12-01, a group across axes of one: the
 /// estimator's erf GELU reads its one-row pointwise Conv through a Squeeze, and the group runs it in that Conv's epilogue),
 /// and the three cuts of MoveNet, the palm detector and the hand landmarks, whose Relu6 (a Clip) runs in its Conv's
-/// epilogue. Each graph, as it is served (`graph_file`), is loaded with every dispatch on its own, then grouped, and
-/// answers two inputs each: every output byte is equal, the grouped list runs no more dispatches, and at least one group
-/// crosses an axis of one (the estimator's).
+/// epilogue, and whose two Gemm heads (the hand's) run their bias and Sigmoid in the row product's epilogue. Each graph,
+/// as it is served (`graph_file`), is loaded with every dispatch on its own, then grouped, and answers two inputs each:
+/// every output byte is equal, the grouped list runs no more dispatches, at least one group crosses an axis of one (the
+/// estimator's), and the hand runs at most 52 dispatches (the heads grouped; 55 without them).
 ///
 /// **Mutation.** `takes` refusing a group whose members' dimensions differ (the guard this test replaced): no group crosses
 /// an axis and the test fails. `chain::operand` reading a channel operand with its two periods swapped: the estimator answers
-/// other bytes. `chain::classify` giving a Clip its two bounds swapped: the cuts answer other bytes.
+/// other bytes. `chain::classify` giving a Clip its two bounds swapped: the cuts answer other bytes. `chain_plan` refusing a
+/// stream of one element read as a scalar: the hand's flag head is not grouped and the hand runs 54 dispatches.
 #[test]
 #[ignore = "runs the speech graphs on the Metal device through the plugin words"]
 fn the_served_files_grouped_answer_the_ungrouped_bytes() {
@@ -1056,6 +1058,13 @@ fn the_served_files_grouped_answer_the_ungrouped_bytes() {
                 "{name}: the grouped list's bytes differ from the ungrouped list's"
             );
             across_axes += across;
+            if *name == "hand" {
+                assert!(
+                    dispatches[1] <= 52,
+                    "hand: {} dispatches; its two Gemm heads do not run their bias and Sigmoid in their epilogue",
+                    dispatches[1]
+                );
+            }
             eprintln!(
                 "{name}: {} groups ({across} across axes of one), {} -> {} dispatches, bytes equal",
                 groups[1], dispatches[0], dispatches[1]

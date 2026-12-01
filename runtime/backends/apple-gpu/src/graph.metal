@@ -1877,7 +1877,10 @@ kernel void g_matmul_tile(GRAPH_ARGS) {
 // eight products formed side by side and then added one at a time. Every output is still the sum over k ascending of
 // one rounded product added to a running sum from +0.0 (contraction is off for the file), so the result is
 // g_matmul's, bit for bit; only the loads and the multiplies leave the chain (one thread an output had waited on each
-// load in turn). w as g_matmul, with 12: the column blocks.
+// load in turn). w as g_matmul, with 12: the column blocks. `g_matmul_row_chained` runs the chain of words 31..63
+// (chain_values) on an output's value before it is stored: a Gemm's bias and the activation after it (a classifier's
+// head), each the chain kernel's own expression, so the bits are the plain kernel's and then the chain's.
+template <bool CHAINED>
 kernel void g_matmul_row(GRAPH_ARGS) {
     threadgroup float a_chunk[256];
     threadgroup float b_chunk[256][8];
@@ -1916,9 +1919,18 @@ kernel void g_matmul_row(GRAPH_ARGS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (t < 8 && col0 + t < n_) {
-        DST(0, 1)[ulong(batch) * n_ + col0 + t] = acc;
+        const uint at = batch * n_ + col0 + t;
+        float v = acc;
+        if (CHAINED) {
+            const ChainSpan span{at, 0, 0, 0, 1, 0, 0};
+            chain_values<1, 1>(g, 31, &v, span, arena, outputs, weights, inputs);
+        }
+        DST(0, 1)[at] = v;
     }
 }
+
+template [[host_name("g_matmul_row")]] kernel void g_matmul_row<false>(GRAPH_ARGS_TYPES);
+template [[host_name("g_matmul_row_chained")]] kernel void g_matmul_row<true>(GRAPH_ARGS_TYPES);
 
 // AveragePool-11, no padding. w: 0/1 destination, 2/3 x, 4 h, 5 w, 6 ho, 7 wo, 8 kh, 9 kw, 10 sh,
 // 11 sw, 12 total.

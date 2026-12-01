@@ -14,7 +14,8 @@
 //! its sum twice). The results between are never written, and the plan gives them no place.
 //!
 //! **A chain after a convolution is its epilogue** (the `_chained` kernels of `g_conv_tiled`,
-//! `g_conv_row`, `g_conv_pw`, `g_conv_mu` and `g_conv_mu_s2`, chosen by the program alone): the output value
+//! `g_conv_row`, `g_conv_pw`, `g_conv_mu` and `g_conv_mu_s2`, chosen by the program alone; and so after the MatMul of
+//! one row, `g_matmul_row`, a classifier's head with its bias and activation): the output value
 //! the convolution holds, its bias added as before, is the chain's stream, and only the chain's
 //! final result is stored. The convolution's sum is untouched, so its bits are the plain kernel's,
 //! and every chain operation is the chain kernel's own. The tile a convolution takes follows its
@@ -274,7 +275,11 @@ pub(super) fn group_step<'e>(
         })
         .collect();
     let plan = chain_plan(chained.is_some(), &ops)?;
+    // the MatMul of one row names its output count at word 11 and reads its two operands at 2/3 and 4/5; a
+    // convolution names its count at word 26 and reads its input, filter and bias at 2/3, 4/5 and 6/7 (8: a bias)
+    let row_product = std::ptr::eq(head.pipeline, &engine.matmul_row);
     let total = match chained {
+        Some(_) if row_product => head.words[11],
         Some(_) => head.words[26],
         None => elems.first()?.total,
     };
@@ -282,11 +287,12 @@ pub(super) fn group_step<'e>(
     if !last.stored() || elems.iter().any(|elem| elem.total != total) {
         return None;
     }
-    // a convolution's input, filter and bias are values in memory: none is one a group does not store
+    // a head's operands (a convolution's input, filter and bias; a MatMul's two) are values in memory: none is one a
+    // group does not store
     if chained.is_some()
         && (head.words[3] == UNSTORED
             || head.words[5] == UNSTORED
-            || (head.words[8] == 1 && head.words[7] == UNSTORED))
+            || (!row_product && head.words[8] == 1 && head.words[7] == UNSTORED))
     {
         return None;
     }

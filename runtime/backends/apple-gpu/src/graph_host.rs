@@ -832,6 +832,14 @@ pub(crate) enum ChainOpKind {
     Binary,
 }
 
+/// **Which MatMuls the row product `g_matmul_row` takes: a function of the product's own shape, nothing else.**
+/// One of one row (`m` = 1, a classifier's head): its threadgroups stage the row and a block of eight columns in
+/// threadgroup memory and add in g_matmul's order, so the bits are g_matmul's (`graph_ops_tests` holds them to the CPU
+/// oracle's). One thread an output had waited on each of its loads in turn.
+pub(crate) const fn matmul_is_one_row(m: u64) -> bool {
+    m == 1
+}
+
 /// The elementwise operations a chain runs (`graph_engine::chain`'s codes), or `None`.
 pub(crate) fn chain_kind(op: &GraphOp) -> Option<ChainOpKind> {
     match op {
@@ -921,10 +929,13 @@ pub(crate) fn chain_plan(head_is_convolution: bool, ops: &[ChainMember]) -> Opti
         let (stream_is_a, side) = match (op.kind, op.operands.as_slice(), previous) {
             (ChainOpKind::Unary, [x, ..], Some(previous)) if *x == previous => (true, None),
             (ChainOpKind::Unary, [GroupSource::Value(_), ..], None) => (true, None),
+            // the member before is the stream: its result holds the stream's elements, so an operand of it read as one
+            // scalar is a result of one element, where the scalar is that element (a classifier's head of one output)
             (ChainOpKind::Binary, [x, y], Some(previous)) => {
-                if *x == previous && op.modes[0] == Some(SIDE_SAME) {
+                let stream = |mode: Option<u32>| matches!(mode, Some(SIDE_SAME | SIDE_SCALAR));
+                if *x == previous && stream(op.modes[0]) {
                     (true, Some((*y, op.modes[1])))
-                } else if *y == previous && op.modes[1] == Some(SIDE_SAME) {
+                } else if *y == previous && stream(op.modes[1]) {
                     (false, Some((*x, op.modes[0])))
                 } else {
                     return None;
@@ -1221,6 +1232,26 @@ pub(crate) fn plan_graph_list(
                         GroupRole::Other
                     } else {
                         GroupRole::Head
+                    }
+                }
+                // the MatMul of one row runs its epilogue (`g_matmul_row_chained`) where the product is that row
+                // at every bound of the program's symbols and has an output (an empty one keeps `g_matmul`)
+                GraphOp::MatMul => {
+                    let one_row = |dims: Option<Vec<u64>>| {
+                        dims.is_some_and(|dims| {
+                            dims.len() >= 2
+                                && matmul_is_one_row(dims[dims.len() - 2])
+                                && dims.iter().all(|extent| *extent > 0)
+                        })
+                    };
+                    match step.write {
+                        Some(result)
+                            if one_row(program.min_dims(result))
+                                && one_row(program.max_dims(result)) =>
+                        {
+                            GroupRole::Head
+                        }
+                        _ => GroupRole::Other,
                     }
                 }
                 op if chain_kind(op).is_some() => GroupRole::Elementwise,
