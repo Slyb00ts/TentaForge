@@ -217,6 +217,13 @@ pub struct RerankTemplate {
     instruction: String,
 }
 
+/// RoBERTa's begin-of-sequence spelling, which opens a pair (`<s>`, the classifier's first position).
+pub const ROBERTA_BEGIN: &str = "<s>";
+
+/// RoBERTa's separator, the spelling of its end-of-sequence token: written twice between the two
+/// texts of a pair and once after the document.
+pub const ROBERTA_SEPARATOR: &str = "</s>";
+
 /// The default instruction the Qwen3-Reranker model card writes for web search.
 pub const QWEN3_RERANK_INSTRUCTION: &str =
     "Given a web search query, retrieve relevant passages that answer the query";
@@ -255,6 +262,21 @@ impl RerankTemplate {
     /// included. The tokenizer adds the begin-of-text token, as the release's own does.
     pub fn nemotron_pair() -> ServingResult<Self> {
         Self::parse("question:{query} \n \n passage:{document}", "")
+    }
+
+    /// **RoBERTa's pair** (the Polish reranker, ADR-0043 amendment of 2026-12-01):
+    /// `<s>{query}</s></s>{document}</s>`, what its own tokenizer writes for the text
+    /// `query</s></s>document`. The frame is the template's markup, so its markers are the model's
+    /// begin and end of sequence ids and a `<s>` or `</s>` the client wrote is text; the server adds
+    /// no framing token to it. A pair past the window is refused, never truncated.
+    pub fn roberta_pair() -> ServingResult<Self> {
+        Self::parse(
+            &format!(
+                "{ROBERTA_BEGIN}{{query}}{ROBERTA_SEPARATOR}{ROBERTA_SEPARATOR}{{document}}\
+                 {ROBERTA_SEPARATOR}"
+            ),
+            "",
+        )
     }
 
     /// Bytes of the template text, placeholders included: an upper bound on what rendering adds
@@ -315,6 +337,9 @@ enum Head {
     /// **The score row of the mean over every position** (Nemotron rerank): `row · mean /
     /// temperature`, the raw logit, in `f64` on the host.
     ScoreRow(std::rc::Rc<ScoreRow>),
+    /// **RoBERTa's sequence classifier over the first position** (the Polish reranker, ABI 68):
+    /// `out · tanh(dense · h₀ + b) + b`, the raw logit, in `f64` on the host.
+    FirstPositionClassifier(std::rc::Rc<FirstPositionClassifier>),
 }
 
 /// A bias-free embedding projection, applied to the mean hidden state before normalization.
@@ -705,6 +730,137 @@ impl ScoreRow {
     }
 }
 
+/// **RoBERTa's sequence classifier** (`RobertaClassificationHead`, the Polish reranker
+/// `sdadas/polish-reranker-roberta-v3`, ADR-0043 amendment of 2026-12-01): the score of a pair is
+/// `out · tanh(dense · h₀ + dense_bias) + out_bias` over `h₀`, the final hidden state of the first
+/// position (`<s>`, ABI 68's `ENCODE_OUTPUT_FIRST_HIDDEN`). One label and no sigmoid: the raw logit,
+/// what `transformers` returns and what the model card's `sentence-transformers` `CrossEncoder`
+/// returns, built there with `default_activation_function=torch.nn.Identity()` (the release carries
+/// no `sentence_transformers` activation of its own). The products are summed in `f64` and the logit is
+/// rounded once to `f32`. The four tensors are the converted file's F32 `cls.dense.weight`
+/// (`hidden × hidden`, row-major, one output a row), `cls.dense.bias`, `cls.output.weight` (one row)
+/// and `cls.output.bias`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FirstPositionClassifier {
+    hidden: usize,
+    dense: Vec<f32>,
+    dense_bias: Vec<f32>,
+    output: Vec<f32>,
+    output_bias: f32,
+}
+
+impl FirstPositionClassifier {
+    /// A classifier from its four tensors, refused unless `dense` is `hidden × hidden`, both the
+    /// bias and the output row are `hidden` wide, `hidden` is not zero and every value is finite.
+    pub fn new(
+        hidden: usize,
+        dense: Vec<f32>,
+        dense_bias: Vec<f32>,
+        output: Vec<f32>,
+        output_bias: f32,
+    ) -> ServingResult<Self> {
+        if hidden == 0
+            || hidden.checked_mul(hidden) != Some(dense.len())
+            || dense_bias.len() != hidden
+            || output.len() != hidden
+            || dense
+                .iter()
+                .chain(&dense_bias)
+                .chain(&output)
+                .chain(std::iter::once(&output_bias))
+                .any(|value| !value.is_finite())
+        {
+            return Err(ServingRefusal::ConfigurationValueMissing {
+                key: "a first-position classifier of finite values matching its nonzero width",
+            });
+        }
+        Ok(Self {
+            hidden,
+            dense,
+            dense_bias,
+            output,
+            output_bias,
+        })
+    }
+
+    /// **The classifier from the admitted file**: the four `cls.*` tensors, F32, admitted by their
+    /// shapes (`[hidden, hidden]`, `[hidden]`, `[hidden, 1]`, `[1]` as GGUF lists them, the fastest
+    /// dimension first). Refused for an identity with no classifier head.
+    pub fn from_admitted(model: &crate::model::AdmittedModel) -> ServingResult<Self> {
+        if !model.profile().has_classifier_head() {
+            return Err(ServingRefusal::ConfigurationValueMissing {
+                key: "a first-position classifier on this model",
+            });
+        }
+        let read = |name: &str, shape: &[usize]| -> ServingResult<Vec<f32>> {
+            let tensor = model.tensor(name)?;
+            let dimensions = &tensor.descriptor().dimensions;
+            let admitted = tensor.quantization() == crate::QuantizationType::F32
+                && dimensions.len() == shape.len()
+                && dimensions
+                    .iter()
+                    .zip(shape)
+                    .all(|(dimension, want)| usize::try_from(*dimension) == Ok(*want));
+            if !admitted {
+                return Err(ServingRefusal::ModelTensorRefused {
+                    tensor: name.to_owned(),
+                    reason: format!("is not an F32 tensor of shape {shape:?}"),
+                });
+            }
+            tensor.read_f32(shape.iter().product())
+        };
+        let hidden = model.tensor("cls.dense.bias")?.dimension(0)?;
+        let dense = read("cls.dense.weight", &[hidden, hidden])?;
+        let dense_bias = read("cls.dense.bias", &[hidden])?;
+        let output = read("cls.output.weight", &[hidden, 1])?;
+        let [output_bias] = read("cls.output.bias", &[1])?[..] else {
+            return Err(ServingRefusal::ModelTensorRefused {
+                tensor: "cls.output.bias".to_owned(),
+                reason: "is not one value".to_owned(),
+            });
+        };
+        Self::new(hidden, dense, dense_bias, output, output_bias)
+    }
+
+    /// The width of the first position's state it reads.
+    #[must_use]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// **The logit of one first-position state**: `out · tanh(dense · h₀ + dense_bias) + out_bias`,
+    /// summed in `f64`, rounded once to `f32`.
+    pub fn score(&self, first: &[f32]) -> ServingResult<f32> {
+        if first.len() != self.hidden {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "the first-position classifier",
+                reason: format!(
+                    "a state of {} values, the classifier reads {}",
+                    first.len(),
+                    self.hidden
+                ),
+            });
+        }
+        let logit = self
+            .dense
+            .chunks_exact(self.hidden)
+            .zip(&self.dense_bias)
+            .zip(&self.output)
+            .map(|((row, bias), weight)| {
+                let pooled = row
+                    .iter()
+                    .zip(first)
+                    .map(|(w, h)| f64::from(*w) * f64::from(*h))
+                    .sum::<f64>()
+                    + f64::from(*bias);
+                f64::from(*weight) * pooled.tanh()
+            })
+            .sum::<f64>()
+            + f64::from(self.output_bias);
+        Ok(logit as f32)
+    }
+}
+
 /// **jina-reranker-v3's projector**: `linear2 · relu(linear1 · h)`, 1024 → 512 → 512 for the
 /// published model, no bias — the model's `projector.0.weight` and `projector.2.weight`, or the MLX
 /// export's `linear1.weight` and `linear2.weight` (TF-P02-079 slice 4).
@@ -1017,7 +1173,10 @@ impl ExecutorEncoderModel {
             Head::ProjectedMean(projection) => {
                 Some((projection.input_width(), EncodeOutput::MeanHidden))
             }
-            Head::YesNo { .. } | Head::Listwise(_) | Head::ScoreRow(_) => None,
+            Head::YesNo { .. }
+            | Head::Listwise(_)
+            | Head::ScoreRow(_)
+            | Head::FirstPositionClassifier(_) => None,
         }
     }
 
@@ -1078,6 +1237,63 @@ impl ExecutorEncoderModel {
             slots: vec![slot],
             head: Head::ScoreRow(std::rc::Rc::new(row)),
             versions,
+        }
+    }
+
+    /// **A first-position classifier** (the Polish reranker): each rendered pair's first position
+    /// (ABI 68), through RoBERTa's classification head on the host — the raw logit.
+    #[must_use]
+    pub fn first_position_classifier(
+        executor: SharedExecutor,
+        slot: RequestSlotId,
+        classifier: FirstPositionClassifier,
+        versions: PinnedVersions,
+    ) -> Self {
+        Self {
+            executor,
+            slots: vec![slot],
+            head: Head::FirstPositionClassifier(std::rc::Rc::new(classifier)),
+            versions,
+        }
+    }
+
+    /// **The classifier's logits of several rendered pairs**: each pair's first position, then the
+    /// head.
+    fn classify_firsts(
+        &mut self,
+        classifier: &FirstPositionClassifier,
+        inputs: &[&[u32]],
+    ) -> ServingResult<Vec<f32>> {
+        let firsts = self.run_many(
+            inputs
+                .iter()
+                .map(|tokens| EncodeInput {
+                    tokens,
+                    output: EncodeOutput::FirstHidden,
+                })
+                .collect(),
+            classifier.hidden(),
+        )?;
+        firsts.iter().map(|first| classifier.score(first)).collect()
+    }
+
+    /// **The logits of a head computed on the host from a hidden state**, or `None` for a head that
+    /// is not one.
+    fn host_head_scores(&mut self, inputs: &[&[u32]]) -> Option<ServingResult<Vec<f32>>> {
+        match &self.head {
+            Head::ScoreRow(row) => {
+                let row = std::rc::Rc::clone(row);
+                Some(self.score_rows(&row, inputs))
+            }
+            Head::FirstPositionClassifier(classifier) => {
+                let classifier = std::rc::Rc::clone(classifier);
+                Some(self.classify_firsts(&classifier, inputs))
+            }
+            Head::Pooled { .. }
+            | Head::MeanPooled { .. }
+            | Head::ProjectedMean(_)
+            | Head::YesNo { .. }
+            | Head::Listwise(_) => None,
         }
     }
 
@@ -1206,14 +1422,13 @@ impl EncoderModel for ExecutorEncoderModel {
     }
 
     fn score(&mut self, tokens: &[u32]) -> ServingResult<f32> {
-        if let Head::ScoreRow(row) = &self.head {
-            let row = std::rc::Rc::clone(row);
-            return self.score_rows(&row, &[tokens])?.pop().ok_or_else(|| {
-                ServingRefusal::ExecutorRefused {
-                    subject: "the score row",
+        if let Some(scores) = self.host_head_scores(&[tokens]) {
+            return scores?
+                .pop()
+                .ok_or_else(|| ServingRefusal::ExecutorRefused {
+                    subject: "a host scoring head",
                     reason: "the encode word answered no destination".to_owned(),
-                }
-            });
+                });
         }
         let Head::YesNo { yes, no } = self.head else {
             return Err(ServingRefusal::PortNotInstalled {
@@ -1244,7 +1459,8 @@ impl EncoderModel for ExecutorEncoderModel {
             | Head::MeanPooled { .. }
             | Head::ProjectedMean(_)
             | Head::Listwise(_)
-            | Head::ScoreRow(_) => Vec::new(),
+            | Head::ScoreRow(_)
+            | Head::FirstPositionClassifier(_) => Vec::new(),
         }
     }
 
@@ -1318,9 +1534,8 @@ impl EncoderModel for ExecutorEncoderModel {
     }
 
     fn score_many(&mut self, inputs: &[&[u32]]) -> ServingResult<Vec<f32>> {
-        if let Head::ScoreRow(row) = &self.head {
-            let row = std::rc::Rc::clone(row);
-            return self.score_rows(&row, inputs);
+        if let Some(scores) = self.host_head_scores(inputs) {
+            return scores;
         }
         let Head::YesNo { yes, no } = self.head else {
             return Err(ServingRefusal::PortNotInstalled {
@@ -1540,6 +1755,155 @@ mod tests {
         assert!(super::ScoreRow::new(vec![f32::NAN], 1.0).is_err());
         assert!(super::ScoreRow::new(vec![1.0], 0.0).is_err());
         assert!(super::ScoreRow::new(Vec::new(), 1.0).is_err());
+    }
+
+    /// **RoBERTa's classifier is `out · tanh(dense · h₀ + b) + b` in `f64`**, pinned by values
+    /// worked by hand, and a tensor of a wrong width or a value that is not finite is refused.
+    ///
+    /// `dense = [[1, 0], [0, 2]]`, `dense_bias = [0, -1]`, `out = [2, -3]`, `out_bias = 0.5`. For
+    /// `h₀ = [0.5, 1]`: `dense · h₀ + b = [0.5, 1]`, `tanh = [0.46211715726000974,
+    /// 0.7615941559557649]`, logit `0.9242343145200195 - 2.2847824678672946 + 0.5 =
+    /// -0.8605481533472752`.
+    ///
+    /// Mutation caught: the `tanh` dropped (logit `-1.5`), a bias left out, the matrix transposed (a
+    /// symmetric case would hide it, so `dense` is not symmetric: `[[1, 0.25], [0, 2]]` below).
+    #[test]
+    fn the_first_position_classifier_is_robertas_head() {
+        let classifier = super::FirstPositionClassifier::new(
+            2,
+            vec![1.0, 0.0, 0.0, 2.0],
+            vec![0.0, -1.0],
+            vec![2.0, -3.0],
+            0.5,
+        )
+        .expect("a classifier");
+        assert_eq!(classifier.hidden(), 2);
+        let logit = classifier.score(&[0.5, 1.0]).expect("a logit");
+        assert!(
+            (f64::from(logit) - -0.860_548_153_347_275_2).abs() < 1e-6,
+            "{logit}"
+        );
+        // Rows are outputs: `dense · h₀` with `dense = [[1, 0.25], [0, 2]]` and `h₀ = [0, 1]` is
+        // `[0.25, 2]`, `+ b = [0.25, 1]`; its transpose would give `[0, 1]`.
+        let rows = super::FirstPositionClassifier::new(
+            2,
+            vec![1.0, 0.25, 0.0, 2.0],
+            vec![0.0, -1.0],
+            vec![1.0, 0.0],
+            0.0,
+        )
+        .expect("a classifier");
+        let logit = rows.score(&[0.0, 1.0]).expect("a logit");
+        assert!((f64::from(logit) - 0.25_f64.tanh()).abs() < 1e-7, "{logit}");
+        assert!(
+            classifier.score(&[1.0]).is_err(),
+            "a state of the wrong width"
+        );
+        let refused = |dense: Vec<f32>, bias: Vec<f32>, out: Vec<f32>, out_bias: f32| {
+            super::FirstPositionClassifier::new(2, dense, bias, out, out_bias).is_err()
+        };
+        assert!(refused(vec![1.0; 3], vec![0.0; 2], vec![1.0; 2], 0.0));
+        assert!(refused(vec![1.0; 4], vec![0.0; 3], vec![1.0; 2], 0.0));
+        assert!(refused(vec![1.0; 4], vec![0.0; 2], vec![1.0; 1], 0.0));
+        assert!(refused(vec![1.0; 4], vec![0.0; 2], vec![1.0; 2], f32::NAN));
+        assert!(refused(
+            vec![1.0, f32::INFINITY, 0.0, 0.0],
+            vec![0.0; 2],
+            vec![1.0; 2],
+            0.0
+        ));
+        assert!(
+            super::FirstPositionClassifier::new(0, Vec::new(), Vec::new(), Vec::new(), 0.0)
+                .is_err()
+        );
+    }
+
+    /// **RoBERTa's pair is `<s>{query}</s></s>{document}</s>`, its frame markup and the texts
+    /// content**: a `<s>` or `</s>` the client wrote stays text.
+    #[test]
+    fn the_roberta_pair_writes_its_frame_as_markup() {
+        let template = super::RerankTemplate::roberta_pair().expect("a template");
+        let rendered = template.render("Jak dożyć 100 lat?", "a <s></s> b");
+        assert_eq!(
+            rendered.as_str(),
+            "<s>Jak dożyć 100 lat?</s></s>a <s></s> b</s>"
+        );
+        let query = 3..3 + "Jak dożyć 100 lat?".len();
+        let document = query.end + 8..rendered.as_str().len() - 4;
+        assert_eq!(&rendered.as_str()[document.clone()], "a <s></s> b");
+        assert_eq!(rendered.content_ranges(), &[query, document]);
+    }
+
+    /// **The served Polish reranker frames every reference pair to Hugging Face's ids** (ignored: it
+    /// reads the converted 1.77 GB file). Each (query, document) of `pairs.json` is rendered through
+    /// [`RerankTemplate::roberta_pair`] and encoded by the admitted file's own tokenizer with no
+    /// framing added — the road `/v1/rerank` takes — and the ids are `reference.txt`'s, the ids
+    /// `transformers`' tokenizer wrote, exactly. The admitted classifier is read and admitted by its
+    /// shapes on the way.
+    #[test]
+    #[ignore = "reads the converted Polish reranker from <test models>"]
+    fn the_roberta_pair_frames_the_reference_pairs_to_the_models_ids() {
+        use crate::model::{AdmittedModel, ModelAdmissionBody};
+        use crate::ports::PromptEncoder as _;
+        use tenta_structured_output::json::{JsonValue, parse_json};
+        let path = tenta_test_models::path("bench/polish-reranker-roberta-v3-f32.gguf");
+        let mut body = ModelAdmissionBody::prepare();
+        assert!(
+            AdmittedModel::admit(&mut body, std::path::Path::new(path)),
+            "admitted: {:?}",
+            body.refusal().map(|cause| cause.to_string())
+        );
+        let model = body.model().expect("the admitted reranker");
+        let classifier = super::FirstPositionClassifier::from_admitted(model).expect("the head");
+        assert_eq!(classifier.hidden(), 1024);
+        let encoder = model
+            .encoder_without_framing()
+            .expect("the template's frame");
+        let template = super::RerankTemplate::roberta_pair().expect("the template");
+        let reference_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../evidence/TF-P02-104/polish-reranker-reference-20261130"
+        );
+        let pairs = std::fs::read_to_string(format!("{reference_dir}/pairs.json")).expect("pairs");
+        let pairs = parse_json(
+            &pairs,
+            &tenta_structured_output::limits::GrammarLimits::for_request_body(1 << 20),
+        )
+        .expect("pairs.json");
+        let JsonValue::Array(cases) = pairs.get("cases").expect("cases") else {
+            panic!("cases is not an array");
+        };
+        let reference =
+            std::fs::read_to_string(format!("{reference_dir}/reference.txt")).expect("reference");
+        let mut checked = 0;
+        for line in reference.lines().filter(|line| line.starts_with("rerank ")) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (case, document): (usize, usize) = (
+                fields[1].parse().expect("a case"),
+                fields[2].parse().expect("a document"),
+            );
+            let want: Vec<u32> = fields[6]
+                .strip_prefix("ids=")
+                .expect("ids")
+                .split(',')
+                .map(|id| id.parse().expect("an id"))
+                .collect();
+            let Some(JsonValue::String(query)) = cases[case].get("query") else {
+                panic!("case {case} has no query");
+            };
+            let Some(JsonValue::Array(documents)) = cases[case].get("documents") else {
+                panic!("case {case} has no documents");
+            };
+            let JsonValue::String(text) = &documents[document] else {
+                panic!("case {case} document {document} is not text");
+            };
+            let ids = encoder
+                .encode(&template.render(query, text))
+                .expect("the pair encodes");
+            assert_eq!(ids, want, "case {case} document {document}");
+            checked += 1;
+        }
+        assert_eq!(checked, 13);
     }
 
     /// **Nemotron's pair is the model card's text exactly**: `question:`, the query, a space, a

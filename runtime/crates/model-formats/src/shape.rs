@@ -223,7 +223,13 @@ pub fn read_shape(
     let query_heads = unsigned(document, &key("attention.head_count"))?;
     // **An absent rotary width is the whole head**, as GGUF's own loader reads it: a `qwen3` file
     // writes no `rope.dimension_count` (TF-P02-079). A key of any other type is still refused.
-    let rotary_dim = optional_unsigned(document, &key("rope.dimension_count"))?.unwrap_or(head_dim);
+    // **A shape with learned absolute positions rotates nothing** (the post-norm encoder, ADR-0043 amendment of
+    // 2026-12-01): its file states no rotary key, so its rotary width is zero and its base the identity's own.
+    let rotary_dim = if profile.has_rotary() {
+        optional_unsigned(document, &key("rope.dimension_count"))?.unwrap_or(head_dim)
+    } else {
+        0
+    };
     // **The recurrence is present exactly when the file declares its interval.** A dense
     // transformer declares no `ssm.*` and no interval, and that is the whole of the difference
     // between the two families as far as a plan builder is concerned.
@@ -364,8 +370,20 @@ pub fn read_shape(
             .checked_mul(head_dim)
             .ok_or(ShapeError::Inconsistent("a cache row wider than memory"))?,
         rotary_dim,
-        rope_base: floating(document, &key("rope.freq_base"))?,
-        epsilon: floating(document, &key("attention.layer_norm_rms_epsilon"))?,
+        rope_base: if profile.has_rotary() {
+            floating(document, &key("rope.freq_base"))?
+        } else {
+            profile.rope_frequency_base()
+        },
+        // a post-norm encoder's LayerNorm epsilon travels under its own key
+        epsilon: floating(
+            document,
+            &if profile.has_rotary() {
+                key("attention.layer_norm_rms_epsilon")
+            } else {
+                profile.rms_norm_epsilon_key().to_owned()
+            },
+        )?,
         context: unsigned(document, &key("context_length"))?,
         // **A tied head reads its vocabulary off the embedding**: a file with no `output.weight`
         // projects through `token_embd.weight` (TF-P02-079), whose rows are the same tokens.
@@ -715,6 +733,88 @@ mod tests {
                 panic!("fixture interrupted: {:?}", original.refusal())
             }
         }
+    }
+
+    /// A post-norm encoder's file (`roberta`): learned positions, so no rotary key, and its LayerNorm
+    /// epsilon under `attention.layer_norm_epsilon`; `floats` are its float keys.
+    fn roberta(floats: &[(&str, f32)]) -> crate::GgufReadReady<std::io::Cursor<Vec<u8>>> {
+        let unsigned: [(&str, u32); 8] = [
+            ("roberta.block_count", 24),
+            ("roberta.context_length", 8192),
+            ("roberta.embedding_length", 1024),
+            ("roberta.feed_forward_length", 4096),
+            ("roberta.attention.head_count", 16),
+            ("roberta.attention.head_count_kv", 16),
+            ("roberta.attention.key_length", 64),
+            ("roberta.attention.value_length", 64),
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&((unsigned.len() + floats.len() + 1) as u64).to_le_bytes());
+        text(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&(ValueType::String as u32).to_le_bytes());
+        text(&mut bytes, "roberta");
+        for (key, value) in unsigned {
+            text(&mut bytes, key);
+            bytes.extend_from_slice(&(ValueType::Uint32 as u32).to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for (key, value) in floats {
+            text(&mut bytes, key);
+            bytes.extend_from_slice(&(ValueType::Float32 as u32).to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        text(&mut bytes, "token_embd.weight");
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&32u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let aligned = bytes.len().div_ceil(32) * 32;
+        bytes.resize(aligned + 34, 0);
+        let length = bytes.len() as u64;
+        let mut original = crate::GgufReadConstruction::holding(
+            crate::GgufReadInput::Reader {
+                reader: Cursor::new(bytes),
+                file_len: length,
+            },
+            GgufLimits::default(),
+        );
+        GgufDocument::read(&mut original, None).expect("fixture");
+        match original.into_ready() {
+            crate::GgufReadOutcome::Ready(ready) => ready,
+            crate::GgufReadOutcome::Interrupted(original) => {
+                panic!("fixture interrupted: {:?}", original.refusal())
+            }
+        }
+    }
+
+    /// **A post-norm encoder's shape rotates nothing and reads its LayerNorm epsilon** (the Polish
+    /// reranker): rotary width zero, the identity's base of zero, the epsilon from
+    /// `attention.layer_norm_epsilon`; a file with no epsilon is refused.
+    #[test]
+    fn a_post_norm_encoder_has_no_rotary_and_its_own_epsilon() {
+        let profile = FrozenModelProfile::PolishRerankerRobertaV3F32;
+        let shape = read_shape(
+            roberta(&[("roberta.attention.layer_norm_epsilon", 1.0e-5)]).document(),
+            profile,
+        )
+        .expect("a shape");
+        assert_eq!((shape.layers, shape.hidden, shape.head_dim), (24, 1024, 64));
+        assert_eq!(shape.rotary_dim, 0);
+        assert_eq!(shape.rope_base.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(shape.epsilon.to_bits(), 1.0e-5_f32.to_bits());
+        assert_eq!(shape.context, 8192);
+        assert!(
+            read_shape(
+                roberta(&[("roberta.attention.layer_norm_rms_epsilon", 1.0e-5)]).document(),
+                profile
+            )
+            .is_err(),
+            "an RMS key is not its epsilon"
+        );
     }
 
     /// **A prediction head is a block of the file and not a layer of the decoder.**

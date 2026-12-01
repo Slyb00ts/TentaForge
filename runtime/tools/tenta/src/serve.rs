@@ -1520,6 +1520,11 @@ pub enum EncoderDeclaration {
     /// A score-row reranker (Nemotron rerank): each pair rendered as its model card writes it,
     /// mean-pooled (ABI 19) and scored by the admitted file's score row — the raw logit.
     ScoreRow,
+    /// A first-position classifier (the Polish reranker, RoBERTa): each pair rendered
+    /// `<s>{query}</s></s>{document}</s>`, the frame the template's own markup with nothing added by
+    /// `--framing`, its first position's state (ABI 68) through the admitted file's classification
+    /// head — the raw logit.
+    FirstPositionClassifier,
 }
 
 impl EncoderDeclaration {
@@ -1534,6 +1539,7 @@ impl EncoderDeclaration {
             Self::MeanPooling { .. } => "mean-pooling",
             Self::ProjectedMeanPooling => "projected-mean-pooling",
             Self::ScoreRow => "mean-pooled-score-row",
+            Self::FirstPositionClassifier => "first-position-classifier",
         }
     }
 
@@ -1600,10 +1606,32 @@ impl EncoderDeclaration {
                 hidden: model.declared_shape().map_err(refusal_as_io)?.hidden,
             }),
             Profile::NemotronRerank1bQ8 => Ok(Self::ScoreRow),
-            // the first position's classifier waits for ABI 68's encode output (ADR-0043 amendment of 2026-12-01)
-            Profile::PolishRerankerRobertaV3F32 => Err(io::Error::other(
-                "the Polish reranker's first-position classifier is not served yet",
-            )),
+            Profile::PolishRerankerRobertaV3F32 => {
+                // the pair's frame is markup and must be the file's own begin and end of sequence, one token each
+                let encoder = model.encoder_without_framing().map_err(refusal_as_io)?;
+                let contract = model.tokenizer().map_err(refusal_as_io)?.contract();
+                for (marker, id) in [
+                    (
+                        tenta_serving::encoder_model::ROBERTA_BEGIN,
+                        contract.special_tokens.bos,
+                    ),
+                    (
+                        tenta_serving::encoder_model::ROBERTA_SEPARATOR,
+                        Some(contract.special_tokens.eos),
+                    ),
+                ] {
+                    let spelled = encoder
+                        .encode(&PromptText::markup(marker))
+                        .map_err(refusal_as_io)?;
+                    if id.is_none_or(|id| spelled != [id]) {
+                        return Err(io::Error::other(format!(
+                            "the reranker's tokenizer spells `{marker}` as {spelled:?}, not the \
+                             file's own {id:?}"
+                        )));
+                    }
+                }
+                Ok(Self::FirstPositionClassifier)
+            }
             Profile::EmbeddingGemma2Q8
             | Profile::EmbeddingGemma2UdQ4KXl
             | Profile::EmbeddingGemma2UdQ5KXl
@@ -3187,6 +3215,9 @@ pub struct ServingPorts {
     listwise_projector: Option<tenta_serving::encoder_model::ListwiseProjector>,
     /// The admitted file's score row, for a score-row reranker (Nemotron rerank).
     score_row: Option<tenta_serving::encoder_model::ScoreRow>,
+    /// The admitted file's classification head, for a first-position classifier (the Polish
+    /// reranker).
+    classifier: Option<tenta_serving::encoder_model::FirstPositionClassifier>,
     /// The admitted embedding head, whose output width is independent of the hidden width.
     embedding_projection: Option<tenta_serving::encoder_model::EmbeddingProjection>,
 }
@@ -3463,7 +3494,13 @@ impl ServingPorts {
             },
             admitted_encoder: Some(AdmittedPromptEncoder {
                 model: Rc::clone(model),
-                framing,
+                // RoBERTa's pair template writes its whole frame, `<s>` and every `</s>`, so nothing is added to it
+                // whatever `--framing` says for a generating model beside it
+                framing: if encoder == EncoderDeclaration::FirstPositionClassifier {
+                    PromptFraming::NoneAdded
+                } else {
+                    framing
+                },
             }),
             catalog: LocalCatalog {
                 owner: TenantId::new(LOCAL_TENANT).map_err(|error| {
@@ -3512,6 +3549,14 @@ impl ServingPorts {
             score_row: if model.profile().has_score_head() {
                 Some(
                     tenta_serving::encoder_model::ScoreRow::from_admitted(model)
+                        .map_err(refusal_as_io)?,
+                )
+            } else {
+                None
+            },
+            classifier: if model.profile().has_classifier_head() {
+                Some(
+                    tenta_serving::encoder_model::FirstPositionClassifier::from_admitted(model)
                         .map_err(refusal_as_io)?,
                 )
             } else {
@@ -3620,6 +3665,7 @@ impl ServingPorts {
             embedding_projection: None,
             listwise_projector: None,
             score_row: None,
+            classifier: None,
         })
     }
 }
@@ -3869,6 +3915,13 @@ fn serving_entry(
                         .map_err(refusal_as_io)?,
                 ));
         }
+        EncoderDeclaration::FirstPositionClassifier => {
+            entry =
+                entry.declaring_rerank(tenta_serving::encoder_model::RerankScoring::CrossEncoder(
+                    tenta_serving::encoder_model::RerankTemplate::roberta_pair()
+                        .map_err(refusal_as_io)?,
+                ));
+        }
         EncoderDeclaration::Listwise { document, query } => {
             entry = entry.declaring_rerank(tenta_serving::encoder_model::RerankScoring::Listwise(
                 tenta_serving::encoder_model::ListwiseTemplate::jina_reranker_v3(
@@ -4084,6 +4137,19 @@ fn assemble_runtime(
                     Rc::clone(&executor),
                     scratch,
                     row,
+                    versions.clone(),
+                ),
+            )
+        }
+        EncoderDeclaration::FirstPositionClassifier => {
+            let classifier = ports_bag.classifier.clone().ok_or_else(|| {
+                io::Error::other("a first-position classifier whose file carried no head")
+            })?;
+            ServedEncoder::Executor(
+                tenta_serving::encoder_model::ExecutorEncoderModel::first_position_classifier(
+                    Rc::clone(&executor),
+                    scratch,
+                    classifier,
                     versions.clone(),
                 ),
             )
