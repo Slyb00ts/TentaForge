@@ -13,12 +13,13 @@
 //! port) is read from that plan. The kernels are the NV-1 ones, bit for bit the CPU backend's (Sigmoid within the
 //! `ulp4-or-flush` class).
 //!
-//! **The list a load runs and its arena are the shared planner's** (the ADR-0045 amendments of 2026-11-30, grouped steps and placed copies),
-//! decided once at the load (`plan_graph_list`): `group_steps` says which elementwise dispatches run as one chain and which follow a Conv in
+//! **The list a load runs and its arena are the shared planner's** (the ADR-0045 amendments of 2026-11-30: a Pad is its Conv's padding,
+//! grouped steps, placed copies), decided once at the load (`plan_graph_list`): `fold_pads` says which Pads are the padding of the Conv
+//! behind them (`conv_takes_a_pad` is this backend's word); `group_steps` says which elementwise dispatches run as one chain and which follow a Conv in
 //! its epilogue, this backend saying only what its kernels run (`group_chain`, `conv_takes_a_tail`); `place_copies` says which copies go (a
 //! Slice that is one run of its source's bytes, an operand of a Concat that lands as one run of the result's, as `slice_run` and
 //! `concat_part_run` name them). The seat is sized from that plan. At a binding `prepare` writes every dispatch of the stated list and
-//! `grouped_launches` writes each group's one launch from its members' own. Which Pads fold (`fold_pads`) is not adopted here yet.
+//! `grouped_launches` writes each group's one launch from its members' own.
 //!
 //! **A seat is one device buffer**: its arena, then the request inputs at the staging layout's offsets, then the
 //! output ports. A request writes its inputs into the buffer, launches every dispatch on the default stream (so
@@ -63,9 +64,9 @@ use tenta_schedule::byte_input::{
 };
 use tenta_schedule::graph::{
     CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember,
-    GroupRole, GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, PlacedCopy, PlacedStep,
-    StagingLayout, ValueLocation, admit, backend_realizations, concat_part_run, fuse_views,
-    group_steps, place_copies, slice_run,
+    GroupRole, GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, PadFold, PadFolding, PadStep,
+    PlacedCopy, PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations,
+    concat_part_run, fold_pads, fuse_views, group_steps, place_copies, slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -249,6 +250,9 @@ struct Plan {
     elided: std::collections::BTreeSet<usize>,
     /// The results no dispatch stores: every result of a group but its last member's.
     unstored: std::collections::BTreeSet<u32>,
+    /// The Pads the shared planner folded (`fold_pads`): each Conv node that reads its Pad's input, with the padding it runs with,
+    /// `[top, left, bottom, right]`.
+    pads: BTreeMap<usize, [u64; 4]>,
 }
 
 /// One group of a load's plan: dispatches of the stated list ([`stated_steps`]) that run as one launch.
@@ -272,12 +276,15 @@ struct Rules {
     placing: bool,
     /// The dispatches that run as one are grouped (`group_steps`).
     grouping: bool,
+    /// A Pad before a Conv is the Conv's padding (`fold_pads`).
+    folding: bool,
 }
 
 impl Rules {
     const ALL: Self = Self {
         placing: true,
         grouping: true,
+        folding: true,
     };
 }
 
@@ -352,7 +359,12 @@ fn plan_of(
             "a port that does not start at a multiple of its element width",
         ));
     }
-    let (groups, elided, unstored) = plan_graph_list(program, &mut fused, rules);
+    let ListPlan {
+        groups,
+        elided,
+        unstored,
+        pads,
+    } = plan_graph_list(program, &mut fused, rules);
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
     let input_at = size(round_up(fused.arena.arena_bytes_per_seat, 256))?;
     let output_at = size(round_up(input_at.saturating_add(layout.input_bytes), 256))?;
@@ -382,28 +394,113 @@ fn plan_of(
         groups,
         elided,
         unstored,
+        pads,
     })
 }
 
-/// **The list a load runs: which dispatches run as one, and which copies go** (the ADR-0045 amendments of 2026-11-30, grouped steps and
-/// placed copies). The shared `group_steps` decides which elementwise dispatches run as one chain and which follow a Conv in its epilogue;
+/// What [`plan_graph_list`] decided, as [`Plan`] keeps it.
+struct ListPlan {
+    groups: Vec<PlanGroup>,
+    elided: std::collections::BTreeSet<usize>,
+    unstored: std::collections::BTreeSet<u32>,
+    pads: BTreeMap<usize, [u64; 4]>,
+}
+
+/// **The list a load runs: which Pads are a Conv's padding, which dispatches run as one, and which copies go** (the ADR-0045 amendments of
+/// 2026-11-30: a Pad is its Conv's padding, grouped steps, placed copies). First the shared `fold_pads`: a folded Pad's step leaves
+/// `fused.steps` and its Conv reads the Pad's input with the padding the answer names ([`conv_takes_a_pad`] is this backend's word). Then the
+/// shared `group_steps` decides which elementwise dispatches run as one chain and which follow a Conv in its epilogue;
 /// this backend says only what its kernels run ([`group_chain`], and [`conv_takes_a_tail`] for the Convs whose kernel has an epilogue). Then
 /// `place_copies` over the grouped list: a Slice that is one run of its source's bytes is those bytes, and an operand of a Concat that lands as
 /// one run of the result is written there by the dispatch that computes it. `fused` takes the plan of the list as it runs. The answers: the
-/// groups, the dispatches of the stated list that go, and the results no dispatch stores.
+/// groups, the dispatches of the stated list that go, the results no dispatch stores, and the folded Pads by their Conv's node.
 ///
 /// What a chain runs of a dispatch is judged at the largest and at the smallest extents the load admits, and a group is taken only where
 /// both give the same chain: the decision is the load's, for every binding.
-fn plan_graph_list(
-    program: &GraphProgram,
-    fused: &mut FusedProgram,
-    rules: Rules,
-) -> (
-    Vec<PlanGroup>,
-    std::collections::BTreeSet<usize>,
-    std::collections::BTreeSet<u32>,
-) {
+fn plan_graph_list(program: &GraphProgram, fused: &mut FusedProgram, rules: Rules) -> ListPlan {
     let views = views_of(program, fused);
+    let largest = &program.symbol_bounds;
+    let smallest: Symbols = largest
+        .iter()
+        .map(|(symbol, (least, _))| (*symbol, (*least, *least)))
+        .collect();
+    let mut pads: BTreeMap<usize, [u64; 4]> = BTreeMap::new();
+    if rules.folding {
+        let stated = stated_steps(program, fused);
+        let pad_steps: Vec<PadStep> = stated
+            .iter()
+            .map(|(node, step)| PadStep {
+                step: PlacedStep {
+                    copy: PlacedCopy::None,
+                    ..step.clone()
+                },
+                node: *node,
+            })
+            .collect();
+        let takes = |fold: &PadFold| -> bool {
+            let Some((Some(node), step)) = stated.get(fold.conv) else {
+                return false;
+            };
+            let (Some(op), Some(padded), Some(result)) = (
+                program.nodes.get(*node).map(|node| &node.op),
+                step.reads.first(),
+                step.write,
+            ) else {
+                return false;
+            };
+            [largest, &smallest].into_iter().all(|symbols| {
+                (|| {
+                    Some(conv_takes_a_pad(
+                        op,
+                        fold,
+                        &program.dims_with(*padded, symbols)?,
+                        &program.dims_with(fold.source, symbols)?,
+                        &program.dims_with(result, symbols)?,
+                    ))
+                })()
+                .unwrap_or(false)
+            })
+        };
+        if let Ok(PadFolding { folds, arena }) =
+            fold_pads(program, &fused.arena, &views, &pad_steps, takes)
+            && !folds.is_empty()
+        {
+            // every fold names its Pad's and its Conv's step of the fused list (each is one dispatch of its step), or none is made
+            let step_of = |at: usize| -> Option<usize> {
+                let node = stated.get(at)?.0?;
+                fused.steps.iter().position(
+                    |step| matches!(step, FusedStep::Node { node: own, .. } if *own == node),
+                )
+            };
+            let named: Option<Vec<(usize, usize, usize, PadFold)>> = folds
+                .iter()
+                .map(|fold| {
+                    Some((
+                        step_of(fold.pad)?,
+                        step_of(fold.conv)?,
+                        stated.get(fold.conv)?.0?,
+                        *fold,
+                    ))
+                })
+                .collect();
+            if let Some(named) = named {
+                for (_, conv, node, fold) in &named {
+                    if let Some(FusedStep::Node { reads, .. }) = fused.steps.get_mut(*conv)
+                        && let Some(input) = reads.first_mut()
+                    {
+                        *input = fold.source;
+                    }
+                    pads.insert(*node, fold.pads);
+                }
+                let mut at = 0;
+                fused.steps.retain(|_| {
+                    at += 1;
+                    !named.iter().any(|(pad, ..)| *pad == at - 1)
+                });
+                fused.arena = arena;
+            }
+        }
+    }
     let mut stated = stated_steps(program, fused);
     if !rules.placing {
         for (_, step) in &mut stated {
@@ -411,11 +508,6 @@ fn plan_graph_list(
         }
     }
     let placed: Vec<PlacedStep> = stated.iter().map(|(_, step)| step.clone()).collect();
-    let largest = &program.symbol_bounds;
-    let smallest: Symbols = largest
-        .iter()
-        .map(|(symbol, (least, _))| (*symbol, (*least, *least)))
-        .collect();
     let op_at = |at: usize| -> Option<&GraphOp> {
         let node = stated.get(at)?.0?;
         program.nodes.get(node).map(|node| &node.op)
@@ -438,6 +530,7 @@ fn plan_graph_list(
             let step = placed.get(at)?;
             Some(conv_takes_a_tail(
                 op_at(at)?,
+                pads.get(&stated.get(at)?.0?),
                 &program.dims_with(*step.reads.first()?, symbols)?,
                 &program.dims_with(step.write?, symbols)?,
             ))
@@ -582,7 +675,12 @@ fn plan_graph_list(
             .filter_map(|at| kept.get(at).copied())
             .collect();
     }
-    (groups, elided, unstored)
+    ListPlan {
+        groups,
+        elided,
+        unstored,
+        pads,
+    }
 }
 
 /// Each elided view's result and the value whose bytes it is, by `fuse_views`'s rule: a Reshape, Squeeze, Unsqueeze or Identity of one operand
@@ -1147,10 +1245,34 @@ fn chain_form(op: &GraphOp, operands: &[Vec<u64>], out: &[u64]) -> Option<Ew> {
     }
 }
 
-/// Whether the kernel a Conv or ConvTranspose node runs has an epilogue: every one but the row kernel (a one-group Conv over a one-row input
-/// with a one-row kernel past the dense kernel's taps), judged by the node and its dimensions alone, so the load's precision plan and the
-/// card's size do not move a group. `x` and `out` are the input's and the result's dimensions.
-fn conv_takes_a_tail(op: &GraphOp, x: &[u64], out: &[u64]) -> bool {
+/// Whether a Conv runs the row kernel: one group over a one-row input with a one-row kernel past the dense kernel's taps, no padding, stride
+/// one, no dilation (`channels` and `filters` the input's and the result's, `h` and `ho` their rows).
+#[allow(clippy::too_many_arguments)]
+fn conv_is_row(
+    group: u64,
+    kernel: [u64; 2],
+    pads: [u64; 4],
+    strides: [u64; 2],
+    dilations: [u64; 2],
+    channels: u64,
+    filters: u64,
+    rows: (u64, u64),
+) -> bool {
+    kernels::conv_variant_dilated(group, kernel, pads, strides, dilations, channels, filters)
+        == kernels::ConvVariant::General
+        && group == 1
+        && kernel[0] == 1
+        && kernel[1] >= 2
+        && rows == (1, 1)
+        && pads == [0; 4]
+        && strides == [1, 1]
+        && channels * kernel[1] > kernels::DENSE_MAX_TAPS
+}
+
+/// Whether the kernel a Conv or ConvTranspose node runs has an epilogue: every one but the row kernel ([`conv_is_row`]), judged by the node
+/// and its dimensions alone, so the load's precision plan and the card's size do not move a group. `folded` is the padding the Conv runs with
+/// where a Pad was folded into it, `x` and `out` the input's and the result's dimensions.
+fn conv_takes_a_tail(op: &GraphOp, folded: Option<&[u64; 4]>, x: &[u64], out: &[u64]) -> bool {
     let (&[_, c, h, _], &[_, m, ho, _]) = (x, out) else {
         return false;
     };
@@ -1162,23 +1284,65 @@ fn conv_takes_a_tail(op: &GraphOp, x: &[u64], out: &[u64]) -> bool {
             pads,
             strides,
             dilations,
-        } => {
-            let general =
-                kernels::conv_variant_dilated(*group, *kernel, *pads, *strides, *dilations, c, m)
-                    == kernels::ConvVariant::General;
-            let row = general
-                && *group == 1
-                && kernel[0] == 1
-                && kernel[1] >= 2
-                && h == 1
-                && ho == 1
-                && *pads == [0; 4]
-                && *strides == [1, 1]
-                && c * kernel[1] > kernels::DENSE_MAX_TAPS;
-            !row
-        }
+        } => !conv_is_row(
+            *group,
+            *kernel,
+            *folded.unwrap_or(pads),
+            *strides,
+            *dilations,
+            c,
+            m,
+            (h, ho),
+        ),
         _ => false,
     }
+}
+
+/// **Whether a Conv's kernel reads a Pad before it as its own padding to the Pad's bits** (the ADR-0045 amendment of 2026-11-30, a Pad is its
+/// Conv's padding): what this backend answers the shared `fold_pads`. The general, the dense, the direct and tiled 3x3 and the depthwise
+/// kernels, and the matrix unit's, read a position outside the plane as `+0.0` on any side by any amount and take its product like any other
+/// tap, in the order they sum the padded tensor in. A fold is taken where the Conv runs the same one of those with the padding as it ran over
+/// the padded tensor: `padded` and `source` are the dimensions of the Pad's result and of its input, `out` the Conv's result's. The pointwise
+/// kernel and the row kernel run only a Conv with no padding, so a 1x1 Conv and a row Conv keep their Pad (the folded Conv would run another
+/// kernel than the padded tensor's); no kernel clamps its reads, so a Pad by its border keeps its dispatch; the kernels read four axes, so a Pad of one row of
+/// `[N, C, W]` does too.
+fn conv_takes_a_pad(
+    op: &GraphOp,
+    fold: &PadFold,
+    padded: &[u64],
+    source: &[u64],
+    out: &[u64],
+) -> bool {
+    let GraphOp::Conv {
+        group,
+        kernel,
+        pads,
+        strides,
+        dilations,
+    } = op
+    else {
+        return false;
+    };
+    let (&[_, c, padded_h, _], &[_, _, h, _], &[_, m, ho, _]) = (padded, source, out) else {
+        return false;
+    };
+    let kernel_with = |pads: [u64; 4], rows: u64| {
+        (
+            kernels::conv_variant_dilated(*group, *kernel, pads, *strides, *dilations, c, m),
+            conv_is_row(
+                *group,
+                *kernel,
+                pads,
+                *strides,
+                *dilations,
+                c,
+                m,
+                (rows, ho),
+            ),
+        )
+    };
+    let (before, after) = (kernel_with(*pads, padded_h), kernel_with(fold.pads, h));
+    !fold.edge && fold.pads.iter().all(|pad| u32::try_from(*pad).is_ok()) && before == after
 }
 
 /// The tail class of one chain input of a Conv with `filters` filters and `hw` pixels an image producing `total` elements, or none when the tail
@@ -2917,6 +3081,7 @@ fn prepare(
             FusedStep::Node {
                 node, reads, write, ..
             } => {
+                let folded = plan.pads.get(node);
                 let node = program
                     .nodes
                     .get(*node)
@@ -3006,6 +3171,8 @@ fn prepare(
                         if *group == 0 || m % group != 0 {
                             return Err(NvidiaGraphError::Invalid("conv group"));
                         }
+                        // a Pad the load folded into this Conv is its padding: positions outside the plane on any side by any amount
+                        let pads = folded.unwrap_or(pads);
                         let variant = kernels::conv_variant_dilated(
                             *group, *kernel, *pads, *strides, *dilations, c, m,
                         );
@@ -3045,15 +3212,7 @@ fn prepare(
                             );
                         }
                         // a one-group Conv over a one-row input with a one-row kernel that is too long a sum for the dense kernel runs tiled
-                        if variant == kernels::ConvVariant::General
-                            && *group == 1
-                            && kernel[0] == 1
-                            && kernel[1] >= 2
-                            && h == 1
-                            && ho == 1
-                            && *pads == [0; 4]
-                            && *strides == [1, 1]
-                            && c * kernel[1] > kernels::DENSE_MAX_TAPS
+                        if conv_is_row(*group, *kernel, *pads, *strides, *dilations, c, m, (h, ho))
                         {
                             launch.kernel = Which::ConvRow;
                             launch.total = kernels::pointwise_threads(total, m);
@@ -4544,6 +4703,135 @@ mod tests {
         assert_eq!(plan.unstored.iter().copied().collect::<Vec<_>>(), [3, 4, 5]);
     }
 
+    /// **A Pad before a Conv is the Conv's padding** (the ADR-0045 amendment of 2026-11-30, a Pad is its Conv's padding, with this backend's
+    /// `takes`): a Pad by `+0.0` of one row above, two columns left, three rows below and four columns right before a 3x3 Conv is no step of
+    /// the list the load runs; the Conv reads the Pad's input with that padding, and still takes the Relu behind it. A load that folds nothing
+    /// keeps the Pad. A Pad by its border, a 1x1 Conv (the pointwise kernel reads no padding), a row Conv and a Pad of one row of `[N, C, W]`
+    /// keep theirs.
+    ///
+    /// **Mutation.** Keep the Pad's step in the list, leave the Conv reading the Pad's result, take a Pad by its border, or take a fold whose
+    /// Conv would run another kernel than over the padded tensor: an assertion fails.
+    #[test]
+    fn a_pad_before_a_conv_is_the_convs_padding() {
+        let conv = |kernel: [u64; 2]| GraphOp::Conv {
+            group: 1,
+            kernel,
+            pads: [0; 4],
+            strides: [1, 1],
+            dilations: [1, 1],
+        };
+        let pad = |edge: bool| GraphOp::Pad {
+            pads: vec![0, 0, 1, 2, 0, 0, 3, 4],
+            edge,
+            value: 0,
+        };
+        let padded = |edge: bool, kernel: [u64; 2], out: &[u64]| {
+            written_program(
+                &[
+                    &[1, 8, 10, 10],
+                    &[16, 8, kernel[0], kernel[1]],
+                    &[16],
+                    &[1, 8, 14, 16],
+                    out,
+                    out,
+                ],
+                2,
+                vec![
+                    (pad(edge), vec![0]),
+                    (conv(kernel), vec![3, 1, 2]),
+                    (GraphOp::Relu, vec![4]),
+                ],
+            )
+        };
+        let program = padded(false, [3, 3], &[1, 16, 12, 14]);
+        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL).expect("a plan");
+        assert_eq!(
+            plan.pads.iter().collect::<Vec<_>>(),
+            [(&1, &[1, 2, 3, 4])],
+            "the Conv's node and its padding, top, left, bottom, right"
+        );
+        let steps: Vec<(usize, Vec<u32>)> = plan
+            .fused
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                FusedStep::Node { node, reads, .. } => Some((*node, reads.clone())),
+                FusedStep::PortCopy { .. } => None,
+            })
+            .collect();
+        assert_eq!(steps, [(1, vec![0, 1, 2]), (2, vec![4])]);
+        assert_eq!(plan.groups.len(), 1, "the folded Conv still takes its Relu");
+        assert!(plan.groups[0].head);
+        // a load that folds nothing
+        let unfolded = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules {
+                folding: false,
+                ..Rules::ALL
+            },
+        )
+        .expect("a plan");
+        assert!(unfolded.pads.is_empty());
+        assert_eq!(unfolded.fused.steps.len(), 3);
+        // the Pads that stay
+        let pads_of = |program: &GraphProgram| {
+            plan_of(program, &[], Vec::new(), Rules::ALL)
+                .expect("a plan")
+                .pads
+                .len()
+        };
+        assert_eq!(
+            pads_of(&padded(true, [3, 3], &[1, 16, 12, 14])),
+            0,
+            "a border"
+        );
+        assert_eq!(
+            pads_of(&padded(false, [1, 1], &[1, 16, 14, 16])),
+            0,
+            "a 1x1 Conv"
+        );
+        let fold = |pads: [u64; 4], edge: bool| PadFold {
+            pad: 0,
+            conv: 1,
+            source: 0,
+            pads,
+            edge,
+        };
+        // the row kernel: 512 channels by three taps over one row, padded on the left and the right
+        assert!(!conv_takes_a_pad(
+            &conv([1, 3]),
+            &fold([0, 1, 0, 1], false),
+            &[1, 512, 1, 98],
+            &[1, 512, 1, 96],
+            &[1, 2048, 1, 96],
+        ));
+        // the same Conv over few channels runs the dense kernel either way
+        assert!(conv_takes_a_pad(
+            &conv([1, 3]),
+            &fold([0, 1, 0, 1], false),
+            &[1, 8, 1, 98],
+            &[1, 8, 1, 96],
+            &[1, 16, 1, 96],
+        ));
+        // one row of three axes is no plane a kernel reads
+        assert!(!conv_takes_a_pad(
+            &conv([1, 3]),
+            &fold([0, 1, 0, 1], false),
+            &[1, 8, 98],
+            &[1, 8, 96],
+            &[1, 16, 96],
+        ));
+        assert!(!conv_takes_a_pad(
+            &GraphOp::Relu,
+            &fold([1, 2, 3, 4], false),
+            &[1, 8, 14, 16],
+            &[1, 8, 10, 10],
+            &[1, 16, 12, 14],
+        ));
+    }
+
     /// **What the chain kernels run is this backend's word, and nothing else is taken**: a member's result read by a later member any other way
     /// than whole and in order, a thirteenth step, a ninth input, and in an epilogue an input the tail kernel cannot index each refuse the
     /// group; the row Conv (a one-row kernel past the dense kernel's taps over a one-row input) has no epilogue and every other Conv has.
@@ -4659,23 +4947,36 @@ mod tests {
             strides: [1, 1],
             dilations: [1, 1],
         };
-        assert!(conv_takes_a_tail(&conv([3, 3]), &[1, 8, 10, 10], &out));
+        assert!(conv_takes_a_tail(
+            &conv([3, 3]),
+            None,
+            &[1, 8, 10, 10],
+            &out
+        ));
         assert!(conv_takes_a_tail(
             &conv([1, 1]),
+            None,
             &[1, 512, 1, 96],
             &[1, 2048, 1, 96]
         ));
         assert!(!conv_takes_a_tail(
             &conv([1, 3]),
+            None,
             &[1, 512, 1, 98],
             &[1, 2048, 1, 96]
         ));
         assert!(conv_takes_a_tail(
             &conv([1, 3]),
+            None,
             &[1, 8, 1, 98],
             &[1, 16, 1, 96]
         ));
-        assert!(!conv_takes_a_tail(&GraphOp::Relu, &[1, 8, 10, 10], &out));
+        assert!(!conv_takes_a_tail(
+            &GraphOp::Relu,
+            None,
+            &[1, 8, 10, 10],
+            &out
+        ));
     }
 
     /// **A port that would start off its element width is refused at load**: a pick's `int64` result after an `f32` port of one element would start

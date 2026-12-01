@@ -624,8 +624,14 @@ fn each_rule_of_the_planner_answers_the_bytes_of_the_plan_without_it() {
             [361, 134, 353, 126],
         ),
     ];
-    let rules = [(false, false), (true, false), (false, true), (true, true)]
-        .map(|(grouping, placing)| Rules { placing, grouping });
+    let rules =
+        [(false, false), (true, false), (false, true), (true, true)].map(|(grouping, placing)| {
+            Rules {
+                placing,
+                grouping,
+                folding: grouping && placing,
+            }
+        });
     let card = open_card();
     let mut rng = Rng(0x00c0_91e5_a2e0_b17e);
     let mut counted = Vec::new();
@@ -710,8 +716,14 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
             [153, 102, 153, 102],
         ),
     ];
-    let rules = [(false, false), (true, false), (false, true), (true, true)]
-        .map(|(grouping, placing)| Rules { placing, grouping });
+    let rules =
+        [(false, false), (true, false), (false, true), (true, true)].map(|(grouping, placing)| {
+            Rules {
+                placing,
+                grouping,
+                folding: grouping && placing,
+            }
+        });
     let card = open_card();
     let mut rng = Rng(0x5eed_0f7e_701c_e5a1);
     let mut counted = Vec::new();
@@ -758,6 +770,216 @@ fn the_voices_graphs_answer_the_same_bytes_under_each_rule() {
     }
     for (path, counted, named) in counted {
         assert_eq!(counted, named, "{path}");
+    }
+}
+
+/// A graph of seven Pads, each before a Conv of another kernel, loaded under `rules`: a `[1, 32, 46, 46]` and a `[1, 8, 46, 46]` input, each
+/// Pad one row above, two columns left, three rows below and four columns right by `+0.0`, then the dense kernel (eight channels, 3x3), the
+/// tiled 3x3 at stride one, the depthwise 3x3, the general kernel (5x5), the direct 3x3 (stride three), the tiled 3x3 at stride two (two
+/// filters a thread) and the depthwise 3x3 at stride two. The first filter's first weight (channel 0, the kernel's first row and column) is
+/// `+inf`, so an output of that filter whose first tap lies in the padding is a NaN (`+0.0 * inf`) and any other of its outputs is infinite;
+/// the other weights and the biases are pseudo-random. Under operand pairs the one-group Convs of 2,400 outputs run on the matrix unit.
+fn padded_convs(card: &Arc<Card>, rules: Rules) -> Loaded {
+    use tenta_schedule::graph::{Dim, GraphNode};
+    let conv = |group: u64, kernel: [u64; 2], stride: u64| GraphOp::Conv {
+        group,
+        kernel,
+        pads: [0; 4],
+        strides: [stride, stride],
+        dilations: [1, 1],
+    };
+    let pad = GraphOp::Pad {
+        pads: vec![0, 0, 1, 2, 0, 0, 3, 4],
+        edge: false,
+        value: 0,
+    };
+    // (the input port, the Conv, its weights' dimensions, its result's)
+    let branches: [(u32, GraphOp, [u64; 4], [u64; 4]); 7] = [
+        (1, conv(1, [3, 3], 1), [16, 8, 3, 3], [1, 16, 48, 50]),
+        (0, conv(1, [3, 3], 1), [32, 32, 3, 3], [1, 32, 48, 50]),
+        (0, conv(32, [3, 3], 1), [32, 1, 3, 3], [1, 32, 48, 50]),
+        (0, conv(1, [5, 5], 1), [16, 32, 5, 5], [1, 16, 46, 48]),
+        (0, conv(1, [3, 3], 3), [16, 32, 3, 3], [1, 16, 16, 17]),
+        (0, conv(1, [3, 3], 2), [32, 32, 3, 3], [1, 32, 24, 25]),
+        (0, conv(32, [3, 3], 2), [32, 1, 3, 3], [1, 32, 24, 25]),
+    ];
+    let count = u32::try_from(branches.len()).unwrap();
+    let mut dims: Vec<Vec<u64>> = vec![vec![1, 32, 46, 46], vec![1, 8, 46, 46]];
+    for (_, _, weights, _) in &branches {
+        dims.push(weights.to_vec());
+        dims.push(vec![weights[0]]);
+    }
+    let mut nodes = Vec::new();
+    let mut outputs = Vec::new();
+    for (at, (port, op, _, out)) in branches.iter().enumerate() {
+        let at = u32::try_from(at).unwrap();
+        let (weights, padded) = (2 + 2 * at, 2 + 2 * count + 2 * at);
+        let channels = dims[*port as usize][1];
+        dims.push(vec![1, channels, 50, 52]);
+        dims.push(out.to_vec());
+        nodes.push(GraphNode {
+            op: pad.clone(),
+            dtype: 66,
+            operands: vec![*port],
+            result: padded,
+        });
+        nodes.push(GraphNode {
+            op: op.clone(),
+            dtype: 66,
+            operands: vec![padded, weights, weights + 1],
+            result: padded + 1,
+        });
+        outputs.push(padded + 1);
+    }
+    let program = GraphProgram {
+        input_count: 2,
+        weight_count: 2 * count,
+        dtypes: vec![66; dims.len()],
+        dims: dims
+            .iter()
+            .map(|extents| extents.iter().map(|extent| Dim::Static(*extent)).collect())
+            .collect(),
+        expressions: Vec::new(),
+        nodes,
+        outputs,
+        input_symbols: vec![vec![0; 4]; 2],
+        symbol_bounds: BTreeMap::new(),
+        work_per_request: 0,
+    };
+    let mut rng = Rng(0x0bad_5eed_0f1e_1d5a);
+    let mut span = Vec::new();
+    let mut offsets = Vec::new();
+    for weight in &dims[2..2 + 2 * branches.len()] {
+        offsets.push(span.len() as u64);
+        let count: u64 = weight.iter().product();
+        let mut values: Vec<f32> = (0..count).map(|_| rng.unit()).collect();
+        if weight.len() == 4 {
+            // the first filter's first tap of its first channel
+            values[0] = f32::INFINITY;
+        }
+        span.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+        span.resize(span.len().next_multiple_of(64), 0);
+    }
+    let plan = Arc::new(plan_of(&program, &[], offsets, rules).expect("a plan"));
+    let weights = card.alloc(span.len()).expect("weights");
+    weights.write(&span).expect("written");
+    Loaded {
+        card: Arc::clone(card),
+        program: Arc::new(program),
+        plan,
+        weights,
+        seats: 2,
+    }
+}
+
+/// **A Pad read as its Conv's padding answers the Pad's bytes, a padding tap's product taken** (the ADR-0045 amendment of 2026-11-30, a Pad
+/// is its Conv's padding, on this backend's kernels): [`padded_convs`] loaded with every Pad a dispatch and with the seven Pads folded
+/// answers every output byte for byte, for two requests alone and both in one call on two seats, in the `f32` kernels (each of the seven
+/// named below) and under operand pairs, where the folded load runs Convs on the matrix unit. The padding is larger below and to the right
+/// than above and to the left, so every kernel reads past both far edges. In the `f32` kernels the first output of the first filter, whose
+/// first tap lies in the padding under an infinite weight, is a NaN in both loads, and an output of it whose first tap lies inside is
+/// infinite: a kernel that skipped a padding tap would answer a number there.
+///
+/// **Mutation.** Run the folded Conv with the padding on the other sides, with no padding at all, or by a kernel that skips a tap outside
+/// the plane: an output differs.
+#[test]
+#[ignore = "opens the card"]
+fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
+    let card = open_card();
+    let kept = padded_convs(
+        &card,
+        Rules {
+            folding: false,
+            ..Rules::ALL
+        },
+    );
+    let folded = padded_convs(&card, Rules::ALL);
+    assert!(kept.plan.pads.is_empty());
+    assert_eq!(folded.plan.pads.len(), 7, "every Pad is its Conv's padding");
+    let mut rng = Rng(0x0000_7a9e_50f2_e205);
+    let inputs: Vec<Vec<Vec<u8>>> = (0..2).map(|_| kept.port_frames(&mut rng)).collect();
+    for half in [false, true] {
+        let answers = |model: &Loaded| -> (Vec<Vec<Vec<u8>>>, Vec<Which>) {
+            let mut claim = model.claim(1, false, half);
+            let alone: Vec<Vec<Vec<u8>>> = (0..inputs.len())
+                .map(|k| model.call_ports(&mut claim, &inputs, &[k]).remove(0))
+                .collect();
+            let mut pair = model.claim(2, false, half);
+            let together = model.call_ports(&mut pair, &inputs, &[1, 0]);
+            assert!(
+                together[0] == alone[1] && together[1] == alone[0],
+                "half {half}: two requests of one call differ from the requests alone"
+            );
+            let launches = claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches
+                .iter()
+                .map(|launch| launch.kernel)
+                .collect();
+            (alone, launches)
+        };
+        let (want, with_pads) = answers(&kept);
+        let (got, without) = answers(&folded);
+        assert_eq!((with_pads.len(), without.len()), (14, 7), "half {half}");
+        if half {
+            let on_the_matrix_unit = without
+                .iter()
+                .filter(|kernel| matches!(kernel, Which::ConvMma))
+                .count();
+            assert!(on_the_matrix_unit >= 3, "{without:?}");
+        } else {
+            assert!(
+                matches!(
+                    without.as_slice(),
+                    [
+                        Which::ConvDense,
+                        Which::ConvTile3(kernels::Tile3 { stride: 1, .. }),
+                        Which::ConvDepthwise3,
+                        Which::Conv,
+                        Which::ConvDirect3,
+                        Which::ConvTile3(kernels::Tile3 {
+                            stride: 2,
+                            filters: 2
+                        }),
+                        Which::ConvDepthwise3,
+                    ]
+                ),
+                "{without:?}"
+            );
+        }
+        assert!(want[0] != want[1], "the requests answer differently");
+        for (request, (want, got)) in want.iter().zip(&got).enumerate() {
+            for (port, (want, got)) in want.iter().zip(got).enumerate() {
+                assert!(
+                    want == got,
+                    "half {half}, request {request}, output {port}: the folded Pad answers other bytes"
+                );
+            }
+        }
+        if !half {
+            for (port, bytes) in want[0].iter().enumerate() {
+                let values: Vec<f32> = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|chunk| f32::from_le_bytes(*chunk))
+                    .collect();
+                let columns = [50, 50, 50, 48, 17, 25, 25][port];
+                assert!(
+                    values[0].is_nan(),
+                    "output {port}: a padding tap under an infinite weight"
+                );
+                // the second row's third column reads the input's own element under that weight
+                assert!(
+                    values[columns + 2].is_infinite(),
+                    "output {port}: {} where the first tap lies inside",
+                    values[columns + 2]
+                );
+            }
+        }
     }
 }
 
