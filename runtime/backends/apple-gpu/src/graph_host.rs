@@ -7,7 +7,7 @@
 //! **The contract is the CPU backend's** (`backends/cpu/src/graph.rs`, section 6): the order of a
 //! load, the verified weight writes, `UNSUPPORTED` only at load, `INVALID` or `BUSY` at a run. What
 //! is Metal's is where the bytes live (one shared-storage span for the weights, one buffer for each
-//! seat's arena, charged against the graph class's cap) and who computes the nodes
+//! seat's arena, charged to the device's graph account) and who computes the nodes
 //! (`crate::graph_engine`, behind the platform seam). The words are in
 //! `crate::executor::graph_words`.
 
@@ -30,10 +30,12 @@ use tenta_schedule::graph::{
     ValueLocation, concat_part_run, fold_pads, group_steps, place_copies, slice_run,
 };
 
-/// **The graph class's cap** on this machine: the weights spans plus `seats x arena` of every live
-/// graph load, page-charged. A policy figure, not a machine limit: a graph whose demand exceeds it
-/// is refused on any machine, and raising it is a written change with a measured need.
-pub(crate) const APPLE_GRAPH_CLASS_CAP: u64 = 4 << 30;
+/// **Whether a graph load could never be held** (the ADR-0047 amendment of 2026-12-01): its demand
+/// past the device's whole working set, which no wait frees, so it is `UNSUPPORTED`; a demand only
+/// past what the device has free now is the ledger's ordinary `BUSY`.
+pub(crate) const fn never_held(demand: u64, working_set: u64) -> bool {
+    demand > working_set
+}
 
 /// Weight encodings advertised: fixed code 0 (`f32`) and the registry codes 80 (`int32`), 98
 /// (`int64`) and 100 (`uint8`). Bit `b` of word `w` is code `64 + 64 w + b`.
@@ -1301,3 +1303,16 @@ pub(crate) fn plan_graph_list(
 #[cfg(test)]
 #[path = "graph_host_chain_tests.rs"]
 mod chain_plan_tests;
+
+/// **A load the device could never hold is refused for good, one past what is free now waits** (the ADR-0047
+/// amendment of 2026-12-01): only a demand past the whole working set is `UNSUPPORTED`; the retired 4 GiB cap refuses
+/// nothing. The begin word's own refusal is held on the device by
+/// `graph_device_tests::a_graph_load_past_the_whole_device_is_refused_for_good`.
+#[test]
+fn a_graph_load_past_the_whole_device_is_never_held() {
+    let working_set = 96_u64 << 30;
+    assert!(!never_held(4 << 30, working_set));
+    assert!(!never_held((4 << 30) + 1, working_set));
+    assert!(!never_held(working_set, working_set));
+    assert!(never_held(working_set + 1, working_set));
+}

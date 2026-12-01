@@ -13,9 +13,9 @@
 
 use super::{AppleBackend, AppleRefusal};
 use crate::graph_host::{
-    APPLE_GRAPH_CLASS_CAP, MetalGraphError, MetalGraphLoad, MetalOutputAnswer, MetalRequestIo,
-    answers, capability_row, check_request, chunk_hash_of, hash_repr, page_charged, port_repr,
-    profile_of, profile_version, weight_offsets,
+    MetalGraphError, MetalGraphLoad, MetalOutputAnswer, MetalRequestIo, answers, capability_row,
+    check_request, chunk_hash_of, hash_repr, page_charged, port_repr, profile_of, profile_version,
+    weight_offsets,
 };
 use crate::platform;
 use std::sync::Arc;
@@ -242,18 +242,21 @@ impl AppleBackend {
         let demand = reserved_weights
             .checked_add(reserved_seats)
             .ok_or(MetalGraphError::Unsupported("budget"))?;
-        if demand > APPLE_GRAPH_CLASS_CAP {
-            return Err(MetalGraphError::Unsupported(
-                "ArenaCap: the graph class can never hold this load",
-            ));
-        }
         let record = self
             .devices
             .get(&device_raw)
             .ok_or(AppleRefusal::UnknownHandle(super::AppleHandleKind::Device))?;
+        if crate::graph_host::never_held(
+            demand,
+            record.device.facts().recommended_working_set_bytes,
+        ) {
+            return Err(MetalGraphError::Unsupported(
+                "the device's memory can never hold this load",
+            ));
+        }
         let size = usize::try_from(span.max(16)).map_err(|_| MetalGraphError::Busy("span"))?;
         // **the whole load is promised by the device's ledger before anything is taken** (ADR-0069 step 2a): its span
-        // and its seats' arenas under the graph class's one cap a device and the device's room; the span is taken
+        // and its seats' arenas under the device's room; the span is taken
         // off the promise now, the arenas at the seal
         let mut promise =
             record.device.promise_graph(demand).map_err(|shortfall| {
@@ -895,8 +898,8 @@ impl AppleBackend {
     }
 }
 
-/// **A graph load the device's ledger does not promise**: the graph class's cap (one a device, every backend's loads
-/// under it) or the device's room, by name with both figures; `BUSY`, room that other loads or other holdings give
+/// **A graph load the device's ledger does not promise**: the device's room (or a graph class cap, which the Apple
+/// GPU's account no longer sets), by name with both figures; `BUSY`, room that other loads or other holdings give
 /// back.
 fn graph_short(shortfall: &tenta_cache::one_budget::Shortfall) -> MetalGraphError {
     MetalGraphError::Backend(

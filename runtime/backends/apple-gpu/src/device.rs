@@ -167,6 +167,13 @@ impl Drop for ClassPromise {
     }
 }
 
+/// **The cap of the device's graph account: none** (the ADR-0047 amendment of 2026-12-01 retired the
+/// 4 GiB figure). The account counts the weights spans plus `seats x arena` of every live graph load,
+/// page-charged, on the device's one ledger; the host's graph account holds the graphs to the
+/// device's room under `--vram` before a begin, and a load past the device's whole memory is refused
+/// by [`crate::graph_host::never_held`].
+pub(crate) const APPLE_GRAPH_ACCOUNT_UNCAPPED: u64 = u64::MAX;
+
 /// **The baseline of the device's reported free figure** ([`MetalDevice::report_baseline`]): what the device can
 /// give, what its ledger has backed put back, and the reserve the report names, never past the device's total.
 pub(crate) const fn baseline_of(can_give: u64, backed: u64, headroom: u64, total: u64) -> u64 {
@@ -302,9 +309,10 @@ impl DeviceAccounts {
         Self {
             weights: open(AccountClass::Weights),
             fixed: open(AccountClass::Fixed),
-            // one cap a device: every backend of the process loads its graphs under it
+            // one account a device, every backend of the process loads its graphs on it; no cap of its own (the
+            // ADR-0047 amendment of 2026-12-01): the device's room holds it
             graph: open(AccountClass::Graph {
-                cap: crate::graph_host::APPLE_GRAPH_CLASS_CAP,
+                cap: APPLE_GRAPH_ACCOUNT_UNCAPPED,
             }),
             // no bound of rows and the device's own largest buffer: what the memory API admitted before the ledger
             ordinary: open(AccountClass::Ordinary {

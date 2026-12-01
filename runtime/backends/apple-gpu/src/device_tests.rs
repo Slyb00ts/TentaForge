@@ -391,52 +391,49 @@ fn a_request_past_the_devices_room_is_refused_before_it_is_made() {
     );
 }
 
-/// **The graph class has one cap a device** (ADR-0069 step 2a): loads promised by any backend of the process share
-/// it, a load past what it leaves is its shortfall by name with both figures and nothing taken, a buffer made for a
-/// load is taken off its promise, and what a load gives back is room for the next.
+/// **The graph account has no cap of its own; the device's room holds it** (ADR-0069 step 2a, the ADR-0047
+/// amendment of 2026-12-01): loads promised by any backend of the process share one account, a load past the old
+/// 4 GiB cap is promised where the device has the room, a load past the room is its shortfall by the room's name with
+/// nothing taken, a buffer made for a load is taken off its promise, and what a load gives back is room for the next.
 #[test]
-fn the_graph_class_has_one_cap_a_device() {
+fn the_graph_account_has_no_cap_of_its_own() {
     use crate::device::HeldAs;
     let _turn = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
     let device = &MetalDevice::open_default().expect("the device").alone();
-    let cap = crate::graph_host::APPLE_GRAPH_CLASS_CAP;
     let page = crate::ffi::page_bytes() as u64;
-    // a promise is held to the device's room too: the cap is the nearer bound only where the machine has it free
-    if device.room_now() < 2 * cap {
-        eprintln!("SKIPPED: the device's room is under twice the graph class's cap");
+    let past_the_old_cap = (4_u64 << 30) + 8 * page;
+    if device.room_now() < 2 * past_the_old_cap {
+        eprintln!("SKIPPED: the device's room is under twice the retired graph cap");
         return;
     }
     let mut first = device
-        .promise(HeldAs::Graph, cap - 4 * page)
-        .expect("a load under the cap");
+        .promise(HeldAs::Graph, past_the_old_cap)
+        .expect("a load past the retired 4 GiB cap, under the device's room");
+    let room = device.room_now();
     let short = device
-        .promise(HeldAs::Graph, 8 * page)
+        .promise(HeldAs::Graph, room + page)
         .err()
-        .expect("a load past what the cap leaves");
-    assert_eq!(short.why, tenta_cache::one_budget::ShortOf::ClassCap);
-    assert_eq!((short.asked, short.free), (8 * page, 4 * page));
+        .expect("a load past the device's room");
+    assert_ne!(short.why, tenta_cache::one_budget::ShortOf::ClassCap);
+    assert_eq!(
+        device.promised(),
+        past_the_old_cap,
+        "a refused promise takes nothing"
+    );
     // a buffer of the load is taken off its promise: the class holds no more for it than it promised
     let span = device
         .allocate_promised(&mut first, 2 * page as usize)
         .expect("the load's span");
     assert_eq!(device.class_backed().2, 2 * page);
-    assert_eq!(device.promised(), cap - 6 * page);
-    assert!(
-        device.promise(HeldAs::Graph, 8 * page).is_err(),
-        "still under one cap"
-    );
+    assert_eq!(device.promised(), past_the_old_cap - 2 * page);
     let second = device
-        .promise(HeldAs::Graph, 4 * page)
-        .expect("what the cap leaves");
+        .promise(HeldAs::Graph, past_the_old_cap)
+        .expect("a second load past the retired cap: the account has none");
     drop(second);
     drop(first);
     assert_eq!(device.promised(), 0);
     drop(span);
     assert_eq!(device.class_backed().2, 0);
-    device
-        .promise(HeldAs::Graph, cap)
-        .map(drop)
-        .expect("the whole class again");
 }
 
 /// **The report's baseline never passes the device's total, so every held byte lowers the report** (ADR-0069 step 2a,

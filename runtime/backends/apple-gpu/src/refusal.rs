@@ -142,8 +142,10 @@ pub enum AppleRefusal {
         bytes: u64,
         need: &'static str,
     },
-    /// **A class of the device's ledger past its cap** (the graph class's 4 GiB a device): `asked` bytes against the
-    /// `free` bytes the class has under its cap; room the class's other holdings give back.
+    /// **A class of the device's ledger past its cap**: `asked` bytes against the `free` bytes the class has under its
+    /// cap; room the class's other holdings give back. The Apple GPU opens no capped class since the ADR-0047 amendment
+    /// of 2026-12-01 (its graph account's 4 GiB is retired), so its own ledger answers it nowhere; the refusal keeps its
+    /// shape for the ledger's `ShortOf::ClassCap`.
     ClassShort {
         class: &'static str,
         asked: u64,
