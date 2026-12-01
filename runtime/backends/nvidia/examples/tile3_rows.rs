@@ -3,8 +3,9 @@
 // Description: Times every row of the tiled 3x3 Conv (`conv_tile3_f32`: both strides, one and two filters a thread, every patch) on the
 //              shapes of YOLOv8n-pose's tiled launches, alone on the card, and prints each shape's times, the row the card's target's table
 //              names, and the launches' sum under the table, under one filter count and patch kept for every shape and under the fastest row of every shape. Diagnostic: one
-//              launch at a time, no graph, no tail; a row's time is the median of five alternated rounds of 100 launches.
-// Example: cargo run --release -p tenta-backend-nvidia --example tile3_rows
+//              launch at a time, no graph, no tail; a row's time is the median of five alternated rounds of 100 launches. The one argument is the
+//              images a launch carries (1 by default, at most 16).
+// Example: cargo run --release -p tenta-backend-nvidia --example tile3_rows -- 8
 // =============================================================================
 
 /// `(launches in one request, stride, channels, height, width, filters)` of YOLOv8n-pose's tiled 3x3 Convs at 640 x 640, padding 1 on every
@@ -43,6 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use tenta_backend_nvidia::kernel::Target;
 
+    let images: u64 = std::env::args().nth(1).map_or(Ok(1), |a| a.parse())?;
+    if !(1..=16).contains(&images) {
+        return Err("the images a launch carries are 1 to 16".into());
+    }
     let card = Driver::load()?.open(0)?;
     let target = if card.info().compute_capability.0 >= 12 {
         Target::Sm121a
@@ -70,8 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep.push(module);
     }
     // operands of ones: the time of a launch does not depend on its values
-    let x = card.alloc(64 << 20)?;
-    x.write(&1.0_f32.to_le_bytes().repeat(16 << 20))?;
+    let x = card.alloc(128 << 20)?;
+    x.write(&1.0_f32.to_le_bytes().repeat(32 << 20))?;
     let w = card.alloc(4 << 20)?;
     w.write(&1.0_f32.to_le_bytes().repeat(1 << 20))?;
     let out = card.alloc(64 << 20)?;
@@ -81,11 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // a row's filters and patch kept for every shape, at the shape's own stride
     let mut fixed: HashMap<(u32, [u32; 2]), f64> = HashMap::new();
     println!(
-        "target {target:?}; median us of one launch by row (filters a thread, patch rows and columns)"
+        "target {target:?}, {images} images a launch; median us of one launch by row (filters a thread, patch rows and columns)"
     );
     for (count, stride, c, h, wd, m) in POSE {
         let (ho, wo) = ((h + 2 - 3) / stride + 1, (wd + 2 - 3) / stride + 1);
-        let named = conv_tile3(target, 1, [3, 3], [stride, stride], c, ho * wo, m)
+        let named = conv_tile3(target, 1, [3, 3], [stride, stride], c, ho * wo, m, images)
             .ok_or("the table names no row")?;
         let words: Vec<u32> = [
             c,
@@ -103,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stride,
             stride,
             1,
-            m * ho * wo,
+            images * m * ho * wo,
             1,
             1,
         ]
@@ -120,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut samples = vec![Vec::new(); mine.len()];
         for _ in 0..5 {
             for (slot, tile) in mine.iter().enumerate() {
-                let blocks = (conv_tile3_threads(*tile, 1, m, ho, wo)
+                let blocks = (conv_tile3_threads(*tile, images, m, ho, wo)
                     / u64::from(GRAPH_KERNEL_BLOCK)) as u32;
                 let function = &functions[tile];
                 for _ in 0..10 {

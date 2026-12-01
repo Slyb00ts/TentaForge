@@ -29,7 +29,7 @@ mod executor;
 mod ffi;
 mod graph;
 mod image_runs;
-pub use graph::{graph_class_cap, serial_fallbacks};
+pub use graph::serial_fallbacks;
 pub mod hosting;
 mod identity;
 mod model_load;

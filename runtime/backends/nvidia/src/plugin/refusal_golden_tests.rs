@@ -286,7 +286,7 @@ fn graph_errors() -> Vec<(&'static str, NvidiaGraphError)> {
         ("invalid", E::Invalid("span")),
         (
             "unsupported",
-            E::Unsupported("the graph class cap can never hold this load"),
+            E::Unsupported("the card's memory can never hold this load"),
         ),
         ("unsupported", E::Unsupported("the element type bf16")),
         ("unsupported", E::Unsupported("a Conv of 5 dimensions")),
@@ -489,7 +489,7 @@ from-driver | the card is held by another opener | Status(3) | 8 "the card is he
 from-driver | the card has no room for it | Status(3) | 6 "the card has no room for it"
 from-driver | cuMemcpyDtoH failed with CUDA error 999 | Status(6) | 8 "cuMemcpyDtoH failed with CUDA error 999"
 graph invalid | Invalid("span") | Status(1) | none
-graph unsupported | Unsupported("the graph class cap can never hold this load") | Status(2) | 8 "the graph class cap can never hold this load"
+graph unsupported | Unsupported("the card's memory can never hold this load") | Status(2) | 6 "the card's memory can never hold this load"
 graph unsupported | Unsupported("the element type bf16") | Status(2) | 8 "the element type bf16"
 graph unsupported | Unsupported("a Conv of 5 dimensions") | Status(2) | 8 "a Conv of 5 dimensions"
 graph busy | Busy("the graph class is held by other loads") | Status(3) | 6 "the graph load has no room: the graph class is held by other loads"

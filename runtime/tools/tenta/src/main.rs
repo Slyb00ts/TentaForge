@@ -33794,7 +33794,7 @@ fn one_budget_applies(",
     }
 
     /// **What each backend brings to a graph server** (TF-P02-080 S6-A): the realization id the
-    /// IR registry claims for it, the class quota its account is capped by (none for AMD's
+    /// IR registry claims for it, the class quota its account is capped by (none for a GPU's
     /// graphs since the ADR-0047 amendment of 2026-12-01: its room and `--vram` bound them) and
     /// whether it declares the tensor graph group. The CPU does, and AMD does
     /// since its group 21 slice (TF-P02-080 S6-AMD-2).
@@ -33809,7 +33809,7 @@ fn one_budget_applies(",
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         assert_eq!(
             backend::graph_class_quota(backend::Backend::Nvidia),
-            2 << 30
+            u64::MAX
         );
         assert_eq!(
             backend::graph_class_quota(backend::Backend::Cpu),

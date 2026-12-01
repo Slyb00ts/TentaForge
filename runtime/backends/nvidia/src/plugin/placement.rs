@@ -214,7 +214,7 @@ pub fn prefill_call_rule(
 /// it adds would cost a 24 GiB card slots, 7 against 10). Shape-free, so the host reads the same answer.
 pub const HYBRID_WIDE_MIN_CARD: u64 = 64 << 30;
 /// Memory kept for the driver and the operating system on a card that shares memory with the host.
-const DRIVER_HEADROOM: u64 = 2 << 30;
+pub(crate) const DRIVER_HEADROOM: u64 = 2 << 30;
 /// The memory kept back where the free figure is live (Windows: NVML, which already leaves out what the desktop and
 /// other processes hold). **A WDDM process may use about 94 % of the card** (the rest is the video memory manager's
 /// and the desktop's): past that the manager pages the process's allocations and the server falls to a quarter of

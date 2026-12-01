@@ -796,23 +796,53 @@ pub const TILE3_WIDE_PATCH_MIN_PIXELS: u64 = 6400;
 /// (32 channels at 80 x 80 to 32 filters: 25.1 us against 27.0 on 2 x 4).
 pub const TILE3_WIDE_PATCH_NARROW_CHANNELS: u64 = 32;
 /// The most filters for which a stride-1 Conv of at most [`TILE3_NARROW_MAX_PIXELS`] outputs runs one-row patches on the 3090 and the 4090:
-/// past it the filter blocks alone fill the card (128 channels at 20 x 20 to 128 filters: 25.8 us on 2 x 2 patches against 32.2 on 1 x 2).
+/// past it the filter blocks alone fill the card (128 channels at 20 x 20 to 128 filters: 24.1 us on 2 x 2 patches against 32.5 on 1 x 2).
 pub const TILE3_SMALL_MAP_MAX_FILTERS: u64 = 64;
 /// The most filters for which a stride-2 Conv of at most [`TILE3_NARROW_MAX_PIXELS`] outputs gives a thread one filter on the 3090 and the
-/// 4090 (128 channels at 40 x 40 to 128 filters: 34.7 us against 43.7 for two; to 256 filters, 61.3 against 46.3).
+/// 4090 at one image (128 channels at 40 x 40 to 128 filters: 33.6 us against 42.2 for two; to 256 filters, 61.6 against 44.8).
 pub const TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS: u64 = 128;
+/// The most outputs of one image of a middle map on the 3090 and the 4090: a batch below [`TILE3_MOST_IMAGES`] takes one filter on a 2 x 2
+/// patch there, past it a larger map's rows.
+pub const TILE3_MIDDLE_MAX_PIXELS: u64 = 1600;
+/// The fewest outputs of one image for which a batch of [`TILE3_MANY_IMAGES`] at stride 2 takes a 2 x 4 patch on the 3090 and the 4090.
+pub const TILE3_STRIDE2_WIDE_MIN_PIXELS: u64 = 6400;
+/// The fewest outputs of one image for which a pair of images at stride 2 already takes a 2 x 4 patch on the 3090 and the 4090.
+pub const TILE3_STRIDE2_PAIR_WIDE_MIN_PIXELS: u64 = 25_600;
+/// The most input channels for which a batch of fewer than [`TILE3_MOST_IMAGES`] at stride 1 on a large map keeps two filters on a 2 x 2
+/// patch, and a pair one filter on a 2 x 2, on the 3090 and the 4090.
+pub const TILE3_BATCH_NARROW_MAX_CHANNELS: u64 = 32;
+/// The images of a launch from which the 3090's and the 4090's rows give a thread two filters on most maps.
+pub const TILE3_MANY_IMAGES: u64 = 4;
+/// The images of a launch from which the 3090's and the 4090's rows give a thread two filters on every map past a short sum.
+pub const TILE3_MOST_IMAGES: u64 = 8;
 
 /// **The tile of a Conv [`conv_tile3_f32`] runs, or none**: a 3x3 kernel of one group with no dilation and one stride of 1 or 2 on both axes. A
-/// constant table keyed by the target and the Conv's own shape (the stride, the input channels, the outputs of one image, the filters), never
-/// by the batch or the seats; every row computes the same sums.
+/// constant table keyed by the target, the Conv's own shape (the stride, the input channels, the outputs of one image, the filters) and the
+/// images of the launch, never by the seats or the caller. **Every row computes the same sums**: `tests/graph_conv_tile3.rs` holds every row
+/// to the direct kernel bit for bit, and every row this table names at 1 to 16 images on its shapes, so a row chosen by the images is legal
+/// (the rule that a kernel may follow a step's rows only where a permanent test holds every choice to the same bits).
 ///
-/// The 3090's rows (the 4090 takes them until it is measured; median of five alternated rounds of 100 launches, YOLOv8n-pose's shapes,
-/// `--example tile3_rows`): at stride 1 a map of at most [`TILE3_NARROW_MAX_PIXELS`] outputs takes one filter on a 1 x 2 patch up to
-/// [`TILE3_SMALL_MAP_MAX_FILTERS`] filters (256 channels at 20 x 20 to 64 filters: 35.6 us against 47.4 on 2 x 2) and on a 2 x 2 patch past
-/// them; a larger map one filter on a 2 x 4 patch (64 channels at 40 x 40 to 64 filters: 21.3 us against 23.8 on 2 x 2 and 22.6 for two
-/// filters), but on a 2 x 2 patch up to [`TILE3_NARROW_MAX_CHANNELS`] channels (16 at 160 x 160: 20.7 against 22.6). At stride 2 a thread
-/// owns two filters on a 2 x 2 patch, one on a map of at most [`TILE3_NARROW_MAX_PIXELS`] outputs to
-/// [`TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS`] filters.
+/// The 3090's rows (the 4090 takes them until it is measured; `--example tile3_rows <images>`, YOLOv8n-pose's shapes, the mean of two
+/// passes of the median of five alternated rounds of 100 launches; one request's tiled launches 1,284 / 2,105 / 3,790 / 7,472 / 14,922 us at
+/// 1 / 2 / 4 / 8 / 16 images, 2.0 % and then 0.1 to 0.3 % above the fastest row of every shape, where the rows of one image read 1,284 /
+/// 2,259 / 4,060 / 8,340 / 16,719 us):
+/// - **One image.** At stride 1 a map of at most [`TILE3_NARROW_MAX_PIXELS`] outputs takes one filter on a 1 x 2 patch up to
+///   [`TILE3_SMALL_MAP_MAX_FILTERS`] filters (256 channels at 20 x 20 to 64 filters: 34.2 us against 44.5 on 2 x 2) and on a 2 x 2 patch
+///   past them; a larger map one filter on a 2 x 4 patch (64 channels at 40 x 40 to 64 filters: 20.8 us against 23.1 on 2 x 2 and 21.8
+///   for two filters), but on a 2 x 2 patch up to [`TILE3_NARROW_MAX_CHANNELS`] channels (16 at 160 x 160: 18.1 against 20.6). A 2 x 2
+///   patch past 40 x 40 is faster alone (32 channels at 80 x 80 to 32 filters: 18.6 us against 20.5) and slower served, where the seats'
+///   one-image launches overlap (pose at 8 / 32 clients 391 / 445 requests a second against 415 / 456). At stride 2 a thread owns two filters on a 2 x 2
+///   patch, one on a map of at most [`TILE3_NARROW_MAX_PIXELS`] outputs to [`TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS`] filters.
+/// - **Several images.** A batch fills the card with blocks, so the rows move to two filters and wider patches as the images grow: at
+///   stride 1 a short sum keeps one filter on a 2 x 2 patch; a small map takes two filters on a 2 x 2 patch from [`TILE3_MANY_IMAGES`]
+///   images (or past [`TILE3_SMALL_MAP_MAX_FILTERS`] filters) and one before; a middle map two filters on a 2 x 2 patch from
+///   [`TILE3_MOST_IMAGES`] and one before; a larger map one filter (2 x 2 patch up to [`TILE3_BATCH_NARROW_MAX_CHANNELS`] channels, 2 x 4
+///   past them) below [`TILE3_MANY_IMAGES`] images, two filters on a 2 x 2 patch up to those channels below [`TILE3_MOST_IMAGES`], and two
+///   on a 2 x 4 patch otherwise (64 channels at 80 x 80 to 64 filters at 8 images: 364.3 us against 399.6 for one filter on a 2 x 4). At stride 2 a
+///   thread owns two filters, on a 2 x 4 patch from [`TILE3_STRIDE2_WIDE_MIN_PIXELS`] outputs at [`TILE3_MANY_IMAGES`] images (from
+///   [`TILE3_STRIDE2_PAIR_WIDE_MIN_PIXELS`] at fewer), on a 1 x 2 patch on a small map from [`TILE3_MANY_IMAGES`] images up to
+///   [`TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS`] filters (128 channels at 40 x 40 to 128 filters at 8 images: 186.6 us against 261.1 on the
+///   one image's row), and on a 2 x 2 patch elsewhere.
 ///
 /// The GB10's rows (`--example tile3_rows` on the GB10, the same rounds and shapes; one pose request's tiled launches 1,621.0 us against
 /// 1,729.8 on its rows before and 1,598.3 for the fastest row of every shape): at stride 1 a thread owns one filter, on a 2 x 4 patch where the
@@ -820,6 +850,7 @@ pub const TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS: u64 = 128;
 /// elsewhere (64 channels at 40 x 40 to 64 filters: 26.6 us against 30.9 for two filters); at stride 2 two filters on a 2 x 2 patch (128
 /// channels at 40 x 40 to 128 filters: 34.8 us against 45.0 for one).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn conv_tile3(
     target: Target,
     group: u64,
@@ -828,6 +859,7 @@ pub fn conv_tile3(
     channels: u64,
     pixels: u64,
     filters: u64,
+    images: u64,
 ) -> Option<Tile3> {
     let stride = match strides {
         [1, 1] => 1,
@@ -837,15 +869,8 @@ pub fn conv_tile3(
     if group != 1 || kernel != [3, 3] {
         return None;
     }
-    let small = pixels <= TILE3_NARROW_MAX_PIXELS;
     let (filters_a_thread, patch) = match target {
-        Target::Sm86 | Target::Sm89 => match stride {
-            1 if small && filters <= TILE3_SMALL_MAP_MAX_FILTERS => (1, [1, 2]),
-            1 if small || channels <= TILE3_NARROW_MAX_CHANNELS => (1, [2, 2]),
-            1 => (1, [2, 4]),
-            _ if small && filters <= TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS => (1, [2, 2]),
-            _ => (2, [2, 2]),
-        },
+        Target::Sm86 | Target::Sm89 => ampere_tile3(stride, channels, pixels, filters, images),
         Target::Sm121a => match stride {
             1 if pixels >= TILE3_WIDE_PATCH_MIN_PIXELS
                 && channels > TILE3_WIDE_PATCH_NARROW_CHANNELS =>
@@ -863,6 +888,65 @@ pub fn conv_tile3(
     })
 }
 
+/// The 3090's and the 4090's rows of [`conv_tile3`]: `(filters a thread, patch)` for a Conv of `stride`, `channels` input channels, `pixels`
+/// outputs of one image and `filters` filters, at `images` images a launch.
+fn ampere_tile3(
+    stride: u32,
+    channels: u64,
+    pixels: u64,
+    filters: u64,
+    images: u64,
+) -> (u32, [u32; 2]) {
+    let small = pixels <= TILE3_NARROW_MAX_PIXELS;
+    let middle = pixels <= TILE3_MIDDLE_MAX_PIXELS;
+    let short = channels <= TILE3_NARROW_MAX_CHANNELS;
+    if images <= 1 {
+        return match stride {
+            1 if small && filters <= TILE3_SMALL_MAP_MAX_FILTERS => (1, [1, 2]),
+            1 if small || short => (1, [2, 2]),
+            1 => (1, [2, 4]),
+            _ if small && filters <= TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS => (1, [2, 2]),
+            _ => (2, [2, 2]),
+        };
+    }
+    let many = images >= TILE3_MANY_IMAGES;
+    let most = images >= TILE3_MOST_IMAGES;
+    let batch_narrow = channels <= TILE3_BATCH_NARROW_MAX_CHANNELS;
+    match stride {
+        1 if short => (1, [2, 2]),
+        1 if small => {
+            if many || filters > TILE3_SMALL_MAP_MAX_FILTERS {
+                (2, [2, 2])
+            } else {
+                (1, [2, 2])
+            }
+        }
+        1 if middle => {
+            if most {
+                (2, [2, 2])
+            } else {
+                (1, [2, 2])
+            }
+        }
+        1 if !many => {
+            if batch_narrow {
+                (1, [2, 2])
+            } else {
+                (1, [2, 4])
+            }
+        }
+        1 if batch_narrow && !most => (2, [2, 2]),
+        1 => (2, [2, 4]),
+        _ if pixels >= TILE3_STRIDE2_PAIR_WIDE_MIN_PIXELS
+            || (many && pixels >= TILE3_STRIDE2_WIDE_MIN_PIXELS) =>
+        {
+            (2, [2, 4])
+        }
+        _ if small && many && filters <= TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS => (2, [1, 2]),
+        _ => (2, [2, 2]),
+    }
+}
+
 /// Every row [`conv_tile3`] names for `target`, in one order: the kernels a load builds.
 #[must_use]
 pub fn conv_tile3_rows(target: Target) -> Vec<Tile3> {
@@ -871,8 +955,12 @@ pub fn conv_tile3_rows(target: Target) -> Vec<Tile3> {
             (1, 1, [1, 2]),
             (1, 1, [2, 2]),
             (1, 1, [2, 4]),
+            (1, 2, [2, 2]),
+            (1, 2, [2, 4]),
             (2, 1, [2, 2]),
+            (2, 2, [1, 2]),
             (2, 2, [2, 2]),
+            (2, 2, [2, 4]),
         ],
         Target::Sm121a => &[(1, 1, [2, 2]), (1, 1, [2, 4]), (2, 2, [2, 2])],
     };
@@ -6530,15 +6618,16 @@ mod tests {
         assert!(conv_dense_f32(Target::Sm86, None).is_ok());
     }
 
-    /// **The tile of a 3x3 Conv is a row of its target and its own shape**: one group, a stride of 1 or 2 on both axes; on the 3090 one-row
-    /// patches on a small map of few filters, two-row patches on a small map of many, a short sum or a stride of 2, 2 x 4 patches otherwise,
-    /// two filters a thread at stride 2 past a small map of few filters; on the GB10 one filter a thread at stride 1, on a 2 x 4 patch on a
-    /// large map of a long sum and a 2 x 2 patch elsewhere, and two filters on a 2 x 2 patch at stride 2. Every row a table names is one of
-    /// its target's rows, every row builds, plain and with a tail, and a launch covers every filter group and tile of every image.
+    /// **The tile of a 3x3 Conv is a row of its target, its own shape and the images of its launch**: one group, a stride of 1 or 2 on both
+    /// axes; on the 3090 at one image one-row patches on a small map of few filters, two-row patches on a small map of many or a short
+    /// sum, 2 x 4 patches otherwise, two filters a thread at stride 2 past a small map of few filters; with more images two filters and wider patches;
+    /// on the GB10 (whatever the images) one filter a thread at stride 1, on a 2 x 4 patch on a large map of a long sum and a 2 x 2 patch
+    /// elsewhere, and two filters on a 2 x 2 patch at stride 2. Every row a table names at 1 to 16 images is one of its target's rows, every
+    /// row builds, plain and with a tail, and a launch covers every filter group and tile of every image.
     ///
-    /// **Mutation.** Take a grouped or a 5x5 Conv, a stride of 3 or two unlike strides, key the row by anything but the target and the shape,
-    /// name a row the target's list lacks, or count a launch's blocks without the last partial tile or by the wrong side of the patch: an
-    /// assertion fails.
+    /// **Mutation.** Take a grouped or a 5x5 Conv, a stride of 3 or two unlike strides, key the row by anything but the target, the shape
+    /// and the images, name a row the target's list lacks, or count a launch's blocks without the last partial tile or by the wrong side of
+    /// the patch: an assertion fails.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn the_tile_of_a_3x3_conv_follows_its_target_and_shape() {
@@ -6549,23 +6638,54 @@ mod tests {
                 patch,
             })
         };
-        let ampere = |strides, channels, pixels, filters| {
-            conv_tile3(Target::Sm86, 1, [3, 3], strides, channels, pixels, filters)
+        let ampere_at = |images, strides, channels, pixels, filters| {
+            conv_tile3(
+                Target::Sm86,
+                1,
+                [3, 3],
+                strides,
+                channels,
+                pixels,
+                filters,
+                images,
+            )
         };
+        let ampere =
+            |strides, channels, pixels, filters| ampere_at(1, strides, channels, pixels, filters);
         assert_eq!(ampere([1, 1], 256, 400, 64), tile(1, 1, [1, 2]));
         assert_eq!(ampere([1, 1], 128, 400, 65), tile(1, 1, [2, 2]));
         assert_eq!(ampere([1, 1], 64, 401, 64), tile(1, 1, [2, 4]));
-        assert_eq!(ampere([1, 1], 16, 25_600, 16), tile(1, 1, [2, 2]));
+        assert_eq!(ampere([1, 1], 64, 1600, 64), tile(1, 1, [2, 4]));
+        assert_eq!(ampere([1, 1], 64, 1601, 64), tile(1, 1, [2, 4]));
         assert_eq!(ampere([1, 1], 17, 25_600, 16), tile(1, 1, [2, 4]));
+        assert_eq!(ampere([1, 1], 16, 1600, 16), tile(1, 1, [2, 2]));
         assert_eq!(ampere([2, 2], 128, 400, 128), tile(2, 1, [2, 2]));
         assert_eq!(ampere([2, 2], 128, 400, 129), tile(2, 2, [2, 2]));
         assert_eq!(ampere([2, 2], 16, 25_600, 32), tile(2, 2, [2, 2]));
+        // the images of the launch: a pair, a few, many
+        assert_eq!(ampere_at(2, [1, 1], 16, 25_600, 16), tile(1, 1, [2, 2]));
+        assert_eq!(ampere_at(2, [1, 1], 256, 400, 64), tile(1, 1, [2, 2]));
+        assert_eq!(ampere_at(2, [1, 1], 128, 400, 65), tile(1, 2, [2, 2]));
+        assert_eq!(ampere_at(4, [1, 1], 256, 400, 64), tile(1, 2, [2, 2]));
+        assert_eq!(ampere_at(4, [1, 1], 64, 1600, 64), tile(1, 1, [2, 2]));
+        assert_eq!(ampere_at(8, [1, 1], 64, 1600, 64), tile(1, 2, [2, 2]));
+        assert_eq!(ampere_at(3, [1, 1], 32, 6400, 32), tile(1, 1, [2, 2]));
+        assert_eq!(ampere_at(3, [1, 1], 33, 6400, 64), tile(1, 1, [2, 4]));
+        assert_eq!(ampere_at(4, [1, 1], 32, 6400, 32), tile(1, 2, [2, 2]));
+        assert_eq!(ampere_at(4, [1, 1], 33, 6400, 64), tile(1, 2, [2, 4]));
+        assert_eq!(ampere_at(8, [1, 1], 32, 6400, 32), tile(1, 2, [2, 4]));
+        assert_eq!(ampere_at(2, [2, 2], 16, 25_600, 32), tile(2, 2, [2, 4]));
+        assert_eq!(ampere_at(3, [2, 2], 32, 6400, 64), tile(2, 2, [2, 2]));
+        assert_eq!(ampere_at(4, [2, 2], 32, 6400, 64), tile(2, 2, [2, 4]));
+        assert_eq!(ampere_at(4, [2, 2], 128, 400, 128), tile(2, 2, [1, 2]));
+        assert_eq!(ampere_at(4, [2, 2], 128, 400, 129), tile(2, 2, [2, 2]));
+        assert_eq!(ampere_at(2, [2, 2], 128, 400, 128), tile(2, 2, [2, 2]));
         assert_eq!(
-            conv_tile3(Target::Sm89, 1, [3, 3], [1, 1], 64, 6400, 64),
-            ampere([1, 1], 64, 6400, 64)
+            conv_tile3(Target::Sm89, 1, [3, 3], [1, 1], 64, 6400, 64, 8),
+            ampere_at(8, [1, 1], 64, 6400, 64)
         );
         let gb10 = |strides, channels, pixels| {
-            conv_tile3(Target::Sm121a, 1, [3, 3], strides, channels, pixels, 64)
+            conv_tile3(Target::Sm121a, 1, [3, 3], strides, channels, pixels, 64, 1)
         };
         assert_eq!(gb10([1, 1], 33, 6400), tile(1, 1, [2, 4]));
         assert_eq!(gb10([1, 1], 32, 6400), tile(1, 1, [2, 2]));
@@ -6576,8 +6696,9 @@ mod tests {
         assert_eq!(gb10([2, 2], 128, 400), tile(2, 2, [2, 2]));
         assert_eq!(gb10([2, 2], 16, 25_600), tile(2, 2, [2, 2]));
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-            let none =
-                |group, kernel, strides| conv_tile3(target, group, kernel, strides, 64, 6400, 64);
+            let none = |group, kernel, strides| {
+                conv_tile3(target, group, kernel, strides, 64, 6400, 64, 1)
+            };
             assert_eq!(none(2, [3, 3], [1, 1]), None);
             assert_eq!(none(1, [5, 5], [1, 1]), None);
             assert_eq!(none(1, [3, 3], [3, 3]), None);
@@ -6585,12 +6706,22 @@ mod tests {
             let rows = conv_tile3_rows(target);
             for strides in [[1, 1], [2, 2]] {
                 for channels in [1, 16, 17, 32, 33, 64, 256] {
-                    for pixels in [1, 400, 401, 6399, 6400, 25_600] {
+                    for pixels in [1, 400, 401, 1600, 1601, 6399, 6400, 25_599, 25_600] {
                         for filters in [1, 64, 65, 128, 129, 256] {
-                            let row =
-                                conv_tile3(target, 1, [3, 3], strides, channels, pixels, filters)
-                                    .unwrap();
-                            assert!(rows.contains(&row), "{target:?} names {row:?}");
+                            for images in 1..=16 {
+                                let row = conv_tile3(
+                                    target,
+                                    1,
+                                    [3, 3],
+                                    strides,
+                                    channels,
+                                    pixels,
+                                    filters,
+                                    images,
+                                )
+                                .unwrap();
+                                assert!(rows.contains(&row), "{target:?} names {row:?}");
+                            }
                         }
                     }
                 }

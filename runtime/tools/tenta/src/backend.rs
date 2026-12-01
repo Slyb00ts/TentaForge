@@ -879,8 +879,8 @@ pub(crate) const fn routed_engine(backend: Backend) -> tenta_serving::moe_artifa
 
 /// **A GPU's graphs have no class cap of their own** (ADR-0047 amendment of 2026-12-01, which
 /// retires decision S6-3's 1 GiB): what they hold on a card is bounded by the card's room under
-/// `--vram` and on the host by `--ram`, as everything else is (ADR-0067). NVIDIA's cap is read from
-/// its plugin until it adopts the rule.
+/// `--vram` and on the host by `--ram`, as everything else is (ADR-0067), on AMD, NVIDIA and the
+/// Apple GPU alike.
 const GPU_GRAPH_CLASS_UNCAPPED: u64 = u64::MAX;
 
 /// **The graph class quota a backend's own memory policy sets for tensor graphs** (ADR-0047 §4;
@@ -893,7 +893,7 @@ pub(crate) const fn graph_class_quota(backend: Backend) -> u64 {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         Backend::AppleGpu => GPU_GRAPH_CLASS_UNCAPPED,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => tenta_backend_nvidia::plugin::graph_class_cap(),
+        Backend::Nvidia => GPU_GRAPH_CLASS_UNCAPPED,
     }
 }
 

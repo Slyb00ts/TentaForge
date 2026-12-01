@@ -3,8 +3,9 @@
 // Description: The tiled 3x3 Conv (`conv_tile3_f32`) on a real card: every row it builds (stride 1 and 2, one and two filters a thread,
 //              every patch) answers the direct 3x3 kernel bit for bit, over maps that leave ragged last tiles, rows and filter groups,
 //              channel counts that leave a partial stage, padding on any side, batches, with and without a bias, and with NaNs, infinities,
-//              signed zeros and subnormals planted in the input and the weights; each image of a batch is the same bits alone; and the kernel
-//              with a chain in its epilogue answers its plain self then the chain kernel. Ignored by default (a GPU process on card 0).
+//              signed zeros and subnormals planted in the input and the weights; each image of a batch is the same bits alone; every row the
+//              card's table names for a shape at 1 to 16 images answers the direct kernel; and the kernel with a chain in its epilogue answers
+//              its plain self then the chain kernel. Ignored by default (a GPU process on card 0).
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia
 //          --test graph_conv_tile3 -- --ignored --nocapture --test-threads=1
 // =============================================================================
@@ -16,7 +17,8 @@ use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, Lo
 use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{ConvTail, TailInput};
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
     ChainOp, ChainSrc, ChainStep, GRAPH_KERNEL_BLOCK, TILE3_PATCHES, Tile3, chain_f32,
-    conv_direct3_f32, conv_tile3_f32, conv_tile3_rows, conv_tile3_threads, launch_config,
+    conv_direct3_f32, conv_tile3, conv_tile3_f32, conv_tile3_rows, conv_tile3_threads,
+    launch_config,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -306,6 +308,82 @@ fn every_tile_answers_the_direct_kernel_bit_for_bit() {
             assert!(every_row().contains(&(tile.stride, tile.filters, tile.patch)));
         }
     }
+}
+
+/// The images a launch carries in [`the_rows_the_table_names_by_images_answer_the_direct_kernel`]: one, a pair, an odd few, and the bands of
+/// the 3090's table up to sixteen.
+const IMAGES: [u64; 7] = [1, 2, 3, 4, 7, 8, 16];
+
+/// **Every row the card's table names answers the direct 3x3 kernel bit for bit at the images it is named for** (`conv_tile3` picks a row by
+/// the shape and the images of the launch; that is legal only because every row computes the same sums): each shape at both strides and
+/// at 1 to 16 images, with specials planted, runs the row the table names for it, and that row is one the kernel builds. A row the table
+/// gains that breaks the bits, or that the kernel does not build, fails here.
+///
+/// **Mutation.** Name a row of the table no kernel builds or the target's list lacks, or let a row sum in another order: an assertion
+/// fails.
+#[test]
+#[ignore = "opens card 0"]
+#[allow(clippy::cast_possible_truncation)]
+fn the_rows_the_table_names_by_images_answer_the_direct_kernel() {
+    let card = Driver::load().unwrap().open(0).unwrap();
+    let target = target_of(card.info().compute_capability);
+    let mut keep = Vec::new();
+    let direct = load(&card, conv_direct3_f32(target, None).unwrap(), &mut keep).unwrap();
+    let mut kernels = std::collections::HashMap::new();
+    let mut named = std::collections::BTreeSet::new();
+    for stride in [1_u64, 2] {
+        for (_, c, h, w, m, pads) in SHAPES {
+            for images in IMAGES {
+                let shape = (images, c, h, w, m, pads);
+                let Some((ho, wo)) = outputs_of(shape, stride) else {
+                    continue;
+                };
+                let tile =
+                    conv_tile3(target, 1, [3, 3], [stride, stride], c, ho * wo, m, images).unwrap();
+                assert!(
+                    every_row().contains(&(tile.stride, tile.filters, tile.patch)),
+                    "{target:?} names {tile:?}, a row the kernel does not build"
+                );
+                assert!(
+                    conv_tile3_rows(target).contains(&tile),
+                    "{target:?} names {tile:?}, a row its load does not build"
+                );
+                named.insert((tile.stride, tile.filters, tile.patch));
+                let kernel = kernels.entry(tile).or_insert_with(|| {
+                    load(
+                        &card,
+                        conv_tile3_f32(target, tile, None).unwrap(),
+                        &mut keep,
+                    )
+                    .unwrap()
+                });
+                let (x, wt, bias) = operands(shape, true);
+                let (xb, wb, bb) = (
+                    upload(&card, &x).unwrap(),
+                    upload(&card, &wt).unwrap(),
+                    upload(&card, &bias).unwrap(),
+                );
+                let total = (images * m * ho * wo) as usize;
+                let out = card.alloc(total * 4).unwrap();
+                let words = words_of(shape, stride, 1, images);
+                let mut args = vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
+                args.extend(words.iter().map(|v| Arg::U32(*v)));
+                let cfg = launch_config(total as u64).unwrap();
+                direct.launch(cfg.grid, cfg.block, 0, &args, None).unwrap();
+                card.synchronize().unwrap();
+                let expected = download(&out, total).unwrap();
+                let got = run_tile(&card, kernel, tile, shape, images, &x, &wb, &bb, 1).unwrap();
+                for (at, (a, b)) in got.iter().zip(&expected).enumerate() {
+                    assert!(
+                        same(*a, *b),
+                        "{tile:?} named for {shape:?} at stride {stride}: element {at}: tiled {a:08x}, direct {b:08x}"
+                    );
+                }
+            }
+        }
+    }
+    // the shapes reach more than one row of the table at each stride
+    assert!(named.len() >= 4, "the table's rows reached: {named:?}");
 }
 
 /// **The tiled kernel with a chain in its epilogue answers its plain self then the chain kernel bit for bit**, for a lone Relu, a SiLU and a

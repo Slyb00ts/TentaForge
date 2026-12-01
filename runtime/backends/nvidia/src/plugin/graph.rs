@@ -73,16 +73,10 @@ use tenta_schedule::graph::{
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
 const HANDLE_TAG: u64 = 1 << 62;
 
-/// **The graph class cap** (S6 packet §8 rule 1): the device bytes of every live graph load on one card together (the
-/// card's `Graph { cap }` account), a cap and not a reservation, the figure the host's `graph_class_quota` answers for a
-/// GPU backend's device.
-pub(crate) const NVIDIA_GRAPH_CLASS_CAP: u64 = 2 << 30;
-
-/// The graph class cap, for the host to compare its own quota with (ADR-0045 amendment of 2026-11-01).
-#[must_use]
-pub const fn graph_class_cap() -> u64 {
-    NVIDIA_GRAPH_CLASS_CAP
-}
+/// **The cap of a card's graph account: none** (the ADR-0047 amendment of 2026-12-01 retired decision S6-3's cap, 2 GiB here). The
+/// account counts every live graph load's device bytes, granule-charged, on the card's one ledger; the host's graph account holds them to
+/// the card's room under `--vram` before a begin, and a load past the card's whole memory is refused for good.
+const NVIDIA_GRAPH_ACCOUNT_UNCAPPED: u64 = u64::MAX;
 
 /// The unit a seat's answered arena is rounded to (the card's allocation granule).
 const GRANULE: u64 = 2 << 20;
@@ -2053,7 +2047,7 @@ struct Load {
     /// Whether a one-group Conv multiplies `f16` operands on the matrix unit rather than in the exact `f32` kernels (the
     /// plan's activation role, set between the begin and the first chunk).
     conv_half: bool,
-    /// The device bytes charged against the class cap for this load's own seats' buffers; the weights span is
+    /// The device bytes charged to the card's graph account for this load's own seats' buffers; the weights span is
     /// charged once, in [`Span`], to the load that allocated it.
     charge: u64,
     ledger: LeafLedger,
@@ -2076,7 +2070,7 @@ struct Load {
 /// One weights span on the card, held by one or more loads of one graph file (ABI 39).
 struct Span {
     buffer: DeviceBuffer,
-    /// The device bytes charged against the class cap for it, at the card's granule; refunded with the last holder.
+    /// The device bytes charged to the card's graph account for it, at the card's granule; refunded with the last holder.
     charge: u64,
     holders: u32,
 }
@@ -2115,13 +2109,31 @@ impl Graphs {
 }
 
 /// **The card's graph class account** (ADR-0069 step 2a): every graph load on the card charges its weights span and its
-/// seats' buffers to it, under [`NVIDIA_GRAPH_CLASS_CAP`].
+/// seats' buffers to it, with no cap of its own.
 fn class_account(
     card: &Arc<Card>,
 ) -> Result<&tenta_cache::device_ledger::Account, NvidiaGraphError> {
-    card.graph_account(NVIDIA_GRAPH_CLASS_CAP)
+    card.graph_account(NVIDIA_GRAPH_ACCOUNT_UNCAPPED)
         .ok_or(NvidiaGraphError::Busy(
             "the card's graph class account could not be opened",
+        ))
+}
+
+/// **The device bytes a graph load asks of the card**: one buffer a seat and the weights span, each already at the card's granule. A load
+/// the card could never hold is refused for good (the ADR-0047 amendment of 2026-12-01): past the card's whole memory less the driver's
+/// headroom no wait frees room, so it is `UNSUPPORTED`, where a demand only past what is free now is the account's ordinary `BUSY`.
+fn load_demand(
+    seat_charge: u64,
+    seats: u32,
+    span_charge: u64,
+    card_total: u64,
+) -> Result<u64, NvidiaGraphError> {
+    seat_charge
+        .checked_mul(u64::from(seats))
+        .and_then(|seats| seats.checked_add(span_charge))
+        .filter(|demand| *demand <= card_total.saturating_sub(super::placement::DRIVER_HEADROOM))
+        .ok_or(NvidiaGraphError::Unsupported(
+            "the card's memory can never hold this load",
         ))
 }
 
@@ -2298,13 +2310,18 @@ pub(crate) fn begin(
         round_up(span, GRANULE).unwrap_or(u64::MAX)
     };
     let seat_charge = round_up(plan.seat_bytes, GRANULE).unwrap_or(u64::MAX);
-    let demand = seat_charge
-        .checked_mul(u64::from(load.seats))
-        .and_then(|seats| seats.checked_add(span_charge))
-        .filter(|demand| *demand <= NVIDIA_GRAPH_CLASS_CAP)
-        .ok_or(NvidiaGraphError::Unsupported(
-            "the graph class cap can never hold this load",
-        ))?;
+    let demand = load_demand(
+        seat_charge,
+        load.seats,
+        span_charge,
+        dev.card.info().total_memory,
+    )?;
+    // a load past what the card has free now waits for room: the ordinary `BUSY`, before a byte of it is allocated
+    if dev.card.free_memory().is_ok_and(|free| demand > free) {
+        return Err(NvidiaGraphError::Busy(
+            "the card has not this load's room free now",
+        ));
+    }
     let mut state = graphs();
     let account = class_account(&dev.card)?;
     let grant = account
@@ -3306,7 +3323,12 @@ fn prepare(
                         } else {
                             kernels::conv_threads(variant, total, m)
                         };
-                        // a one-group 3x3 Conv at stride 1 or 2 runs tiled: the direct kernel's sums, a tile by the shape of one image
+                        // a one-group 3x3 Conv at stride 1 or 2 runs tiled: the direct kernel's sums, a tile by the shape of one image and the
+                        // images of the launch (every row the same bits, `tests/graph_conv_tile3.rs`)
+                        let images = x
+                            .first()
+                            .copied()
+                            .ok_or(NvidiaGraphError::Invalid("operand"))?;
                         if variant == kernels::ConvVariant::Direct3
                             && let Some(tile) = kernels::conv_tile3(
                                 target,
@@ -3316,18 +3338,11 @@ fn prepare(
                                 c,
                                 ho * wo,
                                 m,
+                                images,
                             )
                         {
                             launch.kernel = Which::ConvTile3(tile);
-                            launch.total = kernels::conv_tile3_threads(
-                                tile,
-                                x.first()
-                                    .copied()
-                                    .ok_or(NvidiaGraphError::Invalid("operand"))?,
-                                m,
-                                ho,
-                                wo,
-                            );
+                            launch.total = kernels::conv_tile3_threads(tile, images, m, ho, wo);
                         }
                         // a one-group Conv over a one-row input with a one-row kernel that is too long a sum for the dense kernel runs tiled
                         if conv_is_row(*group, *kernel, *pads, *strides, *dilations, c, m, (h, ho))
@@ -4494,6 +4509,35 @@ mod seat_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A graph load is bounded by the card, never by a class cap** (the ADR-0047 amendment of 2026-12-01): on a 24 GiB card a load of
+    /// 3 GiB (past the 2 GiB cap decision S6-3 set) is asked of the account, and one past the card's whole memory less the driver's headroom
+    /// is `UNSUPPORTED`, as is a demand that overflows.
+    ///
+    /// **Mutation.** Bring back a 2 GiB cap, leave the headroom out, or answer a load past the card `BUSY`: an assertion fails.
+    #[test]
+    fn a_graph_load_is_bounded_by_the_card_never_a_class_cap() {
+        const CARD: u64 = 24 << 30;
+        assert_eq!(load_demand(GRANULE, 512, 2 << 30, CARD).unwrap(), 3 << 30);
+        let whole = CARD - super::super::placement::DRIVER_HEADROOM;
+        assert_eq!(
+            load_demand(GRANULE, 1, whole - GRANULE, CARD).unwrap(),
+            whole
+        );
+        for (seat, seats, span) in [
+            (GRANULE, 1, whole),
+            (GRANULE, 1, CARD),
+            (u64::MAX, 2, 0),
+            (GRANULE, 1, u64::MAX),
+        ] {
+            assert!(matches!(
+                load_demand(seat, seats, span, CARD),
+                Err(NvidiaGraphError::Unsupported(
+                    "the card's memory can never hold this load"
+                ))
+            ));
+        }
+    }
 
     /// A program of `f32` values for the plan tests: `dims` a value (the one input first, then `weights` weights), `nodes` as `(operation,
     /// operands)` in order, each writing the next value, the last value the output port.
