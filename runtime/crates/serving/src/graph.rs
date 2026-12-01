@@ -835,8 +835,9 @@ pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, b
 /// `(realization, profile names)` (ADR-0045 amendment of 2026-11-30, decision 8). The backend's admission table takes a port of
 /// bytes ([`tenta_schedule::graph::backend_realizations`]) and its kernel reads the planner's table; a backend that is not here,
 /// and a detector its row does not name, are fed the normalised tensor as before. The Apple GPU's row is the graphs whose
-/// median request of three alternated rounds was shorter at one, eight and 32 clients (1 to 10 %); YOLOX-tiny and
-/// yolov8n-pose were not and keep the tensor (`evidence/TF-P02-104/apple-graphs-against-coreml-20261130.md`, step 18).
+/// median request of three alternated rounds was shorter at one, eight and 32 clients (1 to 10 %); YOLOX-tiny was not
+/// and keeps the tensor (`evidence/TF-P02-104/apple-graphs-against-coreml-20261130.md`, step 18); yolov8n-pose was not at
+/// eight body readers and is with sixteen (1.2 to 3 % at eight clients, 2.6 % at 32 by the median, step 22).
 const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
     (
         NVIDIA_REALIZATION_ID,
@@ -868,6 +869,7 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
     (
         APPLE_GPU_REALIZATION_ID,
         &[
+            "yolo-pose-v1",
             "ppocr-det-v1",
             "yolo-face-v1",
             "yunet-v1",
@@ -3757,7 +3759,7 @@ mod tests {
             ],
             "the detectors measured on sm_86, and MoveNet's cut on the GB10"
         );
-        // the Apple GPU's row: the graphs it measured faster, and the two it did not keep the tensor
+        // the Apple GPU's row: the graphs it measured faster; YOLOX-tiny did not and keeps the tensor
         let by_bytes = |realization: &str| -> Vec<&str> {
             super::DETECTION_PROFILES
                 .iter()
@@ -3774,6 +3776,7 @@ mod tests {
                 "scrfd-v1",
                 "ppocr-det-v1",
                 "yolo-face-v1",
+                "yolo-pose-v1",
                 "hsemotion-v1"
             ]
         );
