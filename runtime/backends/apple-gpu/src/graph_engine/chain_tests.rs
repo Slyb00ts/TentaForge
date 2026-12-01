@@ -375,7 +375,7 @@ mod device {
             eprintln!("SKIPPED: no Metal device");
             return;
         };
-        let engine = match GraphEngine::new(&device) {
+        let engine = match GraphEngine::new(&device, 0) {
             Ok(engine) => engine,
             Err(error) => {
                 eprintln!("SKIPPED: the graph kernels did not compile on this device: {error:?}");

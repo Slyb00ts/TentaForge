@@ -71,7 +71,7 @@ fn the_tiled_convolutions_equal_the_reference_bit_for_bit() {
         eprintln!("SKIPPED: no Metal device");
         return;
     };
-    let engine = match GraphEngine::new(&device) {
+    let engine = match GraphEngine::new(&device, 0) {
         Ok(engine) => engine,
         Err(error) => {
             eprintln!("SKIPPED: the graph kernels did not compile on this device: {error:?}");
@@ -379,7 +379,7 @@ fn a_matrix_unit_convolution_answers_a_row_the_same_bits_alone_and_in_a_batch() 
         eprintln!("SKIPPED: no Metal device");
         return;
     };
-    let engine = GraphEngine::new(&device).expect("the graph kernels");
+    let engine = GraphEngine::new(&device, 0).expect("the graph kernels");
     const ROWS: usize = 3;
     let named = MATRIX_UNIT.iter().map(|shape| (shape, "g_conv_mu")).chain(
         STRIDED_MATRIX_UNIT
@@ -487,7 +487,8 @@ fn tap_weights_are_the_filters_values_with_the_taps_outermost() {
         let flags = m * held * taps;
         assert_eq!(
             [word(flags), word(flags + 1), word(flags + 2)],
-            [0, 1 << 4, 1 << 8],
+            // the infinity at tap 4 of channel 1 in the low half; the NaN at tap 8 of channel 2 in both halves
+            [0, 1 << 4, (1 << 8) | (1 << (16 + 8))],
             "c={c}"
         );
         assert_eq!(out.len(), (flags + m) * 4);
@@ -511,7 +512,7 @@ fn convolution_rates_of_the_register_tiles_and_the_matrix_units() {
         eprintln!("SKIPPED: no Metal device");
         return;
     };
-    let engine = GraphEngine::new(&device).expect("the graph kernels");
+    let engine = GraphEngine::new(&device, 0).expect("the graph kernels");
     // (name, c, h, w, m, k, pad, stride): one group. A stride-2 case is timed on the kernel the
     // engine picks and on the register tiles it left.
     let cases: [RateCase; 30] = [

@@ -220,6 +220,119 @@ pub(crate) fn resolve_plan(
     resolve_plan_of(plan, shape, None)
 }
 
+/// **The operand terms a graph load's Convs, ConvTransposes and MatMuls multiply in** (ADR-0050 amendment of 2026-12-01): `0` each
+/// operand as it is, `f32`; [`ONE_OPERAND_TERM`] each operand one binary16 term with `f32` sums in the kernel's own order (the
+/// library compiled with `graph.metal`'s `ONE_TERM`, `graph_engine::GraphEngine::new`).
+pub(crate) const ONE_OPERAND_TERM: u32 = 1;
+
+/// **Whether a graph plan asks for one binary16 term an operand** in an activation role (the device then compiles its
+/// one-term library before the plan is answered).
+pub(crate) fn asks_one_term(plan: &[Role]) -> bool {
+    plan.iter().any(|entry| {
+        matches!(
+            entry.role,
+            role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+        ) && entry.encoding == FP16
+            && entry.parameters[0] == u64::from(ONE_OPERAND_TERM)
+    })
+}
+
+/// **A graph load's plan resolved**: the operand terms its Convs and MatMuls multiply in and the answer to each entry. The two
+/// activation roles name one format (a graph has one pass): `NATIVE`, `f32` or nothing is each operand as it is; `FP16` with
+/// `parameters[0]` = 1 is one binary16 term an operand. `FP16` with `parameters[0]` = 0 (the operand pairs of 2026-11-04) and
+/// every other format are not computed, and so is one term where `one_term_computes` is false (the device's one-term library
+/// did not compile). `NATIVE` and `f32` are one format for the coupling. Any other role is honoured only as `NATIVE`: a graph has
+/// no such part. A required entry not computed is the `Err`, naming it.
+///
+/// # Errors
+/// The first required entry that is not computed or of an unknown role.
+pub(crate) fn resolve_graph_plan(
+    plan: &[Role],
+    one_term_computes: bool,
+) -> Result<(u32, Vec<Role>), String> {
+    let mut terms = 0;
+    let mut chosen: Option<(u32, u64)> = None;
+    let mut answers = Vec::with_capacity(plan.len());
+    for entry in plan {
+        let refuse = |why: &str| {
+            Err(format!(
+                "the plan requires {} in encoding {} with parameters {:?}, which a graph load {why}",
+                role::name(entry.role).unwrap_or("an unknown role"),
+                entry.encoding,
+                entry.parameters
+            ))
+        };
+        if role::name(entry.role).is_none() {
+            if entry.requirement == Role::REQUIRED {
+                return refuse("does not know");
+            }
+            answers.push(Role::answer(
+                entry,
+                Role::NATIVE,
+                [0; 4],
+                Role::REASON_UNKNOWN_ROLE,
+            ));
+            continue;
+        }
+        let activation = matches!(
+            entry.role,
+            role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
+        );
+        let one_term = entry.encoding == FP16 && entry.parameters[0] == u64::from(ONE_OPERAND_TERM);
+        let as_it_is = matches!(entry.encoding, Role::NATIVE | STATE_F32);
+        let computed = if activation {
+            as_it_is || (one_term && one_term_computes)
+        } else {
+            entry.encoding == Role::NATIVE
+        };
+        if !computed {
+            if entry.requirement == Role::REQUIRED {
+                return refuse(if activation {
+                    "does not compute"
+                } else {
+                    "has no such part"
+                });
+            }
+            let reason = if activation {
+                Role::REASON_NOT_COMPUTED
+            } else {
+                Role::REASON_NOT_IN_MODEL
+            };
+            answers.push(Role::answer(entry, Role::NATIVE, [0; 4], reason));
+            continue;
+        }
+        if activation {
+            // NATIVE and f32 are one format: each operand as it is
+            let format = if as_it_is {
+                (STATE_F32, 0)
+            } else {
+                (entry.encoding, entry.parameters[0])
+            };
+            if chosen.is_some_and(|before| before != format) {
+                if entry.requirement == Role::REQUIRED {
+                    return refuse("computes in one format for the prompt and the decode");
+                }
+                answers.push(Role::answer(
+                    entry,
+                    Role::NATIVE,
+                    [0; 4],
+                    Role::REASON_COUPLED,
+                ));
+                continue;
+            }
+            chosen = Some(format);
+            terms = if one_term { ONE_OPERAND_TERM } else { 0 };
+        }
+        answers.push(Role::answer(
+            entry,
+            entry.encoding,
+            entry.parameters,
+            Role::REASON_HONOURED,
+        ));
+    }
+    Ok((terms, answers))
+}
+
 /// **Whether a model is an encoder**, whose engine cuts a half-precision cache whatever a plan asks: its shape is an
 /// encoder family's (`crate::encoder_layout::EncoderFamily`) and its schedule class, where the caller knows it, is the
 /// mixed one (the class the encoder engine is cut for; a dense decoder of such a shape would cut the FP8 cache).

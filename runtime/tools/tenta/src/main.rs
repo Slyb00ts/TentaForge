@@ -19851,8 +19851,8 @@ fn load_graph_at<'d, 'l>(
     } else {
         seats
     };
-    // only the NVIDIA backend reads a graph load's plan (the other backends compute their one path)
-    if precision::sends_graph_plan(realization) {
+    // the NVIDIA backend reads every graph load's plan, the Apple GPU a speech graph's (the others compute their one path)
+    if precision::sends_graph_plan(realization, speech) {
         session.set_precision_plan(precision::graph_plan(&bytes, speech, precision));
     }
     let graph = {

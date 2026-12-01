@@ -35,6 +35,39 @@ inline device float *dst_ptr(device uchar *arena, device uchar *outputs, uint sp
 #define SRC(space_word, offset_word) src_ptr(arena, outputs, weights, inputs, g.w[space_word], g.w[offset_word])
 #define DST(space_word, offset_word) dst_ptr(arena, outputs, g.w[space_word], g.w[offset_word])
 
+// The operand terms of a Conv, a ConvTranspose and a MatMul (ADR-0050 amendment of 2026-12-01, a speech graph's plan), fixed
+// when the library is compiled (`GraphEngine::new`): ONE_TERM 0, each operand as it is (f32); ONE_TERM 1, each operand one binary16
+// term, the value clamped to binary16's range and rounded to nearest even, so every product of two terms is exact in f32 and the
+// sums stay f32 in the kernel's own order. A NaN stays a NaN. The f32 library has no trace of the rounding.
+#ifndef ONE_TERM
+#define ONE_TERM 0
+#endif
+inline float one_term(float v) {
+    const float clamped = v > 65504.0f ? 65504.0f : (v < -65504.0f ? -65504.0f : v);
+    return float(half(clamped));
+}
+inline void one_term_matrix(thread simdgroup_float8x8 &matrix) {
+    thread auto &elements = matrix.thread_elements();
+    elements[0] = one_term(elements[0]);
+    elements[1] = one_term(elements[1]);
+}
+#if ONE_TERM
+#define OPERAND(value) one_term(value)
+#define OPERAND_LOAD(matrix, ...) \
+    do { \
+        simdgroup_load(matrix, __VA_ARGS__); \
+        one_term_matrix(matrix); \
+    } while (0)
+#else
+#define OPERAND(value) (value)
+#define OPERAND_LOAD(matrix, ...) simdgroup_load(matrix, __VA_ARGS__)
+#endif
+// The taps of an output channel whose filter value makes the padding's product a NaN (`tap_weights`' word): every value
+// that is not finite for f32 operands (the low half), a NaN alone under one term (the high half: an infinity is clamped).
+inline uint padding_nan(uint word) {
+    return ONE_TERM ? word >> 16 : word & 0xFFFFu;
+}
+
 
 // tenta-erf v2: binary32, every step one rounded operation, the reference's coefficients.
 constant uint ERF_NEAR[10] = {0x3F7728F6u, 0xBE0FE8B1u, 0x3CA2A1B4u, 0xBB15C816u, 0x39641552u,
@@ -301,9 +334,9 @@ kernel void g_conv_ref(GRAPH_ARGS) {
                 const int col = col_start + int(j * g.w[24]);
                 float value = 0.0f;
                 if (row >= 0 && row < int(h) && col >= 0 && col < int(width)) {
-                    value = plane[row * int(width) + col];
+                    value = OPERAND(plane[row * int(width) + col]);
                 }
-                acc += value * filter[i * kw + j];
+                acc += value * OPERAND(filter[i * kw + j]);
             }
         }
     }
@@ -363,13 +396,13 @@ kernel void g_conv_tiled(GRAPH_ARGS) {
             for (uint j = 0; j < kw; ++j) {
                 float wv[CO];
                 for (uint k = 0; k < CO; ++k) {
-                    wv[k] = filter[ulong(k) * cg * taps + i * kw + j];
+                    wv[k] = OPERAND(filter[ulong(k) * cg * taps + i * kw + j]);
                 }
                 for (uint p = 0; p < PX; ++p) {
                     const int col = col_start[p] + int(j * dw);
                     float value = 0.0f;
                     if (row_in && col >= 0 && col < int(width)) {
-                        value = line[col];
+                        value = OPERAND(line[col]);
                     }
                     for (uint k = 0; k < CO; ++k) {
                         acc[k][p] += value * wv[k];
@@ -463,14 +496,15 @@ kernel void g_conv_row(GRAPH_ARGS) {
     float acc = 0.0f;
     uint k = 0;
     for (; k + 4 <= cg; k += 4) {
-        const float4 p = float4(x[k], x[k + 1], x[k + 2], x[k + 3]) * float4(w[k], w[k + 1], w[k + 2], w[k + 3]);
+        const float4 p = float4(OPERAND(x[k]), OPERAND(x[k + 1]), OPERAND(x[k + 2]), OPERAND(x[k + 3])) *
+                         float4(OPERAND(w[k]), OPERAND(w[k + 1]), OPERAND(w[k + 2]), OPERAND(w[k + 3]));
         acc += p.x;
         acc += p.y;
         acc += p.z;
         acc += p.w;
     }
     for (; k < cg; ++k) {
-        acc += x[k] * w[k];
+        acc += OPERAND(x[k]) * OPERAND(w[k]);
     }
     float v = g.w[8] != 0 ? acc + SRC(6, 7)[co] : acc;
     if (CHAINED) {
@@ -518,10 +552,10 @@ kernel void g_conv_pw(GRAPH_ARGS) {
     for (; k + 16 <= c; k += 16) {
         simdgroup_float8x8 a[2][2], b[2][2];
         for (uint h = 0; h < 2; ++h) {
-            simdgroup_load(a[h][0], w + ulong(co0) * c + k + 8 * h, c);
-            simdgroup_load(a[h][1], w + ulong(co0 + 8) * c + k + 8 * h, c);
-            simdgroup_load(b[h][0], x + ulong(k + 8 * h) * positions + p0, positions);
-            simdgroup_load(b[h][1], x + ulong(k + 8 * h) * positions + p0 + 8, positions);
+            OPERAND_LOAD(a[h][0], w + ulong(co0) * c + k + 8 * h, c);
+            OPERAND_LOAD(a[h][1], w + ulong(co0 + 8) * c + k + 8 * h, c);
+            OPERAND_LOAD(b[h][0], x + ulong(k + 8 * h) * positions + p0, positions);
+            OPERAND_LOAD(b[h][1], x + ulong(k + 8 * h) * positions + p0 + 8, positions);
         }
         for (uint h = 0; h < 2; ++h) {
             for (uint i = 0; i < 2; ++i) {
@@ -533,10 +567,10 @@ kernel void g_conv_pw(GRAPH_ARGS) {
     }
     for (; k < c; k += 8) {
         simdgroup_float8x8 a[2], b[2];
-        simdgroup_load(a[0], w + ulong(co0) * c + k, c);
-        simdgroup_load(a[1], w + ulong(co0 + 8) * c + k, c);
-        simdgroup_load(b[0], x + ulong(k) * positions + p0, positions);
-        simdgroup_load(b[1], x + ulong(k) * positions + p0 + 8, positions);
+        OPERAND_LOAD(a[0], w + ulong(co0) * c + k, c);
+        OPERAND_LOAD(a[1], w + ulong(co0 + 8) * c + k, c);
+        OPERAND_LOAD(b[0], x + ulong(k) * positions + p0, positions);
+        OPERAND_LOAD(b[1], x + ulong(k) * positions + p0 + 8, positions);
         for (uint i = 0; i < 2; ++i) {
             for (uint j = 0; j < 2; ++j) {
                 simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
@@ -634,10 +668,10 @@ kernel void g_conv_tap(GRAPH_ARGS) {
             for (uint half_step = 0; half_step < 2; ++half_step) {
                 simdgroup_float8x8 a[2], b[2];
                 const uint row = (simd % 4) * 16, col = (simd / 4) * 16;
-                simdgroup_load(a[0], &a_tile[row][half_step * 8], 16);
-                simdgroup_load(a[1], &a_tile[row + 8][half_step * 8], 16);
-                simdgroup_load(b[0], &b_tile[half_step * 8][col], 32);
-                simdgroup_load(b[1], &b_tile[half_step * 8][col + 8], 32);
+                OPERAND_LOAD(a[0], &a_tile[row][half_step * 8], 16);
+                OPERAND_LOAD(a[1], &a_tile[row + 8][half_step * 8], 16);
+                OPERAND_LOAD(b[0], &b_tile[half_step * 8][col], 32);
+                OPERAND_LOAD(b[1], &b_tile[half_step * 8][col + 8], 32);
                 for (uint i = 0; i < 2; ++i) {
                     for (uint j = 0; j < 2; ++j) {
                         simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
@@ -748,10 +782,10 @@ kernel void g_conv_mu(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
                 device const float *row = x + uint(iy) * width + kx - pad_left + inward;
                 for (uint c0 = 0; c0 + 8 <= c; c0 += 8) {
                     simdgroup_float8x8 a[2], b[2];
-                    simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
-                    simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
-                    simdgroup_load(b[0], row + ulong(c0) * plane + ox_tile[0], plane);
-                    simdgroup_load(b[1], row + ulong(c0) * plane + ox_tile[1], plane);
+                    OPERAND_LOAD(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                    OPERAND_LOAD(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                    OPERAND_LOAD(b[0], row + ulong(c0) * plane + ox_tile[0], plane);
+                    OPERAND_LOAD(b[1], row + ulong(c0) * plane + ox_tile[1], plane);
                     for (uint i = 0; i < 2; ++i) {
                         for (uint j = 0; j < 2; ++j) {
                             simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
@@ -768,10 +802,10 @@ kernel void g_conv_mu(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                     simdgroup_float8x8 a[2], b[2];
-                    simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
-                    simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
-                    simdgroup_load(b[0], &tail[simd][0], 8);
-                    simdgroup_load(b[1], &tail[simd][64], 8);
+                    OPERAND_LOAD(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                    OPERAND_LOAD(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                    OPERAND_LOAD(b[0], &tail[simd][0], 8);
+                    OPERAND_LOAD(b[1], &tail[simd][64], 8);
                     for (uint i = 0; i < 2; ++i) {
                         for (uint j = 0; j < 2; ++j) {
                             simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
@@ -828,7 +862,7 @@ kernel void g_conv_mu(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
             continue;
         }
         float v = sums[simd][0][lane + 32 * n];
-        if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+        if (on_padding != 0 && (padding_nan(not_finite[co]) & on_padding) != 0) {
             v = as_type<float>(0x7FC00000u);
         }
         if (from_left != none) {
@@ -915,10 +949,10 @@ kernel void g_conv_mu_s2(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_float8x8 a[2], b[2];
-                simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
-                simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
-                simdgroup_load(b[0], &gathered[simd][0], 16);
-                simdgroup_load(b[1], &gathered[simd][8], 16);
+                OPERAND_LOAD(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                OPERAND_LOAD(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                OPERAND_LOAD(b[0], &gathered[simd][0], 16);
+                OPERAND_LOAD(b[1], &gathered[simd][8], 16);
                 for (uint i = 0; i < 2; ++i) {
                     for (uint j = 0; j < 2; ++j) {
                         simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
@@ -960,7 +994,7 @@ kernel void g_conv_mu_s2(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) {
             continue;
         }
         float v = sums[simd][lane + 32 * n];
-        if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+        if (on_padding != 0 && (padding_nan(not_finite[co]) & on_padding) != 0) {
             v = as_type<float>(0x7FC00000u);
         }
         if (g.w[8] != 0) {
@@ -1041,11 +1075,11 @@ kernel void g_conv_mu_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) 
                     for (uint block = first; block < blocks; block += 8) {
                         const uint c0 = block * 8;
                         simdgroup_float8x8 a[2], b[2];
-                        simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
-                        simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                        OPERAND_LOAD(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                        OPERAND_LOAD(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
                         if (c0 + 8 <= c) {
-                            simdgroup_load(b[0], row + ulong(c0) * plane + ox_tile[0], plane);
-                            simdgroup_load(b[1], row + ulong(c0) * plane + ox_tile[1], plane);
+                            OPERAND_LOAD(b[0], row + ulong(c0) * plane + ox_tile[0], plane);
+                            OPERAND_LOAD(b[1], row + ulong(c0) * plane + ox_tile[1], plane);
                         } else {
                             // the channels past the last whole block, gathered with zeros after them
                             for (uint e = id % 32; e < 128; e += 32) {
@@ -1054,8 +1088,8 @@ kernel void g_conv_mu_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) 
                                     ch < c ? row[ulong(ch) * plane + ox_tile[e / 64] + e % 8] : 0.0f;
                             }
                             simdgroup_barrier(mem_flags::mem_threadgroup);
-                            simdgroup_load(b[0], &tail[part][0], 8);
-                            simdgroup_load(b[1], &tail[part][64], 8);
+                            OPERAND_LOAD(b[0], &tail[part][0], 8);
+                            OPERAND_LOAD(b[1], &tail[part][64], 8);
                         }
                         for (uint i = 0; i < 2; ++i) {
                             for (uint j = 0; j < 2; ++j) {
@@ -1110,7 +1144,7 @@ kernel void g_conv_mu_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]]) 
     for (uint p = 0; p < 8; ++p) {
         v = v + sums[p][0][e];
     }
-    if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+    if (on_padding != 0 && (padding_nan(not_finite[co]) & on_padding) != 0) {
         v = as_type<float>(0x7FC00000u);
     }
     if (from_left != none) {
@@ -1197,10 +1231,10 @@ kernel void g_conv_mu_s2_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_float8x8 a[2], b[2];
-                simdgroup_load(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
-                simdgroup_load(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
-                simdgroup_load(b[0], &gathered[part][0], 16);
-                simdgroup_load(b[1], &gathered[part][8], 16);
+                OPERAND_LOAD(a[0], wk + ulong(co_tile[0]) * depth + c0, depth);
+                OPERAND_LOAD(a[1], wk + ulong(co_tile[1]) * depth + c0, depth);
+                OPERAND_LOAD(b[0], &gathered[part][0], 16);
+                OPERAND_LOAD(b[1], &gathered[part][8], 16);
                 for (uint i = 0; i < 2; ++i) {
                     for (uint j = 0; j < 2; ++j) {
                         simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
@@ -1242,7 +1276,7 @@ kernel void g_conv_mu_s2_split(GRAPH_ARGS, device const uchar *taps [[buffer(6)]
     for (uint p = 0; p < 8; ++p) {
         v = v + sums[p][e];
     }
-    if (on_padding != 0 && (not_finite[co] & on_padding) != 0) {
+    if (on_padding != 0 && (padding_nan(not_finite[co]) & on_padding) != 0) {
         v = as_type<float>(0x7FC00000u);
     }
     if (g.w[8] != 0) {
@@ -1580,8 +1614,8 @@ kernel void g_convt(GRAPH_ARGS) {
     device const float *w = SRC(4, 5);
     float acc = 0.0f;
     for (uint c = 0; c < c_; ++c) {
-        const float xv = x[ulong((n * c_ + c) * h_ + ih) * w_ + iw];
-        const float wv = w[ulong((c * m_ + m) * kh + th) * kw + tw];
+        const float xv = OPERAND(x[ulong((n * c_ + c) * h_ + ih) * w_ + iw]);
+        const float wv = OPERAND(w[ulong((c * m_ + m) * kh + th) * kw + tw]);
         acc += xv * wv;
     }
     if (g.w[8] != 0) {
@@ -1762,7 +1796,7 @@ kernel void g_matmul(GRAPH_ARGS) {
     device const float *b = SRC(4, 5) + geometry[g.w[10] + batch];
     float acc = 0.0f;
     for (uint k = 0; k < k_; ++k) {
-        acc += a[m * k_ + k] * b[k * n_ + n];
+        acc += OPERAND(a[m * k_ + k]) * OPERAND(b[k * n_ + n]);
     }
     DST(0, 1)[id] = acc;
 }
@@ -1793,11 +1827,11 @@ kernel void g_matmul_tile(GRAPH_ARGS) {
     for (uint k0 = 0; k0 < k_; k0 += 16) {
         for (uint e = t; e < 32 * 16; e += 256) {
             const uint r = e / 16, c = e % 16;
-            a_tile[r][c] = (row0 + r < m_ && k0 + c < k_) ? a[ulong(row0 + r) * k_ + k0 + c] : 0.0f;
+            a_tile[r][c] = (row0 + r < m_ && k0 + c < k_) ? OPERAND(a[ulong(row0 + r) * k_ + k0 + c]) : 0.0f;
         }
         for (uint e = t; e < 16 * 64; e += 256) {
             const uint r = e / 64, c = e % 64;
-            b_tile[r][c] = (k0 + r < k_ && col0 + c < n_) ? b[ulong(k0 + r) * n_ + col0 + c] : 0.0f;
+            b_tile[r][c] = (k0 + r < k_ && col0 + c < n_) ? OPERAND(b[ulong(k0 + r) * n_ + col0 + c]) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint steps = min(16u, k_ - k0);
@@ -1843,10 +1877,10 @@ kernel void g_matmul_row(GRAPH_ARGS) {
     float acc = 0.0f;
     for (uint k0 = 0; k0 < k_; k0 += 256) {
         const uint steps = min(256u, k_ - k0);
-        a_chunk[t] = t < steps ? a[k0 + t] : 0.0f;
+        a_chunk[t] = t < steps ? OPERAND(a[k0 + t]) : 0.0f;
         for (uint e = t; e < 256 * 8; e += 256) {
             const uint r = e / 8, c = e % 8;
-            b_chunk[r][c] = (r < steps && col0 + c < n_) ? b[ulong(k0 + r) * n_ + col0 + c] : 0.0f;
+            b_chunk[r][c] = (r < steps && col0 + c < n_) ? OPERAND(b[ulong(k0 + r) * n_ + col0 + c]) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t < 8) {

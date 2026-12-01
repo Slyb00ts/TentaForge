@@ -547,3 +547,144 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
         "no entry for a disk tier the plan did not name"
     );
 }
+
+/// **A graph load computes one binary16 term an operand, `f32`, or nothing else** (ADR-0050 amendment of 2026-12-01): the
+/// speech plans the host sends resolve to their terms; the operand pairs (`FP16` with `parameters[0]` = 0) and any other
+/// format are not computed (a required one refused, a preferred one answered `NATIVE`), a role a graph has no part for is
+/// honoured only as `NATIVE`, and the two activation roles name one format.
+#[test]
+fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
+    use crate::precision::{ONE_OPERAND_TERM, resolve_graph_plan};
+    let resolve_graph_plan_on = |plan: &[Role]| resolve_graph_plan(plan, true);
+    use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT8};
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    let both = |requirement: u32, encoding: u32, terms: u64| {
+        [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+            .map(|which| Role::request(which, requirement, encoding, [terms, 0, 0, 0]))
+    };
+    let honoured = |answers: &[Role]| answers.iter().all(|a| a.reason == Role::REASON_HONOURED);
+    // The host's three speech plans.
+    for requirement in [Role::PREFERRED, Role::REQUIRED] {
+        let (terms, answers) =
+            resolve_graph_plan_on(&both(requirement, PLAN_FP16, 1)).expect("one term");
+        assert_eq!(terms, ONE_OPERAND_TERM);
+        assert!(honoured(&answers));
+        assert_eq!(
+            (answers[0].encoding, answers[0].parameters[0]),
+            (PLAN_FP16, 1)
+        );
+        let (terms, answers) = resolve_graph_plan_on(&both(requirement, 0, 0)).expect("f32");
+        assert_eq!(terms, 0);
+        assert!(honoured(&answers));
+    }
+    assert_eq!(resolve_graph_plan_on(&[]).expect("no plan").0, 0);
+    // The pairs and other formats: refused where required, NATIVE where preferred, the operands as they are.
+    for (encoding, terms) in [(PLAN_FP16, 0), (PLAN_FP16, 2), (PLAN_INT8, 0)] {
+        assert!(resolve_graph_plan_on(&both(Role::REQUIRED, encoding, terms)).is_err());
+        let (got, answers) =
+            resolve_graph_plan_on(&both(Role::PREFERRED, encoding, terms)).expect("preferred");
+        assert_eq!(got, 0, "encoding {encoding} terms {terms}");
+        assert!(
+            answers
+                .iter()
+                .all(|a| (a.encoding, a.reason) == (Role::NATIVE, Role::REASON_NOT_COMPUTED))
+        );
+    }
+    // One format for the two roles: a preferred second one that differs is coupled, a required one refused.
+    let mixed = [
+        Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            PLAN_FP16,
+            [1, 0, 0, 0],
+        ),
+        Role::request(role::DECODE_ACTIVATION, Role::PREFERRED, 0, [0; 4]),
+    ];
+    let (terms, answers) = resolve_graph_plan_on(&mixed).expect("coupled");
+    assert_eq!(terms, ONE_OPERAND_TERM);
+    assert_eq!(answers[1].reason, Role::REASON_COUPLED);
+    let mixed_required = [
+        mixed[0],
+        Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, 0, [0; 4]),
+    ];
+    assert!(resolve_graph_plan_on(&mixed_required).is_err());
+    // A role a graph has no part for: NATIVE only.
+    let cache = |encoding, requirement| {
+        [Role::request(
+            role::KV_CACHE_KEY,
+            requirement,
+            encoding,
+            [0; 4],
+        )]
+    };
+    assert!(honoured(
+        &resolve_graph_plan_on(&cache(Role::NATIVE, Role::REQUIRED))
+            .expect("native")
+            .1
+    ));
+    assert!(resolve_graph_plan_on(&cache(PLAN_FP16, Role::REQUIRED)).is_err());
+    assert_eq!(
+        resolve_graph_plan_on(&cache(PLAN_FP16, Role::PREFERRED))
+            .expect("preferred")
+            .1[0]
+            .reason,
+        Role::REASON_NOT_IN_MODEL
+    );
+    // NATIVE and f32 are one format: NATIVE beside one term is coupled, two f32 entries whatever their parameters are one.
+    let native_then_one = [
+        Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [0; 4],
+        ),
+        Role::request(
+            role::DECODE_ACTIVATION,
+            Role::PREFERRED,
+            PLAN_FP16,
+            [1, 0, 0, 0],
+        ),
+    ];
+    let (terms, answers) = resolve_graph_plan_on(&native_then_one).expect("coupled");
+    assert_eq!(terms, 0);
+    assert_eq!(
+        (answers[0].reason, answers[1].reason),
+        (Role::REASON_HONOURED, Role::REASON_COUPLED)
+    );
+    let f32_twice = [
+        Role::request(role::PROMPT_ACTIVATION, Role::REQUIRED, 0, [0; 4]),
+        Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, 0, [7, 0, 0, 0]),
+    ];
+    assert!(honoured(
+        &resolve_graph_plan_on(&f32_twice).expect("one format").1
+    ));
+    // A device whose one-term library did not compile computes no term: refused where required, f32 where preferred.
+    assert!(resolve_graph_plan(&both(Role::REQUIRED, PLAN_FP16, 1), false).is_err());
+    let (terms, answers) =
+        resolve_graph_plan(&both(Role::PREFERRED, PLAN_FP16, 1), false).expect("preferred");
+    assert_eq!(terms, 0);
+    assert!(
+        answers
+            .iter()
+            .all(|a| (a.encoding, a.reason) == (Role::NATIVE, Role::REASON_NOT_COMPUTED))
+    );
+    assert!(crate::precision::asks_one_term(&both(
+        Role::PREFERRED,
+        PLAN_FP16,
+        1
+    )));
+    assert!(!crate::precision::asks_one_term(&both(
+        Role::PREFERRED,
+        PLAN_FP16,
+        0
+    )));
+    // A role no one knows.
+    assert!(resolve_graph_plan_on(&[Role::request(9_999, Role::REQUIRED, 0, [0; 4])]).is_err());
+    assert_eq!(
+        resolve_graph_plan_on(&[Role::request(9_999, Role::PREFERRED, 0, [0; 4])])
+            .expect("unknown")
+            .1[0]
+            .reason,
+        Role::REASON_UNKNOWN_ROLE
+    );
+}

@@ -293,6 +293,7 @@ impl AppleBackend {
                 pads: Arc::new(pads),
                 seats: load.seats,
                 max_requests: load.max_requests,
+                operand_terms: 0,
                 arena,
                 seat_buffers: [seat_inputs, seat_outputs],
                 tap_bytes,
@@ -338,6 +339,48 @@ impl AppleBackend {
             return Err(MetalGraphError::Denied);
         }
         Ok(load.0.raw)
+    }
+
+    /// **`set_precision_plan`** for a graph load (ABI 22, ADR-0050 amendment of 2026-12-01), between the begin and the first
+    /// chunk: the operand terms its Convs and MatMuls multiply in (`precision::resolve_graph_plan`) and the answer to each entry.
+    /// The inner `Err` is a required entry this backend does not compute, with nothing changed.
+    pub(crate) fn set_graph_precision_plan(
+        &mut self,
+        load: ModelLoadHandle,
+        context: &ModelLoadContextRepr,
+        plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
+    ) -> GraphResult<Result<Vec<tenta_device::plugin::repr::PrecisionRoleRepr>, String>> {
+        let raw = self.graph_of_load(load, context, GroupFunction::SetPrecisionPlan)?;
+        let record = self
+            .graphs
+            .loads
+            .get(&raw)
+            .ok_or(MetalGraphError::Invalid("load handle"))?;
+        if record.sealed || record.written {
+            return Err(MetalGraphError::Invalid(
+                "a plan comes before the load's first chunk",
+            ));
+        }
+        // the one-term library is compiled now, so a plan is never answered with a road the device cannot run
+        let one_term_computes = !crate::precision::asks_one_term(plan)
+            || self.devices.get(&record.device).is_some_and(|device| {
+                device
+                    .device
+                    .graph_engine_compiles(crate::precision::ONE_OPERAND_TERM)
+            });
+        let record = self
+            .graphs
+            .loads
+            .get_mut(&raw)
+            .ok_or(MetalGraphError::Invalid("load handle"))?;
+        Ok(
+            crate::precision::resolve_graph_plan(plan, one_term_computes).map(
+                |(terms, answers)| {
+                    record.operand_terms = terms;
+                    answers
+                },
+            ),
+        )
     }
 
     /// **`write_model_chunk`** for a graph load (contract 6.3): component 0 only, each leaf
@@ -589,6 +632,7 @@ impl AppleBackend {
                 &record.groups,
                 &record.pads,
                 &record.weight_offsets,
+                record.operand_terms,
                 &byte_inputs,
                 &mut kept,
             );
@@ -969,6 +1013,7 @@ impl AppleBackend {
                     &pads,
                     symbols,
                     &record.weight_offsets,
+                    record.operand_terms,
                     &byte_inputs,
                     &mut record.kept,
                     &mut arenas,
@@ -1114,6 +1159,7 @@ impl AppleBackend {
                     &record.pads,
                     &record.tickets[at].symbols_of[turn.requests.start],
                     &record.weight_offsets,
+                    record.operand_terms,
                     &record.byte_inputs,
                     &record.kept,
                     turn.first,
@@ -1155,6 +1201,7 @@ impl AppleBackend {
                     &record.pads,
                     &call.symbols_of[turn.requests.start],
                     &record.weight_offsets,
+                    record.operand_terms,
                     &record.byte_inputs,
                     &record.kept,
                     turn.first,

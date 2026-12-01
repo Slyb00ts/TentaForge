@@ -302,6 +302,10 @@ pub(crate) struct MetalGraphLoad {
     pub(crate) pads: Arc<FoldedPads>,
     pub(crate) seats: u32,
     pub(crate) max_requests: u32,
+    /// **The operand terms its Convs, ConvTransposes and MatMuls multiply in** (ADR-0050 amendment of 2026-12-01): 0 each
+    /// operand as it is, [`crate::precision::ONE_OPERAND_TERM`] one binary16 term; the engine of that count runs the load
+    /// (`GraphEngine::new`). Set by the plan word before the first chunk, 0 where none came.
+    pub(crate) operand_terms: u32,
     /// One seat's arena in bytes (the plan's, page-charged). The answered `arena_bytes_per_seat`
     /// is this and the seat's inputs and outputs buffers (`seat_buffers`).
     pub(crate) arena: u64,

@@ -863,10 +863,12 @@ fn activation_roles(requirement: u32, encoding: u32, parameters: [u64; 4]) -> Ve
         .collect()
 }
 
-/// Whether a graph load under `realization` is sent a compute-precision plan: only the NVIDIA backend reads one (the other backends
-/// compute their one path), so a graph on any other backend keeps the configuration pin it always had.
-pub(crate) fn sends_graph_plan(realization: &str) -> bool {
+/// Whether a graph load under `realization` is sent a compute-precision plan: every graph on the NVIDIA backend, a speech graph
+/// (`speech`) on the Apple GPU (ADR-0050 amendment of 2026-12-01: the pin hashes the answered plan, so its detection graphs, which
+/// compute their one path, keep the pins they always had); the other backends compute their one path and are sent none.
+pub(crate) fn sends_graph_plan(realization: &str, speech: bool) -> bool {
     realization == tenta_serving::graph::NVIDIA_REALIZATION_ID
+        || (speech && realization == tenta_serving::graph::APPLE_GPU_REALIZATION_ID)
 }
 
 /// The grid a shared prefix may end on that the backend declared in its effective plan's
@@ -2484,17 +2486,20 @@ mod tests {
     ///
     /// **Mutation.** Send the plan to another backend's realization: its row below fails.
     #[test]
-    fn only_the_nvidia_realization_is_sent_a_graph_plan() {
+    fn nvidia_and_an_apple_speech_graph_are_sent_a_graph_plan() {
         use tenta_serving::graph::{
             AMD_REALIZATION_ID, APPLE_GPU_REALIZATION_ID, CPU_REALIZATION_ID, NVIDIA_REALIZATION_ID,
         };
-        assert!(super::sends_graph_plan(NVIDIA_REALIZATION_ID));
-        for other in [
-            CPU_REALIZATION_ID,
-            AMD_REALIZATION_ID,
-            APPLE_GPU_REALIZATION_ID,
-        ] {
-            assert!(!super::sends_graph_plan(other), "{other}");
+        for speech in [false, true] {
+            assert!(super::sends_graph_plan(NVIDIA_REALIZATION_ID, speech));
+            assert_eq!(
+                super::sends_graph_plan(APPLE_GPU_REALIZATION_ID, speech),
+                speech,
+                "the Apple GPU reads a speech graph's plan alone"
+            );
+            for other in [CPU_REALIZATION_ID, AMD_REALIZATION_ID] {
+                assert!(!super::sends_graph_plan(other, speech), "{other}");
+            }
         }
     }
 

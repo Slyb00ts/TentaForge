@@ -261,7 +261,7 @@ pub(crate) fn run_with_geometry(
 }
 
 pub(crate) fn engine_or_skip(device: &MetalDevice) -> Option<GraphEngine> {
-    match GraphEngine::new(device) {
+    match GraphEngine::new(device, 0) {
         Ok(engine) => Some(engine),
         Err(error) => {
             eprintln!("SKIPPED: the graph kernels did not compile on this device: {error:?}");

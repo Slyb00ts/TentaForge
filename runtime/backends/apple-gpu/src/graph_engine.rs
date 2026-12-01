@@ -225,8 +225,11 @@ pub(crate) const TAP_WORD: usize = 29;
 /// eight channels of one tap are eight neighbours, which is what a matrix unit loads. The values
 /// are the filter's own, with zeros after a tap's last channel up to the block of eight.
 /// After them, a word an output channel: bit `t` set where the channel's filter holds a value that
-/// is not finite at tap `t`. The reference multiplies the padding's zeros by the filter, so such a
-/// tap on the padding makes the output a NaN; `g_conv_mu` sums no padding and reads the word.
+/// is not finite at tap `t`, and bit `16 + t` where it holds a NaN there. The reference multiplies the
+/// padding's zeros by the filter, so such a tap on the padding makes the output a NaN; `g_conv_mu` sums
+/// no padding and reads the word: its low half for `f32` operands, its high half under one binary16 term
+/// (an infinity is clamped to a finite term there, a NaN stays a NaN). The matrix units take kernels of
+/// at most nine taps.
 pub(crate) fn tap_weights(filter: &[u8], m: usize, c: usize, taps: usize) -> Vec<u8> {
     let held = c.next_multiple_of(8);
     let values = m * held * taps * 4;
@@ -243,8 +246,12 @@ pub(crate) fn tap_weights(filter: &[u8], m: usize, c: usize, taps: usize) -> Vec
                     filter[from + 2],
                     filter[from + 3],
                 ];
-                if !f32::from_le_bytes(value).is_finite() {
+                let v = f32::from_le_bytes(value);
+                if !v.is_finite() {
                     not_finite |= 1 << tap;
+                }
+                if v.is_nan() && tap < 16 {
+                    not_finite |= 1 << (16 + tap);
                 }
                 out[to..to + 4].copy_from_slice(&value);
             }
@@ -261,7 +268,7 @@ fn invalid(reason: impl Into<String>) -> MetalError {
     }
 }
 
-/// The kernels of the graph programs, compiled once per load.
+/// The kernels of the graph programs, compiled once a device for each operand term count a load asks.
 pub(crate) struct GraphEngine {
     /// The compiled kernels, from which a chain's own pipeline is built ([`GraphEngine::fixed_chain`]).
     library: crate::device::MetalLibrary,
@@ -294,14 +301,14 @@ pub(crate) struct GraphEngine {
     chain: MetalPipeline,
     batchnorm: MetalPipeline,
     gap: MetalPipeline,
-    convt: MetalPipeline,
+    pub(crate) convt: MetalPipeline,
     reduce_mean: MetalPipeline,
     softmax: MetalPipeline,
     softmax_serial: MetalPipeline,
     pick_row: MetalPipeline,
-    matmul: MetalPipeline,
-    matmul_tile: MetalPipeline,
-    matmul_row: MetalPipeline,
+    pub(crate) matmul: MetalPipeline,
+    pub(crate) matmul_tile: MetalPipeline,
+    pub(crate) matmul_row: MetalPipeline,
     avgpool: MetalPipeline,
     cast: MetalPipeline,
     byte_table: MetalPipeline,
@@ -622,8 +629,21 @@ pub(crate) struct Step<'e> {
 }
 
 impl GraphEngine {
-    pub(crate) fn new(device: &MetalDevice) -> Result<Self, MetalError> {
-        let library = device.compile(SOURCE)?;
+    /// **The kernels compiled for `operand_terms`** (ADR-0050 amendment of 2026-12-01): 0, each operand of a Conv, a
+    /// ConvTranspose and a MatMul as it is (`f32`, the source as written); [`crate::precision::ONE_OPERAND_TERM`], each one
+    /// binary16 term (`graph.metal`'s `ONE_TERM`). Any other count is refused.
+    pub(crate) fn new(device: &MetalDevice, operand_terms: u32) -> Result<Self, MetalError> {
+        let library = match operand_terms {
+            0 => device.compile(SOURCE)?,
+            crate::precision::ONE_OPERAND_TERM => {
+                device.compile(&format!("#define ONE_TERM 1\n{SOURCE}"))?
+            }
+            _ => {
+                return Err(invalid(
+                    "an operand term count the graph kernels do not compute",
+                ));
+            }
+        };
         Ok(Self {
             fixed: (0..FIXED_CHAINS)
                 .map(|_| std::sync::OnceLock::new())

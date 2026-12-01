@@ -206,7 +206,7 @@ fn the_linear_resize_is_the_definition_on_the_device() {
         eprintln!("SKIPPED: no Metal device");
         return;
     };
-    let engine = GraphEngine::new(&device).expect("the engine");
+    let engine = GraphEngine::new(&device, 0).expect("the engine");
     let mut seed = 0x8e51_0000_u64;
     let mut elements = 0_usize;
     let mut kinds = Kinds::default();

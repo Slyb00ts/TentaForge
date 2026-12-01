@@ -62,7 +62,7 @@ fn the_s3_cases_on_the_metal_programs() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = MetalDevice::open_default().expect("a Metal device");
-    let engine = GraphEngine::new(&device).expect("the programs compile");
+    let engine = GraphEngine::new(&device, 0).expect("the programs compile");
     let (mut ran, mut refused, mut identical, mut near, mut wrong) = (0, 0, 0, 0, Vec::new());
     for line in goldens.lines().filter(|l| l.starts_with("case ")) {
         let name = line.split_whitespace().nth(1).expect("a name");

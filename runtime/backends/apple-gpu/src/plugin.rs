@@ -785,9 +785,22 @@ extern "C" fn set_precision_plan(
         if ffi::with_out_values(answer_to, |_| ()).is_none() {
             return Status::INVALID;
         }
-        let answered = match executor::backend().set_precision_plan(load, &context, &plan) {
-            Ok(Ok(answered)) => answered,
-            Ok(Err(why)) => {
+        let mut backend = executor::backend();
+        let resolved = if backend.is_graph_load(load) {
+            match backend.set_graph_precision_plan(load, &context, &plan) {
+                Ok(resolved) => resolved,
+                Err(refusal) => return refusal.refused(),
+            }
+        } else {
+            match backend.set_precision_plan(load, &context, &plan) {
+                Ok(resolved) => resolved,
+                Err(refusal) => return refusal.refused(),
+            }
+        };
+        drop(backend);
+        let answered = match resolved {
+            Ok(answered) => answered,
+            Err(why) => {
                 eprintln!("tenta-backend-apple-gpu precision plan refused: {why}");
                 crate::reason::note(
                     tenta_device::plugin::repr::RefusalReasonRepr::UNSUPPORTED_ENCODING,
@@ -795,7 +808,6 @@ extern "C" fn set_precision_plan(
                 );
                 return Status::UNSUPPORTED;
             }
-            Err(refusal) => return refusal.refused(),
         };
         ffi::with_out_values(answer_to, |into| {
             if into.len() != answered.len() {

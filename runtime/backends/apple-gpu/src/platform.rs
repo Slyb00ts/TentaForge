@@ -382,15 +382,41 @@ mod imp {
         }
     }
 
-    /// One opened Metal device and its command queue.
+    /// One opened Metal device and its command queue, with the graph kernels compiled on a load's first need, one engine an
+    /// operand term count (place 0 `f32`, place 1 one binary16 term).
     pub(crate) struct PlatformDevice(
         MetalDevice,
-        std::sync::OnceLock<crate::graph_engine::GraphEngine>,
+        [std::sync::OnceLock<crate::graph_engine::GraphEngine>; 2],
     );
 
     impl PlatformDevice {
         pub(crate) fn open_default() -> Result<Self, MetalError> {
-            MetalDevice::open_default().map(|device| Self(device, std::sync::OnceLock::new()))
+            MetalDevice::open_default().map(|device| Self(device, Default::default()))
+        }
+
+        /// **Whether the graph kernels of `operand_terms` compile on this device** (compiled now and kept, so a plan is answered
+        /// only with a road the device runs).
+        pub(crate) fn graph_engine_compiles(&self, operand_terms: u32) -> bool {
+            self.engine(operand_terms).is_ok()
+        }
+
+        /// The graph kernels of `operand_terms`, compiled on the first need.
+        fn engine(
+            &self,
+            operand_terms: u32,
+        ) -> Result<&crate::graph_engine::GraphEngine, MetalError> {
+            let place =
+                self.1
+                    .get(operand_terms as usize)
+                    .ok_or_else(|| MetalError::InvalidShape {
+                        kernel: "graph",
+                        reason: "an operand term count the graph kernels do not compute".to_owned(),
+                    })?;
+            if place.get().is_none() {
+                let engine = crate::graph_engine::GraphEngine::new(&self.0, operand_terms)?;
+                let _ = place.set(engine);
+            }
+            place.get().ok_or(MetalError::NoDevice)
         }
 
         /// **What the device can still give, read now** ([`crate::seats::device_can_give`]): the
@@ -412,6 +438,7 @@ mod imp {
             pads: &[(usize, [u64; 4])],
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
+            operand_terms: u32,
             bytes: &[crate::graph_host::ByteInput],
             kept: &mut PlatformKeptRun,
             arenas: &mut [&mut PlatformBuffer],
@@ -421,11 +448,7 @@ mod imp {
             inputs: &[&[&[u8]]],
             outputs: &mut [&mut [&mut [u8]]],
         ) -> Result<f64, MetalError> {
-            if self.1.get().is_none() {
-                let engine = crate::graph_engine::GraphEngine::new(&self.0)?;
-                let _ = self.1.set(engine);
-            }
-            let engine = self.1.get().ok_or(MetalError::NoDevice)?;
+            let engine = self.engine(operand_terms)?;
             let job = crate::graph_engine::GraphJob {
                 program,
                 fused,
@@ -462,6 +485,7 @@ mod imp {
             pads: &[(usize, [u64; 4])],
             symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             weight_offsets: &[u64],
+            operand_terms: u32,
             bytes: &[crate::graph_host::ByteInput],
             kept: &PlatformKeptRun,
             first: usize,
@@ -469,7 +493,11 @@ mod imp {
             outputs: &mut [&mut [&mut [u8]]],
             check: bool,
         ) -> Result<(), MetalError> {
-            let engine = self.1.get().ok_or(MetalError::NoDevice)?;
+            let engine = self
+                .1
+                .get(operand_terms as usize)
+                .and_then(std::sync::OnceLock::get)
+                .ok_or(MetalError::NoDevice)?;
             let job = crate::graph_engine::GraphJob {
                 program,
                 fused,
@@ -588,14 +616,11 @@ mod imp {
             groups: &[Vec<tenta_schedule::graph::GroupMember>],
             pads: &[(usize, [u64; 4])],
             weight_offsets: &[u64],
+            operand_terms: u32,
             bytes: &[crate::graph_host::ByteInput],
             kept: &mut PlatformKeptRun,
         ) -> Result<usize, MetalError> {
-            if self.1.get().is_none() {
-                let engine = crate::graph_engine::GraphEngine::new(&self.0)?;
-                let _ = self.1.set(engine);
-            }
-            let engine = self.1.get().ok_or(MetalError::NoDevice)?;
+            let engine = self.engine(operand_terms)?;
             let symbols: std::collections::BTreeMap<u32, (u64, u64)> = program
                 .symbol_bounds
                 .iter()
@@ -3009,6 +3034,10 @@ mod imp {
             match *self {}
         }
 
+        pub(crate) fn graph_engine_compiles(&self, _operand_terms: u32) -> bool {
+            match *self {}
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn graph_prepare(
             &self,
@@ -3018,6 +3047,7 @@ mod imp {
             _groups: &[Vec<tenta_schedule::graph::GroupMember>],
             _pads: &[(usize, [u64; 4])],
             _weight_offsets: &[u64],
+            _operand_terms: u32,
             _bytes: &[crate::graph_host::ByteInput],
             _kept: &mut PlatformKeptRun,
         ) -> Result<usize, MetalError> {
@@ -3095,6 +3125,7 @@ mod imp {
             _pads: &[(usize, [u64; 4])],
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
+            _operand_terms: u32,
             _bytes: &[crate::graph_host::ByteInput],
             _kept: &mut PlatformKeptRun,
             _arenas: &mut [&mut PlatformBuffer],
@@ -3117,6 +3148,7 @@ mod imp {
             _pads: &[(usize, [u64; 4])],
             _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
             _weight_offsets: &[u64],
+            _operand_terms: u32,
             _bytes: &[crate::graph_host::ByteInput],
             _kept: &PlatformKeptRun,
             _first: usize,
