@@ -5,7 +5,8 @@
 //              and of four vision graphs at one and four images, alone on the card, and prints each shape's times, the tile the plugin's rule
 //              names (`pointwise_tile`), and each set's sum under the rule, under the fastest tile of every shape and under one tile for every
 //              shape. With `split`, a shape of at least 256 channels also times the split sums: every tile at every count of parts, the split
-//              launch and its combine together. With `tiles`, every tile shape the builder takes (`conv_pointwise_tile_f32`: 4 or 8 filters by
+//              launch and its combine together, and where the split table takes the shape (`pointwise_split`), every tile at the
+//              table's own parts, the one choice that moves no bit. With `tiles`, every tile shape the builder takes (`conv_pointwise_tile_f32`: 4 or 8 filters by
 //              1, 2 or 4 pixels a thread, blocks of 64 to 256 threads), its five fastest and every time. Diagnostic: one launch at a time, no
 //              graph, no tail; a kernel's time is the median of five alternated rounds of 100 launches.
 // Example: cargo run --release -p tenta-backend-nvidia --example pointwise_rows -- tiles
@@ -217,8 +218,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver};
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
         GRAPH_KERNEL_BLOCK, PointwiseTile, conv_pointwise_f32, conv_pointwise_split_f32,
-        conv_pointwise_tile_f32, conv_split_combine_f32, pointwise_split_span, pointwise_tile,
-        pointwise_tile_builds, pointwise_tile_threads,
+        conv_pointwise_tile_f32, conv_split_combine_f32, pointwise_split, pointwise_split_span,
+        pointwise_tile, pointwise_tile_builds, pointwise_tile_threads,
     };
     use tenta_backend_nvidia::kernel::Target;
 
@@ -285,6 +286,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = card.alloc(outs * 4)?;
     let part = card.alloc(outs * 4 * 16)?;
     let (mut split_rule_sum, mut split_best_sum) = (0.0_f64, 0.0_f64);
+    // the split table's rows: their tile and the fastest tile at their own parts, summed over the shapes the table takes
+    let (mut table_tile_sum, mut table_best_sum) = (0.0_f64, 0.0_f64);
     let (start, stop) = (card.create_event()?, card.create_event()?);
     let (mut rule_sum, mut best_sum) = (0.0_f64, 0.0_f64);
     let mut each = [0.0_f64; PointwiseTile::ALL.len()];
@@ -442,6 +445,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "    split: {}  (rule {unsplit} {rule_us:.1})",
                 shown.join(", ")
             );
+            if let Some((table_tile, table_parts)) = pointwise_split(target, c, m, plane) {
+                let at_parts: Vec<&(f64, PointwiseTile, u64)> =
+                    timed.iter().filter(|t| t.2 == table_parts).collect();
+                let table_us = at_parts
+                    .iter()
+                    .find(|t| t.1 == table_tile)
+                    .map_or(f64::MAX, |t| t.0);
+                let fastest = at_parts.first().map_or(f64::MAX, |t| t.0);
+                table_tile_sum += table_us * f64::from(count);
+                table_best_sum += fastest * f64::from(count);
+                let each: Vec<String> = at_parts
+                    .iter()
+                    .map(|(us, tile, _)| format!("{} {us:.1}", tile.label()))
+                    .collect();
+                println!(
+                    "    table: {} parts, {} {table_us:.1}; at these parts: {}",
+                    table_parts,
+                    table_tile.label(),
+                    each.join(", ")
+                );
+            }
         } else {
             split_rule_sum += samples[rule][2] * f64::from(count);
             split_best_sum += best * f64::from(count);
@@ -462,6 +486,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if split {
         println!(
             "with the fastest split where it is faster: the rule {split_rule_sum:.0} us, the fastest of every shape {split_best_sum:.0} us"
+        );
+        println!(
+            "the split table's shapes: its tiles {table_tile_sum:.0} us, the fastest tile at its parts {table_best_sum:.0} us"
         );
     }
     Ok(())

@@ -1606,8 +1606,8 @@ const AMPERE_SPLIT_TILES: u64 = 288;
 const AMPERE_SPLIT_MIN_SPAN: u64 = 128;
 /// The most parts of the 3090's rows.
 const AMPERE_SPLIT_MAX_PARTS: u64 = 8;
-/// The fewest filters the 3090's rows split with the wide tile; fewer take the half tile.
-const AMPERE_SPLIT_WIDE_MIN_FILTERS: u64 = 512;
+/// The fewest filters the 3090's rows split with the deep tile; fewer take the half tile.
+const AMPERE_SPLIT_DEEP_MIN_FILTERS: u64 = 512;
 
 /// **The split of a pointwise Conv's sum on `target`**: `Some((tile, parts))` where a Conv of `channels` input channels to `filters` filters
 /// over `pixels` positions **of one image** runs [`conv_pointwise_split_f32`] over `parts` parts and [`conv_split_combine_f32`], `None` where it
@@ -1618,7 +1618,7 @@ const AMPERE_SPLIT_WIDE_MIN_FILTERS: u64 = 512;
 ///
 /// | target | rows |
 /// | --- | --- |
-/// | `Sm86` | a sum of at least 512 channels whose one image is at most 96 half tiles: parts `min(288 / tiles, channels / 128, 8)`, from 2; the wide tile from 512 filters, else the half tile. Measured on a 3090 (`--example pointwise_rows -- split`, 2026-12-01): Supertonic-3's 2048 to 512 at 96 positions two images a launch 97.6 to 63.9 us (wide, 3 parts, the combine included), 1024 to 256 at 90 45.3 to 14.8 us (half, 6), 512 to 144 at 96 24.3 to 11.2 us (half, 4); no vision graph's Conv splits (their gains at one image turn to losses at four). |
+/// | `Sm86` | a sum of at least 512 channels whose one image is at most 96 half tiles: parts `min(288 / tiles, channels / 128, 8)`, from 2; the deep tile from 512 filters, else the half tile (a part's tile moves no bit: the deep tile replaced the wide one, 60.0 to 55.0 us at two images and 129.8 to 99.1 at four, `sm86-pointwise-split-tiles-20261201.md`). Measured on a 3090 when the rows were drawn, on the wide tile (`--example pointwise_rows -- split`, 2026-12-01, an earlier sweep than the deep tile's): Supertonic-3's 2048 to 512 at 96 positions two images a launch 97.6 to 63.9 us (3 parts, the combine included), 1024 to 256 at 90 45.3 to 14.8 us (half, 6), 512 to 144 at 96 24.3 to 11.2 us (half, 4); no vision graph's Conv splits (their gains at one image turn to losses at four). |
 /// | `Sm89` | none until a 4090 measures its rows (a split changes the bits of a Conv) |
 /// | `Sm121a` | none yet: the GB10's session times its rows |
 #[must_use]
@@ -1638,8 +1638,8 @@ pub fn pointwise_split(
             let parts = (AMPERE_SPLIT_TILES / tiles)
                 .min(channels / AMPERE_SPLIT_MIN_SPAN)
                 .min(AMPERE_SPLIT_MAX_PARTS);
-            let tile = if filters >= AMPERE_SPLIT_WIDE_MIN_FILTERS {
-                PointwiseTile::Wide
+            let tile = if filters >= AMPERE_SPLIT_DEEP_MIN_FILTERS {
+                PointwiseTile::Deep
             } else {
                 PointwiseTile::Half
             };
@@ -1653,7 +1653,7 @@ pub fn pointwise_split(
 #[must_use]
 pub const fn pointwise_split_tiles(target: Target) -> &'static [PointwiseTile] {
     match target {
-        Target::Sm86 => &[PointwiseTile::Wide, PointwiseTile::Half],
+        Target::Sm86 => &[PointwiseTile::Deep, PointwiseTile::Half],
         Target::Sm89 | Target::Sm121a => &[],
     }
 }
@@ -6644,7 +6644,7 @@ mod tests {
     use super::*;
 
     /// **The split rows of the pointwise Conv are a table of the target and one image's shape**: on the 3090's rows Supertonic-3's
-    /// 2048 to 512 at 96 positions splits wide in 3 parts, its 1024 to 256 at 90 half in 6 and its 512 to 144 at 96 half in 4; a short sum
+    /// 2048 to 512 at 96 positions splits deep in 3 parts, its 1024 to 256 at 90 half in 6 and its 512 to 144 at 96 half in 4; a short sum
     /// or an image of many tiles does not split; the 4090 and the GB10 have no row yet. Every row names a tile the target builds, its parts leave no part
     /// past the sum but the last, and its parts' elements of one image stay inside [`pointwise_split_elements`] at every image size up to
     /// the largest.
@@ -6655,7 +6655,7 @@ mod tests {
     fn the_pointwise_split_is_a_table_of_the_target_and_one_image() {
         assert_eq!(
             pointwise_split(Target::Sm86, 2048, 512, 96),
-            Some((PointwiseTile::Wide, 3))
+            Some((PointwiseTile::Deep, 3))
         );
         assert_eq!(
             pointwise_split(Target::Sm86, 1024, 256, 90),
