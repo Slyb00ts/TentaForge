@@ -161,7 +161,7 @@ pub struct ReceiveLimits {
     /// review round 2, finding 3). The loop answers every message in at most one run, and the
     /// messages queued ahead of a step are at most one run per other body reader (a body reader has
     /// one message in flight; a head reader's grant or text request runs no graph), so a step
-    /// waits at most `body_readers + 1` turns of [`Self::loop_wait`] each: 18 s in production.
+    /// waits at most `body_readers + 1` turns of [`Self::loop_wait`] each: 34 s in production.
     /// Past it the reader answers `503`; what the loop sends later is dropped, and with it every
     /// reservation, slot and admission hold in it. A request whose phase 1 or run answer comes too
     /// late stays spent (it was admitted), as for a client that leaves.
@@ -187,13 +187,18 @@ pub struct ReceiveLimits {
 
 impl ReceiveLimits {
     /// The PM's bounds (2026-10-09; head readers 64 and the grant queue, TF-P02-104): 64 head
-    /// readers, 8 body readers, 4 per tenant, 2 large-body
-    /// slots and 1 per tenant above 1 MiB, a two-second wait for the loop's grant and an
-    /// eighteen-second wait for each later step.
+    /// readers, 16 body readers, 4 per tenant, 2 large-body
+    /// slots and 1 per tenant above 1 MiB, a two-second wait for the loop's grant and a
+    /// 34-second wait for each later step.
+    ///
+    /// Sixteen body readers since 2026-12-01: the readers are a server's requests in flight, so
+    /// eight fed a card like eight clients however many came. On the R9700 at 32 and 64 clients
+    /// sixteen answered MoveNet 16 % and the palm detector 5 to 6 % more requests a second
+    /// than eight, and 32 no more than sixteen (`evidence/TF-P02-104/body-readers-20261201.md`).
     #[must_use]
     pub const fn production() -> Self {
         const LOOP_WAIT: Duration = Duration::from_secs(2);
-        const BODY_READERS: usize = 8;
+        const BODY_READERS: usize = 16;
         Self {
             head_readers: 64,
             body_readers: BODY_READERS,

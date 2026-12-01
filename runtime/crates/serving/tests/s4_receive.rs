@@ -1869,6 +1869,19 @@ fn a_request_whose_reader_stopped_waiting_is_not_served() {
     hosted.close();
 }
 
+/// **Sixteen body readers, and a step's wait their turns** (2026-12-01,
+/// `evidence/TF-P02-104/body-readers-20261201.md`): the readers are the requests a server has in
+/// flight, measured on the R9700 at sixteen; a step waits one loop turn a reader and one more.
+///
+/// **Mutation.** Eight readers: this fails.
+#[test]
+fn production_holds_sixteen_requests_in_flight() {
+    let production = ReceiveLimits::production();
+    assert_eq!(production.body_readers, 16);
+    assert_eq!(production.step_wait, production.loop_wait * 17);
+    assert!(production.head_readers >= production.body_readers);
+}
+
 /// **A deployment of exactly one tenant uses the whole pools** (PM decision 2026-10-09,
 /// independent review round 2, finding 4): its one tenant may hold every body reader and both
 /// large-body slots, and the server's own caps are the only ones it meets.
