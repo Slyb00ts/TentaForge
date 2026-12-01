@@ -673,11 +673,8 @@ fn two_graph_calls_in_flight_answer_their_goldens_in_both_modes() {
         let charges = Arc::new(GraphCharges::new(AMPLE));
         let mut session = hosted.session(Arc::clone(&charges));
         assert_eq!(session.declares_calls_in_flight(), in_process, "{mode}");
-        assert_eq!(
-            session.seats_for_calls(1, 2),
-            if in_process { 4 } else { 1 },
-            "{mode}"
-        );
+        // the CPU runs a call at its enqueue: a load there takes no second set
+        assert_eq!(session.seats_for_calls(1, 2), 1, "{mode}");
         let graph = {
             let source = loan.current().expect("the original operation");
             session

@@ -120,6 +120,16 @@ impl ConvMmaOperands {
         }
     }
 
+    /// The split Conv kernel's name ([`conv_mma_split`]).
+    #[must_use]
+    pub const fn split_kernel_name(self) -> &'static str {
+        match self {
+            Self::HalfPair => "graph_conv_mma_split_f16x3",
+            Self::Half => "graph_conv_mma_split_f16",
+            Self::Brain => "graph_conv_mma_split_bf16",
+        }
+    }
+
     /// The MatMul kernel's name ([`matmul_mma`]).
     #[must_use]
     pub const fn matmul_kernel_name(self) -> &'static str {
@@ -207,9 +217,70 @@ pub fn conv_mma(
         target,
         operands,
         tail,
-        false,
+        Road::Conv,
         tail.map_or(operands.kernel_name(), |tail| tail.name.as_str()),
     )
+}
+
+/// The words of [`conv_mma_split`]: [`CONV_WORDS`], then `split_k`, the length of one split's share of the sum (a multiple of
+/// [`CONV_MMA_SPLIT_UNIT`]).
+pub const CONV_MMA_SPLIT_WORDS: [&str; 19] = {
+    let mut words = [""; 19];
+    let mut at = 0;
+    while at < CONV_WORDS.len() {
+        words[at] = CONV_WORDS[at];
+        at += 1;
+    }
+    words[18] = "split_k";
+    words
+};
+
+/// The unit a split's share of the sum is a multiple of: one stage, so no stage straddles two splits.
+pub const CONV_MMA_SPLIT_UNIT: u32 = STAGE_K;
+
+/// Builds the matrix unit's Conv of `operands` cut along its sum ([`ConvMmaOperands::split_kernel_name`]): pointers `x w bias out`,
+/// words [`CONV_MMA_SPLIT_WORDS`]. Split `s` (the block's index over the tiles) sums the stages of `[s split_k, min((s + 1) split_k,
+/// k))` ascending, as [`conv_mma`] sums the whole, into one `f32` accumulator from `+0.0`, and stores it, with no bias and no tail, to
+/// `out + s total` in the output's own layout: `out` holds `S` slices of `total`. The combine adds the slices `0..S` in order, then the
+/// bias, then the tail. `has_bias` and `bias` are read by no instruction. Launch [`conv_mma_split_blocks`] blocks of [`CONV_MMA_BLOCK`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn conv_mma_split(target: Target, operands: ConvMmaOperands) -> Result<PtxKernel, EmitError> {
+    mma_kernel(
+        target,
+        operands,
+        None,
+        Road::Split,
+        operands.split_kernel_name(),
+    )
+}
+
+/// The `split_k` word of [`conv_mma_split`] that cuts a sum of `k` into at most `splits` shares of whole stages, and the number of
+/// splits it makes (the launch's `S`): `split_k = round_up(ceil(k / splits), 32)`, `S = ceil(k / split_k)`. A function of the sum's
+/// length and the wanted count alone.
+#[must_use]
+pub fn conv_mma_split_k(k: u64, splits: u64) -> (u64, u64) {
+    let unit = u64::from(CONV_MMA_SPLIT_UNIT);
+    let split_k = k.div_ceil(splits.max(1)).div_ceil(unit).max(1) * unit;
+    (split_k, k.div_ceil(split_k).max(1))
+}
+
+/// The blocks of [`conv_mma_split`] for `total` outputs of `filters` filters cut into `splits`: [`conv_mma_threads`]' tiles once a split.
+#[must_use]
+pub fn conv_mma_split_blocks(total: u64, filters: u64, splits: u64) -> u64 {
+    splits * conv_mma_threads(total, filters) / u64::from(CONV_MMA_BLOCK)
+}
+
+/// Which product the kernel body computes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Road {
+    /// A Conv, its whole sum a block.
+    Conv,
+    /// A Conv, one split of its sum a block, stored raw ([`conv_mma_split`]).
+    Split,
+    /// A MatMul, one batch a block ([`matmul_mma`]).
+    MatMul,
 }
 
 /// The words of [`matmul_mma`], `graph_matmul_f32`'s: `m` rows, `n` columns, `k` the sum's length, `batch0` the output's last batch
@@ -225,7 +296,13 @@ pub const MATMUL_MMA_WORDS: [&str; 9] = ["m", "n", "k", "batch0", "a1", "a0", "b
 /// # Errors
 /// Only a builder error.
 pub fn matmul_mma(target: Target, operands: ConvMmaOperands) -> Result<PtxKernel, EmitError> {
-    mma_kernel(target, operands, None, true, operands.matmul_kernel_name())
+    mma_kernel(
+        target,
+        operands,
+        None,
+        Road::MatMul,
+        operands.matmul_kernel_name(),
+    )
 }
 
 /// The blocks of [`matmul_mma`] for `m` rows, `n` columns and `batches` batches: a block a 64 x 64 tile of one batch.
@@ -241,9 +318,11 @@ fn mma_kernel(
     target: Target,
     operands: ConvMmaOperands,
     tail: Option<&ConvTail>,
-    matmul: bool,
+    road: Road,
     name: &str,
 ) -> Result<PtxKernel, EmitError> {
+    let (matmul, split) = (road == Road::MatMul, road == Road::Split);
+    debug_assert!(!split || tail.is_none(), "a split's tail is the combine's");
     let pair = operands == ConvMmaOperands::HalfPair;
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([CONV_MMA_BLOCK, 1, 1])?;
@@ -262,10 +341,10 @@ fn mma_kernel(
             }
         }
     }
-    for word in if matmul {
-        &MATMUL_MMA_WORDS[..]
-    } else {
-        &CONV_WORDS[..]
+    for word in match road {
+        Road::MatMul => &MATMUL_MMA_WORDS[..],
+        Road::Split => &CONV_MMA_SPLIT_WORDS[..],
+        Road::Conv => &CONV_WORDS[..],
     } {
         k.param(word, ArgKind::U32)?;
     }
@@ -378,12 +457,45 @@ fn mma_kernel(
         k.line(format!("mul.lo.u32 {out_off}, {filters}, {width};"));
         k.line(format!("mul.lo.u32 {out_off}, {out_off}, {bi};"));
     }
+    // a split's index is the block's over the tiles: its slice of the output and the start of its share of the sum; it adds no bias
+    let kbase0 = r32(&mut k);
+    let split_k = if split {
+        Some(k.ld_param("split_k")?)
+    } else {
+        None
+    };
+    if let Some(split_k) = split_k {
+        let (nby, tiles, si) = (r32(&mut k), r32(&mut k), r32(&mut k));
+        // a share is whole stages, at least one: no stage is summed by two splits, whatever the word
+        k.line(format!("add.u32 {split_k}, {split_k}, {};", STAGE_K - 1));
+        k.line(format!("and.b32 {split_k}, {split_k}, {};", !(STAGE_K - 1)));
+        k.line(format!("max.u32 {split_k}, {split_k}, {STAGE_K};"));
+        k.line(format!(
+            "add.u32 {nby}, {filters}, {};",
+            CONV_MMA_FILTERS - 1
+        ));
+        k.line(format!("div.u32 {nby}, {nby}, {CONV_MMA_FILTERS};"));
+        k.line(format!("mul.lo.u32 {tiles}, {nbx}, {nby};"));
+        k.line(format!("div.u32 {si}, {blk}, {tiles};"));
+        k.line(format!("rem.u32 {blk}, {blk}, {tiles};"));
+        k.line(format!("mul.lo.u32 {out_off}, {si}, {total};"));
+        k.line(format!("mul.lo.u32 {kbase0}, {si}, {split_k};"));
+        k.line(format!("mov.u32 {has_bias}, 0;"));
+    } else {
+        k.line(format!("mov.u32 {kbase0}, 0;"));
+    }
     k.line(format!("div.u32 {by}, {blk}, {nbx};"));
     k.line(format!("rem.u32 {bx}, {blk}, {nbx};"));
     k.line(format!("mul.lo.u32 {hw}, {ho}, {wo};"));
     k.line(format!("mul.lo.u32 {plane}, {height}, {width};"));
     k.line(format!("mul.lo.u32 {taps}, {kh}, {kw};"));
     k.line(format!("mul.lo.u32 {ktot}, {cg}, {taps};"));
+    // the end of this block's share of the sum: the whole, or a split's
+    let kend = if split { r32(&mut k) } else { ktot };
+    if let Some(split_k) = split_k {
+        k.line(format!("add.u32 {kend}, {kbase0}, {split_k};"));
+        k.line(format!("min.u32 {kend}, {kend}, {ktot};"));
+    }
     k.line(format!("mul.lo.u32 {image}, {channels}, {plane};"));
     // staging roles: pixel/filter `pl + 8 i` of the tile, the k pair `kp` of the stage
     let (lo, kp) = (r32(&mut k), r32(&mut k));
@@ -581,10 +693,10 @@ fn mma_kernel(
     };
     // the stage loop: the loads of the next stage are in flight while this stage's products run
     let (kbase, done, knext) = (r32(&mut k), pred(&mut k), r32(&mut k));
-    k.line(format!("mov.u32 {kbase}, 0;"));
+    k.line(format!("mov.u32 {kbase}, {kbase0};"));
     emit_loads(&mut k, kbase);
     k.label("LK")?;
-    k.line(format!("setp.ge.u32 {done}, {kbase}, {ktot};"));
+    k.line(format!("setp.ge.u32 {done}, {kbase}, {kend};"));
     k.line(format!("@{done} bra LKEND;"));
     // round the loaded values into the staged terms (a half pair: the value's term and its remainder's)
     let packed = r32(&mut k);
@@ -762,7 +874,7 @@ fn mma_kernel(
             let off = row_off[mt as usize][h as usize];
             k.line(format!("mul.lo.u32 {off}, {nimg}, {filters};"));
             k.line(format!("mad.lo.u32 {off}, {off}, {hw}, {pix};"));
-            if matmul {
+            if matmul || split {
                 k.line(format!("add.u32 {off}, {off}, {out_off};"));
             }
         }
@@ -923,6 +1035,55 @@ mod tests {
         assert_eq!(matmul_mma_blocks(96, 90, 8), 8 * 2 * 2);
         assert_eq!(matmul_mma_blocks(1, 1, 1), 1);
         assert_eq!(matmul_mma_blocks(65, 64, 3), 3 * 2);
+    }
+
+    /// **Mutation caught.** The split reading a bias or running a tail, its share's end not clamped to the sum, its slice not
+    /// offset, its words not `CONV_WORDS` then `split_k`, or its launch not a tile set a split.
+    #[test]
+    fn the_split_is_the_conv_over_a_share_of_its_sum_stored_raw() {
+        assert_eq!(CONV_MMA_SPLIT_WORDS[..18], CONV_WORDS);
+        assert_eq!(CONV_MMA_SPLIT_WORDS[18], "split_k");
+        for (operands, mmas) in [
+            (ConvMmaOperands::HalfPair, 48),
+            (ConvMmaOperands::Half, 16),
+            (ConvMmaOperands::Brain, 16),
+        ] {
+            let kernel = conv_mma_split(Target::Sm121a, operands).expect("kernel");
+            let text = kernel.image.text();
+            assert_eq!(kernel.descriptor.name, operands.split_kernel_name());
+            assert_eq!(
+                text.matches("mma.sync.aligned.").count(),
+                mmas,
+                "{operands:?}"
+            );
+            assert!(text.contains("split_k"), "{operands:?}");
+            assert!(text.contains("min.u32"), "{operands:?}");
+            // `has_bias` is overwritten with zero: every bias load and add is predicated off
+            let has_bias = text
+                .lines()
+                .find(|line| line.contains("ld.param.u32") && line.contains("has_bias"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .map(|reg| reg.trim_end_matches(',').to_owned())
+                .expect("the has_bias load");
+            assert!(
+                text.contains(&format!("mov.u32 {has_bias}, 0;")),
+                "{operands:?}"
+            );
+            let whole = conv_mma(Target::Sm121a, operands, None).expect("kernel");
+            assert!(!whole.image.text().contains("split_k"), "{operands:?}");
+            assert_eq!(
+                text.matches("st.global.f32").count(),
+                whole.image.text().matches("st.global.f32").count()
+            );
+        }
+        assert_eq!(conv_mma_split_blocks(2 * 96 * 512, 512, 4), 4 * 3 * 8);
+        assert_eq!(conv_mma_split_blocks(1, 1, 1), 1);
+        assert_eq!(CONV_MMA_SPLIT_UNIT, STAGE_K);
+        assert_eq!(conv_mma_split_k(2048, 4), (512, 4));
+        assert_eq!(conv_mma_split_k(96, 2), (64, 2));
+        assert_eq!(conv_mma_split_k(40, 8), (32, 2));
+        assert_eq!(conv_mma_split_k(1, 1), (32, 1));
+        assert_eq!(conv_mma_split_k(100, 0), (128, 1));
     }
 
     #[test]

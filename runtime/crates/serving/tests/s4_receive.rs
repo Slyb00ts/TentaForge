@@ -1276,6 +1276,107 @@ fn requests_gathered_into_one_call_answer_what_they_answer_alone_in_both_modes()
     });
 }
 
+/// **The loop keeps one detection call in flight while it puts the next on its way, and every answer is the one its
+/// request has alone, in both hosting modes** (ABI 67, group 47). YuNet is loaded with two sets of a call of two (four
+/// seats): in process, where the CPU declares the group, the served graph keeps calls in flight; through a worker it
+/// does not and answers as before. Six photographs are served alone, then at once, six rounds; every answer equals its
+/// solo one but for the timings and the request number. In process at least one round had two calls on the device at
+/// once (`in_flight_peak`), which proves the held road ran; a lone upload is answered, not held, since nothing waits
+/// behind it; the seats and every byte of funding come back.
+///
+/// **Mutation.** Settle the held call before the next is put on its way: the peak stays one. Hold a call when nothing
+/// waits: the lone upload's client waits for the next message and the round times out.
+#[test]
+fn the_loop_keeps_a_call_in_flight_and_answers_what_each_request_has_alone() {
+    let bytes = yunet();
+    let catalog = GraphCatalog(vec![("yunet".to_owned(), catalog_pins(&bytes))]);
+    let names = [
+        "tolstoy.jpg",
+        "antietam.jpg",
+        "tolstoy-orientation6.jpg",
+        "tolstoy-progressive.jpg",
+        "antietam.jpg",
+        "tolstoy.png",
+    ];
+    both_modes(|hosted, mode| {
+        let in_process =
+            hosted.execution.hosting() == tenta_device::plugin::hosting::HostingMode::InProcess;
+        let loan = hosted.source();
+        let account = Arc::new(GraphCharges::new(AMPLE));
+        let mut yunet = {
+            let mut session: GraphSession<'_> = hosted.session(Arc::clone(&account));
+            let graph = {
+                let source = loan.current().expect("the original operation");
+                session
+                    .load_onnx(&source, &bytes, Vec::new(), 4, 2)
+                    .unwrap_or_else(|f| panic!("{mode}: {:?}", f.cause))
+            };
+            ServedGraph::new(
+                session,
+                graph,
+                &loan,
+                "yunet",
+                tenant(),
+                processors(),
+                deployment(),
+            )
+        };
+        assert_eq!(yunet.keeps_calls_in_flight(), in_process, "{mode}");
+        let held = account.charged();
+        let mut front = Front::new();
+        let address = front.address();
+        let mut alone = Vec::new();
+        for name in names {
+            let photo = image(name);
+            let client = detect(address, &photo, Duration::ZERO);
+            let mut routes = GraphRoutes::over(Arc::clone(&account), vec![&mut yunet]);
+            drop(front.receive(&catalog, &mut routes, ReceiveLimits::production(), 1));
+            drop(routes);
+            let reply = client.join().expect("a client").0;
+            assert_eq!(reply.status, 200, "{mode} {name}: {}", reply.text());
+            alone.push(without_timings(&reply));
+        }
+        assert_eq!(
+            yunet.in_flight_peak(),
+            usize::from(in_process),
+            "{mode}: a lone upload is one call at a time"
+        );
+        for round in 0..6 {
+            let photos: Vec<_> = names
+                .iter()
+                .map(|name| detect(address, &image(name), Duration::ZERO))
+                .collect();
+            let mut routes = GraphRoutes::over(Arc::clone(&account), vec![&mut yunet]);
+            drop(front.receive(
+                &catalog,
+                &mut routes,
+                ReceiveLimits::production(),
+                names.len(),
+            ));
+            drop(routes);
+            for (name, (client, want)) in names.iter().zip(photos.into_iter().zip(&alone)) {
+                let reply = client.join().expect("a client").0;
+                assert_eq!(reply.status, 200, "{mode} round {round} {name}");
+                assert_eq!(
+                    &without_timings(&reply),
+                    want,
+                    "{mode} round {round} {name}: the answer is the one it has alone"
+                );
+            }
+            assert_eq!(account.transient(), 0, "{mode} round {round}");
+            assert_eq!(yunet.seats().leased(), 0, "{mode} round {round}");
+        }
+        assert_eq!(
+            yunet.in_flight_peak(),
+            if in_process { 2 } else { 0 },
+            "{mode}: two calls were on the device at once"
+        );
+        assert_eq!(account.charged(), held, "{mode}");
+        release(yunet, &loan);
+        assert!(loan.settle().is_ok(), "the original loan settles");
+    });
+}
+
 /// A detection request over the upload of `photo`, funded by `account`.
 fn detection_of(
     account: &Arc<GraphCharges>,

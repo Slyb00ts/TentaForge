@@ -19822,6 +19822,7 @@ fn load_graph_at<'d, 'l>(
         Some(written) => (written, written),
         None => tenta_serving::graph::family_seats(&bytes, realization),
     };
+    let family_seats = seat_written.is_none();
     let symbols = if picked && symbols.is_empty() {
         tenta_serving::graph::pick_recognizer_symbols()
     } else {
@@ -19841,6 +19842,13 @@ fn load_graph_at<'d, 'l>(
             declared.name
         ))
     })?;
+    // **two sets of the call width where the device keeps a call in flight** (ABI 67): one call runs while the next is
+    // staged; a written seat count is the operator's
+    let seats = if family_seats {
+        session.seats_for_calls(seats, width)
+    } else {
+        seats
+    };
     // only the NVIDIA backend reads a graph load's plan (the other backends compute their one path)
     if precision::sends_graph_plan(realization) {
         session.set_precision_plan(precision::graph_plan(&bytes, precision));

@@ -938,7 +938,14 @@ impl HttpServer {
         };
         // Device work set aside while a call gathered its own: answered next, in its order.
         let mut backlog: VecDeque<ToLoop> = VecDeque::new();
+        // **The detection call left in flight** (ABI 67): settled right after the next call is put on its way, before any
+        // other device work, and at once when nothing waits behind it, so a lone request is never held.
+        let mut held: Option<HeldCall> = None;
         loop {
+            // a call is held only while a message waits behind it; one that is not is answered before the loop waits
+            if held.is_some() && backlog.is_empty() {
+                settle_held(entry, graphs, clock, audit, &mut held);
+            }
             let received = if let Some(message) = backlog.pop_front() {
                 Some(message)
             } else if queue.is_empty() {
@@ -997,7 +1004,19 @@ impl HttpServer {
                                 &mut queue, entry, ports, graphs, slots, clock, audit, bounds,
                             );
                         }
-                        run_together(entry, graphs, clock, audit, index, group);
+                        let next = submit_together(entry, graphs, clock, audit, index, group);
+                        // the call before is answered once this one is on its way
+                        settle_held(entry, graphs, clock, audit, &mut held);
+                        if let Some(next) = next {
+                            if next.held.in_flight()
+                                && (!backlog.is_empty()
+                                    || take_one_waiting(&from_readers, &mut backlog))
+                            {
+                                held = Some(next);
+                            } else {
+                                finish_together(entry, graphs, clock, audit, next);
+                            }
+                        }
                         None
                     }
                     message @ (ToLoop::Tensors { .. } | ToLoop::TensorsMany { .. })
@@ -1043,12 +1062,16 @@ impl HttpServer {
                                 &mut queue, entry, ports, graphs, slots, clock, audit, bounds,
                             );
                         }
+                        settle_held(entry, graphs, clock, audit, &mut held);
                         serve_tensors_together(entry, ports, graphs, clock, audit, index, work);
                         None
                     }
                     message => Some(message),
                 };
                 if let Some(message) = message {
+                    if !message.runs_nothing() {
+                        settle_held(entry, graphs, clock, audit, &mut held);
+                    }
                     self.handle(
                         message, entry, ports, graphs, clock, audit, slots, &mut queue, report,
                     );
@@ -1060,6 +1083,8 @@ impl HttpServer {
                 );
             }
         }
+        // the loop's end answers a call it still holds
+        settle_held(entry, graphs, clock, audit, &mut held);
     }
 
     /// One message, answered on the loop.
@@ -1242,16 +1267,26 @@ impl HttpServer {
     }
 }
 
-/// The detection runs `group` of graph `index`, together in one call, each answered to its own
-/// reader.
-fn run_together(
+/// **A detection call the loop holds** (ABI 67): the graph it runs on, the model its answers name, the requests on their
+/// way, and their replies.
+struct HeldCall {
+    index: usize,
+    model: String,
+    held: crate::entry::HeldDetections<ServingRequest>,
+    replies: Vec<Reply<Answered>>,
+}
+
+/// **Phase 2 of the detection requests of one graph, put on their way** in one plugin call
+/// ([`ServingEntry::submit_detections`]); their answers are [`finish_together`]'s. `None` once a graph that is not
+/// installed has answered every request.
+fn submit_together(
     entry: &mut ServingEntry,
     graphs: &mut GraphRoutes<'_>,
     clock: &dyn SecureClock,
     audit: &mut dyn AuditSink,
     index: usize,
     group: Vec<(Box<PreparedDetection<ServingRequest>>, Reply<Answered>)>,
-) {
+) -> Option<HeldCall> {
     let Some(graph) = graphs.graphs.get_mut(index) else {
         // Unreachable: the index came from phase 1 on this loop. Each token is settled by its drop.
         for (prepared, reply) in group {
@@ -1260,17 +1295,75 @@ fn run_together(
                 port: "tensor graph",
             }));
         }
-        return;
+        return None;
     };
     let model = graph.model().to_owned();
     let (prepared, replies): (Vec<_>, Vec<_>) = group
         .into_iter()
         .map(|(prepared, reply)| (*prepared, reply))
         .unzip();
-    let answers = entry.run_detections(prepared, &mut **graph, clock, audit);
+    let held = entry.submit_detections(prepared, &mut **graph, clock, audit);
+    Some(HeldCall {
+        index,
+        model,
+        held,
+        replies,
+    })
+}
+
+/// **A held call answered**: collected, every request finished, and each reply sent.
+fn finish_together(
+    entry: &mut ServingEntry,
+    graphs: &mut GraphRoutes<'_>,
+    clock: &dyn SecureClock,
+    audit: &mut dyn AuditSink,
+    call: HeldCall,
+) {
+    let HeldCall {
+        index,
+        model,
+        held,
+        replies,
+    } = call;
+    let Some(graph) = graphs.graphs.get_mut(index) else {
+        // Unreachable: a graph stays installed for the loop's whole life.
+        drop(held);
+        for reply in replies {
+            let _sent = reply.send(Err(ServingRefusal::PortNotInstalled {
+                port: "tensor graph",
+            }));
+        }
+        return;
+    };
+    let answers = entry.finish_detections(held, &mut **graph, clock, audit);
     for (reply, answer) in replies.into_iter().zip(answers) {
         let _sent = reply
             .send(answer.map(|answer| (ServingOutcome::Graph(Box::new(answer)), model.clone())));
+    }
+}
+
+/// Answers the call the loop holds, if any.
+fn settle_held(
+    entry: &mut ServingEntry,
+    graphs: &mut GraphRoutes<'_>,
+    clock: &dyn SecureClock,
+    audit: &mut dyn AuditSink,
+    held: &mut Option<HeldCall>,
+) {
+    if let Some(call) = held.take() {
+        finish_together(entry, graphs, clock, audit, call);
+    }
+}
+
+/// **Whether a message waits behind the call just put on its way**: one is taken into `backlog`, answered next in its
+/// order. None waiting, the call is answered at once.
+fn take_one_waiting(from_readers: &Receiver<ToLoop>, backlog: &mut VecDeque<ToLoop>) -> bool {
+    match from_readers.try_recv() {
+        Ok(message) => {
+            backlog.push_back(message);
+            true
+        }
+        Err(_) => false,
     }
 }
 

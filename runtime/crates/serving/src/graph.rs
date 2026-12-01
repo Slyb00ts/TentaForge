@@ -2322,11 +2322,12 @@ impl<'t> GraphSession<'t> {
     }
 
     /// **The seats a graph of `width` requests a call loads with** (ABI 67): two sets of the width where the device keeps
-    /// calls in flight, so one call runs while the next is staged; `seats` otherwise.
+    /// calls in flight, so one call runs while the next is staged; `seats` otherwise. The CPU runs a call at its enqueue,
+    /// so a second set buys nothing there and is not taken.
     #[must_use]
     pub fn seats_for_calls(&self, seats: u32, width: u32) -> u32 {
-        if self.declares_calls_in_flight() {
-            seats.max(width.saturating_mul(2))
+        if self.backend.as_str() != CPU_REALIZATION_ID && self.declares_calls_in_flight() {
+            seats.max(width.saturating_mul(2)).min(MAX_GRAPH_SEATS)
         } else {
             seats
         }
@@ -3176,9 +3177,13 @@ pub struct ServedGraph<'t, 's, B> {
     calls_in_flight: bool,
     /// The ticket of the next call put in flight.
     next_ticket: u64,
-    /// **A call a collect could not reach** (refused before the plugin's collect), with the seats it holds: collected,
-    /// its answers dropped, before any other word of this graph ([`Self::collect_stranded`]).
-    stranded: Option<(GraphCallInFlight, GraphSeatLease)>,
+    /// **The calls a collect could not reach** (refused before the plugin's collect), with the seats each holds, at most
+    /// two (two calls in flight): collected, their answers dropped, before any other word of this graph
+    /// ([`Self::collect_stranded`]).
+    stranded: Vec<(GraphCallInFlight, GraphSeatLease)>,
+    /// The calls on the device now, and the most there have been at once ([`Self::in_flight_peak`]).
+    in_flight: usize,
+    in_flight_peak: usize,
 }
 
 impl<'t, 's, B> ServedGraph<'t, 's, B> {
@@ -3213,7 +3218,9 @@ impl<'t, 's, B> ServedGraph<'t, 's, B> {
             frame_bound,
             calls_in_flight,
             next_ticket: 1,
-            stranded: None,
+            stranded: Vec::new(),
+            in_flight: 0,
+            in_flight_peak: 0,
         }
     }
 
@@ -3227,6 +3234,13 @@ impl<'t, 's, B> ServedGraph<'t, 's, B> {
     #[must_use]
     pub const fn seats(&self) -> &Arc<GraphSeats> {
         &self.seats
+    }
+
+    /// **The most calls this graph has had on the device at once** (ABI 67): two once a call was put on its way while
+    /// another was still in flight.
+    #[must_use]
+    pub const fn in_flight_peak(&self) -> usize {
+        self.in_flight_peak
     }
 
     /// The session and the graph back, for their release through the same source.
@@ -3243,28 +3257,34 @@ impl<'t, 's, B> ServedGraph<'t, 's, B> {
     /// # Errors
     /// The collect's refusal; the call stays stranded where the refusal came before the plugin's collect.
     fn collect_stranded(&mut self) -> ServingResult<()> {
-        let Some((call, seat)) = self.stranded.take() else {
-            return Ok(());
-        };
-        let current = match self.source.current() {
-            Ok(current) => current,
-            Err(refusal) => {
-                self.stranded = Some((call, seat));
-                return Err(ServingRefusal::GraphSource(refusal));
-            }
-        };
-        match self.session.collect_many_on(&current, &self.graph, call) {
-            Ok(_dropped) => Ok(()),
-            Err(CollectRefusal { refusal, in_flight }) => {
-                if let Some(call) = in_flight {
-                    self.stranded = Some((*call, seat));
+        // every stranded call is collected in its order; one the collect still cannot reach stays, with those after it
+        while !self.stranded.is_empty() {
+            let (call, seat) = self.stranded.remove(0);
+            let current = match self.source.current() {
+                Ok(current) => current,
+                Err(refusal) => {
+                    self.stranded.insert(0, (call, seat));
+                    return Err(stranded_refusal(ServingRefusal::GraphSource(refusal)));
                 }
-                Err(stranded_refusal(run_refusal(
-                    refusal,
-                    self.session.execution.terminally_fenced(),
-                )))
+            };
+            match self.session.collect_many_on(&current, &self.graph, call) {
+                Ok(_dropped) => {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                    drop(seat);
+                }
+                Err(CollectRefusal { refusal, in_flight }) => {
+                    match in_flight {
+                        Some(call) => self.stranded.insert(0, (*call, seat)),
+                        None => self.in_flight = self.in_flight.saturating_sub(1),
+                    }
+                    return Err(stranded_refusal(run_refusal(
+                        refusal,
+                        self.session.execution.terminally_fenced(),
+                    )));
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -3499,10 +3519,14 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
             .session
             .enqueue_many_on(&current, &self.graph, seat.slot(), &batch, ticket)
         {
-            Ok(call) => PendingGraphRun {
-                state: PendingState::InFlight(call),
-                seat: Some(seat),
-            },
+            Ok(call) => {
+                self.in_flight += 1;
+                self.in_flight_peak = self.in_flight_peak.max(self.in_flight);
+                PendingGraphRun {
+                    state: PendingState::InFlight(call),
+                    seat: Some(seat),
+                }
+            }
             Err(cause) => PendingGraphRun::answered(Err(run_refusal(
                 cause,
                 self.session.execution.terminally_fenced(),
@@ -3525,20 +3549,26 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
         let current = match self.source.current() {
             Ok(current) => current,
             Err(refusal) => {
-                self.stranded = Some((call, seat));
+                self.stranded.push((call, seat));
                 return Err(stranded_refusal(ServingRefusal::GraphSource(refusal)));
             }
         };
         match self.session.collect_many_on(&current, &self.graph, call) {
             // the seats go back once the call is collected
-            Ok(runs) => Ok(runs),
+            Ok(runs) => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                Ok(runs)
+            }
             Err(CollectRefusal { refusal, in_flight }) => {
                 let refusal = run_refusal(refusal, self.session.execution.terminally_fenced());
+                if in_flight.is_none() {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                }
                 match in_flight {
                     // the ticket is still on the device: the call and its seats are kept, and the requests are answered a
                     // fault, never contention a retry would run into a load still busy
                     Some(call) => {
-                        self.stranded = Some((*call, seat));
+                        self.stranded.push((*call, seat));
                         Err(stranded_refusal(refusal))
                     }
                     None => Err(refusal),

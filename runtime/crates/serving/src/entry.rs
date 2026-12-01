@@ -3260,6 +3260,15 @@ pub(crate) struct HeldDetections<R> {
     held: Option<(Vec<usize>, crate::ports::PendingGraphRun)>,
 }
 
+impl<R> HeldDetections<R> {
+    /// Whether a call is still in flight on the device (ABI 67): a graph that keeps none answered at its submit.
+    pub(crate) fn in_flight(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|(_, pending)| pending.in_flight())
+    }
+}
+
 /// **One detection call put on its way**: its seats leased and its frames submitted ([`GraphModel::submit_many`]).
 fn submit_frames<R: std::borrow::Borrow<ServingRequest>>(
     graph: &mut dyn GraphModel,
