@@ -68,6 +68,10 @@ pub enum DecoderKind {
     Classes(u32),
     /// `decode-centre-pose` v1: one person's keypoints from a centre map, heatmaps, regressions and offsets, no NMS.
     CentrePose(crate::centre_pose::CentrePoseSpec),
+    /// `decode-palm` v1: palms from anchors' regressions and score logits, suppressed.
+    Palm(crate::hand::PalmSpec),
+    /// `decode-hand` v1: one hand's keypoints and its presence, no NMS.
+    Hand(crate::hand::HandSpec),
 }
 
 /// The thresholds of one request: the profile's, or an override admitted once (§4.3, §5.5).
@@ -266,6 +270,8 @@ fn candidates_and_keypoints(decoder: DecoderKind, side: u32) -> (u64, u64) {
         DecoderKind::Db(spec) => (spec.max_candidates as u64, 4),
         DecoderKind::Classes(classes) => (u64::from(classes), 0),
         DecoderKind::CentrePose(spec) => (1, u64::from(spec.keypoints)),
+        DecoderKind::Palm(spec) => (spec.anchors(side).unwrap_or(0), u64::from(spec.keypoints)),
+        DecoderKind::Hand(spec) => (1, u64::from(spec.keypoints)),
     }
 }
 
@@ -565,6 +571,21 @@ impl Profile {
                 let count = ranked.len();
                 return Ok(Answer {
                     detections: finish(&ranked, geometry)?,
+                    candidates: count,
+                    cut: 0,
+                    thresholds,
+                });
+            }
+            DecoderKind::Palm(spec) => {
+                crate::hand::decode_palm(outputs, self.fit.side, &spec, thresholds.score)?
+            }
+            DecoderKind::Hand(spec) => {
+                // one hand at most: nothing to suppress
+                let hand =
+                    crate::hand::decode_hand(outputs, self.fit.side, &spec, thresholds.score)?;
+                let count = hand.len();
+                return Ok(Answer {
+                    detections: finish(&hand, geometry)?,
                     candidates: count,
                     cut: 0,
                     thresholds,
@@ -1055,6 +1076,173 @@ pub const MOVENET: Profile = Profile {
     fingerprints: &[MOVENET_SOURCE],
     byte_fingerprints: &[MOVENET_BYTES],
     cut: Some(&MOVENET_CUT),
+};
+
+/// MediaPipe's palm detector as the OpenCV zoo exports it (`palm_detection_mediapipe_2023feb.onnx`, float `[1, 192, 192, 3]` in), the
+/// file of TentaFlow's gesture pipeline.
+const PALM_EXPORT: [u8; 32] = [
+    0x78, 0xff, 0x51, 0xc3, 0x84, 0x96, 0xb7, 0xfc, 0x8b, 0x8e, 0xbd, 0xb6, 0xcc, 0x8c, 0x1a, 0xbb,
+    0x02, 0xfa, 0x6c, 0x38, 0x42, 0x7c, 0x68, 0x48, 0x25, 0x4c, 0xda, 0xba, 0x57, 0xfc, 0xce, 0x7c,
+];
+
+/// The SHA-256 of that export cut by [`PALM_CUT`].
+const PALM_SOURCE: [u8; 32] = [
+    0x73, 0x47, 0x3a, 0x77, 0xcd, 0x56, 0x1e, 0xb1, 0x52, 0xba, 0x9b, 0x00, 0xed, 0x7e, 0xa8, 0x0d,
+    0x17, 0xd5, 0xb8, 0x8e, 0x59, 0x47, 0x5b, 0xbd, 0x7f, 0xc8, 0xc9, 0xd1, 0x8b, 0xc7, 0x82, 0x07,
+];
+
+/// The SHA-256 of the cut file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const PALM_BYTES: [u8; 32] = [
+    0xc4, 0x2a, 0x91, 0xab, 0x9d, 0xbf, 0x84, 0x2b, 0xa0, 0xa6, 0xe7, 0x85, 0x96, 0xc4, 0x68, 0xb1,
+    0xa5, 0x68, 0x1c, 0xe3, 0x86, 0x64, 0xf3, 0x80, 0xc8, 0xb6, 0xd1, 0xf5, 0x7c, 0xc7, 0xb9, 0x71,
+];
+
+const PALM_PORT_SPECS: [PortSpec; 2] = [
+    PortSpec {
+        name: "Identity",
+        dims: &[1, 2016, 18],
+    },
+    PortSpec {
+        name: "Identity_1",
+        dims: &[1, 2016, 1],
+    },
+];
+
+/// **The palm detector's cut**: the device is handed the network from the first convolution's input (the image normalised, planes
+/// first) to the export's two outputs; the export's own first node, the transpose of an NHWC image, is the profile's stage.
+pub const PALM_CUT: crate::cut_graph::GraphCut = crate::cut_graph::GraphCut {
+    sources: &[PALM_EXPORT],
+    input: PortSpec {
+        name: "model_1/model/batch_normalization/FusedBatchNormV3;model_1/model/depthwise_conv2d_3/depthwise;model_1/model/conv2d/Conv2D1__60:0",
+        dims: &[1, 3, 192, 192],
+    },
+    outputs: &PALM_PORT_SPECS,
+};
+
+/// `mediapipe-palm-v1` (`decode-palm` v1): rgb8, bgr8 or nv12; the image letterboxed to 192, centred, on black; R G B, `p / 255`; the
+/// export cut by [`PALM_CUT`]; 2,016 anchors (stride 8, two a cell; stride 16, six a cell); a palm at a score of 0.5 or more, its box and
+/// its seven keypoints (the wrist first, the middle finger's base third), suppressed at an IoU of 0.3.
+pub const MEDIAPIPE_PALM: Profile = Profile {
+    name: "mediapipe-palm-v1",
+    stages: &[
+        "nv12-rgb/1",
+        "resize-q8/1",
+        "fit/1",
+        "normalise/1",
+        "graph-cut/1",
+        "decode-palm/1",
+        "nms/1",
+    ],
+    accepts: [true; 3],
+    fit: FitSpec {
+        kind: FitKind::LetterboxCentred,
+        side: 192,
+        pad: 0,
+    },
+    normalise: NormaliseSpec {
+        order: ChannelOrder::Rgb,
+        divisor: 255.0,
+        mean: [0.0; 3],
+        std: [1.0; 3],
+    },
+    decoder: DecoderKind::Palm(crate::hand::PalmSpec {
+        layers: &[
+            crate::hand::AnchorLayer {
+                stride: 8,
+                per_cell: 2,
+            },
+            crate::hand::AnchorLayer {
+                stride: 16,
+                per_cell: 6,
+            },
+        ],
+        keypoints: 7,
+    }),
+    score_threshold: 0.5,
+    iou_threshold: 0.3,
+    ports: &PALM_PORT_SPECS,
+    fingerprints: &[PALM_SOURCE],
+    byte_fingerprints: &[PALM_BYTES],
+    cut: Some(&PALM_CUT),
+};
+
+/// MediaPipe's hand landmark model as the OpenCV zoo exports it (`handpose_estimation_mediapipe_2023feb.onnx`, float
+/// `[1, 224, 224, 3]` in), the file of TentaFlow's gesture pipeline.
+const HAND_EXPORT: [u8; 32] = [
+    0xdb, 0x08, 0x98, 0xae, 0x71, 0x7b, 0x76, 0xb0, 0x75, 0xd9, 0xbf, 0x56, 0x3a, 0xf3, 0x15, 0xb2,
+    0x95, 0x62, 0xe1, 0x1f, 0x8d, 0xf5, 0x02, 0x7a, 0x1e, 0xf0, 0x7b, 0x02, 0xbe, 0xf6, 0xd8, 0x1c,
+];
+
+/// The SHA-256 of that export cut by [`HAND_CUT`].
+const HAND_SOURCE: [u8; 32] = [
+    0xba, 0x77, 0x3a, 0xc5, 0xb7, 0x74, 0x4b, 0xb2, 0x89, 0x86, 0x8a, 0xde, 0xf6, 0x99, 0x34, 0xfb,
+    0x55, 0x94, 0xd8, 0x12, 0xa2, 0x83, 0xdc, 0x53, 0x3d, 0x31, 0x7d, 0x2e, 0xc4, 0x00, 0xb7, 0x15,
+];
+
+/// The SHA-256 of the cut file with the byte input ([`crate::byte_graph::with_byte_input`] with this profile's normalisation).
+const HAND_BYTES: [u8; 32] = [
+    0xb7, 0x1c, 0x24, 0x8e, 0x48, 0x15, 0x6c, 0x8d, 0xc9, 0x7b, 0x9d, 0x00, 0xb1, 0x06, 0x9b, 0xd5,
+    0x91, 0x71, 0x55, 0x40, 0xa1, 0x36, 0x47, 0x7d, 0x60, 0x2f, 0x96, 0x25, 0x2f, 0xf3, 0xa0, 0xbf,
+];
+
+const HAND_PORT_SPECS: [PortSpec; 2] = [
+    PortSpec {
+        name: "Identity",
+        dims: &[1, 63],
+    },
+    PortSpec {
+        name: "Identity_1",
+        dims: &[1, 1],
+    },
+];
+
+/// **The hand landmark model's cut**: the device is handed the network from the first convolution's input (the image normalised, planes
+/// first) to the keypoints and the presence; the export's transpose of an NHWC image is the profile's stage, and its handedness and
+/// world keypoints, which TentaFlow does not read, are left out.
+pub const HAND_CUT: crate::cut_graph::GraphCut = crate::cut_graph::GraphCut {
+    sources: &[HAND_EXPORT],
+    input: PortSpec {
+        name: "model_1/model/re_lu/Relu6;model_1/model/batch_normalization/FusedBatchNormV3;model_1/model/batch_normalization_1/FusedBatchNormV3;model_1/model/depthwise_conv2d/depthwise;model_1/model/conv2d_9/Conv2D;model_1/model/conv2d/Conv2D__102:0",
+        dims: &[1, 3, 224, 224],
+    },
+    outputs: &HAND_PORT_SPECS,
+};
+
+/// `mediapipe-hand-v1` (`decode-hand` v1): rgb8, bgr8 or nv12; the image (a crop around one hand, the fingers up) stretched to 224;
+/// R G B, `p / 255`; the export cut by [`HAND_CUT`]; the hand's 21 keypoints (MediaPipe's order, the wrist first) when its presence is
+/// 0.5 or more. The answer is one detection, or none: its score the presence, its box the keypoints' bounds.
+pub const MEDIAPIPE_HAND: Profile = Profile {
+    name: "mediapipe-hand-v1",
+    stages: &[
+        "nv12-rgb/1",
+        "resize-q8/1",
+        "fit/1",
+        "normalise/1",
+        "graph-cut/1",
+        "decode-hand/1",
+    ],
+    accepts: [true; 3],
+    fit: FitSpec {
+        kind: FitKind::Stretch,
+        side: 224,
+        pad: 0,
+    },
+    normalise: NormaliseSpec {
+        order: ChannelOrder::Rgb,
+        divisor: 255.0,
+        mean: [0.0; 3],
+        std: [1.0; 3],
+    },
+    decoder: DecoderKind::Hand(crate::hand::HandSpec {
+        keypoints: 21,
+        values: 3,
+    }),
+    score_threshold: 0.5,
+    iou_threshold: 1.0,
+    ports: &HAND_PORT_SPECS,
+    fingerprints: &[HAND_SOURCE],
+    byte_fingerprints: &[HAND_BYTES],
+    cut: Some(&HAND_CUT),
 };
 
 #[cfg(test)]

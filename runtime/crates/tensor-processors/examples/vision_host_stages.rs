@@ -60,8 +60,9 @@ impl FileExt for std::fs::File {
 
 use tenta_tensor_processors::{
     Detection, DetectionPayload, Geometry, HSEMOTION, IMAGE_LIMITS, ImageHeader, ImageInput,
-    MOVENET, PPOCR_DET, Profile, REC_CANVAS, REC_HEIGHT, SCRFD, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
-    crop_quad, ctc::recognition_width_on, decode_rgb, recognition_input,
+    MEDIAPIPE_HAND, MEDIAPIPE_PALM, MOVENET, PPOCR_DET, Profile, REC_CANVAS, REC_HEIGHT, SCRFD,
+    YOLO_FACE, YOLO_POSE, YOLOX, YUNET, crop_quad, ctc::recognition_width_on, decode_rgb,
+    recognition_input,
 };
 
 /// The serving route's cap on recognised regions of one image.
@@ -85,6 +86,8 @@ fn profile_named(name: &str) -> Option<&'static Profile> {
         "yolo-pose" => &YOLO_POSE,
         "ppocr-det" => &PPOCR_DET,
         "movenet" => &MOVENET,
+        "mediapipe-palm" => &MEDIAPIPE_PALM,
+        "mediapipe-hand" => &MEDIAPIPE_HAND,
         _ => return None,
     })
 }

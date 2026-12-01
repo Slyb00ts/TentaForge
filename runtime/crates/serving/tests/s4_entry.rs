@@ -1843,66 +1843,81 @@ fn the_listed_detectors_with_a_byte_input_are_the_files_their_profiles_pin() {
 }
 
 /// **An export a profile cuts is loaded as the files that profile pins, on every backend** (ADR-0045 amendment of 2026-12-01,
-/// the graph cut; ignored: the export is read in place under `<test models>/onnx`). MoveNet's export is its profile's by the
-/// cut's source; cut, it is the listed file, with the four maps as its outputs in the profile's port order; with the byte
-/// input after the cut, the listed byte file. `graph_file` writes the cut file for a backend with no byte row and never cuts
-/// a cut file again. Prints the two digests.
+/// the graph cut; ignored: the exports are read in place under `<test models>/onnx`). MoveNet's export, the palm detector's and
+/// the hand landmark model's are each their profile's by the cut's source; cut, each is the listed file, with the profile's
+/// outputs; with the byte input after the cut, the listed byte file. `graph_file` writes the cut file for a backend with no byte
+/// row and never cuts a cut file again. Prints the two digests of each.
 #[test]
 #[ignore = "reads the real inventory models in place (<test models>/onnx)"]
 fn the_cut_export_is_the_files_its_profile_pins() {
     use tenta_tensor_processors::byte_graph::with_byte_input;
     use tenta_tensor_processors::cut_graph::with_cut;
-    let profile = &tenta_tensor_processors::MOVENET;
-    let path = PathBuf::from(tenta_test_models::path("onnx")).join("movenet-lightning/model.onnx");
-    let export = std::fs::read(&path).expect("the MoveNet export");
-    let source: [u8; 32] = Sha256::digest(&export).into();
-    let cut = profile
-        .cut_of(&source)
-        .expect("the export is the cut's source");
-    assert!(profile.applies_to(&source) && !profile.takes_bytes(&source));
-    let file = with_cut(&export, cut).expect("the cut");
-    let digest: [u8; 32] = Sha256::digest(&file).into();
-    println!("movenet-v1 cut {}", hex(&digest));
-    let bytes = with_byte_input(&file, &profile.normalise).expect("the byte input");
-    let byte_digest: [u8; 32] = Sha256::digest(&bytes).into();
-    println!("movenet-v1 cut bytes {}", hex(&byte_digest));
-    assert_eq!(profile.fingerprints, [digest], "the cut file");
-    assert_eq!(
-        profile.byte_fingerprints,
-        [byte_digest],
-        "the cut file with the byte input"
-    );
-    assert!(profile.cut_of(&digest).is_none() && profile.cut_of(&byte_digest).is_none());
-    for listed in [source, digest, byte_digest] {
+    let exports = [
+        (
+            &tenta_tensor_processors::MOVENET,
+            "movenet-lightning/model.onnx",
+        ),
+        (
+            &tenta_tensor_processors::MEDIAPIPE_PALM,
+            "mediapipe-palm/palm_detection_mediapipe_2023feb.onnx",
+        ),
+        (
+            &tenta_tensor_processors::MEDIAPIPE_HAND,
+            "mediapipe-hand/handpose_estimation_mediapipe_2023feb.onnx",
+        ),
+    ];
+    for (profile, name) in exports {
+        let path = PathBuf::from(tenta_test_models::path("onnx")).join(name);
+        let export = std::fs::read(&path).expect("the export");
+        let source: [u8; 32] = Sha256::digest(&export).into();
+        let cut = profile
+            .cut_of(&source)
+            .expect("the export is the cut's source");
+        assert!(profile.applies_to(&source) && !profile.takes_bytes(&source));
+        let file = with_cut(&export, cut).expect("the cut");
+        let digest: [u8; 32] = Sha256::digest(&file).into();
+        println!("{} cut {}", profile.name, hex(&digest));
+        let bytes = with_byte_input(&file, &profile.normalise).expect("the byte input");
+        let byte_digest: [u8; 32] = Sha256::digest(&bytes).into();
+        println!("{} cut bytes {}", profile.name, hex(&byte_digest));
+        assert_eq!(profile.fingerprints, [digest], "the cut file");
         assert_eq!(
-            tenta_serving::graph::DETECTION_PROFILES
-                .iter()
-                .filter(|other| other.applies_to(&listed))
-                .count(),
-            1,
-            "no other profile takes it"
+            profile.byte_fingerprints,
+            [byte_digest],
+            "the cut file with the byte input"
+        );
+        assert!(profile.cut_of(&digest).is_none() && profile.cut_of(&byte_digest).is_none());
+        for listed in [source, digest, byte_digest] {
+            assert_eq!(
+                tenta_serving::graph::DETECTION_PROFILES
+                    .iter()
+                    .filter(|other| other.applies_to(&listed))
+                    .count(),
+                1,
+                "no other profile takes it"
+            );
+        }
+        let (loaded, picked) =
+            tenta_serving::graph::graph_file(export.clone(), "cpu").expect("the export, cut");
+        assert!(!picked);
+        assert_eq!(
+            loaded, file,
+            "a backend with no byte row loads the cut file"
+        );
+        assert_eq!(
+            tenta_serving::graph::graph_file(file.clone(), "cpu").expect("as it was read"),
+            (file.clone(), false),
+            "a cut file is not cut again"
+        );
+        assert_eq!(
+            tenta_serving::graph::detection_profile_name(&export),
+            Some(profile.name)
+        );
+        assert_eq!(
+            tenta_serving::graph::detection_profile_name(&file),
+            Some(profile.name)
         );
     }
-    let (loaded, picked) =
-        tenta_serving::graph::graph_file(export.clone(), "cpu").expect("the export, cut");
-    assert!(!picked);
-    assert_eq!(
-        loaded, file,
-        "a backend with no byte row loads the cut file"
-    );
-    assert_eq!(
-        tenta_serving::graph::graph_file(file.clone(), "cpu").expect("as it was read"),
-        (file.clone(), false),
-        "a cut file is not cut again"
-    );
-    assert_eq!(
-        tenta_serving::graph::detection_profile_name(&export),
-        Some("movenet-v1")
-    );
-    assert_eq!(
-        tenta_serving::graph::detection_profile_name(&file),
-        Some("movenet-v1")
-    );
 }
 
 /// **Real inventory models construct within their reservation** (S4d construction review,

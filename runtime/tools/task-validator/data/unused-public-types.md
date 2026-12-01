@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-01, the hand profiles (TF-P02-104, ADR-0045 amendment of 2026-12-01, the hand profiles).** `tenta-tensor-processors`
+  27 → **30**: `hand::PalmSpec` and its `hand::AnchorLayer`, the constants of `decode-palm` v1, and `hand::HandSpec`, those of
+  `decode-hand` v1. They are fields of the profiles `mediapipe-palm-v1` and `mediapipe-hand-v1`, which serving reads through
+  `Profile::answer` without naming them.
 - **2026-12-01, the graph cut (TF-P02-104, ADR-0045 amendment of 2026-12-01, the graph cut).** `tenta-tensor-processors`
   25 → **27**: `cut_graph::GraphCut`, a profile's cut of an export, and `centre_pose::CentrePoseSpec`, the constants of
   `decode-centre-pose` v1. Both are fields of the profile `movenet-v1`, which serving reads through `Profile::cut_of` and
@@ -1192,7 +1196,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-templates` — 5
 - `tenta-tensor` — 9
 - `tenta-tensor-parallel` — 20
-- `tenta-tensor-processors` — 27
+- `tenta-tensor-processors` — 30
 - `tenta-tokenizer` — 5
 - `tenta-transport` — 57
 - `tenta-tts` — 3

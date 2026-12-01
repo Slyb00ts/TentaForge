@@ -863,7 +863,9 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
             DecoderKind::YuNet
             | DecoderKind::Db(_)
             | DecoderKind::Classes(_)
-            | DecoderKind::CentrePose(_) => unreachable!(),
+            | DecoderKind::CentrePose(_)
+            | DecoderKind::Palm(_)
+            | DecoderKind::Hand(_) => unreachable!(),
         };
         let views: Vec<&[u8]> = outputs.iter().map(Vec::as_slice).collect();
         let g = geometry_for(&profile, 1280, 720);
@@ -881,7 +883,9 @@ fn built_in_detector_profiles_compose_the_seeded_decoder_answers() {
             DecoderKind::YuNet
             | DecoderKind::Db(_)
             | DecoderKind::Classes(_)
-            | DecoderKind::CentrePose(_) => unreachable!(),
+            | DecoderKind::CentrePose(_)
+            | DecoderKind::Palm(_)
+            | DecoderKind::Hand(_) => unreachable!(),
         };
         let golden = text("s4-goldens.txt");
         let expected = golden

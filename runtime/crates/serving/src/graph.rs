@@ -75,8 +75,9 @@ use tenta_model_runtime::{
 };
 use tenta_quant::BackendId;
 use tenta_tensor_processors::{
-    GraphPort, HSEMOTION, IMAGE_LIMITS, MOVENET, PPOCR_DET, PortElement, PortMismatch, Profile,
-    SCRFD, TensorProcessorRefusal, YOLO_FACE, YOLO_POSE, YOLOX, YUNET,
+    GraphPort, HSEMOTION, IMAGE_LIMITS, MEDIAPIPE_HAND, MEDIAPIPE_PALM, MOVENET, PPOCR_DET,
+    PortElement, PortMismatch, Profile, SCRFD, TensorProcessorRefusal, YOLO_FACE, YOLO_POSE, YOLOX,
+    YUNET,
 };
 
 /// **The id the CPU backend's ONNX realizations are registered under** (S4-3), for the binary's
@@ -708,7 +709,16 @@ pub fn largest_route_body(inputs: &[GraphPortRepr], profile: Option<&Profile>) -
 /// `onnx-graph` version 2 (Concat, Mul and Slice; ADR-0045 amendment of 2026-11-01); the other detector profiles join
 /// when their graphs do.
 pub const DETECTION_PROFILES: &[&Profile] = &[
-    &YUNET, &YOLOX, &SCRFD, &PPOCR_DET, &YOLO_FACE, &YOLO_POSE, &HSEMOTION, &MOVENET,
+    &YUNET,
+    &YOLOX,
+    &SCRFD,
+    &PPOCR_DET,
+    &YOLO_FACE,
+    &YOLO_POSE,
+    &HSEMOTION,
+    &MOVENET,
+    &MEDIAPIPE_PALM,
+    &MEDIAPIPE_HAND,
 ];
 
 /// **The input symbols a detector file leaves free, bound to the profile's frame side** when a load names no bindings
