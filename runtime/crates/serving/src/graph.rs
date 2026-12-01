@@ -1419,8 +1419,10 @@ pub fn answer_transient_bytes(outputs: &[HostTensor]) -> u64 {
 }
 
 /// **The host bytes of a two-tier graph load** (S6-3, S6-AMD-2): the pinned staging of the fused
-/// dispatch list, the geometry blocks the backend builds on the host, and the backend kind's queue
-/// constant ([`tenta_schedule::graph::backend_queue_host_bytes`]; no ABI field carries it). This is
+/// dispatch list and the geometry blocks the backend builds on the host, where the backend kind
+/// stages them there ([`tenta_schedule::graph::backend_stages_ports_on_the_host`]; NVIDIA does not),
+/// and the backend kind's queue constant ([`tenta_schedule::graph::backend_queue_host_bytes`]; no
+/// ABI field carries either). This is
 /// what the load reserves; on a backend that shares its queue a load that joins a held one is then
 /// charged without the queue ([`GraphCharges::hold_queue`]). `None` on overflow.
 fn two_tier_host_bytes(
@@ -1429,9 +1431,13 @@ fn two_tier_host_bytes(
     backend_id: &str,
 ) -> Option<u64> {
     use tenta_schedule::graph as sg;
-    sg::program_host_staging_bytes(program, seats, true)?
-        .checked_add(sg::program_geometry_bytes(program, true)?)?
-        .checked_add(sg::backend_queue_host_bytes(backend_id))
+    let staging = if sg::backend_stages_ports_on_the_host(backend_id) {
+        sg::program_host_staging_bytes(program, seats, true)?
+            .checked_add(sg::program_geometry_bytes(program, true)?)?
+    } else {
+        0
+    };
+    staging.checked_add(sg::backend_queue_host_bytes(backend_id))
 }
 
 /// **The shared queue a two-tier load of `backend` holds, and its host bytes**: `Some` for a
@@ -3817,10 +3823,11 @@ mod tests {
     /// **The queue's host bytes join the two-tier host formula by backend kind** (S6-AMD-2 PM
     /// decision): an AMD load holds 8 MiB + 8 KiB more than the CPU or Apple figure, which stay at
     /// the pinned staging and geometry; the reservation refunds whole on release, and a host
-    /// limit one byte under the AMD figure refuses by the host tier naming it.
+    /// limit one byte under the AMD figure refuses by the host tier naming it. NVIDIA, which stages
+    /// nothing on the host, is charged no host bytes.
     ///
-    /// **Mutation.** Drop the constant, charge it to every backend, share it across envelopes or
-    /// stop sharing it on AMD: a figure below changes.
+    /// **Mutation.** Drop the constant, charge it to every backend, share it across envelopes,
+    /// stop sharing it on AMD, or charge NVIDIA the staging: a figure below changes.
     #[test]
     fn an_amd_load_charges_its_queue_host_bytes_and_refunds_them() {
         use crate::graph_charges::{GraphAccountLimits, GraphCharges, GraphTier};
@@ -3835,6 +3842,11 @@ mod tests {
                 "{other}"
             );
         }
+        // NVIDIA's ports live inside the seat's device buffer: no host staging is charged for them
+        assert_eq!(
+            super::two_tier_host_bytes(&program, 1, "nvidia-cuda"),
+            Some(0)
+        );
         let limited = |host| {
             Arc::new(GraphCharges::of_limits(GraphAccountLimits {
                 host,

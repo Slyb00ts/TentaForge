@@ -5546,6 +5546,15 @@ pub fn backend_queue_shared_per_envelope(backend_id: &str) -> bool {
     backend_id == AMD_QUEUE_BACKEND_ID
 }
 
+/// **Whether a backend kind's graph loads stage their ports in host memory its device reads** ([`program_host_staging_bytes`],
+/// [`program_geometry_bytes`]; no ABI field carries it, a fact of the kind): AMD stages a seat's inputs, outputs, kernel
+/// arguments and gather geometry there. NVIDIA keeps a seat's ports inside the seat's device buffer, charged with it to the
+/// device, and holds no host staging, so a two-tier account charges it none. Every other kind stages as AMD does.
+#[must_use]
+pub fn backend_stages_ports_on_the_host(backend_id: &str) -> bool {
+    backend_id != NVIDIA_GRAPH_BACKEND_ID
+}
+
 #[cfg(test)]
 mod s6_tests {
     use super::*;

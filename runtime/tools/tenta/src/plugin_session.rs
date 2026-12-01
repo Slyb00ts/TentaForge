@@ -4420,15 +4420,22 @@ impl PluginHost {
 
     /// **A graph device's report with its free memory held under this host's ceiling** (`--vram`; the ADR-0047
     /// amendment of 2026-12-01): the reading the graph account's limits are read off, as a text server's plan reads
-    /// every report ([`Self::free_under_ceiling`] on the loading card's ordinal). The report as it is with no ceiling set.
+    /// every report ([`Self::free_under_ceiling`] on the loading card's ordinal). The report as it is with no ceiling set,
+    /// and a card that is not the host's memory read with two tiers ([`graph_tiers_of`]).
     ///
     /// # Errors
     ///
     /// A written ceiling past the device's total memory, naming both.
     pub(crate) fn graph_report_under_the_ceiling(
         &self,
-        mut report: tenta_serving::plugin::PlacementCapabilitiesRepr,
+        report: tenta_serving::plugin::PlacementCapabilitiesRepr,
     ) -> io::Result<tenta_serving::plugin::PlacementCapabilitiesRepr> {
+        let mut report = graph_tiers_of(
+            report,
+            crate::backend::discrete_by_architecture(self.chosen),
+            crate::memory_ceiling::host_memory_total(),
+            crate::backend::cpu_system_memory().available(),
+        );
         report.device_free = self.free_under_ceiling(
             self.ordinal.get(),
             (
@@ -9572,8 +9579,141 @@ fn no_disk_tier(refusal: &tenta_serving::plugin::PluginRefusal) -> bool {
     )
 }
 
+/// **A graph account's tiers** (the ADR-0047 amendment of 2026-12-01: the card alone under `--vram` holds a card's graphs, and
+/// `--ram` never cuts it): a report of one tier from a device whose memory is not the host's own (a discrete NVIDIA card, whose
+/// report answers one tier for the text road's placement) is read as two, the card's memory beside the host's, so its graph
+/// account has a device limit of the card and a host limit of host memory under `--ram`. A card its architecture makes discrete
+/// on a host whose total is not read (no `/proc/meminfo`: Windows) takes the available memory for the total. A device whose
+/// memory is the host's (the GB10, the Apple GPU, the CPU) keeps its one budget, and a report of two tiers is as it is.
+pub(crate) fn graph_tiers_of(
+    mut report: tenta_serving::plugin::PlacementCapabilitiesRepr,
+    discrete_by_architecture: bool,
+    host_total: Option<u64>,
+    host_available: Option<u64>,
+) -> tenta_serving::plugin::PlacementCapabilitiesRepr {
+    use tenta_serving::plugin::PlacementCapabilitiesRepr as Report;
+    let one_tier = report.tier_count == Report::ONE_TIER;
+    if !one_tier
+        || crate::memory_ceiling::device_is_unified(
+            discrete_by_architecture,
+            one_tier,
+            report.device_total,
+            host_total,
+        )
+    {
+        return report;
+    }
+    let Some(available) = host_available else {
+        return report;
+    };
+    let total = host_total.unwrap_or(available);
+    report.tier_count = Report::TWO_TIERS;
+    report.host_total = total;
+    report.host_free = available.min(total);
+    report
+}
+
 #[cfg(test)]
 mod tests {
+    /// **A discrete card's graph account has the card as its device tier** (the ADR-0047 amendment of 2026-12-01): a
+    /// one-tier report of a 24 GiB card on a 64 GiB host is read as two tiers, the card beside 40 GiB of host memory free,
+    /// so the account's device limit is the card's and `--ram` cuts only its host limit; a card its architecture makes
+    /// discrete is read so whatever its size, and on a host whose total is not read (Windows) with its available memory for the
+    /// total; the GB10 (a 120 GiB device on a 128 GiB host) keeps its one budget, as does a report already of two tiers or a
+    /// host whose memory was not read at all.
+    ///
+    /// **Mutation.** Read every one-tier report as two, read none, or take the host's free figure past its total: an
+    /// assertion fails.
+    #[test]
+    fn a_discrete_cards_graph_account_has_the_card_as_its_device_tier() {
+        use tenta_serving::plugin::PlacementCapabilitiesRepr as Report;
+        const GIB: u64 = 1 << 30;
+        let report = |tiers, total| Report {
+            struct_size: std::mem::size_of::<Report>(),
+            tier_count: tiers,
+            reserved: 0,
+            device_free: total - GIB,
+            device_total: total,
+            host_free: 0,
+            host_total: 0,
+            allocation_granule: 4096,
+            alignment: 4096,
+            driver_headroom: 2 * GIB,
+            block_positions: 16,
+            prefill_chunk_positions: 256,
+        };
+        let card = super::graph_tiers_of(
+            report(Report::ONE_TIER, 24 * GIB),
+            false,
+            Some(64 * GIB),
+            Some(40 * GIB),
+        );
+        assert_eq!(
+            (
+                card.tier_count,
+                card.host_total,
+                card.host_free,
+                card.device_free
+            ),
+            (Report::TWO_TIERS, 64 * GIB, 40 * GIB, 23 * GIB)
+        );
+        let limits = tenta_serving::placement::graph_limit_of_report(
+            &card,
+            &tenta_serving::placement::SystemMemory::from_os_available(16 * GIB),
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(limits.device, Some(21 * GIB));
+        assert_eq!(limits.host, 16 * GIB - (256 << 20));
+        let big_discrete = super::graph_tiers_of(
+            report(Report::ONE_TIER, 48 * GIB),
+            true,
+            Some(64 * GIB),
+            Some(40 * GIB),
+        );
+        assert_eq!(big_discrete.tier_count, Report::TWO_TIERS);
+        let past = super::graph_tiers_of(
+            report(Report::ONE_TIER, 24 * GIB),
+            false,
+            Some(64 * GIB),
+            Some(80 * GIB),
+        );
+        assert_eq!(past.host_free, 64 * GIB);
+        let gb10 = report(Report::ONE_TIER, 120 * GIB);
+        assert_eq!(
+            super::graph_tiers_of(gb10, false, Some(128 * GIB), Some(100 * GIB)),
+            gb10
+        );
+        // a discrete card on a host whose total is not read (Windows): the available memory stands for it
+        let windows = super::graph_tiers_of(
+            report(Report::ONE_TIER, 24 * GIB),
+            true,
+            None,
+            Some(40 * GIB),
+        );
+        assert_eq!(
+            (windows.tier_count, windows.host_total, windows.host_free),
+            (Report::TWO_TIERS, 40 * GIB, 40 * GIB)
+        );
+        assert!(windows.admit().is_ok());
+        assert!(card.admit().is_ok());
+        // nothing read of the host at all: the report as it is
+        let unread = report(Report::ONE_TIER, 24 * GIB);
+        assert_eq!(super::graph_tiers_of(unread, true, None, None), unread);
+        // a device of unknown kind on a host whose total is not read is taken for one memory
+        assert_eq!(
+            super::graph_tiers_of(unread, false, None, Some(40 * GIB)),
+            unread
+        );
+        let mut two = report(Report::TWO_TIERS, 32 * GIB);
+        two.host_total = 64 * GIB;
+        two.host_free = 30 * GIB;
+        assert_eq!(
+            super::graph_tiers_of(two, false, Some(64 * GIB), Some(40 * GIB)),
+            two
+        );
+    }
+
     /// **A drafter the operator wrote keeps its refusal at the attach; one they did not write never
     /// makes a start fail** (owner, 2026-11-16; the GB10's one-depth tier refuses the attach of a
     /// drafter whose ring would take the card below one request's floor): the written one's start

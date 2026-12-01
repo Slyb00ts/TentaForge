@@ -19085,8 +19085,9 @@ fn execute_graphs(
     }
     let device = host.open_graph_device()?;
     let capabilities = host.graph_report_under_the_ceiling(device.capabilities()?)?;
-    // One tier (the CPU, Apple's unified memory): one limit. Two tiers (AMD): a device limit for
-    // what the graphs hold on the card and a host limit for the host side (S6 packet §8).
+    // One tier (the CPU, Apple's unified memory, the GB10): one limit. Two tiers (AMD, and a discrete
+    // NVIDIA card as the graph road reads it): a device limit for what the graphs hold on the card and a
+    // host limit for the host side (S6 packet §8).
     let limits = tenta_serving::placement::graph_limit_of_report(
         &capabilities,
         &memory_ceiling::under_the_device_or_ram(backend::system_memory_or_os()),
