@@ -123,7 +123,8 @@ fn load_file_planned(
 impl Loaded {
     /// A claim of `seats` seats; with `shared` every seat is an alias of the first one's memory (a deliberately shared scratch); with `half` the
     /// Convs run on the matrix unit over operand pairs.
-    fn claim(&self, seats: usize, shared: bool, half: bool) -> NvidiaGraphClaim {
+    fn claim(&self, seats: usize, shared: bool, half: impl Into<Operands>) -> NvidiaGraphClaim {
+        let operands = half.into().0;
         let first = self
             .card
             .alloc(self.plan.seat_bytes as usize)
@@ -153,12 +154,12 @@ impl Loaded {
             plan: Arc::clone(&self.plan),
             weights: Some(self.weights.alias(0, self.weights.len()).expect("weights")),
             max_requests: self.seats as u32,
-            conv_half: half,
+            conv_operands: operands,
             run: Some(Run {
                 kernels: Kernels::build(
                     &self.card,
                     card_target(&self.card).expect("a target"),
-                    half,
+                    operands,
                 )
                 .expect("kernels"),
                 seats: buffers,
@@ -419,7 +420,7 @@ impl Loaded {
 
     /// Whether calls of one and of two requests in flight on the seat sets `[0, w)` and `[w, 2w)`, collected in the other order and then
     /// with the sets swapped, answer every request's bytes alone.
-    fn in_flight_equals_alone(&self, inputs: &[Vec<u8>], half: bool) -> bool {
+    fn in_flight_equals_alone(&self, inputs: &[Vec<u8>], half: impl Into<Operands> + Copy) -> bool {
         let solo = self.solo(inputs, half);
         for width in [1_usize, 2] {
             let mut claim = self.claim(2 * width, false, half);
@@ -438,11 +439,28 @@ impl Loaded {
     }
 
     /// Every request alone, one at a time on a claim of one seat.
-    fn solo(&self, inputs: &[Vec<u8>], half: bool) -> Vec<Vec<Vec<u8>>> {
+    fn solo(&self, inputs: &[Vec<u8>], half: impl Into<Operands> + Copy) -> Vec<Vec<Vec<u8>>> {
         let mut claim = self.claim(1, false, half);
         (0..inputs.len())
             .map(|k| self.call(&mut claim, inputs, &[k]).remove(0))
             .collect()
+    }
+}
+
+/// The operands a test's claim multiplies on the matrix unit: `false` the exact kernels, `true` a Conv's operand pairs, or a mode
+/// by name.
+#[derive(Clone, Copy)]
+struct Operands(Option<conv_mma::ConvMmaOperands>);
+
+impl From<bool> for Operands {
+    fn from(half: bool) -> Self {
+        Self(half.then_some(conv_mma::ConvMmaOperands::HalfPair))
+    }
+}
+
+impl From<conv_mma::ConvMmaOperands> for Operands {
+    fn from(operands: conv_mma::ConvMmaOperands) -> Self {
+        Self(Some(operands))
     }
 }
 
@@ -614,7 +632,7 @@ fn detector_images_with_conv_tails_on_several_seats_equal_the_images_alone() {
         .launches;
     let fused = launches
         .iter()
-        .filter(|launch| matches!(launch.kernel, Which::ConvMma) && launch.reads.len() > 3)
+        .filter(|launch| matches!(launch.kernel, Which::ConvMma(_)) && launch.reads.len() > 3)
         .count();
     assert!(fused >= 10, "{fused} Convs run their tail in the epilogue");
 }
@@ -662,7 +680,11 @@ fn the_fused_detector_answers_the_same_bits_at_any_seat_count_and_placement() {
 type Accesses = (Vec<(Place, u64)>, (Place, u64));
 
 /// The launches a claim of `model` runs for `inputs[0]`, on the matrix unit with `half`.
-fn launches_of(model: &Loaded, inputs: &[Vec<u8>], half: bool) -> Vec<(Which, Accesses)> {
+fn launches_of(
+    model: &Loaded,
+    inputs: &[Vec<u8>],
+    half: impl Into<Operands>,
+) -> Vec<(Which, Accesses)> {
     let mut claim = model.claim(1, false, half);
     model.call(&mut claim, inputs, &[0]);
     claim
@@ -725,7 +747,7 @@ fn the_detectors_launches_are_the_loads_plan() {
                     | Which::ConvPointwiseNarrow
                     | Which::ConvPointwiseHalf
                     | Which::ConvDepthwise3
-                    | Which::ConvMma
+                    | Which::ConvMma(_)
             );
             tails += usize::from(conv && reads.len() > 3);
         }
@@ -926,7 +948,10 @@ type VoiceGraph = (&'static str, &'static [(&'static str, u64)], usize);
 /// **The Supertonic voice's graphs on several seats answer each request's bytes alone**, the vector estimator at one and two rows a request
 /// (its pointwise Convs of 2,048 channels run split on a target whose table splits them, `kernels::pointwise_split`), the text encoder at
 /// 128 ids and the vocoder at the first latent bucket: requests of pseudo-random inputs in one call over four seats (two for the estimator
-/// of two rows), in two orders, answer every output byte as each does alone. On a target whose table splits, the estimator's load runs split launches.
+/// of two rows), in two orders, answer every output byte as each does alone, under each operand mode of the matrix unit (the exact
+/// kernels, a Conv's operand pairs, and one `f16` term an operand for the Convs and the MatMuls, the speech word of the ADR-0050 amendment of
+/// 2026-12-01). On a target whose table splits, the estimator's exact load runs split launches; under the pairs only its Convs, under one
+/// term its Convs and its MatMuls, run on the matrix unit.
 ///
 /// **Mutation.** Choose the parts by the seats, let a seat's parts share another seat's region, or combine the parts in another order on
 /// one road: the requests differ from alone. (The parts chosen by the images of a launch are
@@ -972,44 +997,78 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
         };
         let model = load_file(&card, &file, bindings, seats);
         let inputs: Vec<Vec<Vec<u8>>> = (0..seats).map(|_| model.port_frames(&mut rng)).collect();
-        let mut alone_claim = model.claim(1, false, false);
-        let alone: Vec<Vec<Vec<u8>>> = (0..seats)
-            .map(|k| model.call_ports(&mut alone_claim, &inputs, &[k]).remove(0))
-            .collect();
-        let splits = alone_claim
-            .run
-            .as_ref()
-            .and_then(|run| run.prepared.as_ref())
-            .expect("prepared")
-            .launches
-            .iter()
-            .filter(|launch| matches!(launch.kernel, Which::ConvPointwiseSplit(..)))
-            .count();
-        if path.ends_with("vector_estimator.onnx")
-            && !kernels::pointwise_split_tiles(target).is_empty()
-        {
-            assert!(
-                splits > 0,
-                "{path} {bindings:?}: the estimator's long sums run split"
+        for operands in [
+            Operands(None),
+            conv_mma::ConvMmaOperands::HalfPair.into(),
+            conv_mma::ConvMmaOperands::Half.into(),
+        ] {
+            let mut alone_claim = model.claim(1, false, operands);
+            let alone: Vec<Vec<Vec<u8>>> = (0..seats)
+                .map(|k| model.call_ports(&mut alone_claim, &inputs, &[k]).remove(0))
+                .collect();
+            let launches = &alone_claim
+                .run
+                .as_ref()
+                .and_then(|run| run.prepared.as_ref())
+                .expect("prepared")
+                .launches;
+            let count = |which: fn(&Which) -> bool| {
+                launches
+                    .iter()
+                    .filter(|launch| which(&launch.kernel))
+                    .count()
+            };
+            let splits = count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..)));
+            let (convs, matmuls) = (
+                count(|kernel| matches!(kernel, Which::ConvMma(_))),
+                count(|kernel| matches!(kernel, Which::MatMulMma)),
             );
-        }
-        let forward: Vec<usize> = (0..seats).collect();
-        let shuffled: Vec<usize> = forward.iter().rev().copied().collect();
-        for order in [forward, shuffled] {
-            let mut claim = model.claim(seats, false, false);
-            let answers = model.call_ports(&mut claim, &inputs, &order);
-            for (position, request) in order.iter().enumerate() {
+            let estimator = path.ends_with("vector_estimator.onnx");
+            if estimator
+                && operands.0.is_none()
+                && !kernels::pointwise_split_tiles(target).is_empty()
+            {
                 assert!(
-                    alone[*request] == answers[position],
-                    "{path} {bindings:?}: request {request} at seat {position} of {order:?} differs from alone"
+                    splits > 0,
+                    "{path} {bindings:?}: the estimator's long sums run split"
                 );
             }
+            // the exact kernels run nothing on the matrix unit, the pairs keep a MatMul exact, and one term runs the estimator's
+            // MatMuls there; the estimator's long Convs run there in either mode
+            let one_term = operands.0 == Some(conv_mma::ConvMmaOperands::Half);
+            assert!(
+                (matmuls > 0 || !(estimator && one_term)) && (matmuls == 0 || one_term),
+                "{path} {bindings:?} {:?}: {matmuls} matrix-unit MatMuls",
+                operands.0
+            );
+            assert!(
+                (convs > 0 || !(estimator && operands.0.is_some()))
+                    && (convs == 0 || operands.0.is_some()),
+                "{path} {bindings:?} {:?}: {convs} matrix-unit Convs",
+                operands.0
+            );
+            let forward: Vec<usize> = (0..seats).collect();
+            let shuffled: Vec<usize> = forward.iter().rev().copied().collect();
+            for order in [forward, shuffled] {
+                let mut claim = model.claim(seats, false, operands);
+                let answers = model.call_ports(&mut claim, &inputs, &order);
+                for (position, request) in order.iter().enumerate() {
+                    assert!(
+                        alone[*request] == answers[position],
+                        "{path} {bindings:?} {:?}: request {request} at seat {position} of {order:?} differs from alone",
+                        operands.0
+                    );
+                }
+            }
+            assert!(
+                alone[0] != alone[1],
+                "{path}: different requests answer different bytes"
+            );
+            eprintln!(
+                "{path} {bindings:?} {:?}: {splits} split, {convs} matrix-unit Conv and {matmuls} MatMul launches, {seats} seats equal alone",
+                operands.0
+            );
         }
-        assert!(
-            alone[0] != alone[1],
-            "{path}: different requests answer different bytes"
-        );
-        eprintln!("{path} {bindings:?}: {splits} split launches, {seats} seats equal alone");
     }
 }
 
@@ -1254,7 +1313,7 @@ fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
         if half {
             let on_the_matrix_unit = without
                 .iter()
-                .filter(|kernel| matches!(kernel, Which::ConvMma))
+                .filter(|kernel| matches!(kernel, Which::ConvMma(_)))
                 .count();
             assert!(on_the_matrix_unit >= 3, "{without:?}");
         } else {

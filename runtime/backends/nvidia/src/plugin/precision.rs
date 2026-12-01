@@ -26,6 +26,7 @@
 //! A required entry the backend does not compute refuses the plan; a preferred one is answered `NOT_COMPUTED` with
 //! what will run.
 
+use crate::emitter::kernels::graph_conv_mma::ConvMmaOperands;
 use crate::emitter::kernels::recurrence::StateFormat;
 use crate::encoder::Activation;
 use crate::engine::VERIFY_LANES;
@@ -267,17 +268,19 @@ pub(crate) const fn state_encoding(format: StateFormat) -> u32 {
     }
 }
 
-/// **A graph load's plan resolved**: whether a one-group Conv multiplies `f16` operand pairs on the matrix unit (`false`: the exact
-/// `f32` kernels) and the answer to each entry. The activation roles are the format; `NATIVE` and no entry are the exact
-/// kernels, the half format is always asked for by name (so the effective format is what the plan says, and a model's pins
-/// follow it); the prompt and the decode share one format, since a graph has one pass. Every
-/// other role is honoured only as `NATIVE`: a graph has no such part. A required entry not computed is the `Err`.
+/// **A graph load's plan resolved**: the operands the matrix unit multiplies (`None`: the exact `f32` kernels; `FP16` with
+/// `parameters[0]` zero the `f16` operand pairs of a one-group Conv, the MatMuls staying exact; `FP16` with `parameters[0]` one, a
+/// speech graph's word of the ADR-0050 amendment of 2026-12-01, one `f16` term an operand for the one-group Convs and the
+/// MatMuls, every sum in `f32`) and the answer to each entry. The activation roles are the format; `NATIVE` and no entry are
+/// the exact kernels, the half format is always asked for by name (so the effective format is what the plan says, and a model's
+/// pins follow it); the prompt and the decode share one format and one term count, since a graph has one pass. Every other role
+/// is honoured only as `NATIVE`: a graph has no such part. A required entry not computed is the `Err`.
 ///
 /// # Errors
 /// The first required entry that is not computed.
-pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(bool, Vec<Role>), String> {
-    let mut half = crate::plugin::graph::DEFAULT_CONV_HALF;
-    let mut chosen: Option<u32> = None;
+pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(Option<ConvMmaOperands>, Vec<Role>), String> {
+    let mut operands = crate::plugin::graph::DEFAULT_CONV_OPERANDS;
+    let mut chosen: Option<(u32, u64)> = None;
     let mut answers = Vec::with_capacity(plan.len());
     for entry in plan {
         let refuse = |why: &str| {
@@ -304,11 +307,11 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(bool, Vec<Role>), String> 
             entry.role,
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
         );
-        // `FP16` is the pair road (`parameters[0]` zero); one binary16 term an operand (`1`, a speech graph's word, ADR-0050
-        // amendment of 2026-12-01) is not computed yet
+        // `FP16` is the pair road (`parameters[0]` zero) or one binary16 term an operand (`1`, a speech graph's word, ADR-0050
+        // amendment of 2026-12-01); no other term count is computed
         let computed = if activation {
             matches!(entry.encoding, Role::NATIVE | PLAN_F32)
-                || (entry.encoding == FP16 && entry.parameters[0] == 0)
+                || (entry.encoding == FP16 && entry.parameters[0] <= 1)
         } else {
             entry.encoding == Role::NATIVE
         };
@@ -329,7 +332,16 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(bool, Vec<Role>), String> 
             continue;
         }
         if activation && entry.encoding != Role::NATIVE {
-            if chosen.is_some_and(|before| before != entry.encoding) {
+            // the term count is `FP16`'s word alone; another format ignores its parameters
+            let format = (
+                entry.encoding,
+                if entry.encoding == FP16 {
+                    entry.parameters[0]
+                } else {
+                    0
+                },
+            );
+            if chosen.is_some_and(|before| before != format) {
                 if entry.requirement == Role::REQUIRED {
                     return refuse("computes in one format for the prompt and the decode");
                 }
@@ -341,8 +353,12 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(bool, Vec<Role>), String> 
                 ));
                 continue;
             }
-            chosen = Some(entry.encoding);
-            half = entry.encoding == FP16;
+            chosen = Some(format);
+            operands = (entry.encoding == FP16).then_some(if entry.parameters[0] == 1 {
+                ConvMmaOperands::Half
+            } else {
+                ConvMmaOperands::HalfPair
+            });
         }
         answers.push(Role::answer(
             entry,
@@ -351,7 +367,7 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(bool, Vec<Role>), String> 
             Role::REASON_HONOURED,
         ));
     }
-    Ok((half, answers))
+    Ok((operands, answers))
 }
 
 /// **A requested plan resolved**: the recurrent state's storage the load will use and the answer to each entry. A
@@ -1345,12 +1361,12 @@ mod tests {
         }
     }
 
-    /// **A graph load's activation roles name the format its convolutions multiply in**: `FP16` is the operand pair on the matrix
-    /// unit, `f32` and `NATIVE` the exact kernels, the prompt and the decode one format, anything a graph does not read refused
-    /// if required.
+    /// **A graph load's activation roles name the operands its matrix unit multiplies**: `FP16` is the operand pair (its
+    /// `parameters[0]` zero) or one `f16` term (one), `f32` and `NATIVE` the exact kernels, the prompt and the decode one format and
+    /// one term count, another term count and anything a graph does not read refused if required.
     ///
-    /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt, honour one operand term as
-    /// the pairs, or honour a non-activation role in a format: a row below fails.
+    /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt (in format or term count), map
+    /// one operand term to the pairs, or honour a non-activation role in a format: a row below fails.
     #[test]
     fn a_graph_loads_activation_roles_choose_the_convolution_operands() {
         let both = |requirement, prompt, decode| {
@@ -1361,10 +1377,10 @@ mod tests {
         };
         // no plan and the native choice are the exact kernels: the half format is asked for by name
         let (half, answers) = resolve_graph(&[]).expect("no plan");
-        assert_eq!((half, answers.len()), (false, 0));
+        assert_eq!((half, answers.len()), (None, 0));
         let native = both(Role::PREFERRED, Role::NATIVE, Role::NATIVE);
-        assert!(!resolve_graph(&native).expect("native").0);
-        for (encoding, want) in [(FP16, true), (PLAN_F32, false)] {
+        assert_eq!(resolve_graph(&native).expect("native").0, None);
+        for (encoding, want) in [(FP16, Some(ConvMmaOperands::HalfPair)), (PLAN_F32, None)] {
             let plan = both(Role::REQUIRED, encoding, encoding);
             let (half, answers) = resolve_graph(&plan).expect("a computed format");
             assert_eq!(half, want);
@@ -1379,28 +1395,56 @@ mod tests {
             assert!(resolve_graph(&both(Role::REQUIRED, other, other)).is_err());
             let (half, answers) =
                 resolve_graph(&both(Role::PREFERRED, other, other)).expect("preferred");
-            assert!(!half);
+            assert_eq!(half, None);
             assert!(answers.iter().all(|a| !a.honoured()));
         }
-        // one binary16 term an operand (a speech graph's word, parameters[0] = 1) is not computed yet: refused if required,
-        // the exact kernels if preferred
-        let one_term = |requirement| {
+        // one binary16 term an operand (a speech graph's word, parameters[0] = 1) is the one-term mode; two terms are not computed
+        let terms = |requirement, count| {
             [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
-                .map(|which| Role::request(which, requirement, FP16, [1, 0, 0, 0]))
+                .map(|which| Role::request(which, requirement, FP16, [count, 0, 0, 0]))
         };
-        assert!(resolve_graph(&one_term(Role::REQUIRED)).is_err());
-        let (half, answers) = resolve_graph(&one_term(Role::PREFERRED)).expect("preferred");
-        assert!(!half);
+        let (half, answers) = resolve_graph(&terms(Role::REQUIRED, 1)).expect("one term");
+        assert_eq!(half, Some(ConvMmaOperands::Half));
+        assert!(
+            answers
+                .iter()
+                .all(|a| a.honoured() && a.encoding == FP16 && a.parameters[0] == 1)
+        );
+        assert!(resolve_graph(&terms(Role::REQUIRED, 2)).is_err());
+        let (half, answers) = resolve_graph(&terms(Role::PREFERRED, 2)).expect("preferred");
+        assert_eq!(half, None);
         assert!(
             answers
                 .iter()
                 .all(|a| !a.honoured() && a.encoding == Role::NATIVE)
         );
+        // the prompt and the decode one term count
+        let mixed = [
+            Role::request(role::PROMPT_ACTIVATION, Role::REQUIRED, FP16, [1, 0, 0, 0]),
+            Role::request(role::DECODE_ACTIVATION, Role::REQUIRED, FP16, [0, 0, 0, 0]),
+        ];
+        assert!(resolve_graph(&mixed).is_err());
+        // `f32` ignores a term count: a stray parameter does not split the prompt from the decode
+        let stray = [
+            Role::request(
+                role::PROMPT_ACTIVATION,
+                Role::REQUIRED,
+                PLAN_F32,
+                [3, 0, 0, 0],
+            ),
+            Role::request(
+                role::DECODE_ACTIVATION,
+                Role::REQUIRED,
+                PLAN_F32,
+                [0, 0, 0, 0],
+            ),
+        ];
+        assert_eq!(resolve_graph(&stray).expect("one format").0, None);
         // the two roles are one format
         assert!(resolve_graph(&both(Role::REQUIRED, FP16, PLAN_F32)).is_err());
         let (half, answers) =
             resolve_graph(&both(Role::PREFERRED, FP16, PLAN_F32)).expect("coupled");
-        assert!(half);
+        assert_eq!(half, Some(ConvMmaOperands::HalfPair));
         assert!(answers[0].honoured() && !answers[1].honoured());
         // a graph has no recurrent state or cache
         assert!(resolve_graph(&[ask(role::RECURRENT_STATE, Role::REQUIRED, FP16)]).is_err());

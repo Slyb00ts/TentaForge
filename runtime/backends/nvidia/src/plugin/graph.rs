@@ -81,9 +81,9 @@ const NVIDIA_GRAPH_ACCOUNT_UNCAPPED: u64 = u64::MAX;
 /// The unit a seat's answered arena is rounded to (the card's allocation granule).
 const GRANULE: u64 = 2 << 20;
 
-/// Whether a Conv multiplies `f16` operand pairs where the plan names none (the `NATIVE` choice of the activation roles): it
-/// does not, the half format is asked for by name, so that what a model's pins record is what it runs.
-pub(crate) const DEFAULT_CONV_HALF: bool = false;
+/// The operands the matrix unit multiplies where the plan names none (the `NATIVE` choice of the activation roles): none, the
+/// exact kernels; the half format is asked for by name, so that what a model's pins record is what it runs.
+pub(crate) const DEFAULT_CONV_OPERANDS: Option<conv_mma::ConvMmaOperands> = None;
 
 /// Whether `raw` is the raw value of a graph handle.
 #[must_use]
@@ -988,7 +988,8 @@ enum Which {
     /// The tiled 3x3 kernel of one group at stride 1 or 2 (`graph_conv_tile3`), the direct kernel's sums.
     ConvTile3(kernels::Tile3),
     /// The implicit GEMM on the matrix unit over 16-bit operands (`graph_conv_mma`), for a one-group Conv when the load's plan asks for 16-bit operands.
-    ConvMma,
+    /// The matrix unit's one-group Conv over its operands.
+    ConvMma(conv_mma::ConvMmaOperands),
     Mul,
     ConcatCopy,
     ConvPointwise,
@@ -1024,6 +1025,8 @@ enum Which {
     MatMul,
     /// MatMul tiled as the pointwise Conv is, a block a tile of one batch.
     MatMulTiled,
+    /// The matrix unit's MatMul over one `f16` term an operand (a speech graph's word), built only under it.
+    MatMulMma,
     AveragePool,
     Erf,
     Tanh,
@@ -1094,6 +1097,8 @@ struct Kernels {
     conv_tile3: Vec<(kernels::Tile3, Function)>,
     /// The matrix-unit Conv; none when the plan asks for `f32`.
     conv_mma: Option<Arc<Function>>,
+    /// The matrix-unit MatMul; only under one `f16` term an operand (the pairs keep a MatMul exact).
+    matmul_mma: Option<Arc<Function>>,
     pool: Function,
     relu: Function,
     sigmoid: Function,
@@ -1151,7 +1156,7 @@ impl Kernels {
     fn build(
         card: &Arc<Card>,
         target: Target,
-        matrix_unit_conv: bool,
+        operands: Option<conv_mma::ConvMmaOperands>,
     ) -> Result<Self, NvidiaGraphError> {
         let load = |kernel: Result<crate::emitter::PtxKernel, crate::emitter::EmitError>| {
             let kernel = kernel.map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
@@ -1183,15 +1188,12 @@ impl Kernels {
                 .into_iter()
                 .map(|tile| Ok((tile, load(kernels::conv_tile3_f32(target, tile, None))?)))
                 .collect::<Result<_, NvidiaGraphError>>()?,
-            conv_mma: matrix_unit_conv
-                .then(|| {
-                    load(conv_mma::conv_mma(
-                        target,
-                        conv_mma::ConvMmaOperands::HalfPair,
-                        None,
-                    ))
-                    .map(Arc::new)
-                })
+            conv_mma: operands
+                .map(|operands| load(conv_mma::conv_mma(target, operands, None)).map(Arc::new))
+                .transpose()?,
+            matmul_mma: operands
+                .filter(|operands| *operands == conv_mma::ConvMmaOperands::Half)
+                .map(|operands| load(conv_mma::matmul_mma(target, operands)).map(Arc::new))
                 .transpose()?,
             pool: load(kernels::maxpool_f32(target))?,
             relu: load(kernels::relu_f32(target))?,
@@ -1268,7 +1270,9 @@ impl Kernels {
                 .find(|(row, _)| *row == tile)
                 .map_or(&self.conv_direct3, |(_, function)| function),
             // a matrix-unit Conv carries its own function (`Launch::function`); never asked here
-            Which::ConvMma => &self.conv_direct3,
+            Which::ConvMma(_) => &self.conv_direct3,
+            // the load's matrix-unit MatMul runs through the launch's own function, attached at its prepare
+            Which::MatMulMma => &self.matmul_tiled,
             Which::Pool => &self.pool,
             Which::Relu => &self.relu,
             Which::Sigmoid => &self.sigmoid,
@@ -1789,9 +1793,9 @@ fn tail_kernel(
             tail.name = format!("graph_conv_split_combine_f32_tail_{}", built.len());
             kernels::conv_split_combine_f32(target, Some(&tail))
         }
-        Which::ConvMma => {
-            tail.name = format!("graph_conv_mma_f16x3_tail_{}", built.len());
-            conv_mma::conv_mma(target, conv_mma::ConvMmaOperands::HalfPair, Some(&tail))
+        Which::ConvMma(operands) => {
+            tail.name = format!("{}_tail_{}", operands.kernel_name(), built.len());
+            conv_mma::conv_mma(target, operands, Some(&tail))
         }
         _ => return Err(NvidiaGraphError::Invalid("a Conv kernel with no epilogue")),
     }
@@ -1998,8 +2002,10 @@ fn launch_all(
             continue;
         }
         let mut args: Vec<Arg<'_>> = Vec::new();
-        if matches!(launch.kernel, Which::ConvMma) && launch.function.is_none() {
-            return Err(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"));
+        if matches!(launch.kernel, Which::ConvMma(_) | Which::MatMulMma)
+            && launch.function.is_none()
+        {
+            return Err(NvidiaGraphError::Invalid("the matrix-unit kernel"));
         }
         if let Which::ConvTile3(tile) = launch.kernel
             && launch.function.is_none()
@@ -2024,7 +2030,7 @@ fn launch_all(
             | Which::ConvDense
             | Which::ConvDirect3
             | Which::ConvTile3(_)
-            | Which::ConvMma => {
+            | Which::ConvMma(_) => {
                 args.extend([
                     Arg::View(&reads[0]),
                     Arg::View(&reads[1]),
@@ -2081,8 +2087,8 @@ fn launch_all(
                     Arg::View(&write),
                 ]);
             }
-            // the tiled kernel names the right operand first (the input tile), then the left (the weight tile)
-            Which::MatMulTiled => {
+            // the tiled kernels name the right operand first (the input tile), then the left (the weight tile)
+            Which::MatMulTiled | Which::MatMulMma => {
                 args.extend([
                     Arg::View(&reads[1]),
                     Arg::View(&reads[0]),
@@ -2257,9 +2263,9 @@ struct Load {
     plan: Arc<Plan>,
     seats: u32,
     max_requests: u32,
-    /// Whether a one-group Conv multiplies `f16` operands on the matrix unit rather than in the exact `f32` kernels (the
-    /// plan's activation role, set between the begin and the first chunk).
-    conv_half: bool,
+    /// The operands the matrix unit multiplies (a one-group Conv's, and a MatMul's under one term), `None` for the exact `f32`
+    /// kernels (the plan's activation role, set between the begin and the first chunk).
+    conv_operands: Option<conv_mma::ConvMmaOperands>,
     /// The device bytes charged to the card's graph account for this load's own seats' buffers; the weights span is
     /// charged once, in [`Span`], to the load that allocated it.
     charge: u64,
@@ -2597,7 +2603,7 @@ pub(crate) fn begin(
             plan: Arc::new(plan),
             seats: load.seats,
             max_requests: load.max_requests,
-            conv_half: DEFAULT_CONV_HALF,
+            conv_operands: DEFAULT_CONV_OPERANDS,
             charge: demand - span_charge,
             ledger,
             span: span_id,
@@ -2758,8 +2764,8 @@ pub(crate) fn set_precision_plan(
         return Err(NvidiaGraphError::Invalid("precision plan after write"));
     }
     match super::precision::resolve_graph(plan) {
-        Ok((half, answers)) => {
-            record.conv_half = half;
+        Ok((operands, answers)) => {
+            record.conv_operands = operands;
             Ok(Ok(answers))
         }
         Err(why) => Ok(Err(why)),
@@ -2855,7 +2861,7 @@ pub(crate) fn seal(
     context: &ModelLoadContextRepr,
 ) -> Result<ModelHandle, NvidiaGraphError> {
     let generation = load.generation();
-    let (card, seats, seat_bytes, matrix_unit_conv, program, plan, weights) = {
+    let (card, seats, seat_bytes, operands, program, plan, weights) = {
         let mut state = graphs();
         let record = load_of(
             &mut state,
@@ -2883,7 +2889,7 @@ pub(crate) fn seal(
             Arc::clone(&record.dev.card),
             record.seats,
             record.plan.seat_bytes,
-            record.conv_half,
+            record.conv_operands,
             program,
             plan,
             // the span is whole at the seal: the load's own leaves written, or a sealed load's it shares
@@ -2893,7 +2899,7 @@ pub(crate) fn seal(
     };
     let target = card_target(&card)?;
     let run = Run {
-        kernels: Kernels::build(&card, target, matrix_unit_conv)?,
+        kernels: Kernels::build(&card, target, operands)?,
         seats: (0..seats)
             .map(|_| {
                 let bytes =
@@ -3081,7 +3087,7 @@ pub(crate) struct NvidiaGraphClaim {
     plan: Arc<Plan>,
     weights: Option<DeviceBuffer>,
     max_requests: u32,
-    conv_half: bool,
+    conv_operands: Option<conv_mma::ConvMmaOperands>,
     run: Option<Run>,
     in_flight: bool,
 }
@@ -3168,7 +3174,7 @@ pub(crate) fn claim_for(
             .and_then(|span| state.spans.get(&span))
             .and_then(|span| span.buffer.alias(0, span.buffer.len()).ok()),
         max_requests: record.max_requests,
-        conv_half: record.conv_half,
+        conv_operands: record.conv_operands,
         run: Some(run),
         in_flight: false,
     })
@@ -3389,7 +3395,7 @@ fn prepare(
     program: &GraphProgram,
     plan: &Plan,
     symbols: &Symbols,
-    matrix_unit_conv: bool,
+    operands: Option<conv_mma::ConvMmaOperands>,
 ) -> Result<Vec<Launch>, NvidiaGraphError> {
     // the card's multiprocessors: a pointwise grid under half of them, or under a wave and a quarter with a short sum, gets a narrower tile
     let sms = u64::from(card.info().multiprocessors.max(1));
@@ -3652,9 +3658,9 @@ fn prepare(
                             launch.block = 0;
                             launch.scratch = Some((Place::Seat(plan.split_region.0), bytes));
                         }
-                        // a one-group Conv with a sum long enough to fill a 16-step runs on the matrix unit when the plan asks for operand
-                        // pairs; the choice follows the shape of one image, never the batch, so an image's bits do not depend on it
-                        if matrix_unit_conv
+                        // a one-group Conv with a sum long enough to fill a 16-step runs on the matrix unit when the plan asks for its
+                        // operands; the choice follows the shape of one image, never the batch, so an image's bits do not depend on it
+                        if let Some(operands) = operands
                             && conv_mma::conv_mma_applies(
                                 *group,
                                 c,
@@ -3665,7 +3671,7 @@ fn prepare(
                             )
                             && kernels::launch_config(conv_mma::conv_mma_threads(total, m)).is_ok()
                         {
-                            launch.kernel = Which::ConvMma;
+                            launch.kernel = Which::ConvMma(operands);
                             launch.total = conv_mma::conv_mma_threads(total, m);
                             launch.block = conv_mma::CONV_MMA_BLOCK;
                         }
@@ -4071,11 +4077,22 @@ fn prepare(
                             .map(word)
                             .collect::<Result<_, _>>()?;
                         let _ = bd1;
-                        // a sum long enough to repay the tile runs tiled
-                        if k >= MATMUL_TILED_MIN_K
+                        let batches = total / (m * n).max(1);
+                        let mma_threads = conv_mma::matmul_mma_blocks(m, n, batches)
+                            .saturating_mul(u64::from(conv_mma::CONV_MMA_BLOCK));
+                        if operands == Some(conv_mma::ConvMmaOperands::Half)
+                            && kernels::launch_config(mma_threads).is_ok()
+                        {
+                            // one f16 term an operand (a speech graph's word): a MatMul on the matrix unit, a block a batch's tile, the
+                            // words the exact kernel's; the choice follows the plan and the request's own shape, a grid past the launch's
+                            // limit staying exact
+                            launch.kernel = Which::MatMulMma;
+                            launch.block = conv_mma::CONV_MMA_BLOCK;
+                            launch.total = mma_threads;
+                        } else if k >= MATMUL_TILED_MIN_K
                             && total.saturating_mul(k) >= MATMUL_TILED_MIN_MACS
                         {
-                            let batches = total / (m * n).max(1);
+                            // a sum long enough to repay the tile runs tiled
                             launch.kernel = Which::MatMulTiled;
                             launch.block = kernels::matmul_tiled_block();
                             launch.total = kernels::matmul_tiled_blocks(m, n, batches)
@@ -4476,7 +4493,7 @@ fn ensure_prepared(
 ) -> Result<(), NvidiaGraphError> {
     let program = Arc::clone(&claim.program);
     let plan = Arc::clone(&claim.plan);
-    let conv_half = claim.conv_half;
+    let conv_operands = claim.conv_operands;
     let run = claim
         .run
         .as_mut()
@@ -4494,18 +4511,24 @@ fn ensure_prepared(
                 .ok_or(NvidiaGraphError::Invalid("run state"))?
                 .card(),
         );
-        let written = prepare(&card, &program, &plan, symbols, conv_half)?;
+        let written = prepare(&card, &program, &plan, symbols, conv_operands)?;
         let target = card_target(&card)?;
         let mut launches = byte_lookups(&program, &plan, symbols, &run.byte_tables)?;
         launches.extend(grouped_launches(
             &card, target, &program, &plan, symbols, written,
         )?);
-        // a matrix-unit Conv with no tail runs the load's kernel
+        // a matrix-unit Conv with no tail, and a matrix-unit MatMul, run the load's kernels
         for launch in &mut launches {
-            if matches!(launch.kernel, Which::ConvMma) && launch.function.is_none() {
+            if matches!(launch.kernel, Which::ConvMma(_)) && launch.function.is_none() {
                 launch.function =
                     Some(Arc::clone(run.kernels.conv_mma.as_ref().ok_or(
                         NvidiaGraphError::Invalid("the matrix-unit Conv kernel"),
+                    )?));
+            }
+            if matches!(launch.kernel, Which::MatMulMma) {
+                launch.function =
+                    Some(Arc::clone(run.kernels.matmul_mma.as_ref().ok_or(
+                        NvidiaGraphError::Invalid("the matrix-unit MatMul kernel"),
                     )?));
             }
         }
@@ -6289,9 +6312,9 @@ mod tests {
                 plan: Arc::clone(&plan),
                 weights: None,
                 max_requests: 1,
-                conv_half: false,
+                conv_operands: None,
                 run: Some(Run {
-                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), false)
+                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), None)
                         .expect("kernels"),
                     seats: vec![card.alloc(plan.seat_bytes as usize).expect("a seat")],
                     streams: vec![
@@ -6496,9 +6519,9 @@ mod tests {
                 plan: Arc::clone(&plan),
                 weights: Some(weights.alias(0, weights.len()).expect("weights")),
                 max_requests: SEATS as u32,
-                conv_half: false,
+                conv_operands: None,
                 run: Some(Run {
-                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), false)
+                    kernels: Kernels::build(&card, card_target(&card).expect("a target"), None)
                         .expect("kernels"),
                     seats,
                     streams,
