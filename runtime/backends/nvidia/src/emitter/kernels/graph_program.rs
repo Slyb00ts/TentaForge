@@ -4443,13 +4443,13 @@ fn emit_exp_f32(k: &mut KernelBuilder, d: Reg, e: Reg, tag: &str) -> Result<(), 
 /// | Target | Road | Why |
 /// |---|---|---|
 /// | `Sm121a` | binary32 | all 2^32 inputs on the GB10, 2026-12-01 |
-/// | `Sm86` | binary64 | the exhaustive test has not run on a 3090 yet |
+/// | `Sm86` | binary32 | all 2^32 inputs on a 3090, 2026-12-01 |
 /// | `Sm89` | binary64 | the exhaustive test has not run on a 4090 yet |
 #[must_use]
 pub const fn binary32_exp_road(target: Target) -> bool {
     match target {
-        Target::Sm121a => true,
-        Target::Sm86 | Target::Sm89 => false,
+        Target::Sm121a | Target::Sm86 => true,
+        Target::Sm89 => false,
     }
 }
 
@@ -5289,7 +5289,7 @@ pub fn exp_f32(target: Target) -> Result<PtxKernel, EmitError> {
     })
 }
 
-/// Builds `graph_exp_binary32_f32`, [`exp_f32`] with the binary32 road on whatever [`binary32_exp_road`] says of `target`: the kernel the
+/// Builds `graph_exp_binary32_f32`, [`exp_f32`] with the binary32 road whatever the row of [`binary32_exp_road`] for `target` says: the kernel the
 /// card test holds to the definition on an architecture before its row is turned on. No graph runs it.
 ///
 /// # Errors
@@ -5301,8 +5301,8 @@ pub fn exp_binary32_f32(target: Target) -> Result<PtxKernel, EmitError> {
 }
 
 /// Builds `graph_exp_road_f32`, the instrument of [`emit_exp_f32`]'s card test: pointers `x out`, word `total`; `out[i]` is `1.0` where
-/// element `i` takes the definition's binary64 road and `0.0` where the binary32 road answers, the road on whatever [`binary32_exp_road`]
-/// says of `target`. No graph runs it.
+/// element `i` takes the definition's binary64 road and `0.0` where the binary32 road answers, the road taken whatever the row of [`binary32_exp_road`] for `target`
+/// says. No graph runs it.
 ///
 /// # Errors
 /// Only a builder error.
@@ -5942,16 +5942,17 @@ pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
 mod tests {
     use super::*;
 
-    /// **A target takes the exponential's binary32 road only where its row says so**: the GB10's Exp and softmax kernels carry the road's
-    /// doubt margin, the 3090's and the 4090's carry none and run the definition, and the test kernel carries the road on every target.
+    /// **A target takes the exponential's binary32 road only where its row says so**: the GB10's and the 3090's Exp and softmax kernels
+    /// carry the road's doubt margin, the 4090's carry none and run the definition, and the test kernel carries the road on every target.
     ///
-    /// **Mutation caught.** A row turned on for `Sm86` or `Sm89`, the road emitted whatever the row, or the test kernel built by the row.
+    /// **Mutation caught.** A row turned on for `Sm89` or off for `Sm86`, the road emitted whatever the row, or the test kernel built by the
+    /// row.
     #[test]
     fn the_exponential_road_follows_the_targets_row() {
         let margin = "0f32FFE000";
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
             let on = binary32_exp_road(target);
-            assert_eq!(on, target == Target::Sm121a, "{target:?}");
+            assert_eq!(on, target != Target::Sm89, "{target:?}");
             for kernel in [
                 exp_f32(target).unwrap(),
                 softmax_f32(target).unwrap(),
