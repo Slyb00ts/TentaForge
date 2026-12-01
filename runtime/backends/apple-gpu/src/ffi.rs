@@ -987,6 +987,8 @@ mod metal {
                 Object::retained(send(queue, c"commandBufferWithUnretainedReferences", ()))
             }
             .ok_or_else(|| "the queue gave no command buffer".to_owned())?;
+            #[cfg(test)]
+            hold::wait_on(queue, &command);
             // SAFETY: answers an autoreleased compute encoder or nil, retained past this pool. A
             // concurrent one (`MTLDispatchTypeConcurrent`, 1) orders a dispatch after the earlier
             // ones by a buffer barrier unless the caller says it is independent of them; a serial
@@ -1303,6 +1305,105 @@ mod metal {
         /// The device never outlives the handle: a handle dropped unfinished is waited on.
         fn drop(&mut self) {
             self.wait();
+        }
+    }
+
+    /// **A test's hold on the device** (ABI 67's test of a call in flight): while armed, every command buffer opened waits
+    /// on one shared event before its work, so the device runs none of it until the test lets go. A test arms it for a
+    /// call, disarms it, and lets go once it has done what must happen while that call is still on the device.
+    #[cfg(test)]
+    pub(crate) mod hold {
+        use super::{Object, RawId, send};
+        use std::cell::RefCell;
+
+        thread_local! {
+            /// Whether new command buffers are held, the event they wait on (value 1 lets them go), and an event already
+            /// signalled: an unretained command buffer does not retain the event it waits on, so a signalled event is
+            /// kept until the next arm, by when the test has collected every call it held.
+            static HOLD: RefCell<(bool, Option<Object>, Option<Object>)> =
+                const { RefCell::new((false, None, None)) };
+        }
+
+        /// Holds the command buffers this thread opens from now on, until [`release`].
+        pub(crate) fn arm() {
+            HOLD.with(|hold| {
+                let mut hold = hold.borrow_mut();
+                hold.0 = true;
+                hold.2 = None;
+            });
+        }
+
+        /// Stops holding new command buffers; those already held wait for [`release`]. Answers whether a command
+        /// buffer was held since the [`arm`] (an event was made), so a test knows its hold took.
+        pub(crate) fn disarm() -> bool {
+            HOLD.with(|hold| {
+                let mut hold = hold.borrow_mut();
+                hold.0 = false;
+                hold.1.is_some()
+            })
+        }
+
+        /// How long a held command buffer may wait before the watchdog lets it go: a test that fails inside a held call
+        /// (a refusal that waits on what it committed) fails instead of hanging.
+        const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(60);
+
+        /// Lets every held command buffer run; the event is kept until the next [`arm`].
+        pub(crate) fn release() {
+            HOLD.with(|hold| {
+                let mut hold = hold.borrow_mut();
+                hold.0 = false;
+                if let Some(event) = hold.1.take() {
+                    // SAFETY: a shared event's `signaledValue` setter takes a `uint64_t`.
+                    unsafe { send::<_, ()>(event.raw(), c"setSignaledValue:", (1_u64,)) };
+                    hold.2 = Some(event);
+                }
+            });
+        }
+
+        /// Makes `command` wait on the hold's event where the hold is armed, the event made on `queue`'s device.
+        pub(super) fn wait_on(queue: RawId, command: &Object) {
+            HOLD.with(|hold| {
+                let mut hold = hold.borrow_mut();
+                if !hold.0 {
+                    return;
+                }
+                if hold.1.is_none() {
+                    // SAFETY: a queue's `device` answers its device; `newSharedEvent` answers a +1 event, owned here.
+                    hold.1 = unsafe {
+                        let device: RawId = send(queue, c"device", ());
+                        Object::owned(send(device, c"newSharedEvent", ()))
+                    };
+                    // the watchdog's own retain of the event, carried to its thread as a number and owned there
+                    if let Some(event) = &hold.1 {
+                        // SAFETY: the event is live; this takes one more retain, released by the watchdog's `Object`.
+                        if let Some(extra) = unsafe { Object::retained(event.raw()) } {
+                            let raw = extra.raw() as usize;
+                            std::mem::forget(extra);
+                            std::thread::spawn(move || {
+                                std::thread::sleep(WATCHDOG);
+                                // SAFETY: `raw` carries the one retain forgotten above; owned once here. Signalling an
+                                // event already signalled changes nothing.
+                                unsafe {
+                                    if let Some(event) = Object::owned(raw as RawId) {
+                                        send::<_, ()>(event.raw(), c"setSignaledValue:", (1_u64,));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some(event) = &hold.1 {
+                    // SAFETY: encoded before the command buffer's encoder is made; the event outlives the buffer's wait:
+                    // `release` keeps it, signalled, until the next `arm`.
+                    unsafe {
+                        send::<_, ()>(
+                            command.raw(),
+                            c"encodeWaitForEvent:value:",
+                            (event.raw(), 1_u64),
+                        );
+                    }
+                }
+            });
         }
     }
 }

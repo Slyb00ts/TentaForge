@@ -1360,6 +1360,15 @@ fn raw_short_collect(
         .expect("collect_graph"))(seat, ticket, SliceRepr::of(&requests), &raw mut answered)
 }
 
+/// Lets the device's held command buffers go when dropped, whatever the test did before ([`crate::ffi::hold`]).
+struct Hold;
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        crate::ffi::hold::release();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum HeadWord {
     Run,
@@ -1374,9 +1383,14 @@ enum HeadWord {
 /// check 27 on the same head): one-request calls on seats 0 and 1 and two-request calls on seats 0 to 1 and 2 to 3, each
 /// pair with different inputs and collected in the other order, answer the bytes of the requests run alone; while two are
 /// in flight a third call, a run and a release of the load are `BUSY` with no effect; a poll answers; a collected ticket
-/// is `INVALID`; a collect into a short destination is `INVALID` and leaves its ticket live. With every collect reading
-/// seat set 0's outputs the answers differ. A geometry shared between the sets
-/// is not caught here: the head finishes on the device before the next enqueue writes its own.
+/// is `INVALID`; a collect into a short destination is `INVALID` and leaves its ticket live. The first call of each pair is
+/// held on the device (`ffi::hold`, pending to its poll) until the second, of other row counts, is enqueued: the host
+/// writes the second's inputs while the first has not read its own. With every
+/// collect reading seat set 0's outputs the answers differ. One geometry buffer for both sets is not caught, and cannot be
+/// on this backend today: geometry words come only from map reads (broadcasts, Slice, Concat parts, Resize) and differ
+/// between requests only by a symbol a request sets, and no load has both (an ONNX document's symbols are bound at the
+/// load, and the conformance heads, whose `s` a request sets, run no map read). Each set's own geometry is held for the
+/// first load that does.
 #[test]
 #[ignore = "runs the onnx-graph conformance head on the Metal device through the raw plugin words"]
 fn two_graph_calls_in_flight_answer_the_runs_alone() {
@@ -1495,7 +1509,12 @@ fn two_graph_calls_in_flight_answer_the_runs_alone() {
         let first: Vec<&HeadCall> = first.iter().collect();
         let second: Vec<&HeadCall> = second[..width].iter().collect();
         let at = width as u32;
+        // The first call is held on the device until the second is enqueued: the host writes the second's inputs into
+        // its own seats' buffers while the first has not read its own.
+        let hold = Hold;
+        crate::ffi::hold::arm();
         head_word(&mut adapter, &seat(0), &first, HeadWord::Enqueue(1)).expect("the first call");
+        assert!(crate::ffi::hold::disarm(), "the first call is held");
         head_word(&mut adapter, &seat(at), &second, HeadWord::Enqueue(2)).expect("the second call");
         assert!(
             busy(head_word(
@@ -1519,7 +1538,13 @@ fn two_graph_calls_in_flight_answer_the_runs_alone() {
             matches!(adapter.release_workspace(answer.workspace, &context), Err(ref refusal) if refusal.status() == Status::BUSY),
             "a release of a load with a call in flight is BUSY"
         );
-        assert!(adapter.poll_graph(&seat(0), 1).is_ok(), "a poll answers");
+        let held = adapter.poll_graph(&seat(0), 1).expect("a poll answers");
+        assert_eq!(
+            held,
+            tenta_device::plugin::repr::StepStateRepr::pending(),
+            "a held call is pending"
+        );
+        drop(hold);
         assert!(
             matches!(head_word(&mut adapter, &seat(at), &second, HeadWord::CollectShort(2)), Err(ref refusal) if refusal.status() == Status::INVALID),
             "the host refuses a collect into a short destination"
@@ -1564,4 +1589,267 @@ fn two_graph_calls_in_flight_answer_the_runs_alone() {
     adapter.close_device(device).expect("closed");
     adapter.destroy(backend).expect("destroyed");
     executor::reset();
+}
+
+/// A graph family of the in-flight test: its name, its file (`true`: under the engine's cache, `false`: under the test
+/// models) and its load's bindings.
+type FamilyGraph = (
+    &'static str,
+    &'static str,
+    bool,
+    &'static [(&'static str, u64)],
+);
+
+/// One request's inputs for every input port of `graph`, at the port's largest extents: pseudo-random values in
+/// `(0, 1)` at an `f32` port, the value one at an `int64` port (token ids), and a pseudo-random low byte at any other
+/// (an image's bytes or pixels).
+fn family_inputs(graph: &tenta_serving::graph::LoadedGraph, seed: u64) -> Vec<HostTensor> {
+    let mut state = seed;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 40
+    };
+    graph
+        .inputs()
+        .iter()
+        .map(|port| {
+            let dims: Vec<u64> = port.max[..port.rank as usize].to_vec();
+            let elements: u64 = dims.iter().product();
+            let bytes = if port.dtype == tenta_reference::onnx::DTYPE_F32 {
+                (0..elements)
+                    .flat_map(|_| ((next() as f32 + 0.5) / (1_u64 << 24) as f32).to_le_bytes())
+                    .collect()
+            } else {
+                let width = tenta_execution_artifact::onnx_graph_dtype_width(port.dtype)
+                    .expect("a width") as usize;
+                let ids = port.dtype == tenta_device::plugin::graph::GRAPH_DTYPE_I64;
+                (0..elements)
+                    .flat_map(|_| {
+                        let mut value = vec![0_u8; width];
+                        value[0] = if ids { 1 } else { next() as u8 };
+                        value
+                    })
+                    .collect()
+            };
+            HostTensor {
+                dtype: port.dtype,
+                bytes,
+                dims,
+            }
+        })
+        .collect()
+}
+
+/// **Every graph family answers the same bytes alone and in either set of two calls in flight** (ABI 67, group 47; the
+/// permanent solo-versus-in-flight test of the ADR-0013 amendment of 2026-12-01). Each served graph, as it is served
+/// here (`graph_file`: a profile's cut, a detector's byte input, the recognizer's pick), is loaded on four seats; four different inputs are run alone; then, for calls of one and of two requests (`w`), the first `w` are
+/// enqueued on seats `[0, w)` and held on the device (`ffi::hold`) while the next `w` are enqueued on seats `[w, 2w)`,
+/// the second call is collected first, and then the two sets are swapped. Every request answers the bytes it answers
+/// alone, in either set, and the four inputs answer differently.
+///
+/// **Mutation.** Collect every call from seat set 0's outputs: the requests of the second set differ. Not caught: both
+/// calls on seat 0's arenas, since only the device writes an arena and it ran the held call's command buffers before the
+/// second's; each call's own arenas hold for a device that overlaps them.
+#[test]
+#[ignore = "runs the served graphs on the Metal device through the plugin words"]
+fn every_graph_family_answers_its_bytes_alone_and_in_flight() {
+    const TEXT: &[(&str, u64)] = &[("batch_size", 1), ("text_length", 128)];
+    const DETECTION: &[(&str, u64)] = &[
+        ("DynamicDimension.0", 1),
+        ("DynamicDimension.1", 960),
+        ("DynamicDimension.2", 960),
+    ];
+    const RECOGNITION: &[(&str, u64)] = &[("DynamicDimension.0", 1), ("DynamicDimension.1", 320)];
+    let families: [FamilyGraph; 15] = [
+        (
+            "yunet",
+            "yunet/face_detection_yunet_2023mar.onnx",
+            true,
+            &[],
+        ),
+        ("scrfd", "scrfd/det_500m.onnx", true, &[]),
+        ("yolox-tiny", "yolox/yolox_tiny.onnx", true, &[]),
+        ("yolov8n-pose", "yolov8n-pose/onnx/model.onnx", true, &[]),
+        ("yolo11n-face", "yolo11n-face/model.onnx", true, &[]),
+        (
+            "ppocr-v5-detection",
+            "ppocr-v5-detection/ppocrv5_det.onnx",
+            true,
+            DETECTION,
+        ),
+        (
+            "ppocr-v5-recognition",
+            "ppocr-v5-recognition/ppocrv5_rec.onnx",
+            true,
+            RECOGNITION,
+        ),
+        (
+            "hsemotion",
+            "onnx/hsemotion/enet_b0_8_best_afew.onnx",
+            false,
+            &[],
+        ),
+        ("movenet", "onnx/movenet-lightning/model.onnx", false, &[]),
+        (
+            "palm",
+            "onnx/mediapipe-palm/palm_detection_mediapipe_2023feb.onnx",
+            false,
+            &[],
+        ),
+        (
+            "hand",
+            "onnx/mediapipe-hand/handpose_estimation_mediapipe_2023feb.onnx",
+            false,
+            &[],
+        ),
+        (
+            "supertonic duration",
+            "supertonic-3/onnx/duration_predictor.onnx",
+            true,
+            TEXT,
+        ),
+        (
+            "supertonic text encoder",
+            "supertonic-3/onnx/text_encoder.onnx",
+            true,
+            TEXT,
+        ),
+        (
+            "supertonic estimator",
+            "supertonic-3/onnx/vector_estimator.onnx",
+            true,
+            &[
+                ("batch_size", 1),
+                ("text_length", 128),
+                ("latent_length", 96),
+            ],
+        ),
+        (
+            "supertonic vocoder",
+            "supertonic-3/onnx/vocoder.onnx",
+            true,
+            &[("batch_size", 1), ("latent_length", 96)],
+        ),
+    ];
+    let mut graphs = Vec::new();
+    for (name, relative, cached, bindings) in families {
+        let place = if cached {
+            tenta_test_models::cached(relative)
+        } else {
+            tenta_test_models::path(relative)
+        };
+        match std::fs::read(place) {
+            // the bytes the file is served as here: a profile's cut, a detector's byte input, the recognizer's pick
+            Ok(bytes) => graphs.push((
+                name,
+                tenta_serving::graph::graph_file(bytes, REALIZATION)
+                    .unwrap_or_else(|r| panic!("{name}: {r:?}"))
+                    .0,
+                bindings,
+            )),
+            Err(_) => eprintln!(
+                "SKIPPED in part: {name} is not under {}",
+                if cached {
+                    "the engine's downloaded models"
+                } else {
+                    "the test models"
+                }
+            ),
+        }
+    }
+    assert!(!graphs.is_empty(), "no graph family is on this machine");
+    with_session(|session, source, _charges| {
+        for (name, document, bindings) in &graphs {
+            let bindings: Vec<(String, u64)> = bindings
+                .iter()
+                .map(|(symbol, extent)| ((*symbol).to_owned(), *extent))
+                .collect();
+            let graph = session
+                .load_onnx(source, document, bindings, 4, 2)
+                .unwrap_or_else(|f| panic!("{name}: {:?}", f.cause));
+            let inputs: Vec<Vec<HostTensor>> = (0..4_u64)
+                .map(|k| family_inputs(&graph, 0x9e37_79b9 + 7919 * k))
+                .collect();
+            let views: Vec<Vec<_>> = inputs
+                .iter()
+                .map(|ports| {
+                    ports
+                        .iter()
+                        .enumerate()
+                        .map(|(port, tensor)| tensor.view(port as u32))
+                        .collect()
+                })
+                .collect();
+            let bytes_of = |runs: Vec<tenta_serving::ports::GraphRun>| -> Vec<Vec<Vec<u8>>> {
+                runs.into_iter()
+                    .map(|run| run.outputs.into_iter().map(|o| o.bytes).collect())
+                    .collect()
+            };
+            let alone: Vec<Vec<Vec<u8>>> = views
+                .iter()
+                .map(|view| {
+                    bytes_of(
+                        session
+                            .run_many_on(source, &graph, 0, &[(view.as_slice(), None)])
+                            .unwrap_or_else(|r| panic!("{name}: {r:?}")),
+                    )
+                    .remove(0)
+                })
+                .collect();
+            for a in 0..alone.len() {
+                for b in a + 1..alone.len() {
+                    assert!(
+                        alone[a] != alone[b],
+                        "{name}: inputs {a} and {b} answer differently"
+                    );
+                }
+            }
+            for width in [1_usize, 2] {
+                for swapped in [false, true] {
+                    // the requests of each seat set: the first `width` inputs and the next, or the other way round
+                    let (low, high): (Vec<usize>, Vec<usize>) = if swapped {
+                        ((width..2 * width).collect(), (0..width).collect())
+                    } else {
+                        ((0..width).collect(), (width..2 * width).collect())
+                    };
+                    let call = |which: &[usize]| -> Vec<_> {
+                        which.iter().map(|&k| (views[k].as_slice(), None)).collect()
+                    };
+                    let hold = Hold;
+                    crate::ffi::hold::arm();
+                    let first = session
+                        .enqueue_many_on(source, &graph, 0, &call(&low), 1)
+                        .unwrap_or_else(|r| panic!("{name}: the first call: {r:?}"));
+                    assert!(crate::ffi::hold::disarm(), "{name}: the first call is held");
+                    let second = session
+                        .enqueue_many_on(source, &graph, width as u32, &call(&high), 2)
+                        .unwrap_or_else(|r| panic!("{name}: the second call: {r:?}"));
+                    drop(hold);
+                    let later = bytes_of(
+                        session
+                            .collect_many_on(source, &graph, second)
+                            .unwrap_or_else(|r| panic!("{name}: the second collect: {r:?}")),
+                    );
+                    let earlier = bytes_of(
+                        session
+                            .collect_many_on(source, &graph, first)
+                            .unwrap_or_else(|r| panic!("{name}: the first collect: {r:?}")),
+                    );
+                    for (k, answer) in low.iter().zip(&earlier).chain(high.iter().zip(&later)) {
+                        assert!(
+                            *answer == alone[*k],
+                            "{name}: input {k} in flight (calls of {width}, swapped {swapped}) differs from the input alone"
+                        );
+                    }
+                }
+            }
+            session
+                .release(source, graph)
+                .map_err(|(_, r)| r)
+                .expect("released");
+            eprintln!("{name}: four inputs alone and in flight in either set, bytes equal");
+        }
+    });
 }
