@@ -40,7 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok((module, f))
         };
     let (_m0, conv) = load(g::conv_f32(target, None).map_err(e)?)?;
-    let (_m1, conv_pw) = load(g::conv_pointwise_f32(target, None).map_err(e)?)?;
+    let (_m1, conv_pw) =
+        load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None).map_err(e)?)?;
     let (_m2, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
     let (_m3, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
     let (_m4, kernel) =

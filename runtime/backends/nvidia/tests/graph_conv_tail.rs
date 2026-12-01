@@ -20,11 +20,10 @@ use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
     CONV_MMA_BLOCK, ConvMmaOperands, ConvTail, TailInput, conv_mma, conv_mma_threads,
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
-    ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK, chain_f32, conv_dense_f32,
-    conv_depthwise3_f32, conv_depthwise3_threads, conv_direct3_f32, conv_f32, conv_pointwise_f32,
-    conv_pointwise_half_f32, conv_pointwise_narrow_f32, conv_threads, convtranspose_f32,
-    convtranspose_threads, launch_config, pointwise_half_block, pointwise_half_threads,
-    pointwise_narrow_threads, sigmoid_f32,
+    ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK, PointwiseTile, chain_f32,
+    conv_dense_f32, conv_depthwise3_f32, conv_depthwise3_threads, conv_direct3_f32, conv_f32,
+    conv_pointwise_f32, conv_threads, convtranspose_f32, convtranspose_threads, launch_config,
+    sigmoid_f32,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -876,37 +875,17 @@ fn the_pointwise_tails_answer_the_conv_then_the_chain() {
         (1, 16, 5, 5, 3, 1, 1, 1, 0),
         (3, 130, 9, 11, 33, 1, 1, 1, 0),
     ];
-    check_f32_conv(
-        "pointwise",
-        &|target, tail| conv_pointwise_f32(target, tail).unwrap(),
-        &|outputs, m| {
-            (
-                conv_threads(ConvVariant::Pointwise, outputs, m),
-                GRAPH_KERNEL_BLOCK,
-            )
-        },
-        &shapes,
-    );
-    check_f32_conv(
-        "pointwise narrow",
-        &|target, tail| conv_pointwise_narrow_f32(target, tail).unwrap(),
-        &|outputs, m| (pointwise_narrow_threads(outputs, m), GRAPH_KERNEL_BLOCK),
-        &shapes,
-    );
-    check_f32_conv(
-        "pointwise half",
-        &|target, tail| conv_pointwise_half_f32(target, tail).unwrap(),
-        &|outputs, m| {
-            (
-                pointwise_half_threads(target, outputs, m),
-                pointwise_half_block(target),
-            )
-        },
-        &shapes,
-    );
+    for tile in PointwiseTile::ALL {
+        check_f32_conv(
+            tile.label(),
+            &|target, tail| conv_pointwise_f32(target, tile, tail).unwrap(),
+            &|outputs, m| (tile.threads(target, outputs, m), tile.block(target)),
+            &shapes,
+        );
+    }
 }
 
-/// **Every pointwise tile answers the general Conv's bits**: the wide, the narrow and the half tile (its block the card's target's row) against
+/// **Every pointwise tile answers the general Conv's bits**: each of [`PointwiseTile::ALL`] (the half tile's block the card's target's row) against
 /// `graph_conv_f32` over shapes that leave partial tiles and chunks, a batch of images, Supertonic-3's long sums (2048 channels) and its wide
 /// filter counts, with a bias and without one. Every tile sums the channels of an output in order from `+0.0` and adds the bias last, so the
 /// tile a launch takes moves no bit.
@@ -921,30 +900,13 @@ fn the_pointwise_tiles_answer_the_general_conv() {
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
     let general = load(&card, conv_f32(target, None).unwrap(), &mut keep).unwrap();
-    let tiles = [
-        (
-            "wide",
-            load(&card, conv_pointwise_f32(target, None).unwrap(), &mut keep).unwrap(),
-        ),
-        (
-            "narrow",
-            load(
-                &card,
-                conv_pointwise_narrow_f32(target, None).unwrap(),
-                &mut keep,
-            )
-            .unwrap(),
-        ),
-        (
-            "half",
-            load(
-                &card,
-                conv_pointwise_half_f32(target, None).unwrap(),
-                &mut keep,
-            )
-            .unwrap(),
-        ),
-    ];
+    let tiles: Vec<(PointwiseTile, Function)> = PointwiseTile::ALL
+        .iter()
+        .map(|&tile| {
+            let kernel = conv_pointwise_f32(target, tile, None).unwrap();
+            (tile, load(&card, kernel, &mut keep).unwrap())
+        })
+        .collect();
     // (images, channels, height, width, filters)
     let shapes = [
         (2_u64, 2048_u64, 1_u64, 96_u64, 512_u64),
@@ -995,19 +957,12 @@ fn the_pointwise_tiles_answer_the_general_conv() {
                 GRAPH_KERNEL_BLOCK,
             ),
         );
-        for (label, function) in &tiles {
-            let launch = match *label {
-                "wide" => (
-                    conv_threads(ConvVariant::Pointwise, outputs, m),
-                    GRAPH_KERNEL_BLOCK,
-                ),
-                "narrow" => (pointwise_narrow_threads(outputs, m), GRAPH_KERNEL_BLOCK),
-                _ => (
-                    pointwise_half_threads(target, outputs, m),
-                    pointwise_half_block(target),
-                ),
-            };
-            let got = run(function, launch);
+        for (tile, function) in &tiles {
+            let label = tile.label();
+            let got = run(
+                function,
+                (tile.threads(target, outputs, m), tile.block(target)),
+            );
             let first = got.iter().zip(&want).position(|(a, b)| a != b);
             assert!(
                 first.is_none(),

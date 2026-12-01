@@ -1374,15 +1374,15 @@ pub fn conv_tile3_f32(
     k.finish()
 }
 
-/// Filters (output channels) one block of [`conv_pointwise_f32`] computes.
+/// Filters (output channels) one block of [`PointwiseTile::Wide`] and of [`conv_row_f32`] computes.
 pub const POINTWISE_BLOCK_FILTERS: u64 = 64;
-/// Pixels one block of [`conv_pointwise_f32`] computes.
+/// Pixels one block of [`PointwiseTile::Wide`] and of [`conv_row_f32`] computes.
 pub const POINTWISE_BLOCK_PIXELS: u64 = 32;
 /// Channels one chunk of [`conv_pointwise_f32`] stages in shared memory.
 const POINTWISE_CHUNK: u32 = 16;
 
-/// The threads a launch of [`conv_pointwise_f32`] needs for a Conv with `total` outputs and `filters` output channels: a block of
-/// [`GRAPH_KERNEL_BLOCK`] threads for each tile of [`POINTWISE_BLOCK_FILTERS`] filters by [`POINTWISE_BLOCK_PIXELS`] pixels, so the grid is the tile count.
+/// The threads a launch of the wide tile ([`PointwiseTile::Wide`]) or of [`conv_row_f32`] needs for a Conv with `total` outputs and `filters`
+/// output channels: a block of [`GRAPH_KERNEL_BLOCK`] threads for each tile of [`POINTWISE_BLOCK_FILTERS`] filters by [`POINTWISE_BLOCK_PIXELS`] pixels, so the grid is the tile count.
 #[must_use]
 pub fn pointwise_threads(total: u64, filters: u64) -> u64 {
     let pixels = total / filters.max(1);
@@ -1391,108 +1391,171 @@ pub fn pointwise_threads(total: u64, filters: u64) -> u64 {
         * u64::from(GRAPH_KERNEL_BLOCK)
 }
 
-/// Builds `graph_conv_pointwise_f32`: the parameters of [`conv_f32`] (the same pointers and [`CONV_WORDS`]), for a 1x1 kernel with no padding and
-/// stride 1. **A block of 256 threads computes 64 filters of 32 pixels** (a thread 4 filters by 2 pixels, eight sums), staging 16 channels of the
-/// weights and of the input in shared memory at a time. Every output is still `acc + f32(x * w)` over the channels in order, from `+0.0`, the bias
-/// last, each product and sum rounded on its own: the bits of the reference, with the loads of the weights and the
-/// input shared by the threads of the block instead of repeated by each. Launch [`pointwise_threads`] threads (the grid is the tile count). With a `tail` the kernel also runs that
-/// chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// Builds `graph_conv_pointwise_{tile}_f32` ([`PointwiseTile::label`]): the parameters of [`conv_f32`] (the same pointers and [`CONV_WORDS`]), for
+/// a 1x1 kernel with no padding and stride 1. **A block computes the tile's filters by its pixels** ([`PointwiseTile::shape`]: a thread four or
+/// eight filters by one, two or four pixels), staging 16 channels of the weights and of the input in shared memory at a time. Every output is
+/// still `acc + f32(x * w)` over the channels in order, from `+0.0`, the bias last, each product and sum rounded on its own: the bits of the
+/// reference whatever the tile, with the loads of the weights and the input shared by the threads of the block instead of repeated by each.
+/// Launch [`PointwiseTile::threads`] threads in blocks of [`PointwiseTile::block`] (the grid is the tile count). With a `tail` the kernel also
+/// runs that chain on each result before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
-#[allow(clippy::too_many_lines)]
-pub fn conv_pointwise_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKernel, EmitError> {
-    conv_pointwise_shaped(
-        target,
-        tail.map_or("graph_conv_pointwise_f32", |tail| tail.name.as_str()),
-        2,
-        false,
-        false,
-        (16, 16),
-        false,
-        tail,
-    )
-}
-
-/// Pixels one block of [`conv_pointwise_narrow_f32`] computes.
-pub const POINTWISE_NARROW_BLOCK_PIXELS: u64 = 16;
-
-/// The threads a launch of [`conv_pointwise_narrow_f32`] needs (see [`pointwise_threads`]).
-#[must_use]
-pub fn pointwise_narrow_threads(total: u64, filters: u64) -> u64 {
-    let pixels = total / filters.max(1);
-    pixels.div_ceil(POINTWISE_NARROW_BLOCK_PIXELS)
-        * filters.div_ceil(POINTWISE_BLOCK_FILTERS)
-        * u64::from(GRAPH_KERNEL_BLOCK)
-}
-
-/// Builds `graph_conv_pointwise_narrow_f32`: [`conv_pointwise_f32`] with **a thread one pixel by four filters** (a block 64 filters by 16 pixels), twice the
-/// blocks and half the sums a thread, for the Convs whose wide tiles leave the card's multiprocessors idle. The same arithmetic: every output is the
-/// same ordered sum, so its bits are the wide kernel's.
-///
-/// # Errors
-/// Only a builder error.
-pub fn conv_pointwise_narrow_f32(
+pub fn conv_pointwise_f32(
     target: Target,
+    tile: PointwiseTile,
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
+    let (per_thread, shape, _) = tile.shape(target);
+    let name = format!("graph_conv_pointwise_{}_f32", tile.label());
     conv_pointwise_shaped(
         target,
-        tail.map_or("graph_conv_pointwise_narrow_f32", |tail| tail.name.as_str()),
-        1,
+        tail.map_or(name.as_str(), |tail| tail.name.as_str()),
+        per_thread,
         false,
         false,
-        (16, 16),
+        shape,
         false,
         tail,
     )
 }
 
-/// **A tile of the pointwise Conv's split sum** ([`conv_pointwise_split_f32`]): the block of one of the three pointwise kernels.
+/// **A block of the pointwise Conv** ([`conv_pointwise_f32`], and of its split sum, [`conv_pointwise_split_f32`]). Every tile computes the same
+/// ordered sums, so a tile moves only the time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PointwiseTile {
-    /// [`conv_pointwise_f32`]'s block: 64 filters by 32 pixels.
+    /// 64 filters by 32 pixels, a thread 4 by 2 (256 threads).
     Wide,
-    /// [`conv_pointwise_half_f32`]'s block, the target's row of [`pointwise_small_shape`].
+    /// The target's row of [`pointwise_small_shape`], a thread 4 by 2.
     Half,
-    /// [`conv_pointwise_narrow_f32`]'s block: 64 filters by 16 pixels.
+    /// 64 filters by 16 pixels, a thread 4 by 1 (256 threads).
     Narrow,
+    /// 32 filters by 64 pixels, a thread 4 by 4 (128 threads): sixteen sums a thread, for a launch of many tiles.
+    Deep,
+    /// 16 filters by 32 pixels, a thread 4 by 2 (64 threads).
+    Quarter,
+    /// 16 filters by 16 pixels, a thread 4 by 1 (64 threads): for a launch of few tiles.
+    Slim,
 }
 
 impl PointwiseTile {
     /// Every tile, in a fixed order.
-    pub const ALL: [Self; 3] = [Self::Wide, Self::Half, Self::Narrow];
+    pub const ALL: [Self; 6] = [
+        Self::Wide,
+        Self::Half,
+        Self::Narrow,
+        Self::Deep,
+        Self::Quarter,
+        Self::Slim,
+    ];
 
-    /// `(pixels a thread, (groups of four filters, groups of pixels), threads a block)` on `target`.
+    /// `((filters, pixels) a thread, (groups of filters, groups of pixels), threads a block)` on `target`.
     #[must_use]
-    pub const fn shape(self, target: Target) -> (u32, (u32, u32), u32) {
-        match self {
-            Self::Wide => (2, (16, 16), 256),
-            Self::Narrow => (1, (16, 16), 256),
-            Self::Half => {
-                let (groups, pairs) = pointwise_small_shape(target).0;
-                (2, (groups, pairs), groups * pairs)
-            }
-        }
+    pub const fn shape(self, target: Target) -> ((u32, u32), (u32, u32), u32) {
+        let (per_thread, (groups, pairs)) = match self {
+            Self::Wide => ((4, 2), (16, 16)),
+            Self::Narrow => ((4, 1), (16, 16)),
+            Self::Half => ((4, 2), pointwise_small_shape(target).0),
+            Self::Deep => ((4, 4), (8, 16)),
+            Self::Quarter => ((4, 2), (4, 16)),
+            Self::Slim => ((4, 1), (4, 16)),
+        };
+        (per_thread, (groups, pairs), groups * pairs)
     }
 
-    /// The threads one part of a launch of this tile needs for a Conv with `total` outputs and `filters` output channels (a block a tile).
+    /// Threads of one block of this tile on `target`.
+    #[must_use]
+    pub const fn block(self, target: Target) -> u32 {
+        self.shape(target).2
+    }
+
+    /// The threads one launch (or one part of a split launch) of this tile needs for a Conv with `total` outputs and `filters` output channels
+    /// (a block a tile).
     #[must_use]
     pub fn threads(self, target: Target, total: u64, filters: u64) -> u64 {
-        match self {
-            Self::Wide => pointwise_threads(total, filters),
-            Self::Narrow => pointwise_narrow_threads(total, filters),
-            Self::Half => pointwise_half_threads(target, total, filters),
-        }
+        let (per_thread, shape, _) = self.shape(target);
+        pointwise_tile_threads(total, filters, per_thread, shape)
     }
 
-    const fn label(self) -> &'static str {
+    /// The tile's name in its kernels' names.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Wide => "wide",
             Self::Half => "half",
             Self::Narrow => "narrow",
+            Self::Deep => "deep",
+            Self::Quarter => "quarter",
+            Self::Slim => "slim",
         }
     }
+}
+
+/// Whether [`conv_pointwise_tile_f32`] builds a tile of `per_thread` (filters, pixels) a thread over `(groups, pixel groups)` threads: four or
+/// eight filters and one, two or four pixels a thread, power-of-two groups and blocks, at least as many threads as the block's pixels, and loads
+/// the threads divide.
+#[must_use]
+pub fn pointwise_tile_builds((filters, pixels): (u32, u32), (groups, pairs): (u32, u32)) -> bool {
+    let threads = groups * pairs;
+    let block_pixels = pairs * pixels;
+    // the weights `[16][filters + 4]` and the input `[16][pixels]` of a chunk, within the static shared memory of a block
+    let shared_bytes = 16 * (filters * groups + 4) * 4 + 16 * block_pixels * 4;
+    matches!(filters, 4 | 8)
+        && matches!(pixels, 1 | 2 | 4)
+        && shared_bytes <= 48 * 1024
+        && groups.is_power_of_two()
+        && pairs.is_power_of_two()
+        && threads % 16 == 0
+        && threads >= block_pixels
+        && threads <= 1024
+        && (filters * groups) % (threads / 16) == 0
+        && (16 * block_pixels) % threads == 0
+}
+
+/// The threads a launch of [`conv_pointwise_tile_f32`] needs for a Conv of `total` outputs and `filters` output channels: a block a tile.
+#[must_use]
+pub fn pointwise_tile_threads(
+    total: u64,
+    filters: u64,
+    (per_filters, per_pixels): (u32, u32),
+    (groups, pairs): (u32, u32),
+) -> u64 {
+    let pixels = total / filters.max(1);
+    pixels.div_ceil(u64::from(pairs * per_pixels))
+        * filters.div_ceil(u64::from(per_filters * groups))
+        * u64::from(groups * pairs)
+}
+
+/// Builds `graph_conv_pointwise_{f}x{p}_{g}x{q}_f32`: [`conv_pointwise_f32`] with a thread `f` filters by `p` pixels and a block `g` groups of
+/// filters by `q` groups of pixels ([`pointwise_tile_builds`]): the same ordered sum of every output as the other pointwise kernels, by
+/// construction; the shapes of [`PointwiseTile`] are the ones tests hold to the bits. Launch [`pointwise_tile_threads`] threads in blocks of
+/// `g * q`. The diagnostic of tile shapes (`--example pointwise_rows -- tiles`), which times them and never reads their outputs.
+///
+/// # Errors
+/// A tile [`pointwise_tile_builds`] refuses, or a builder error.
+pub fn conv_pointwise_tile_f32(
+    target: Target,
+    per_thread: (u32, u32),
+    shape: (u32, u32),
+) -> Result<PtxKernel, EmitError> {
+    if !pointwise_tile_builds(per_thread, shape) {
+        return Err(EmitError::BadName(format!(
+            "a pointwise tile of {per_thread:?} a thread over {shape:?} threads"
+        )));
+    }
+    conv_pointwise_shaped(
+        target,
+        &format!(
+            "graph_conv_pointwise_{}x{}_{}x{}_f32",
+            per_thread.0, per_thread.1, shape.0, shape.1
+        ),
+        per_thread,
+        false,
+        false,
+        shape,
+        false,
+        None,
+    )
 }
 
 /// The channels a part of a split sum of `channels` over `parts` parts takes: an equal share rounded up to whole chunks of the kernel's staging
@@ -1506,7 +1569,7 @@ pub fn pointwise_split_span(channels: u64, parts: u64) -> u64 {
         * u64::from(POINTWISE_CHUNK)
 }
 
-/// Builds `graph_conv_pointwise_split_{wide,half,narrow}_f32`: one part of a **split sum** of the pointwise Conv. The pointers `x w out` (no bias)
+/// Builds `graph_conv_pointwise_split_{tile}_f32` ([`PointwiseTile::label`]): one part of a **split sum** of the pointwise Conv. The pointers `x w out` (no bias)
 /// and [`CONV_WORDS`], then `kspan`. The grid is `parts` times the tile's ([`PointwiseTile::threads`]); block `b` is tile `b % tiles` of part
 /// `p = b / tiles`, which sums channels `[p kspan, min((p + 1) kspan, channels))` in order, each `acc + f32(x * w)` from `+0.0` as the unsplit
 /// kernels do, and stores the sum at `out[p total + element]`. [`conv_split_combine_f32`] adds the parts. The parts' count is a function of the
@@ -1519,11 +1582,11 @@ pub fn conv_pointwise_split_f32(
     target: Target,
     tile: PointwiseTile,
 ) -> Result<PtxKernel, EmitError> {
-    let (per_thread_pixels, shape, _) = tile.shape(target);
+    let (per_thread, shape, _) = tile.shape(target);
     conv_pointwise_shaped(
         target,
         &format!("graph_conv_pointwise_split_{}_f32", tile.label()),
-        per_thread_pixels,
+        per_thread,
         false,
         false,
         shape,
@@ -1708,15 +1771,15 @@ pub fn matmul_tiled_block() -> u32 {
     groups * pairs
 }
 
-/// **The shape `(groups of four filters, groups of two pixels)` of [`conv_pointwise_half_f32`]'s block on `target`**, and whether every
-/// pointwise Conv of that target takes it: a row a target. Every shape computes the same ordered sums, so the row moves only the time.
+/// **The shape `(groups of four filters, groups of two pixels)` of [`PointwiseTile::Half`]'s block on `target`**, and whether every
+/// pointwise Conv of that target takes it: a row a target (a target with a [`pointwise_ladder`] row chooses by the ladder instead). Every shape computes the same ordered sums, so the row moves only the time.
 /// Measured by `--example pointwise_rows` (the launches of one Supertonic-3 request and of four vision graphs' pointwise Convs at one and four
 /// images, the median of five alternated rounds):
 ///
 /// | Target | Shape | Always | Why |
 /// |---|---|---|---|
 /// | `Sm121a` | 8 x 16: 128 threads over 32 filters by 32 pixels | yes, but a long sum (see [`pointwise_wide_long_sum`]) | the GB10, 2026-12-01: against the rule of the three tiles, 5.5 to 29.6 % less time a set (Supertonic 9.0 %, YOLOv8n-pose 29.3 % at one image and 14.6 % at four) |
-/// | `Sm86`, `Sm89` | 8 x 8: 64 threads over 32 filters by 16 pixels | no | the 3090's rule of the three tiles: the narrow tile under half a wave of wide blocks (or a wave and a quarter over a short sum), this one under a wave, the wide one past it |
+/// | `Sm86`, `Sm89` | 8 x 8: 64 threads over 32 filters by 16 pixels | no | the 4090's rule of the three tiles: the narrow tile under half a wave of wide blocks (or a wave and a quarter over a short sum), this one under a wave, the wide one past it; on the 3090 the split's half tile |
 #[must_use]
 pub const fn pointwise_small_shape(target: Target) -> ((u32, u32), bool) {
     match target {
@@ -1737,45 +1800,89 @@ pub const fn pointwise_wide_long_sum(target: Target) -> Option<(u64, u64)> {
     }
 }
 
-/// Threads of one block of [`conv_pointwise_half_f32`] on `target`.
-#[must_use]
-pub const fn pointwise_half_block(target: Target) -> u32 {
-    let ((groups, pairs), _) = pointwise_small_shape(target);
-    groups * pairs
-}
-
-/// The threads a launch of [`conv_pointwise_half_f32`] needs on `target` (see [`pointwise_threads`]): a block of [`pointwise_half_block`] threads
-/// for each tile of the shape's filters by its pixels.
-#[must_use]
-pub fn pointwise_half_threads(target: Target, total: u64, filters: u64) -> u64 {
-    let ((groups, pairs), _) = pointwise_small_shape(target);
-    let pixels = total / filters.max(1);
-    pixels.div_ceil(u64::from(2 * pairs))
-        * filters.div_ceil(u64::from(4 * groups))
-        * u64::from(groups * pairs)
-}
-
-/// Builds `graph_conv_pointwise_half_f32`: [`conv_pointwise_f32`] with a **smaller block**, the target's row of [`pointwise_small_shape`] (a thread still
-/// four filters by two pixels): for a Conv whose wide grid fills under a wave of the card, so the work spreads over more multiprocessors, and on a target
-/// whose row says so for every pointwise Conv. The same ordered sums, so the same bits. Launch [`pointwise_half_threads`] threads in blocks of
-/// [`pointwise_half_block`].
+/// **The ladder of a target's unsplit pointwise tiles**: `Some((tiles, quarter waves))` where a pointwise Conv runs the first tile of `tiles`
+/// whose launch has at least `quarter waves / 4` blocks a multiprocessor of the card, or the last tile, `None` on a target that chooses among
+/// [`PointwiseTile::Wide`], [`PointwiseTile::Half`] and [`PointwiseTile::Narrow`] by its own rule. Every tile computes the same ordered sums,
+/// so the ladder moves only the time and may read the launch and the card.
 ///
-/// # Errors
-/// Only a builder error.
-pub fn conv_pointwise_half_f32(
+/// | target | ladder |
+/// | --- | --- |
+/// | `Sm86` | deep (32 filters by 64 pixels, a thread 4 by 4), quarter (16 by 32), slim (16 by 16), from a wave and a quarter. Measured on a 3090 (`--example pointwise_rows -- tiles`, 2026-12-01, every tile of 4 or 8 filters by 1, 2 or 4 pixels a thread over blocks of 64 to 256 threads): the launches of one Supertonic-3 request and of four vision graphs at one and four images 55.6 ms under the rule of the three tiles, 44.2 ms under this ladder, 43.6 ms under the fastest tile of every shape; Supertonic-3's 512 to 2048 at 96 positions two images a launch 69.5 to 50.8 us, at 576 positions 177.3 to 134.0 us (deep; `evidence/TF-P02-104/sm86-pointwise-tile-ladder-20261201.md`) |
+/// | `Sm89`, `Sm121a` | none: the 4090 has not measured the tiles, the GB10 runs its own row of [`pointwise_small_shape`] |
+#[must_use]
+pub const fn pointwise_ladder(target: Target) -> Option<(&'static [PointwiseTile], u64)> {
+    match target {
+        Target::Sm86 => Some((
+            &[
+                PointwiseTile::Deep,
+                PointwiseTile::Quarter,
+                PointwiseTile::Slim,
+            ],
+            5,
+        )),
+        Target::Sm89 | Target::Sm121a => None,
+    }
+}
+
+/// **The tile of an unsplit pointwise Conv** of `channels` channels to `filters` filters, `total` outputs a launch, on a card of `target` with
+/// `sms` multiprocessors: the target's [`pointwise_ladder`], or else its rule of three tiles (the narrow tile under half a wave of wide blocks, or
+/// under a wave and a quarter over a sum of at most 512 channels; the half block under a wave; the wide tile past it; a target whose
+/// [`pointwise_small_shape`] row says always takes the half block but where [`pointwise_wide_long_sum`] gives the wide tile back). Every tile
+/// answers the same bits, so the choice may read the launch and the card.
+#[must_use]
+pub fn pointwise_tile(
     target: Target,
-    tail: Option<&ConvTail>,
-) -> Result<PtxKernel, EmitError> {
-    conv_pointwise_shaped(
-        target,
-        tail.map_or("graph_conv_pointwise_half_f32", |tail| tail.name.as_str()),
-        2,
-        false,
-        false,
-        pointwise_small_shape(target).0,
-        false,
-        tail,
-    )
+    channels: u64,
+    filters: u64,
+    total: u64,
+    sms: u64,
+) -> PointwiseTile {
+    if let Some((tiles, quarter_waves)) = pointwise_ladder(target) {
+        let last = tiles[tiles.len() - 1];
+        return tiles
+            .iter()
+            .copied()
+            .find(|tile| {
+                4 * tile.threads(target, total, filters) / u64::from(tile.block(target))
+                    >= quarter_waves * sms
+            })
+            .unwrap_or(last);
+    }
+    let wide_blocks = PointwiseTile::Wide.threads(target, total, filters) / 256;
+    let long_sum = pointwise_wide_long_sum(target)
+        .is_some_and(|(least, waves)| channels >= least && wide_blocks >= waves * sms);
+    if pointwise_small_shape(target).1 {
+        return if long_sum {
+            PointwiseTile::Wide
+        } else {
+            PointwiseTile::Half
+        };
+    }
+    if wide_blocks < sms / 2
+        || (wide_blocks < sms * 5 / 4 && channels <= POINTWISE_NARROW_MAX_CHANNELS)
+    {
+        PointwiseTile::Narrow
+    } else if wide_blocks < sms {
+        PointwiseTile::Half
+    } else {
+        PointwiseTile::Wide
+    }
+}
+
+/// The longest sum the rule of three tiles ([`pointwise_tile`]) gives the narrow tile under a wave and a quarter of wide blocks.
+const POINTWISE_NARROW_MAX_CHANNELS: u64 = 512;
+
+/// The tiles [`pointwise_tile`] chooses among on `target`: the unsplit pointwise kernels a load of that target builds.
+#[must_use]
+pub const fn pointwise_tiles(target: Target) -> &'static [PointwiseTile] {
+    match pointwise_ladder(target) {
+        Some((tiles, _)) => tiles,
+        None => &[
+            PointwiseTile::Wide,
+            PointwiseTile::Half,
+            PointwiseTile::Narrow,
+        ],
+    }
 }
 
 /// Builds `graph_matmul_tiled_f32`: the arguments of `graph_matmul_f32` (pointers here `x` the right operand, `w` the left, `out`; the same words), the sum
@@ -1788,7 +1895,7 @@ pub fn matmul_tiled_f32(target: Target) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
         "graph_matmul_tiled_f32",
-        2,
+        (4, 2),
         false,
         true,
         MATMUL_TILED_SHAPE,
@@ -1814,7 +1921,7 @@ pub fn conv_row_f32(target: Target) -> Result<PtxKernel, EmitError> {
     conv_pointwise_shaped(
         target,
         "graph_conv_row_f32",
-        2,
+        (4, 2),
         true,
         false,
         (16, 16),
@@ -1827,19 +1934,19 @@ pub fn conv_row_f32(target: Target) -> Result<PtxKernel, EmitError> {
 fn conv_pointwise_shaped(
     target: Target,
     name: &str,
-    per_thread_pixels: u32,
+    (per_thread_filters, per_thread_pixels): (u32, u32),
     rowconv: bool,
     matmul: bool,
     (groups, pairs): (u32, u32),
     split: bool,
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
-    let tp = per_thread_pixels;
-    // a block is `groups` groups of four filters by `pairs` groups of `tp` pixels: 64 filters by 32 pixels with 16 x 16 threads (256), 32 by 32 with 8 x 16
-    // (128), 32 by 16 with 8 x 8 (64)
+    let (fp, tp) = (per_thread_filters, per_thread_pixels);
+    // a block is `groups` groups of `fp` filters by `pairs` groups of `tp` pixels, a thread one of each: the wide tile 64 filters by 32 pixels with
+    // 16 x 16 threads (256), the deep tile 32 by 64 with 8 x 16 (128), the slim tile 16 by 16 with 4 x 16 (64)
     let threads = groups * pairs;
     let block_pixels = u64::from(pairs * tp);
-    let block_filters = 4 * groups;
+    let block_filters = fp * groups;
     // the weight tile is `block_filters` rows of 16 channels: `a_rows` rows a pass, `a_loads` passes a thread
     let a_rows = threads / 16;
     let a_loads = block_filters / a_rows;
@@ -1881,6 +1988,9 @@ fn conv_pointwise_shaped(
     );
     assert!(
         groups.is_power_of_two()
+            && u64::from(threads) >= block_pixels
+            && matches!(fp, 4 | 8)
+            && matches!(tp, 1 | 2 | 4)
             && block_pixels.is_power_of_two()
             && threads % 16 == 0
             && block_filters % a_rows == 0
@@ -2018,7 +2128,7 @@ fn conv_pointwise_shaped(
     k.line(format!("mul.lo.u32 {bp0}, {bx}, {block_pixels};"));
     k.line(format!("and.b32 {tm}, {tid}, {};", groups - 1));
     k.line(format!("shr.u32 {tn}, {tid}, {};", groups.trailing_zeros()));
-    // the weight loads: thread t loads, for r in 0..4, filter row (t / 16) + 16 r of the tile at channel (t % 16) of the chunk
+    // the weight loads: thread t loads, for q in 0..a_loads, filter row (t / 16) + a_rows q of the tile at channel (t % 16) of the chunk
     let (kc, row) = (r(&mut k), r(&mut k));
     k.line(format!("and.b32 {kc}, {tid}, 15;"));
     k.line(format!("shr.u32 {row}, {tid}, 4;"));
@@ -2052,7 +2162,8 @@ fn conv_pointwise_shaped(
         a_global.push(g);
         a_shared.push(s);
     }
-    // the input loads: thread t loads pixel (t % 32) of the tile at channels (t / 32) and (t / 32) + 8 of the chunk
+    // the input loads: thread t loads, for q in 0..b_loads, pixel (t % block_pixels) of the tile at channel (t / block_pixels) + b_rows q of
+    // the chunk
     let (pn, pixel, nimg, pix, bki) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let b_ok = pred(&mut k);
     let b_global = rd(&mut k);
@@ -2083,24 +2194,24 @@ fn conv_pointwise_shaped(
             s
         })
         .collect();
-    // the compute reads: four filters of the thread's group, two pixels of its pair
+    // the compute reads: the `fp` filters of the thread's group, the `tp` pixels of its pixel group
     let (read_a, read_b) = (rd(&mut k), rd(&mut k));
-    k.line(format!("shl.b32 {tmp}, {tm}, 2;"));
+    k.line(format!("shl.b32 {tmp}, {tm}, {};", fp.trailing_zeros()));
     k.line(format!("mad.wide.u32 {read_a}, {tmp}, 4, {sm};"));
     k.line(format!("mul.lo.u32 {tmp}, {tn}, {tp};"));
     k.line(format!("mad.wide.u32 {read_b}, {tmp}, 4, {sm};"));
     k.line(format!("add.u64 {read_b}, {read_b}, {b_base};"));
-    // the sums: acc[i][j] for filter i of four, pixel j of two
-    let acc: Vec<Reg> = (0..4 * tp).map(|_| f32r(&mut k)).collect();
+    // the sums: acc[i][j] for filter i of `fp`, pixel j of `tp`
+    let acc: Vec<Reg> = (0..fp * tp).map(|_| f32r(&mut k)).collect();
     for a in &acc {
         k.line(format!("mov.f32 {a}, 0f00000000;"));
     }
     let (k0, kmax, kk, prod) = (r(&mut k), r(&mut k), r(&mut k), f32r(&mut k));
-    let prods: Vec<Reg> = (0..4 * tp).map(|_| f32r(&mut k)).collect();
+    let prods: Vec<Reg> = (0..fp * tp).map(|_| f32r(&mut k)).collect();
     let (past, more, ok_load) = (pred(&mut k), pred(&mut k), pred(&mut k));
     let (kg, plane_bytes, ra, rb, knext) =
         (r(&mut k), rd(&mut k), rd(&mut k), rd(&mut k), r(&mut k));
-    let av: Vec<Reg> = (0..4).map(|_| f32r(&mut k)).collect();
+    let av: Vec<Reg> = (0..fp).map(|_| f32r(&mut k)).collect();
     let bv: Vec<Reg> = (0..tp).map(|_| f32r(&mut k)).collect();
     k.line(format!("mul.wide.u32 {plane_bytes}, {plane}, 4;"));
     match kbeg {
@@ -2168,15 +2279,26 @@ fn conv_pointwise_shaped(
     k.line(format!("setp.lt.u32 {more}, {kmax}, {POINTWISE_CHUNK};"));
     k.line(format!("@{more} bra LK;"));
     for step in 0..POINTWISE_CHUNK {
-        k.line(format!(
-            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{ra}+{}];",
-            av[0],
-            av[1],
-            av[2],
-            av[3],
-            step * a_stride * 4
-        ));
-        if tp == 2 {
+        for (v, four) in av.chunks(4).enumerate() {
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{ra}+{}];",
+                four[0],
+                four[1],
+                four[2],
+                four[3],
+                step * a_stride * 4 + 16 * v as u32
+            ));
+        }
+        if tp == 4 {
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{rb}+{}];",
+                bv[0],
+                bv[1],
+                bv[2],
+                bv[3],
+                step * b_stride * 4
+            ));
+        } else if tp == 2 {
             k.line(format!(
                 "ld.shared.v2.f32 {{{}, {}}}, [{rb}+{}];",
                 bv[0],
@@ -2191,7 +2313,7 @@ fn conv_pointwise_shaped(
             ));
         }
         // every product of the step first (each in a register of its own), then the sums: the multiplies do not wait for the adds before them
-        for i in 0..4 {
+        for i in 0..fp as usize {
             for j in 0..tp as usize {
                 k.line(format!(
                     "mul.rn.f32 {}, {}, {};",
@@ -2201,7 +2323,7 @@ fn conv_pointwise_shaped(
                 ));
             }
         }
-        for n in 0..4 * tp as usize {
+        for n in 0..(fp * tp) as usize {
             k.line(format!("add.rn.f32 {0}, {0}, {1};", acc[n], prods[n]));
         }
     }
@@ -2209,11 +2331,23 @@ fn conv_pointwise_shaped(
     k.label("LK")?;
     k.line(format!("setp.ge.u32 {more}, {kk}, {kmax};"));
     k.line(format!("@{more} bra LKEND;"));
-    k.line(format!(
-        "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{ra}];",
-        av[0], av[1], av[2], av[3]
-    ));
-    if tp == 2 {
+    for (v, four) in av.chunks(4).enumerate() {
+        let at = if v == 0 {
+            String::new()
+        } else {
+            format!("+{}", 16 * v)
+        };
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{ra}{at}];",
+            four[0], four[1], four[2], four[3]
+        ));
+    }
+    if tp == 4 {
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{rb}];",
+            bv[0], bv[1], bv[2], bv[3]
+        ));
+    } else if tp == 2 {
         k.line(format!(
             "ld.shared.v2.f32 {{{}, {}}}, [{rb}];",
             bv[0], bv[1]
@@ -2221,7 +2355,7 @@ fn conv_pointwise_shaped(
     } else {
         k.line(format!("ld.shared.f32 {}, [{rb}];", bv[0]));
     }
-    for i in 0..4 {
+    for i in 0..fp as usize {
         for j in 0..tp as usize {
             k.line(format!("mul.rn.f32 {prod}, {}, {};", av[i], bv[j]));
             k.line(format!(
@@ -2239,7 +2373,7 @@ fn conv_pointwise_shaped(
     k.line(format!("mov.u32 {k0}, {knext};"));
     k.line("bra LCHUNK;");
     k.label("LEPI")?;
-    // the bias last, then the store of the eight sums that are inside the tensor
+    // the bias last, then the store of the thread's `fp * tp` sums that are inside the tensor
     let (no_bias, bsum, oi, m, p2, n2, pix2) = (
         pred(&mut k),
         f32r(&mut k),
@@ -2257,8 +2391,8 @@ fn conv_pointwise_shaped(
         rd(&mut k),
     );
     k.line(format!("setp.eq.u32 {no_bias}, {has_bias}, 0;"));
-    for i in 0..4_u32 {
-        k.line(format!("shl.b32 {m}, {tm}, 2;"));
+    for i in 0..fp {
+        k.line(format!("shl.b32 {m}, {tm}, {};", fp.trailing_zeros()));
         k.line(format!("add.u32 {m}, {m}, {bm0};"));
         k.line(format!("add.u32 {m}, {m}, {i};"));
         k.line(format!("setp.lt.u32 {valid_m}, {m}, {filters};"));
@@ -6586,26 +6720,104 @@ mod tests {
         assert_eq!(pointwise_wide_long_sum(Target::Sm121a), Some((1024, 2)));
         assert_eq!(pointwise_wide_long_sum(Target::Sm86), None);
         assert_eq!(pointwise_wide_long_sum(Target::Sm89), None);
-        assert_eq!(pointwise_half_block(Target::Sm121a), 128);
-        assert_eq!(pointwise_half_block(Target::Sm86), 64);
+        assert_eq!(PointwiseTile::Half.block(Target::Sm121a), 128);
+        assert_eq!(PointwiseTile::Half.block(Target::Sm86), 64);
         // 512 filters of 192 pixels: 16 x 6 tiles of 32 by 32 on the GB10, 16 x 12 of 32 by 16 elsewhere
         assert_eq!(
-            pointwise_half_threads(Target::Sm121a, 512 * 192, 512),
+            PointwiseTile::Half.threads(Target::Sm121a, 512 * 192, 512),
             16 * 6 * 128
         );
         assert_eq!(
-            pointwise_half_threads(Target::Sm86, 512 * 192, 512),
+            PointwiseTile::Half.threads(Target::Sm86, 512 * 192, 512),
             16 * 12 * 64
         );
         // a partial tile of filters and of pixels still has its block
         assert_eq!(
-            pointwise_half_threads(Target::Sm121a, 33 * 33, 33),
+            PointwiseTile::Half.threads(Target::Sm121a, 33 * 33, 33),
             2 * 2 * 128
         );
         assert_eq!(matmul_tiled_block(), 64);
         assert_eq!(matmul_tiled_blocks(32, 16, 1), 1);
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-            assert!(conv_pointwise_half_f32(target, None).is_ok(), "{target:?}");
+            for tile in PointwiseTile::ALL {
+                let (per_thread, shape, threads) = tile.shape(target);
+                assert!(pointwise_tile_builds(per_thread, shape), "{tile:?}");
+                assert_eq!(threads, shape.0 * shape.1);
+                assert!(
+                    conv_pointwise_f32(target, tile, None).is_ok(),
+                    "{target:?} {tile:?}"
+                );
+            }
+        }
+    }
+
+    /// **A pointwise Conv's tile is its target's ladder, else the rule of three tiles.** The 3090 takes the deep tile from a wave and a quarter of
+    /// its blocks, then the quarter tile, then the slim tile; the 4090 keeps the rule of three tiles by waves of wide blocks; the GB10 its half
+    /// block but a long sum over two waves. The tiles a load builds are the ones the rule can name.
+    ///
+    /// **Mutation caught.** A ladder rung moved or its waves changed, the ladder's blocks counted by another tile, a target given another's rule.
+    #[test]
+    fn a_pointwise_tile_follows_the_targets_ladder() {
+        let sms = 82;
+        // Supertonic-3's 512 to 2048 at 96 positions, two images: 3 x 32 deep tiles of 64 pixels by 32 filters = 192 blocks, past 102.5
+        assert_eq!(
+            pointwise_tile(Target::Sm86, 512, 2048, 2048 * 192, sms),
+            PointwiseTile::Deep
+        );
+        // 512 to 144 at 96, two images: 3 x 5 = 15 deep blocks; 6 x 9 = 54 quarter blocks; 12 x 9 = 108 slim blocks
+        assert_eq!(
+            pointwise_tile(Target::Sm86, 512, 144, 144 * 192, sms),
+            PointwiseTile::Slim
+        );
+        // 256 to 1024 at 90: 2 x 32 = 64 deep blocks, 3 x 64 = 192 quarter blocks
+        assert_eq!(
+            pointwise_tile(Target::Sm86, 256, 1024, 1024 * 90, sms),
+            PointwiseTile::Quarter
+        );
+        // the edge: 103 deep blocks take the deep tile, 102 do not (4 x 102 < 5 x 82 <= 4 x 103)
+        assert_eq!(
+            pointwise_tile(Target::Sm86, 64, 32, 32 * 64 * 103, sms),
+            PointwiseTile::Deep
+        );
+        assert_eq!(
+            pointwise_tile(Target::Sm86, 64, 32, 32 * 64 * 102, sms),
+            PointwiseTile::Quarter
+        );
+        // the 4090 (128 multiprocessors) by waves of wide blocks: 3 x 32 = 96 wide blocks of 1024 to 2048 at 96 pixels is under a wave (the
+        // narrow tile takes it only over a sum of at most 512 channels)
+        assert_eq!(
+            pointwise_tile(Target::Sm89, 1024, 2048, 2048 * 96, 128),
+            PointwiseTile::Half
+        );
+        assert_eq!(
+            pointwise_tile(Target::Sm89, 512, 2048, 2048 * 192, 128),
+            PointwiseTile::Wide
+        );
+        assert_eq!(
+            pointwise_tile(Target::Sm89, 512, 144, 144 * 192, 128),
+            PointwiseTile::Narrow
+        );
+        // the GB10 (48 multiprocessors): the half block, the wide tile for a sum of 1024 over two waves of wide blocks
+        assert_eq!(
+            pointwise_tile(Target::Sm121a, 512, 2048, 2048 * 192, 48),
+            PointwiseTile::Half
+        );
+        assert_eq!(
+            pointwise_tile(Target::Sm121a, 2048, 512, 512 * 384, 48),
+            PointwiseTile::Wide
+        );
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for (channels, filters, total, sms) in [
+                (512, 2048, 2048 * 576, 82),
+                (16, 1, 33600, 48),
+                (384, 96, 96 * 169, 128),
+            ] {
+                let tile = pointwise_tile(target, channels, filters, total, sms);
+                assert!(
+                    pointwise_tiles(target).contains(&tile),
+                    "{target:?} {tile:?}"
+                );
+            }
         }
     }
 
@@ -7207,18 +7419,24 @@ mod tests {
             ],
         };
         type Build = fn(Target, Option<&ConvTail>) -> Result<PtxKernel, EmitError>;
-        let builders: [Build; 6] = [
-            conv_f32,
-            conv_dense_f32,
-            conv_direct3_f32,
-            conv_pointwise_f32,
-            conv_pointwise_narrow_f32,
-            conv_pointwise_half_f32,
-        ];
+        let builders: [Build; 3] = [conv_f32, conv_dense_f32, conv_direct3_f32];
         for target in [Target::Sm86, Target::Sm121a] {
-            for build in builders {
-                let plain = build(target, None).unwrap();
-                let fused = build(target, Some(&tail)).unwrap();
+            let pointwise = PointwiseTile::ALL.map(|tile| {
+                (
+                    conv_pointwise_f32(target, tile, None).unwrap(),
+                    conv_pointwise_f32(target, tile, Some(&tail)).unwrap(),
+                )
+            });
+            let built = builders
+                .iter()
+                .map(|build| {
+                    (
+                        build(target, None).unwrap(),
+                        build(target, Some(&tail)).unwrap(),
+                    )
+                })
+                .chain(pointwise);
+            for (plain, fused) in built {
                 assert_eq!(fused.descriptor.name, "graph_conv_tail_probe");
                 assert_ne!(plain.descriptor.name, fused.descriptor.name);
                 let (plain_text, text) = (plain.image.text(), fused.image.text());

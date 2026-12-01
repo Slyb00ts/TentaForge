@@ -53,8 +53,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok((module, f))
         };
     let (_m0, conv) = load(g::conv_f32(target, None).map_err(e)?)?;
-    let (_mpw, conv_pw) = load(g::conv_pointwise_f32(target, None).map_err(e)?)?;
-    let (_mpn, conv_pn) = load(g::conv_pointwise_narrow_f32(target, None).map_err(e)?)?;
+    let (_mpw, conv_pw) =
+        load(g::conv_pointwise_f32(target, g::PointwiseTile::Wide, None).map_err(e)?)?;
+    let mut conv_tiles = Vec::new();
+    for tile in g::PointwiseTile::ALL {
+        conv_tiles.push((
+            tile,
+            load(g::conv_pointwise_f32(target, tile, None).map_err(e)?)?,
+        ));
+    }
     let (_mrw, conv_rw) = load(g::conv_row_f32(target).map_err(e)?)?;
     let (_mx3, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
     let (_mdn, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
@@ -810,17 +817,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let line = format!("{} [{} outputs] {variant:?}", t.name, total);
         mismatch(&line, &got, &want, &mut failures);
         if variant == g::ConvVariant::Pointwise {
-            // the narrow tile (a thread one pixel by four filters) answers the same bits as the wide one
-            let narrow = g::launch_config(g::pointwise_narrow_threads(total, t.m))?;
-            conv_pn.launch(narrow.grid, narrow.block, 0, &a, None)?;
-            card.synchronize()?;
-            let same = down(&out, total as usize * 4)?;
-            mismatch(
-                "    (the narrow pointwise tile)",
-                &same,
-                &want,
-                &mut failures,
-            );
+            // every pointwise tile answers the same bits as the wide one
+            for (tile, (_, function)) in &conv_tiles {
+                let block = tile.block(target);
+                let blocks = tile.threads(target, total, t.m) / u64::from(block);
+                function.launch([blocks as u32, 1, 1], [block, 1, 1], 0, &a, None)?;
+                card.synchronize()?;
+                let same = down(&out, total as usize * 4)?;
+                mismatch(
+                    &format!("    (the {} pointwise tile)", tile.label()),
+                    &same,
+                    &want,
+                    &mut failures,
+                );
+            }
         }
         if t.group == 1
             && t.k[0] == 1

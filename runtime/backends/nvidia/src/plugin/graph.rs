@@ -992,11 +992,8 @@ enum Which {
     ConvMma(conv_mma::ConvMmaOperands),
     Mul,
     ConcatCopy,
-    ConvPointwise,
-    /// The pointwise kernel with a thread one pixel by four filters (twice the blocks), for a Conv whose wide tiles leave multiprocessors idle.
-    ConvPointwiseNarrow,
-    /// The pointwise kernel with blocks of 128 threads (32 filters by 32 pixels).
-    ConvPointwiseHalf,
+    /// The pointwise kernel of a tile (`kernels::pointwise_tile`).
+    ConvPointwise(kernels::PointwiseTile),
     /// A pointwise Conv whose sum runs in parts (`kernels::pointwise_split`): the tile's split kernel over the parts, then the combine (the
     /// launch's function, which takes the Conv's epilogue).
     ConvPointwiseSplit(kernels::PointwiseTile, u32),
@@ -1080,9 +1077,8 @@ struct Kernels {
     mul: Function,
     concat_copy: Function,
     conv: Function,
-    conv_pointwise: Function,
-    conv_pointwise_narrow: Function,
-    conv_pointwise_half: Function,
+    /// The pointwise kernels, one for each tile the target's rule names ([`kernels::pointwise_tiles`]).
+    conv_pointwise: Vec<(kernels::PointwiseTile, Function)>,
     /// The split pointwise kernels, one for each tile the target's split rows name ([`kernels::pointwise_split_tiles`]).
     conv_pointwise_split: Vec<(kernels::PointwiseTile, Function)>,
     /// The sum of a split pointwise Conv's parts, with no epilogue.
@@ -1171,9 +1167,10 @@ impl Kernels {
             mul: load(kernels::mul_f32(target))?,
             concat_copy: load(kernels::concat_copy_f32(target))?,
             conv: load(kernels::conv_f32(target, None))?,
-            conv_pointwise: load(kernels::conv_pointwise_f32(target, None))?,
-            conv_pointwise_narrow: load(kernels::conv_pointwise_narrow_f32(target, None))?,
-            conv_pointwise_half: load(kernels::conv_pointwise_half_f32(target, None))?,
+            conv_pointwise: kernels::pointwise_tiles(target)
+                .iter()
+                .map(|&tile| Ok((tile, load(kernels::conv_pointwise_f32(target, tile, None))?)))
+                .collect::<Result<_, NvidiaGraphError>>()?,
             conv_pointwise_split: kernels::pointwise_split_tiles(target)
                 .iter()
                 .map(|&tile| Ok((tile, load(kernels::conv_pointwise_split_f32(target, tile))?)))
@@ -1254,9 +1251,12 @@ impl Kernels {
             Which::Mul => &self.mul,
             Which::ConcatCopy => &self.concat_copy,
             Which::Conv => &self.conv,
-            Which::ConvPointwise => &self.conv_pointwise,
-            Which::ConvPointwiseNarrow => &self.conv_pointwise_narrow,
-            Which::ConvPointwiseHalf => &self.conv_pointwise_half,
+            // a tile the target's rule never names is refused where the launch is issued (`launch_all`)
+            Which::ConvPointwise(tile) => self
+                .conv_pointwise
+                .iter()
+                .find(|(row, _)| *row == tile)
+                .map_or(&self.conv, |(_, function)| function),
             // the combine: the split kernel is looked up by its tile where the launch is issued (`launch_all`)
             Which::ConvPointwiseSplit(..) => &self.conv_split_combine,
             Which::ConvRow => &self.conv_row,
@@ -1361,9 +1361,6 @@ struct Prepared {
 fn replay_enabled() -> bool {
     !crate::diagnostics::kernel_profile_on()
 }
-
-/// ... and at most this many input channels (a long sum a thread favours the wide tile's reuse).
-const POINTWISE_NARROW_MAX_CHANNELS: u64 = 512;
 
 /// A MatMul with at least this long a sum runs the tiled kernel.
 const MATMUL_TILED_MIN_K: u64 = 32;
@@ -1776,17 +1773,13 @@ fn tail_kernel(
             tail.name = format!("graph_conv_tile3_f32_tail_{}", built.len());
             kernels::conv_tile3_f32(target, tile, Some(&tail))
         }
-        Which::ConvPointwise => {
-            tail.name = format!("graph_conv_pointwise_f32_tail_{}", built.len());
-            kernels::conv_pointwise_f32(target, Some(&tail))
-        }
-        Which::ConvPointwiseNarrow => {
-            tail.name = format!("graph_conv_pointwise_narrow_f32_tail_{}", built.len());
-            kernels::conv_pointwise_narrow_f32(target, Some(&tail))
-        }
-        Which::ConvPointwiseHalf => {
-            tail.name = format!("graph_conv_pointwise_half_f32_tail_{}", built.len());
-            kernels::conv_pointwise_half_f32(target, Some(&tail))
+        Which::ConvPointwise(tile) => {
+            tail.name = format!(
+                "graph_conv_pointwise_{}_f32_tail_{}",
+                tile.label(),
+                built.len()
+            );
+            kernels::conv_pointwise_f32(target, tile, Some(&tail))
         }
         // a split Conv's epilogue runs in its combine, which does not depend on the parts or the tile
         Which::ConvPointwiseSplit(..) => {
@@ -2007,6 +2000,14 @@ fn launch_all(
         {
             return Err(NvidiaGraphError::Invalid("the matrix-unit kernel"));
         }
+        if let Which::ConvPointwise(tile) = launch.kernel
+            && launch.function.is_none()
+            && !kernels.conv_pointwise.iter().any(|(row, _)| *row == tile)
+        {
+            return Err(NvidiaGraphError::Invalid(
+                "a pointwise tile the target's rule does not name",
+            ));
+        }
         if let Which::ConvTile3(tile) = launch.kernel
             && launch.function.is_none()
             && !kernels.conv_tile3.iter().any(|(row, _)| *row == tile)
@@ -2021,9 +2022,7 @@ fn launch_all(
             .unwrap_or_else(|| kernels.of(launch.kernel));
         match launch.kernel {
             Which::Conv
-            | Which::ConvPointwise
-            | Which::ConvPointwiseNarrow
-            | Which::ConvPointwiseHalf
+            | Which::ConvPointwise(_)
             | Which::ConvPointwiseSplit(..)
             | Which::ConvRow
             | Which::ConvDepthwise3
@@ -3563,7 +3562,9 @@ fn prepare(
                         );
                         launch.kernel = match variant {
                             kernels::ConvVariant::General => Which::Conv,
-                            kernels::ConvVariant::Pointwise => Which::ConvPointwise,
+                            kernels::ConvVariant::Pointwise => {
+                                Which::ConvPointwise(kernels::PointwiseTile::Wide)
+                            }
                             kernels::ConvVariant::Depthwise3 => Which::ConvDepthwise3,
                             kernels::ConvVariant::Dense => Which::ConvDense,
                             kernels::ConvVariant::Direct3 => Which::ConvDirect3,
@@ -3607,31 +3608,13 @@ fn prepare(
                             launch.kernel = Which::ConvRow;
                             launch.total = kernels::pointwise_threads(total, m);
                         }
-                        // a wide tile count that leaves multiprocessors idle gets the narrow tile; a target whose row says so runs the small
-                        // block for every pointwise Conv but a long sum over waves of wide blocks (every tile answers the same bits)
+                        // the pointwise tile is the target's rule over the launch and the card (`kernels::pointwise_tile`; every tile answers
+                        // the same bits)
                         if variant == kernels::ConvVariant::Pointwise {
-                            let wide_blocks = launch.total / 256;
-                            let long_sum = kernels::pointwise_wide_long_sum(target).is_some_and(
-                                |(channels, waves)| c >= channels && wide_blocks >= waves * sms,
-                            );
-                            let always = kernels::pointwise_small_shape(target).1;
-                            let narrow = !always
-                                && (wide_blocks < sms / 2
-                                    || (wide_blocks < sms * 5 / 4
-                                        && c <= POINTWISE_NARROW_MAX_CHANNELS));
-                            let half = if always {
-                                !long_sum
-                            } else {
-                                !narrow && wide_blocks < sms
-                            };
-                            if narrow {
-                                launch.kernel = Which::ConvPointwiseNarrow;
-                                launch.total = kernels::pointwise_narrow_threads(total, m);
-                            } else if half {
-                                launch.kernel = Which::ConvPointwiseHalf;
-                                launch.total = kernels::pointwise_half_threads(target, total, m);
-                                launch.block = kernels::pointwise_half_block(target);
-                            }
+                            let tile = kernels::pointwise_tile(target, c, m, total, sms);
+                            launch.kernel = Which::ConvPointwise(tile);
+                            launch.total = tile.threads(target, total, m);
+                            launch.block = tile.block(target);
                         }
                         // a pointwise Conv whose sum is long beside the tiles of one image runs in parts, then their ordered sum: the parts are a
                         // function of the target and the shape of one image only (`kernels::pointwise_split`; `tests/graph_conv_split.rs`)

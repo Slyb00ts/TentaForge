@@ -743,9 +743,7 @@ fn the_detectors_launches_are_the_loads_plan() {
                     | Which::ConvDense
                     | Which::ConvDirect3
                     | Which::ConvTile3(_)
-                    | Which::ConvPointwise
-                    | Which::ConvPointwiseNarrow
-                    | Which::ConvPointwiseHalf
+                    | Which::ConvPointwise(_)
                     | Which::ConvDepthwise3
                     | Which::ConvMma(_)
             );

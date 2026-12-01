@@ -66,9 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CONV_MMA_BLOCK, ConvMmaOperands, conv_mma, conv_mma_threads, matmul_mma, matmul_mma_blocks,
     };
     use tenta_backend_nvidia::emitter::kernels::graph_program::{
-        GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_pointwise_half_f32, conv_row_f32, matmul_f32,
-        matmul_tiled_block, matmul_tiled_blocks, matmul_tiled_f32, pointwise_half_block,
-        pointwise_half_threads, pointwise_small_shape, pointwise_threads, pointwise_wide_long_sum,
+        GRAPH_KERNEL_BLOCK, conv_pointwise_f32, conv_row_f32, matmul_f32, matmul_tiled_block,
+        matmul_tiled_blocks, matmul_tiled_f32, pointwise_small_shape, pointwise_threads,
+        pointwise_tile, pointwise_tiles,
     };
     use tenta_backend_nvidia::kernel::Target;
 
@@ -87,8 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep.push(module);
         Ok(function)
     };
-    let wide = load(conv_pointwise_f32(target, None))?;
-    let half = load(conv_pointwise_half_f32(target, None))?;
+    let mut tiles = Vec::new();
+    for &tile in pointwise_tiles(target) {
+        tiles.push((tile, load(conv_pointwise_f32(target, tile, None))?));
+    }
     let row = load(conv_row_f32(target))?;
     let modes = [
         ("f16", load(conv_mma(target, ConvMmaOperands::Half, None))?),
@@ -157,22 +159,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // the f32 kernel the plugin runs on the GB10: a 1x1 product on the small block but a long sum over two waves (the wide tile);
         // a one-row kernel on the row Conv
         let f32_launch = if kernel == 1 {
-            let wide_blocks = pointwise_threads(total, m) / 256;
-            let long_sum = pointwise_wide_long_sum(target)
-                .is_some_and(|(channels, waves)| c >= channels && wide_blocks >= waves * sms);
-            if long_sum {
-                ("wide", &wide, (wide_blocks as u32, GRAPH_KERNEL_BLOCK))
-            } else {
-                let block = pointwise_half_block(target);
+            let tile = pointwise_tile(target, c, m, total, sms);
+            let function = &tiles
+                .iter()
+                .find(|(row, _)| *row == tile)
+                .ok_or("a tile the rule names is built")?
+                .1;
+            let block = tile.block(target);
+            (
+                tile.label(),
+                function,
                 (
-                    "half",
-                    &half,
-                    (
-                        (pointwise_half_threads(target, total, m) / u64::from(block)) as u32,
-                        block,
-                    ),
-                )
-            }
+                    (tile.threads(target, total, m) / u64::from(block)) as u32,
+                    block,
+                ),
+            )
         } else {
             (
                 "row",
