@@ -6077,6 +6077,13 @@ extern "C" fn encode(
         {
             return Status::UNSUPPORTED;
         }
+        // the fixture lays out no first position (ABI 68): it declares no `model-encode-first` and refuses the code first
+        if inputs
+            .iter()
+            .any(|input| input.output == crate::plugin::repr::ENCODE_OUTPUT_FIRST_HIDDEN)
+        {
+            return Status::UNSUPPORTED;
+        }
         let Ok(destinations) = ffi::read_slice(function, outputs) else {
             return Status::INVALID;
         };

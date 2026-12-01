@@ -3385,6 +3385,10 @@ extern "C" fn encode(
         ) else {
             return Status::INVALID;
         };
+        // ABI 68: no first position is laid out here (`model-encode-first` undeclared)
+        if tenta_device::plugin::repr::names_first_hidden(&inputs) {
+            return Status::UNSUPPORTED;
+        }
         // ABI 19's mean pooling is declared (`model_encode_mean`, TF-P02-079 Nemotron): the mixed
         // engine averages every position's normalized row on the card. The code's own rule — no
         // selection beside it — is `admit`'s, below.

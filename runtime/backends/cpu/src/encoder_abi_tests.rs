@@ -241,7 +241,7 @@ fn late_malformed_batch_rows_leave_every_answer_and_resident_promise_untouched()
         row(&too_long, ENCODE_OUTPUT_HIDDEN, &[]),
         row(&tokens, ENCODE_OUTPUT_SELECTED_LOGITS, &invalid_id),
         row(&[], ENCODE_OUTPUT_HIDDEN, &[]),
-        row(&tokens, 4, &[]),
+        row(&tokens, 5, &[]),
         reserved,
         short,
     ];

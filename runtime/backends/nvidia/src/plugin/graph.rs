@@ -248,14 +248,17 @@ struct Plan {
     /// The Pads the shared planner folded (`fold_pads`): each Conv node that reads its Pad's input, with the padding it runs with,
     /// `[top, left, bottom, right]`.
     pads: BTreeMap<usize, [u64; 4]>,
-    /// The part of a seat's buffer a split pointwise Conv writes its parts to (`kernels::pointwise_split`), `(offset, bytes)`: the largest any
-    /// Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none splits ([`with_split_region`]).
+    /// The part of a seat's buffer a split Conv writes its parts to (`kernels::pointwise_split`, `conv_mma::conv_mma_split_rule`),
+    /// `(offset, bytes)`: the largest any Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none
+    /// splits ([`with_split_region`]).
     split_region: (u64, u64),
 }
 
-/// **A load's plan with the part of the seat a split pointwise Conv writes its parts to**, on `target`: every pointwise Conv of the list at
-/// its largest dimensions bounds its parts ([`kernels::pointwise_split_elements`] an image, times its largest image count), and the largest
-/// of them is placed after the ports. One part of the seat serves every split, since a seat's launches run one after another.
+/// **A load's plan with the part of the seat a split Conv writes its parts to**, on `target`: every pointwise Conv of the list at its
+/// largest dimensions bounds its parts ([`kernels::pointwise_split_elements`] an image, times its largest image count), and so does every
+/// one-group Conv the matrix unit's rows could split ([`conv_mma::conv_mma_split_elements`]); the largest of them is placed after the ports.
+/// The matrix unit's share is reserved whatever the plan's operands: the plan arrives after the begin, where the seats are charged. One part
+/// of the seat serves every split, since a seat's launches run one after another.
 fn with_split_region(
     mut plan: Plan,
     program: &GraphProgram,
@@ -293,6 +296,18 @@ fn with_split_region(
         else {
             continue;
         };
+        // the matrix unit's split of a one-group Conv: its shares at the largest image size the rows split, whatever the plan's operands
+        // (the plan is set after the begin, the region is charged at it)
+        if *group == 1 {
+            let elements = conv_mma::conv_mma_split_elements(
+                target,
+                c.saturating_mul(kernel[0]).saturating_mul(kernel[1]),
+                m,
+                ho.saturating_mul(wo),
+            )
+            .saturating_mul(images);
+            most = most.max(elements.saturating_mul(4));
+        }
         if kernels::conv_variant_dilated(*group, *kernel, *pads, *strides, *dilations, c, m)
             != kernels::ConvVariant::Pointwise
         {
@@ -938,7 +953,7 @@ struct Launch {
     block: u32,
     /// The kernel of a fused chain (`Which::Chain`), built for the load's binding.
     function: Option<Arc<Function>>,
-    /// Where a split pointwise Conv (`Which::ConvPointwiseSplit`) writes its parts, and their bytes.
+    /// Where a split Conv (`Which::ConvPointwiseSplit`, `Which::ConvMmaSplit`) writes its parts, and their bytes.
     scratch: Option<(Place, u64)>,
 }
 
@@ -990,6 +1005,10 @@ enum Which {
     /// The implicit GEMM on the matrix unit over 16-bit operands (`graph_conv_mma`), for a one-group Conv when the load's plan asks for 16-bit operands.
     /// The matrix unit's one-group Conv over its operands.
     ConvMma(conv_mma::ConvMmaOperands),
+    /// The matrix unit's one-group Conv cut along its sum (`conv_mma::conv_mma_split_rule`): the load's split kernel (`Kernels::conv_mma_split`,
+    /// of the plan's operands) writes the shares, `S` of them, each `split_k` terms of the sum long, to the launch's scratch, then the combine
+    /// (the launch's function, which takes the Conv's epilogue) adds them in order with the bias. `(S, split_k)`.
+    ConvMmaSplit(u32, u32),
     Mul,
     ConcatCopy,
     /// The pointwise kernel of a tile (`kernels::pointwise_tile`).
@@ -1093,6 +1112,8 @@ struct Kernels {
     conv_tile3: Vec<(kernels::Tile3, Function)>,
     /// The matrix-unit Conv; none when the plan asks for `f32`.
     conv_mma: Option<Arc<Function>>,
+    /// The matrix-unit Conv cut along its sum (`conv_mma::conv_mma_split`), of the same operands; none when the plan asks for `f32`.
+    conv_mma_split: Option<Function>,
     /// The matrix-unit MatMul; only under one `f16` term an operand (the pairs keep a MatMul exact).
     matmul_mma: Option<Arc<Function>>,
     pool: Function,
@@ -1188,6 +1209,9 @@ impl Kernels {
             conv_mma: operands
                 .map(|operands| load(conv_mma::conv_mma(target, operands, None)).map(Arc::new))
                 .transpose()?,
+            conv_mma_split: operands
+                .map(|operands| load(conv_mma::conv_mma_split(target, operands)))
+                .transpose()?,
             matmul_mma: operands
                 .filter(|operands| *operands == conv_mma::ConvMmaOperands::Half)
                 .map(|operands| load(conv_mma::matmul_mma(target, operands)).map(Arc::new))
@@ -1258,7 +1282,7 @@ impl Kernels {
                 .find(|(row, _)| *row == tile)
                 .map_or(&self.conv, |(_, function)| function),
             // the combine: the split kernel is looked up by its tile where the launch is issued (`launch_all`)
-            Which::ConvPointwiseSplit(..) => &self.conv_split_combine,
+            Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => &self.conv_split_combine,
             Which::ConvRow => &self.conv_row,
             Which::ConvDepthwise3 => &self.conv_depthwise3,
             Which::ConvDense => &self.conv_dense,
@@ -1741,7 +1765,7 @@ fn tail_kernel(
     mut tail: conv_mma::ConvTail,
 ) -> Result<Arc<Function>, NvidiaGraphError> {
     let kind = match which {
-        Which::ConvPointwiseSplit(..) => "ConvPointwiseSplit".to_owned(),
+        Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => "ConvSplitCombine".to_owned(),
         _ => format!("{which:?}"),
     };
     let signature = format!("tail:{kind}:{:?}:{:?}", tail.inputs, tail.steps);
@@ -1781,8 +1805,8 @@ fn tail_kernel(
             );
             kernels::conv_pointwise_f32(target, tile, Some(&tail))
         }
-        // a split Conv's epilogue runs in its combine, which does not depend on the parts or the tile
-        Which::ConvPointwiseSplit(..) => {
+        // a split Conv's epilogue runs in its combine, which does not depend on the parts, the tile or the operands
+        Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => {
             tail.name = format!("graph_conv_split_combine_f32_tail_{}", built.len());
             kernels::conv_split_combine_f32(target, Some(&tail))
         }
@@ -1994,6 +2018,18 @@ fn launch_all(
             )?;
             continue;
         }
+        if let Which::ConvMmaSplit(parts, split_k) = launch.kernel {
+            split_mma(
+                kernels,
+                launch,
+                (parts, split_k),
+                &reads,
+                &write,
+                view_of,
+                stream,
+            )?;
+            continue;
+        }
         let mut args: Vec<Arg<'_>> = Vec::new();
         if matches!(launch.kernel, Which::ConvMma(_) | Which::MatMulMma)
             && launch.function.is_none()
@@ -2024,6 +2060,7 @@ fn launch_all(
             Which::Conv
             | Which::ConvPointwise(_)
             | Which::ConvPointwiseSplit(..)
+            | Which::ConvMmaSplit(..)
             | Which::ConvRow
             | Which::ConvDepthwise3
             | Which::ConvDense
@@ -2233,6 +2270,72 @@ fn split_pointwise<'a>(
                 1,
             ],
             [block, 1, 1],
+            0,
+            &args,
+            stream,
+        )
+        .map_err(|e| NvidiaGraphError::device(&e))?;
+    let combine = launch
+        .function
+        .as_deref()
+        .unwrap_or(&kernels.conv_split_combine);
+    let mut args = vec![Arg::View(&scratch), Arg::View(bias), Arg::View(write)];
+    args.extend(reads[3..].iter().map(Arg::View));
+    args.extend(launch.words.iter().map(|word| Arg::U32(*word)));
+    args.push(Arg::U32(parts));
+    let config = kernels::launch_config(launch.total)?;
+    combine
+        .launch(config.grid, config.block, 0, &args, stream)
+        .map_err(|e| NvidiaGraphError::device(&e))
+}
+
+/// **A split matrix-unit Conv's two launches** (`Which::ConvMmaSplit`): the operands' split kernel writes `parts` shares of the sum, each
+/// `split_k` terms long, to the launch's scratch (`x w bias parts`, the Conv's words and `split_k`; the bias is read by no instruction),
+/// then the combine (`launch.function`, which carries the epilogue, or the plain one) adds them in order with the bias and the tail into
+/// the Conv's result (`parts bias out`, the tail's inputs, the words, the count of shares).
+fn split_mma<'a>(
+    kernels: &Kernels,
+    launch: &Launch,
+    (parts, split_k): (u32, u32),
+    reads: &[crate::driver::DeviceView<'a>],
+    write: &crate::driver::DeviceView<'a>,
+    view_of: impl Fn((Place, u64)) -> Result<crate::driver::DeviceView<'a>, NvidiaGraphError>,
+    stream: Option<&Stream>,
+) -> Result<(), NvidiaGraphError> {
+    let function = kernels
+        .conv_mma_split
+        .as_ref()
+        .ok_or(NvidiaGraphError::Invalid("the matrix-unit split kernel"))?;
+    let scratch = view_of(
+        launch
+            .scratch
+            .ok_or(NvidiaGraphError::Invalid("a split's shares"))?,
+    )?;
+    let (Some(x), Some(w), Some(bias)) = (reads.first(), reads.get(1), reads.get(2)) else {
+        return Err(NvidiaGraphError::Invalid("a split's operands"));
+    };
+    // the words are the Conv's (`CONV_WORDS`): the filters fourth, the outputs sixteenth
+    let (Some(&filters), Some(&total)) = (launch.words.get(3), launch.words.get(15)) else {
+        return Err(NvidiaGraphError::Invalid("a split's words"));
+    };
+    let blocks =
+        conv_mma::conv_mma_split_blocks(u64::from(total), u64::from(filters), u64::from(parts));
+    let mut args = vec![
+        Arg::View(x),
+        Arg::View(w),
+        Arg::View(bias),
+        Arg::View(&scratch),
+    ];
+    args.extend(launch.words.iter().map(|word| Arg::U32(*word)));
+    args.push(Arg::U32(split_k));
+    function
+        .launch(
+            [
+                u32::try_from(blocks).map_err(|_| NvidiaGraphError::Invalid("grid"))?,
+                1,
+                1,
+            ],
+            [conv_mma::CONV_MMA_BLOCK, 1, 1],
             0,
             &args,
             stream,
@@ -3657,6 +3760,34 @@ fn prepare(
                             launch.kernel = Which::ConvMma(operands);
                             launch.total = conv_mma::conv_mma_threads(total, m);
                             launch.block = conv_mma::CONV_MMA_BLOCK;
+                            // a long sum over few tiles of one image is cut along the sum, then combined: the cut follows the sum and
+                            // the shape of one image alone, so an image's bits do not depend on the images beside it
+                            // (`conv_mma::conv_mma_split_rule`)
+                            let sum = c * kernel[0] * kernel[1];
+                            if let Some(wanted) =
+                                conv_mma::conv_mma_split_rule(target, sum, m, ho * wo)
+                            {
+                                let (split_k, parts) = conv_mma::conv_mma_split_k(sum, wanted);
+                                let bytes = parts
+                                    .checked_mul(total)
+                                    .and_then(|elements| elements.checked_mul(4))
+                                    .filter(|bytes| {
+                                        *bytes <= plan.split_region.1
+                                            && parts * total <= u64::from(u32::MAX)
+                                    })
+                                    .ok_or(NvidiaGraphError::Invalid(
+                                        "a split's shares past the seat's region",
+                                    ))?;
+                                launch.kernel = Which::ConvMmaSplit(
+                                    u32::try_from(parts)
+                                        .map_err(|_| NvidiaGraphError::Invalid("shares"))?,
+                                    u32::try_from(split_k)
+                                        .map_err(|_| NvidiaGraphError::Invalid("split_k"))?,
+                                );
+                                launch.total = total;
+                                launch.block = 0;
+                                launch.scratch = Some((Place::Seat(plan.split_region.0), bytes));
+                            }
                         }
                         launch.words = [
                             c,

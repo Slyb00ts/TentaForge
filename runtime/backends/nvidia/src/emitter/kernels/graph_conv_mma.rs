@@ -271,6 +271,87 @@ pub fn conv_mma_split_blocks(total: u64, filters: u64, splits: u64) -> u64 {
     splits * conv_mma_threads(total, filters) / u64::from(CONV_MMA_BLOCK)
 }
 
+/// A row of [`conv_mma_split_rule`]: a sum of at least `min_k` terms over at most `max_tiles` tiles of one image splits `splits` ways.
+struct SplitRow {
+    min_k: u64,
+    max_tiles: u64,
+    splits: u64,
+}
+
+/// The GB10's rows, measured with the combine by `examples/graph_conv_mma_split_rows`
+/// (`evidence/TF-P02-104/gb10-conv-mma-split-rows-20261201.md`): each gains at one image and does not lose at four, the most a served
+/// YOLOv8n-pose or YOLOv11n-face call carries (their loads take four requests a call). A call of eight images or more loses at these rows,
+/// so a graph whose calls carry more is to be measured before it reaches them.
+const SM121A_SPLIT_ROWS: [SplitRow; 3] = [
+    SplitRow {
+        min_k: 1024,
+        max_tiles: 16,
+        splits: 4,
+    },
+    SplitRow {
+        min_k: 1024,
+        max_tiles: 32,
+        splits: 3,
+    },
+    SplitRow {
+        min_k: 2048,
+        max_tiles: 72,
+        splits: 2,
+    },
+];
+
+/// The rows of `target`, first match wins.
+const fn split_rows(target: Target) -> &'static [SplitRow] {
+    match target {
+        Target::Sm121a => &SM121A_SPLIT_ROWS,
+        Target::Sm86 | Target::Sm89 => &[],
+    }
+}
+
+/// The tiles of one image of `filters` filters over `pixels` positions.
+const fn tiles_of_one_image(filters: u64, pixels: u64) -> u64 {
+    pixels.div_ceil(CONV_MMA_PIXELS) * filters.div_ceil(CONV_MMA_FILTERS)
+}
+
+/// **How many ways the matrix unit's Conv cuts its sum on `target`**: `Some(S)` where a one-group Conv whose sum is `k` terms
+/// (`channels * kernel_h * kernel_w`), of `filters` filters over `pixels` positions **of one image**, runs [`conv_mma_split`] into `S`
+/// shares (the wanted count of [`conv_mma_split_k`]) and the combine, `None` where it runs [`conv_mma`] whole. A constant table of the
+/// target, the sum and the tiles of one image: never of the images of a call, the seats or the card, so an output's bits are one function of
+/// its own row on every card of an architecture (a split changes the order of the sum; it is not the whole Conv's bits).
+///
+/// | target | rows |
+/// | --- | --- |
+/// | `Sm121a` | k >= 1024 at most 16 tiles: 4; k >= 1024 at most 32 tiles: 3; k >= 2048 at most 72 tiles: 2. Measured for calls of one to four images (`SM121A_SPLIT_ROWS`) |
+/// | `Sm86` | none until the 3090 measures its rows |
+/// | `Sm89` | none until a 4090 measures its rows |
+#[must_use]
+pub fn conv_mma_split_rule(target: Target, k: u64, filters: u64, pixels: u64) -> Option<u64> {
+    let tiles = tiles_of_one_image(filters, pixels);
+    split_rows(target)
+        .iter()
+        .find(|row| k >= row.min_k && tiles <= row.max_tiles)
+        .map(|row| row.splits)
+        .filter(|_| tiles > 0)
+}
+
+/// **The most elements the shares of [`conv_mma_split_rule`] hold for one image** of a Conv whose sum is `k` terms, of `filters` filters,
+/// at most `pixels` positions an image: the bound of `S * filters * p` over every image size `p` up to `pixels` that the rule splits (zero
+/// where none does), so a load sizes its shares' region once, before any binding.
+#[must_use]
+pub fn conv_mma_split_elements(target: Target, k: u64, filters: u64, pixels: u64) -> u64 {
+    let filter_tiles = filters.div_ceil(CONV_MMA_FILTERS).max(1);
+    split_rows(target)
+        .iter()
+        .filter(|row| k >= row.min_k)
+        .map(|row| {
+            // the most positions of an image whose tiles stay inside the row, and the shares it writes
+            let positions = (row.max_tiles / filter_tiles * CONV_MMA_PIXELS).min(pixels);
+            row.splits.saturating_mul(filters).saturating_mul(positions)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Which product the kernel body computes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Road {
@@ -1104,5 +1185,47 @@ mod tests {
         assert_eq!(conv_mma_min_tiles((12, 1)), sm86);
         // a card with a larger entry would ask for more of them
         assert!(!conv_mma_applies(1, 17, [5, 5], 33, 460, 32));
+    }
+
+    #[test]
+    fn the_split_follows_the_sum_and_the_tiles_of_one_image_by_target() {
+        // the GB10's rows: a long sum over few tiles splits, the fewer tiles the more ways
+        let gb10 = Target::Sm121a;
+        // 128 -> 128 3x3 at 20 x 20: 7 x 2 = 14 tiles, k 1152
+        assert_eq!(conv_mma_split_rule(gb10, 1152, 128, 400), Some(4));
+        // 128 -> 64 3x3 at 40 x 40: 25 tiles
+        assert_eq!(conv_mma_split_rule(gb10, 1152, 64, 1600), Some(3));
+        // 128 -> 128 3x3 at 40 x 40: 50 tiles, a sum too short for the third row
+        assert_eq!(conv_mma_split_rule(gb10, 1152, 128, 1600), None);
+        // the vocoder's 2048 -> 512 at 576 positions: 72 tiles
+        assert_eq!(conv_mma_split_rule(gb10, 2048, 512, 576), Some(2));
+        assert_eq!(conv_mma_split_rule(gb10, 2048, 512, 577), None);
+        // a short sum never splits, however few its tiles
+        assert_eq!(conv_mma_split_rule(gb10, 576, 64, 1600), None);
+        assert_eq!(conv_mma_split_rule(gb10, 1023, 64, 64), None);
+        assert_eq!(conv_mma_split_rule(gb10, 1152, 64, 0), None);
+        // no other target has rows yet
+        assert_eq!(conv_mma_split_rule(Target::Sm86, 1152, 128, 400), None);
+        assert_eq!(conv_mma_split_rule(Target::Sm89, 1152, 128, 400), None);
+        // the bound covers every image size up to the largest
+        for (k, filters, largest) in [
+            (1152_u64, 128_u64, 6400_u64),
+            (2048, 512, 576),
+            (2048, 512, 96),
+            (1152, 51, 1600),
+            (4096, 8, 100_000),
+        ] {
+            let bound = conv_mma_split_elements(gb10, k, filters, largest);
+            for pixels in 1..=largest {
+                let need = conv_mma_split_rule(gb10, k, filters, pixels)
+                    .map_or(0, |splits| conv_mma_split_k(k, splits).1 * filters * pixels);
+                assert!(
+                    need <= bound,
+                    "k {k} filters {filters} at {pixels}: {need} > {bound}"
+                );
+            }
+        }
+        assert_eq!(conv_mma_split_elements(gb10, 576, 64, 1600), 0);
+        assert_eq!(conv_mma_split_elements(Target::Sm86, 1152, 128, 1600), 0);
     }
 }

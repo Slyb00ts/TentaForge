@@ -191,8 +191,14 @@ fn contract_section(out: &mut String) {
     );
     emit!(
         out,
-        "\nAny other code is refused by the host before the call. A backend that does not declare `model-encode-mean` refuses code {} before any work.\n",
-        crate::plugin::repr::ENCODE_OUTPUT_MEAN_HIDDEN
+        "| {} | the first position's final hidden state | the model's hidden width | `model-encode-first` |",
+        crate::plugin::repr::ENCODE_OUTPUT_FIRST_HIDDEN
+    );
+    emit!(
+        out,
+        "\nAny other code is refused by the host before the call. A backend that does not declare `model-encode-mean` refuses code {} before any work, and one that does not declare `model-encode-first` refuses code {}.\n",
+        crate::plugin::repr::ENCODE_OUTPUT_MEAN_HIDDEN,
+        crate::plugin::repr::ENCODE_OUTPUT_FIRST_HIDDEN
     );
 
     emit!(out, "## Speech window flags (group 32)\n");

@@ -170,6 +170,9 @@ fn declares(
         CapabilityPredicate::ModelEncodeMean => {
             capabilities.model_encode && capabilities.model_encode_mean
         }
+        CapabilityPredicate::ModelEncodeFirst => {
+            capabilities.model_encode && capabilities.model_encode_first
+        }
         // ADR-0045: tensor bytes are little-endian and ABI 18 defines no conversion, so a
         // big-endian build never declares the group, whatever its backend says.
         CapabilityPredicate::TensorGraph => {

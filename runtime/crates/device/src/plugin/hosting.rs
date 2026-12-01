@@ -12418,7 +12418,8 @@ pub fn admit_encode_request(
         match input.output {
             // A mean over the positions is as wide as one position's state (ABI 19).
             crate::plugin::repr::EncodeOutput::Hidden
-            | crate::plugin::repr::EncodeOutput::MeanHidden => {
+            | crate::plugin::repr::EncodeOutput::MeanHidden
+            | crate::plugin::repr::EncodeOutput::FirstHidden => {
                 if output.is_empty() || hidden_width.is_some_and(|width| width != output.len()) {
                     return Err(malformed());
                 }

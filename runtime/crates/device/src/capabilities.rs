@@ -175,6 +175,10 @@ pub struct DeviceCapabilities {
     /// only beside `model_encode`; a backend that has no such reduction declares it false and refuses
     /// the code, rather than answering the last position's state in its place.
     pub model_encode_mean: bool,
+    /// **ABI 68: the encode word answers the first position** (`ENCODE_OUTPUT_FIRST_HIDDEN`, the ADR-0013 amendment
+    /// of 2026-12-01): a sequence classifier's input. Meaningful only beside `model_encode`; a backend that has not
+    /// laid it out declares it false and refuses the code.
+    pub model_encode_first: bool,
     /// **ADR-0045: the adapter loads tensor graphs and runs them on caller-owned tensors.**
     ///
     /// Group 21, declared beside `model_artifact_load`: a graph is loaded through group 13 and
@@ -356,6 +360,7 @@ impl DeviceCapabilities {
             weight_streaming: false,
             model_encode: false,
             model_encode_mean: false,
+            model_encode_first: false,
             tensor_graph: false,
             speculative_verify: false,
             speculative_draft: false,

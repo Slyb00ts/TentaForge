@@ -565,7 +565,15 @@ use std::fmt;
 /// (`GRAPH_MAX_IN_FLIGHT`). No bridge opcode: a worker-hosted plugin declares the group absent. `PluginTables` grows
 /// 2312 -> 2352; conformance checks 57 `tensor-graph-async-follows-declaration` and 58
 /// `tensor-graph-async-answers-the-run` (58 checks), 136 opcodes; ABI 66 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 67;
+///
+/// Version 68 (ADR-0013 amendment of 2026-12-01 on the first position, ADR-0043 amendment of the same date on the
+/// post-norm cross-encoder) gives the encode word a fourth output code, `ENCODE_OUTPUT_FIRST_HIDDEN` (4): the first
+/// position's final hidden state, one destination of the model's hidden width, `select` empty, behind the predicate
+/// `model-encode-first` (bit 56, declared only beside `model-encode`). A backend that does not declare it refuses the
+/// code `UNSUPPORTED` before any work; check 26 holds the code to its predicate by the mean's rule. No layout, word,
+/// group, opcode or table size changes (`PluginTables` 2352 bytes, 58 checks, 136 opcodes); ABI 67 is refused by exact
+/// equality.
+pub const PLUGIN_ABI_VERSION: u32 = 68;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

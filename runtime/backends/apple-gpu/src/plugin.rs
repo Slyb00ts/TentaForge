@@ -1625,6 +1625,10 @@ extern "C" fn encode(
         ) else {
             return Status::INVALID;
         };
+        // ABI 68: no first position is laid out here (`model-encode-first` undeclared)
+        if tenta_device::plugin::repr::names_first_hidden(&inputs) {
+            return Status::UNSUPPORTED;
+        }
         if outputs.len != inputs.len() || !ffi::can_write(out) {
             return Status::INVALID;
         }

@@ -501,6 +501,9 @@ capability_predicates! {
     /// and declared only beside `model-artifact-load` and `tensor-graph`. A plugin that declares it absent runs every graph
     /// call to its end (`run_graph`).
     TensorGraphAsync = 55 => "tensor-graph-async",
+    /// The adapter's encode word answers the first position's final hidden state (`ENCODE_OUTPUT_FIRST_HIDDEN`, ABI 68,
+    /// ADR-0013 amendment of 2026-12-01). Declared only beside `model-encode`; it gates no group, only that output code.
+    ModelEncodeFirst = 56 => "model-encode-first",
 }
 
 impl fmt::Display for CapabilityPredicate {

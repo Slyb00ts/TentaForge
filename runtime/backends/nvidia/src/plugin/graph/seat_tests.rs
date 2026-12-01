@@ -1018,7 +1018,7 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
             };
             let splits = count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..)));
             let (convs, matmuls) = (
-                count(|kernel| matches!(kernel, Which::ConvMma(_))),
+                count(|kernel| matches!(kernel, Which::ConvMma(_) | Which::ConvMmaSplit(..))),
                 count(|kernel| matches!(kernel, Which::MatMulMma)),
             );
             let estimator = path.ends_with("vector_estimator.onnx");
@@ -1073,8 +1073,9 @@ fn the_voices_graphs_on_several_seats_equal_the_requests_alone() {
 /// **A row of the vector estimator's two-row request answers its own one-row request's bytes**: the host serves a voice's rows as one
 /// request of `batch_size` rows (`supertonic_road`, "a row of a batch is its own request's call"), so a split's parts must be a function of
 /// one image, not of the images of a launch. A two-row request of pseudo-random inputs is cut by its first axis into its two rows, each
-/// called alone on the one-row load; each answers its half of the two-row output, byte for byte. The two-row load runs split launches on a
-/// target whose table splits.
+/// called alone on the one-row load; each answers its half of the two-row output, byte for byte, under the exact kernels, the pairs and
+/// one term. The two-row load runs split launches on a target whose table splits: the exact kernels' pointwise split
+/// (`kernels::pointwise_split`), and under either 16-bit mode the matrix unit's (`conv_mma::conv_mma_split_rule`).
 ///
 /// **Mutation.** Choose the parts by the pixels of every image of the launch (`total / filters`): the one-row load splits where the two-row
 /// load does not, and a row differs.
@@ -1110,42 +1111,69 @@ fn a_row_of_the_estimators_two_row_request_answers_its_one_row_request() {
             "input {port} leads with the rows"
         );
     }
-    let mut claim = two.claim(1, false, false);
-    let together = two
-        .call_ports(&mut claim, std::slice::from_ref(&pair), &[0])
-        .remove(0);
-    let splits = claim
-        .run
-        .as_ref()
-        .and_then(|run| run.prepared.as_ref())
-        .expect("prepared")
-        .launches
-        .iter()
-        .filter(|launch| matches!(launch.kernel, Which::ConvPointwiseSplit(..)))
-        .count();
-    if !kernels::pointwise_split_tiles(target).is_empty() {
-        assert!(splits > 0, "the two-row estimator runs split launches");
-    }
-    let mut alone_claim = one.claim(1, false, false);
-    for row in 0..2 {
-        let half: Vec<Vec<u8>> = pair
-            .iter()
-            .map(|frame| frame[row * frame.len() / 2..(row + 1) * frame.len() / 2].to_vec())
-            .collect();
-        let alone = one.call_ports(&mut alone_claim, &[half], &[0]).remove(0);
-        for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
-            assert_eq!(
-                whole.len(),
-                own.len() * 2,
-                "output {port} leads with the rows"
-            );
+    // the matrix unit's rows split the estimator's 2048 -> 512 at 96 positions (k 2048, 16 tiles of one image) where the target has rows
+    let mma_splits_here = conv_mma::conv_mma_split_rule(target, 2048, 512, 96).is_some();
+    for operands in [
+        Operands(None),
+        conv_mma::ConvMmaOperands::HalfPair.into(),
+        conv_mma::ConvMmaOperands::Half.into(),
+    ] {
+        let mut claim = two.claim(1, false, operands);
+        let together = two
+            .call_ports(&mut claim, std::slice::from_ref(&pair), &[0])
+            .remove(0);
+        let launches = &claim
+            .run
+            .as_ref()
+            .and_then(|run| run.prepared.as_ref())
+            .expect("prepared")
+            .launches;
+        let count = |which: fn(&Which) -> bool| {
+            launches
+                .iter()
+                .filter(|launch| which(&launch.kernel))
+                .count()
+        };
+        let (pointwise_splits, mma_splits) = (
+            count(|kernel| matches!(kernel, Which::ConvPointwiseSplit(..))),
+            count(|kernel| matches!(kernel, Which::ConvMmaSplit(..))),
+        );
+        if operands.0.is_none() && !kernels::pointwise_split_tiles(target).is_empty() {
             assert!(
-                whole[row * own.len()..(row + 1) * own.len()] == own[..],
-                "row {row} of output {port} differs from its one-row request"
+                pointwise_splits > 0,
+                "the two-row estimator runs split launches"
             );
         }
+        assert!(
+            (mma_splits > 0) == (operands.0.is_some() && mma_splits_here),
+            "{:?}: {mma_splits} split matrix-unit launches",
+            operands.0
+        );
+        let mut alone_claim = one.claim(1, false, operands);
+        for row in 0..2 {
+            let half: Vec<Vec<u8>> = pair
+                .iter()
+                .map(|frame| frame[row * frame.len() / 2..(row + 1) * frame.len() / 2].to_vec())
+                .collect();
+            let alone = one.call_ports(&mut alone_claim, &[half], &[0]).remove(0);
+            for (port, (whole, own)) in together.iter().zip(&alone).enumerate() {
+                assert_eq!(
+                    whole.len(),
+                    own.len() * 2,
+                    "output {port} leads with the rows"
+                );
+                assert!(
+                    whole[row * own.len()..(row + 1) * own.len()] == own[..],
+                    "{:?}: row {row} of output {port} differs from its one-row request",
+                    operands.0
+                );
+            }
+        }
+        eprintln!(
+            "{path} {:?}: {pointwise_splits} pointwise and {mma_splits} matrix-unit split launches, both rows equal their one-row requests",
+            operands.0
+        );
     }
-    eprintln!("{path}: {splits} split launches, both rows equal their one-row requests");
 }
 
 /// A graph of seven Pads, each before a Conv of another kernel, loaded under `rules`: a `[1, 32, 46, 46]` and a `[1, 8, 46, 46]` input, each

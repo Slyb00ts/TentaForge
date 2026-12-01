@@ -3796,6 +3796,10 @@ fn encode_rows(
     use tenta_device::plugin::repr::{
         ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN, ENCODE_OUTPUT_SELECTED_LOGITS,
     };
+    // ABI 68: no first position is laid out here yet (`model-encode-first` undeclared)
+    if tenta_device::plugin::repr::names_first_hidden(inputs) {
+        return Status::UNSUPPORTED;
+    }
     let (width, vocabulary, window, head) = {
         let backend = executor::backend();
         let load = match encoder_runtime::seat_load(&backend, seat, GroupFunction::Encode) {

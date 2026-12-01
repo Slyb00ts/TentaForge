@@ -327,7 +327,9 @@ fn encode(
         .iter()
         .map(|input| match input.output {
             EncodeOutput::SelectedLogits(select) => vec![0.0_f32; select.len()],
-            EncodeOutput::Hidden | EncodeOutput::MeanHidden => vec![0.0_f32; hidden],
+            EncodeOutput::Hidden | EncodeOutput::MeanHidden | EncodeOutput::FirstHidden => {
+                vec![0.0_f32; hidden]
+            }
         })
         .collect();
     let mut outputs: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();

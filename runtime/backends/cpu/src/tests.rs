@@ -165,7 +165,12 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 56] = [
+    let expectations: [PredicateCase; 57] = [
+        (
+            CapabilityPredicate::ModelEncodeFirst,
+            false,
+            "the CPU lays out no first position yet (ABI 68, ADR-0013 amendment of 2026-12-01 on the first position)",
+        ),
         (
             CapabilityPredicate::MemoryAndCopy,
             true,

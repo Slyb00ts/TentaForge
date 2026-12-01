@@ -3177,6 +3177,9 @@ impl EncodeRequestMessage {
                 crate::plugin::repr::ENCODE_OUTPUT_MEAN_HIDDEN if select.is_empty() => {
                     EncodeOutput::MeanHidden
                 }
+                crate::plugin::repr::ENCODE_OUTPUT_FIRST_HIDDEN if select.is_empty() => {
+                    EncodeOutput::FirstHidden
+                }
                 crate::plugin::repr::ENCODE_OUTPUT_SELECTED_LOGITS => {
                     EncodeOutput::SelectedLogits(select)
                 }

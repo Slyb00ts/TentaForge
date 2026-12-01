@@ -2907,10 +2907,10 @@ fn opened_identity_capability_is_read_off_its_own_flag() {
         Ok(u64::from(u32::MAX))
     );
     assert_eq!(
-        PredicateSet::from_bits((1 << 56) - 1).map(PredicateSet::bits),
-        Ok((1 << 56) - 1)
+        PredicateSet::from_bits((1 << 57) - 1).map(PredicateSet::bits),
+        Ok((1 << 57) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 56).is_err());
+    assert!(PredicateSet::from_bits(1 << 57).is_err());
     assert_eq!(
         PredicateSet::from_bits((1 << 31) - 1).map(PredicateSet::bits),
         Ok((1 << 31) - 1)
@@ -3163,7 +3163,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(67),
+        supported: AbiVersion(68),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3307,10 +3307,11 @@ fn abi33_refuses_other_versions() {
         // its version, an ABI 66 table of 2288 by its size.
         ("v65, 2288 bytes", with(65, 2288), mismatch(65)),
         ("v66, 2288 bytes", with(66, 2288), mismatch(66)),
-        // ABI 67 appends group 47's wrapper (`PluginTables` 2312 -> 2352 bytes): an ABI 66 table of 2312 bytes is refused by
-        // its version, an ABI 67 table of 2312 by its size.
-        ("v66, 2312 bytes", with(66, 2312), mismatch(66)),
-        ("v67, 2312 bytes", with(67, 2312), size_mismatch(2312)),
+        // ABI 67 appended group 47's wrapper (`PluginTables` 2312 -> 2352 bytes) and ABI 68 changes no layout (the
+        // first-position encode code): an ABI 67 table of 2352 bytes is refused by its version, an ABI 68 table of 2312
+        // by its size. (The array stays at its length: the test's frame holds every case's tables.)
+        ("v67, 2352 bytes", with(67, 2352), mismatch(67)),
+        ("v68, 2312 bytes", with(68, 2312), size_mismatch(2312)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3346,14 +3347,14 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(67, 2352).admit(), Ok(()));
+    assert_eq!(with(68, 2352).admit(), Ok(()));
 }
 
 #[test]
 fn the_conformance_world_does_not_declare_opened_identity() {
     // W12, device-crate part. `tests/abi_conformance.rs` pins 19 predicates and the CPU backend's
     // `probe_reports_no_false_support` names bit 13 as false.
-    assert_eq!(CAPABILITY_PREDICATES.len(), 56);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 57);
     let world = ConformanceWorld::fixed();
     assert_eq!(
         world.expected_predicates,
@@ -4722,8 +4723,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 67);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(67));
+    assert_eq!(PLUGIN_ABI_VERSION, 68);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(68));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -5595,7 +5596,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::OpenedDeviceIdentity;
     assert_eq!(predicate.bit(), 13);
     assert_eq!(predicate.name(), "opened-device-identity");
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(CapabilityPredicate::ALL[13], predicate);
     assert_eq!(
         CapabilityPredicate::ALL[12],
@@ -5705,7 +5706,7 @@ fn model_execution_state_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelExecutionState;
     assert_eq!(predicate.bit(), 14);
     assert_eq!(predicate.name(), "model-execution-state");
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(CapabilityPredicate::ALL[14], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -5793,7 +5794,7 @@ fn serving_support_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ServingSupport;
     assert_eq!(predicate.bit(), 15);
     assert_eq!(predicate.name(), "serving-support");
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(CapabilityPredicate::ALL[15], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -5862,7 +5863,7 @@ fn model_step_rows_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelStepRows;
     assert_eq!(predicate.bit(), 16);
     assert_eq!(predicate.name(), "model-step-rows");
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(CapabilityPredicate::ALL[16], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -5959,7 +5960,7 @@ fn placement_capabilities_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::PlacementCapabilities;
     assert_eq!(predicate.bit(), 17);
     assert_eq!(predicate.name(), "placement-capabilities");
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(CapabilityPredicate::ALL[17], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -6053,7 +6054,7 @@ fn weight_streaming_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::WeightStreaming;
     assert_eq!(predicate.bit(), 18);
     assert_eq!(predicate.name(), "weight-streaming");
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(CapabilityPredicate::ALL[18], predicate);
 
     assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
@@ -7906,12 +7907,12 @@ fn the_predicate_list_the_enum_and_the_derivation_are_one_set() {
     }
     // Since ABI 30 the mask is a `u64` and the list runs to bit 32 (the batched prefill): a mask of
     // the first thirty-three bits reads back whole, and any bit above it is refused.
-    assert_eq!(CapabilityPredicate::ALL.len(), 56);
+    assert_eq!(CapabilityPredicate::ALL.len(), 57);
     assert_eq!(
-        PredicateSet::from_bits((1 << 56) - 1).map(PredicateSet::bits),
-        Ok((1 << 56) - 1)
+        PredicateSet::from_bits((1 << 57) - 1).map(PredicateSet::bits),
+        Ok((1 << 57) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 56).is_err());
+    assert!(PredicateSet::from_bits(1 << 57).is_err());
 }
 
 #[test]
@@ -22912,7 +22913,7 @@ fn an_encode_input_representation_admits_its_own_fields() {
         (
             "unknown output",
             super::repr::EncodeInputRepr {
-                output: 4,
+                output: 5,
                 ..hidden
             },
         ),
@@ -23173,17 +23174,18 @@ mod tensor_graph;
 /// **ADR-0043's ABI 19 amendment, point 2, against a loaded model's empty seat** (TF-P02-079
 /// review M-1): a plugin that declares the encode word but not `model-encode-mean` refuses the mean
 /// code `UNSUPPORTED` — on a seat the host admits, so nothing but the code can be what it refuses —
-/// while the conforming fixture, which declares the mean, answers it. Both hosting modes.
+/// while the conforming fixture, which declares the mean, answers it. Both hosting modes. **ABI 68**: the
+/// conforming fixture, which declares no `model-encode-first`, refuses the first-position code the same way.
 ///
-/// **Mutation.** Let the fixture check the code after the seat, or answer it: the second case
-/// fails.
+/// **Mutation.** Let the fixture check the code after the seat, or answer it: the second or the
+/// third case fails.
 #[cfg(unix)]
 #[test]
-fn a_plugin_without_the_mean_refuses_its_code_unsupported_on_an_empty_seat() {
+fn a_plugin_refuses_an_undeclared_output_code_unsupported_on_an_empty_seat() {
     use super::repr::{EncodeInput, EncodeOutput};
     let _lock = fixture::behaviour_lock();
     let hidden = fixture::canonical_fixture_snapshot().shape.hidden as usize;
-    let drive = |adapter: &mut dyn WorkerTransport| {
+    let drive = |adapter: &mut dyn WorkerTransport, asked: EncodeOutput<'static>| {
         let (model, workspace, context, device) = seal_a_fixture_model(adapter);
         let (seat, _) = seat_and_prefix(model, workspace, &context, 1, 77, 16);
         let executable = adapter
@@ -23222,16 +23224,22 @@ fn a_plugin_without_the_mean_refuses_its_code_unsupported_on_an_empty_seat() {
         let tokens = [1_u32, 2, 3];
         let inputs = [EncodeInput {
             tokens: &tokens,
-            output: EncodeOutput::MeanHidden,
+            output: asked,
         }];
         let mut row = vec![0.0_f32; hidden];
         let mut rows: [&mut [f32]; 1] = [&mut row];
         adapter.encode(executable, &seat, &inputs, &mut rows)
     };
-    for (name, expected) in [
-        ("conforming", None),
+    for (name, output, expected) in [
+        ("conforming", EncodeOutput::MeanHidden, None),
         (
             "encode-without-mean",
+            EncodeOutput::MeanHidden,
+            Some(super::status::Status::UNSUPPORTED),
+        ),
+        (
+            "conforming",
+            EncodeOutput::FirstHidden,
             Some(super::status::Status::UNSUPPORTED),
         ),
     ] {
@@ -23239,12 +23247,12 @@ fn a_plugin_without_the_mean_refuses_its_code_unsupported_on_an_empty_seat() {
         fixture::configure(behaviour);
         let mut adapter =
             InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted");
-        let here = drive(&mut adapter);
+        let here = drive(&mut adapter, output);
         let (core_stream, worker_thread) = spawn_worker(1, || {
             InProcessAdapter::new(fixture::conforming_tables(), 1).expect("tables are admitted")
         });
         let mut client = BridgeClient::new(core_stream, 1);
-        let there = drive(&mut client);
+        let there = drive(&mut client, output);
         client.shutdown().expect("worker shutdown");
         worker_thread.finish(ExpectedExit::CleanShutdown, "worker served the encode");
         for (mode, answer) in [("in-process", &here), ("worker", &there)] {

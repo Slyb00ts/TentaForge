@@ -2443,6 +2443,13 @@ pub const ENCODE_OUTPUT_SELECTED_LOGITS: u32 = 2;
 /// refuses it before any work.
 pub const ENCODE_OUTPUT_MEAN_HIDDEN: u32 = 3;
 
+/// The `output` code of an [`EncodeInputRepr`] asking for the **first position's** final hidden state, after the
+/// model's output normalization (ABI 68, ADR-0013 amendment of 2026-12-01): a sequence classifier's input, read
+/// from the `<s>` it was trained to summarize the sequence into. The destination is exactly the model's hidden
+/// width and `select` is empty. A backend answers it only if it declares the `model-encode-first` predicate; one
+/// that does not refuses it before any work.
+pub const ENCODE_OUTPUT_FIRST_HIDDEN: u32 = 4;
+
 /// The most inputs one `encode` names (ADR-0043): a bound on a call, not on a deployment.
 pub const ENCODE_MAX_INPUTS: usize = 1024;
 
@@ -2495,7 +2502,11 @@ impl EncodeInputRepr {
             return Err(malformed());
         }
         match self.output {
-            ENCODE_OUTPUT_HIDDEN | ENCODE_OUTPUT_MEAN_HIDDEN if self.select.len == 0 => Ok(()),
+            ENCODE_OUTPUT_HIDDEN | ENCODE_OUTPUT_MEAN_HIDDEN | ENCODE_OUTPUT_FIRST_HIDDEN
+                if self.select.len == 0 =>
+            {
+                Ok(())
+            }
             ENCODE_OUTPUT_SELECTED_LOGITS
                 if (1..=ENCODE_MAX_SELECTED).contains(&self.select.len)
                     && !self.select.ptr.is_null() =>
@@ -2505,6 +2516,15 @@ impl EncodeInputRepr {
             _ => Err(malformed()),
         }
     }
+}
+
+/// **Whether any of `inputs` asks for the first position** (ABI 68): a backend that does not declare
+/// `model-encode-first` answers such a call `UNSUPPORTED` before any work, and this is the one test it makes.
+#[must_use]
+pub fn names_first_hidden(inputs: &[EncodeInputRepr]) -> bool {
+    inputs
+        .iter()
+        .any(|input| input.output == ENCODE_OUTPUT_FIRST_HIDDEN)
 }
 
 /// **What one input of an `encode` asks for**, as the host spells it (ADR-0043).
@@ -2517,6 +2537,8 @@ pub enum EncodeOutput<'a> {
     /// The average over every position of the final hidden state (ABI 19): one destination of the
     /// model's hidden width.
     MeanHidden,
+    /// The first position's final hidden state (ABI 68): one destination of the model's hidden width.
+    FirstHidden,
 }
 
 /// **One input of an `encode`, borrowed**: the host's spelling of an [`EncodeInputRepr`].
@@ -2536,6 +2558,7 @@ impl EncodeInput<'_> {
         let (output, select) = match self.output {
             EncodeOutput::Hidden => (ENCODE_OUTPUT_HIDDEN, SliceRepr::empty()),
             EncodeOutput::MeanHidden => (ENCODE_OUTPUT_MEAN_HIDDEN, SliceRepr::empty()),
+            EncodeOutput::FirstHidden => (ENCODE_OUTPUT_FIRST_HIDDEN, SliceRepr::empty()),
             EncodeOutput::SelectedLogits(ids) => {
                 (ENCODE_OUTPUT_SELECTED_LOGITS, SliceRepr::of(ids))
             }
@@ -2555,6 +2578,7 @@ impl EncodeInput<'_> {
         match self.output {
             EncodeOutput::Hidden => ENCODE_OUTPUT_HIDDEN,
             EncodeOutput::MeanHidden => ENCODE_OUTPUT_MEAN_HIDDEN,
+            EncodeOutput::FirstHidden => ENCODE_OUTPUT_FIRST_HIDDEN,
             EncodeOutput::SelectedLogits(_) => ENCODE_OUTPUT_SELECTED_LOGITS,
         }
     }
@@ -2563,7 +2587,7 @@ impl EncodeInput<'_> {
     #[must_use]
     pub const fn selected(&self) -> &[u32] {
         match self.output {
-            EncodeOutput::Hidden | EncodeOutput::MeanHidden => &[],
+            EncodeOutput::Hidden | EncodeOutput::MeanHidden | EncodeOutput::FirstHidden => &[],
             EncodeOutput::SelectedLogits(ids) => ids,
         }
     }

@@ -1738,7 +1738,7 @@ pub(super) fn model_encode_follows_declaration(
             // The host refused the seat before the plugin was reached — the suite loads no model,
             // so its seat names no workspace — and the plugin was asked nothing. Its own refusal is
             // witnessed against a loaded model's empty seat by
-            // `a_plugin_without_the_mean_refuses_its_code_unsupported_on_an_empty_seat`.
+            // `a_plugin_refuses_an_undeclared_output_code_unsupported_on_an_empty_seat`.
             Err(PluginRefusal::MalformedBuffer { .. }) => CheckOutcome::Held,
             // The plugin answered something else: it looked at more than the code first.
             Err(refusal) => CheckOutcome::Violated(refusal.code()),
@@ -1751,9 +1751,10 @@ pub(super) fn model_encode_follows_declaration(
     }
 }
 
-/// **Check 26 asked of one device's executable and seat** (ADR-0043, ABI 19), the way a backend's
+/// **Check 26 asked of one device's executable and seat** (ADR-0043, ABI 19 and 68), the way a backend's
 /// own matrix asks it — as [`placement_capabilities_check`] is check 24's. One input against
-/// `seat`, the same input for the mean-pooling code, and two inputs with one destination; the three
+/// `seat`, the same input for the mean-pooling code and for the first-position code (each held to
+/// its own predicate by the same rule), and two inputs with one destination; the three
 /// answers and whether the adapter is fenced afterwards are classified by
 /// [`model_encode_follows_declaration`] against `expected_predicates`. The suite asks it beside
 /// check 23 against a seat naming no workspace; a backend's matrix may ask it against a loaded
@@ -1784,19 +1785,36 @@ pub fn model_encode_check<A: BackendAdapter + TrustedModelTransport + ?Sized>(
         crate::plugin::repr::EncodeOutput::MeanHidden,
         false,
     );
+    let first = ask(
+        adapter,
+        crate::plugin::repr::EncodeOutput::FirstHidden,
+        false,
+    );
     let malformed = ask(adapter, crate::plugin::repr::EncodeOutput::Hidden, true);
     let fenced = adapter.terminally_fenced();
     let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
         | (1 << CapabilityPredicate::ModelExecutionState.bit())
         | (1 << CapabilityPredicate::ModelEncode.bit());
-    model_encode_follows_declaration(
-        expected_predicates & mask == mask,
+    let declared = expected_predicates & mask == mask;
+    // ABI 68: the first position's code is held to the mean's rule, under its own predicate.
+    match model_encode_follows_declaration(
+        declared,
         expected_predicates & (1 << CapabilityPredicate::ModelEncodeMean.bit()) != 0,
         &answer,
         &mean,
         &malformed,
         fenced,
-    )
+    ) {
+        CheckOutcome::Held => model_encode_follows_declaration(
+            declared,
+            expected_predicates & (1 << CapabilityPredicate::ModelEncodeFirst.bit()) != 0,
+            &answer,
+            &first,
+            &malformed,
+            fenced,
+        ),
+        other => other,
+    }
 }
 
 /// **What check 28 admits** (ABI 20), in check 23's terms.
