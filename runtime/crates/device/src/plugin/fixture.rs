@@ -719,6 +719,9 @@ struct FixtureState {
     behaviour: Behaviour,
     generation: u64,
     next_raw: u64,
+    /// **Graph calls in flight** (ABI 67), by `(workspace raw, generation, ticket)`: the call run at its enqueue into the
+    /// fixture's own storage, its status, answered count and every output's rank, shape and bytes, given to the collect.
+    graph_tickets: BTreeMap<(u64, u64, u64), FixtureGraphTicket>,
     /// Every live backend of this incarnation. Several may be live at once, each owning the devices
     /// it opened, so one process can hold one execution resource bundle per resident model; they
     /// share the incarnation's generation, which a later create never re-stamps.
@@ -1231,6 +1234,7 @@ impl FixtureState {
             behaviour: Behaviour::conforming(),
             generation: 0,
             next_raw: 1,
+            graph_tickets: BTreeMap::new(),
             backends: BTreeSet::new(),
             devices: BTreeMap::new(),
             device_backend: BTreeMap::new(),
@@ -4489,6 +4493,225 @@ extern "C" fn run_graph(
             Err(_) => Status::INVALID,
         }
     })
+}
+
+/// One output a graph call answered: its rank, shape and bytes.
+type FixtureGraphOutput = (u32, [u64; 8], Vec<u8>);
+
+/// **A graph call the fixture ran at its enqueue** (ABI 67): what `run_graph` answered, and each output's rank, shape and
+/// bytes, which the collect writes into the destinations it is given.
+#[derive(Debug)]
+struct FixtureGraphTicket {
+    status: Status,
+    answered: u64,
+    outputs: Vec<Vec<FixtureGraphOutput>>,
+}
+
+/// **Group 47's enqueue** (ABI 67): the call is run at once by `run_graph` into the fixture's own storage of the
+/// capacities named, and kept under the ticket; at most two in flight (the ordinary `BUSY` past them).
+extern "C" fn enqueue_graph(
+    seat: *const SeatContextRepr,
+    requests: SliceRepr<GraphRequestRepr>,
+    ticket: u64,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::EnqueueGraph;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let Ok(context) = seat_context(seat, function) else {
+            return Status::INVALID;
+        };
+        let key = (
+            context.workspace.0.raw,
+            context.workspace.0.generation,
+            ticket,
+        );
+        {
+            let state = state();
+            if state.graph_tickets.contains_key(&key) {
+                return Status::INVALID;
+            }
+            if state.graph_tickets.len() >= crate::plugin::graph::GRAPH_MAX_IN_FLIGHT {
+                return Status::BUSY;
+            }
+        }
+        let Ok(requests) = ffi::with_slice_bounded(
+            function,
+            requests,
+            crate::plugin::graph::GRAPH_MAX_REQUESTS as usize,
+            |borrowed| Ok(borrowed.to_vec()),
+        ) else {
+            return Status::INVALID;
+        };
+        // the fixture's own storage: one buffer per output, of the capacity the caller named
+        let mut storage: Vec<Vec<Vec<u8>>> = Vec::with_capacity(requests.len());
+        let mut lent: Vec<Vec<GraphOutputRepr>> = Vec::with_capacity(requests.len());
+        for request in &requests {
+            let named = SliceRepr {
+                ptr: request.outputs.ptr.cast_const(),
+                len: request.outputs.len,
+            };
+            let Ok(outputs) = ffi::read_slice(function, named) else {
+                return Status::INVALID;
+            };
+            storage.push(
+                outputs
+                    .iter()
+                    .map(|output| vec![0_u8; output.bytes.len])
+                    .collect(),
+            );
+            lent.push(outputs);
+        }
+        for (outputs, buffers) in lent.iter_mut().zip(storage.iter_mut()) {
+            for (output, buffer) in outputs.iter_mut().zip(buffers.iter_mut()) {
+                output.bytes = MutSliceRepr::of(buffer);
+            }
+        }
+        let representations: Vec<GraphRequestRepr> = requests
+            .iter()
+            .zip(lent.iter_mut())
+            .map(|(request, outputs)| GraphRequestRepr {
+                struct_size: request.struct_size,
+                inputs: request.inputs,
+                outputs: MutSliceRepr::of(outputs),
+            })
+            .collect();
+        let mut answered = 0_u64;
+        let status = run_graph(seat, SliceRepr::of(&representations), &raw mut answered);
+        let outputs = lent
+            .iter()
+            .zip(storage)
+            .map(|(outputs, buffers)| {
+                outputs
+                    .iter()
+                    .zip(buffers)
+                    .map(|(output, mut bytes)| {
+                        bytes.truncate(usize::try_from(output.written).unwrap_or(0));
+                        (output.rank, output.shape, bytes)
+                    })
+                    .collect()
+            })
+            .collect();
+        state().graph_tickets.insert(
+            key,
+            FixtureGraphTicket {
+                status,
+                answered,
+                outputs,
+            },
+        );
+        Status::OK
+    })
+}
+
+/// **Group 47's poll** (ABI 67): a call the fixture holds was run at its enqueue, so it is done, or failed with its code.
+extern "C" fn poll_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    out: *mut crate::plugin::repr::StepStateRepr,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::PollGraph;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let Ok(context) = seat_context(seat, function) else {
+            return Status::INVALID;
+        };
+        let state = state();
+        let Some(live) = state.graph_tickets.get(&(
+            context.workspace.0.raw,
+            context.workspace.0.generation,
+            ticket,
+        )) else {
+            return Status::INVALID;
+        };
+        let answer = if live.status == Status::OK {
+            crate::plugin::repr::StepStateRepr::done()
+        } else {
+            crate::plugin::repr::StepStateRepr::failed(live.status.0)
+        };
+        match ffi::write_out_within_call(function, out, answer) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
+}
+
+/// **Group 47's collect** (ABI 67): the outputs the enqueue computed, written into the destinations given, and the ticket
+/// retired; a call that failed answers its refusal.
+extern "C" fn collect_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    requests: SliceRepr<GraphRequestRepr>,
+    out: *mut u64,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::CollectGraph;
+        let Ok(context) = seat_context(seat, function) else {
+            return Status::INVALID;
+        };
+        let Some(live) = state().graph_tickets.remove(&(
+            context.workspace.0.raw,
+            context.workspace.0.generation,
+            ticket,
+        )) else {
+            return Status::INVALID;
+        };
+        if live.status != Status::OK {
+            return live.status;
+        }
+        let Ok(requests) = ffi::with_slice_bounded(
+            function,
+            requests,
+            crate::plugin::graph::GRAPH_MAX_REQUESTS as usize,
+            |borrowed| Ok(borrowed.to_vec()),
+        ) else {
+            return Status::INVALID;
+        };
+        if requests.len() != live.outputs.len() {
+            return Status::INVALID;
+        }
+        for (request, answers) in requests.iter().zip(&live.outputs) {
+            let named = SliceRepr {
+                ptr: request.outputs.ptr.cast_const(),
+                len: request.outputs.len,
+            };
+            let Ok(mut outputs) = ffi::read_slice(function, named) else {
+                return Status::INVALID;
+            };
+            if outputs.len() != answers.len() {
+                return Status::INVALID;
+            }
+            for (output, (rank, shape, bytes)) in outputs.iter_mut().zip(answers) {
+                if ffi::write_slice_within_call(function, output.bytes, bytes).is_err() {
+                    return Status::INVALID;
+                }
+                output.rank = *rank;
+                output.shape = *shape;
+                output.written = bytes.len() as u64;
+            }
+            if ffi::write_slice_within_call(function, request.outputs, &outputs).is_err() {
+                return Status::INVALID;
+            }
+        }
+        match ffi::write_out_within_call(function, out, live.answered) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
+        }
+    })
+}
+
+/// The ABI 67 graph-in-flight group (group 47), complete.
+#[must_use]
+pub fn tensor_graph_async_table() -> crate::plugin::api::TensorGraphAsyncApi {
+    crate::plugin::api::TensorGraphAsyncApi {
+        struct_size: std::mem::size_of::<crate::plugin::api::TensorGraphAsyncApi>(),
+        enqueue_graph: Some(enqueue_graph),
+        poll_graph: Some(poll_graph),
+        collect_graph: Some(collect_graph),
+    }
 }
 
 /// The core group, complete.
@@ -13187,6 +13410,7 @@ pub fn conforming_tables() -> PluginTables {
         seat_image: OptionalApiTable::present(seat_image_table()),
         prefix_transfer_async: OptionalApiTable::present(prefix_transfer_async_table()),
         disk_directory: OptionalApiTable::present(disk_directory_table()),
+        tensor_graph_async: OptionalApiTable::present(tensor_graph_async_table()),
         async_step: OptionalApiTable::present(async_step_table()),
         tower_attachment: OptionalApiTable::present(tower_attachment_table()),
         shared_graph_weights: OptionalApiTable::present(shared_graph_weights_table()),

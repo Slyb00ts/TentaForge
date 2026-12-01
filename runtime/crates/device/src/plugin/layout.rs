@@ -30,8 +30,8 @@ use crate::plugin::api::{
     SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi, SpeculativeVerifyApi,
     SpeechBatchApi, SpeechSynthesisApi, SpeechWindowApi, StateApi, StateEncodingApi,
     StateTieringApi, StateTransitionRepr, TelemetryHealthApi, TensorCompositionApi,
-    TensorExchangeApi, TensorGraphApi, TensorSpanApi, TowerAttachmentApi, WeightStreamingApi,
-    WrongAnswerDeclarationRepr,
+    TensorExchangeApi, TensorGraphApi, TensorGraphAsyncApi, TensorSpanApi, TowerAttachmentApi,
+    WeightStreamingApi, WrongAnswerDeclarationRepr,
 };
 use crate::plugin::negotiation::NegotiationOfferRepr;
 use crate::plugin::repr::DiskDirectoryRepr;
@@ -305,6 +305,8 @@ abi_types!(
     DiskDirectoryRepr,
     OptionalApiTable<DiskDirectoryApi>,
     DiskDirectoryApi,
+    OptionalApiTable<TensorGraphAsyncApi>,
+    TensorGraphAsyncApi,
 );
 
 const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout {
@@ -316,7 +318,7 @@ const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout 
 /// A row here is the contract. Changing one is changing the ABI, which is why it takes an edit in
 /// this file and a version bump, and why the artifact reads this list rather than measuring
 /// independently.
-pub const PINNED_LAYOUT: [AbiTypeLayout; 202] = [
+pub const PINNED_LAYOUT: [AbiTypeLayout; 204] = [
     pinned("Status", 4, 4),
     pinned("OpaqueHandle", 16, 8),
     pinned("SliceRepr<u64>", 16, 8),
@@ -375,7 +377,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 202] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2312, 8),
+    pinned("PluginTables", 2352, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -519,6 +521,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 202] = [
     pinned("DiskDirectoryRepr", 1040, 8),
     pinned("OptionalApiTable<DiskDirectoryApi>", 24, 8),
     pinned("DiskDirectoryApi", 16, 8),
+    pinned("OptionalApiTable<TensorGraphAsyncApi>", 40, 8),
+    pinned("TensorGraphAsyncApi", 32, 8),
 ];
 
 #[cfg(test)]
@@ -828,7 +832,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -955,6 +959,8 @@ mod tests {
         // ABI 66 appends group 46's wrapper at the old end, 2288; the structure grows by its 24 bytes to 2312 and every
         // earlier offset is unchanged.
         assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2288);
+        // ABI 67 appends group 47's wrapper at the old end, 2312; the structure grows by its 40 bytes to 2352.
+        assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2312);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1292,6 +1298,19 @@ mod tests {
         assert_eq!(offset_of!(DiskDirectoryApi, set_disk_directory), 8);
         assert_eq!(size_of::<OptionalApiTable<DiskDirectoryApi>>(), 24);
         assert_eq!(offset_of!(OptionalApiTable<DiskDirectoryApi>, table), 8);
+    }
+
+    /// Group 47's table, by size, alignment and every field offset (ABI 67).
+    #[test]
+    fn tensor_graph_async_table_is_laid_out_as_the_contract_states() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<TensorGraphAsyncApi>(), 32);
+        assert_eq!(align_of::<TensorGraphAsyncApi>(), 8);
+        assert_eq!(offset_of!(TensorGraphAsyncApi, enqueue_graph), 8);
+        assert_eq!(offset_of!(TensorGraphAsyncApi, poll_graph), 16);
+        assert_eq!(offset_of!(TensorGraphAsyncApi, collect_graph), 24);
+        assert_eq!(size_of::<OptionalApiTable<TensorGraphAsyncApi>>(), 40);
+        assert_eq!(offset_of!(OptionalApiTable<TensorGraphAsyncApi>, table), 8);
     }
 
     /// Group 31's representation and table, and the widened capability blob, by size, alignment

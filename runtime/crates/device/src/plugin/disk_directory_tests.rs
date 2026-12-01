@@ -93,7 +93,7 @@ fn the_disk_directory_group_function_and_predicate_are_one_row() {
     assert_eq!(FunctionGroup::DiskDirectory as u32, 46);
     assert_eq!(CapabilityPredicate::DiskDirectory.bit(), 54);
     assert_eq!(CapabilityPredicate::DiskDirectory.name(), "disk-directory");
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 1];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 2];
     assert_eq!(row.group(), FunctionGroup::DiskDirectory);
     assert_eq!(row.name(), "disk-directory");
     assert_eq!(row.functions(), &[function]);

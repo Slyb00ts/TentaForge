@@ -36,6 +36,8 @@ pub const GRAPH_MAX_RANK: usize = 8;
 pub const GRAPH_MAX_PORTS: usize = 32;
 /// The most seats one graph load opens.
 pub const GRAPH_MAX_SEATS: u32 = 64;
+/// **The most graph calls in flight on a backend** (group 47, ABI 67): one running while the host stages the next.
+pub const GRAPH_MAX_IN_FLIGHT: usize = 2;
 /// The most requests one `run_graph` carries.
 pub const GRAPH_MAX_REQUESTS: u32 = 256;
 /// The schema of [`graph_signature_hash`].

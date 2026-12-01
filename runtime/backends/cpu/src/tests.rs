@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 55] = [
+    let expectations: [PredicateCase; 56] = [
         (
             CapabilityPredicate::MemoryAndCopy,
             true,
@@ -461,6 +461,11 @@ fn probe_reports_no_false_support() {
             true,
             "the CPU's key/value disk tier (plan role 21) makes its unnamed file in the directory group 46 names (ABI 66, \
              ADR-0013 amendment of 2026-11-22 on the disk directory; ADR-0069 B3 step 2)",
+        ),
+        (
+            CapabilityPredicate::TensorGraphAsync,
+            false,
+            "the CPU runs every graph call to its end (ABI 67, ADR-0013 amendment of 2026-12-01 on graph calls in flight)",
         ),
     ];
     for (predicate, expected, why) in expectations {

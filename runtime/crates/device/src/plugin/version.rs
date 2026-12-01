@@ -557,7 +557,15 @@ use std::fmt;
 /// between its begin and its first write, once. Group 45 stays reserved for `SegmentedPrefill`. `PluginTables` grows
 /// 2288 -> 2312; conformance check 56 `disk-directory-follows-declaration` (56 checks), 136 opcodes; ABI 65 is refused
 /// by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 66;
+///
+/// Version 67 (ADR-0013 amendment of 2026-12-01 on graph calls in flight) lets the device run one graph call while the
+/// host answers and stages the next: the optional group 47 `TensorGraphAsync` (predicate `tensor-graph-async`, bit 55,
+/// declared only beside `model-artifact-load` and `tensor-graph`) with `enqueue_graph`, `poll_graph` and `collect_graph`
+/// (ids 630 to 632), a group 21 call on its own set of seats under a ticket, at most two in flight on a backend
+/// (`GRAPH_MAX_IN_FLIGHT`). No bridge opcode: a worker-hosted plugin declares the group absent. `PluginTables` grows
+/// 2312 -> 2352; conformance checks 57 `tensor-graph-async-follows-declaration` and 58
+/// `tensor-graph-async-answers-the-run` (58 checks), 136 opcodes; ABI 66 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 67;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

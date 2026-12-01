@@ -1799,6 +1799,30 @@ api_table! {
 }
 
 api_table! {
+    /// **Two graph calls in flight (ABI 67, ADR-0013 amendment of 2026-12-01 on graph calls in flight).**
+    ///
+    /// Present with `model-artifact-load`, `tensor-graph` and `tensor-graph-async` together: the words name a graph's seat.
+    ///
+    /// * `enqueue_graph` takes group 21's requests as `run_graph` does and answers before the device has finished: the
+    ///   inputs are read before it returns, the outputs' pointers are never kept. Request `i` runs in seat `slot + i`,
+    ///   `slot + n <= seats`, which holds its outputs until they are collected. The ticket is the caller's, unique among
+    ///   the live ones (`INVALID` otherwise). A third call in flight on the backend, a seat a live ticket holds or an
+    ///   executor another load's ticket holds is the ordinary `BUSY`, answered at once, never waited.
+    /// * `poll_graph` answers whether the call is finished (`StepStateRepr`), with no wait; it never retires the ticket.
+    /// * `collect_graph` waits for the device, writes the outputs into the destinations of its requests (which have no
+    ///   inputs) exactly as `run_graph` would, and retires the ticket; the out parameter is the number of requests. A
+    ///   failed call answers the refusal `run_graph` would have given.
+    ///
+    /// While a ticket of a load is live, `run_graph`, a release and an abort of that load are `BUSY` with no effect; there
+    /// is no cancel word.
+    TensorGraphAsyncApi, "TensorGraphAsyncApi", FunctionGroup::TensorGraphAsync, {
+        enqueue_graph: extern "C" fn(*const SeatContextRepr, SliceRepr<GraphRequestRepr>, u64) -> Status => GroupFunction::EnqueueGraph,
+        poll_graph: extern "C" fn(*const SeatContextRepr, u64, *mut StepStateRepr) -> Status => GroupFunction::PollGraph,
+        collect_graph: extern "C" fn(*const SeatContextRepr, u64, SliceRepr<GraphRequestRepr>, *mut u64) -> Status => GroupFunction::CollectGraph,
+    }
+}
+
+api_table! {
     /// **The load's own disk directory (ABI 66, ADR-0013 amendment of 2026-11-22 on the disk directory).**
     ///
     /// Present with `model-artifact-load` and `disk-directory` together: the word names a loading handle, which group 13
@@ -1874,6 +1898,8 @@ pub struct PluginTables {
     pub prefix_transfer_async: OptionalApiTable<PrefixTransferAsyncApi>,
     /// ABI 66 group 46: the load's own disk directory.
     pub disk_directory: OptionalApiTable<DiskDirectoryApi>,
+    /// ABI 67 group 47: two graph calls in flight.
+    pub tensor_graph_async: OptionalApiTable<TensorGraphAsyncApi>,
 }
 
 impl PluginTables {
@@ -1931,6 +1957,7 @@ impl PluginTables {
             seat_image: OptionalApiTable::absent(SeatImageApi::empty()),
             prefix_transfer_async: OptionalApiTable::absent(PrefixTransferAsyncApi::empty()),
             disk_directory: OptionalApiTable::absent(DiskDirectoryApi::empty()),
+            tensor_graph_async: OptionalApiTable::absent(TensorGraphAsyncApi::empty()),
         }
     }
 
@@ -1983,6 +2010,7 @@ impl PluginTables {
             FunctionGroup::SeatImage => self.seat_image.is_some()?,
             FunctionGroup::PrefixTransferAsync => self.prefix_transfer_async.is_some()?,
             FunctionGroup::DiskDirectory => self.disk_directory.is_some()?,
+            FunctionGroup::TensorGraphAsync => self.tensor_graph_async.is_some()?,
         })
     }
 
@@ -2314,6 +2342,13 @@ impl PluginTables {
                     None
                 }
             }
+            FunctionGroup::TensorGraphAsync => {
+                if self.tensor_graph_async.present != 0 {
+                    self.tensor_graph_async.table.present(function)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -2371,6 +2406,7 @@ impl PluginTables {
         self.seat_image.admit()?;
         self.prefix_transfer_async.admit()?;
         self.disk_directory.admit()?;
+        self.tensor_graph_async.admit()?;
         Ok(())
     }
 

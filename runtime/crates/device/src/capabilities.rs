@@ -309,6 +309,9 @@ pub struct DeviceCapabilities {
     /// disk directory): where the backend makes a load's own unnamed disk files (the key/value disk tier's, plan role
     /// `kv-disk-store`). Declared only beside `model_artifact_load`.
     pub disk_directory: bool,
+    /// **ABI 67: two graph calls in flight** (`enqueue_graph`, `poll_graph`, `collect_graph`, group 47, ADR-0013 amendment
+    /// of 2026-12-01 on graph calls in flight). Declared only beside `tensor_graph` and `model_artifact_load`.
+    pub tensor_graph_async: bool,
     /// **ABI 33: `verify_greedy` also answers a verify pass's flagged runs as greedy picks** in
     /// place of their rows (group 33's third word): `verify_rows` with a flag a run, every pick the
     /// scan of the row `verify_rows` would answer. Declared only beside `greedy_rows` and
@@ -386,6 +389,7 @@ impl DeviceCapabilities {
             stage_working_set: false,
             prefix_spill: false,
             disk_directory: false,
+            tensor_graph_async: false,
             greedy_verify: false,
             extensions: CapabilitySet::new(),
             limits: DeviceLimits::zero(),

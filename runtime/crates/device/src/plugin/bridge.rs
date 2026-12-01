@@ -7284,6 +7284,10 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // a worker-hosted plugin declares the asynchronous transfers absent: a region is the host's own memory (ABI 54)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::PrefixTransferAsync.bit());
+        // and graph calls in flight: a call's outputs stay on the worker's device until a collect the bridge has no word
+        // for (ABI 67)
+        blob.predicates &=
+            !(1_u64 << crate::plugin::groups::CapabilityPredicate::TensorGraphAsync.bit());
         Ok(blob)
     }
 
@@ -10840,6 +10844,36 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         self.graph_workspaces.insert(workspace_key, record);
         self.closing_devices.remove(&device_key);
         Ok(answer)
+    }
+
+    fn enqueue_graph(
+        &mut self,
+        _seat: &SeatContextRepr,
+        _requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+        _ticket: u64,
+    ) -> PluginResult<()> {
+        // a lost worker answers as itself, an alive one that the group is absent
+        self.admit_local(GroupFunction::EnqueueGraph)?;
+        Err(graph_async_absent(GroupFunction::EnqueueGraph))
+    }
+
+    fn poll_graph(
+        &mut self,
+        _seat: &SeatContextRepr,
+        _ticket: u64,
+    ) -> PluginResult<crate::plugin::repr::StepStateRepr> {
+        self.admit_local(GroupFunction::PollGraph)?;
+        Err(graph_async_absent(GroupFunction::PollGraph))
+    }
+
+    fn collect_graph(
+        &mut self,
+        _seat: &SeatContextRepr,
+        _ticket: u64,
+        _requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+    ) -> PluginResult<u64> {
+        self.admit_local(GroupFunction::CollectGraph)?;
+        Err(graph_async_absent(GroupFunction::CollectGraph))
     }
 
     fn run_graph(
@@ -16797,6 +16831,15 @@ fn transfer_async_absent(function: GroupFunction) -> PluginRefusal {
         group: crate::plugin::groups::FunctionGroup::PrefixTransferAsync,
         function,
         capability: "prefix-transfer-async (never over the worker bridge)",
+    }
+}
+
+/// **Group 47 over the bridge** (ABI 67): absent by name, as group 44; the refusal an undeclared word gets.
+fn graph_async_absent(function: GroupFunction) -> PluginRefusal {
+    PluginRefusal::CapabilityWithoutFunction {
+        group: crate::plugin::groups::FunctionGroup::TensorGraphAsync,
+        function,
+        capability: "tensor-graph-async (never over the worker bridge)",
     }
 }
 

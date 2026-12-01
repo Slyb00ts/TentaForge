@@ -1216,6 +1216,37 @@ pub trait TrustedModelTransport {
         requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
     ) -> PluginResult<u64>;
 
+    // ---- graph calls in flight (ABI 67, group 47) ----------------------------------------------
+
+    /// **Accepts one graph call under `ticket` and returns before the device has finished** (ADR-0013 amendment of
+    /// 2026-12-01 on graph calls in flight). The requests are admitted as [`Self::run_graph`] admits them, and request `i`
+    /// runs in seat `seat.slot + i`, inside the load's seats. Refused before any effect: a ticket live on the workspace
+    /// (`INVALID`), [`crate::plugin::graph::GRAPH_MAX_IN_FLIGHT`] calls already in flight on the backend, or a seat a live
+    /// ticket holds (`BUSY`). The outputs' storage is not kept: only each one's port, type and capacity.
+    fn enqueue_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+        ticket: u64,
+    ) -> PluginResult<()>;
+
+    /// **Where a graph ticket stands**, with no wait; an unknown ticket is `INVALID` and a `DONE` answer does not retire it.
+    fn poll_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> PluginResult<crate::plugin::repr::StepStateRepr>;
+
+    /// **Waits for a graph ticket and writes its outputs as [`Self::run_graph`] would have**, then retires it. `requests`
+    /// are the ticket's, in order, with no inputs and each output's port, type and capacity as enqueued. A ticket that
+    /// failed answers `run_graph`'s refusal.
+    fn collect_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+    ) -> PluginResult<u64>;
+
     // ---- serving support (ADR-0037, group 16) --------------------------------------------------
     //
     // The three join this trait for the reason group 15 is here: the same trusted seam, one
@@ -1969,6 +2000,10 @@ pub struct InProcessAdapter {
     /// ticket refuses every word that would change it. Bounded per executable by
     /// [`crate::plugin::repr::ModelArtifactLoadCapabilityRepr::MAX_IN_FLIGHT_LIMIT`].
     async_tickets: HandleMap<(u64, u64, u64), AsyncTicket>,
+    /// **Graph calls in flight** (ABI 67), by `(workspace raw, generation, ticket)`: what each was admitted for, so a
+    /// collect is held to it and the load's other words wait for it. At most
+    /// [`crate::plugin::graph::GRAPH_MAX_IN_FLIGHT`] on the adapter.
+    graph_tickets: HandleMap<(u64, u64, u64), GraphTicket>,
     /// **The asynchronous transfers** (ABI 54): registered regions and moves in flight.
     transfers: Transfers,
     /// **The tower each text model reads image rows from** (ABI 38, `attach_tower`), by text
@@ -1995,6 +2030,18 @@ struct Reclaimed {
     device_incarnation: u64,
     /// The record was a load that was aborted: its abort replays `Ok`, as it did while the record lived.
     aborted: bool,
+}
+
+/// **What a graph call in flight was admitted for** (ABI 67): the host's own copy of the load, the seat context, the
+/// seats it holds, and each request's input shapes (no bytes) and output capacities, so the answer is held to them.
+#[derive(Clone, Debug)]
+struct GraphTicket {
+    record: crate::plugin::graph::GraphLoadRecord,
+    seat: SeatContextRepr,
+    slots: std::ops::Range<u32>,
+    inputs: Vec<Vec<crate::plugin::graph::GraphTensor<'static>>>,
+    capacities: Vec<Vec<u64>>,
+    output_types: Vec<Vec<(u32, u32)>>,
 }
 
 /// What an accepted ticket is for (ADR-0064).
@@ -2181,6 +2228,7 @@ impl InProcessAdapter {
             spanning_loads: HandleSet::default(),
             multi_device_models: HandleSet::default(),
             async_tickets: HandleMap::default(),
+            graph_tickets: HandleMap::default(),
             transfers: Transfers::default(),
             tower_pairings: HandleMap::default(),
             reclaimed: HandleMap::default(),
@@ -2226,6 +2274,7 @@ impl InProcessAdapter {
             spanning_loads: HandleSet::default(),
             multi_device_models: HandleSet::default(),
             async_tickets: HandleMap::default(),
+            graph_tickets: HandleMap::default(),
             transfers: Transfers::default(),
             tower_pairings: HandleMap::default(),
             reclaimed: HandleMap::default(),
@@ -2331,6 +2380,80 @@ impl InProcessAdapter {
                 group: crate::plugin::groups::FunctionGroup::ModelStepRows,
                 capability: "model-artifact-load and model-execution-state and model-step-rows",
             })
+    }
+
+    fn tensor_graph_async_table(&self) -> PluginResult<&crate::plugin::api::TensorGraphAsyncApi> {
+        self.tables
+            .tensor_graph_async
+            .as_ref()?
+            .ok_or(PluginRefusal::CapabilityWithoutGroup {
+                group: crate::plugin::groups::FunctionGroup::TensorGraphAsync,
+                capability: "model-artifact-load, tensor-graph and tensor-graph-async",
+            })
+    }
+
+    /// **A live graph ticket of the seat's workspace** (ABI 67), or `INVALID` for an unknown or collected one.
+    fn live_graph_ticket(
+        &self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        function: GroupFunction,
+    ) -> PluginResult<GraphTicket> {
+        self.graph_tickets
+            .get(&(seat.workspace.0.raw, seat.workspace.0.generation, ticket))
+            .filter(|live| {
+                live.seat.model == seat.model
+                    && live.seat.security == seat.security
+                    && live.seat.device_incarnation == seat.device_incarnation
+                    && live.slots.start == seat.slot
+            })
+            .cloned()
+            .ok_or(PluginRefusal::PluginRefused {
+                function,
+                status: crate::plugin::status::Status::INVALID,
+            })
+    }
+
+    /// **Retires a graph ticket whose collect was refused** (ABI 67), as [`Self::retire_collected`] does a step's: a
+    /// refusal of the call (its failure, a lost device) ends it; an `INVALID` answer to the collect's own arguments ends
+    /// it only where the backend's poll no longer knows the ticket, so a ticket the backend still holds stays collectable.
+    fn retire_collected_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        error: &PluginRefusal,
+    ) {
+        let key = (seat.workspace.0.raw, seat.workspace.0.generation, ticket);
+        let argument_refusal = matches!(
+            error,
+            PluginRefusal::PluginRefused {
+                status: crate::plugin::status::Status::INVALID,
+                ..
+            }
+        );
+        let still_held = argument_refusal
+            && self
+                .tensor_graph_async_table()
+                .ok()
+                .and_then(|table| table.poll_graph)
+                .is_some_and(|poll| {
+                    ffi::call_out_unwitnessed(
+                        GroupFunction::PollGraph,
+                        crate::plugin::repr::StepStateRepr::UNWRITTEN,
+                        |out| poll(seat, ticket, out),
+                    )
+                    .is_ok_and(|state| state.admit().is_ok())
+                });
+        if !still_held {
+            self.graph_tickets.remove(&key);
+        }
+    }
+
+    /// **Whether a graph call of `workspace` is in flight** (ABI 67): its load's other words wait for the collect.
+    fn graph_call_in_flight(&self, workspace: (u64, u64)) -> bool {
+        self.graph_tickets
+            .keys()
+            .any(|key| (key.0, key.1) == workspace)
     }
 
     fn tensor_graph_table(&self) -> PluginResult<&crate::plugin::api::TensorGraphApi> {
@@ -7490,6 +7613,13 @@ impl TrustedModelTransport for InProcessAdapter {
             };
         }
         self.load_owner(load, context, GroupFunction::AbortModelLoad)?;
+        // **a graph call in flight is collected first** (ABI 67): the abort waits, with no effect
+        if self.graph_call_in_flight((workspace.0.raw, workspace.0.generation)) {
+            return Err(PluginRefusal::PluginRefused {
+                function: GroupFunction::AbortModelLoad,
+                status: crate::plugin::status::Status::BUSY,
+            });
+        }
         if self
             .load_workspaces
             .get(&(load.0.raw, load.0.generation))
@@ -7820,6 +7950,13 @@ impl TrustedModelTransport for InProcessAdapter {
         {
             return Err(PluginRefusal::MalformedBuffer {
                 function: GroupFunction::ReleaseWorkspace,
+            });
+        }
+        // **a graph call in flight is collected first** (ABI 67): the release waits, with no effect
+        if self.graph_call_in_flight((workspace.0.raw, workspace.0.generation)) {
+            return Err(PluginRefusal::PluginRefused {
+                function: GroupFunction::ReleaseWorkspace,
+                status: crate::plugin::status::Status::BUSY,
             });
         }
         let table = self.tables.model_artifact_load.as_ref()?.ok_or(
@@ -8398,6 +8535,13 @@ impl TrustedModelTransport for InProcessAdapter {
         let function = GroupFunction::RunGraph;
         let malformed = || PluginRefusal::MalformedBuffer { function };
         let record = self.admit_graph_seat(seat, function)?;
+        // **a call of the load in flight is collected first** (ABI 67)
+        if self.graph_call_in_flight((seat.workspace.0.raw, seat.workspace.0.generation)) {
+            return Err(PluginRefusal::PluginRefused {
+                function,
+                status: crate::plugin::status::Status::BUSY,
+            });
+        }
         crate::plugin::graph::admit_graph_run(&record, requests, function)?;
         crate::plugin::graph::admit_graph_transport(
             &crate::plugin::graph::run_graph_sizes(requests),
@@ -8471,6 +8615,246 @@ impl TrustedModelTransport for InProcessAdapter {
             .is_err()
         {
             // **A backend fault**: an `Ok` answer that breaks a bound it was given.
+            self.fence_post_callback();
+            return Err(malformed());
+        }
+        for (request, row) in requests.iter_mut().zip(&answers) {
+            for (output, answer) in request.outputs.iter_mut().zip(row) {
+                output.rank = answer.rank;
+                output.shape = answer.shape;
+                output.written = answer.written;
+            }
+        }
+        Ok(answered)
+    }
+
+    fn enqueue_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+        ticket: u64,
+    ) -> PluginResult<()> {
+        use crate::plugin::graph::{GraphTensor, output_repr, tensor_repr};
+        use crate::plugin::repr::{GraphOutputRepr, GraphRequestRepr, GraphTensorRepr};
+        let function = GroupFunction::EnqueueGraph;
+        let malformed = || PluginRefusal::MalformedBuffer { function };
+        let refused = |status| PluginRefusal::PluginRefused { function, status };
+        let record = self.admit_graph_seat(seat, function)?;
+        crate::plugin::graph::admit_graph_run(&record, requests, function)?;
+        crate::plugin::graph::admit_graph_transport(
+            &crate::plugin::graph::run_graph_sizes(requests),
+            function,
+        )?;
+        // **the call's own seats**: request `i` in seat `slot + i`, inside the load's seats
+        let count = u32::try_from(requests.len()).map_err(|_| malformed())?;
+        let end = seat.slot.checked_add(count).ok_or_else(malformed)?;
+        if end > record.seats {
+            return Err(malformed());
+        }
+        let workspace = (seat.workspace.0.raw, seat.workspace.0.generation);
+        if self
+            .graph_tickets
+            .contains_key(&(workspace.0, workspace.1, ticket))
+        {
+            return Err(refused(crate::plugin::status::Status::INVALID));
+        }
+        if self.graph_tickets.len() >= crate::plugin::graph::GRAPH_MAX_IN_FLIGHT
+            || self.graph_tickets.iter().any(|(key, live)| {
+                (key.0, key.1) == workspace && live.slots.start < end && seat.slot < live.slots.end
+            })
+        {
+            return Err(refused(crate::plugin::status::Status::BUSY));
+        }
+        let enqueue = self
+            .tensor_graph_async_table()?
+            .enqueue_graph
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let mut tensors: Vec<Vec<GraphTensorRepr>> = Vec::new();
+        let mut outputs: Vec<Vec<GraphOutputRepr>> = Vec::new();
+        tensors
+            .try_reserve_exact(requests.len())
+            .map_err(|_| malformed())?;
+        outputs
+            .try_reserve_exact(requests.len())
+            .map_err(|_| malformed())?;
+        let mut kept = GraphTicket {
+            record,
+            seat: *seat,
+            slots: seat.slot..end,
+            inputs: Vec::new(),
+            capacities: Vec::new(),
+            output_types: Vec::new(),
+        };
+        for request in requests.iter_mut() {
+            tensors.push(request.inputs.iter().map(tensor_repr).collect());
+            kept.inputs.push(
+                request
+                    .inputs
+                    .iter()
+                    .map(|tensor| GraphTensor {
+                        port: tensor.port,
+                        dtype: tensor.dtype,
+                        rank: tensor.rank,
+                        shape: tensor.shape,
+                        bytes: &[],
+                    })
+                    .collect(),
+            );
+            kept.capacities.push(
+                request
+                    .outputs
+                    .iter()
+                    .map(|output| output.bytes.len() as u64)
+                    .collect(),
+            );
+            kept.output_types.push(
+                request
+                    .outputs
+                    .iter()
+                    .map(|output| (output.port, output.dtype))
+                    .collect(),
+            );
+            outputs.push(request.outputs.iter_mut().map(output_repr).collect());
+        }
+        let mut representations: Vec<GraphRequestRepr> = Vec::new();
+        representations
+            .try_reserve_exact(requests.len())
+            .map_err(|_| malformed())?;
+        for (inputs, lent) in tensors.iter().zip(outputs.iter_mut()) {
+            representations.push(GraphRequestRepr {
+                struct_size: std::mem::size_of::<GraphRequestRepr>(),
+                inputs: SliceRepr::of(inputs),
+                outputs: MutSliceRepr::of(lent),
+            });
+        }
+        let lent = SliceRepr::of(&representations);
+        // The inputs are read before this returns and no output pointer is kept (the group's contract).
+        ffi::call(function, || enqueue(seat, lent, ticket))
+            .map_err(|error| self.fenced_if_uncertain(error))?;
+        self.graph_tickets
+            .insert((workspace.0, workspace.1, ticket), kept);
+        Ok(())
+    }
+
+    fn poll_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> PluginResult<crate::plugin::repr::StepStateRepr> {
+        use crate::plugin::repr::StepStateRepr;
+        let function = GroupFunction::PollGraph;
+        self.admit_graph_seat(seat, function)?;
+        self.live_graph_ticket(seat, ticket, function)?;
+        let poll = self
+            .tensor_graph_async_table()?
+            .poll_graph
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let answer = self.model_state_out(function, StepStateRepr::UNWRITTEN, |out| {
+            poll(seat, ticket, out)
+        })?;
+        if answer.admit().is_err() {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        Ok(answer)
+    }
+
+    fn collect_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+    ) -> PluginResult<u64> {
+        use crate::plugin::graph::{GraphAnswer, output_repr};
+        use crate::plugin::repr::{GraphOutputRepr, GraphRequestRepr, GraphTensorRepr};
+        let function = GroupFunction::CollectGraph;
+        let malformed = || PluginRefusal::MalformedBuffer { function };
+        self.require_cleanup(function)?;
+        seat.admit(function)?;
+        let live = self.live_graph_ticket(seat, ticket, function)?;
+        // **the destinations are the ones the ticket was admitted for**, before any write: as many requests, no inputs,
+        // and every output its port, type and capacity
+        if requests.len() != live.capacities.len()
+            || requests
+                .iter()
+                .zip(&live.capacities)
+                .zip(&live.output_types)
+                .any(|((request, capacities), types)| {
+                    !request.inputs.is_empty()
+                        || request.outputs.len() != capacities.len()
+                        || request.outputs.iter().zip(capacities).zip(types).any(
+                            |((output, capacity), (port, dtype))| {
+                                output.bytes.len() as u64 != *capacity
+                                    || output.port != *port
+                                    || output.dtype != *dtype
+                            },
+                        )
+                })
+        {
+            return Err(malformed());
+        }
+        let collect = self
+            .tensor_graph_async_table()?
+            .collect_graph
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let lost = self.loss_scope(&live.seat);
+        let mut outputs: Vec<Vec<GraphOutputRepr>> = Vec::new();
+        outputs
+            .try_reserve_exact(requests.len())
+            .map_err(|_| malformed())?;
+        for request in requests.iter_mut() {
+            outputs.push(request.outputs.iter_mut().map(output_repr).collect());
+        }
+        let empty: [GraphTensorRepr; 0] = [];
+        let mut representations: Vec<GraphRequestRepr> = Vec::new();
+        representations
+            .try_reserve_exact(requests.len())
+            .map_err(|_| malformed())?;
+        for lent in &mut outputs {
+            representations.push(GraphRequestRepr {
+                struct_size: std::mem::size_of::<GraphRequestRepr>(),
+                inputs: SliceRepr::of(&empty),
+                outputs: MutSliceRepr::of(lent),
+            });
+        }
+        let lent = SliceRepr::of(&representations);
+        let key = (seat.workspace.0.raw, seat.workspace.0.generation, ticket);
+        let answer =
+            ffi::call_out_unwitnessed(function, 0_u64, |out| collect(seat, ticket, lent, out));
+        let answered = match answer {
+            Ok(value) => {
+                self.graph_tickets.remove(&key);
+                value
+            }
+            Err(error) => {
+                self.retire_collected_graph(seat, ticket, &error);
+                return Err(self.settle_loss(function, error, lost));
+            }
+        };
+        let answers: Vec<Vec<GraphAnswer>> = outputs
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|output| GraphAnswer {
+                        rank: output.rank,
+                        shape: output.shape,
+                        written: output.written,
+                    })
+                    .collect()
+            })
+            .collect();
+        let inputs: Vec<&[crate::plugin::graph::GraphTensor<'_>]> =
+            live.inputs.iter().map(Vec::as_slice).collect();
+        if answered != requests.len() as u64
+            || crate::plugin::graph::admit_graph_answer(
+                &live.record,
+                &inputs,
+                &live.capacities,
+                &answers,
+                function,
+            )
+            .is_err()
+        {
             self.fence_post_callback();
             return Err(malformed());
         }

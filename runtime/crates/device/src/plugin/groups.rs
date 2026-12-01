@@ -195,6 +195,10 @@ pub enum FunctionGroup {
     /// `set_disk_directory`: on a load before its first write, the directory the backend makes the load's own unnamed disk
     /// files in (today the key/value disk tier's, plan role `kv-disk-store`). Group 45 is reserved for `SegmentedPrefill`.
     DiskDirectory = 46,
+    /// **Two graph calls in flight (ABI 67, ADR-0013 amendment of 2026-12-01 on graph calls in flight).** A group 21 call
+    /// enqueued on its own set of seats under a ticket, polled, and collected after the next call was committed, so the
+    /// device does not wait on the host between two calls.
+    TensorGraphAsync = 47,
 }
 
 /// What makes a group present.
@@ -493,6 +497,10 @@ capability_predicates! {
     /// beside `model-artifact-load`. A plugin that declares it absent makes no disk file of its own beside the weights'
     /// spill file and keeps no key/value disk tier (plan role `kv-disk-store`).
     DiskDirectory = 54 => "disk-directory",
+    /// Two graph calls in flight (ABI 67): `enqueue_graph`, `poll_graph` and `collect_graph` in group 47, mandatory under it
+    /// and declared only beside `model-artifact-load` and `tensor-graph`. A plugin that declares it absent runs every graph
+    /// call to its end (`run_graph`).
+    TensorGraphAsync = 55 => "tensor-graph-async",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -845,6 +853,10 @@ pub enum GroupFunction {
     GetTransferAsyncLimits = 609,
     // The disk-directory group's decade (ABI 66; the 610s are left to group 45).
     SetDiskDirectory = 620,
+    // The graph-in-flight group's decade (ABI 67).
+    EnqueueGraph = 630,
+    PollGraph = 631,
+    CollectGraph = 632,
 }
 
 impl GroupFunction {
@@ -1065,6 +1077,9 @@ impl GroupFunction {
             Self::CollectTransfer => "collect_transfer",
             Self::GetTransferAsyncLimits => "get_transfer_async_limits",
             Self::SetDiskDirectory => "set_disk_directory",
+            Self::EnqueueGraph => "enqueue_graph",
+            Self::PollGraph => "poll_graph",
+            Self::CollectGraph => "collect_graph",
         }
     }
 
@@ -1408,6 +1423,11 @@ impl GroupFunction {
             Self::PollTransfer | Self::GetTransferAsyncLimits => DrainingAdmission::Observation,
             // New work, as `set_weight_tiers` is: it configures a load.
             Self::SetDiskDirectory => DrainingAdmission::NewWork,
+            // **An enqueue is a run** (new work); polling observes; a collect ends work already taken, which a draining
+            // backend still finishes, as `collect_transfer` does.
+            Self::EnqueueGraph => DrainingAdmission::NewWork,
+            Self::PollGraph => DrainingAdmission::Observation,
+            Self::CollectGraph => DrainingAdmission::Drain,
         }
     }
 
@@ -1533,7 +1553,7 @@ const CORE_ENTRY: GroupEntry = PLUGIN_FUNCTION_GROUPS[0];
 /// this to decide what a declaration must contain, the bridge reads it to decide what may be
 /// called, the conformance suite reads it to decide what to exercise, and the ABI contract artifact
 /// is printed from it. There is no second copy to drift.
-pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 46] = [
+pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 47] = [
     GroupEntry {
         group: FunctionGroup::Core,
         name: "core",
@@ -2363,5 +2383,24 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 46] = [
             label: "model-artifact-load and disk-directory",
         },
         functions: &[GroupFunction::SetDiskDirectory],
+    },
+    GroupEntry {
+        group: FunctionGroup::TensorGraphAsync,
+        name: "tensor-graph-async",
+        scope: "enqueue_graph, poll_graph and collect_graph: a group 21 call on its own set of seats under a ticket, at most two in flight on a backend, collected after the next call was committed (ADR-0013 amendment of 2026-12-01 on graph calls in flight)",
+        // **All three predicates**: the words name a graph's seat, which a group 21 load mints over group 13's handle.
+        presence: GroupPresence::WhenAllDeclared {
+            predicates: &[
+                CapabilityPredicate::ModelArtifactLoad,
+                CapabilityPredicate::TensorGraph,
+                CapabilityPredicate::TensorGraphAsync,
+            ],
+            label: "model-artifact-load, tensor-graph and tensor-graph-async",
+        },
+        functions: &[
+            GroupFunction::EnqueueGraph,
+            GroupFunction::PollGraph,
+            GroupFunction::CollectGraph,
+        ],
     },
 ];

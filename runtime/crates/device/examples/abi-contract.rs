@@ -42,8 +42,8 @@ fn declared() -> PredicateSet {
         PrefixTransferAsync, RecurrentSnapshots, RefusalReason, SampledRows, SeatImage,
         SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft, SpeculativeSampling,
         SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow, StateBinding, StateTiering,
-        TensorComposition, TensorExchange, TensorGraph, TensorSpan, TowerAttachment, UnitTiers,
-        WeightStreaming,
+        TensorComposition, TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan,
+        TowerAttachment, UnitTiers, WeightStreaming,
     };
     PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -90,6 +90,7 @@ fn declared() -> PredicateSet {
         .with(SeatImage)
         .with(PrefixTransferAsync)
         .with(DiskDirectory)
+        .with(TensorGraphAsync)
 }
 
 fn generation() -> u64 {

@@ -465,6 +465,7 @@ fn full_predicates() -> PredicateSet {
         .with(CapabilityPredicate::PrefixTransferAsync)
         .with(CapabilityPredicate::StageWorkingSet)
         .with(CapabilityPredicate::DiskDirectory)
+        .with(CapabilityPredicate::TensorGraphAsync)
 }
 
 fn full_predicates_without(dropped: CapabilityPredicate) -> PredicateSet {
@@ -2906,10 +2907,10 @@ fn opened_identity_capability_is_read_off_its_own_flag() {
         Ok(u64::from(u32::MAX))
     );
     assert_eq!(
-        PredicateSet::from_bits((1 << 55) - 1).map(PredicateSet::bits),
-        Ok((1 << 55) - 1)
+        PredicateSet::from_bits((1 << 56) - 1).map(PredicateSet::bits),
+        Ok((1 << 56) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 55).is_err());
+    assert!(PredicateSet::from_bits(1 << 56).is_err());
     assert_eq!(
         PredicateSet::from_bits((1 << 31) - 1).map(PredicateSet::bits),
         Ok((1 << 31) - 1)
@@ -3162,12 +3163,12 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(66),
+        supported: AbiVersion(67),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
         table: "PluginTables",
-        expected: 2312,
+        expected: 2352,
         declared,
     };
     let mut malformed_group = with(18, 1360);
@@ -3305,7 +3306,11 @@ fn abi33_refuses_other_versions() {
         // ABI 66 appends group 46's wrapper (`PluginTables` 2288 -> 2312 bytes): an ABI 65 table of 2288 bytes is refused by
         // its version, an ABI 66 table of 2288 by its size.
         ("v65, 2288 bytes", with(65, 2288), mismatch(65)),
-        ("v66, 2288 bytes", with(66, 2288), size_mismatch(2288)),
+        ("v66, 2288 bytes", with(66, 2288), mismatch(66)),
+        // ABI 67 appends group 47's wrapper (`PluginTables` 2312 -> 2352 bytes): an ABI 66 table of 2312 bytes is refused by
+        // its version, an ABI 67 table of 2312 by its size.
+        ("v66, 2312 bytes", with(66, 2312), mismatch(66)),
+        ("v67, 2312 bytes", with(67, 2312), size_mismatch(2312)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3341,18 +3346,18 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(66, 2312).admit(), Ok(()));
+    assert_eq!(with(67, 2352).admit(), Ok(()));
 }
 
 #[test]
 fn the_conformance_world_does_not_declare_opened_identity() {
     // W12, device-crate part. `tests/abi_conformance.rs` pins 19 predicates and the CPU backend's
     // `probe_reports_no_false_support` names bit 13 as false.
-    assert_eq!(CAPABILITY_PREDICATES.len(), 55);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 56);
     let world = ConformanceWorld::fixed();
     assert_eq!(
         world.expected_predicates,
-        0b0101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111
+        0b1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111
     );
     assert_eq!(world.expected_predicates, full_predicates().bits());
     assert_eq!(
@@ -3471,7 +3476,7 @@ fn optional_group_wrappers_have_c_offsets() {
         std::mem::size_of::<OptionalApiTable<ModelArtifactLoadApi>>(),
         96
     );
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::align_of::<PluginTables>(), 8);
     assert_eq!(std::mem::offset_of!(PluginTables, struct_size), 0);
     assert_eq!(std::mem::offset_of!(PluginTables, abi_version), 8);
@@ -3619,7 +3624,7 @@ fn plugin_tables_append_the_identity_wrapper_at_1016() {
     // W03. Appended as the thirteenth optional table; every earlier offset is unchanged. The name
     // and the 1016 offset stay at ABI 11 to 16 because that is exactly what this test's subject
     // is: the fourteenth to eighteenth wrappers were appended after it and moved nothing.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::align_of::<PluginTables>(), 8);
     for (field, offset, expected) in [
         (
@@ -3732,7 +3737,7 @@ fn plugin_tables_append_the_identity_wrapper_at_1016() {
 fn plugin_tables_append_the_model_execution_state_wrapper_at_1040() {
     // W03 at ABI 11. The fourteenth optional table, appended, with the thirteen function pointers
     // of its payload at the wrapper's own offsets.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_execution_state),
         1040
@@ -3837,7 +3842,7 @@ fn plugin_tables_append_the_model_execution_state_wrapper_at_1040() {
 fn plugin_tables_append_the_serving_support_wrapper_at_1160() {
     // W03 at ABI 12 (ADR-0037). The fifteenth optional table, appended, with its three function
     // pointers at the wrapper's own offsets.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, serving_support), 1160);
     assert_eq!(
         std::mem::offset_of!(PluginTables, serving_support.present),
@@ -3883,7 +3888,7 @@ fn plugin_tables_append_the_serving_support_wrapper_at_1160() {
 /// pointer at the wrapper's own offset, and every earlier offset unchanged.
 #[test]
 fn plugin_tables_append_the_model_step_rows_wrapper_at_1200() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, model_step_rows), 1200);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_step_rows.present),
@@ -3914,7 +3919,7 @@ fn plugin_tables_append_the_model_step_rows_wrapper_at_1200() {
 /// pointers at the wrapper's own offsets, and every earlier offset unchanged.
 #[test]
 fn plugin_tables_append_the_placement_capabilities_wrapper_at_1224() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(
         std::mem::offset_of!(PluginTables, placement_capabilities),
         1224
@@ -3978,7 +3983,7 @@ fn plugin_tables_append_the_placement_capabilities_wrapper_at_1224() {
 #[test]
 fn plugin_tables_append_the_weight_streaming_wrapper_at_1272() {
     // ABI 19 moved it from 1264 by the eight bytes group 18's table grew.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, weight_streaming), 1272);
     assert_eq!(
         std::mem::offset_of!(PluginTables, weight_streaming.present),
@@ -4040,7 +4045,7 @@ fn plugin_tables_append_the_weight_streaming_wrapper_at_1272() {
 #[test]
 fn plugin_tables_append_the_model_encode_wrapper_at_1336() {
     // ADR-0043: group 20 is a pure append after group 19; ABI 19 moved it 1328 -> 1336.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, model_encode), 1336);
     assert_eq!(
         std::mem::offset_of!(PluginTables, model_encode.present),
@@ -4067,7 +4072,7 @@ fn plugin_tables_append_the_model_encode_wrapper_at_1336() {
 #[test]
 fn plugin_tables_append_the_tensor_graph_wrapper_at_1360() {
     // ADR-0045: group 21 is a pure append after group 20; ABI 19 moved it 1352 -> 1360.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph), 1360);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_graph.present),
@@ -4098,7 +4103,7 @@ fn plugin_tables_append_the_tensor_graph_wrapper_at_1360() {
 #[test]
 fn plugin_tables_append_the_speculative_verify_wrapper_at_1392() {
     // ABI 20: group 22 is a pure append after group 21; the structure grows 1392 -> 1440.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, speculative_verify), 1392);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speculative_verify.reserved),
@@ -4143,7 +4148,7 @@ fn plugin_tables_append_the_speculative_verify_wrapper_at_1392() {
 #[test]
 fn plugin_tables_append_the_device_span_wrapper_at_1440() {
     // ABI 21: group 23 is a pure append after group 22; the structure grows 1440 -> 1472.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, device_span), 1440);
     assert_eq!(
         std::mem::offset_of!(PluginTables, device_span.reserved),
@@ -4181,7 +4186,7 @@ fn plugin_tables_append_the_device_span_wrapper_at_1440() {
 #[test]
 fn plugin_tables_append_the_compute_precision_wrapper_at_1472() {
     // ABI 22: group 24 is a pure append after group 23; the structure grows 1472 -> 1520.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, compute_precision), 1480);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1528);
     assert_eq!(
@@ -4717,8 +4722,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 66);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(66));
+    assert_eq!(PLUGIN_ABI_VERSION, 67);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(67));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -4779,7 +4784,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
         ("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
         ("NegotiationOfferRepr", 272, 8),
-        ("PluginTables", 2312, 8),
+        ("PluginTables", 2352, 8),
         ("BackendApi", 80, 8),
         ("MemoryApi", 64, 8),
         ("QueuesEventsApi", 72, 8),
@@ -4923,9 +4928,11 @@ fn abi33_layout_rows_and_version_are_pinned() {
         ("DiskDirectoryRepr", 1040, 8),
         ("OptionalApiTable<DiskDirectoryApi>", 24, 8),
         ("DiskDirectoryApi", 16, 8),
+        ("OptionalApiTable<TensorGraphAsyncApi>", 40, 8),
+        ("TensorGraphAsyncApi", 32, 8),
     ];
     assert_eq!(pinned.map(|row| (row.name, row.size, row.align)), expected);
-    assert_eq!(pinned.len(), 202);
+    assert_eq!(pinned.len(), 204);
     assert_eq!(crate::plugin::layout::measured_layout(), pinned.to_vec());
     let position = |name: &str| {
         pinned
@@ -5088,7 +5095,7 @@ fn abi33_layout_rows_and_version_are_pinned() {
         (mutable.size, mutable.align)
     );
     let tables = pinned[position("PluginTables")];
-    assert_eq!((tables.size, tables.align), (2312, 8));
+    assert_eq!((tables.size, tables.align), (2352, 8));
 }
 
 // ABI 10, the opened device identity report's admission (W13-W18).
@@ -5375,7 +5382,7 @@ fn group_table_matches_capability_constant() {
     // One list, read three ways. The groups' functions, the tables' fields and the presence
     // predicates all come from `PLUGIN_FUNCTION_GROUPS` and `CAPABILITY_PREDICATES`; this is what
     // fails when a second copy appears.
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
 
     // Every function belongs to exactly one group, and every group's functions report that group.
     let mut seen = Vec::new();
@@ -5588,7 +5595,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::OpenedDeviceIdentity;
     assert_eq!(predicate.bit(), 13);
     assert_eq!(predicate.name(), "opened-device-identity");
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(CapabilityPredicate::ALL[13], predicate);
     assert_eq!(
         CapabilityPredicate::ALL[12],
@@ -5599,7 +5606,7 @@ fn opened_identity_group_function_and_predicate_are_one_row() {
         CapabilityPredicate::ModelExecutionState
     );
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
     let row = FunctionGroup::OpenedDeviceIdentity.entry();
     assert_eq!(row.group(), FunctionGroup::OpenedDeviceIdentity);
     assert_eq!(row.name(), "opened-device-identity");
@@ -5698,10 +5705,10 @@ fn model_execution_state_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelExecutionState;
     assert_eq!(predicate.bit(), 14);
     assert_eq!(predicate.name(), "model-execution-state");
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(CapabilityPredicate::ALL[14], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
     // No longer the last row since ABI 12: fetched by its own group, like the identity row.
     let row = FunctionGroup::ModelExecutionState.entry();
     assert_eq!(row.group(), FunctionGroup::ModelExecutionState);
@@ -5786,10 +5793,10 @@ fn serving_support_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ServingSupport;
     assert_eq!(predicate.bit(), 15);
     assert_eq!(predicate.name(), "serving-support");
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(CapabilityPredicate::ALL[15], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
     // No longer the last row since ABI 13: fetched by its own group, like the two rows before it.
     let row = FunctionGroup::ServingSupport.entry();
     assert_eq!(row.name(), "serving-support");
@@ -5855,10 +5862,10 @@ fn model_step_rows_group_function_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::ModelStepRows;
     assert_eq!(predicate.bit(), 16);
     assert_eq!(predicate.name(), "model-step-rows");
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(CapabilityPredicate::ALL[16], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
     // No longer the last row since ABI 14: fetched by its own group, like the rows before it.
     let row = FunctionGroup::ModelStepRows.entry();
     assert_eq!(row.name(), "model-step-rows");
@@ -5952,10 +5959,10 @@ fn placement_capabilities_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::PlacementCapabilities;
     assert_eq!(predicate.bit(), 17);
     assert_eq!(predicate.name(), "placement-capabilities");
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(CapabilityPredicate::ALL[17], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
     // No longer the last row since ABI 15: fetched by its own group, like the rows before it.
     let row = FunctionGroup::PlacementCapabilities.entry();
     assert_eq!(row.name(), "placement-capabilities");
@@ -6046,14 +6053,14 @@ fn weight_streaming_group_functions_and_predicate_are_one_row() {
     let predicate = CapabilityPredicate::WeightStreaming;
     assert_eq!(predicate.bit(), 18);
     assert_eq!(predicate.name(), "weight-streaming");
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(CapabilityPredicate::ALL[18], predicate);
 
-    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 46);
+    assert_eq!(PLUGIN_FUNCTION_GROUPS.len(), 47);
     // Last until ABI 17 appended group 20 after it (ADR-0043), ABI 18 group 21 (ADR-0045),
     // ABI 20 group 22, ABI 21 group 23, ABI 22 group 24, ABI 23 group 25, ABI 24 group 26 and
     // ABI 25 group 27, ABI 26 group 28, ABI 27 group 29 and ABI 28 group 30.
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 27];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 28];
     assert_eq!(row, FunctionGroup::WeightStreaming.entry());
     assert_eq!(row.name(), "weight-streaming");
     // **Both predicates**: the tiers word names a load group 13 mints.
@@ -7585,7 +7592,7 @@ fn every_abi_function_declares_what_a_draining_backend_owes_it() {
     }
     assert_eq!(
         new_work.len() + drain.len() + observation.len(),
-        197,
+        200,
         "the ABI's function count moved without this table moving with it"
     );
 
@@ -7677,7 +7684,7 @@ fn opened_identity_is_an_observation_and_the_function_count_is_126() {
         .iter()
         .map(|entry| entry.functions().len())
         .sum();
-    assert_eq!(count, 197);
+    assert_eq!(count, 200);
 }
 
 // ---- generations ---------------------------------------------------------------------------------------
@@ -7899,12 +7906,12 @@ fn the_predicate_list_the_enum_and_the_derivation_are_one_set() {
     }
     // Since ABI 30 the mask is a `u64` and the list runs to bit 32 (the batched prefill): a mask of
     // the first thirty-three bits reads back whole, and any bit above it is refused.
-    assert_eq!(CapabilityPredicate::ALL.len(), 55);
+    assert_eq!(CapabilityPredicate::ALL.len(), 56);
     assert_eq!(
-        PredicateSet::from_bits((1 << 55) - 1).map(PredicateSet::bits),
-        Ok((1 << 55) - 1)
+        PredicateSet::from_bits((1 << 56) - 1).map(PredicateSet::bits),
+        Ok((1 << 56) - 1)
     );
-    assert!(PredicateSet::from_bits(1 << 55).is_err());
+    assert!(PredicateSet::from_bits(1 << 56).is_err());
 }
 
 #[test]
@@ -16093,6 +16100,32 @@ impl TrustedModelTransport for OwnerScriptedAdapter {
         self.inner.run_graph(seat, requests)
     }
 
+    fn enqueue_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        requests: &mut [super::graph::GraphRequest<'_, '_>],
+        ticket: u64,
+    ) -> Result<(), PluginRefusal> {
+        self.inner.enqueue_graph(seat, requests, ticket)
+    }
+
+    fn poll_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> Result<super::repr::StepStateRepr, PluginRefusal> {
+        self.inner.poll_graph(seat, ticket)
+    }
+
+    fn collect_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        requests: &mut [super::graph::GraphRequest<'_, '_>],
+    ) -> Result<u64, PluginRefusal> {
+        self.inner.collect_graph(seat, ticket, requests)
+    }
+
     fn release_seat(&mut self, seat: &SeatContextRepr) -> Result<(), PluginRefusal> {
         self.inner.release_seat(seat)
     }
@@ -21562,7 +21595,7 @@ fn sampled_rows_group_functions_and_predicates_are_one_row() {
     assert_eq!(FunctionGroup::SampledRows as u32, 42);
     assert_eq!(CapabilityPredicate::SampledRows.bit(), 44);
     assert_eq!(CapabilityPredicate::SampledRows.name(), "sampled-rows");
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 4];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 5];
     assert_eq!(row.group(), FunctionGroup::SampledRows);
     assert_eq!(row.name(), "sampled-rows");
     assert_eq!(
@@ -25305,7 +25338,7 @@ fn a_plan_frame_is_bounded_by_the_role_limit_and_the_frame() {
 #[test]
 fn plugin_tables_append_the_tensor_span_wrapper_at_1520() {
     // ABI 23: group 25 is a pure append after group 24; the structure grows 1520 -> 1560.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_span), 1528);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_span.reserved),
@@ -25342,7 +25375,7 @@ fn plugin_tables_append_the_tensor_span_wrapper_at_1520() {
 #[test]
 fn plugin_tables_append_the_tensor_composition_wrapper_at_1560() {
     // ABI 24: group 26 is a pure append after group 25; the structure grows 1560 -> 1584.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_composition), 1568);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_composition.reserved),
@@ -25370,7 +25403,7 @@ fn plugin_tables_append_the_tensor_composition_wrapper_at_1560() {
 #[test]
 fn plugin_tables_append_the_tensor_exchange_wrapper_at_1584() {
     // ABI 25: group 27 is a pure append after group 26; the structure grows 1584 -> 1608.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, tensor_exchange), 1592);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tensor_exchange.reserved),
@@ -25395,7 +25428,7 @@ fn plugin_tables_append_the_tensor_exchange_wrapper_at_1584() {
 #[test]
 fn plugin_tables_append_the_cache_sharing_wrapper_at_1608() {
     // ABI 26: group 28 is a pure append after group 27; the structure grows 1608 -> 1656.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, cache_sharing), 1616);
     assert_eq!(
         std::mem::offset_of!(PluginTables, cache_sharing.reserved),
@@ -25437,7 +25470,7 @@ fn plugin_tables_append_the_cache_sharing_wrapper_at_1608() {
 #[test]
 fn plugin_tables_append_the_recurrent_snapshots_wrapper_at_1656() {
     // ABI 27: group 29 is a pure append after group 28; the structure grows 1656 -> 1688.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(
         std::mem::offset_of!(PluginTables, recurrent_snapshots),
         1672
@@ -25470,7 +25503,7 @@ fn plugin_tables_append_the_recurrent_snapshots_wrapper_at_1656() {
 fn plugin_tables_append_the_prefix_transfer_wrapper_at_1688() {
     // ABI 28: group 30 is a pure append after group 29; the structure grew 1688 -> 1720, and ABI 30
     // appended group 31 after it (1744).
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, prefix_transfer), 1704);
     assert_eq!(
         std::mem::offset_of!(PluginTables, prefix_transfer.reserved),
@@ -25499,7 +25532,7 @@ fn plugin_tables_append_the_prefix_transfer_wrapper_at_1688() {
 #[test]
 fn plugin_tables_append_the_greedy_rows_wrapper_at_1784() {
     // ABI 32: group 33 is a pure append after group 32; the structure grows 1784 -> 1816.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, greedy_rows), 1800);
     assert_eq!(
         std::mem::offset_of!(PluginTables, greedy_rows.reserved),
@@ -25524,7 +25557,7 @@ fn plugin_tables_append_the_greedy_rows_wrapper_at_1784() {
 
 #[test]
 fn plugin_tables_append_the_speech_synthesis_wrapper_at_1824() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, speech_synthesis), 1840);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_synthesis.table.get_voice),
@@ -25544,7 +25577,7 @@ fn plugin_tables_append_the_speech_synthesis_wrapper_at_1824() {
 
 #[test]
 fn plugin_tables_append_the_async_step_wrapper_at_1856() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, async_step), 1872);
     assert_eq!(
         std::mem::offset_of!(PluginTables, async_step.table.enqueue_step_rows),
@@ -25572,7 +25605,7 @@ fn plugin_tables_append_the_async_step_wrapper_at_1856() {
 
 #[test]
 fn plugin_tables_append_the_tower_attachment_wrapper_at_1904() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, tower_attachment), 1920);
     assert_eq!(
         std::mem::offset_of!(PluginTables, tower_attachment.table.attach_tower),
@@ -25588,7 +25621,7 @@ fn plugin_tables_append_the_tower_attachment_wrapper_at_1904() {
 
 #[test]
 fn plugin_tables_append_the_shared_graph_weights_wrapper_at_1928() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(
         std::mem::offset_of!(PluginTables, shared_graph_weights),
         1944
@@ -25607,7 +25640,7 @@ fn plugin_tables_append_the_shared_graph_weights_wrapper_at_1928() {
 
 #[test]
 fn plugin_tables_append_the_seat_lifecycle_wrapper_at_1952() {
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, seat_lifecycle), 1968);
     assert_eq!(
         std::mem::offset_of!(PluginTables, seat_lifecycle.table.acquire_seat),
@@ -25800,7 +25833,7 @@ fn a_refusal_record_is_admitted_only_within_its_bounds() {
 #[test]
 fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
     // ABI 53's `pin_seat` grows group 38's wrapper by 8, so this wrapper and every one after it moved by 8.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, refusal_reason), 2024);
     assert_eq!(
         std::mem::offset_of!(PluginTables, refusal_reason.table.get_refusal_reason),
@@ -25847,11 +25880,16 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
             + std::mem::size_of::<OptionalApiTable<super::api::PrefixTransferAsyncApi>>(),
         std::mem::offset_of!(PluginTables, disk_directory)
     );
-    // ABI 66's group 46 wrapper ends the structure exactly: no tail padding and no field after it.
     assert_eq!(std::mem::offset_of!(PluginTables, disk_directory), 2288);
     assert_eq!(
         std::mem::offset_of!(PluginTables, disk_directory)
             + std::mem::size_of::<OptionalApiTable<super::api::DiskDirectoryApi>>(),
+        std::mem::offset_of!(PluginTables, tensor_graph_async)
+    );
+    // ABI 67's group 47 wrapper ends the structure exactly: no tail padding and no field after it.
+    assert_eq!(
+        std::mem::offset_of!(PluginTables, tensor_graph_async)
+            + std::mem::size_of::<OptionalApiTable<super::api::TensorGraphAsyncApi>>(),
         std::mem::size_of::<PluginTables>()
     );
 }
@@ -25859,7 +25897,7 @@ fn plugin_tables_append_the_refusal_reason_wrapper_at_2000() {
 #[test]
 fn plugin_tables_append_the_speech_window_wrapper_at_1744() {
     // ABI 31: group 32 is a pure append after group 31; the structure grows 1744 -> 1784.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, speech_window), 1760);
     assert_eq!(
         std::mem::offset_of!(PluginTables, speech_window.reserved),
@@ -25898,7 +25936,7 @@ fn plugin_tables_append_the_speech_window_wrapper_at_1744() {
 #[test]
 fn plugin_tables_append_the_batched_prefill_wrapper_at_1720() {
     // ABI 30: group 31 is a pure append after group 30; the structure grows 1720 -> 1744.
-    assert_eq!(std::mem::size_of::<PluginTables>(), 2312);
+    assert_eq!(std::mem::size_of::<PluginTables>(), 2352);
     assert_eq!(std::mem::offset_of!(PluginTables, batched_prefill), 1736);
     assert_eq!(
         std::mem::offset_of!(PluginTables, batched_prefill.reserved),
@@ -25970,7 +26008,7 @@ fn recurrent_snapshots_group_functions_and_predicates_are_one_row() {
     // Group 29 was the last row until ABI 28 appended group 30: group 28's predicates alone do not
     // make it present, nor 30 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 17].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 18].group(),
         FunctionGroup::RecurrentSnapshots
     );
     let sharing = PredicateSet::empty()
@@ -26885,7 +26923,7 @@ fn prefix_transfer_group_functions_and_predicates_are_one_row() {
     );
     // Group 30 is the last row: group 28's predicates alone do not make it present, nor 31 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 16].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 17].group(),
         FunctionGroup::PrefixTransfer
     );
     let sharing = PredicateSet::empty()
@@ -27587,7 +27625,7 @@ fn seat_image_group_functions_and_predicates_are_one_row() {
     assert_eq!(CapabilityPredicate::SeatImage.bit(), 47);
     assert_eq!(CapabilityPredicate::SeatImage.name(), "seat-image");
     // Group 43 is the last row.
-    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 3];
+    let row = PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 4];
     assert_eq!(row.group(), FunctionGroup::SeatImage);
     assert_eq!(row.name(), "seat-image");
     assert_eq!(
@@ -29886,7 +29924,7 @@ fn cache_sharing_group_functions_and_predicates_are_one_row() {
     // Group 28 was the last row until ABI 27 appended group 29: group 15's predicates alone do not
     // make it present, nor 29 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 18].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 19].group(),
         FunctionGroup::CacheSharing
     );
     let seats = PredicateSet::empty()
@@ -30037,7 +30075,7 @@ fn tensor_composition_group_function_and_predicates_are_one_row() {
     // Group 26 was the last row until ABI 25 appended group 27 (and ABI 26 group 28, ABI 27 group
     // 29): group 25's predicates alone do not make it present, nor 26 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 20].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 21].group(),
         FunctionGroup::TensorComposition
     );
     let span = PredicateSet::empty()
@@ -30248,7 +30286,7 @@ fn tensor_span_group_functions_and_predicates_are_one_row() {
     // Group 25 was the last row until ABI 24 appended group 26 (and ABI 25 group 27, ABI 26 group
     // 28, ABI 27 group 29): groups 13, 15 and 23 alone do not make it present, nor 25 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 21].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 22].group(),
         FunctionGroup::TensorSpan
     );
     let without = PredicateSet::empty()
@@ -31282,7 +31320,7 @@ fn tensor_exchange_group_function_and_predicates_are_one_row() {
     // Group 27 was the last row until ABI 26 appended group 28 (and ABI 27 group 29): group 26's
     // predicates alone do not make it present, nor 28 alone.
     assert_eq!(
-        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 19].group(),
+        PLUGIN_FUNCTION_GROUPS[PLUGIN_FUNCTION_GROUPS.len() - 20].group(),
         FunctionGroup::TensorExchange
     );
     let composed = PredicateSet::empty()

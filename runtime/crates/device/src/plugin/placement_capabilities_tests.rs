@@ -642,9 +642,9 @@ fn the_check_24_classifier_follows_the_declaration_and_the_ledger() {
     // (ADR-0043), ABI 18 check 27 (ADR-0045), ABI 20 check 28, ABI 21 check 29, ABI 22 check 30,
     // ABI 23 check 31, ABI 24 check 32, ABI 25 check 33, ABI 26 check 34, ABI 27 check 35 and
     // ABI 28 check 36, ABI 30 check 37, ABI 31 check 38, ABI 32 check 39, ABI 33 check 40, ABI 35 check 41, ABI 36 check 42 and
-    // ABI 38 check 43, ABI 39 check 44, ABI 41 check 45, ABI 42 check 46, ABI 43 check 47, ABI 44 check 48, ABI 45 check 49, ABI 46 check 50, ABI 47 check 51, ABI 49 check 52, ABI 54 check 53, ABI 56 check 54, ABI 59 check 55 and ABI 66 check 56.
+    // ABI 38 check 43, ABI 39 check 44, ABI 41 check 45, ABI 42 check 46, ABI 43 check 47, ABI 44 check 48, ABI 45 check 49, ABI 46 check 50, ABI 47 check 51, ABI 49 check 52, ABI 54 check 53, ABI 56 check 54, ABI 59 check 55, ABI 66 check 56 and ABI 67 checks 57 and 58.
     assert_eq!(
-        ConformanceCheck::ALL[ConformanceCheck::ALL.len() - 33],
+        ConformanceCheck::ALL[ConformanceCheck::ALL.len() - 35],
         ConformanceCheck::PlacementCapabilitiesFollowDeclaration
     );
 }

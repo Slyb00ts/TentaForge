@@ -241,6 +241,13 @@ fn declares(
         CapabilityPredicate::DiskDirectory => {
             capabilities.disk_directory && capabilities.model_artifact_load
         }
+        // Graph calls in flight name a graph's seat: declared only beside the graph group and its load (ABI 67).
+        CapabilityPredicate::TensorGraphAsync => {
+            capabilities.tensor_graph_async
+                && capabilities.tensor_graph
+                && capabilities.model_artifact_load
+                && cfg!(target_endian = "little")
+        }
         CapabilityPredicate::OneBudgetPool => {
             capabilities.one_budget_pool
                 && capabilities.seat_lifecycle

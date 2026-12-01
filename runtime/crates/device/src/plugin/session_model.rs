@@ -1466,6 +1466,61 @@ impl<'a, B> PreparedRunGraph<'a, B> {
         };
         pending(self.permit, result, self.binding)
     }
+
+    /// **Enqueues `requests` under `ticket` on the seats from this run's slot** (ABI 67, group 47): answered before the
+    /// device has finished; the outputs are written by [`Self::collect`] of the same ticket.
+    pub fn enqueue(
+        mut self,
+        requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+        ticket: u64,
+    ) -> PendingModelResult<'a, (), B> {
+        let function = GroupFunction::EnqueueGraph;
+        self.permit.pending();
+        let context = self.binding.take_context(function);
+        let result = match context {
+            Some(_) => self.permit.call(self.binding.source, function, |adapter| {
+                adapter.enqueue_graph(&self.seat, requests, ticket)
+            }),
+            None => Err(malformed(function)),
+        };
+        pending(self.permit, result, self.binding)
+    }
+
+    /// **Where `ticket` stands** (ABI 67), with no wait.
+    pub fn poll(
+        mut self,
+        ticket: u64,
+    ) -> PendingModelResult<'a, crate::plugin::repr::StepStateRepr, B> {
+        let function = GroupFunction::PollGraph;
+        self.permit.pending();
+        let context = self.binding.take_context(function);
+        let result = match context {
+            Some(_) => self.permit.call(self.binding.source, function, |adapter| {
+                adapter.poll_graph(&self.seat, ticket)
+            }),
+            None => Err(malformed(function)),
+        };
+        pending(self.permit, result, self.binding)
+    }
+
+    /// **Waits for `ticket` and writes its outputs into `requests`** (ABI 67), as [`Self::dispatch`] would have; the
+    /// requests carry no inputs. The answer is the number of requests answered.
+    pub fn collect(
+        mut self,
+        ticket: u64,
+        requests: &mut [crate::plugin::graph::GraphRequest<'_, '_>],
+    ) -> PendingModelResult<'a, u64, B> {
+        let function = GroupFunction::CollectGraph;
+        self.permit.pending();
+        let context = self.binding.take_context(function);
+        let result = match context {
+            Some(_) => self.permit.call(self.binding.source, function, |adapter| {
+                adapter.collect_graph(&self.seat, ticket, requests)
+            }),
+            None => Err(malformed(function)),
+        };
+        pending(self.permit, result, self.binding)
+    }
 }
 
 pub struct PreparedVoiceWord<'a, B> {

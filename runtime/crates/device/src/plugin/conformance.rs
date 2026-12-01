@@ -315,11 +315,20 @@ pub enum ConformanceCheck {
     /// refuses an empty one, a relative one, one holding a NUL, bytes past its length and a nonzero reserved word, and
     /// admits a sound one.
     DiskDirectoryFollowsDeclaration,
+    /// **Check 57 (ABI 67): graph calls in flight follow their declaration.** `enqueue_graph`, `poll_graph` and
+    /// `collect_graph` on a seat no load minted are refused whatever the declaration, and nothing fences.
+    TensorGraphAsyncFollowsDeclaration,
+    /// **Check 58 (ABI 67): a graph call in flight answers the run.** Where `model-artifact-load`, `tensor-graph` and
+    /// `tensor-graph-async` are declared (in process; the bridge declares the group absent): the conformance graph run
+    /// alone, then the same request enqueued on seat 0 beside another on seat 1, a third enqueue, a run and a release of
+    /// the load refused `BUSY` while two are in flight, the two collected in the other order, and the first answers the
+    /// bytes of the run alone.
+    TensorGraphAsyncAnswersTheRun,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 58] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -415,6 +424,9 @@ impl ConformanceCheck {
         Self::PrefixSpillFollowsDeclaration,
         // Check 56, appended in its turn (ABI 66).
         Self::DiskDirectoryFollowsDeclaration,
+        // Checks 57 and 58, appended in their turn (ABI 67).
+        Self::TensorGraphAsyncFollowsDeclaration,
+        Self::TensorGraphAsyncAnswersTheRun,
     ];
 
     #[must_use]
@@ -492,6 +504,8 @@ impl ConformanceCheck {
             }
             Self::PrefixSpillFollowsDeclaration => "prefix-spill-follows-declaration",
             Self::DiskDirectoryFollowsDeclaration => "disk-directory-follows-declaration",
+            Self::TensorGraphAsyncFollowsDeclaration => "tensor-graph-async-follows-declaration",
+            Self::TensorGraphAsyncAnswersTheRun => "tensor-graph-async-answers-the-run",
         }
     }
 
@@ -823,6 +837,17 @@ impl ConformanceCheck {
             ),
             Self::PrefixSpillFollowsDeclaration => Some(
                 "that a spill plans the blocks of a cached prefix no seat maps into its model's host store, that they                  leave the card when a later word settles the move, that a drop voids the dropped blocks' moves, and that                  a foreign or absent handle answers zero. The suite loads no model, so it holds no prefix handle: the                  spill asked against a share naming no workspace is refused for its ownership. What IS checked: that the                  word follows its declaration, that nothing fences, and the host's own admission of hostile shares. The                  word itself is asked of the device crate's fixture and of each backend that declares the predicate                  (ADR-0013 amendment of 2026-11-18 on the prefix spill).",
+            ),
+            Self::TensorGraphAsyncFollowsDeclaration => Some(
+                "that a call in flight on a real load is answered. The words asked of a seat no load minted are refused for \
+                 its ownership: what is checked is that they follow the declaration and that nothing fences; check 58 runs \
+                 them on the conformance graph (ADR-0013 amendment of 2026-12-01 on graph calls in flight).",
+            ),
+            Self::TensorGraphAsyncAnswersTheRun => Some(
+                "that the device ran the two calls at once, or that a backend's own seats hold every graph's bits in either \
+                 set: the conformance graph has no seat-dependent arithmetic. Each backend that declares the group keeps a \
+                 permanent solo-versus-in-flight test per model family (ADR-0013 amendment of 2026-12-01 on graph calls in \
+                 flight).",
             ),
             Self::DiskDirectoryFollowsDeclaration => Some(
                 "that a directory set on a real load is where the backend makes the load's own unnamed disk files, and \
@@ -1180,7 +1205,7 @@ impl ConformanceWorld {
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
             expected_predicates:
-                0b0101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -3338,6 +3363,246 @@ pub fn disk_directory_follows_declaration(
         _ => {}
     }
     disk_directory_admission_holds()
+}
+
+/// **What check 57 admits** (ABI 67): the three words on a seat no load minted are refused, whatever the declaration,
+/// and nothing fences.
+pub fn tensor_graph_async_follows_declaration(
+    words: &[PluginResult<()>],
+    fenced: bool,
+) -> CheckOutcome {
+    if fenced {
+        return CheckOutcome::Violated(RefusalCode::WORKER_LOST);
+    }
+    if words.iter().any(Result::is_ok) {
+        return CheckOutcome::Unrefused;
+    }
+    CheckOutcome::Held
+}
+
+/// **Check 58** (ABI 67): a graph call in flight answers the run. See
+/// [`ConformanceCheck::TensorGraphAsyncAnswersTheRun`]; held without a load where the group is not declared.
+fn tensor_graph_async_check(
+    adapter: &mut dyn WorkerTransport,
+    device: crate::plugin::repr::DeviceHandle,
+    context: &crate::plugin::repr::ModelLoadContextRepr,
+    declared: bool,
+) -> CheckOutcome {
+    use crate::plugin::status::Status;
+    // a fenced adapter answers as itself in either hosting mode, as every check after a fence does
+    if adapter.terminally_fenced() {
+        return CheckOutcome::Violated(RefusalCode::WORKER_LOST);
+    }
+    if !declared {
+        return CheckOutcome::Held;
+    }
+    let violated = |refusal: PluginRefusal| CheckOutcome::Violated(refusal.code());
+    let (inputs, outputs) = conformance_graph_ports();
+    let load = conformance_graph_load(&inputs, &outputs, 2, 4);
+    let answer = match adapter.begin_graph_load(
+        device,
+        context,
+        conformance_graph_manifest(),
+        conformance_graph_manifest_hash(),
+        &load,
+    ) {
+        Ok(answer) => answer,
+        Err(refusal) => return violated(refusal),
+    };
+    if let Err(refusal) = adapter.write_model_chunk(
+        answer.load,
+        context,
+        0,
+        0,
+        CONFORMANCE_GRAPH_PAYLOAD,
+        conformance_graph_chunk_hash(),
+    ) {
+        return violated(refusal);
+    }
+    let model = match adapter.seal_model(answer.load, answer.workspace, context) {
+        Ok(model) => model,
+        Err(refusal) => return violated(refusal),
+    };
+    let seat = SeatContextRepr {
+        struct_size: std::mem::size_of::<SeatContextRepr>(),
+        security: context.security,
+        device_incarnation: device.generation(),
+        model,
+        workspace: answer.workspace,
+        slot: 0,
+        reserved: 0,
+    };
+    let solo = run_conformance_graph(adapter, &seat, 2, 2.5, 0.0, 24);
+    let held = (|| {
+        let solo = solo.clone()?;
+        let first = ConformanceGraphCall::new(2, 2.5, 0.0, 24)?;
+        let second = ConformanceGraphCall::new(1, 0.75, 1.0, 12)?;
+        first.enqueue(adapter, &seat, 1)?;
+        second.enqueue(adapter, &SeatContextRepr { slot: 1, ..seat }, 2)?;
+        // two in flight: a third, a run and a release of the load wait, with no effect
+        let busy = |result: PluginResult<()>| matches!(result, Err(ref refusal) if refusal.status() == Status::BUSY);
+        let third = ConformanceGraphCall::new(1, 0.0, 0.0, 12)?;
+        let third = third.enqueue(adapter, &SeatContextRepr { slot: 1, ..seat }, 3);
+        let run = run_conformance_graph(adapter, &seat, 1, 0.0, 0.0, 12).map(|_| ());
+        let release = adapter.release_workspace(answer.workspace, context);
+        let polled = adapter.poll_graph(&seat, 1)?;
+        let second_answer = second.collect(adapter, &SeatContextRepr { slot: 1, ..seat }, 2)?;
+        let first_answer = first.collect(adapter, &seat, 1)?;
+        let stale = adapter.poll_graph(&seat, 1).map(|_| ());
+        Ok((
+            busy(third) && busy(run) && busy(release),
+            polled.admit().is_ok(),
+            first_answer == solo,
+            second_answer == (vec![0.75, 1.75, 2.75], 2.0, vec![]),
+            matches!(stale, Err(ref refusal) if refusal.status() == Status::INVALID),
+        ))
+    })();
+    // **whatever was left in flight is collected before the release** (a backend's bug is this check's violation, never a
+    // leaked load the later checks and the teardown trip over): a ticket already collected answers its refusal, ignored
+    if held.is_err() {
+        for ticket in [1, 2, 3] {
+            for capacity in [24, 12] {
+                if let Ok(call) = ConformanceGraphCall::new(1, 0.0, 0.0, capacity) {
+                    for slot in [0, 1] {
+                        let _ = call.collect(adapter, &SeatContextRepr { slot, ..seat }, ticket);
+                    }
+                }
+            }
+        }
+    }
+    let fenced = adapter.terminally_fenced();
+    let released = adapter
+        .release_workspace(answer.workspace, context)
+        .and_then(|()| adapter.release_model(model, context));
+    if fenced {
+        return CheckOutcome::Violated(RefusalCode::WORKER_LOST);
+    }
+    match (held, released) {
+        (Err(refusal), _) | (_, Err(refusal)) => violated(refusal),
+        (Ok((true, true, true, true, true)), Ok(())) => CheckOutcome::Held,
+        (Ok(_), Ok(())) => CheckOutcome::Unrefused,
+    }
+}
+
+/// **One call of the conformance graph held in flight** (check 58): its inputs, kept until its collect.
+struct ConformanceGraphCall {
+    rows: u64,
+    identity: crate::plugin::graph::TensorStorage,
+    state: crate::plugin::graph::TensorStorage,
+    identity_capacity: usize,
+}
+
+impl ConformanceGraphCall {
+    fn new(rows: u64, first: f32, state: f32, identity_capacity: usize) -> PluginResult<Self> {
+        use crate::plugin::graph::TensorStorage;
+        let function = crate::plugin::groups::GroupFunction::EnqueueGraph;
+        let words = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let identity: Vec<f32> = (0..rows.saturating_mul(3))
+            .map(|index| first + index as f32)
+            .collect();
+        Ok(Self {
+            rows,
+            identity: TensorStorage::copied(&words(&identity), function)?,
+            state: TensorStorage::copied(&words(&[state]), function)?,
+            identity_capacity,
+        })
+    }
+
+    fn inputs(&self) -> [crate::plugin::graph::GraphTensor<'_>; 2] {
+        use crate::plugin::graph::{GRAPH_DTYPE_F32, GraphTensor};
+        let mut rows = [0_u64; 8];
+        rows[0] = self.rows;
+        rows[1] = 3;
+        let mut one = [0_u64; 8];
+        one[0] = 1;
+        [
+            GraphTensor {
+                port: 0,
+                dtype: GRAPH_DTYPE_F32,
+                rank: 2,
+                shape: rows,
+                bytes: self.identity.as_bytes(),
+            },
+            GraphTensor {
+                port: 1,
+                dtype: GRAPH_DTYPE_F32,
+                rank: 1,
+                shape: one,
+                bytes: self.state.as_bytes(),
+            },
+        ]
+    }
+
+    fn storage(&self) -> PluginResult<[crate::plugin::graph::TensorStorage; 3]> {
+        use crate::plugin::graph::TensorStorage;
+        let function = crate::plugin::groups::GroupFunction::EnqueueGraph;
+        Ok([
+            TensorStorage::zeroed(self.identity_capacity, function)?,
+            TensorStorage::zeroed(4, function)?,
+            TensorStorage::zeroed(32, function)?,
+        ])
+    }
+
+    fn enqueue(
+        &self,
+        adapter: &mut dyn WorkerTransport,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> PluginResult<()> {
+        let inputs = self.inputs();
+        let [mut identity, mut state, mut values] = self.storage()?;
+        let mut outputs = [
+            conformance_output(0, identity.as_bytes_mut()),
+            conformance_output(1, state.as_bytes_mut()),
+            conformance_output(2, values.as_bytes_mut()),
+        ];
+        let mut requests = [crate::plugin::graph::GraphRequest {
+            inputs: &inputs,
+            outputs: &mut outputs,
+        }];
+        adapter.enqueue_graph(seat, &mut requests, ticket)
+    }
+
+    fn collect(
+        &self,
+        adapter: &mut dyn WorkerTransport,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> PluginResult<(Vec<f32>, f32, Vec<f32>)> {
+        let floats = |output: &crate::plugin::graph::GraphOutput<'_>| -> Vec<f32> {
+            output
+                .bytes
+                .get(..usize::try_from(output.written).unwrap_or(usize::MAX))
+                .unwrap_or(&[])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect()
+        };
+        let [mut identity, mut state, mut values] = self.storage()?;
+        let mut outputs = [
+            conformance_output(0, identity.as_bytes_mut()),
+            conformance_output(1, state.as_bytes_mut()),
+            conformance_output(2, values.as_bytes_mut()),
+        ];
+        let mut requests = [crate::plugin::graph::GraphRequest {
+            inputs: &[],
+            outputs: &mut outputs,
+        }];
+        adapter.collect_graph(seat, ticket, &mut requests)?;
+        let [identity_answer, state_answer, values_answer] = &outputs;
+        Ok((
+            floats(identity_answer),
+            floats(state_answer).first().copied().unwrap_or(f32::NAN),
+            floats(values_answer),
+        ))
+    }
 }
 
 /// **Check 56's hostile rows**: the host's admission of a directory refuses an empty one, a relative one, one holding a
@@ -6947,11 +7212,14 @@ fn run_held<B>(
     );
 
     let capabilities = adapter.capabilities(device);
-    // over the worker bridge the asynchronous transfers are absent whatever the plugin declares (ABI 54)
+    // over the worker bridge the asynchronous transfers (ABI 54) and graph calls in flight (ABI 67) are absent whatever
+    // the plugin declares
     let expected_predicates = match mode {
         HostingMode::InProcess => world.expected_predicates,
         HostingMode::WorkerProcess => {
-            world.expected_predicates & !(1 << CapabilityPredicate::PrefixTransferAsync.bit())
+            world.expected_predicates
+                & !(1 << CapabilityPredicate::PrefixTransferAsync.bit())
+                & !(1 << CapabilityPredicate::TensorGraphAsync.bit())
         }
     };
     record(
@@ -8661,6 +8929,49 @@ fn run_held<B>(
         outcome: disk_directory_outcome,
         not_applicable: None,
     });
+    // **Checks 57 and 58 (ABI 67)**: graph calls in flight, absent over the bridge whatever the plugin declares.
+    {
+        let context = crate::plugin::repr::ModelLoadContextRepr {
+            struct_size: std::mem::size_of::<crate::plugin::repr::ModelLoadContextRepr>() as u64,
+            security: world.security,
+            device_incarnation: device.generation(),
+            source_operation: *source.context(),
+        };
+        let stray = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let mut nothing: [crate::plugin::graph::GraphRequest<'_, '_>; 0] = [];
+        let words = [
+            adapter.enqueue_graph(&stray, &mut nothing, 1),
+            adapter.poll_graph(&stray, 1).map(|_| ()),
+            adapter.collect_graph(&stray, 1, &mut nothing).map(|_| ()),
+        ];
+        results.push(CheckResult {
+            check: ConformanceCheck::TensorGraphAsyncFollowsDeclaration,
+            outcome: tensor_graph_async_follows_declaration(&words, adapter.terminally_fenced()),
+            not_applicable: None,
+        });
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::TensorGraph.bit())
+            | (1 << CapabilityPredicate::TensorGraphAsync.bit());
+        // run on the fixture graph, which a plugin of the `onnx-graph` profile alone does not load (check 27's split)
+        let declared = world.expected_predicates & mask == mask
+            && mode == HostingMode::InProcess
+            && adapter
+                .get_model_load_capability(device, conformance_graph_profile(), source.context())
+                .is_ok();
+        results.push(CheckResult {
+            check: ConformanceCheck::TensorGraphAsyncAnswersTheRun,
+            outcome: tensor_graph_async_check(&mut *adapter, device, &context, declared),
+            not_applicable: None,
+        });
+    }
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is
     // the last, so a backend whose placement report is inadmissible — a zero granule, more free
     // than total — has had every check recorded; the teardown below would only fail on the fence

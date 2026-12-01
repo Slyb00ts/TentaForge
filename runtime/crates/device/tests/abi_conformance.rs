@@ -72,7 +72,7 @@ fn declared() -> PredicateSet {
         SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft,
         SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow,
         StageWorkingSet, StateBinding, StateTiering, TensorComposition, TensorExchange,
-        TensorGraph, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
+        TensorGraph, TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
     };
     let set = PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -120,10 +120,11 @@ fn declared() -> PredicateSet {
         .with(SeatImage)
         .with(PrefixTransferAsync)
         .with(StageWorkingSet)
-        .with(DiskDirectory);
+        .with(DiskDirectory)
+        .with(TensorGraphAsync);
     // The bits and the world's expectation are the same number, read from the same list.
     assert_eq!(set.bits(), ConformanceWorld::fixed().expected_predicates);
-    assert_eq!(CAPABILITY_PREDICATES.len(), 55);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 56);
     set
 }
 
