@@ -172,13 +172,16 @@ pub enum Pin {
 impl ModelEntry {
     /// **The framing a text request to this entry is served with when the operator wrote none** (owner decision of 2026-11-02, extended to every encoder on
     /// 2026-11-03): `Some((framing, chat_template))` for every embedding and rerank entry, so text works by id. The Nemotron and EmbeddingGemma 2 files declare
-    /// their begin and end tokens and take `as-model-declares`; the Qwen3-based encoders (Jina v5, the Qwen3 and Jina rerankers) declare their end-of-sequence
+    /// their begin and end tokens and take `as-model-declares`, and so does the Polish reranker, which writes its own frame and is served `none-added`
+    /// whatever the word says (so beside a Nemotron reranker the two agree); the Qwen3-based encoders (Jina v5, the Qwen3 and Jina rerankers) declare their end-of-sequence
     /// token but not `add_eos_token`, which `as-model-declares` refuses (at the first request), so they take `none-added`. No encoder renders a chat template
     /// (the host builds the embedding input and the rerank prompt itself), so the template is `none`. `None` for every other entry (a server with no framing
     /// word reads token ids, as before). An explicit `--framing`, `--chat-template` or `--reasoning` of the operator always wins over this.
     #[must_use]
     pub const fn default_framing(&self) -> Option<(&'static str, &'static str)> {
-        const DECLARES_FRAMING: &[&str] = &["nemotron", "embeddinggemma2"];
+        // the Polish reranker writes its whole RoBERTa frame itself and is served `none-added` whatever this says, so it
+        // takes the word Nemotron needs: served together, the two agree on one framing and Nemotron keeps its begin token
+        const DECLARES_FRAMING: &[&str] = &["nemotron", "embeddinggemma2", "polish-roberta"];
         match self.role {
             Role::Embedding | Role::Rerank => {}
             _ => return None,
@@ -1619,7 +1622,8 @@ mod framing_tests {
     use super::{CATALOGUE, Role, by_id};
 
     /// **Every embedding and rerank entry carries a default framing** (a text request works by id), the Qwen3-based encoders take
-    /// `none-added`, the Nemotron and EmbeddingGemma 2 files take the framing they declare, and no other entry carries one.
+    /// `none-added`, the Nemotron and EmbeddingGemma 2 files take the framing they declare (and the Polish reranker the same word, so it
+    /// never makes a Nemotron reranker beside it drop its begin token), and no other entry carries one.
     #[test]
     fn every_encoder_carries_a_default_framing() {
         for id in ["jina-v5-small-q5km", "qwen3-reranker-0.6b-q5km"] {
@@ -1635,7 +1639,10 @@ mod framing_tests {
             if matches!(entry.role, Role::Embedding | Role::Rerank) {
                 encoders += 1;
                 assert!(framing.is_some(), "{}", entry.id);
-                let declares = matches!(entry.family, "nemotron" | "embeddinggemma2");
+                let declares = matches!(
+                    entry.family,
+                    "nemotron" | "embeddinggemma2" | "polish-roberta"
+                );
                 let expected = if declares {
                     "as-model-declares"
                 } else {
