@@ -937,6 +937,8 @@ enum Which {
     LayerNormRows,
     /// Softmax over the last axis, a block a row.
     SoftmaxRows,
+    /// The softmax of rows short enough for a thread each (`graph_softmax_thread_f32`).
+    SoftmaxThread,
     /// A Transpose that swaps the last two axes, through a shared-memory tile.
     TransposeSwap,
     /// A fused elementwise chain: the launch carries its own kernel.
@@ -1002,6 +1004,7 @@ struct Kernels {
     layernorm: Function,
     layernorm_rows: Function,
     softmax_rows: Function,
+    softmax_thread: Function,
     transpose_swap: Function,
     cast_ff: Function,
     cast_fu: Function,
@@ -1092,6 +1095,7 @@ impl Kernels {
             layernorm: load(kernels::layernorm_f32(target))?,
             layernorm_rows: load(kernels::layernorm_rows_f32(target))?,
             softmax_rows: load(kernels::softmax_rows_f32(target))?,
+            softmax_thread: load(kernels::softmax_thread_f32(target))?,
             transpose_swap: load(kernels::transpose_swap_f32(target))?,
             cast_ff: load(kernels::cast_f32(target, 66, 66))?,
             cast_fu: load(kernels::cast_f32(target, 66, 100))?,
@@ -1162,6 +1166,7 @@ impl Kernels {
             Which::LayerNorm => &self.layernorm,
             Which::LayerNormRows => &self.layernorm_rows,
             Which::SoftmaxRows => &self.softmax_rows,
+            Which::SoftmaxThread => &self.softmax_thread,
             Which::TransposeSwap => &self.transpose_swap,
             Which::CastFF => &self.cast_ff,
             Which::CastFU => &self.cast_fu,
@@ -1807,6 +1812,7 @@ fn launch_all(
             | Which::ReduceSum
             | Which::Softmax
             | Which::SoftmaxRows
+            | Which::SoftmaxThread
             | Which::TransposeSwap
             | Which::AveragePool
             | Which::Erf
@@ -3548,7 +3554,11 @@ fn prepare(
                         let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
                         let n = *x.last().ok_or(NvidiaGraphError::Invalid("softmax rank"))?;
                         let rows = total / n.max(1);
-                        if n <= kernels::LAYERNORM_ROWS_MAX_N {
+                        if n <= kernels::SOFTMAX_THREAD_MAX_N {
+                            // a thread a row: the choice is the row's own length, and every choice computes the row's bits
+                            launch.kernel = Which::SoftmaxThread;
+                            launch.total = kernels::softmax_thread_threads(rows);
+                        } else if n <= kernels::LAYERNORM_ROWS_MAX_N {
                             // a block a row, as the layer norm: the grid is the rows, the shared memory the row and two words
                             launch.kernel = Which::SoftmaxRows;
                             launch.total = rows * u64::from(kernels::GRAPH_KERNEL_BLOCK);

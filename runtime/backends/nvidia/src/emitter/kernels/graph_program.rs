@@ -2626,9 +2626,107 @@ pub fn div_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
     binary_periodic_f32(target, "graph_div_periodic_f32", "div.rn.f32")
 }
 
+/// The longest row [`softmax_thread_f32`] runs: past it a row's own block ([`softmax_rows_f32`]) is the shorter launch (the GB10 over 537,600
+/// elements: rows of 16, YOLOv8n-pose's distribution, 69 us a thread a row against 147 us a block a row; rows of 32, 100 against 93).
+pub const SOFTMAX_THREAD_MAX_N: u64 = 16;
+
+/// Builds `graph_softmax_thread_f32`: [`softmax_rows_f32`] operation for operation with **a thread a row**, for rows short enough that a block
+/// each is mostly threads with nothing to do. A thread folds its row's maximum in ascending order (the first element, then each strictly
+/// greater one, so a leading NaN stays as it was), takes the exponentials (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp`
+/// v1 rounded once to f32, [`emit_exp_f32`]), sums them in ascending order from `+0.0` as it stores them, and writes `e_i / s` (`div.rn`). Pointers
+/// `x out`, words `n`, `rows`; launch: block 256, a thread a row ([`softmax_thread_threads`]), `n` at most [`SOFTMAX_THREAD_MAX_N`]. The bits
+/// of the row kernels and the oracle.
+///
+/// # Errors
+/// Only a builder error.
+pub fn softmax_thread_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = setup(
+        "graph_softmax_thread_f32",
+        target,
+        &["x", "out"],
+        &["n", "rows"],
+    )?;
+    let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
+    let (n, rows) = (k.ld_param("n")?, k.ld_param("rows")?);
+    let (row, i) = (r32(&mut k), r32(&mut k));
+    let (done, greater) = (pred(&mut k), pred(&mut k));
+    let (xrow, orow, a) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    let (m, v, d, e32, sum) = (
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+        f32r(&mut k),
+    );
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mov.u32 {i}, %tid.x;"));
+    k.line(format!(
+        "mad.lo.u32 {row}, {row}, {GRAPH_KERNEL_BLOCK}, {i};"
+    ));
+    k.line(format!("setp.ge.u32 {done}, {row}, {rows};"));
+    k.line(format!("@{done} ret;"));
+    k.line(format!("mul.wide.u32 {xrow}, {row}, {n};"));
+    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
+    k.line(format!("add.u64 {orow}, {xrow}, {out};"));
+    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
+    // the maximum, ascending
+    k.line(format!("ld.global.f32 {m}, [{xrow}];"));
+    k.line(format!("mov.u32 {i}, 1;"));
+    k.label("TM")?;
+    k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
+    k.line(format!("@{done} bra TMEND;"));
+    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
+    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    k.line(format!("setp.gt.f32 {greater}, {v}, {m};"));
+    k.line(format!("@{greater} mov.f32 {m}, {v};"));
+    k.line(format!("add.u32 {i}, {i}, 1;"));
+    k.line("bra TM;");
+    k.label("TMEND")?;
+    // the exponentials into the output and their sum, ascending from +0.0
+    k.line(format!("mov.f32 {sum}, 0f00000000;"));
+    k.line(format!("mov.u32 {i}, 0;"));
+    k.label("TE")?;
+    k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
+    k.line(format!("@{done} bra TEEND;"));
+    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
+    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
+    emit_exp_f32(&mut k, d, e32, "S")?;
+    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
+    k.line(format!("st.global.f32 [{a}], {e32};"));
+    k.line(format!("add.rn.f32 {sum}, {sum}, {e32};"));
+    k.line(format!("add.u32 {i}, {i}, 1;"));
+    k.line("bra TE;");
+    k.label("TEEND")?;
+    // the quotients
+    k.line(format!("mov.u32 {i}, 0;"));
+    k.label("TQ")?;
+    k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
+    k.line(format!("@{done} bra TQEND;"));
+    k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
+    k.line(format!("ld.global.f32 {e32}, [{a}];"));
+    k.line(format!("div.rn.f32 {e32}, {e32}, {sum};"));
+    k.line(format!("st.global.f32 [{a}], {e32};"));
+    k.line(format!("add.u32 {i}, {i}, 1;"));
+    k.line("bra TQ;");
+    k.label("TQEND")?;
+    k.line("ret;");
+    k.finish()
+}
+
+/// The threads a launch of [`softmax_thread_f32`] over `rows` rows needs: a thread a row, in whole blocks.
+#[must_use]
+pub const fn softmax_thread_threads(rows: u64) -> u64 {
+    rows.div_ceil(GRAPH_KERNEL_BLOCK as u64) * GRAPH_KERNEL_BLOCK as u64
+}
+
 /// Builds `graph_softmax_rows_f32` (version 3 and later): [`softmax_f32`] operation for operation, with **a block a row** instead of a thread a row. The block
 /// loads its row into shared memory; one thread folds the maximum in ascending order (the first element, then each greater one, so a leading NaN stays as it
-/// was); every thread takes the exponentials of its elements (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp` v1 in binary64 rounded once: each
+/// was); every thread takes the exponentials of its elements (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp` v1 rounded once to f32 by [`emit_exp_f32`]: each
 /// `e_i` is a function of its element alone); one thread sums them in ascending order from `+0.0`; every thread writes `e_i / s` (`div.rn`). Pointers `x out`,
 /// words `n`, `rows`; launch: block 256, grid `rows`, dynamic shared [`layernorm_rows_shared_bytes`]`(n)`, `n` at most [`LAYERNORM_ROWS_MAX_N`]. The bits
 /// of the per-thread kernel and the oracle.
@@ -2663,7 +2761,6 @@ pub fn softmax_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
         f32r(&mut k),
         f32r(&mut k),
     );
-    let (d64, e64) = (f64r(&mut k), f64r(&mut k));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
     k.line(format!("setp.ge.u32 {done}, {row}, {rows};"));
     k.line(format!("@{done} ret;"));
@@ -2715,9 +2812,7 @@ pub fn softmax_rows_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.wide.u32 {a}, {i}, 4, {sa};"));
     k.line(format!("ld.shared.f32 {v}, [{a}];"));
     k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
-    k.line(format!("cvt.f64.f32 {d64}, {d};"));
-    emit_tenta_exp(&mut k, d64, e64, "")?;
-    k.line(format!("cvt.rn.f32.f64 {e32}, {e64};"));
+    emit_exp_f32(&mut k, d, e32, "S")?;
     k.line(format!("st.shared.f32 [{a}], {e32};"));
     k.line(format!("add.u32 {i}, {i}, 256;"));
     k.line("bra SE;");
@@ -4127,65 +4222,205 @@ fn emit_tenta_exp(k: &mut KernelBuilder, x: Reg, e: Reg, label: &str) -> Result<
     Ok(())
 }
 
-/// Elements a lane of `graph_softmax_f32`'s folding warp loads together: the warp folds `32 *` this many elements a round.
-const ORDERED_FOLD_LANE_LOADS: u32 = 16;
+/// The reciprocals of the factorials `1/j!` for `j` from 0 to 12 as binary32 pairs (the nearest value, then what it leaves), the coefficients
+/// of [`emit_exp_f32`]'s polynomial.
+const EXP_F32_COEFFICIENTS: [(&str, &str); 13] = [
+    ("0f3F800000", "0f00000000"),
+    ("0f3F800000", "0f00000000"),
+    ("0f3F000000", "0f00000000"),
+    ("0f3E2AAAAB", "0fB1AAAAAB"),
+    ("0f3D2AAAAB", "0fB0AAAAAB"),
+    ("0f3C088889", "0fAFEEEEEF"),
+    ("0f3AB60B61", "0fAE13E93F"),
+    ("0f39500D01", "0fAC3FCBFD"),
+    ("0f37D00D01", "0fAABFCBFD"),
+    ("0f3638EF1D", "0f292AD8E6"),
+    ("0f3493F27E", "0fA808760A"),
+    ("0f32D7322B", "0f25FEA89C"),
+    ("0f310F76C7", "0f24FF8D89"),
+];
 
-/// How [`warp_ordered_fold`] folds one element into its accumulator.
-#[derive(Clone, Copy)]
-enum OrderedFold {
-    /// `if element > acc { acc = element }`.
-    Max,
-    /// `acc = acc + element`, rounded to nearest.
-    Sum,
+/// Emits `e = f32(tenta_exp(f64(d)))`: **`tenta-exp` v1 of a binary32 value, rounded once to binary32, the definition's bits for every
+/// input**, by a binary32 road where that road is certain and by the definition itself ([`emit_tenta_exp`], in binary64) everywhere else.
+/// `d` and `e` are `f32` registers; `tag` makes the labels unique.
+///
+/// A binary64 operation costs a card of the graph engine many binary32 ones (the GB10: about sixty), and the definition is some 35 of them
+/// an element. The binary32 road computes `exp(d)` for `-86 <= d <= 0` to about `2^-39` of its value in pairs of binary32 values (a value
+/// and what its rounding left, the low part of a product taken exactly by `fma`): `k = rint(d / ln 2)`, `r = d - k ln 2` with `ln 2` in three
+/// parts (the first of 15 bits, so `k` times it is exact), `exp(r)` as the sum to `r^12 / 12!` (in pairs to `r^6`, plain above), and the
+/// result `(h, l)` with `h` the binary32 value nearest `h + l`. Where `l` is farther than `2^-11` of a half unit in the last place of `h`
+/// from that half unit, the true exponential and the definition's binary64 value (within `2^-50` of it) both round to `h`, and the answer
+/// is `h` times the exact `2^k`. Where `l` is nearer (about one input in two thousand), where `d` lies outside the range (a subnormal
+/// result, a positive argument) and for a NaN, the thread runs the definition.
+///
+/// The argument has 32 bits: `tests/graph_exp_f32.rs` runs every one of them through the kernel on the card against the host's
+/// `tenta_numerics::tenta_exp`, so the road's certainty is a tested fact and not this comment's arithmetic.
+fn emit_exp_f32(k: &mut KernelBuilder, d: Reg, e: Reg, tag: &str) -> Result<(), EmitError> {
+    emit_exp_f32_probed(k, d, e, tag, None)
 }
 
-/// Emits, for [`softmax_f32`], an ordered fold of the row at `base` (`n` elements) into `acc` by the first warp of the block (`lane` its lane index, the
-/// whole warp executes it). Each round every lane loads [`ORDERED_FOLD_LANE_LOADS`] elements (coalesced), then the warp walks the loaded elements in ascending
-/// index order, broadcasting each from its lane and folding it into `acc`: the folds happen in the row's order, one element at a time, as a single thread's loop.
-fn warp_ordered_fold(
+/// [`emit_exp_f32`], with a `u32` register that is set to one where the element takes the definition's road (`probe`, for the kernel that
+/// counts them).
+fn emit_exp_f32_probed(
+    k: &mut KernelBuilder,
+    d: Reg,
+    e: Reg,
+    tag: &str,
+    probe: Option<Reg>,
+) -> Result<(), EmitError> {
+    let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let (in_range, upper, unsafe_low, below_one) = (pred(k), pred(k), pred(k), pred(k));
+    let (t, kf, p, pe, s, bb, x0, x1) = (f(k), f(k), f(k), f(k), f(k), f(k), f(k), f(k));
+    let (rh, rl, uh, ul, sh, se, q, half, mag, pw) =
+        (f(k), f(k), f(k), f(k), f(k), f(k), f(k), f(k), f(k), f(k));
+    let (ki, bits) = (r32(k), r32(k));
+    let (d64, e64) = (k.reg(RegClass::F64), k.reg(RegClass::F64));
+    let slow = format!("{tag}XSLOW");
+    let done = format!("{tag}XDONE");
+    // the range of the binary32 road: a normal result of a non-positive argument (false for a NaN)
+    k.line(format!("setp.ge.f32 {in_range}, {d}, 0fC2AC0000;"));
+    k.line(format!("setp.le.f32 {upper}, {d}, 0f00000000;"));
+    k.line(format!("and.pred {in_range}, {in_range}, {upper};"));
+    k.line(format!("@!{in_range} bra {slow};"));
+    // k = rint(d / ln 2); r = d - k ln 2 as the pair (rh, rl)
+    k.line(format!("mul.rn.f32 {t}, {d}, 0f3FB8AA3B;"));
+    k.line(format!("cvt.rni.f32.f32 {kf}, {t};"));
+    k.line(format!("cvt.rzi.s32.f32 {ki}, {kf};"));
+    // d - k L1, the sum taken exactly: (s, x0)
+    k.line(format!("mul.rn.f32 {p}, {kf}, 0fBF317200;"));
+    k.line(format!("add.rn.f32 {s}, {d}, {p};"));
+    k.line(format!("sub.rn.f32 {bb}, {s}, {d};"));
+    k.line(format!("sub.rn.f32 {x0}, {s}, {bb};"));
+    k.line(format!("sub.rn.f32 {x0}, {d}, {x0};"));
+    k.line(format!("sub.rn.f32 {x1}, {p}, {bb};"));
+    k.line(format!("add.rn.f32 {x0}, {x0}, {x1};"));
+    // - k L2, the product and the sum taken exactly: (rh, x1) and the product's low part pe
+    k.line(format!("mul.rn.f32 {p}, {kf}, 0fB5BFBE8E;"));
+    k.line(format!("neg.f32 {x1}, {p};"));
+    k.line(format!("fma.rn.f32 {pe}, {kf}, 0fB5BFBE8E, {x1};"));
+    k.line(format!("add.rn.f32 {rh}, {s}, {p};"));
+    k.line(format!("sub.rn.f32 {bb}, {rh}, {s};"));
+    k.line(format!("sub.rn.f32 {x1}, {rh}, {bb};"));
+    k.line(format!("sub.rn.f32 {x1}, {s}, {x1};"));
+    k.line(format!("sub.rn.f32 {bb}, {p}, {bb};"));
+    k.line(format!("add.rn.f32 {x1}, {x1}, {bb};"));
+    // the low parts and - k L3
+    k.line(format!("add.rn.f32 {rl}, {x0}, {x1};"));
+    k.line(format!("add.rn.f32 {rl}, {rl}, {pe};"));
+    k.line(format!("fma.rn.f32 {rl}, {kf}, 0fA9779ABD, {rl};"));
+    k.line(format!("add.rn.f32 {s}, {rh}, {rl};"));
+    k.line(format!("sub.rn.f32 {bb}, {s}, {rh};"));
+    k.line(format!("sub.rn.f32 {rl}, {rl}, {bb};"));
+    k.line(format!("mov.f32 {rh}, {s};"));
+    // the plain part of the polynomial: q = 1/7! + r (1/8! + ... + r / 12!)
+    k.line(format!("mov.f32 {q}, {};", EXP_F32_COEFFICIENTS[12].0));
+    for (high, _) in EXP_F32_COEFFICIENTS[7..12].iter().rev() {
+        k.line(format!("fma.rn.f32 {q}, {q}, {rh}, {high};"));
+    }
+    // the pairs: u = c_j + r u, from j = 6 down to 0
+    k.line(format!("mov.f32 {uh}, {q};"));
+    k.line(format!("mov.f32 {ul}, 0f00000000;"));
+    for (high, low) in EXP_F32_COEFFICIENTS[..7].iter().rev() {
+        // r u: the product of the high parts exactly (p, pe), the cross terms plain
+        k.line(format!("mul.rn.f32 {p}, {rh}, {uh};"));
+        k.line(format!("neg.f32 {x0}, {p};"));
+        k.line(format!("fma.rn.f32 {pe}, {rh}, {uh}, {x0};"));
+        k.line(format!("fma.rn.f32 {pe}, {rh}, {ul}, {pe};"));
+        k.line(format!("fma.rn.f32 {pe}, {rl}, {uh}, {pe};"));
+        // c_j + p, exact since c_j is the larger: (sh, se)
+        k.line(format!("add.rn.f32 {sh}, {p}, {high};"));
+        k.line(format!("mov.f32 {x1}, {high};"));
+        k.line(format!("sub.rn.f32 {se}, {x1}, {sh};"));
+        k.line(format!("add.rn.f32 {se}, {se}, {p};"));
+        k.line(format!("add.rn.f32 {se}, {se}, {pe};"));
+        k.line(format!("add.rn.f32 {se}, {se}, {low};"));
+        // the pair again as a value and what it leaves
+        k.line(format!("add.rn.f32 {uh}, {sh}, {se};"));
+        k.line(format!("sub.rn.f32 {x0}, {uh}, {sh};"));
+        k.line(format!("sub.rn.f32 {ul}, {se}, {x0};"));
+    }
+    // (uh, ul) is exp(r), uh the binary32 value nearest uh + ul: certain where ul is clear of the half unit in the last place of uh
+    k.line(format!("setp.gt.f32 {below_one}, {uh}, 0f3F800000;"));
+    k.line(format!("mov.f32 {half}, 0f32FFE000;"));
+    k.line(format!("@{below_one} mov.f32 {half}, 0f337FE000;"));
+    k.line(format!("abs.f32 {mag}, {ul};"));
+    k.line(format!("setp.gt.f32 {unsafe_low}, {mag}, {half};"));
+    k.line(format!("@{unsafe_low} bra {slow};"));
+    // times the exact 2^k
+    k.line(format!("add.s32 {bits}, {ki}, 127;"));
+    k.line(format!("shl.b32 {bits}, {bits}, 23;"));
+    k.line(format!("mov.b32 {pw}, {bits};"));
+    k.line(format!("mul.rn.f32 {e}, {uh}, {pw};"));
+    k.line(format!("bra {done};"));
+    k.label(&slow)?;
+    if let Some(probe) = probe {
+        k.line(format!("mov.u32 {probe}, 1;"));
+    }
+    k.line(format!("cvt.f64.f32 {d64}, {d};"));
+    emit_tenta_exp(k, d64, e64, &format!("{tag}X"))?;
+    k.line(format!("cvt.rn.f32.f64 {e}, {e64};"));
+    k.label(&done)?;
+    Ok(())
+}
+
+/// Elements a lane of `graph_softmax_f32`'s summing warp loads together: the warp sums `32 *` this many elements a round.
+const ORDERED_SUM_LANE_LOADS: u32 = 16;
+
+/// The largest exponential that cannot move a running sum of one or more: `2^-24`, half the unit in the last place of 1.0.
+const ORDERED_SUM_TINY: &str = "0f33800000";
+
+/// Emits, for [`softmax_f32`], the ordered sum of the row at `base` (`n` exponentials, none negative) into `acc` by the first warp of the
+/// block (`lane` its lane index, the whole warp executes it). Each round every lane loads [`ORDERED_SUM_LANE_LOADS`] elements (coalesced, a
+/// position past the row as `+0.0`), then the warp walks the loaded elements in ascending index order, broadcasting each from its lane and
+/// adding it to `acc`: the additions happen in the row's order, one element at a time, as a single thread's loop.
+///
+/// Two things keep that sum's bits and shorten the walk. **A position past the row adds `+0.0`**, which leaves `acc` as it is (`acc` starts
+/// at `+0.0` and is never `-0.0`: no term is), so the last round needs no bound an element. **A round that cannot move the sum is not
+/// walked**: once `acc` is at least 1.0 its unit in the last place is at least `2^-23`, a term below `2^-24` is less than half of it and
+/// `acc + term` rounds to `acc`; the terms are not negative, so `acc` never falls back under 1.0. A round whose every loaded element is
+/// below `2^-24` (the lanes vote; a NaN is not below anything) is skipped where `acc >= 1.0` (false for a NaN). Every addition that is
+/// skipped is one that returns its left operand, so the sum is the walk's, bit for bit; only the time depends on the row.
+fn warp_ordered_sum(
     k: &mut KernelBuilder,
     tag: &str,
-    fold: OrderedFold,
     (base, n, lane, acc): (Reg, Reg, Reg, Reg),
 ) -> Result<(), EmitError> {
     let (i, at, idx) = (r32(k), r32(k), r32(k));
-    let (p, done, greater) = (pred(k), pred(k), pred(k));
+    let (p, done, small, tiny, still) = (pred(k), pred(k), pred(k), pred(k), pred(k));
     let (a, v) = (k.reg(RegClass::B64), f32r(k));
-    let loaded: Vec<Reg> = (0..ORDERED_FOLD_LANE_LOADS).map(|_| f32r(k)).collect();
+    let loaded: Vec<Reg> = (0..ORDERED_SUM_LANE_LOADS).map(|_| f32r(k)).collect();
     k.line(format!("mov.u32 {i}, 0;"));
     k.label(&format!("{tag}ROUND"))?;
     k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
     k.line(format!("@{done} bra {tag}END;"));
     k.line(format!("add.u32 {at}, {i}, {lane};"));
     k.line(format!("mad.wide.u32 {a}, {at}, 4, {base};"));
+    k.line(format!("setp.eq.u32 {small}, {i}, {i};"));
     for (b, r) in loaded.iter().enumerate() {
         k.line(format!("add.u32 {idx}, {at}, {};", 32 * b));
         k.line(format!("setp.lt.u32 {p}, {idx}, {n};"));
         k.line(format!("mov.f32 {r}, 0f00000000;"));
         k.line(format!("@{p} ld.global.f32 {r}, [{a}+{}];", 128 * b));
+        k.line(format!("setp.lt.f32 {tiny}, {r}, {ORDERED_SUM_TINY};"));
+        k.line(format!("and.pred {small}, {small}, {tiny};"));
     }
-    for (b, r) in loaded.iter().enumerate() {
+    // a round of terms that are all below half a unit in the last place of a sum of one or more adds nothing
+    k.line(format!("vote.sync.all.pred {small}, {small}, 0xffffffff;"));
+    k.line(format!("setp.ge.f32 {still}, {acc}, 0f3F800000;"));
+    k.line(format!("and.pred {small}, {small}, {still};"));
+    k.line(format!("@{small} bra {tag}NEXT;"));
+    for r in &loaded {
         for j in 0..32_usize {
-            k.line(format!("add.u32 {idx}, {i}, {};", 32 * b + j));
-            k.line(format!("setp.lt.u32 {p}, {idx}, {n};"));
             k.line(format!(
                 "shfl.sync.idx.b32 {v}, {r}, {j}, 0x1f, 0xffffffff;"
             ));
-            match fold {
-                OrderedFold::Max => {
-                    k.line(format!("setp.gt.f32 {greater}, {v}, {acc};"));
-                    k.line(format!("and.pred {greater}, {greater}, {p};"));
-                    k.line(format!("@{greater} mov.f32 {acc}, {v};"));
-                }
-                OrderedFold::Sum => {
-                    k.line(format!("@{p} add.rn.f32 {acc}, {acc}, {v};"));
-                }
-            }
+            k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
         }
     }
+    k.label(&format!("{tag}NEXT"))?;
     k.line(format!(
         "add.u32 {i}, {i}, {};",
-        32 * ORDERED_FOLD_LANE_LOADS
+        32 * ORDERED_SUM_LANE_LOADS
     ));
     k.line(format!("bra {tag}ROUND;"));
     k.label(&format!("{tag}END"))?;
@@ -4193,34 +4428,55 @@ fn warp_ordered_fold(
 }
 
 /// Builds `graph_softmax_f32` (version 4): [`softmax_rows_f32`] for a row that does not fit shared memory, with **a block a row** and the row kept in global
-/// memory. The first warp folds the maximum in ascending order (the first element, then each greater one, so a leading NaN stays as it was); every thread takes
-/// the exponentials of its elements into the output (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp` v1 in binary64 rounded once to f32:
-/// each `e_i` is a function of its element alone); the first warp sums them in ascending order from `+0.0`; every thread writes `e_i / s` (`div.rn`) over its
-/// own elements. Pointers `x out`, words `n` (the last extent) and `rows`; launch: block 256, grid `rows`, no dynamic shared memory. The host's bits.
+/// memory. **The maximum is the row's by every thread at once**: the serial rule (the first element, then each strictly greater one, so a leading NaN stays as
+/// it was) answers the first element where that is a NaN, and otherwise the earliest element that holds the largest number (a NaN after the first is never
+/// greater, and of equal values, `-0.0` and `0.0` among them, the earlier stays). Each thread keeps `(value, index)` of its own elements, the lanes of a warp
+/// and then the warps combine by the pick's rule ([`pick_combine`]: the larger value, the lower index among equal values, a number before none), which is
+/// exact in any order, and the first thread puts the first element back where it is a NaN. Every thread takes the exponentials of its elements into the output
+/// (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp` v1 rounded once to f32 by [`emit_exp_f32`]: each `e_i` is a function of its element alone); the
+/// first warp sums them in ascending order from `+0.0` ([`warp_ordered_sum`]); every thread writes `e_i / s` (`div.rn`) over its own elements. Pointers
+/// `x out`, words `n` (the last extent) and `rows`; launch: block 256, grid `rows`, no dynamic shared memory. The host's bits.
 ///
 /// # Errors
 /// Only a builder error.
 pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = setup("graph_softmax_f32", target, &["x", "out"], &["n", "rows"])?;
-    k.shared(8, 0);
+    // a pair a warp for the maximum, then the maximum and the sum
+    k.shared(80, 0);
     let (x, out) = (k.ld_param("x")?, k.ld_param("out")?);
     let (n, rows) = (k.ld_param("n")?, k.ld_param("rows")?);
-    let (row, tid, i) = (r32(&mut k), r32(&mut k), r32(&mut k));
-    let (done, outside, first) = (pred(&mut k), pred(&mut k), pred(&mut k));
+    let (row, tid, i, idx, oi, warp, lane) = (
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+    );
+    let (done, outside, first, ok, greater, none, take) = (
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+    );
     let (xrow, orow, sa, a) = (
         k.reg(RegClass::B64),
         k.reg(RegClass::B64),
         k.reg(RegClass::B64),
         k.reg(RegClass::B64),
     );
-    let (m, v, d, e32, sum) = (
+    let (m, om, v, d, e32, sum) = (
+        f32r(&mut k),
         f32r(&mut k),
         f32r(&mut k),
         f32r(&mut k),
         f32r(&mut k),
         f32r(&mut k),
     );
-    let (d64, e64) = (f64r(&mut k), f64r(&mut k));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
     k.line(format!("setp.ge.u32 {done}, {row}, {rows};"));
     k.line(format!("@{done} ret;"));
@@ -4232,15 +4488,59 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
     k.line(format!("setp.ne.u32 {first}, {tid}, 0;"));
     k.line(format!("setp.ge.u32 {outside}, {tid}, 32;"));
-    // the maximum, the first warp, ascending
-    k.line(format!("@{outside} bra SMAXEND;"));
-    k.line(format!("ld.global.f32 {m}, [{xrow}];"));
-    warp_ordered_fold(&mut k, "SM", OrderedFold::Max, (xrow, n, tid, m))?;
+    // the maximum: every thread the best of its own elements, ascending (a strictly greater number replaces, the first number is taken)
+    k.line(format!("mov.f32 {m}, 0fff800000;"));
+    k.line(format!("mov.u32 {idx}, 0xffffffff;"));
+    k.line(format!("mov.u32 {i}, {tid};"));
+    k.label("SM")?;
+    k.line(format!("setp.ge.u32 {done}, {i}, {n};"));
+    k.line(format!("@{done} bra SMEND;"));
+    k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
+    k.line(format!("ld.global.f32 {v}, [{a}];"));
+    k.line(format!("setp.eq.f32 {ok}, {v}, {v};"));
+    k.line(format!("setp.gt.f32 {greater}, {v}, {m};"));
+    k.line(format!("setp.eq.u32 {none}, {idx}, 0xffffffff;"));
+    k.line(format!("or.pred {take}, {greater}, {none};"));
+    k.line(format!("and.pred {take}, {take}, {ok};"));
+    k.line(format!("@{take} mov.f32 {m}, {v};"));
+    k.line(format!("@{take} mov.u32 {idx}, {i};"));
+    k.line(format!("add.u32 {i}, {i}, 256;"));
+    k.line("bra SM;");
+    k.label("SMEND")?;
+    for offset in [16, 8, 4, 2, 1] {
+        k.line(format!(
+            "shfl.sync.down.b32 {om}, {m}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!(
+            "shfl.sync.down.b32 {oi}, {idx}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        pick_combine(&mut k, (m, idx), (om, oi));
+    }
+    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("setp.ne.u32 {take}, {lane}, 0;"));
+    k.line(format!("@{take} bra SMWARP;"));
+    k.line(format!("mad.wide.u32 {a}, {warp}, 8, {sa};"));
+    k.line(format!("st.shared.f32 [{a}], {m};"));
+    k.line(format!("st.shared.u32 [{a}+4], {idx};"));
+    k.label("SMWARP")?;
+    k.line("bar.sync 0;");
     k.line(format!("@{first} bra SMAXEND;"));
-    k.line(format!("st.shared.f32 [{sa}], {m};"));
+    k.line(format!("ld.shared.f32 {m}, [{sa}];"));
+    k.line(format!("ld.shared.u32 {idx}, [{sa}+4];"));
+    for w in 1..GRAPH_KERNEL_BLOCK / 32 {
+        k.line(format!("ld.shared.f32 {om}, [{sa}+{}];", 8 * w));
+        k.line(format!("ld.shared.u32 {oi}, [{sa}+{}];", 8 * w + 4));
+        pick_combine(&mut k, (m, idx), (om, oi));
+    }
+    // a first element that is a NaN is the maximum as it is: nothing is greater than it
+    k.line(format!("ld.global.f32 {v}, [{xrow}];"));
+    k.line(format!("setp.neu.f32 {ok}, {v}, {v};"));
+    k.line(format!("@{ok} mov.f32 {m}, {v};"));
+    k.line(format!("st.shared.f32 [{sa}+64], {m};"));
     k.label("SMAXEND")?;
     k.line("bar.sync 0;");
-    k.line(format!("ld.shared.f32 {m}, [{sa}];"));
+    k.line(format!("ld.shared.f32 {m}, [{sa}+64];"));
     // the exponentials, every thread its own elements, into the output
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("SE")?;
@@ -4249,9 +4549,7 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.wide.u32 {a}, {i}, 4, {xrow};"));
     k.line(format!("ld.global.f32 {v}, [{a}];"));
     k.line(format!("sub.rn.f32 {d}, {v}, {m};"));
-    k.line(format!("cvt.f64.f32 {d64}, {d};"));
-    emit_tenta_exp(&mut k, d64, e64, "")?;
-    k.line(format!("cvt.rn.f32.f64 {e32}, {e64};"));
+    emit_exp_f32(&mut k, d, e32, "S")?;
     k.line(format!("mad.wide.u32 {a}, {i}, 4, {orow};"));
     k.line(format!("st.global.f32 [{a}], {e32};"));
     k.line(format!("add.u32 {i}, {i}, 256;"));
@@ -4261,12 +4559,12 @@ pub fn softmax_f32(target: Target) -> Result<PtxKernel, EmitError> {
     // the sum, the first warp, ascending from +0.0
     k.line(format!("@{outside} bra SSUMEND;"));
     k.line(format!("mov.f32 {sum}, 0f00000000;"));
-    warp_ordered_fold(&mut k, "SS", OrderedFold::Sum, (orow, n, tid, sum))?;
+    warp_ordered_sum(&mut k, "SS", (orow, n, tid, sum))?;
     k.line(format!("@{first} bra SSUMEND;"));
-    k.line(format!("st.shared.f32 [{sa}+4], {sum};"));
+    k.line(format!("st.shared.f32 [{sa}+68], {sum};"));
     k.label("SSUMEND")?;
     k.line("bar.sync 0;");
-    k.line(format!("ld.shared.f32 {sum}, [{sa}+4];"));
+    k.line(format!("ld.shared.f32 {sum}, [{sa}+68];"));
     // the quotients, over the elements each thread wrote
     k.line(format!("mov.u32 {i}, {tid};"));
     k.label("SQ")?;
@@ -4781,8 +5079,25 @@ fn unary_f64(
 /// # Errors
 /// Only a builder error.
 pub fn exp_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    unary_f64(target, "graph_exp_f32", |k, x, y| {
-        emit_tenta_exp(k, x, y, "A")
+    unary_f32_labelled(target, "graph_exp_f32", |k, v, y| {
+        emit_exp_f32(k, v, y, "A")
+    })
+}
+
+/// Builds `graph_exp_road_f32`, the instrument of [`emit_exp_f32`]'s card test: pointers `x out`, word `total`; `out[i]` is `1.0` where
+/// element `i` takes the definition's binary64 road and `0.0` where the binary32 road answers. No graph runs it.
+///
+/// # Errors
+/// Only a builder error.
+pub fn exp_road_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    unary_f32_labelled(target, "graph_exp_road_f32", |k, v, y| {
+        let (taken, slow, scratch) = (r32(k), pred(k), f32r(k));
+        k.line(format!("mov.u32 {taken}, 0;"));
+        emit_exp_f32_probed(k, v, scratch, "R", Some(taken))?;
+        k.line(format!("setp.ne.u32 {slow}, {taken}, 0;"));
+        k.line(format!("mov.f32 {y}, 0f00000000;"));
+        k.line(format!("@{slow} mov.f32 {y}, 0f3F800000;"));
+        Ok(())
     })
 }
 
