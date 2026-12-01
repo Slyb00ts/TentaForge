@@ -769,95 +769,169 @@ pub fn conv_direct3_f32(target: Target, tail: Option<&ConvTail>) -> Result<PtxKe
     k.finish()
 }
 
-/// How [`conv_tile3_f32`] cuts a 3x3 Conv of one group: the stride of both axes (1 or 2) and the filters a thread owns (1 or 2).
-/// A row of [`conv_tile3`]; the sums do not depend on it.
+/// How [`conv_tile3_f32`] cuts a 3x3 Conv of one group: the stride of both axes (1 or 2), the filters a thread owns (1 or 2) and the rows
+/// and columns of the patch of outputs it owns (one of [`TILE3_PATCHES`]). A row of [`conv_tile3`]; the sums do not depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tile3 {
     pub stride: u32,
     pub filters: u32,
+    pub patch: [u32; 2],
 }
 
-/// Output rows and columns of the tile one block of [`conv_tile3_f32`] computes.
-pub const TILE3_SIDE: u64 = 8;
+/// The patches a thread of [`conv_tile3_f32`] may own, rows by columns: a block's sixteen threads of one filter group lie as a 4 x 4 grid of
+/// them, so its tile is four patches high and four wide.
+pub const TILE3_PATCHES: [[u32; 2]; 3] = [[1, 2], [2, 2], [2, 4]];
 /// Input channels one stage of [`conv_tile3_f32`] holds in shared memory.
 const TILE3_CHUNK: u32 = 8;
-/// The most outputs of one image for which a thread of [`conv_tile3_f32`] owns one filter: a small map fills few blocks, and half the filters a
-/// block are twice the blocks (measured on a 3090: 128 channels at 20 x 20, 30.6 us against 39.9).
+/// The most outputs of one image of a small map: few blocks fill it, so a thread owns one filter there on the GB10 (measured on a 3090 before
+/// the patches and the vector reads: 128 channels at 20 x 20, 30.6 us against 39.9 for two), and the 3090's patch and filters follow it.
 pub const TILE3_NARROW_MAX_PIXELS: u64 = 400;
-/// The most input channels for which a thread of [`conv_tile3_f32`] owns one filter whatever the map: a short sum is over before a block's two
-/// filters a thread pay for their staging (measured on a 3090: 16 channels at 160 x 160, 27.0 us against 33.5).
+/// The most input channels of a short sum: it is over before a block's two filters a thread pay for their staging, so a thread owns one
+/// filter there on the GB10 (measured on a 3090 before the patches and the vector reads: 16 channels at 160 x 160, 27.0 us against 33.5), and
+/// on the 3090 a 2 x 2 patch.
 pub const TILE3_NARROW_MAX_CHANNELS: u64 = 16;
+/// The most filters for which a stride-1 Conv of at most [`TILE3_NARROW_MAX_PIXELS`] outputs runs one-row patches on the 3090 and the 4090:
+/// past it the filter blocks alone fill the card (128 channels at 20 x 20 to 128 filters: 25.8 us on 2 x 2 patches against 32.2 on 1 x 2).
+pub const TILE3_SMALL_MAP_MAX_FILTERS: u64 = 64;
+/// The most filters for which a stride-2 Conv of at most [`TILE3_NARROW_MAX_PIXELS`] outputs gives a thread one filter on the 3090 and the
+/// 4090 (128 channels at 40 x 40 to 128 filters: 34.7 us against 43.7 for two; to 256 filters, 61.3 against 46.3).
+pub const TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS: u64 = 128;
 
 /// **The tile of a Conv [`conv_tile3_f32`] runs, or none**: a 3x3 kernel of one group with no dilation and one stride of 1 or 2 on both axes. A
-/// constant table keyed by the Conv's own shape (the stride, the input channels, the outputs of one image), never by the batch or the seats;
-/// every row computes the same sums.
+/// constant table keyed by the target and the Conv's own shape (the stride, the input channels, the outputs of one image, the filters), never
+/// by the batch or the seats; every row computes the same sums.
+///
+/// The 3090's rows (the 4090 takes them until it is measured; median of five alternated rounds of 100 launches, YOLOv8n-pose's shapes,
+/// `--example tile3_rows`): at stride 1 a map of at most [`TILE3_NARROW_MAX_PIXELS`] outputs takes one filter on a 1 x 2 patch up to
+/// [`TILE3_SMALL_MAP_MAX_FILTERS`] filters (256 channels at 20 x 20 to 64 filters: 35.6 us against 47.4 on 2 x 2) and on a 2 x 2 patch past
+/// them; a larger map one filter on a 2 x 4 patch (64 channels at 40 x 40 to 64 filters: 21.3 us against 23.8 on 2 x 2 and 22.6 for two
+/// filters), but on a 2 x 2 patch up to [`TILE3_NARROW_MAX_CHANNELS`] channels (16 at 160 x 160: 20.7 against 22.6). At stride 2 a thread
+/// owns two filters on a 2 x 2 patch, one on a map of at most [`TILE3_NARROW_MAX_PIXELS`] outputs to
+/// [`TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS`] filters. The GB10 keeps its rows of 2 x 2 patches, measured on a 3090 before the patches and
+/// the vector reads, until it times its own.
 #[must_use]
 pub fn conv_tile3(
+    target: Target,
     group: u64,
     kernel: [u64; 2],
     strides: [u64; 2],
     channels: u64,
     pixels: u64,
+    filters: u64,
 ) -> Option<Tile3> {
     let stride = match strides {
         [1, 1] => 1,
         [2, 2] => 2,
         _ => return None,
     };
-    (group == 1 && kernel == [3, 3]).then_some(Tile3 {
-        stride,
-        filters: if pixels <= TILE3_NARROW_MAX_PIXELS || channels <= TILE3_NARROW_MAX_CHANNELS {
-            1
-        } else {
-            2
+    if group != 1 || kernel != [3, 3] {
+        return None;
+    }
+    let small = pixels <= TILE3_NARROW_MAX_PIXELS;
+    let (filters_a_thread, patch) = match target {
+        Target::Sm86 | Target::Sm89 => match stride {
+            1 if small && filters <= TILE3_SMALL_MAP_MAX_FILTERS => (1, [1, 2]),
+            1 if small || channels <= TILE3_NARROW_MAX_CHANNELS => (1, [2, 2]),
+            1 => (1, [2, 4]),
+            _ if small && filters <= TILE3_STRIDE2_ONE_FILTER_MAX_FILTERS => (1, [2, 2]),
+            _ => (2, [2, 2]),
         },
+        Target::Sm121a => (
+            if small || channels <= TILE3_NARROW_MAX_CHANNELS {
+                1
+            } else {
+                2
+            },
+            [2, 2],
+        ),
+    };
+    Some(Tile3 {
+        stride,
+        filters: filters_a_thread,
+        patch,
     })
 }
 
+/// Every row [`conv_tile3`] names for `target`, in one order: the kernels a load builds.
+#[must_use]
+pub fn conv_tile3_rows(target: Target) -> Vec<Tile3> {
+    let rows: &[(u32, u32, [u32; 2])] = match target {
+        Target::Sm86 | Target::Sm89 => &[
+            (1, 1, [1, 2]),
+            (1, 1, [2, 2]),
+            (1, 1, [2, 4]),
+            (2, 1, [2, 2]),
+            (2, 2, [2, 2]),
+        ],
+        Target::Sm121a => &[
+            (1, 1, [2, 2]),
+            (1, 2, [2, 2]),
+            (2, 1, [2, 2]),
+            (2, 2, [2, 2]),
+        ],
+    };
+    rows.iter()
+        .map(|&(stride, filters, patch)| Tile3 {
+            stride,
+            filters,
+            patch,
+        })
+        .collect()
+}
+
 /// The threads a launch of [`conv_tile3_f32`] needs for `images` images of `filters` filters by `ho * wo` outputs: a block of
-/// [`GRAPH_KERNEL_BLOCK`] for each tile of [`TILE3_SIDE`] rows and columns of sixteen threads' filters of one image.
+/// [`GRAPH_KERNEL_BLOCK`] for each tile (four patches high and four wide) of sixteen threads' filters of one image.
 #[must_use]
 pub fn conv_tile3_threads(tile: Tile3, images: u64, filters: u64, ho: u64, wo: u64) -> u64 {
     images
         * filters.div_ceil(16 * u64::from(tile.filters))
-        * ho.div_ceil(TILE3_SIDE)
-        * wo.div_ceil(TILE3_SIDE)
+        * ho.div_ceil(4 * u64::from(tile.patch[0]))
+        * wo.div_ceil(4 * u64::from(tile.patch[1]))
         * u64::from(GRAPH_KERNEL_BLOCK)
 }
 
-/// Builds the tiled 3x3 Conv of one group (`graph_conv_tile3_s{stride}f{filters}_f32`): the parameters of [`conv_f32`], for a 3x3 kernel, one
-/// group, no dilation and the tile's stride on both axes, any padding. **Each output is the sum [`conv_direct3_f32`] computes, bit for bit**:
-/// `acc + f32(x * w)` from `+0.0` over the channels, kernel rows and kernel columns in that order, one rounded product and one rounded sum a
-/// term, a padding tap the product `+0.0 * w`, the bias last. **A block of 256 threads computes sixteen groups of the tile's filters by an
-/// 8 x 8 tile of outputs of one image**: a stage of [`TILE3_CHUNK`] input channels (the block's weights and the input window the tile reads, a
-/// position outside the image a staged `+0.0`) is held in shared memory, a thread owns its filters by a 2 x 2 patch of outputs and reads its
-/// window and its weights from there, and the next stage's loads are in flight while this stage's products run. A thread's sums are its own
-/// chains, so the tile changes no bit. Launch [`conv_tile3_threads`] threads. With a `tail` the kernel also runs that chain on each result
-/// before its store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// Builds the tiled 3x3 Conv of one group (`graph_conv_tile3_s{stride}f{filters}p{rows}{columns}_f32`): the parameters of [`conv_f32`], for a
+/// 3x3 kernel, one group, no dilation and the tile's stride on both axes, any padding. **Each output is the sum [`conv_direct3_f32`] computes,
+/// bit for bit**: `acc + f32(x * w)` from `+0.0` over the channels, kernel rows and kernel columns in that order, one rounded product and one
+/// rounded sum a term, a padding tap the product `+0.0 * w`, the bias last. **A block of 256 threads computes sixteen groups of the tile's
+/// filters by a tile of outputs of one image four patches high and four wide**: a stage of [`TILE3_CHUNK`] input channels (the block's
+/// weights, twelve floats a filter, and the input window the tile reads, an even count of floats a row, a position outside the image a staged
+/// `+0.0`) is held in shared memory, a thread owns its filters by its patch of outputs and reads its window by pairs and its weights by quads
+/// from there, and the next stage's loads are in flight while this stage's products run. A thread's sums are its own chains, so the tile
+/// changes no bit. Launch [`conv_tile3_threads`] threads. With a `tail` the kernel also runs that chain on each result before its store (see
+/// [`ConvTail`]); its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
-/// A tile outside the table's rows, or a builder error.
+/// A tile outside the rows a table may name, or a builder error.
 #[allow(clippy::too_many_lines)]
 pub fn conv_tile3_f32(
     target: Target,
     tile: Tile3,
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
-    if !matches!(tile.stride, 1 | 2) || !matches!(tile.filters, 1 | 2) {
+    if !matches!(tile.stride, 1 | 2)
+        || !matches!(tile.filters, 1 | 2)
+        || !TILE3_PATCHES.contains(&tile.patch)
+    {
         return Err(EmitError::BadName("a tile of the 3x3 Conv".to_owned()));
     }
-    let (s, ft) = (tile.stride, tile.filters);
-    let name = format!("graph_conv_tile3_s{s}f{ft}_f32");
+    let (s, ft, [patch_h, patch_w]) = (tile.stride, tile.filters, tile.patch);
+    let name = format!("graph_conv_tile3_s{s}f{ft}p{patch_h}{patch_w}_f32");
     let mut k = conv_setup(&name, target, tail)?;
-    let side = TILE3_SIDE as u32;
+    let (side_h, side_w) = (4 * patch_h, 4 * patch_w);
     let chunk = TILE3_CHUNK;
-    // the block's filters, the side of the window the block reads and of the window a thread reads
+    // the block's filters, the sides of the window the block reads and of the window a thread reads
     let bf = 16 * ft;
-    let wsb = (side - 1) * s + 3;
-    let ws = s + 3;
+    let (wsb_h, wsb_w) = ((side_h - 1) * s + 3, (side_w - 1) * s + 3);
+    // a staged window row is an even count of floats and a staged filter twelve, so a thread (its first column even: every patch is an even
+    // count of columns wide) reads pairs of its window and quads of its weights
+    let pitch = wsb_w + (wsb_w & 1);
+    // a filter group's staged weights: twelve floats a filter, and four more past a pair so the quads of a quarter warp meet no bank twice
+    let gs = ft * 12 + 4 * (ft - 1);
+    let (ws_h, ws_w) = ((patch_h - 1) * s + 3, (patch_w - 1) * s + 3);
     let w_floats = chunk * bf * 9;
-    let x_floats = chunk * wsb * wsb;
-    let x_base = w_floats * 4;
+    let x_floats = chunk * wsb_h * pitch;
+    let x_base = chunk * 16 * gs * 4;
     k.shared(x_base + x_floats * 4, 0);
     let w_loads = w_floats.div_ceil(GRAPH_KERNEL_BLOCK);
     let x_loads = x_floats.div_ceil(GRAPH_KERNEL_BLOCK);
@@ -895,10 +969,10 @@ pub fn conv_tile3_f32(
     );
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("mov.u32 {blk}, %ctaid.x;"));
-    k.line(format!("add.u32 {tw}, {wo}, {};", side - 1));
-    k.line(format!("div.u32 {tw}, {tw}, {side};"));
-    k.line(format!("add.u32 {th}, {ho}, {};", side - 1));
-    k.line(format!("div.u32 {th}, {th}, {side};"));
+    k.line(format!("add.u32 {tw}, {wo}, {};", side_w - 1));
+    k.line(format!("div.u32 {tw}, {tw}, {side_w};"));
+    k.line(format!("add.u32 {th}, {ho}, {};", side_h - 1));
+    k.line(format!("div.u32 {th}, {th}, {side_h};"));
     k.line(format!("add.u32 {nfb}, {filters}, {};", bf - 1));
     k.line(format!("div.u32 {nfb}, {nfb}, {bf};"));
     k.line(format!("rem.u32 {tx}, {blk}, {tw};"));
@@ -922,9 +996,9 @@ pub fn conv_tile3_f32(
     k.line(format!("shr.u32 {ppy}, {t}, 2;"));
     k.line(format!("and.b32 {ppx}, {t}, 3;"));
     // the window's first row and column in the image, wrapped below zero: a position is inside when it is below the extent unsigned
-    k.line(format!("mul.lo.u32 {by0}, {ty}, {};", side * s));
+    k.line(format!("mul.lo.u32 {by0}, {ty}, {};", side_h * s));
     k.line(format!("sub.u32 {by0}, {by0}, {pt};"));
-    k.line(format!("mul.lo.u32 {bx0}, {tx}, {};", side * s));
+    k.line(format!("mul.lo.u32 {bx0}, {tx}, {};", side_w * s));
     k.line(format!("sub.u32 {bx0}, {bx0}, {pl};"));
     k.line(format!("mul.lo.u32 {plane}, {height}, {width};"));
     k.line(format!("mul.lo.u32 {m_first}, {fb}, {bf};"));
@@ -940,6 +1014,7 @@ pub fn conv_tile3_f32(
         stored: Reg,
         value: Reg,
     }
+    let in_group = u(&mut k);
     let mut w_load = Vec::new();
     for q in 0..w_loads {
         let load = Load {
@@ -957,6 +1032,13 @@ pub fn conv_tile3_f32(
         k.line(format!("div.u32 {t}, {i}, 9;"));
         k.line(format!("rem.u32 {b}, {t}, {bf};"));
         k.line(format!("div.u32 {}, {t}, {bf};", load.channel));
+        // the staged place: `(channel * 16 + group) * gs + (filter % ft) * 12 + tap`
+        k.line(format!("div.u32 {t}, {b}, {ft};"));
+        k.line(format!("mad.lo.u32 {t}, {}, 16, {t};", load.channel));
+        k.line(format!("mul.lo.u32 {t}, {t}, {gs};"));
+        k.line(format!("add.u32 {t}, {t}, {a};"));
+        k.line(format!("rem.u32 {in_group}, {b}, {ft};"));
+        k.line(format!("mad.lo.u32 {t}, {in_group}, 12, {t};"));
         k.line(format!("add.u32 {b}, {b}, {m_first};"));
         k.line(format!("setp.lt.u32 {}, {b}, {filters};", load.ok));
         k.line(format!("and.pred {0}, {0}, {1};", load.ok, load.stored));
@@ -967,7 +1049,7 @@ pub fn conv_tile3_f32(
         ));
         k.line(format!("mad.lo.u32 {b}, {b}, 9, {a};"));
         k.line(format!("mad.wide.u32 {}, {b}, 4, {w};", load.global));
-        k.line(format!("mad.wide.u32 {}, {i}, 4, {sm};", load.shared));
+        k.line(format!("mad.wide.u32 {}, {t}, 4, {sm};", load.shared));
         w_load.push(load);
     }
     let mut x_load = Vec::new();
@@ -983,10 +1065,10 @@ pub fn conv_tile3_f32(
         let i = u(&mut k);
         k.line(format!("add.u32 {i}, {tid}, {};", q * GRAPH_KERNEL_BLOCK));
         k.line(format!("setp.lt.u32 {}, {i}, {x_floats};", load.stored));
-        k.line(format!("rem.u32 {a}, {i}, {wsb};"));
-        k.line(format!("div.u32 {t}, {i}, {wsb};"));
-        k.line(format!("rem.u32 {b}, {t}, {wsb};"));
-        k.line(format!("div.u32 {}, {t}, {wsb};", load.channel));
+        k.line(format!("rem.u32 {a}, {i}, {pitch};"));
+        k.line(format!("div.u32 {t}, {i}, {pitch};"));
+        k.line(format!("rem.u32 {b}, {t}, {wsb_h};"));
+        k.line(format!("div.u32 {}, {t}, {wsb_h};", load.channel));
         // the position in the image: row `by0 + b`, column `bx0 + a`
         k.line(format!("add.u32 {b}, {b}, {by0};"));
         k.line(format!("add.u32 {a}, {a}, {bx0};"));
@@ -1024,22 +1106,24 @@ pub fn conv_tile3_f32(
             }
         }
     };
-    // a thread's reads: its window starts at row `2 s ppy`, column `2 s ppx` of the block's; its filters at `ft fgi`
+    // a thread's reads: its window starts at row `rows s ppy`, column `columns s ppx` of the block's; its filters at group `fgi`
     let (read_x, read_w, px, pw) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
-    k.line(format!("mul.lo.u32 {a}, {ppy}, {};", 2 * s * wsb));
-    k.line(format!("mad.lo.u32 {a}, {ppx}, {}, {a};", 2 * s));
+    k.line(format!("mul.lo.u32 {a}, {ppy}, {};", patch_h * s * pitch));
+    k.line(format!("mad.lo.u32 {a}, {ppx}, {}, {a};", patch_w * s));
     k.line(format!("mad.wide.u32 {read_x}, {a}, 4, {sm};"));
     k.line(format!("add.u64 {read_x}, {read_x}, {x_base};"));
-    k.line(format!("mul.lo.u32 {a}, {fgi}, {};", ft * 36));
+    k.line(format!("mul.lo.u32 {a}, {fgi}, {};", gs * 4));
     k.line(format!("mad.wide.u32 {read_w}, {a}, 1, {sm};"));
     // the sums: `acc[f][p]` for filter `f` of the thread and output `p` of its patch (row, then column)
-    let acc: Vec<Reg> = (0..ft * 4).map(|_| f32r(&mut k)).collect();
+    let patch = patch_h * patch_w;
+    let acc: Vec<Reg> = (0..ft * patch).map(|_| f32r(&mut k)).collect();
     for sum in &acc {
         k.line(format!("mov.f32 {sum}, 0f00000000;"));
     }
-    let xv: Vec<Reg> = (0..ws * ws).map(|_| f32r(&mut k)).collect();
-    let wv: Vec<Reg> = (0..ft * 9).map(|_| f32r(&mut k)).collect();
-    let prods: Vec<Reg> = (0..4).map(|_| f32r(&mut k)).collect();
+    let xv: Vec<Reg> = (0..ws_h * ws_w).map(|_| f32r(&mut k)).collect();
+    let wv: Vec<Reg> = (0..ft * 12).map(|_| f32r(&mut k)).collect();
+    let spare = f32r(&mut k);
+    let prods: Vec<Reg> = (0..patch).map(|_| f32r(&mut k)).collect();
     let (c0, cnext, cn, kk, done) = (u(&mut k), u(&mut k), u(&mut k), u(&mut k), pred(&mut k));
     k.line(format!("mov.u32 {c0}, 0;"));
     emit_loads(&mut k, c0);
@@ -1064,40 +1148,53 @@ pub fn conv_tile3_f32(
     k.label("LCH")?;
     k.line(format!("setp.ge.u32 {done}, {kk}, {cn};"));
     k.line(format!("@{done} bra LCHEND;"));
-    for i in 0..ws {
-        for j in 0..ws {
+    for i in 0..ws_h {
+        for j in (0..ws_w).step_by(2) {
+            let first = xv[(i * ws_w + j) as usize];
+            // an odd window's last pair reads one float past it into a register no product reads
+            let second = if j + 1 < ws_w {
+                xv[(i * ws_w + j + 1) as usize]
+            } else {
+                spare
+            };
             k.line(format!(
-                "ld.shared.f32 {}, [{px}+{}];",
-                xv[(i * ws + j) as usize],
-                (i * wsb + j) * 4
+                "ld.shared.v2.f32 {{{first}, {second}}}, [{px}+{}];",
+                (i * pitch + j) * 4
             ));
         }
     }
-    for (at, value) in wv.iter().enumerate() {
-        k.line(format!("ld.shared.f32 {value}, [{pw}+{}];", at * 4));
+    for (q, r) in wv.chunks(4).enumerate() {
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{pw}+{}];",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            q * 16
+        ));
     }
-    // each tap's four products first, then its four sums: a sum's terms stay in the reference's order (kernel row, then column)
+    // each tap's products over the patch first, then its sums: a sum's terms stay in the reference's order (kernel row, then column)
     for f in 0..ft {
         for i in 0..3 {
             for j in 0..3 {
-                let weight = wv[(f * 9 + i * 3 + j) as usize];
-                for p in 0..4_u32 {
-                    let (py, pxo) = (p >> 1, p & 1);
-                    let value = xv[((i + py * s) * ws + j + pxo * s) as usize];
+                let weight = wv[(f * 12 + i * 3 + j) as usize];
+                for p in 0..patch {
+                    let (py, pxo) = (p / patch_w, p % patch_w);
+                    let value = xv[((i + py * s) * ws_w + j + pxo * s) as usize];
                     k.line(format!(
                         "mul.rn.f32 {}, {value}, {weight};",
                         prods[p as usize]
                     ));
                 }
-                for p in 0..4_usize {
-                    let sum = acc[f as usize * 4 + p];
+                for p in 0..patch as usize {
+                    let sum = acc[(f * patch) as usize + p];
                     k.line(format!("add.rn.f32 {sum}, {sum}, {};", prods[p]));
                 }
             }
         }
     }
-    k.line(format!("add.u64 {px}, {px}, {};", wsb * wsb * 4));
-    k.line(format!("add.u64 {pw}, {pw}, {};", bf * 36));
+    k.line(format!("add.u64 {px}, {px}, {};", wsb_h * pitch * 4));
+    k.line(format!("add.u64 {pw}, {pw}, {};", 16 * gs * 4));
     k.line(format!("add.u32 {kk}, {kk}, 1;"));
     k.line("bra LCH;");
     k.label("LCHEND")?;
@@ -1123,16 +1220,16 @@ pub fn conv_tile3_f32(
         k.line(format!("mad.wide.u32 {bp}, {m}, 4, {bias};"));
         k.line(format!("mov.f32 {bsum}, 0f00000000;"));
         k.line(format!("@{valid_m} ld.global.f32 {bsum}, [{bp}];"));
-        for p in 0..4_u32 {
-            let sum = acc[(f * 4 + p) as usize];
+        for p in 0..patch {
+            let sum = acc[(f * patch + p) as usize];
             let skip = format!("NB{f}{p}");
             k.line(format!("@{no_bias} bra {skip};"));
             k.line(format!("add.rn.f32 {sum}, {sum}, {bsum};"));
             k.label(&skip)?;
-            k.line(format!("mad.lo.u32 {oy}, {ty}, {side}, {};", p >> 1));
-            k.line(format!("mad.lo.u32 {oy}, {ppy}, 2, {oy};"));
-            k.line(format!("mad.lo.u32 {ox}, {tx}, {side}, {};", p & 1));
-            k.line(format!("mad.lo.u32 {ox}, {ppx}, 2, {ox};"));
+            k.line(format!("mad.lo.u32 {oy}, {ty}, {side_h}, {};", p / patch_w));
+            k.line(format!("mad.lo.u32 {oy}, {ppy}, {patch_h}, {oy};"));
+            k.line(format!("mad.lo.u32 {ox}, {tx}, {side_w}, {};", p % patch_w));
+            k.line(format!("mad.lo.u32 {ox}, {ppx}, {patch_w}, {ox};"));
             k.line(format!("setp.lt.u32 {valid}, {oy}, {ho};"));
             k.line(format!("and.pred {valid}, {valid}, {valid_m};"));
             k.line(format!("setp.lt.u32 {ok2}, {ox}, {wo};"));
@@ -6302,24 +6399,70 @@ mod tests {
         assert!(conv_dense_f32(Target::Sm86, None).is_ok());
     }
 
-    /// **The tile of a 3x3 Conv is a row of its own shape**: one group, a stride of 1 or 2 on both axes; one filter a thread on a small map
-    /// or a short sum, two otherwise; every row builds, plain and with a tail, and a launch covers every filter group and tile of every image.
+    /// **The tile of a 3x3 Conv is a row of its target and its own shape**: one group, a stride of 1 or 2 on both axes; on the 3090 one-row
+    /// patches on a small map of few filters, two-row patches on a small map of many, a short sum or a stride of 2, 2 x 4 patches otherwise,
+    /// two filters a thread at stride 2 past a small map of few filters; on the GB10 2 x 2 patches, one filter a thread on a small map or a
+    /// short sum, two otherwise. Every row a table names is one of its target's rows, every row builds, plain and with a tail, and a launch
+    /// covers every filter group and tile of every image.
     ///
-    /// **Mutation.** Take a grouped or a 5x5 Conv, a stride of 3 or two unlike strides, key the row by anything but the shape, or count a
-    /// launch's blocks without the last partial tile: an assertion fails.
+    /// **Mutation.** Take a grouped or a 5x5 Conv, a stride of 3 or two unlike strides, key the row by anything but the target and the shape,
+    /// name a row the target's list lacks, or count a launch's blocks without the last partial tile or by the wrong side of the patch: an
+    /// assertion fails.
     #[test]
-    fn the_tile_of_a_3x3_conv_follows_its_shape() {
-        let tile = |stride, filters| Some(Tile3 { stride, filters });
-        assert_eq!(conv_tile3(1, [3, 3], [1, 1], 64, 6400), tile(1, 2));
-        assert_eq!(conv_tile3(1, [3, 3], [2, 2], 64, 1600), tile(2, 2));
-        assert_eq!(conv_tile3(1, [3, 3], [1, 1], 128, 400), tile(1, 1));
-        assert_eq!(conv_tile3(1, [3, 3], [1, 1], 128, 401), tile(1, 2));
-        assert_eq!(conv_tile3(1, [3, 3], [1, 1], 16, 25_600), tile(1, 1));
-        assert_eq!(conv_tile3(1, [3, 3], [2, 2], 17, 25_600), tile(2, 2));
-        assert_eq!(conv_tile3(2, [3, 3], [1, 1], 64, 6400), None);
-        assert_eq!(conv_tile3(1, [5, 5], [1, 1], 64, 6400), None);
-        assert_eq!(conv_tile3(1, [3, 3], [3, 3], 64, 6400), None);
-        assert_eq!(conv_tile3(1, [3, 3], [1, 2], 64, 6400), None);
+    #[allow(clippy::too_many_lines)]
+    fn the_tile_of_a_3x3_conv_follows_its_target_and_shape() {
+        let tile = |stride, filters, patch| {
+            Some(Tile3 {
+                stride,
+                filters,
+                patch,
+            })
+        };
+        let ampere = |strides, channels, pixels, filters| {
+            conv_tile3(Target::Sm86, 1, [3, 3], strides, channels, pixels, filters)
+        };
+        assert_eq!(ampere([1, 1], 256, 400, 64), tile(1, 1, [1, 2]));
+        assert_eq!(ampere([1, 1], 128, 400, 65), tile(1, 1, [2, 2]));
+        assert_eq!(ampere([1, 1], 64, 401, 64), tile(1, 1, [2, 4]));
+        assert_eq!(ampere([1, 1], 16, 25_600, 16), tile(1, 1, [2, 2]));
+        assert_eq!(ampere([1, 1], 17, 25_600, 16), tile(1, 1, [2, 4]));
+        assert_eq!(ampere([2, 2], 128, 400, 128), tile(2, 1, [2, 2]));
+        assert_eq!(ampere([2, 2], 128, 400, 129), tile(2, 2, [2, 2]));
+        assert_eq!(ampere([2, 2], 16, 25_600, 32), tile(2, 2, [2, 2]));
+        assert_eq!(
+            conv_tile3(Target::Sm89, 1, [3, 3], [1, 1], 64, 6400, 64),
+            ampere([1, 1], 64, 6400, 64)
+        );
+        let gb10 = |strides, channels, pixels| {
+            conv_tile3(Target::Sm121a, 1, [3, 3], strides, channels, pixels, 64)
+        };
+        assert_eq!(gb10([1, 1], 64, 6400), tile(1, 2, [2, 2]));
+        assert_eq!(gb10([2, 2], 64, 1600), tile(2, 2, [2, 2]));
+        assert_eq!(gb10([1, 1], 128, 400), tile(1, 1, [2, 2]));
+        assert_eq!(gb10([1, 1], 128, 401), tile(1, 2, [2, 2]));
+        assert_eq!(gb10([1, 1], 16, 25_600), tile(1, 1, [2, 2]));
+        assert_eq!(gb10([2, 2], 17, 25_600), tile(2, 2, [2, 2]));
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            let none =
+                |group, kernel, strides| conv_tile3(target, group, kernel, strides, 64, 6400, 64);
+            assert_eq!(none(2, [3, 3], [1, 1]), None);
+            assert_eq!(none(1, [5, 5], [1, 1]), None);
+            assert_eq!(none(1, [3, 3], [3, 3]), None);
+            assert_eq!(none(1, [3, 3], [1, 2]), None);
+            let rows = conv_tile3_rows(target);
+            for strides in [[1, 1], [2, 2]] {
+                for channels in [1, 16, 17, 64, 256] {
+                    for pixels in [1, 400, 401, 25_600] {
+                        for filters in [1, 64, 65, 128, 129, 256] {
+                            let row =
+                                conv_tile3(target, 1, [3, 3], strides, channels, pixels, filters)
+                                    .unwrap();
+                            assert!(rows.contains(&row), "{target:?} names {row:?}");
+                        }
+                    }
+                }
+            }
+        }
         let probe = ConvTail {
             name: "graph_conv_tile3_probe".to_owned(),
             inputs: vec![TailInput::Conv, TailInput::Channel],
@@ -6332,47 +6475,66 @@ mod tests {
         for target in [Target::Sm86, Target::Sm121a] {
             for stride in [1, 2] {
                 for filters in [1, 2] {
-                    let row = Tile3 { stride, filters };
-                    let plain = conv_tile3_f32(target, row, None).unwrap();
-                    assert_eq!(
-                        plain.descriptor.name,
-                        format!("graph_conv_tile3_s{stride}f{filters}_f32")
-                    );
-                    let text = plain.image.text();
-                    assert!(text.contains("mul.rn.f32") && text.contains("add.rn.f32"));
-                    assert!(
-                        !text.contains("fma"),
-                        "a product is never fused into its sum"
-                    );
-                    let fused = conv_tile3_f32(target, row, Some(&probe)).unwrap();
-                    assert_eq!(fused.descriptor.name, "graph_conv_tile3_probe");
-                    assert!(fused.image.text().contains("tin1"));
+                    for patch in TILE3_PATCHES {
+                        let row = Tile3 {
+                            stride,
+                            filters,
+                            patch,
+                        };
+                        let plain = conv_tile3_f32(target, row, None).unwrap();
+                        assert_eq!(
+                            plain.descriptor.name,
+                            format!(
+                                "graph_conv_tile3_s{stride}f{filters}p{}{}_f32",
+                                patch[0], patch[1]
+                            )
+                        );
+                        let text = plain.image.text();
+                        assert!(text.contains("mul.rn.f32") && text.contains("add.rn.f32"));
+                        assert!(text.contains("ld.shared.v4.f32"));
+                        assert!(
+                            !text.contains("fma"),
+                            "a product is never fused into its sum"
+                        );
+                        let fused = conv_tile3_f32(target, row, Some(&probe)).unwrap();
+                        assert_eq!(fused.descriptor.name, "graph_conv_tile3_probe");
+                        assert!(fused.image.text().contains("tin1"));
+                    }
                 }
             }
-            for row in [
-                Tile3 {
-                    stride: 3,
-                    filters: 1,
-                },
-                Tile3 {
-                    stride: 1,
-                    filters: 4,
-                },
+            for (stride, filters, patch) in [
+                (3, 1, [2, 2]),
+                (1, 4, [2, 2]),
+                (1, 1, [4, 4]),
+                (1, 1, [1, 1]),
             ] {
+                let row = Tile3 {
+                    stride,
+                    filters,
+                    patch,
+                };
                 assert!(conv_tile3_f32(target, row, None).is_err());
             }
         }
-        // 2 images of 33 filters by 21 x 23 outputs: 3 x 3 tiles, 2 filter blocks of 32 (two filters a thread) or 3 of 16
-        let two = Tile3 {
-            stride: 1,
-            filters: 2,
+        // 2 images of 33 filters by 21 x 23 outputs: 2 filter blocks of 32 (two filters a thread) or 3 of 16; tiles of 8 x 8 (3 x 3 of
+        // them), of 8 x 16 (3 x 2) or of 4 x 8 (6 x 3)
+        let threads = |filters, patch| {
+            conv_tile3_threads(
+                Tile3 {
+                    stride: 1,
+                    filters,
+                    patch,
+                },
+                2,
+                33,
+                21,
+                23,
+            )
         };
-        let one = Tile3 {
-            stride: 1,
-            filters: 1,
-        };
-        assert_eq!(conv_tile3_threads(two, 2, 33, 21, 23), 2 * 2 * 3 * 3 * 256);
-        assert_eq!(conv_tile3_threads(one, 2, 33, 21, 23), 2 * 3 * 3 * 3 * 256);
+        assert_eq!(threads(2, [2, 2]), 2 * 2 * 3 * 3 * 256);
+        assert_eq!(threads(1, [2, 2]), 2 * 3 * 3 * 3 * 256);
+        assert_eq!(threads(1, [2, 4]), 2 * 3 * 3 * 2 * 256);
+        assert_eq!(threads(1, [1, 2]), 2 * 3 * 6 * 3 * 256);
     }
 
     /// **Every `f32` Conv kernel builds with a tail under the tail's name, takes the tail's inputs after `out`, and runs a Relu and a Sigmoid step

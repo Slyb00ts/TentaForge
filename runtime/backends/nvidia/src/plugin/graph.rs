@@ -960,8 +960,8 @@ struct Kernels {
     conv_depthwise3: Function,
     conv_dense: Function,
     conv_direct3: Function,
-    /// The tiled 3x3 kernels: `[stride - 1][filters a thread - 1]`.
-    conv_tile3: [[Function; 2]; 2],
+    /// The tiled 3x3 kernels, one for each row the target's table names ([`kernels::conv_tile3_rows`]).
+    conv_tile3: Vec<(kernels::Tile3, Function)>,
     /// The matrix-unit Conv; none when the plan asks for `f32`.
     conv_mma: Option<Arc<Function>>,
     pool: Function,
@@ -1043,16 +1043,10 @@ impl Kernels {
             conv_depthwise3: load(kernels::conv_depthwise3_f32(target, None))?,
             conv_dense: load(kernels::conv_dense_f32(target, None))?,
             conv_direct3: load(kernels::conv_direct3_f32(target, None))?,
-            conv_tile3: {
-                let tile = |stride, filters| {
-                    load(kernels::conv_tile3_f32(
-                        target,
-                        kernels::Tile3 { stride, filters },
-                        None,
-                    ))
-                };
-                [[tile(1, 1)?, tile(1, 2)?], [tile(2, 1)?, tile(2, 2)?]]
-            },
+            conv_tile3: kernels::conv_tile3_rows(target)
+                .into_iter()
+                .map(|tile| Ok((tile, load(kernels::conv_tile3_f32(target, tile, None))?)))
+                .collect::<Result<_, NvidiaGraphError>>()?,
             conv_mma: matrix_unit_conv
                 .then(|| load(conv_mma::conv_mma(target, None)).map(Arc::new))
                 .transpose()?,
@@ -1122,10 +1116,12 @@ impl Kernels {
             Which::ConvDepthwise3 => &self.conv_depthwise3,
             Which::ConvDense => &self.conv_dense,
             Which::ConvDirect3 => &self.conv_direct3,
-            // the table's rows are strides and filters of 1 and 2 ([`kernels::conv_tile3`])
-            Which::ConvTile3(tile) => {
-                &self.conv_tile3[usize::from(tile.stride == 2)][usize::from(tile.filters == 2)]
-            }
+            // a row the load did not build is refused before the lookup (`launch_all`); never asked here
+            Which::ConvTile3(tile) => self
+                .conv_tile3
+                .iter()
+                .find(|(row, _)| *row == tile)
+                .map_or(&self.conv_direct3, |(_, function)| function),
             // a matrix-unit Conv carries its own function (`Launch::function`); never asked here
             Which::ConvMma => &self.conv_direct3,
             Which::Pool => &self.pool,
@@ -1779,6 +1775,14 @@ fn launch_all(
         let mut args: Vec<Arg<'_>> = Vec::new();
         if matches!(launch.kernel, Which::ConvMma) && launch.function.is_none() {
             return Err(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"));
+        }
+        if let Which::ConvTile3(tile) = launch.kernel
+            && launch.function.is_none()
+            && !kernels.conv_tile3.iter().any(|(row, _)| *row == tile)
+        {
+            return Err(NvidiaGraphError::Invalid(
+                "a tile of the 3x3 Conv the load did not build",
+            ));
         }
         let function = launch
             .function
@@ -3031,6 +3035,12 @@ fn prepare(
 ) -> Result<Vec<Launch>, NvidiaGraphError> {
     // the card's multiprocessors: a pointwise grid under half of them, or under a wave and a quarter with a short sum, gets a narrower tile
     let sms = u64::from(card.info().multiprocessors.max(1));
+    // the card's target: the tiled 3x3 Conv's table is keyed by it
+    let target = if card.info().compute_capability.0 >= 12 {
+        Target::Sm121a
+    } else {
+        Target::Sm86
+    };
     let dims = |value: u32| {
         program
             .dims_with(value, symbols)
@@ -3209,8 +3219,15 @@ fn prepare(
                         };
                         // a one-group 3x3 Conv at stride 1 or 2 runs tiled: the direct kernel's sums, a tile by the shape of one image
                         if variant == kernels::ConvVariant::Direct3
-                            && let Some(tile) =
-                                kernels::conv_tile3(*group, *kernel, *strides, c, ho * wo)
+                            && let Some(tile) = kernels::conv_tile3(
+                                target,
+                                *group,
+                                *kernel,
+                                *strides,
+                                c,
+                                ho * wo,
+                                m,
+                            )
                         {
                             launch.kernel = Which::ConvTile3(tile);
                             launch.total = kernels::conv_tile3_threads(

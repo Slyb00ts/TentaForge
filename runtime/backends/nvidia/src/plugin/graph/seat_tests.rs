@@ -940,10 +940,7 @@ fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
                         Which::ConvDepthwise3,
                         Which::Conv,
                         Which::ConvDirect3,
-                        Which::ConvTile3(kernels::Tile3 {
-                            stride: 2,
-                            filters: 2
-                        }),
+                        Which::ConvTile3(kernels::Tile3 { stride: 2, .. }),
                         Which::ConvDepthwise3,
                     ]
                 ),

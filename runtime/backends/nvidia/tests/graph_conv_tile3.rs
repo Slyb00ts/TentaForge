@@ -1,10 +1,10 @@
 // =============================================================================
 // File: graph_conv_tile3.rs
-// Description: The tiled 3x3 Conv (`conv_tile3_f32`) on a real card: every row of its tile table (stride 1 and 2, one and two filters a thread)
-//              answers the direct 3x3 kernel bit for bit, over maps that leave ragged last tiles, rows and filter groups, channel counts
-//              that leave a partial stage, padding on any side, batches, with and without a bias, and with NaNs, infinities, signed zeros
-//              and subnormals planted in the input and the weights; each image of a batch is the same bits alone; and the kernel with a
-//              chain in its epilogue answers its plain self then the chain kernel. Ignored by default (a GPU process on card 0).
+// Description: The tiled 3x3 Conv (`conv_tile3_f32`) on a real card: every row it builds (stride 1 and 2, one and two filters a thread,
+//              every patch) answers the direct 3x3 kernel bit for bit, over maps that leave ragged last tiles, rows and filter groups,
+//              channel counts that leave a partial stage, padding on any side, batches, with and without a bias, and with NaNs, infinities,
+//              signed zeros and subnormals planted in the input and the weights; each image of a batch is the same bits alone; and the kernel
+//              with a chain in its epilogue answers its plain self then the chain kernel. Ignored by default (a GPU process on card 0).
 // Example: CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<uuid> cargo test --release -p tenta-backend-nvidia
 //          --test graph_conv_tile3 -- --ignored --nocapture --test-threads=1
 // =============================================================================
@@ -15,8 +15,8 @@ use std::sync::Arc;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{ConvTail, TailInput};
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
-    ChainOp, ChainSrc, ChainStep, GRAPH_KERNEL_BLOCK, Tile3, chain_f32, conv_direct3_f32,
-    conv_tile3, conv_tile3_f32, conv_tile3_threads, launch_config,
+    ChainOp, ChainSrc, ChainStep, GRAPH_KERNEL_BLOCK, TILE3_PATCHES, Tile3, chain_f32,
+    conv_direct3_f32, conv_tile3_f32, conv_tile3_rows, conv_tile3_threads, launch_config,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -75,6 +75,19 @@ fn load(
 /// The mark and the length of the band a result buffer carries past its last element.
 const GUARD: f32 = -123_456.79;
 const GUARD_BAND: usize = 4096;
+
+/// Every row the kernel builds: both strides, one and two filters a thread, every patch.
+fn every_row() -> Vec<(u32, u32, [u32; 2])> {
+    let mut rows = Vec::new();
+    for stride in [1, 2] {
+        for filters in [1, 2] {
+            for patch in TILE3_PATCHES {
+                rows.push((stride, filters, patch));
+            }
+        }
+    }
+    rows
+}
 
 /// One Conv: `(n, c, h, w, m, pads [top, left, bottom, right])`; the stride is the tile's.
 type Shape = (u64, u64, u64, u64, u64, [u64; 4]);
@@ -224,82 +237,77 @@ fn every_tile_answers_the_direct_kernel_bit_for_bit() {
     let mut keep = Vec::new();
     let direct = load(&card, conv_direct3_f32(target, None).unwrap(), &mut keep).unwrap();
     let mut rows = 0;
-    for stride in [1_u32, 2] {
-        for filters in [1_u32, 2] {
-            let tile = Tile3 { stride, filters };
-            let tiled = load(
-                &card,
-                conv_tile3_f32(target, tile, None).unwrap(),
-                &mut keep,
-            )
-            .unwrap();
-            for shape in SHAPES {
-                let Some((ho, wo)) = outputs_of(shape, u64::from(stride)) else {
-                    continue;
-                };
-                let (n, c, h, w, m, _) = shape;
-                for (special, has_bias) in [(false, 1_u64), (true, 1), (false, 0)] {
-                    let (x, wt, bias) = operands(shape, special);
-                    let (xb, wb, bb) = (
-                        upload(&card, &x).unwrap(),
-                        upload(&card, &wt).unwrap(),
-                        upload(&card, &bias).unwrap(),
+    for (stride, filters, patch) in every_row() {
+        let tile = Tile3 {
+            stride,
+            filters,
+            patch,
+        };
+        let tiled = load(
+            &card,
+            conv_tile3_f32(target, tile, None).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        for shape in SHAPES {
+            let Some((ho, wo)) = outputs_of(shape, u64::from(stride)) else {
+                continue;
+            };
+            let (n, c, h, w, m, _) = shape;
+            for (special, has_bias) in [(false, 1_u64), (true, 1), (false, 0)] {
+                let (x, wt, bias) = operands(shape, special);
+                let (xb, wb, bb) = (
+                    upload(&card, &x).unwrap(),
+                    upload(&card, &wt).unwrap(),
+                    upload(&card, &bias).unwrap(),
+                );
+                let total = (n * m * ho * wo) as usize;
+                let out = card.alloc(total * 4).unwrap();
+                let words = words_of(shape, u64::from(stride), has_bias, n);
+                let mut args = vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
+                args.extend(words.iter().map(|v| Arg::U32(*v)));
+                let cfg = launch_config(total as u64).unwrap();
+                direct.launch(cfg.grid, cfg.block, 0, &args, None).unwrap();
+                card.synchronize().unwrap();
+                let expected = download(&out, total).unwrap();
+                let got = run_tile(&card, &tiled, tile, shape, n, &x, &wb, &bb, has_bias).unwrap();
+                for (at, (a, b)) in got.iter().zip(&expected).enumerate() {
+                    assert!(
+                        same(*a, *b),
+                        "{tile:?} {shape:?} special {special} bias {has_bias}: element {at}: tiled {a:08x}, direct {b:08x}"
                     );
-                    let total = (n * m * ho * wo) as usize;
-                    let out = card.alloc(total * 4).unwrap();
-                    let words = words_of(shape, u64::from(stride), has_bias, n);
-                    let mut args =
-                        vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
-                    args.extend(words.iter().map(|v| Arg::U32(*v)));
-                    let cfg = launch_config(total as u64).unwrap();
-                    direct.launch(cfg.grid, cfg.block, 0, &args, None).unwrap();
-                    card.synchronize().unwrap();
-                    let expected = download(&out, total).unwrap();
-                    let got =
-                        run_tile(&card, &tiled, tile, shape, n, &x, &wb, &bb, has_bias).unwrap();
-                    for (at, (a, b)) in got.iter().zip(&expected).enumerate() {
-                        assert!(
-                            same(*a, *b),
-                            "{tile:?} {shape:?} special {special} bias {has_bias}: element {at}: tiled {a:08x}, direct {b:08x}"
-                        );
-                    }
-                    // each image of the batch is the same bits alone
-                    let (image, per) = ((c * h * w) as usize, (m * ho * wo) as usize);
-                    for ni in 0..n as usize {
-                        let alone = run_tile(
-                            &card,
-                            &tiled,
-                            tile,
-                            shape,
-                            1,
-                            &x[ni * image..(ni + 1) * image],
-                            &wb,
-                            &bb,
-                            has_bias,
-                        )
-                        .unwrap();
-                        assert_eq!(
-                            alone,
-                            got[ni * per..(ni + 1) * per],
-                            "{tile:?} {shape:?}: image {ni} alone against the batch"
-                        );
-                    }
-                    rows += 1;
                 }
+                // each image of the batch is the same bits alone
+                let (image, per) = ((c * h * w) as usize, (m * ho * wo) as usize);
+                for ni in 0..n as usize {
+                    let alone = run_tile(
+                        &card,
+                        &tiled,
+                        tile,
+                        shape,
+                        1,
+                        &x[ni * image..(ni + 1) * image],
+                        &wb,
+                        &bb,
+                        has_bias,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        alone,
+                        got[ni * per..(ni + 1) * per],
+                        "{tile:?} {shape:?}: image {ni} alone against the batch"
+                    );
+                }
+                rows += 1;
             }
         }
     }
-    assert!(rows >= 4 * 3 * 7, "every row ran over the shapes: {rows}");
-    // the table's rows are among those tested
-    for (strides, channels, pixels) in [
-        ([1, 1], 64, 100),
-        ([1, 1], 64, 6400),
-        ([1, 1], 16, 25_600),
-        ([2, 2], 128, 400),
-        ([2, 2], 128, 401),
-    ] {
-        let tile = conv_tile3(1, [3, 3], strides, channels, pixels).unwrap();
-        assert!(matches!(tile.stride, 1 | 2) && matches!(tile.filters, 1 | 2));
+    assert!(rows >= 12 * 3 * 7, "every row ran over the shapes: {rows}");
+    // every row a target's table names is among those tested
+    for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+        for tile in conv_tile3_rows(target) {
+            assert!(every_row().contains(&(tile.stride, tile.filters, tile.patch)));
+        }
     }
 }
 
@@ -345,112 +353,114 @@ fn the_tiled_tail_answers_the_conv_then_the_chain() {
             ],
         ),
     ];
-    for stride in [1_u32, 2] {
-        for filters in [1_u32, 2] {
-            let tile = Tile3 { stride, filters };
-            let plain = load(
-                &card,
-                conv_tile3_f32(target, tile, None).unwrap(),
-                &mut keep,
-            )
-            .unwrap();
-            for shape in [SHAPES[2], SHAPES[5], SHAPES[7]] {
-                let Some((ho, wo)) = outputs_of(shape, u64::from(stride)) else {
-                    continue;
+    for (stride, filters, patch) in every_row() {
+        let tile = Tile3 {
+            stride,
+            filters,
+            patch,
+        };
+        let plain = load(
+            &card,
+            conv_tile3_f32(target, tile, None).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        for shape in [SHAPES[2], SHAPES[5], SHAPES[7]] {
+            let Some((ho, wo)) = outputs_of(shape, u64::from(stride)) else {
+                continue;
+            };
+            let (n, _, _, _, m, _) = shape;
+            let (x, wt, bias) = operands(shape, false);
+            let (wb, bb) = (upload(&card, &wt).unwrap(), upload(&card, &bias).unwrap());
+            let total = (n * m * ho * wo) as usize;
+            let conv_bits = run_tile(&card, &plain, tile, shape, n, &x, &wb, &bb, 1).unwrap();
+            let conv_values: Vec<f32> = conv_bits.iter().map(|b| f32::from_bits(*b)).collect();
+            let conv_out = upload(&card, &conv_values).unwrap();
+            let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ total as u64);
+            let channel: Vec<f32> = (0..m).map(|_| rng.unit() * 2.0 + 3.0).collect();
+            let residual: Vec<f32> = (0..total).map(|_| rng.unit() * 2.0).collect();
+            let (chb, res, scalar) = (
+                upload(&card, &channel).unwrap(),
+                upload(&card, &residual).unwrap(),
+                upload(&card, &[1.25]).unwrap(),
+            );
+            for (name, classes, steps) in &chains {
+                let tail = ConvTail {
+                    name: "graph_conv_tile3_tail_test".to_owned(),
+                    inputs: classes.clone(),
+                    steps: steps.clone(),
                 };
-                let (n, _, _, _, m, _) = shape;
-                let (x, wt, bias) = operands(shape, false);
-                let (wb, bb) = (upload(&card, &wt).unwrap(), upload(&card, &bias).unwrap());
-                let total = (n * m * ho * wo) as usize;
-                let conv_bits = run_tile(&card, &plain, tile, shape, n, &x, &wb, &bb, 1).unwrap();
-                let conv_values: Vec<f32> = conv_bits.iter().map(|b| f32::from_bits(*b)).collect();
-                let conv_out = upload(&card, &conv_values).unwrap();
-                let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ total as u64);
-                let channel: Vec<f32> = (0..m).map(|_| rng.unit() * 2.0 + 3.0).collect();
-                let residual: Vec<f32> = (0..total).map(|_| rng.unit() * 2.0).collect();
-                let (chb, res, scalar) = (
-                    upload(&card, &channel).unwrap(),
-                    upload(&card, &residual).unwrap(),
-                    upload(&card, &[1.25]).unwrap(),
-                );
-                for (name, classes, steps) in &chains {
-                    let tail = ConvTail {
-                        name: "graph_conv_tile3_tail_test".to_owned(),
-                        inputs: classes.clone(),
-                        steps: steps.clone(),
+                let fused = load(
+                    &card,
+                    conv_tile3_f32(target, tile, Some(&tail)).unwrap(),
+                    &mut keep,
+                )
+                .unwrap();
+                let chain_kernel = load(
+                    &card,
+                    chain_f32(target, "graph_chain_test", classes.len(), steps).unwrap(),
+                    &mut keep,
+                )
+                .unwrap();
+                let mut chain_args: Vec<Arg<'_>> = Vec::new();
+                let mut chain_words: Vec<u32> = Vec::new();
+                let mut extra: Vec<&DeviceBuffer> = Vec::new();
+                for class in classes {
+                    let (buffer, words) = match class {
+                        TailInput::Conv => (&conv_out, [1, total as u32, u32::MAX]),
+                        TailInput::Element => (&res, [1, total as u32, u32::MAX]),
+                        TailInput::Channel => (&chb, [(ho * wo) as u32, m as u32, u32::MAX]),
+                        TailInput::Scalar => (&scalar, [1, 1, u32::MAX]),
                     };
-                    let fused = load(
-                        &card,
-                        conv_tile3_f32(target, tile, Some(&tail)).unwrap(),
-                        &mut keep,
-                    )
-                    .unwrap();
-                    let chain_kernel = load(
-                        &card,
-                        chain_f32(target, "graph_chain_test", classes.len(), steps).unwrap(),
-                        &mut keep,
-                    )
-                    .unwrap();
-                    let mut chain_args: Vec<Arg<'_>> = Vec::new();
-                    let mut chain_words: Vec<u32> = Vec::new();
-                    let mut extra: Vec<&DeviceBuffer> = Vec::new();
-                    for class in classes {
-                        let (buffer, words) = match class {
-                            TailInput::Conv => (&conv_out, [1, total as u32, u32::MAX]),
-                            TailInput::Element => (&res, [1, total as u32, u32::MAX]),
-                            TailInput::Channel => (&chb, [(ho * wo) as u32, m as u32, u32::MAX]),
-                            TailInput::Scalar => (&scalar, [1, 1, u32::MAX]),
-                        };
-                        chain_args.push(Arg::Ptr(buffer));
-                        chain_words.extend(words);
-                        if *class != TailInput::Conv {
-                            extra.push(buffer);
-                        }
+                    chain_args.push(Arg::Ptr(buffer));
+                    chain_words.extend(words);
+                    if *class != TailInput::Conv {
+                        extra.push(buffer);
                     }
-                    let chain_out = card.alloc(total * 4).unwrap();
-                    chain_args.push(Arg::Ptr(&chain_out));
-                    chain_args.extend(chain_words.iter().map(|v| Arg::U32(*v)));
-                    chain_args.push(Arg::U32(total as u32));
-                    let cfg = launch_config(total as u64).unwrap();
-                    chain_kernel
-                        .launch(cfg.grid, cfg.block, 0, &chain_args, None)
-                        .unwrap();
-                    let xb = upload(&card, &x).unwrap();
-                    let fused_out = upload(&card, &vec![GUARD; total + GUARD_BAND]).unwrap();
-                    let words = words_of(shape, u64::from(stride), 1, n);
-                    let mut args = vec![
-                        Arg::Ptr(&xb),
-                        Arg::Ptr(&wb),
-                        Arg::Ptr(&bb),
-                        Arg::Ptr(&fused_out),
-                    ];
-                    args.extend(extra.iter().map(|b| Arg::Ptr(b)));
-                    args.extend(words.iter().map(|v| Arg::U32(*v)));
-                    let threads = conv_tile3_threads(tile, n, m, ho, wo);
-                    fused
-                        .launch(
-                            [threads.div_ceil(u64::from(GRAPH_KERNEL_BLOCK)) as u32, 1, 1],
-                            [GRAPH_KERNEL_BLOCK, 1, 1],
-                            0,
-                            &args,
-                            None,
-                        )
-                        .unwrap();
-                    card.synchronize().unwrap();
-                    let fused_bits = download(&fused_out, total + GUARD_BAND).unwrap();
-                    let chain_bits = download(&chain_out, total).unwrap();
+                }
+                let chain_out = card.alloc(total * 4).unwrap();
+                chain_args.push(Arg::Ptr(&chain_out));
+                chain_args.extend(chain_words.iter().map(|v| Arg::U32(*v)));
+                chain_args.push(Arg::U32(total as u32));
+                let cfg = launch_config(total as u64).unwrap();
+                chain_kernel
+                    .launch(cfg.grid, cfg.block, 0, &chain_args, None)
+                    .unwrap();
+                let xb = upload(&card, &x).unwrap();
+                let fused_out = upload(&card, &vec![GUARD; total + GUARD_BAND]).unwrap();
+                let words = words_of(shape, u64::from(stride), 1, n);
+                let mut args = vec![
+                    Arg::Ptr(&xb),
+                    Arg::Ptr(&wb),
+                    Arg::Ptr(&bb),
+                    Arg::Ptr(&fused_out),
+                ];
+                args.extend(extra.iter().map(|b| Arg::Ptr(b)));
+                args.extend(words.iter().map(|v| Arg::U32(*v)));
+                let threads = conv_tile3_threads(tile, n, m, ho, wo);
+                fused
+                    .launch(
+                        [threads.div_ceil(u64::from(GRAPH_KERNEL_BLOCK)) as u32, 1, 1],
+                        [GRAPH_KERNEL_BLOCK, 1, 1],
+                        0,
+                        &args,
+                        None,
+                    )
+                    .unwrap();
+                card.synchronize().unwrap();
+                let fused_bits = download(&fused_out, total + GUARD_BAND).unwrap();
+                let chain_bits = download(&chain_out, total).unwrap();
+                assert!(
+                    fused_bits[total..].iter().all(|b| *b == GUARD.to_bits()),
+                    "{tile:?} {shape:?} {name}: a store past the last element"
+                );
+                for at in 0..total {
                     assert!(
-                        fused_bits[total..].iter().all(|b| *b == GUARD.to_bits()),
-                        "{tile:?} {shape:?} {name}: a store past the last element"
+                        same(fused_bits[at], chain_bits[at]),
+                        "{tile:?} {shape:?} {name}: element {at}: fused {:08x}, plain then chain {:08x}",
+                        fused_bits[at],
+                        chain_bits[at]
                     );
-                    for at in 0..total {
-                        assert!(
-                            same(fused_bits[at], chain_bits[at]),
-                            "{tile:?} {shape:?} {name}: element {at}: fused {:08x}, plain then chain {:08x}",
-                            fused_bits[at],
-                            chain_bits[at]
-                        );
-                    }
                 }
             }
         }
