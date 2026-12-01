@@ -300,11 +300,35 @@ const SM121A_SPLIT_ROWS: [SplitRow; 3] = [
     },
 ];
 
+/// The RTX 3090's rows, measured with the combine by `examples/graph_conv_mma_split_rows` on card 2
+/// (`evidence/TF-P02-104/sm86-conv-mma-split-rows-20261201.md`): each gains at one image and does not lose at four, as the GB10's. They
+/// also split a sum of 288 to 1023 terms over at most 28 tiles and a sum of 1024 to 2047 over 33 to 72 tiles, which the GB10's rows
+/// leave whole, and take no four-way split; a call of eight images or more loses on the third row, so a graph whose calls carry more is
+/// to be measured before it reaches it.
+const SM86_SPLIT_ROWS: [SplitRow; 3] = [
+    SplitRow {
+        min_k: 1024,
+        max_tiles: 32,
+        splits: 3,
+    },
+    SplitRow {
+        min_k: 1024,
+        max_tiles: 72,
+        splits: 2,
+    },
+    SplitRow {
+        min_k: 288,
+        max_tiles: 28,
+        splits: 3,
+    },
+];
+
 /// The rows of `target`, first match wins.
 const fn split_rows(target: Target) -> &'static [SplitRow] {
     match target {
         Target::Sm121a => &SM121A_SPLIT_ROWS,
-        Target::Sm86 | Target::Sm89 => &[],
+        Target::Sm86 => &SM86_SPLIT_ROWS,
+        Target::Sm89 => &[],
     }
 }
 
@@ -322,7 +346,7 @@ const fn tiles_of_one_image(filters: u64, pixels: u64) -> u64 {
 /// | target | rows |
 /// | --- | --- |
 /// | `Sm121a` | k >= 1024 at most 16 tiles: 4; k >= 1024 at most 32 tiles: 3; k >= 2048 at most 72 tiles: 2. Measured for calls of one to four images (`SM121A_SPLIT_ROWS`) |
-/// | `Sm86` | none until the 3090 measures its rows |
+/// | `Sm86` | k >= 1024 at most 32 tiles: 3; k >= 1024 at most 72 tiles: 2; k >= 288 at most 28 tiles: 3. Measured for calls of one to four images (`SM86_SPLIT_ROWS`) |
 /// | `Sm89` | none until a 4090 measures its rows |
 #[must_use]
 pub fn conv_mma_split_rule(target: Target, k: u64, filters: u64, pixels: u64) -> Option<u64> {
@@ -1204,8 +1228,27 @@ mod tests {
         assert_eq!(conv_mma_split_rule(gb10, 576, 64, 1600), None);
         assert_eq!(conv_mma_split_rule(gb10, 1023, 64, 64), None);
         assert_eq!(conv_mma_split_rule(gb10, 1152, 64, 0), None);
+        // the 3090's rows: three ways up to 32 tiles of a long sum, two up to 72, and three for a sum from 288 terms up to 28 tiles
+        let sm86 = Target::Sm86;
+        assert_eq!(conv_mma_split_rule(sm86, 1152, 128, 400), Some(3));
+        assert_eq!(conv_mma_split_rule(sm86, 1152, 256, 400), Some(3));
+        // the estimator's 2048 -> 512 at 96 positions: 16 tiles
+        assert_eq!(conv_mma_split_rule(sm86, 2048, 512, 96), Some(3));
+        assert_eq!(conv_mma_split_rule(sm86, 2048, 512, 256), Some(3));
+        assert_eq!(conv_mma_split_rule(sm86, 1152, 128, 1600), Some(2));
+        assert_eq!(conv_mma_split_rule(sm86, 2048, 512, 576), Some(2));
+        assert_eq!(conv_mma_split_rule(sm86, 2048, 512, 577), None);
+        assert_eq!(conv_mma_split_rule(sm86, 576, 64, 1600), Some(3));
+        assert_eq!(conv_mma_split_rule(sm86, 288, 32, 1600), Some(3));
+        assert_eq!(conv_mma_split_rule(sm86, 512, 256, 400), Some(3));
+        // a short sum, or a middle one over more than 28 tiles, stays whole: the 4-image cells lose there
+        assert_eq!(conv_mma_split_rule(sm86, 256, 256, 400), None);
+        assert_eq!(conv_mma_split_rule(sm86, 576, 128, 1600), None);
+        assert_eq!(conv_mma_split_rule(sm86, 384, 128, 1600), None);
+        // the estimator's 512 -> 2048 at 96 positions: 64 tiles of a sum of 512
+        assert_eq!(conv_mma_split_rule(sm86, 512, 2048, 96), None);
+        assert_eq!(conv_mma_split_rule(sm86, 1152, 64, 0), None);
         // no other target has rows yet
-        assert_eq!(conv_mma_split_rule(Target::Sm86, 1152, 128, 400), None);
         assert_eq!(conv_mma_split_rule(Target::Sm89, 1152, 128, 400), None);
         // the bound covers every image size up to the largest
         for (k, filters, largest) in [
@@ -1214,18 +1257,24 @@ mod tests {
             (2048, 512, 96),
             (1152, 51, 1600),
             (4096, 8, 100_000),
+            (576, 64, 6400),
+            (288, 32, 6400),
+            (512, 256, 1600),
         ] {
-            let bound = conv_mma_split_elements(gb10, k, filters, largest);
-            for pixels in 1..=largest {
-                let need = conv_mma_split_rule(gb10, k, filters, pixels)
-                    .map_or(0, |splits| conv_mma_split_k(k, splits).1 * filters * pixels);
-                assert!(
-                    need <= bound,
-                    "k {k} filters {filters} at {pixels}: {need} > {bound}"
-                );
+            for target in [gb10, sm86] {
+                let bound = conv_mma_split_elements(target, k, filters, largest);
+                for pixels in 1..=largest {
+                    let need = conv_mma_split_rule(target, k, filters, pixels)
+                        .map_or(0, |splits| conv_mma_split_k(k, splits).1 * filters * pixels);
+                    assert!(
+                        need <= bound,
+                        "{target:?} k {k} filters {filters} at {pixels}: {need} > {bound}"
+                    );
+                }
             }
         }
         assert_eq!(conv_mma_split_elements(gb10, 576, 64, 1600), 0);
-        assert_eq!(conv_mma_split_elements(Target::Sm86, 1152, 128, 1600), 0);
+        assert_eq!(conv_mma_split_elements(sm86, 256, 256, 1600), 0);
+        assert_eq!(conv_mma_split_elements(Target::Sm89, 1152, 128, 1600), 0);
     }
 }
