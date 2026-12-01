@@ -1178,6 +1178,27 @@ fn c11_check_27_holds_on_the_cpu_plugin_in_both_modes() {
     });
 }
 
+// ---- C11b: check 58 on the CPU plugin -----------------------------------------------------------
+
+/// **Check 58 on the `onnx-graph` head holds on the CPU plugin in process** (ABI 67): two calls in flight on seats 0 and
+/// 1, collected in the other order, answer what the run answers alone. Through a worker the bridge declares group 47
+/// absent, so the enqueue is refused and the check does not hold.
+///
+/// **Mutation.** Collect the other ticket: the collect is refused and the check is `Violated`.
+#[test]
+fn c11_check_58_holds_on_the_cpu_plugin_in_process() {
+    both_raw_modes(|hosted, mode| {
+        let context = hosted.context(1);
+        let outcome = tenta_device::plugin::conformance::onnx_graph_async_check(
+            hosted.adapter.as_mut(),
+            hosted.device,
+            &context,
+        );
+        let held = outcome == tenta_device::plugin::conformance::CheckOutcome::Held;
+        assert_eq!(held, mode == "in process", "{mode}: {outcome:?}");
+    });
+}
+
 // ---- C12: the cap head reaches the CPU in both modes -------------------------------------------
 
 #[test]

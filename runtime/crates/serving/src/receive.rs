@@ -1034,10 +1034,35 @@ impl HttpServer {
                         // the call before is answered once this one is on its way
                         settle_held(entry, graphs, clock, audit, &mut held);
                         if let Some(next) = next {
-                            if next.held.in_flight()
-                                && (!backlog.is_empty()
-                                    || take_one_waiting(&from_readers, &mut backlog))
+                            // what runs nothing is answered while the call is on the device; the call is held only for
+                            // device work that waits behind it
+                            let mut device_work_waits = !backlog.is_empty();
+                            // drained only while the call still runs: one that has finished is answered now
+                            while next.held.in_flight()
+                                && !device_work_waits
+                                && !graphs
+                                    .graphs
+                                    .get_mut(index)
+                                    .is_none_or(|graph| next.held.finished(&mut **graph))
                             {
+                                match from_readers.try_recv() {
+                                    Ok(message) if message.runs_nothing() => self.handle(
+                                        message, entry, ports, graphs, clock, audit, slots,
+                                        &mut queue, report,
+                                    ),
+                                    Ok(message) => {
+                                        backlog.push_back(message);
+                                        device_work_waits = true;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !queue.is_empty() {
+                                pump_queue(
+                                    &mut queue, entry, ports, graphs, slots, clock, audit, bounds,
+                                );
+                            }
+                            if next.held.in_flight() && device_work_waits {
                                 held = Some(next);
                             } else {
                                 finish_together(entry, graphs, clock, audit, next);
@@ -1388,18 +1413,6 @@ fn settle_held(
 ) {
     if let Some(call) = held.take() {
         finish_together(entry, graphs, clock, audit, call);
-    }
-}
-
-/// **Whether a message waits behind the call just put on its way**: one is taken into `backlog`, answered next in its
-/// order. None waiting, the call is answered at once.
-fn take_one_waiting(from_readers: &Receiver<ToLoop>, backlog: &mut VecDeque<ToLoop>) -> bool {
-    match from_readers.try_recv() {
-        Ok(message) => {
-            backlog.push_back(message);
-            true
-        }
-        Err(_) => false,
     }
 }
 

@@ -6722,6 +6722,217 @@ fn run_onnx_conformance_head(
     ))
 }
 
+/// **Check 58 on the `onnx-graph` v1 conformance head** (ABI 67): the script [`ConformanceCheck::TensorGraphAsyncAnswersTheRun`]
+/// runs on the fixture graph, for a plugin that answers `onnx-graph` alone. One run alone (`s` = 2, state 1.0) is the
+/// reference. Then two calls go in flight, on seat 0 under ticket 1 (the same request) and on seat 1 under ticket 2
+/// (`s` = 1, state 3.0). With both in flight, a third call, a run and a release of the load are `BUSY`. A poll
+/// answers an admissible state. The calls are collected in the other order: the first answers the run alone, the second
+/// its own identity and state 4.0. A ticket once collected is `INVALID` to a poll. Whatever is left in flight is
+/// collected before the release.
+///
+/// Public so a backend crate runs it against its own plugin in process, as it runs [`onnx_graph_check`].
+pub fn onnx_graph_async_check(
+    adapter: &mut dyn WorkerTransport,
+    device: crate::plugin::repr::DeviceHandle,
+    context: &crate::plugin::repr::ModelLoadContextRepr,
+) -> CheckOutcome {
+    use crate::plugin::status::Status;
+    if adapter.terminally_fenced() {
+        return CheckOutcome::Violated(RefusalCode::WORKER_LOST);
+    }
+    let violated = |refusal: PluginRefusal| CheckOutcome::Violated(refusal.code());
+    let (inputs, outputs) = onnx_conformance_ports();
+    let load = onnx_conformance_load(&inputs, &outputs, 2, 4);
+    let answer = match adapter.begin_graph_load(
+        device,
+        context,
+        ONNX_CONFORMANCE_HEAD,
+        onnx_conformance_head_hash(),
+        &load,
+    ) {
+        Ok(answer) => answer,
+        Err(refusal) => return violated(refusal),
+    };
+    if let Err(refusal) = adapter.write_model_chunk(
+        answer.load,
+        context,
+        0,
+        0,
+        ONNX_CONFORMANCE_WEIGHT,
+        onnx_conformance_chunk_hash(),
+    ) {
+        return violated(refusal);
+    }
+    let model = match adapter.seal_model(answer.load, answer.workspace, context) {
+        Ok(model) => model,
+        Err(refusal) => return violated(refusal),
+    };
+    let seat = SeatContextRepr {
+        struct_size: std::mem::size_of::<SeatContextRepr>(),
+        security: context.security,
+        device_incarnation: device.generation(),
+        model,
+        workspace: answer.workspace,
+        slot: 0,
+        reserved: 0,
+    };
+    let second_seat = SeatContextRepr { slot: 1, ..seat };
+    let held = (|| {
+        let (_, solo_data, solo_state) = run_onnx_conformance_head(adapter, &seat, 2, 1.0, 24)?;
+        let first = OnnxConformanceCall::new(2, 1.0)?;
+        let second = OnnxConformanceCall::new(1, 3.0)?;
+        first.enqueue(adapter, &seat, 1)?;
+        second.enqueue(adapter, &second_seat, 2)?;
+        // two in flight: a third, a run and a release of the load wait, with no effect
+        let busy = |result: PluginResult<()>| matches!(result, Err(ref refusal) if refusal.status() == Status::BUSY);
+        let third = OnnxConformanceCall::new(1, 0.0)?.enqueue(adapter, &second_seat, 3);
+        let run = run_onnx_conformance_head(adapter, &seat, 1, 0.0, 12).map(|_| ());
+        let release = adapter.release_workspace(answer.workspace, context);
+        let polled = adapter.poll_graph(&seat, 1)?;
+        let (second_data, second_state) = second.collect(adapter, &second_seat, 2)?;
+        let (first_data, first_state) = first.collect(adapter, &seat, 1)?;
+        let stale = adapter.poll_graph(&seat, 1).map(|_| ());
+        Ok((
+            busy(third) && busy(run) && busy(release),
+            polled.admit().is_ok(),
+            first_data == solo_data && first_state.to_bits() == solo_state.to_bits(),
+            second_data == second.data && second_state.to_bits() == 4.0_f32.to_bits(),
+            matches!(stale, Err(ref refusal) if refusal.status() == Status::INVALID),
+        ))
+    })();
+    // whatever was left in flight is collected before the release: a ticket already collected answers its refusal, ignored
+    if held.is_err() {
+        for ticket in [1, 2, 3] {
+            for rows in [2, 1] {
+                if let Ok(call) = OnnxConformanceCall::new(rows, 0.0) {
+                    for slot in [0, 1] {
+                        let _ = call.collect(adapter, &SeatContextRepr { slot, ..seat }, ticket);
+                    }
+                }
+            }
+        }
+    }
+    let fenced = adapter.terminally_fenced();
+    let released = adapter
+        .release_workspace(answer.workspace, context)
+        .and_then(|()| adapter.release_model(model, context));
+    if fenced {
+        return CheckOutcome::Violated(RefusalCode::WORKER_LOST);
+    }
+    match (held, released) {
+        (Err(refusal), _) | (_, Err(refusal)) => violated(refusal),
+        (Ok((true, true, true, true, true)), Ok(())) => CheckOutcome::Held,
+        (Ok(_), Ok(())) => CheckOutcome::Unrefused,
+    }
+}
+
+/// **One call of the `onnx-graph` conformance head held in flight** ([`onnx_graph_async_check`]): its inputs, kept until its
+/// collect; the head answers its data unchanged and its state plus one.
+struct OnnxConformanceCall {
+    rows: u64,
+    data: Vec<u8>,
+    data_in: crate::plugin::graph::TensorStorage,
+    state_in: crate::plugin::graph::TensorStorage,
+}
+
+impl OnnxConformanceCall {
+    fn new(rows: u64, state: f32) -> PluginResult<Self> {
+        use crate::plugin::graph::TensorStorage;
+        let function = crate::plugin::groups::GroupFunction::EnqueueGraph;
+        // non-negative, so Relu is the identity; the data differ by `rows`, so two calls' answers differ
+        let data: Vec<u8> = (0..rows.saturating_mul(3))
+            .flat_map(|index| (index as f32 * 0.25 + rows as f32).to_le_bytes())
+            .collect();
+        Ok(Self {
+            rows,
+            data_in: TensorStorage::copied(&data, function)?,
+            state_in: TensorStorage::copied(&state.to_le_bytes(), function)?,
+            data,
+        })
+    }
+
+    fn storage(&self) -> PluginResult<[crate::plugin::graph::TensorStorage; 2]> {
+        use crate::plugin::graph::TensorStorage;
+        let function = crate::plugin::groups::GroupFunction::EnqueueGraph;
+        let capacity = usize::try_from(self.rows.saturating_mul(12)).unwrap_or(usize::MAX);
+        Ok([
+            TensorStorage::zeroed(capacity, function)?,
+            TensorStorage::zeroed(4, function)?,
+        ])
+    }
+
+    fn enqueue(
+        &self,
+        adapter: &mut dyn WorkerTransport,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> PluginResult<()> {
+        use crate::plugin::graph::{GRAPH_DTYPE_F32, GraphRequest, GraphTensor};
+        let mut rows = [0_u64; 8];
+        rows[0] = self.rows;
+        rows[1] = 3;
+        let mut one = [0_u64; 8];
+        one[0] = 1;
+        let inputs = [
+            GraphTensor {
+                port: 0,
+                dtype: GRAPH_DTYPE_F32,
+                rank: 2,
+                shape: rows,
+                bytes: self.data_in.as_bytes(),
+            },
+            GraphTensor {
+                port: 1,
+                dtype: GRAPH_DTYPE_F32,
+                rank: 1,
+                shape: one,
+                bytes: self.state_in.as_bytes(),
+            },
+        ];
+        let [mut data_out, mut state_out] = self.storage()?;
+        let mut outputs = [
+            conformance_output(0, data_out.as_bytes_mut()),
+            conformance_output(1, state_out.as_bytes_mut()),
+        ];
+        let mut requests = [GraphRequest {
+            inputs: &inputs,
+            outputs: &mut outputs,
+        }];
+        adapter.enqueue_graph(seat, &mut requests, ticket)
+    }
+
+    fn collect(
+        &self,
+        adapter: &mut dyn WorkerTransport,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> PluginResult<(Vec<u8>, f32)> {
+        let [mut data_out, mut state_out] = self.storage()?;
+        let mut outputs = [
+            conformance_output(0, data_out.as_bytes_mut()),
+            conformance_output(1, state_out.as_bytes_mut()),
+        ];
+        let mut requests = [crate::plugin::graph::GraphRequest {
+            inputs: &[],
+            outputs: &mut outputs,
+        }];
+        adapter.collect_graph(seat, ticket, &mut requests)?;
+        let [data_answer, state_answer] = &outputs;
+        let data = data_answer
+            .bytes
+            .get(..usize::try_from(data_answer.written).unwrap_or(usize::MAX))
+            .unwrap_or(&[])
+            .to_vec();
+        let state = state_answer
+            .bytes
+            .get(..4)
+            .filter(|_| state_answer.written == 4)
+            .and_then(|word| word.try_into().ok())
+            .map_or(f32::NAN, f32::from_le_bytes);
+        Ok((data, state))
+    }
+}
+
 /// **Check 27's `onnx-graph` v1 path** (contract 8.2): the conformance head loaded through group
 /// 13 with its one weight in one write, three runs chaining the state (`s` = 2, 4, 1; state 1.0 →
 /// 2.0 → 3.0 → 4.0) whose data output must equal the input bit for bit, the negatives that must
@@ -8960,15 +9171,25 @@ fn run_held<B>(
         let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
             | (1 << CapabilityPredicate::TensorGraph.bit())
             | (1 << CapabilityPredicate::TensorGraphAsync.bit());
-        // run on the fixture graph, which a plugin of the `onnx-graph` profile alone does not load (check 27's split)
-        let declared = world.expected_predicates & mask == mask
-            && mode == HostingMode::InProcess
-            && adapter
+        // check 27's split: the fixture graph where the plugin loads it, else the `onnx-graph` conformance head
+        let declared = world.expected_predicates & mask == mask && mode == HostingMode::InProcess;
+        let outcome = if !declared
+            || adapter
                 .get_model_load_capability(device, conformance_graph_profile(), source.context())
-                .is_ok();
+                .is_ok()
+        {
+            tensor_graph_async_check(&mut *adapter, device, &context, declared)
+        } else if adapter
+            .get_model_load_capability(device, onnx_graph_profile(), source.context())
+            .is_ok()
+        {
+            onnx_graph_async_check(&mut *adapter, device, &context)
+        } else {
+            tensor_graph_async_check(&mut *adapter, device, &context, false)
+        };
         results.push(CheckResult {
             check: ConformanceCheck::TensorGraphAsyncAnswersTheRun,
-            outcome: tensor_graph_async_check(&mut *adapter, device, &context, declared),
+            outcome,
             not_applicable: None,
         });
     }
