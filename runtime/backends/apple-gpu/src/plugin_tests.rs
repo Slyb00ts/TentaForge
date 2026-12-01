@@ -36,7 +36,7 @@ const M4: DeviceFacts = DeviceFacts {
 /// table and with the ABI's own evaluator: for a unified-memory device exactly core, telemetry,
 /// memory, queues/events, the executable group (PM answer Q4: `CoreInference` confirmed), the model
 /// artifact load group, placement capabilities, weight streaming, the seat group (15) and serving
-/// support (16, both TF-P02-077 slice S2) and speculative verification (22, TF-P02-096), cache sharing (28, ADR-0052) the speech window (32, ADR-0060), greedy rows (33, ADR-0063) and speech synthesis (34, ADR-0013 amendment of 2026-11-01) and tower attachment (36, ADR-0065) and the refusal reason (39, ABI 42) and the sampled rows (42, ABI 45) and the seat images (43, ABI 49) and the asynchronous transfers (44, ABI 54) and the disk directory (46, ABI 66) are all
+/// support (16, both TF-P02-077 slice S2) and speculative verification (22, TF-P02-096), cache sharing (28, ADR-0052) the speech window (32, ADR-0060), greedy rows (33, ADR-0063) and speech synthesis (34, ADR-0013 amendment of 2026-11-01) and tower attachment (36, ADR-0065) and the refusal reason (39, ABI 42) and the sampled rows (42, ABI 45) and the seat images (43, ABI 49) and the asynchronous transfers (44, ABI 54) and the disk directory (46, ABI 66) and the graph calls in flight (47, ABI 67) are all
 /// admitted and offered.
 ///
 /// **Mutation.** Offer the shared-graph-weights group, withdraw the seat group, or stop confirming
@@ -96,6 +96,7 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
             FunctionGroup::SeatImage,
             FunctionGroup::PrefixTransferAsync,
             FunctionGroup::DiskDirectory,
+            FunctionGroup::TensorGraphAsync,
         ]
     );
 }
@@ -718,13 +719,15 @@ fn the_control_room_saturates_and_refuses_overflow() {
 }
 
 /// **The `unsafe` is where the crate says it is** (TF-P02-074's invariant): every block is in
-/// `ffi.rs` — the Metal messages and the callee half of the plugin ABI — and the one other unsafe
-/// item is `MetalDispatch::unchecked`'s contract in `device.rs`, whose single test caller in
-/// `device_tests.rs` is one `SAFETY:`-commented block. Every block in `ffi.rs` carries a `SAFETY:`
-/// comment.
+/// `ffi.rs` — the Metal messages and the callee half of the plugin ABI — and the two other unsafe
+/// items are contracts in `device.rs`: `MetalDispatch::unchecked`, whose single test caller in
+/// `device_tests.rs` is one `SAFETY:`-commented block, and `MetalBatch::detach` (ABI 67, a batch
+/// committed without a wait), whose body forwards its contract to `ffi.rs` in one block and whose
+/// single caller is one block in `graph_engine.rs`, the enqueued graph call. Every block in
+/// `ffi.rs` carries a `SAFETY:` comment.
 ///
-/// **Mutation.** Add an `unsafe` block in any other file, a second one in `device_tests.rs`, or
-/// one without its `SAFETY:` comment in `ffi.rs`: this fails.
+/// **Mutation.** Add an `unsafe` block in any other file, a second one in `device_tests.rs`,
+/// `graph_engine.rs` or `device.rs`, or one without its `SAFETY:` comment in `ffi.rs`: this fails.
 #[test]
 fn unsafe_lives_in_ffi_and_one_contract() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -756,8 +759,12 @@ fn unsafe_lives_in_ffi_and_one_contract() {
                 );
             }
             "device.rs" => {
-                assert_eq!(blocks, 0, "device.rs holds a contract, not a block");
-                assert_eq!(allowances, 1, "device.rs: the one `unsafe fn` contract");
+                assert_eq!(blocks, 1, "device.rs: the detach forwarding its contract");
+                assert_eq!(allowances, 2, "device.rs: the two `unsafe fn` contracts");
+            }
+            "graph_engine.rs" => {
+                assert_eq!(blocks, 1, "graph_engine.rs: the one call of the detach");
+                assert_eq!(allowances, 1);
             }
             "device_tests.rs" => {
                 assert_eq!(blocks, 1, "device_tests.rs: the one call of the contract");

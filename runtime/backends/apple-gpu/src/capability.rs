@@ -346,6 +346,10 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // its program, one dispatch a node; `plugin::tensor_graph_table` offers `begin_graph_load`
     // and `run_graph`.
     capabilities.tensor_graph = facts.unified_memory;
+    // ABI 67 group 47 (ADR-0013 amendment of 2026-12-01 on graph calls in flight): a graph call committed and kept
+    // under its ticket on the seats `slot` to `slot + n`, collected later (`executor::graph_words::enqueue_graph`), at
+    // most two on the backend. The bridge declares the group absent for a worker-hosted plugin.
+    capabilities.tensor_graph_async = facts.unified_memory;
     // ABI 20 group 22 speculative verification: every row of the verify pass is the row a single
     // step answers (the multi-row vector products and the decode attention, TF-P02-096). The
     // drafter words run the model's own MTP head beside the hybrid engine (S4a).

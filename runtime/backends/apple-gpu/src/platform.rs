@@ -13,9 +13,9 @@
 //! construction rather than by a runtime check.
 
 pub(crate) use imp::{
-    PlatformBuffer, PlatformDevice, PlatformEngine, PlatformKeptRun, PlatformPromise,
-    device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts, page_bytes,
-    process_footprint_bytes, prompt_int8_planes_priced,
+    PlatformBuffer, PlatformDevice, PlatformEngine, PlatformInFlight, PlatformKeptRun,
+    PlatformPromise, device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts,
+    page_bytes, process_footprint_bytes, prompt_int8_planes_priced,
 };
 
 /// **What a prompt call takes of its paired tower seat** (ABI 38): the call's plan against the
@@ -416,6 +416,8 @@ mod imp {
             kept: &mut PlatformKeptRun,
             arenas: &mut [&mut PlatformBuffer],
             weights: &mut PlatformBuffer,
+            first: usize,
+            in_flight: Option<&mut Option<PlatformInFlight>>,
             inputs: &[&[&[u8]]],
             outputs: &mut [&mut [&mut [u8]]],
         ) -> Result<f64, MetalError> {
@@ -441,9 +443,44 @@ mod imp {
                     kept: &mut kept.0,
                     arenas: &mut arenas,
                     weights: &mut weights.0,
+                    first,
+                    in_flight,
                 };
                 engine.run(&self.0, &job, memory, inputs, outputs)
             }
+        }
+
+        /// **The outputs of a finished enqueued graph call** (ABI 67): see
+        /// [`crate::graph_engine::GraphEngine::read_outputs`].
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn read_graph_outputs(
+            &self,
+            program: &tenta_schedule::graph::GraphProgram,
+            fused: &tenta_schedule::graph::FusedProgram,
+            elided: &[(usize, usize)],
+            groups: &[Vec<tenta_schedule::graph::GroupMember>],
+            pads: &[(usize, [u64; 4])],
+            symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
+            weight_offsets: &[u64],
+            bytes: &[crate::graph_host::ByteInput],
+            kept: &PlatformKeptRun,
+            first: usize,
+            input_lengths: &[usize],
+            outputs: &mut [&mut [&mut [u8]]],
+            check: bool,
+        ) -> Result<(), MetalError> {
+            let engine = self.1.get().ok_or(MetalError::NoDevice)?;
+            let job = crate::graph_engine::GraphJob {
+                program,
+                fused,
+                elided,
+                groups,
+                pads,
+                symbols,
+                weight_offsets,
+                bytes,
+            };
+            engine.read_outputs(&job, &kept.0, first, input_lengths, outputs, check)
         }
 
         pub(crate) fn facts(&self) -> DeviceFacts {
@@ -655,6 +692,9 @@ mod imp {
     /// held. The page padding past the requested length is never written, so it is still Metal's
     /// zero fill.
     pub(crate) struct PlatformBuffer(MetalBuffer);
+
+    /// **A graph call committed and not yet waited on** (ABI 67): dropped unfinished, it waits.
+    pub(crate) type PlatformInFlight = crate::device::MetalInFlight;
 
     /// What a graph load keeps between its runs ([`crate::graph_engine::KeptRun`]): the dispatch
     /// lists of its last request shapes and a run's transient buffers.
@@ -3059,10 +3099,45 @@ mod imp {
             _kept: &mut PlatformKeptRun,
             _arenas: &mut [&mut PlatformBuffer],
             _weights: &mut PlatformBuffer,
+            _first: usize,
+            _in_flight: Option<&mut Option<PlatformInFlight>>,
             _inputs: &[&[&[u8]]],
             _outputs: &mut [&mut [&mut [u8]]],
         ) -> Result<f64, MetalError> {
             match *self {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn read_graph_outputs(
+            &self,
+            _program: &tenta_schedule::graph::GraphProgram,
+            _fused: &tenta_schedule::graph::FusedProgram,
+            _elided: &[(usize, usize)],
+            _groups: &[Vec<tenta_schedule::graph::GroupMember>],
+            _pads: &[(usize, [u64; 4])],
+            _symbols: &std::collections::BTreeMap<u32, (u64, u64)>,
+            _weight_offsets: &[u64],
+            _bytes: &[crate::graph_host::ByteInput],
+            _kept: &PlatformKeptRun,
+            _first: usize,
+            _input_lengths: &[usize],
+            _outputs: &mut [&mut [&mut [u8]]],
+            _check: bool,
+        ) -> Result<(), MetalError> {
+            match *self {}
+        }
+    }
+
+    /// No graph call is ever in flight in this build.
+    pub(crate) enum PlatformInFlight {}
+
+    impl PlatformInFlight {
+        pub(crate) fn state(&self) -> Option<bool> {
+            match *self {}
+        }
+
+        pub(crate) fn finish(self) -> Result<(), MetalError> {
+            match self {}
         }
     }
 

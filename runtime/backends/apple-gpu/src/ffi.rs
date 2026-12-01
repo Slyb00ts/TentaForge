@@ -969,7 +969,6 @@ mod metal {
                 open: true,
                 opened: std::time::Instant::now(),
                 committed: None,
-                returned: None,
             })
         }
 
@@ -1021,10 +1020,9 @@ mod metal {
         /// Not yet committed: dropping it commits and waits, so the GPU never outlives the borrows
         /// of what was encoded.
         open: bool,
-        /// When it was opened, its last commit and the wait's return (`step-clock`).
+        /// When it was opened and its last commit (`step-clock`).
         opened: std::time::Instant,
         committed: Option<std::time::Instant>,
-        returned: Option<std::time::Instant>,
     }
 
     impl MtlBatch {
@@ -1140,50 +1138,43 @@ mod metal {
             Ok(())
         }
 
-        /// Ends the encoder, commits, waits, and answers the GPU span.
-        pub(crate) fn finish(mut self) -> Result<MtlCompletion, String> {
-            self.close();
+        /// Commits what is encoded, waits for the device, and reports the span; see [`MtlInFlight::finish`].
+        pub(crate) fn finish(self) -> Result<MtlCompletion, String> {
+            // SAFETY: the batch is waited on before this returns, while every buffer its dispatches name is still
+            // borrowed by the caller of the batch.
+            unsafe { self.detach() }.finish()
+        }
+
+        /// **Commits what is encoded and hands the committed command buffers over, without waiting** (ABI 67's graph
+        /// calls in flight): the device runs them while the caller does other work, and [`MtlInFlight::finish`] (or the
+        /// handle's drop) waits for them.
+        ///
+        /// # Safety
+        ///
+        /// The command buffers hold no reference to the buffers their dispatches name (they come from
+        /// `commandBufferWithUnretainedReferences`): every one of those buffers must stay allocated, and no host write
+        /// may reach what the device reads or writes of them, until the answered handle is finished or dropped.
+        pub(crate) unsafe fn detach(mut self) -> MtlInFlight {
             let _pool = Pool::push();
-            // SAFETY: the state queries answer `NSUInteger`, `id` and `CFTimeInterval`.
-            unsafe {
-                let mut first_start = None;
-                let mut spans = Vec::with_capacity(self.earlier.len() + 1);
-                for command in self.earlier.iter().chain(std::iter::once(&self.command)) {
-                    let status: usize = send(command.raw(), c"status", ());
-                    if status != STATUS_COMPLETED {
-                        let error: RawId = send(command.raw(), c"error", ());
-                        return Err(describe_error(
-                            error,
-                            &format!("command buffer ended with status {status}"),
-                        ));
-                    }
-                    let start: f64 = send(command.raw(), c"GPUStartTime", ());
-                    let stop: f64 = send(command.raw(), c"GPUEndTime", ());
-                    spans.push(stop - start);
-                    if first_start.is_none() {
-                        first_start = Some(start);
-                    }
+            if self.open {
+                self.open = false;
+                // SAFETY: ending and committing take no arguments and answer nothing.
+                unsafe {
+                    send::<_, ()>(self.encoder.raw(), c"endEncoding", ());
+                    send::<_, ()>(self.command.raw(), c"commit", ());
                 }
-                let end: f64 = send(self.command.raw(), c"GPUEndTime", ());
-                if crate::diagnostics::get().step_clock
-                    && let (Some(committed), Some(returned)) = (self.committed, self.returned)
-                {
-                    crate::diagnostics::clock_command(&crate::diagnostics::CommandClock {
-                        first_start: first_start.unwrap_or(end),
-                        end,
-                        buffers: spans.len(),
-                        encode: committed
-                            .saturating_duration_since(self.opened)
-                            .as_secs_f64(),
-                        wait: returned.saturating_duration_since(committed).as_secs_f64(),
-                        opened: self.opened,
-                        returned,
-                    });
-                }
-                Ok(MtlCompletion {
-                    gpu_seconds: end - first_start.unwrap_or(end),
-                    spans,
-                })
+                self.committed = Some(std::time::Instant::now());
+            }
+            let mut commands = std::mem::take(&mut self.earlier);
+            // SAFETY: the batch's command buffer is live; the handle takes one more retain of it.
+            if let Some(last) = unsafe { Object::retained(self.command.raw()) } {
+                commands.push(last);
+            }
+            MtlInFlight {
+                commands,
+                opened: self.opened,
+                committed: self.committed,
+                waited: false,
             }
         }
 
@@ -1203,7 +1194,6 @@ mod metal {
                 for command in &self.earlier {
                     send::<_, ()>(command.raw(), c"waitUntilCompleted", ());
                 }
-                self.returned = Some(std::time::Instant::now());
             }
         }
     }
@@ -1211,6 +1201,108 @@ mod metal {
     impl Drop for MtlBatch {
         fn drop(&mut self) {
             self.close();
+        }
+    }
+
+    /// **Command buffers committed and not yet waited on** ([`MtlBatch::detach`]), in commit order.
+    pub(crate) struct MtlInFlight {
+        commands: Vec<Object>,
+        opened: std::time::Instant,
+        committed: Option<std::time::Instant>,
+        waited: bool,
+    }
+
+    // SAFETY: a command buffer is safe to wait on and query from any thread; the handle is moved, never shared.
+    unsafe impl Send for MtlInFlight {}
+
+    impl MtlInFlight {
+        /// Where the command buffers stand, with no wait: `None` while any runs, `Some(true)` once every one
+        /// completed, `Some(false)` once every one finished and any of them failed.
+        pub(crate) fn state(&self) -> Option<bool> {
+            let _pool = Pool::push();
+            let mut completed = true;
+            for command in &self.commands {
+                // SAFETY: the state query answers `NSUInteger`.
+                let status: usize = unsafe { send(command.raw(), c"status", ()) };
+                if status < STATUS_COMPLETED {
+                    return None;
+                }
+                completed &= status == STATUS_COMPLETED;
+            }
+            Some(completed)
+        }
+
+        fn wait(&mut self) -> Option<std::time::Instant> {
+            if self.waited {
+                return None;
+            }
+            self.waited = true;
+            let _pool = Pool::push();
+            for command in &self.commands {
+                // SAFETY: waiting takes no arguments and answers nothing; waiting on a finished buffer returns at once.
+                unsafe { send::<_, ()>(command.raw(), c"waitUntilCompleted", ()) };
+            }
+            Some(std::time::Instant::now())
+        }
+
+        /// Waits for the device and reports the span: an error if any command buffer did not complete.
+        pub(crate) fn finish(mut self) -> Result<MtlCompletion, String> {
+            let returned = self.wait();
+            let _pool = Pool::push();
+            let Some(last) = self.commands.last() else {
+                return Ok(MtlCompletion {
+                    gpu_seconds: 0.0,
+                    spans: Vec::new(),
+                });
+            };
+            // SAFETY: the state queries answer `NSUInteger`, `id` and `CFTimeInterval`.
+            unsafe {
+                let mut first_start = None;
+                let mut spans = Vec::with_capacity(self.commands.len());
+                for command in &self.commands {
+                    let status: usize = send(command.raw(), c"status", ());
+                    if status != STATUS_COMPLETED {
+                        let error: RawId = send(command.raw(), c"error", ());
+                        return Err(describe_error(
+                            error,
+                            &format!("command buffer ended with status {status}"),
+                        ));
+                    }
+                    let start: f64 = send(command.raw(), c"GPUStartTime", ());
+                    let stop: f64 = send(command.raw(), c"GPUEndTime", ());
+                    spans.push(stop - start);
+                    if first_start.is_none() {
+                        first_start = Some(start);
+                    }
+                }
+                let end: f64 = send(last.raw(), c"GPUEndTime", ());
+                if crate::diagnostics::get().step_clock
+                    && let (Some(committed), Some(returned)) = (self.committed, returned)
+                {
+                    crate::diagnostics::clock_command(&crate::diagnostics::CommandClock {
+                        first_start: first_start.unwrap_or(end),
+                        end,
+                        buffers: spans.len(),
+                        encode: committed
+                            .saturating_duration_since(self.opened)
+                            .as_secs_f64(),
+                        wait: returned.saturating_duration_since(committed).as_secs_f64(),
+                        opened: self.opened,
+                        returned,
+                    });
+                }
+                Ok(MtlCompletion {
+                    gpu_seconds: end - first_start.unwrap_or(end),
+                    spans,
+                })
+            }
+        }
+    }
+
+    impl Drop for MtlInFlight {
+        /// The device never outlives the handle: a handle dropped unfinished is waited on.
+        fn drop(&mut self) {
+            self.wait();
         }
     }
 }

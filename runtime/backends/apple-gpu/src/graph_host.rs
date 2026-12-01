@@ -257,8 +257,30 @@ pub(crate) struct ByteInput {
     pub(crate) table: Vec<u32>,
 }
 
+/// **One turn of a graph call in flight** (ABI 67): the call's requests it ran, its first seat, its requests' input
+/// lengths (what places their outputs) and its committed command buffers.
+pub(crate) struct InFlightTurn {
+    pub(crate) requests: std::ops::Range<usize>,
+    pub(crate) first: usize,
+    pub(crate) input_lengths: Vec<usize>,
+    pub(crate) batch: crate::platform::PlatformInFlight,
+}
+
+/// **A graph call in flight** (ABI 67, group 47): its ticket, the seats it holds (`slot` to `slot + n`), each request's
+/// symbols, and its turns (one, or one a request where they cannot run at once).
+pub(crate) struct GraphTicket {
+    pub(crate) ticket: u64,
+    pub(crate) seats: std::ops::Range<usize>,
+    pub(crate) symbols_of: Vec<GraphSymbols>,
+    pub(crate) turns: Vec<InFlightTurn>,
+}
+
 /// One graph load, from `begin_graph_load` to the release of both its handles.
 pub(crate) struct MetalGraphLoad {
+    /// **Its calls in flight** (ABI 67), declared first so a record dropped with one waits for the device before any of
+    /// the buffers below goes: the device reads the seats' arenas and kept buffers, the weights span and the tap weights
+    /// until a call is collected. A release, an abort and a `run_graph` of the load are `BUSY` while one is live.
+    pub(crate) tickets: Vec<GraphTicket>,
     pub(crate) device: u64,
     pub(crate) security: SecurityEnvelope,
     pub(crate) incarnation: u64,

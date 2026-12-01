@@ -1198,3 +1198,370 @@ fn a_graph_load_past_the_whole_device_is_refused_for_good() {
         );
     });
 }
+
+/// One call of the `onnx-graph` conformance head (Relu on data `[s, 3]`, the state plus one): its inputs, kept until its
+/// collect.
+struct HeadCall {
+    rows: u64,
+    data: tenta_device::plugin::graph::TensorStorage,
+    state: tenta_device::plugin::graph::TensorStorage,
+}
+
+impl HeadCall {
+    fn new(rows: u64, first: f32, state: f32) -> Self {
+        use tenta_device::plugin::graph::TensorStorage;
+        let function = tenta_device::plugin::groups::GroupFunction::EnqueueGraph;
+        let data: Vec<u8> = (0..rows * 3)
+            .flat_map(|index| (first + index as f32 * 0.5).to_le_bytes())
+            .collect();
+        Self {
+            rows,
+            data: TensorStorage::copied(&data, function).expect("data"),
+            state: TensorStorage::copied(&state.to_le_bytes(), function).expect("state"),
+        }
+    }
+
+    fn inputs(&self) -> [tenta_device::plugin::graph::GraphTensor<'_>; 2] {
+        use tenta_device::plugin::graph::{GRAPH_DTYPE_F32, GraphTensor};
+        let mut data = [0_u64; 8];
+        data[..2].copy_from_slice(&[self.rows, 3]);
+        let mut one = [0_u64; 8];
+        one[0] = 1;
+        [
+            GraphTensor {
+                port: 0,
+                dtype: GRAPH_DTYPE_F32,
+                rank: 2,
+                shape: data,
+                bytes: self.data.as_bytes(),
+            },
+            GraphTensor {
+                port: 1,
+                dtype: GRAPH_DTYPE_F32,
+                rank: 1,
+                shape: one,
+                bytes: self.state.as_bytes(),
+            },
+        ]
+    }
+
+    /// Zeroed outputs for this call: the data port at `data` bytes' capacity and the state.
+    fn outputs(data: usize) -> [tenta_device::plugin::graph::TensorStorage; 2] {
+        let function = tenta_device::plugin::groups::GroupFunction::EnqueueGraph;
+        [data, 4].map(|capacity| {
+            tenta_device::plugin::graph::TensorStorage::zeroed(capacity, function).expect("out")
+        })
+    }
+}
+
+/// The written bytes of each output port of each request, after an `OK`.
+type HeadAnswers = Vec<Vec<Vec<u8>>>;
+
+/// Runs or enqueues (`ticket`) or collects (`collect`) `calls` on `seat` through the raw adapter, answering the
+/// outputs' written bytes on an `OK`.
+fn head_word(
+    adapter: &mut dyn tenta_device::plugin::hosting::TrustedModelTransport,
+    seat: &tenta_device::plugin::repr::SeatContextRepr,
+    calls: &[&HeadCall],
+    word: HeadWord,
+) -> tenta_device::plugin::PluginResult<HeadAnswers> {
+    use tenta_device::plugin::graph::{GRAPH_DTYPE_F32, GraphOutput, GraphRequest};
+    let inputs: Vec<_> = calls.iter().map(|call| call.inputs()).collect();
+    let data = match word {
+        HeadWord::CollectShort(_) => 4,
+        _ => 48,
+    };
+    let mut storage: Vec<_> = calls.iter().map(|_| HeadCall::outputs(data)).collect();
+    let mut outputs: Vec<Vec<GraphOutput<'_>>> = storage
+        .iter_mut()
+        .map(|ports| {
+            ports
+                .iter_mut()
+                .enumerate()
+                .map(|(port, bytes)| GraphOutput {
+                    port: port as u32,
+                    dtype: GRAPH_DTYPE_F32,
+                    bytes: bytes.as_bytes_mut(),
+                    rank: 0,
+                    shape: [0; 8],
+                    written: 0,
+                })
+                .collect()
+        })
+        .collect();
+    let mut requests: Vec<GraphRequest<'_, '_>> = inputs
+        .iter()
+        .zip(outputs.iter_mut())
+        .map(|(inputs, outputs)| GraphRequest {
+            inputs: match word {
+                HeadWord::Collect(_) | HeadWord::CollectShort(_) => &[],
+                _ => inputs.as_slice(),
+            },
+            outputs: outputs.as_mut_slice(),
+        })
+        .collect();
+    match word {
+        HeadWord::Run => adapter.run_graph(seat, &mut requests).map(drop)?,
+        HeadWord::Enqueue(ticket) => adapter.enqueue_graph(seat, &mut requests, ticket)?,
+        HeadWord::Collect(ticket) | HeadWord::CollectShort(ticket) => adapter
+            .collect_graph(seat, ticket, &mut requests)
+            .map(drop)?,
+    }
+    drop(requests);
+    Ok(outputs
+        .iter()
+        .map(|ports| {
+            ports
+                .iter()
+                .map(|port| port.bytes[..port.written as usize].to_vec())
+                .collect()
+        })
+        .collect())
+}
+
+/// The plugin's own `collect_graph` word for `requests` requests of the conformance head whose data destination is
+/// 4 bytes, shorter than any of its outputs: the backend's check, past the host's.
+fn raw_short_collect(
+    seat: &tenta_device::plugin::repr::SeatContextRepr,
+    ticket: u64,
+    requests: usize,
+) -> tenta_device::plugin::status::Status {
+    use tenta_device::plugin::repr::{GraphOutputRepr, GraphRequestRepr, MutSliceRepr, SliceRepr};
+    let mut storage = vec![[0_u8; 4]; 2 * requests];
+    let mut outputs: Vec<[GraphOutputRepr; 2]> = storage
+        .chunks_mut(2)
+        .map(|pair| {
+            let [data, state] = pair else {
+                unreachable!("pairs")
+            };
+            [(0, data), (1, state)].map(|(port, bytes)| GraphOutputRepr {
+                struct_size: std::mem::size_of::<GraphOutputRepr>(),
+                port,
+                dtype: tenta_device::plugin::graph::GRAPH_DTYPE_F32,
+                rank: 0,
+                reserved: 0,
+                shape: [0; 8],
+                bytes: MutSliceRepr::of(&mut bytes[..]),
+                written: 0,
+            })
+        })
+        .collect();
+    let requests: Vec<GraphRequestRepr> = outputs
+        .iter_mut()
+        .map(|ports| GraphRequestRepr {
+            struct_size: std::mem::size_of::<GraphRequestRepr>(),
+            inputs: SliceRepr::empty(),
+            outputs: MutSliceRepr::of(&mut ports[..]),
+        })
+        .collect();
+    let mut answered = 0_u64;
+    (crate::plugin::tensor_graph_async_table()
+        .collect_graph
+        .expect("collect_graph"))(seat, ticket, SliceRepr::of(&requests), &raw mut answered)
+}
+
+#[derive(Clone, Copy)]
+enum HeadWord {
+    Run,
+    Enqueue(u64),
+    Collect(u64),
+    /// A collect whose data destination is shorter than the output.
+    CollectShort(u64),
+}
+
+/// **Two graph calls in flight answer what each answers alone** (ABI 67, group 47; check 58's script on the `onnx-graph`
+/// conformance head, since the suite's own check loads the `fixture-graph` profile this plugin does not implement, and
+/// check 27 on the same head): one-request calls on seats 0 and 1 and two-request calls on seats 0 to 1 and 2 to 3, each
+/// pair with different inputs and collected in the other order, answer the bytes of the requests run alone; while two are
+/// in flight a third call, a run and a release of the load are `BUSY` with no effect; a poll answers; a collected ticket
+/// is `INVALID`; a collect into a short destination is `INVALID` and leaves its ticket live. With every collect reading
+/// seat set 0's outputs the answers differ. A geometry shared between the sets
+/// is not caught here: the head finishes on the device before the next enqueue writes its own.
+#[test]
+#[ignore = "runs the onnx-graph conformance head on the Metal device through the raw plugin words"]
+fn two_graph_calls_in_flight_answer_the_runs_alone() {
+    use tenta_device::plugin::conformance::{
+        CheckOutcome, onnx_conformance_chunk_hash, onnx_conformance_head,
+        onnx_conformance_head_hash, onnx_conformance_load, onnx_conformance_ports,
+        onnx_conformance_weight, onnx_graph_check,
+    };
+    use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
+    use tenta_device::plugin::repr::{
+        ModelLoadContextRepr, SeatContextRepr, SourceOperationContext,
+    };
+    use tenta_device::plugin::status::Status;
+    let _plugin = executor::plugin_lock();
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let mut adapter = hosting::in_process_adapter(1).expect("the Apple plugin hosts");
+    let generation = u32::try_from(adapter.generation()).expect("a small generation");
+    let backend = adapter
+        .create(BackendCreateInfo {
+            struct_size: std::mem::size_of::<BackendCreateInfo>(),
+            abi_version: PLUGIN_ABI_VERSION,
+            generation,
+            security: SECURITY,
+        })
+        .expect("created");
+    let device = adapter
+        .open_device(
+            backend,
+            hosting::default_physical_device().expect("a Metal device"),
+            SECURITY,
+        )
+        .expect("opened");
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        source_operation: SourceOperationContext {
+            struct_size: std::mem::size_of::<SourceOperationContext>() as u64,
+            revision: 1,
+            reserved: 0,
+            endpoint_id: 1,
+            parent_incarnation: 1,
+            row_id: 1,
+            row_incarnation: 1,
+            transport_incarnation: 1,
+            operation_nonce: 1,
+        },
+    };
+    assert_eq!(
+        onnx_graph_check(&mut adapter, device, &context),
+        CheckOutcome::Held,
+        "check 27 on the onnx-graph conformance head"
+    );
+    let (inputs, outputs) = onnx_conformance_ports();
+    let load = onnx_conformance_load(&inputs, &outputs, 4, 4);
+    let answer = adapter
+        .begin_graph_load(
+            device,
+            &context,
+            onnx_conformance_head(),
+            onnx_conformance_head_hash(),
+            &load,
+        )
+        .expect("begun");
+    adapter
+        .write_model_chunk(
+            answer.load,
+            &context,
+            0,
+            0,
+            onnx_conformance_weight(),
+            onnx_conformance_chunk_hash(),
+        )
+        .expect("written");
+    let model = adapter
+        .seal_model(answer.load, answer.workspace, &context)
+        .expect("sealed");
+    let seat = |slot: u32| SeatContextRepr {
+        struct_size: std::mem::size_of::<SeatContextRepr>(),
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        model,
+        workspace: answer.workspace,
+        slot,
+        reserved: 0,
+    };
+    let busy = |result: tenta_device::plugin::PluginResult<HeadAnswers>| matches!(result, Err(ref refusal) if refusal.status() == Status::BUSY);
+    let calls = [
+        HeadCall::new(2, 0.25, 0.0),
+        HeadCall::new(1, 7.5, 3.0),
+        HeadCall::new(3, 1.0, -2.0),
+        HeadCall::new(2, 4.0, 10.0),
+    ];
+    let alone: Vec<Vec<Vec<u8>>> = calls
+        .iter()
+        .map(|call| {
+            head_word(&mut adapter, &seat(0), &[call], HeadWord::Run)
+                .expect("a run alone")
+                .remove(0)
+        })
+        .collect();
+    for (k, answer) in alone.iter().enumerate() {
+        assert_eq!(
+            answer[0],
+            calls[k].data.as_bytes(),
+            "Relu answers its input"
+        );
+        assert_ne!(alone[(k + 1) % 4], *answer, "the calls answer differently");
+    }
+    // one request a call on seats 0 and 1, then two a call on seats 0 to 1 and 2 to 3
+    for width in [1_usize, 2] {
+        let (first, second) = calls.split_at(width);
+        let first: Vec<&HeadCall> = first.iter().collect();
+        let second: Vec<&HeadCall> = second[..width].iter().collect();
+        let at = width as u32;
+        head_word(&mut adapter, &seat(0), &first, HeadWord::Enqueue(1)).expect("the first call");
+        head_word(&mut adapter, &seat(at), &second, HeadWord::Enqueue(2)).expect("the second call");
+        assert!(
+            busy(head_word(
+                &mut adapter,
+                &seat(3),
+                &[&calls[2]],
+                HeadWord::Enqueue(3)
+            )),
+            "a third call in flight is BUSY"
+        );
+        assert!(
+            busy(head_word(
+                &mut adapter,
+                &seat(0),
+                &[&calls[0]],
+                HeadWord::Run
+            )),
+            "a run of a load with a call in flight is BUSY"
+        );
+        assert!(
+            matches!(adapter.release_workspace(answer.workspace, &context), Err(ref refusal) if refusal.status() == Status::BUSY),
+            "a release of a load with a call in flight is BUSY"
+        );
+        assert!(adapter.poll_graph(&seat(0), 1).is_ok(), "a poll answers");
+        assert!(
+            matches!(head_word(&mut adapter, &seat(at), &second, HeadWord::CollectShort(2)), Err(ref refusal) if refusal.status() == Status::INVALID),
+            "the host refuses a collect into a short destination"
+        );
+        assert_eq!(
+            raw_short_collect(&seat(at), 2, width),
+            Status::INVALID,
+            "the plugin refuses a collect into a short destination"
+        );
+        assert!(
+            adapter.poll_graph(&seat(at), 2).is_ok(),
+            "and the ticket stays live"
+        );
+        let later = head_word(&mut adapter, &seat(at), &second, HeadWord::Collect(2))
+            .expect("the second collected first");
+        let earlier = head_word(&mut adapter, &seat(0), &first, HeadWord::Collect(1))
+            .expect("the first collected last");
+        assert!(
+            matches!(adapter.poll_graph(&seat(0), 1), Err(ref refusal) if refusal.status() == Status::INVALID),
+            "a collected ticket is INVALID"
+        );
+        for (k, answer) in earlier.iter().chain(&later).enumerate() {
+            assert_eq!(
+                *answer, alone[k],
+                "request {k} of the calls in flight of {width} differs from the request alone"
+            );
+        }
+    }
+    // the load runs again after its calls, and its handles release
+    assert_eq!(
+        head_word(&mut adapter, &seat(2), &[&calls[1]], HeadWord::Run)
+            .expect("a run after the calls")
+            .remove(0),
+        alone[1]
+    );
+    adapter
+        .release_workspace(answer.workspace, &context)
+        .expect("the workspace releases");
+    adapter
+        .release_model(model, &context)
+        .expect("the model releases");
+    adapter.close_device(device).expect("closed");
+    adapter.destroy(backend).expect("destroyed");
+    executor::reset();
+}

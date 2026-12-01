@@ -1023,30 +1023,79 @@ impl<'s> MetalBatch<'s> {
     /// [`Self::finish`] with the device's own span of each command buffer the batch was cut into
     /// by [`Self::flush`], in commit order (the last is the open one).
     pub fn finish_spans(self) -> Result<(RunReport, Vec<f64>), MetalError> {
-        let names = self.profiled;
         let completion = self.batch.finish().map_err(MetalError::Execution)?;
-        if let Some(names) = names {
-            let mut table = PROFILE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for ((name, bytes), seconds) in names.into_iter().zip(completion.spans.iter()) {
-                match table.iter_mut().find(|entry| entry.0 == name) {
-                    Some(entry) => {
-                        entry.1 += 1;
-                        entry.2 += seconds;
-                        entry.3 += bytes;
-                    }
-                    None => table.push((name, 1, *seconds, bytes)),
+        Ok(report(self.profiled, completion))
+    }
+
+    /// **Commits what is encoded and answers without waiting** (ABI 67, two graph calls in flight): the device runs it
+    /// while the caller does other work; [`MetalInFlight::finish`] waits.
+    ///
+    /// # Safety
+    ///
+    /// The batch's command buffers hold no reference to its set: every buffer of the set (and every buffer a dispatch
+    /// named) must stay allocated, and no host write may reach what the device reads or writes of them, until the
+    /// answered handle is finished or dropped. The borrow of the set ends here, so the caller holds that promise.
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn detach(self) -> MetalInFlight {
+        MetalInFlight {
+            // SAFETY: forwarded from the caller.
+            batch: unsafe { self.batch.detach() },
+            profiled: self.profiled,
+        }
+    }
+}
+
+/// **A batch committed and not yet waited on** ([`MetalBatch::detach`]): dropped unfinished, it waits.
+pub(crate) struct MetalInFlight {
+    batch: ffi::MtlInFlight,
+    profiled: Option<Vec<(String, usize)>>,
+}
+
+impl MetalInFlight {
+    /// Where it stands, with no wait: `None` while it runs, then whether it completed (`false`: it failed).
+    pub(crate) fn state(&self) -> Option<bool> {
+        self.batch.state()
+    }
+
+    /// Waits for the device and reports the span; an error if a command buffer did not complete.
+    pub(crate) fn finish(self) -> Result<RunReport, MetalError> {
+        self.finish_spans().map(|(report, _)| report)
+    }
+
+    /// [`Self::finish`] with each command buffer's span, in commit order.
+    pub(crate) fn finish_spans(self) -> Result<(RunReport, Vec<f64>), MetalError> {
+        let completion = self.batch.finish().map_err(MetalError::Execution)?;
+        Ok(report(self.profiled, completion))
+    }
+}
+
+/// A finished batch's report and spans, each dispatch's span added to the profile table where the batch was profiled
+/// (`--diagnostics apple-profile`).
+fn report(
+    names: Option<Vec<(String, usize)>>,
+    completion: ffi::MtlCompletion,
+) -> (RunReport, Vec<f64>) {
+    if let Some(names) = names {
+        let mut table = PROFILE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((name, bytes), seconds) in names.into_iter().zip(completion.spans.iter()) {
+            match table.iter_mut().find(|entry| entry.0 == name) {
+                Some(entry) => {
+                    entry.1 += 1;
+                    entry.2 += seconds;
+                    entry.3 += bytes;
                 }
+                None => table.push((name, 1, *seconds, bytes)),
             }
         }
-        Ok((
-            RunReport {
-                gpu_seconds: completion.gpu_seconds,
-            },
-            completion.spans,
-        ))
     }
+    (
+        RunReport {
+            gpu_seconds: completion.gpu_seconds,
+        },
+        completion.spans,
+    )
 }
 
 /// **The batch's set, lent to one dispatch builder.** The phantom `&'c &'s ()` says the loan is

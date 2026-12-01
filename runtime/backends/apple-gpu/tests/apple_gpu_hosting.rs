@@ -514,19 +514,28 @@ fn the_plugin_answers_the_same_in_both_hosting_modes() {
         WorkerProcessStatus::CleanShutdown
     );
 
-    // **Group 44 never crosses the worker bridge** (a registered region is the host process's own memory): the worker
-    // declares every predicate the in-process host does but `prefix-transfer-async`, and answers the rest alike
-    let bridged = 1_u64 << CapabilityPredicate::PrefixTransferAsync.bit();
-    assert_ne!(
-        here.predicates & bridged,
-        0,
-        "in process, group 44 is declared"
-    );
-    assert_eq!(
-        there.predicates & bridged,
-        0,
-        "over the bridge, group 44 is absent"
-    );
+    // **Groups 44 and 47 never cross the worker bridge** (a registered region is the host process's own memory; a
+    // graph call's outputs stay on the worker's device until a collect the bridge has no word for, ABI 67): the
+    // worker declares every predicate the in-process host does but `prefix-transfer-async` and `tensor-graph-async`,
+    // and answers the rest alike
+    for (predicate, group) in [
+        (CapabilityPredicate::PrefixTransferAsync, 44),
+        (CapabilityPredicate::TensorGraphAsync, 47),
+    ] {
+        let bit = 1_u64 << predicate.bit();
+        assert_ne!(
+            here.predicates & bit,
+            0,
+            "in process, group {group} is declared"
+        );
+        assert_eq!(
+            there.predicates & bit,
+            0,
+            "over the bridge, group {group} is absent"
+        );
+    }
+    let bridged = (1_u64 << CapabilityPredicate::PrefixTransferAsync.bit())
+        | (1_u64 << CapabilityPredicate::TensorGraphAsync.bit());
     // **Group 46 does cross it** (opcode 136): bit 54 is declared in both modes and is not masked
     let disk_directory = 1_u64 << CapabilityPredicate::DiskDirectory.bit();
     assert_eq!(CapabilityPredicate::DiskDirectory.bit(), 54);

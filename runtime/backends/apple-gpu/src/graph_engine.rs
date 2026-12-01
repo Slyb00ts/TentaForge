@@ -328,6 +328,14 @@ pub(crate) struct RunMemory<'a, 'b> {
     pub(crate) kept: &'a mut KeptRun,
     pub(crate) arenas: &'a mut [&'b mut MetalBuffer],
     pub(crate) weights: &'a mut MetalBuffer,
+    /// **The call's first seat**: request `i` takes the inputs and outputs buffers of seat `first + i` and the call's
+    /// geometry is its set's own (ABI 67: two calls in flight on one load hold disjoint seats and write nothing in
+    /// common). `arenas` are already the call's seats'.
+    pub(crate) first: usize,
+    /// **Where an enqueued call's committed batch goes** (ABI 67): with it the run commits and answers without waiting
+    /// or reading the outputs back; [`GraphEngine::read_outputs`] reads them once the batch is finished. Without it the
+    /// run waits and writes `outputs`.
+    pub(crate) in_flight: Option<&'a mut Option<crate::device::MetalInFlight>>,
 }
 
 /// One kept dispatch list: the kernels by their place in [`GraphEngine::pipelines`], each with its
@@ -338,6 +346,21 @@ struct KeptList {
     steps: Vec<(usize, [u32; WORDS], usize)>,
     geometry: std::sync::Arc<[u32]>,
 }
+
+/// **A run's taken buffers between their take and their put-back**: dropped with any left in it (a panic or a refusal
+/// on the way), it leaks them, since a call in flight may still read the load's weights span and tap weights.
+struct HeldSet(Vec<MetalBuffer>);
+
+impl Drop for HeldSet {
+    fn drop(&mut self) {
+        for buffer in self.0.drain(..) {
+            std::mem::forget(buffer);
+        }
+    }
+}
+
+/// A seat set's geometry buffer and the words it holds ([`KeptRun`]'s `set_geometry`).
+type SetGeometry = (Option<MetalBuffer>, Option<std::sync::Arc<[u32]>>);
 
 /// **What a load keeps between its runs** so a request does not pay for what the one before it
 /// already made: the dispatch lists of the last few request shapes (a list is a function of the
@@ -358,6 +381,9 @@ pub(crate) struct KeptRun {
     /// kernel writes the geometry, and only a run of another list or a wipe changes it). A pose request's list is 1.4 MB
     /// of words that were cloned and written again at every run.
     geometry_holds: Option<std::sync::Arc<[u32]>>,
+    /// **The geometry of the seat sets that begin past seat 0**, by their first seat, each with the words it holds
+    /// (ABI 67): a call in flight reads its set's geometry while the next call writes its own.
+    set_geometry: BTreeMap<usize, SetGeometry>,
     stand_ins: Vec<MetalBuffer>,
     /// The load's filters with the taps outermost ([`tap_weights`]), one after another, for the
     /// convolutions `g_conv_mu` and `g_conv_mu_s2` may run ([`tap_filters`]): where each lies and the buffer that
@@ -410,6 +436,7 @@ impl KeptRun {
             outputs: outputs.into_iter().map(Some).collect(),
             geometry: None,
             geometry_holds: None,
+            set_geometry: BTreeMap::new(),
             stand_ins,
             tap_homes,
             taps: Some(taps),
@@ -521,11 +548,35 @@ impl KeptRun {
             .iter_mut()
             .chain(self.outputs.iter_mut())
             .chain(std::iter::once(&mut self.geometry))
+            .chain(self.set_geometry.values_mut().map(|(buffer, _)| buffer))
             .flatten()
         {
             buffer.as_bytes_mut().fill(0);
         }
         self.geometry_holds = None;
+        for (_, holds) in self.set_geometry.values_mut() {
+            *holds = None;
+        }
+    }
+
+    /// **Puts seat set `first`'s buffers where a run of the first set finds them** (or back, with `back`): the seats'
+    /// inputs and outputs buffers to the front and the set's geometry in the load's place. Applied once and then with
+    /// `back`, it leaves everything as it was.
+    fn turn_to_set(&mut self, first: usize, back: bool) {
+        if first == 0 {
+            return;
+        }
+        let shift = first.min(self.inputs.len()).min(self.outputs.len());
+        if back {
+            self.inputs.rotate_right(shift);
+            self.outputs.rotate_right(shift);
+        } else {
+            self.inputs.rotate_left(shift);
+            self.outputs.rotate_left(shift);
+        }
+        let set = self.set_geometry.entry(first).or_default();
+        std::mem::swap(&mut self.geometry, &mut set.0);
+        std::mem::swap(&mut self.geometry_holds, &mut set.1);
     }
 }
 
@@ -1230,12 +1281,39 @@ impl GraphEngine {
         inputs: &[&[&[u8]]],
         outputs: &mut [&mut [&mut [u8]]],
     ) -> Result<f64, MetalError> {
-        let started = std::time::Instant::now();
         let RunMemory {
             kept,
             arenas,
             weights,
+            first,
+            in_flight,
         } = memory;
+        if first + arenas.len() > kept.inputs.len().min(kept.outputs.len()) {
+            return Err(invalid("a seat set past the buffers its load made"));
+        }
+        kept.turn_to_set(first, false);
+        let outcome = self.run_set(
+            device, job, kept, arenas, weights, in_flight, inputs, outputs,
+        );
+        kept.turn_to_set(first, true);
+        outcome
+    }
+
+    /// [`Self::run`] on the seat set `kept` was turned to: request `i` on `arenas[i]` and kept buffers `i`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_set(
+        &self,
+        device: &MetalDevice,
+        job: &GraphJob<'_>,
+        kept: &mut KeptRun,
+        arenas: &mut [&mut MetalBuffer],
+        weights: &mut MetalBuffer,
+        mut in_flight: Option<&mut Option<crate::device::MetalInFlight>>,
+        inputs: &[&[&[u8]]],
+        outputs: &mut [&mut [&mut [u8]]],
+    ) -> Result<f64, MetalError> {
+        let started = std::time::Instant::now();
+        let enqueued = in_flight.is_some();
         let program = job.program;
         let requests = arenas.len();
         if requests == 0 || inputs.len() != requests || outputs.len() != requests {
@@ -1357,19 +1435,24 @@ impl GraphEngine {
                 .next()
                 .ok_or_else(|| invalid("a buffer for every request"))
         };
-        let mut set = vec![
-            swap(arenas[0])?,
-            next(&mut output_buffers)?,
-            swap(weights)?,
-            next(&mut input_buffers)?,
-            geometry_buffer,
-            tap_buffer,
-        ];
+        // The taken set is held so that nothing in it is ever freed but by its put-back below: the load's weights span
+        // and tap weights are read by a call of the load in flight (ABI 67), whose command buffers do not retain them,
+        // and a panic or a refusal between the take and the put-back leaks them instead of freeing them.
+        let mut set = HeldSet(Vec::with_capacity(6 + 3 * arenas.len()));
+        set.0.push(geometry_buffer);
+        set.0.push(tap_buffer);
+        set.0.push(swap(arenas[0])?);
+        set.0.push(next(&mut output_buffers)?);
+        set.0.push(swap(weights)?);
+        set.0.push(next(&mut input_buffers)?);
+        // the binding order: arena, outputs, weights, inputs, geometry, taps
+        set.0.rotate_left(2);
         for arena in arenas.iter_mut().skip(1) {
-            set.push(swap(arena)?);
-            set.push(next(&mut output_buffers)?);
-            set.push(next(&mut input_buffers)?);
+            set.0.push(swap(arena)?);
+            set.0.push(next(&mut output_buffers)?);
+            set.0.push(next(&mut input_buffers)?);
         }
+        let set = &mut set.0;
         let prepared = std::time::Instant::now();
         let outcome = (|| -> Result<f64, MetalError> {
             // `--diagnostics apple-graph-profile` (diagnostic): where a graph spends its device time.
@@ -1425,7 +1508,7 @@ impl GraphEngine {
                     let mut repeats = 1_usize;
                     let mut best = f64::INFINITY;
                     for round in 0..5 {
-                        let mut batch = device.batch(&mut set)?;
+                        let mut batch = device.batch(set)?;
                         for _ in 0..repeats {
                             for &index in chosen {
                                 let step = &steps[index];
@@ -1487,7 +1570,7 @@ impl GraphEngine {
             let planned = std::time::Instant::now();
             // A step of several requests is that many dispatches with nothing written in common:
             // the first is ordered after everything before it, the others run beside it.
-            let mut batch = device.batch_with(&mut set, requests > 1)?;
+            let mut batch = device.batch_with(set, requests > 1)?;
             for (index, step) in steps.into_iter().enumerate() {
                 let groups = step.threads.div_ceil(GROUP_THREADS).max(1);
                 let pipeline = step.pipeline;
@@ -1510,6 +1593,17 @@ impl GraphEngine {
                 }
             }
             let encoded = std::time::Instant::now();
+            if let Some(slot) = in_flight.take() {
+                // SAFETY: what the batch names stays allocated and unwritten until the handle is finished or dropped.
+                // Its set is this call's seats' arenas and kept buffers, its set's geometry, the load's weights span
+                // and tap weights; the run puts each back in its place below, and the executor holds the handle in the
+                // load's record beside them (dropped first), refuses a release, an abort and any word that would write
+                // them while it is live, and lets no other call take these seats until it is collected.
+                #[allow(unsafe_code)]
+                let committed = unsafe { batch.detach() };
+                *slot = Some(committed);
+                return Ok(0.0);
+            }
             let seconds = batch.finish()?.gpu_seconds;
             if profile {
                 eprintln!(
@@ -1525,7 +1619,7 @@ impl GraphEngine {
             Ok(seconds)
         })();
         // Everything goes back where it came from, whatever the outcome.
-        let mut taken = set.into_iter();
+        let mut taken = std::mem::take(set).into_iter();
         let mut produced = Vec::with_capacity(requests);
         let mut put_back = |place: &mut MetalBuffer, buffer: Option<MetalBuffer>| {
             if let Some(buffer) = buffer {
@@ -1544,6 +1638,10 @@ impl GraphEngine {
             kept.inputs[request] = taken.next();
         }
         let outcome = outcome.and_then(|seconds| {
+            if enqueued {
+                // an enqueued call's outputs are read at its collect ([`Self::read_outputs`])
+                return Ok(seconds);
+            }
             let before_outputs = std::time::Instant::now();
             for (ports, buffer) in outputs.iter_mut().zip(&produced) {
                 let buffer = buffer
@@ -1568,6 +1666,61 @@ impl GraphEngine {
             *held = buffer;
         }
         outcome
+    }
+
+    /// **The outputs of a finished enqueued call** (ABI 67): request `i`'s ports read from the outputs buffer of seat
+    /// `first + i`, at the offsets [`Self::run`] wrote them at for inputs of `input_lengths`, exactly the bytes a run
+    /// that waited would have written. With `check` nothing is read or written: the destinations are only held to
+    /// their outputs, before a collect retires its ticket.
+    ///
+    /// # Errors
+    /// A seat set past the load's buffers, a request with the wrong number of ports, or a port shorter than its
+    /// output.
+    pub(crate) fn read_outputs(
+        &self,
+        job: &GraphJob<'_>,
+        kept: &KeptRun,
+        first: usize,
+        input_lengths: &[usize],
+        outputs: &mut [&mut [&mut [u8]]],
+        check: bool,
+    ) -> Result<(), MetalError> {
+        let layout = request_layout(job, input_lengths)?;
+        for (request, ports) in outputs.iter_mut().enumerate() {
+            if ports.len() != layout.output_needs.len()
+                || ports
+                    .iter()
+                    .zip(&layout.output_needs)
+                    .any(|(port, need)| port.len() < *need)
+            {
+                return Err(invalid(
+                    "an output buffer for every output port, each long enough",
+                ));
+            }
+            if check {
+                continue;
+            }
+            let buffer = kept
+                .outputs
+                .get(first + request)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| invalid("an outputs buffer was lost"))?;
+            for ((destination, need), at) in ports
+                .iter_mut()
+                .zip(&layout.output_needs)
+                .zip(&layout.output_offsets)
+            {
+                let source = buffer
+                    .as_bytes()
+                    .get(*at..*at + *need)
+                    .ok_or_else(|| invalid("an outputs buffer shorter than its ports"))?;
+                destination
+                    .get_mut(..*need)
+                    .ok_or_else(|| invalid("an output buffer shorter than its port"))?
+                    .copy_from_slice(source);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a step runs `g_conv_mu` (either form), which takes the tap weights as a sixth buffer.

@@ -156,6 +156,8 @@ fn the_s3_cases_on_the_metal_programs() {
                     kept: &mut kept,
                     arenas: &mut [&mut arena],
                     weights: &mut weight_buffer,
+                    first: 0,
+                    in_flight: None,
                 },
                 &[&input_refs],
                 &mut [&mut output_refs],

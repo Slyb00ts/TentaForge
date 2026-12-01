@@ -1138,6 +1138,12 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                 SliceRepr::empty(),
                 std::ptr::null_mut(),
             ),
+            // ABI 67 group 47: a graph call in flight is new work.
+            GroupFunction::EnqueueGraph => (plugin::tensor_graph_async_table()
+                .enqueue_graph
+                .expect("f"))(
+                &seat_context, SliceRepr::empty(), 1
+            ),
             // ABI group 33 (ADR-0063): a greedy step, chunk or verify run is new work.
             GroupFunction::StepGreedy => {
                 let steps = [tenta_device::plugin::repr::BatchedStepRepr {

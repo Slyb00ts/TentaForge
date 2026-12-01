@@ -277,6 +277,7 @@ impl AppleBackend {
         self.graphs.loads.insert(
             raw,
             MetalGraphLoad {
+                tickets: Vec::new(),
                 device: device_raw,
                 security: context.security,
                 incarnation: context.device_incarnation,
@@ -648,6 +649,9 @@ impl AppleBackend {
         if record.workspace != workspace.0.raw {
             return Err(MetalGraphError::Denied);
         }
+        if !record.tickets.is_empty() {
+            return Err(MetalGraphError::Busy("a call of the load is in flight"));
+        }
         if record.sealed {
             return Err(MetalGraphError::Invalid(
                 "a sealed load is released, not aborted",
@@ -685,6 +689,9 @@ impl AppleBackend {
         if record.model_released {
             return Err(MetalGraphError::AlreadyReleased);
         }
+        if !record.tickets.is_empty() {
+            return Err(MetalGraphError::Busy("a call of the load is in flight"));
+        }
         record.model_released = true;
         // the span goes back to the device's graph class with its last holder
         record.weights = None;
@@ -716,6 +723,9 @@ impl AppleBackend {
         if record.workspace_released {
             return Err(MetalGraphError::AlreadyReleased);
         }
+        if !record.tickets.is_empty() {
+            return Err(MetalGraphError::Busy("a call of the load is in flight"));
+        }
         if !record.sealed {
             return Err(MetalGraphError::Invalid(
                 "an unsealed load is aborted, not released",
@@ -739,15 +749,50 @@ impl AppleBackend {
     }
 
     /// **`run_graph`**: every request is checked before any node runs, then each runs on the
-    /// seat's arena over the load's weights, all or nothing in its checks.
+    /// seat's arena over the load's weights, all or nothing in its checks. `BUSY` while a call of
+    /// the load is in flight (ABI 67).
     pub(crate) fn run_graph(
         &mut self,
         seat: &SeatContextRepr,
         requests: &mut [&mut MetalRequestIo<'_>],
     ) -> GraphResult<Vec<Vec<MetalOutputAnswer>>> {
-        self.admit_call(GroupFunction::RunGraph)?;
+        self.call_graph(seat, requests, None)
+    }
+
+    /// **`enqueue_graph`** (ABI 67, group 47): the requests admitted as `run_graph` admits them, request `i` on seat
+    /// `slot + i`, committed to the device and kept under `ticket` without a wait; their outputs stay in the seats'
+    /// buffers until [`Self::collect_graph`]. A ticket live on the load is `INVALID`; a third call in flight on the
+    /// backend or a seat a live call holds is the ordinary `BUSY`, answered at once.
+    pub(crate) fn enqueue_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        requests: &mut [&mut MetalRequestIo<'_>],
+        ticket: u64,
+    ) -> GraphResult<()> {
+        self.call_graph(seat, requests, Some(ticket)).map(drop)
+    }
+
+    /// `run_graph` (`ticket` none) or `enqueue_graph`: one admission for both.
+    fn call_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        requests: &mut [&mut MetalRequestIo<'_>],
+        ticket: Option<u64>,
+    ) -> GraphResult<Vec<Vec<MetalOutputAnswer>>> {
+        let function = if ticket.is_some() {
+            GroupFunction::EnqueueGraph
+        } else {
+            GroupFunction::RunGraph
+        };
+        self.admit_call(function)?;
         self.fence(seat.workspace.generation())?;
         self.fence(seat.model.generation())?;
+        let in_flight: usize = self
+            .graphs
+            .loads
+            .values()
+            .map(|load| load.tickets.len())
+            .sum();
         let raw = *self
             .graphs
             .workspaces
@@ -768,8 +813,32 @@ impl AppleBackend {
             return Err(MetalGraphError::Invalid("the load is not runnable"));
         }
         let slot = usize::try_from(seat.slot).map_err(|_| MetalGraphError::Invalid("slot"))?;
+        if let Some(ticket) = ticket {
+            if record.tickets.iter().any(|live| live.ticket == ticket) {
+                return Err(MetalGraphError::Invalid("a ticket live on the load"));
+            }
+            if slot + requests.len() > record.slots.len() {
+                return Err(MetalGraphError::Invalid("slot past the seats"));
+            }
+        } else if !record.tickets.is_empty() {
+            return Err(MetalGraphError::Busy("a call of the load is in flight"));
+        }
         if requests.is_empty() || requests.len() > record.max_requests as usize {
             return Err(MetalGraphError::Invalid("request count"));
+        }
+        if let Some(_ticket) = ticket {
+            // the third call in flight on the backend, or seats a live call holds: the ordinary `BUSY`, at once
+            if in_flight >= tenta_device::plugin::graph::GRAPH_MAX_IN_FLIGHT {
+                return Err(MetalGraphError::Busy("two graph calls are in flight"));
+            }
+            let seats = slot..slot + requests.len();
+            if record
+                .tickets
+                .iter()
+                .any(|live| live.seats.start < seats.end && seats.start < live.seats.end)
+            {
+                return Err(MetalGraphError::Busy("a seat of the call is in flight"));
+            }
         }
         let program = Arc::clone(&record.program);
         let fused = Arc::clone(&record.fused);
@@ -828,6 +897,7 @@ impl AppleBackend {
             equal,
             crate::diagnostics::get().graph_profile,
         );
+        let enqueued = ticket.is_some();
         let turns: Vec<std::ops::Range<usize>> = match serial {
             None => {
                 if requests.len() > 1 {
@@ -843,17 +913,29 @@ impl AppleBackend {
             }
         };
         let mut all = Vec::with_capacity(requests.len());
+        let mut committed_turns = Vec::new();
         for turn in turns {
             let overlapped = turn.len() > 1;
-            let mut arenas: Vec<&mut crate::platform::PlatformBuffer> = if overlapped {
-                record.slots.iter_mut().take(turn.len()).flatten().collect()
+            // A run: an overlapped call on seats 0 to n-1 with the first set's kept buffers, a request alone on the
+            // caller's seat's arena. An enqueued call: request `i` on seat `slot + i`, arena and kept buffers both, so
+            // two calls in flight share no buffer they write.
+            let (first, arena_seat) = if enqueued {
+                (slot + turn.start, slot + turn.start)
+            } else if overlapped {
+                (0, 0)
             } else {
-                record.slots.get_mut(slot).into_iter().flatten().collect()
+                (0, slot)
             };
-            // Every seat of a sealed load holds its arena and no graph word leaves a step in
-            // flight (the backend is entered by one caller at a time), so an overlapped call may
-            // take seats 0 to n-1 whatever seat its caller holds: an arena keeps nothing between
-            // runs.
+            let mut arenas: Vec<&mut crate::platform::PlatformBuffer> = record
+                .slots
+                .iter_mut()
+                .skip(arena_seat)
+                .take(turn.len())
+                .flatten()
+                .collect();
+            // Every seat of a sealed load holds its arena, and a run waits for no call in flight on the load (it is
+            // refused while one is), so an overlapped run may take seats 0 to n-1 whatever seat its caller holds: an
+            // arena keeps nothing between runs.
             if arenas.len() != turn.len() {
                 return Err(MetalGraphError::Invalid("the load is not runnable"));
             }
@@ -870,9 +952,14 @@ impl AppleBackend {
                         .collect(),
                 );
             }
+            let input_lengths: Vec<usize> = inputs
+                .first()
+                .map(|request| request.iter().map(|bytes| bytes.len()).collect())
+                .unwrap_or_default();
             let input_refs: Vec<&[&[u8]]> = inputs.iter().map(Vec::as_slice).collect();
             let mut output_refs: Vec<&mut [&mut [u8]]> =
                 outputs.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut committed = None;
             device
                 .run_graph(
                     &program,
@@ -886,15 +973,202 @@ impl AppleBackend {
                     &mut record.kept,
                     &mut arenas,
                     &mut weights,
+                    first,
+                    enqueued.then_some(&mut committed),
                     &input_refs,
                     &mut output_refs,
                 )
                 .map_err(|error| MetalGraphError::Backend(AppleRefusal::Device(error)))?;
-            for at in turn {
-                all.push(answers(&program, &symbols_of[at])?);
+            match committed {
+                // a turn committed before a later one refused is waited on as `committed_turns` drops
+                Some(batch) => committed_turns.push(crate::graph_host::InFlightTurn {
+                    requests: turn,
+                    first,
+                    input_lengths,
+                    batch,
+                }),
+                None => {
+                    for at in turn {
+                        all.push(answers(&program, &symbols_of[at])?);
+                    }
+                }
             }
         }
+        if let Some(ticket) = ticket {
+            record.tickets.push(crate::graph_host::GraphTicket {
+                ticket,
+                seats: slot..slot + requests.len(),
+                symbols_of,
+                turns: committed_turns,
+            });
+        }
         Ok(all)
+    }
+
+    /// The sealed, runnable graph load a seat context names, held to its model, envelope and incarnation.
+    fn graph_load_of_seat(&mut self, seat: &SeatContextRepr) -> GraphResult<&mut MetalGraphLoad> {
+        self.fence(seat.workspace.generation())?;
+        self.fence(seat.model.generation())?;
+        let raw = *self
+            .graphs
+            .workspaces
+            .get(&seat.workspace.0.raw)
+            .ok_or(MetalGraphError::Invalid("workspace"))?;
+        let record = self
+            .graphs
+            .loads
+            .get_mut(&raw)
+            .ok_or(MetalGraphError::Invalid("workspace"))?;
+        if record.model != Some(seat.model.0.raw)
+            || record.security != seat.security
+            || record.incarnation != seat.device_incarnation
+        {
+            return Err(MetalGraphError::Denied);
+        }
+        Ok(record)
+    }
+
+    /// **`poll_graph`** (ABI 67): where the call stands, with no wait (`None` while the device runs any of it, then
+    /// whether it completed: `false`, a command buffer failed, and the collect answers `run_graph`'s refusal); the
+    /// ticket stays live.
+    pub(crate) fn poll_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+    ) -> GraphResult<Option<bool>> {
+        let record = self.graph_load_of_seat(seat)?;
+        let live = record
+            .tickets
+            .iter()
+            .find(|live| live.ticket == ticket)
+            .ok_or(MetalGraphError::Invalid("ticket"))?;
+        let mut completed = true;
+        for turn in &live.turns {
+            match turn.batch.state() {
+                None => return Ok(None),
+                Some(ok) => completed &= ok,
+            }
+        }
+        Ok(Some(completed))
+    }
+
+    /// **`collect_graph`** (ABI 67): waits for the call's device work and reads each request's outputs from its seat's
+    /// buffers into the destinations, exactly as `run_graph` writes them, and retires the ticket. The requests are the
+    /// enqueued call's, in order, with no inputs; a count or a port that does not match refuses `INVALID` and leaves the
+    /// ticket live. A call the device failed answers the refusal `run_graph` would have given.
+    pub(crate) fn collect_graph(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        requests: &mut [&mut MetalRequestIo<'_>],
+    ) -> GraphResult<Vec<Vec<MetalOutputAnswer>>> {
+        let device_raw = self.graph_load_of_seat(seat)?.device;
+        let device = &self
+            .devices
+            .get(&device_raw)
+            .ok_or(AppleRefusal::UnknownHandle(super::AppleHandleKind::Device))?
+            .device;
+        let raw = *self
+            .graphs
+            .workspaces
+            .get(&seat.workspace.0.raw)
+            .ok_or(MetalGraphError::Invalid("workspace"))?;
+        let record = self
+            .graphs
+            .loads
+            .get_mut(&raw)
+            .ok_or(MetalGraphError::Invalid("workspace"))?;
+        let at = record
+            .tickets
+            .iter()
+            .position(|live| live.ticket == ticket)
+            .ok_or(MetalGraphError::Invalid("ticket"))?;
+        let ports = record.program.outputs.len();
+        if requests.len() != record.tickets[at].seats.len()
+            || requests
+                .iter()
+                .any(|request| request.outputs.len() != ports)
+        {
+            return Err(MetalGraphError::Invalid("the requests of the call"));
+        }
+        // every destination held to its output before the ticket is retired: a refused collect leaves it live
+        for turn in &record.tickets[at].turns {
+            let mut outputs: Vec<Vec<&mut [u8]>> = requests[turn.requests.clone()]
+                .iter_mut()
+                .map(|request| {
+                    request
+                        .outputs
+                        .iter_mut()
+                        .map(|(_, bytes)| &mut **bytes)
+                        .collect()
+                })
+                .collect();
+            let mut output_refs: Vec<&mut [&mut [u8]]> =
+                outputs.iter_mut().map(Vec::as_mut_slice).collect();
+            device
+                .read_graph_outputs(
+                    &record.program,
+                    &record.fused,
+                    &record.elided,
+                    &record.groups,
+                    &record.pads,
+                    &record.tickets[at].symbols_of[turn.requests.start],
+                    &record.weight_offsets,
+                    &record.byte_inputs,
+                    &record.kept,
+                    turn.first,
+                    &turn.input_lengths,
+                    &mut output_refs,
+                    true,
+                )
+                .map_err(|_| MetalGraphError::Invalid("the requests of the call"))?;
+        }
+        let call = record.tickets.remove(at);
+        let mut answered = Vec::with_capacity(requests.len());
+        let mut finished = Ok(());
+        for turn in call.turns {
+            if let Err(error) = turn.batch.finish() {
+                finished = Err(error);
+                continue;
+            }
+            if finished.is_err() {
+                continue;
+            }
+            let mut outputs: Vec<Vec<&mut [u8]>> = requests[turn.requests.clone()]
+                .iter_mut()
+                .map(|request| {
+                    request
+                        .outputs
+                        .iter_mut()
+                        .map(|(_, bytes)| &mut **bytes)
+                        .collect()
+                })
+                .collect();
+            let mut output_refs: Vec<&mut [&mut [u8]]> =
+                outputs.iter_mut().map(Vec::as_mut_slice).collect();
+            device
+                .read_graph_outputs(
+                    &record.program,
+                    &record.fused,
+                    &record.elided,
+                    &record.groups,
+                    &record.pads,
+                    &call.symbols_of[turn.requests.start],
+                    &record.weight_offsets,
+                    &record.byte_inputs,
+                    &record.kept,
+                    turn.first,
+                    &turn.input_lengths,
+                    &mut output_refs,
+                    false,
+                )
+                .map_err(|error| MetalGraphError::Backend(AppleRefusal::Device(error)))?;
+        }
+        finished.map_err(|error| MetalGraphError::Backend(AppleRefusal::Device(error)))?;
+        for symbols in &call.symbols_of {
+            answered.push(answers(&record.program, symbols)?);
+        }
+        Ok(answered)
     }
 }
 

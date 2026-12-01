@@ -587,6 +587,17 @@ impl AppleBackend {
                 if let Some((held, _)) = self.lifecycle.held().first_held() {
                     return Err(AppleRefusal::StillHeldResource(held));
                 }
+                // a graph call in flight (ABI 67) is a request the device still runs
+                if self
+                    .graphs
+                    .loads
+                    .values()
+                    .any(|load| !load.tickets.is_empty())
+                {
+                    return Err(AppleRefusal::StillHeldResource(
+                        tenta_device::plugin::error::ActiveResource::Request,
+                    ));
+                }
                 self.lifecycle.quiesce().map_err(out_of_order)
             }
             LifecyclePhase::Released => {

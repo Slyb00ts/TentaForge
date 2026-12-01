@@ -2651,6 +2651,116 @@ extern "C" fn run_graph(
     })
 }
 
+// ---- graph calls in flight (ABI 67 group 47, ADR-0013 amendment of 2026-12-01) ------------------
+
+/// `enqueue_graph` (function 630): the call admitted as `run_graph` admits it, committed and kept under `ticket`.
+extern "C" fn enqueue_graph(
+    seat: *const SeatContextRepr,
+    requests: SliceRepr<tenta_device::plugin::repr::GraphRequestRepr>,
+    ticket: u64,
+) -> Status {
+    guard(|| {
+        // A phase that serves no new work answers before the arguments are read.
+        if let Err(refusal) = executor::backend().admit_call(GroupFunction::EnqueueGraph) {
+            return refusal.refused();
+        }
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(GroupFunction::EnqueueGraph).is_err() {
+            return Status::INVALID;
+        }
+        let mut backend = executor::backend();
+        let Some(max) = backend.graph_max_requests(&seat) else {
+            return Status::INVALID;
+        };
+        let outcome = ffi::with_graph_requests(requests, max, |lent| {
+            let mut ios: Vec<&mut crate::graph_host::MetalRequestIo<'_>> =
+                lent.iter_mut().map(|request| &mut request.io).collect();
+            backend.enqueue_graph(&seat, &mut ios, ticket)
+        });
+        match outcome {
+            None => Status::INVALID,
+            Some(Err(refusal)) => refusal.refused(),
+            Some(Ok(())) => Status::OK,
+        }
+    })
+}
+
+/// `poll_graph` (function 631): whether the call is finished, with no wait; the ticket stays live.
+extern "C" fn poll_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    out: *mut tenta_device::plugin::repr::StepStateRepr,
+) -> Status {
+    use tenta_device::plugin::repr::StepStateRepr;
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(GroupFunction::PollGraph).is_err() || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        match executor::backend().poll_graph(&seat, ticket) {
+            Ok(None) => answer(out, StepStateRepr::pending()),
+            Ok(Some(true)) => answer(out, StepStateRepr::done()),
+            // a command buffer that failed: the collect answers the refusal of a device that failed a run
+            Ok(Some(false)) => answer(out, StepStateRepr::failed(Status::DEVICE_LOST.0)),
+            Err(refusal) => refusal.refused(),
+        }
+    })
+}
+
+/// `collect_graph` (function 632): waits for the call and writes its outputs as `run_graph` would, then retires the
+/// ticket; requests that do not match the call are refused and leave it live.
+extern "C" fn collect_graph(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    requests: SliceRepr<tenta_device::plugin::repr::GraphRequestRepr>,
+    out: *mut u64,
+) -> Status {
+    use crate::graph_host::MetalGraphError;
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        if seat.admit(GroupFunction::CollectGraph).is_err() || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let mut backend = executor::backend();
+        let Some(max) = backend.graph_max_requests(&seat) else {
+            return Status::INVALID;
+        };
+        let outcome = ffi::with_graph_requests(requests, max, |lent| {
+            let mut ios: Vec<&mut crate::graph_host::MetalRequestIo<'_>> =
+                lent.iter_mut().map(|request| &mut request.io).collect();
+            let answers = backend.collect_graph(&seat, ticket, &mut ios)?;
+            for (request, rows) in lent.iter_mut().zip(&answers) {
+                if !request.answer(rows) {
+                    return Err(MetalGraphError::Invalid("answer"));
+                }
+            }
+            Ok(answers.len() as u64)
+        });
+        match outcome {
+            None => Status::INVALID,
+            Some(Err(refusal)) => refusal.refused(),
+            Some(Ok(count)) => answer(out, count),
+        }
+    })
+}
+
+/// **Group 47, graph calls in flight** (ABI 67), present because `capability::capabilities` declares
+/// `tensor_graph_async`.
+pub(crate) fn tensor_graph_async_table() -> tenta_device::plugin::api::TensorGraphAsyncApi {
+    tenta_device::plugin::api::TensorGraphAsyncApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::TensorGraphAsyncApi>(),
+        enqueue_graph: Some(enqueue_graph),
+        poll_graph: Some(poll_graph),
+        collect_graph: Some(collect_graph),
+    }
+}
+
 /// **Group 21, tensor graph** (ADR-0045), present because `capability::capabilities` declares
 /// `tensor_graph`.
 pub fn tensor_graph_table() -> tenta_device::plugin::api::TensorGraphApi {
@@ -3334,6 +3444,7 @@ pub fn tables() -> PluginTables {
         tower_attachment: OptionalApiTable::present(tower_attachment_table()),
         shared_graph_weights: OptionalApiTable::present(shared_graph_weights_table()),
         tensor_graph: OptionalApiTable::present(tensor_graph_table()),
+        tensor_graph_async: OptionalApiTable::present(tensor_graph_async_table()),
         refusal_reason: OptionalApiTable::present(refusal_reason_table()),
         seat_lifecycle: OptionalApiTable::present(seat_lifecycle_table()),
         seat_image: OptionalApiTable::present(seat_image_table()),
