@@ -19786,6 +19786,7 @@ fn load_graph<'d, 'l>(
         &[],
         precision,
         seat_cap,
+        false,
     )
 }
 
@@ -19804,6 +19805,7 @@ fn load_graph_at<'d, 'l>(
     beside: &[&tenta_serving::graph::LoadedGraph],
     precision: &precision::Options,
     seat_written: Option<u32>,
+    speech: bool,
 ) -> io::Result<tenta_serving::graph::ServedGraph<'d, 'l, ()>> {
     let bytes = std::fs::read(&declared.path).map_err(|error| {
         io::Error::new(
@@ -19851,7 +19853,7 @@ fn load_graph_at<'d, 'l>(
     };
     // only the NVIDIA backend reads a graph load's plan (the other backends compute their one path)
     if precision::sends_graph_plan(realization) {
-        session.set_precision_plan(precision::graph_plan(&bytes, precision));
+        session.set_precision_plan(precision::graph_plan(&bytes, speech, precision));
     }
     let graph = {
         let source = loan

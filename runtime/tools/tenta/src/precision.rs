@@ -789,8 +789,12 @@ const SIXTEEN_BIT_CONV_PROFILES: &[&str] = &["yolox-v1", "ppocr-det-v1"];
 /// half precision for a file a profile of [`SIXTEEN_BIT_CONV_PROFILES`] lists, `f32` for any other. `bytes` are the file the load
 /// is given (the bytes its seats are chosen by): the plan follows what the graph is, never the name an operator serves it under.
 /// The backend's answer names what ran.
-pub(crate) fn graph_plan(bytes: &[u8], options: &Options) -> Vec<Role> {
-    graph_plan_of(tenta_serving::graph::detection_profile_name(bytes), options)
+pub(crate) fn graph_plan(bytes: &[u8], speech: bool, options: &Options) -> Vec<Role> {
+    if speech {
+        speech_plan_of(SPEECH_SIXTEEN_BIT, options)
+    } else {
+        graph_plan_of(tenta_serving::graph::detection_profile_name(bytes), options)
+    }
 }
 
 /// [`graph_plan`] for a file the detection profile `profile` lists, or none does.
@@ -803,9 +807,36 @@ fn graph_plan_of(profile: Option<&str>, options: &Options) -> Vec<Role> {
     } else {
         (Role::PREFERRED, F32_ACTIVATION)
     };
+    activation_roles(requirement, encoding, [0; 4])
+}
+
+/// **The operand terms of a graph's `FP16` activation roles** (`parameters[0]`, ADR-0050 amendment of 2026-12-01): `0`, the
+/// pair road of 2026-11-04 (every operand two binary16 terms, the Convs alone); [`ONE_OPERAND_TERM`], one binary16 term an
+/// operand, the Convs and the MatMuls, the sums `f32`.
+pub(crate) const ONE_OPERAND_TERM: u64 = 1;
+
+/// **Whether a speech graph's products take one binary16 term an operand by default** (the owner's decision of 2026-12-01):
+/// on only once the sound-quality gate (`scripts/speech-quality/speech_quality.sh` against the `f32` road) held on the
+/// backends that compute it; until then a speech graph computes in `f32`. `--precision exact` requires `f32` either way.
+const SPEECH_SIXTEEN_BIT: bool = false;
+
+/// **The plan of a speech graph** (a voice's graphs, the Supertonic road): one binary16 term an operand with `f32` sums
+/// where `sixteen` (the default of [`SPEECH_SIXTEEN_BIT`]), `f32` otherwise, and `f32` required under `--precision exact`.
+fn speech_plan_of(sixteen: bool, options: &Options) -> Vec<Role> {
+    if options.umbrella == Some(Umbrella::Exact) {
+        activation_roles(Role::REQUIRED, F32_ACTIVATION, [0; 4])
+    } else if sixteen {
+        activation_roles(Role::PREFERRED, FP16, [ONE_OPERAND_TERM, 0, 0, 0])
+    } else {
+        activation_roles(Role::PREFERRED, F32_ACTIVATION, [0; 4])
+    }
+}
+
+/// The two activation roles of a graph load, one format (a graph has one pass).
+fn activation_roles(requirement: u32, encoding: u32, parameters: [u64; 4]) -> Vec<Role> {
     [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
         .into_iter()
-        .map(|which| Role::request(which, requirement, encoding, [0; 4]))
+        .map(|which| Role::request(which, requirement, encoding, parameters))
         .collect()
 }
 
@@ -2368,8 +2399,50 @@ mod tests {
         let unlisted = b"a graph file no detection profile lists";
         assert_eq!(tenta_serving::graph::detection_profile_name(unlisted), None);
         assert_eq!(
-            encodings(&super::graph_plan(unlisted, &default)),
+            encodings(&super::graph_plan(unlisted, false, &default)),
             preferred(F32_ACTIVATION)
+        );
+    }
+
+    /// **A speech graph's plan** (ADR-0050 amendment of 2026-12-01): one binary16 term an operand where the default is on,
+    /// `f32` while it is off (until the sound-quality gate holds), `f32` required under `--precision exact` either way; the
+    /// file's detection profile is no argument of it.
+    ///
+    /// **Mutation.** Send the pair road's term count (`0`) for a voice: the first assertion fails.
+    #[test]
+    fn a_speech_graph_takes_one_operand_term_where_its_default_is_on() {
+        let encodings = |plan: &[Role]| -> Vec<(u32, u32)> {
+            plan.iter()
+                .map(|entry| (entry.requirement, entry.encoding))
+                .collect()
+        };
+        let preferred = |encoding| vec![(Role::PREFERRED, encoding); 2];
+        let default = Options::default();
+        let exact = Options {
+            umbrella: Some(Umbrella::Exact),
+            ..Options::default()
+        };
+        let on = super::speech_plan_of(true, &default);
+        assert_eq!(on.len(), 2);
+        for entry in &on {
+            assert_eq!(
+                (entry.requirement, entry.encoding, entry.parameters),
+                (Role::PREFERRED, FP16, [super::ONE_OPERAND_TERM, 0, 0, 0])
+            );
+        }
+        assert_eq!(
+            encodings(&super::speech_plan_of(false, &default)),
+            preferred(F32_ACTIVATION)
+        );
+        for sixteen in [false, true] {
+            assert_eq!(
+                encodings(&super::speech_plan_of(sixteen, &exact)),
+                vec![(Role::REQUIRED, F32_ACTIVATION); 2]
+            );
+        }
+        assert_eq!(
+            super::graph_plan(b"a voice's graph", true, &default),
+            super::speech_plan_of(super::SPEECH_SIXTEEN_BIT, &default)
         );
     }
 

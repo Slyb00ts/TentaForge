@@ -304,8 +304,11 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(bool, Vec<Role>), String> 
             entry.role,
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
         );
+        // `FP16` is the pair road (`parameters[0]` zero); one binary16 term an operand (`1`, a speech graph's word, ADR-0050
+        // amendment of 2026-12-01) is not computed yet
         let computed = if activation {
-            matches!(entry.encoding, Role::NATIVE | PLAN_F32 | FP16)
+            matches!(entry.encoding, Role::NATIVE | PLAN_F32)
+                || (entry.encoding == FP16 && entry.parameters[0] == 0)
         } else {
             entry.encoding == Role::NATIVE
         };
@@ -1346,8 +1349,8 @@ mod tests {
     /// unit, `f32` and `NATIVE` the exact kernels, the prompt and the decode one format, anything a graph does not read refused
     /// if required.
     ///
-    /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt, or honour a non-activation
-    /// role in a format: a row below fails.
+    /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt, honour one operand term as
+    /// the pairs, or honour a non-activation role in a format: a row below fails.
     #[test]
     fn a_graph_loads_activation_roles_choose_the_convolution_operands() {
         let both = |requirement, prompt, decode| {
@@ -1379,6 +1382,20 @@ mod tests {
             assert!(!half);
             assert!(answers.iter().all(|a| !a.honoured()));
         }
+        // one binary16 term an operand (a speech graph's word, parameters[0] = 1) is not computed yet: refused if required,
+        // the exact kernels if preferred
+        let one_term = |requirement| {
+            [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+                .map(|which| Role::request(which, requirement, FP16, [1, 0, 0, 0]))
+        };
+        assert!(resolve_graph(&one_term(Role::REQUIRED)).is_err());
+        let (half, answers) = resolve_graph(&one_term(Role::PREFERRED)).expect("preferred");
+        assert!(!half);
+        assert!(
+            answers
+                .iter()
+                .all(|a| !a.honoured() && a.encoding == Role::NATIVE)
+        );
         // the two roles are one format
         assert!(resolve_graph(&both(Role::REQUIRED, FP16, PLAN_F32)).is_err());
         let (half, answers) =

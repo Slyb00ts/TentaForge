@@ -319,6 +319,15 @@ pub fn graph_conv_configuration(
     for encoding in [prompt, decode] {
         writer.u32(encoding.unwrap_or(PrecisionRoleRepr::NATIVE));
     }
+    // one binary16 term an operand (ADR-0050 amendment of 2026-12-01) answers other bits than the pairs: its term count is
+    // hashed; the pair road's zero keeps the pin it always had
+    let terms = plan
+        .iter()
+        .find(|entry| entry.role == precision_role::PROMPT_ACTIVATION)
+        .map_or(0, |entry| entry.parameters[0]);
+    if terms != 0 {
+        writer.u64(terms);
+    }
     let schema = SchemaId::new(GRAPH_CONV_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
     writer.hash(schema).map_err(hashing)
 }
@@ -526,7 +535,8 @@ mod tests {
 
     /// **A graph under a plan has a configuration pin of its own, one for each pair of encodings**; no plan keeps the pin.
     ///
-    /// **Mutation.** Fold another format into half precision, ignore either role, or leave the encodings out of the hash: a row below fails.
+    /// **Mutation.** Fold another format into half precision, ignore either role, or leave the encodings or the term count out of the
+    /// hash: a row below fails.
     #[test]
     fn a_graph_under_a_plan_has_a_configuration_pin_of_its_own() {
         let configuration = pins().configuration().clone();
@@ -568,7 +578,17 @@ mod tests {
         assert_ne!(half, configuration);
         let one_role = graph_conv_configuration(&configuration, &plan(fp16, 0)).expect("pin");
         assert_ne!(one_role, half);
-        assert_ne!(one_role, configuration);
+        assert_ne!(one_role, configuration); // one binary16 term an operand (`parameters[0] = 1`) is a pin of its own; the pairs' zero is the pin above
+        let one_term = [
+            precision_role::PROMPT_ACTIVATION,
+            precision_role::DECODE_ACTIVATION,
+        ]
+        .map(|which| {
+            PrecisionRoleRepr::request(which, PrecisionRoleRepr::PREFERRED, fp16, [1, 0, 0, 0])
+        });
+        let one_term = graph_conv_configuration(&configuration, &one_term).expect("pin");
+        assert_ne!(one_term, half);
+        assert_ne!(one_term, configuration);
     }
 
     /// **An encoder's attention precision is part of its pins**: half-precision attention beside a format the model computes

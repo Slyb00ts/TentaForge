@@ -834,6 +834,7 @@ pub(crate) fn execute_supertonic(
                 &donors,
                 &arguments.precision,
                 None,
+                true,
             ) {
                 Ok(served) => {
                     drop(donors);
@@ -885,6 +886,7 @@ pub(crate) fn execute_supertonic(
                 &donors,
                 &arguments.precision,
                 None,
+                true,
             );
             drop(donors);
             match attempt {
