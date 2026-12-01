@@ -20,8 +20,8 @@
 //! Two spaces in a row are two words, `▁` and `▁…`: `tokenizers`' `MergedWithNext` split takes each U+2581 as a
 //! match of its own and joins only the last of a run to the text after it. The NFKC tables are those of
 //! `unicode-normalization` 0.1.25, newer than the fork `tokenizers` links: a character Unicode assigned after that
-//! fork's tables (U+1FBF0..U+1FBF9, segmented digits) may normalize here where the model's own tokenizer leaves it
-//! unknown.
+//! fork's tables (Unicode 9; U+1FBF0..U+1FBF9, segmented digits) normalizes here where the model's own tokenizer
+//! leaves it unknown. The owner kept the current tables on 2026-12-01; the differential corpus names the one such row.
 //!
 //! The scores are `f64`, as the model's file and `tokenizers` keep them: an `f32` score can turn a
 //! strict comparison into a tie and change a segmentation.
@@ -300,5 +300,76 @@ mod polish_reranker {
             rows += 1;
         }
         assert_eq!(rows, 13);
+    }
+
+    const CORPUS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/polish-reranker-unigram-corpus-v1.tsv"
+    );
+
+    /// Two segmented digits (Unicode 13): NFKC writes them `12` here, `tokenizers`' Unicode 9 tables leave them unknown.
+    const KNOWN_NEWER_UNICODE: &str = "\u{1FBF1}\u{1FBF2}";
+
+    /// The rows of the differential corpus whose ids differ, under the file's scores or under them rounded to `f32`.
+    fn corpus_misses(round_to_f32: bool) -> Option<Vec<String>> {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(tokenizer_file()).ok()?;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, TOKENIZER_SHA256, "the pinned tokenizer.json");
+        let mut file =
+            tenta_model_formats::read_hf_unigram_tokenizer(&bytes).expect("the Unigram tokenizer");
+        if round_to_f32 {
+            for (_, score) in &mut file.pieces {
+                *score = f64::from(*score as f32);
+            }
+        }
+        let unigram = Unigram::new(&file.pieces, file.unk_id).expect("the vocabulary");
+        let mut misses = Vec::new();
+        let mut rows = 0;
+        for line in std::fs::read_to_string(CORPUS).expect("the corpus").lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let (text, want) = line.rsplit_once('\t').expect("two fields");
+            let want: Vec<u32> = want
+                .split(',')
+                .filter(|id| !id.is_empty())
+                .map(|id| id.parse().expect("an id"))
+                .collect();
+            rows += 1;
+            let mut ids = Vec::new();
+            unigram.encode(&unescape(text), &mut ids);
+            // the owner's decision of 2026-12-01: NFKC follows current Unicode, not `tokenizers`' Unicode 9 tables
+            if text == KNOWN_NEWER_UNICODE {
+                assert_eq!(
+                    (ids.as_slice(), want.as_slice()),
+                    ([6103_u32].as_slice(), [3_u32].as_slice())
+                );
+                continue;
+            }
+            if ids != want {
+                misses.push(format!("{text}: {ids:?} != {want:?}"));
+            }
+        }
+        assert_eq!(rows, 442, "the corpus's rows");
+        Some(misses)
+    }
+
+    /// **The differential corpus** (`tokenizers` 0.22.2 on the model's file, 442 texts: the reference pairs' words
+    /// shuffled, doubled spaces, upper case, and edge texts) encodes to the model's own ids but for one row of characters
+    /// newer than its Unicode 9 tables, under the file's `f64`
+    /// scores and under the same scores rounded to `f32`.
+    #[test]
+    fn the_differential_corpus_encodes_to_the_models_ids() {
+        for round_to_f32 in [false, true] {
+            let Some(misses) = corpus_misses(round_to_f32) else {
+                eprintln!("skipped: the Polish reranker's tokenizer.json is not present");
+                return;
+            };
+            assert!(misses.is_empty(), "f32 scores {round_to_f32}: {misses:#?}");
+        }
     }
 }
