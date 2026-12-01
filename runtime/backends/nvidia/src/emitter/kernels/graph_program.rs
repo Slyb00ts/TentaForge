@@ -2744,15 +2744,28 @@ pub fn div_periodic_f32(target: Target) -> Result<PtxKernel, EmitError> {
     binary_periodic_f32(target, "graph_div_periodic_f32", "div.rn.f32")
 }
 
-/// The longest row [`softmax_thread_f32`] runs: past it a row's own block ([`softmax_rows_f32`]) is the shorter launch (the GB10 over 537,600
-/// elements: rows of 16, YOLOv8n-pose's distribution, 69 us a thread a row against 147 us a block a row; rows of 32, 100 against 93).
-pub const SOFTMAX_THREAD_MAX_N: u64 = 16;
+/// **The longest row [`softmax_thread_f32`] runs on `target`**: past it a row's own block ([`softmax_rows_f32`]) is the shorter launch.
+/// Every kernel answers the same bits (`tests/graph_softmax.rs`), so the row moves only the time. Measured by that test's timed launches
+/// over 537,600 elements, a thread a row against a block a row:
+///
+/// | Target | Longest row | Why |
+/// |---|---|---|
+/// | `Sm121a` | 16 | the GB10, 2026-12-01: rows of 16 (YOLOv8n-pose's distribution) 70 against 148 us; rows of 32, 102 against 94 |
+/// | `Sm86` | 32 | a 3090 with the binary32 road on, 2026-12-01: rows of 32, 57 against 71 us |
+/// | `Sm89` | 16 | not measured on a 4090; the bound before the table |
+#[must_use]
+pub const fn softmax_thread_max_n(target: Target) -> u64 {
+    match target {
+        Target::Sm86 => 32,
+        Target::Sm89 | Target::Sm121a => 16,
+    }
+}
 
 /// Builds `graph_softmax_thread_f32`: [`softmax_rows_f32`] operation for operation with **a thread a row**, for rows short enough that a block
 /// each is mostly threads with nothing to do. A thread folds its row's maximum in ascending order (the first element, then each strictly
 /// greater one, so a leading NaN stays as it was), takes the exponentials (`e_i = exp(x_i - m)`, the difference rounded to f32, `tenta-exp`
 /// v1 rounded once to f32, [`emit_exp_f32`]), sums them in ascending order from `+0.0` as it stores them, and writes `e_i / s` (`div.rn`). Pointers
-/// `x out`, words `n`, `rows`; launch: block 256, a thread a row ([`softmax_thread_threads`]), `n` at most [`SOFTMAX_THREAD_MAX_N`]. The bits
+/// `x out`, words `n`, `rows`; launch: block 256, a thread a row ([`softmax_thread_threads`]), `n` at most [`softmax_thread_max_n`]. The bits
 /// of the row kernels and the oracle.
 ///
 /// # Errors
@@ -6044,6 +6057,23 @@ pub fn byte_table_f32(target: Target) -> Result<PtxKernel, EmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The longest softmax row a thread runs is its target's row**: 32 on the 3090, 16 on the GB10 and the 4090, and every row inside the
+    /// block-a-row kernel's reach, so a length past a target's row still has a kernel that holds its row in shared memory.
+    ///
+    /// **Mutation caught.** A row moved for any target, or one past [`LAYERNORM_ROWS_MAX_N`].
+    #[test]
+    fn the_softmax_thread_bound_follows_the_targets_row() {
+        assert_eq!(softmax_thread_max_n(Target::Sm86), 32);
+        assert_eq!(softmax_thread_max_n(Target::Sm89), 16);
+        assert_eq!(softmax_thread_max_n(Target::Sm121a), 16);
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            assert!(
+                softmax_thread_max_n(target) < LAYERNORM_ROWS_MAX_N,
+                "{target:?}"
+            );
+        }
+    }
 
     /// **A target takes the exponential's binary32 road only where its row says so**: the GB10's and the 3090's Exp and softmax kernels
     /// carry the road's doubt margin, the 4090's carry none and run the definition, and the test kernel carries the road on every target.

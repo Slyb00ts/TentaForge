@@ -15,8 +15,8 @@ use std::sync::Arc;
 use tenta_backend_cpu::graph_kernels::softmax_row;
 use tenta_backend_nvidia::driver::{Arg, Card, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
-    GRAPH_KERNEL_BLOCK, LAYERNORM_ROWS_MAX_N, SOFTMAX_THREAD_MAX_N, layernorm_rows_shared_bytes,
-    softmax_f32, softmax_rows_f32, softmax_thread_f32, softmax_thread_threads,
+    GRAPH_KERNEL_BLOCK, LAYERNORM_ROWS_MAX_N, layernorm_rows_shared_bytes, softmax_f32,
+    softmax_rows_f32, softmax_thread_f32, softmax_thread_max_n, softmax_thread_threads,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -221,10 +221,16 @@ fn same(got: u32, want: u32) -> bool {
     got == want || (f32::from_bits(got).is_nan() && f32::from_bits(want).is_nan())
 }
 
-/// The kernels that run rows of `n`: the one the engine chooses for that length, and every other whose launch holds such a row.
+/// The kernels that run rows of `n`: the one the engine chooses for that length on any target, and every other whose launch holds such a
+/// row (the thread kernel up to the longest row any target gives it, so every target's row is held, each on its own card).
 fn kinds_for(n: usize) -> Vec<Kind> {
     let mut kinds = Vec::new();
-    if n as u64 <= SOFTMAX_THREAD_MAX_N {
+    let thread_max = [Target::Sm86, Target::Sm89, Target::Sm121a]
+        .into_iter()
+        .map(softmax_thread_max_n)
+        .max()
+        .unwrap_or(0);
+    if n as u64 <= thread_max {
         kinds.push(Kind::Thread);
     }
     if n as u64 <= LAYERNORM_ROWS_MAX_N {
@@ -234,12 +240,12 @@ fn kinds_for(n: usize) -> Vec<Kind> {
     kinds
 }
 
-const LENGTHS: [usize; 14] = [
-    1, 2, 3, 16, 33, 64, 65, 160, 511, 512, 513, 8192, 8193, 18_385,
+const LENGTHS: [usize; 16] = [
+    1, 2, 3, 16, 17, 32, 33, 64, 65, 160, 511, 512, 513, 8192, 8193, 18_385,
 ];
 
 /// **Every Softmax kernel answers the oracle's bits, and the kernels answer one another's** (the kernels of one row length are held to the
-/// same bits, NaN payloads included, so the choice by a row's length moves none): rows of fourteen lengths, each in the kinds [`rows_of`]
+/// same bits, NaN payloads included, so the choice by a row's length moves none): rows of sixteen lengths, each in the kinds [`rows_of`]
 /// names, through every kernel whose launch holds the length. The block-a-row kernel with the row in shared memory is the program the other
 /// two were written from; its bits are the reference wherever it runs.
 ///
@@ -287,7 +293,7 @@ fn every_softmax_kernel_answers_the_oracle_and_the_others() {
 fn a_row_has_the_same_bits_alone_and_in_any_batch() {
     let kernels = open();
     let mut rng = Rng(0x5eed_50f7_3a11_0002);
-    for n in [16_usize, 64, 160, 8192, 9000] {
+    for n in [16_usize, 32, 64, 160, 8192, 9000] {
         let rows = rows_of(n, &mut rng);
         for kind in kinds_for(n) {
             let alone: Vec<Vec<u32>> = rows.iter().map(|row| kernels.run(kind, row, n)).collect();

@@ -3695,8 +3695,8 @@ fn prepare(
                         let x = dims(*reads.first().ok_or(NvidiaGraphError::Invalid("operand"))?)?;
                         let n = *x.last().ok_or(NvidiaGraphError::Invalid("softmax rank"))?;
                         let rows = total / n.max(1);
-                        if n <= kernels::SOFTMAX_THREAD_MAX_N {
-                            // a thread a row: the choice is the row's own length, and every choice computes the row's bits
+                        if n <= kernels::softmax_thread_max_n(target) {
+                            // a thread a row: the choice is the target's row and the row's own length, and every choice computes the row's bits
                             launch.kernel = Which::SoftmaxThread;
                             launch.total = kernels::softmax_thread_threads(rows);
                         } else if n <= kernels::LAYERNORM_ROWS_MAX_N {
