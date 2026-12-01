@@ -899,7 +899,8 @@ fn admitted_width(
 /// A backend that runs a call's requests at once on the load's seats loads the detectors it measured
 /// faster that way with four seats and a call of four, memory linear in the seats
 /// ([`OVERLAPPED_DETECTORS`]: NVIDIA, the 3090's table, a call over R requests of one graph 1.16-1.31x
-/// per request; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
+/// per request, and since 2026-12-01 the pose and face graphs, 13 to 15 % less a request with eight
+/// clients and 9 to 11 % with 32, nothing to one, where SCRFD gains nothing on sm_86; AMD since 2026-11-30, a batch of the seats' dispatches side by side, 16 to 26 % less
 /// a request on the three YOLO graphs and nothing or a loss on the others, whose dispatches are the
 /// card's whole width or too short to share it; the Apple GPU since 2026-11-30, a step's dispatches of
 /// the seats side by side in one command buffer, on its five detectors of one frame size, and since 2026-12-01 on
@@ -945,7 +946,13 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 3] = [
     (
         NVIDIA_REALIZATION_ID,
         4,
-        &["ppocr-det-v1", "yolox-v1", "yunet-v1"],
+        &[
+            "ppocr-det-v1",
+            "yolox-v1",
+            "yunet-v1",
+            "yolo-pose-v1",
+            "yolo-face-v1",
+        ],
     ),
     (
         AMD_REALIZATION_ID,
@@ -3234,7 +3241,16 @@ mod tests {
                 .map(|profile| profile.name)
                 .collect()
         };
-        assert_eq!(wide(nvidia), ["yunet-v1", "yolox-v1", "ppocr-det-v1"]);
+        assert_eq!(
+            wide(nvidia),
+            [
+                "yunet-v1",
+                "yolox-v1",
+                "ppocr-det-v1",
+                "yolo-face-v1",
+                "yolo-pose-v1"
+            ]
+        );
         assert_eq!(
             wide(amd),
             ["yolox-v1", "yolo-face-v1", "yolo-pose-v1", "hsemotion-v1"]
