@@ -1175,7 +1175,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 66
+- `tenta-model-formats` — 67
 - `tenta-model-runtime` — 147
 - `tenta-placement` — 1
 - `tenta-plan` — 10

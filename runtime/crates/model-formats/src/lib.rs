@@ -52,9 +52,10 @@ pub use gguf::{
 pub use gguf::{GgufWriteError, PlannedTensor, WrittenValue, write_gguf};
 pub use hf::{
     HfConfig, HfDirectoryError, HfLlama3Scaling, HfQwen3AsrConfig, HfTokenizer, HfTokenizerConfig,
-    TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_UNUSED, TOKEN_TYPE_USER_DEFINED,
-    read_hf_bpe_files, read_hf_config, read_hf_json, read_hf_qwen3_asr_config, read_hf_tokenizer,
-    read_hf_tokenizer_config,
+    HfUnigramTokenizer, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_UNUSED,
+    TOKEN_TYPE_USER_DEFINED, read_hf_bpe_files, read_hf_config, read_hf_json,
+    read_hf_qwen3_asr_config, read_hf_tokenizer, read_hf_tokenizer_config,
+    read_hf_unigram_tokenizer,
 };
 pub use json::{JsonError, JsonNumber, JsonValue};
 pub use profile::{

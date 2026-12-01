@@ -34,6 +34,14 @@ mod source;
 mod spm;
 mod tokenizer;
 mod unicode_class;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the Polish reranker's tokenizer contract wires it (TF-P02-104, the reranker series' next slice)"
+    )
+)]
+mod unigram;
 mod vocabulary;
 
 #[cfg(test)]

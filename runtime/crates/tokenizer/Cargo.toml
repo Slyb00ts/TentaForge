@@ -10,6 +10,7 @@ fixture = []
 
 [dependencies]
 sha2.workspace = true
+unicode-normalization.workspace = true
 # The UTF-8 boundary predicate — how many of these bytes are whole text, and is the rest still
 # arriving or already impossible — which `tenta-request-runtime`'s streaming detokenizer reads too.
 # It was written out in both crates and the two copies disagreed about what a refusal carries; the

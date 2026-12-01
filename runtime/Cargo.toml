@@ -81,6 +81,9 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 sha2 = "0.11"
+# The Polish reranker's tokenizer normalizes its text by NFKC (`tenta-tokenizer`'s `unigram`; owner's approval of
+# 2026-12-01). Exact pin; its tables are Unicode's.
+unicode-normalization = { version = "=0.1.25", default-features = false }
 fs2 = "0.4.3"
 # TF-P02-068 slice N4: the prefix file tiers' AEAD and the key buffer. Exact pins; see
 # `crates/serving/Cargo.toml` for why these features and no others.

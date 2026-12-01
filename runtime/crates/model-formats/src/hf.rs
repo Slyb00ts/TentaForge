@@ -426,6 +426,91 @@ fn lay_out(parts: TokenizerParts, vocab_size: u64) -> Result<HfTokenizer, HfDire
     })
 }
 
+/// **A Unigram `tokenizer.json`** (`sdadas/polish-reranker-roberta-v3`): the pieces with their
+/// log-probabilities in id order, the unknown piece, the added tokens, and the one pipeline this
+/// reader admits around them: an `NFKC` normalizer, a `Metaspace` pre-tokenizer writing spaces as
+/// U+2581 that splits before each one and prepends nothing, and no byte fallback. Anything else
+/// is refused by name: a pipeline this crate has not compared against the model's own tokenizer
+/// has no ids to agree with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HfUnigramTokenizer {
+    /// `(spelling, score)` an id, the file's order.
+    pub pieces: Vec<(String, f64)>,
+    /// The id a character no piece covers becomes.
+    pub unk_id: u32,
+    /// `(id, spelling, special)` of every added token.
+    pub added: Vec<(u32, String, bool)>,
+}
+
+/// Reads a Unigram `tokenizer.json` ([`HfUnigramTokenizer`]).
+pub fn read_hf_unigram_tokenizer(bytes: &[u8]) -> Result<HfUnigramTokenizer, HfDirectoryError> {
+    let document = parse(bytes)?;
+    let members = object(&document)?;
+    let model = member(members, "model")
+        .and_then(JsonValue::as_object)
+        .ok_or(HfDirectoryError::Missing("model"))?;
+    if member(model, "type").and_then(JsonValue::as_text) != Some("Unigram") {
+        return Err(HfDirectoryError::Invalid("model.type"));
+    }
+    if boolean(model, "byte_fallback")?.unwrap_or(false) {
+        return Err(HfDirectoryError::Invalid("model.byte_fallback"));
+    }
+    let normalizer = member(members, "normalizer")
+        .and_then(JsonValue::as_object)
+        .ok_or(HfDirectoryError::Missing("normalizer"))?;
+    if member(normalizer, "type").and_then(JsonValue::as_text) != Some("NFKC") {
+        return Err(HfDirectoryError::Invalid("normalizer"));
+    }
+    let pre = member(members, "pre_tokenizer")
+        .and_then(JsonValue::as_object)
+        .ok_or(HfDirectoryError::Missing("pre_tokenizer"))?;
+    if member(pre, "type").and_then(JsonValue::as_text) != Some("Metaspace")
+        || member(pre, "replacement").and_then(JsonValue::as_text) != Some("\u{2581}")
+        || member(pre, "prepend_scheme").and_then(JsonValue::as_text) != Some("never")
+        || boolean(pre, "split")? != Some(true)
+    {
+        return Err(HfDirectoryError::Invalid("pre_tokenizer"));
+    }
+    let unk_id = u32::try_from(required(model, "unk_id")?)
+        .map_err(|_| HfDirectoryError::Invalid("model.unk_id"))?;
+    let mut pieces = Vec::new();
+    for piece in member(model, "vocab")
+        .and_then(JsonValue::as_array)
+        .ok_or(HfDirectoryError::Missing("model.vocab"))?
+    {
+        let [JsonValue::Text(text), score] = piece.as_array().unwrap_or_default() else {
+            return Err(HfDirectoryError::Invalid("model.vocab"));
+        };
+        pieces.push((text.clone(), float(score, "model.vocab")?));
+    }
+    if unk_id as usize >= pieces.len() {
+        return Err(HfDirectoryError::Invalid("model.unk_id"));
+    }
+    let mut added = Vec::new();
+    for token in member(members, "added_tokens")
+        .and_then(JsonValue::as_array)
+        .ok_or(HfDirectoryError::Missing("added_tokens"))?
+    {
+        let token = object(token)?;
+        let text = member(token, "content")
+            .and_then(JsonValue::as_text)
+            .ok_or(HfDirectoryError::Missing("added_tokens.content"))?;
+        let id =
+            u32::try_from(unsigned(token, "id")?.ok_or(HfDirectoryError::Invalid("a token id"))?)
+                .map_err(|_| HfDirectoryError::Invalid("a token id"))?;
+        added.push((
+            id,
+            text.to_owned(),
+            boolean(token, "special")?.unwrap_or(false),
+        ));
+    }
+    Ok(HfUnigramTokenizer {
+        pieces,
+        unk_id,
+        added,
+    })
+}
+
 /// Reads a byte-level BPE `tokenizer.json` into `vocab_size` ids.
 pub fn read_hf_tokenizer(bytes: &[u8], vocab_size: u64) -> Result<HfTokenizer, HfDirectoryError> {
     let document = parse(bytes)?;

@@ -127,6 +127,18 @@ crate's own source package; SQLite itself is in the public domain.
 | `pkg-config` (build) | 0.3.34 | MIT OR Apache-2.0 |
 | `vcpkg` (build) | 0.2.15 | MIT OR Apache-2.0 |
 
+## Unicode normalization crates (`tenta-tokenizer`)
+
+`runtime/crates/tokenizer` normalizes the Polish reranker's text to NFKC with these crates from crates.io, pinned in
+`runtime/Cargo.toml` and `runtime/Cargo.lock` (owner's approval of 2026-12-01). Each crate is distributed under the
+licence named, whose full text ships in the crate's own source package; the normalization tables are derived from the
+Unicode Character Database (see the Unicode section below).
+
+| Crate | Version | Licence |
+| --- | --- | --- |
+| `unicode-normalization` | 0.1.25 | MIT OR Apache-2.0 |
+| `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT |
+
 ## Test photographs (`runtime/crates/tensor-processors/tests/fixtures/images`)
 
 The JPEG and PNG fixtures are derived (resized, cropped, re-encoded, rotated) from two
