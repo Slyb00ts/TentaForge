@@ -837,7 +837,8 @@ pub fn graph_file(file: Vec<u8>, realization: &str) -> ServingResult<(Vec<u8>, b
 /// and a detector its row does not name, are fed the normalised tensor as before. The Apple GPU's row is the graphs whose
 /// median request of three alternated rounds was shorter at one, eight and 32 clients (1 to 10 %); YOLOX-tiny was not
 /// and keeps the tensor (`evidence/TF-P02-104/apple-graphs-against-coreml-20261130.md`, step 18); yolov8n-pose was not at
-/// eight body readers and is with sixteen (1.2 to 3 % at eight clients, 2.6 % at 32 by the median, step 22).
+/// eight body readers and is with sixteen (1.2 to 3 % at eight clients, 2.6 % at 32 by the median, step 22); the palm
+/// detector's and the hand landmarks' cuts 1 to 2.5 % at 32 clients (step 23).
 const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
     (
         NVIDIA_REALIZATION_ID,
@@ -875,6 +876,8 @@ const BYTE_INPUT_DETECTORS: [(&str, &[&str]); 3] = [
             "yunet-v1",
             "scrfd-v1",
             "hsemotion-v1",
+            "mediapipe-palm-v1",
+            "mediapipe-hand-v1",
         ],
     ),
 ];
@@ -939,7 +942,8 @@ fn admitted_width(
 /// HSEmotion, 35 to 44 % less a request with eight and 32 clients and nothing to one; with sixteen body readers since
 /// 2026-12-01, eight seats and a call of eight on YOLOX-tiny (3 to 3.5 % less a request with 32 clients), the face graph
 /// (4 % with eight, 2 % with 32) and HSEmotion (16 % with eight, 7 % with 32), where YuNet was slower and SCRFD and the
-/// pose graph within 1 % either way). The CPU
+/// pose graph within 1 % either way); the palm detector's and the hand landmarks' cuts with eight seats since 2026-12-01
+/// (against one: 31 to 33 % less a request with eight clients, 50 to 58 % with 32; against four: up to 6 % with 32). The CPU
 /// backend runs a call's requests one after another, so seats beyond one buy nothing there and are
 /// not taken; the PP-OCR detector keeps one seat on the Apple GPU, where four of its seats do not fit
 /// the graph account beside the other models. The recognition
@@ -1011,7 +1015,13 @@ const OVERLAPPED_DETECTORS: [(&str, u32, &[&str]); 4] = [
     (
         APPLE_GPU_REALIZATION_ID,
         8,
-        &["yolox-v1", "yolo-face-v1", "hsemotion-v1"],
+        &[
+            "yolox-v1",
+            "yolo-face-v1",
+            "hsemotion-v1",
+            "mediapipe-palm-v1",
+            "mediapipe-hand-v1",
+        ],
     ),
 ];
 
@@ -3313,7 +3323,16 @@ mod tests {
             .filter(|profile| super::family_of_digest(&profile.fingerprints[0], apple) == (8, 8))
             .map(|profile| profile.name)
             .collect();
-        assert_eq!(eight, ["yolox-v1", "yolo-face-v1", "hsemotion-v1"]);
+        assert_eq!(
+            eight,
+            [
+                "yolox-v1",
+                "yolo-face-v1",
+                "hsemotion-v1",
+                "mediapipe-palm-v1",
+                "mediapipe-hand-v1"
+            ]
+        );
         assert_eq!(
             super::family_of_digest(&PPOCR_REC_PICK_SOURCE, apple),
             (1, 8)
@@ -3777,7 +3796,9 @@ mod tests {
                 "ppocr-det-v1",
                 "yolo-face-v1",
                 "yolo-pose-v1",
-                "hsemotion-v1"
+                "hsemotion-v1",
+                "mediapipe-palm-v1",
+                "mediapipe-hand-v1"
             ]
         );
         // AMD's row: every detector it measured, MoveNet's cut file included (its served cells, 2026-12-01)
