@@ -780,9 +780,13 @@ pub(crate) fn plan_fields(answer: &[Role]) -> String {
 }
 
 /// The detection profiles whose detections and text held against the exact `f32` convolutions with `f16` operand pairs (the accuracy
-/// guard of `evidence/TF-P02-104/graph-conv-tensor-core-sm86-20261104.md`): a file one of them lists runs its convolutions on the
-/// matrix unit where nothing is written. Every other graph (a voice, a file no profile lists or not measured) keeps the exact kernels.
-const SIXTEEN_BIT_CONV_PROFILES: &[&str] = &["yolox-v1", "ppocr-det-v1"];
+/// guard of `evidence/TF-P02-104/graph-conv-tensor-core-sm86-20261104.md`; YOLOv8n-pose and YOLOv11n-face since 2026-12-01, the guard of
+/// `9d0a645ff` and served cells on sm_86 and the GB10 that do not lose with the matrix unit's split,
+/// `evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`): a file one of them lists runs its convolutions on the matrix
+/// unit where nothing is written. Every other detection graph (a file no profile lists or not measured) keeps the exact kernels; a
+/// speech graph takes [`SPEECH_OPERANDS`] instead.
+const SIXTEEN_BIT_CONV_PROFILES: &[&str] =
+    &["yolox-v1", "ppocr-det-v1", "yolo-pose-v1", "yolo-face-v1"];
 
 /// **The compute-precision plan of a graph load** (ABI 22): the format its convolutions multiply their operands in, as the
 /// two activation roles. An operator's `--precision exact` requires `f32`; otherwise the graph's own default is preferred:
@@ -821,7 +825,7 @@ pub(crate) const ONE_OPERAND_TERM: u64 = 1;
     not(test),
     expect(
         dead_code,
-        reason = "the 16-bit words are the default's candidates, chosen by the served gate"
+        reason = "the words the default does not name stay the served gate's candidates"
     )
 )]
 pub(crate) enum SpeechOperands {
@@ -833,12 +837,14 @@ pub(crate) enum SpeechOperands {
     OneTerm,
 }
 
-/// **A speech graph's default operands** (the owner's decision of 2026-12-01): 16-bit operands with `f32` sums only once the
+/// **A speech graph's default operands** (the owner's decision of 2026-12-01): 16-bit operands with `f32` sums once the
 /// sound-quality gate (the served audio against the `f32` road, ONNX Runtime's TF32 default the bar) held on the backends
-/// that compute them; until then `f32`. Only the graphs that take it ([`load_graph_at`](crate::load_graph_at)'s `speech`: the
-/// Supertonic estimator and vocoder; the duration predictor and the text encoder move a clip's length) are sent it.
+/// that compute them. The pairs since 2026-12-01: they hold the bar on the GB10 and on sm_86 and are the fastest word that does
+/// (one term fails it), with the matrix unit's split (`evidence/TF-P02-104/conv-pairs-default-pose-face-voice-20261201.md`); the
+/// Apple GPU answers them with its exact kernels. Only the graphs that take it ([`load_graph_at`](crate::load_graph_at)'s `speech`:
+/// the Supertonic estimator and vocoder; the duration predictor and the text encoder move a clip's length) are sent it.
 /// `--precision exact` requires `f32` either way.
-const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::Exact;
+const SPEECH_OPERANDS: SpeechOperands = SpeechOperands::Pairs;
 
 /// **The plan of a speech graph that takes the speech default**: `operands` as [`SpeechOperands`] names them, and `f32`
 /// required under `--precision exact`.
@@ -2400,7 +2406,10 @@ mod tests {
         };
         let mut half = 0;
         for profile in tenta_serving::graph::DETECTION_PROFILES {
-            let sixteen = matches!(profile.name, "yolox-v1" | "ppocr-det-v1");
+            let sixteen = matches!(
+                profile.name,
+                "yolox-v1" | "ppocr-det-v1" | "yolo-pose-v1" | "yolo-face-v1"
+            );
             assert_eq!(
                 encodings(&super::graph_plan_of(Some(profile.name), &default)),
                 preferred(if sixteen { FP16 } else { F32_ACTIVATION }),
@@ -2415,7 +2424,7 @@ mod tests {
             );
             half += usize::from(sixteen);
         }
-        assert_eq!(half, 2, "both measured profiles are detection profiles");
+        assert_eq!(half, 4, "every measured profile is a detection profile");
         assert_eq!(
             encodings(&super::graph_plan_of(None, &default)),
             preferred(F32_ACTIVATION)
@@ -2429,13 +2438,14 @@ mod tests {
         );
     }
 
-    /// **A speech graph's plan** (ADR-0050 amendment of 2026-12-01): one binary16 term an operand where the default is on,
-    /// `f32` while it is off (until the sound-quality gate holds), `f32` required under `--precision exact` either way; the
-    /// file's detection profile is no argument of it.
+    /// **A speech graph's plan** (ADR-0050 amendment of 2026-12-01 and its note of the pairs default): each word's plan as
+    /// [`SpeechOperands`] names it, the default the pairs (`FP16` preferred, no term count), `f32` required under
+    /// `--precision exact` either way; the file's detection profile is no argument of it.
     ///
-    /// **Mutation.** Send the pair road's term count (`0`) for a voice: the first assertion fails.
+    /// **Mutation.** Send the pair road's term count (`0`) for one term: the first assertion fails. Put the default back to
+    /// `Exact`: the last assertion fails.
     #[test]
-    fn a_speech_graph_takes_one_operand_term_where_its_default_is_on() {
+    fn a_speech_graph_takes_the_pairs_by_default() {
         let encodings = |plan: &[Role]| -> Vec<(u32, u32)> {
             plan.iter()
                 .map(|entry| (entry.requirement, entry.encoding))
@@ -2476,10 +2486,15 @@ mod tests {
                 vec![(Role::REQUIRED, F32_ACTIVATION); 2]
             );
         }
-        assert_eq!(
-            super::graph_plan(b"a voice's graph", true, &default),
-            super::speech_plan_of(super::SPEECH_OPERANDS, &default)
-        );
+        let voice = super::graph_plan(b"a voice's graph", true, &default);
+        assert_eq!(voice.len(), 2);
+        for entry in &voice {
+            assert_eq!(
+                (entry.requirement, entry.encoding, entry.parameters),
+                (Role::PREFERRED, FP16, [0; 4]),
+                "a voice's default is the pairs"
+            );
+        }
     }
 
     /// **Only the NVIDIA realization is sent a graph plan**, so the configuration pin of a graph on the CPU, AMD or Apple backend is untouched.
