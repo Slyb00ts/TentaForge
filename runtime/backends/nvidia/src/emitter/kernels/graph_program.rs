@@ -299,6 +299,58 @@ pub(crate) fn emit_load(k: &mut KernelBuilder, guard: &str, value: Reg, at: &str
     }
 }
 
+/// **A load issued a stage ahead of its use** (the staging loops of the tiled Convs and MatMuls): where it lands, and where it is widened.
+/// At [`Stored::F32`] the element lands in its `f32` register `value` itself; at [`Stored::F16`] it lands in a 16-bit register `raw` of its
+/// own and is widened exactly into `value` by [`Ahead::widen`] where the stage stages it, so no instruction waits for the load while the
+/// products of the stage before it run (a `cvt.f32.f16` written beside its `ld.global.b16` is a wait on memory). A load skipped by its
+/// guard holds `+0.0` at both widths.
+#[derive(Clone, Copy)]
+pub(crate) struct Ahead {
+    /// The `f32` register the staged value is read from.
+    pub value: Reg,
+    /// The register the load lands in: `value` itself at `binary32`, a 16-bit register at `binary16`.
+    pub raw: Reg,
+    /// The operand's stored width.
+    pub width: Stored,
+}
+
+impl Ahead {
+    /// A load ahead of `value`, stored at `width`.
+    pub(crate) fn new(k: &mut KernelBuilder, value: Reg, width: Stored) -> Self {
+        let raw = match width {
+            Stored::F32 => value,
+            Stored::F16 => k.reg(RegClass::B16),
+        };
+        Self { value, raw, width }
+    }
+
+    /// The register's `+0.0` before a guarded load: `mov.f32` at `binary32` (the line the kernels have always written), `mov.b16` at
+    /// `binary16`.
+    pub(crate) fn zero(&self, k: &mut KernelBuilder) {
+        let line = match self.width {
+            Stored::F32 => format!("mov.f32 {}, 0f00000000;", self.value),
+            Stored::F16 => format!("mov.b16 {}, 0;", self.raw),
+        };
+        k.line(line);
+    }
+
+    /// The load from `at` (an address expression), every line under `guard`: `ld.global.f32` into `value`, or `ld.global.b16` into `raw`.
+    pub(crate) fn load(&self, k: &mut KernelBuilder, guard: &str, at: &str) {
+        let line = match self.width {
+            Stored::F32 => format!("{guard}ld.global.f32 {}, [{at}];", self.value),
+            Stored::F16 => format!("{guard}ld.global.b16 {}, [{at}];", self.raw),
+        };
+        k.line(line);
+    }
+
+    /// Widens a `binary16` load into `value` (`cvt.f32.f16`, exact); nothing at `binary32`.
+    pub(crate) fn widen(&self, k: &mut KernelBuilder) {
+        if self.width == Stored::F16 {
+            k.line(format!("cvt.f32.f16 {}, {};", self.value, self.raw));
+        }
+    }
+}
+
 /// Stores the `f32` register `value` at `at` (an address expression) at `width`: one `st.global.f32`, or the value clamped to
 /// `±65504` (a NaN kept: `min.NaN`, `max.NaN`), rounded once to nearest even and stored as `binary16`. `guard` predicates every line.
 pub(crate) fn emit_store(k: &mut KernelBuilder, guard: &str, at: &str, value: Reg, width: Stored) {
@@ -1317,18 +1369,26 @@ pub fn conv_tile3_f32(
         global: Reg,
         shared: Reg,
         stored: Reg,
-        value: Reg,
+        ahead: Ahead,
     }
     let in_group = u(&mut k);
     let mut w_load = Vec::new();
     for q in 0..w_loads {
+        let (ok, channel, global, shared, stored) = (
+            pred(&mut k),
+            u(&mut k),
+            rd(&mut k),
+            rd(&mut k),
+            pred(&mut k),
+        );
+        let value = f32r(&mut k);
         let load = Load {
-            ok: pred(&mut k),
-            channel: u(&mut k),
-            global: rd(&mut k),
-            shared: rd(&mut k),
-            stored: pred(&mut k),
-            value: f32r(&mut k),
+            ok,
+            channel,
+            global,
+            shared,
+            stored,
+            ahead: Ahead::new(&mut k, value, Stored::F32),
         };
         let i = u(&mut k);
         k.line(format!("add.u32 {i}, {tid}, {};", q * GRAPH_KERNEL_BLOCK));
@@ -1359,13 +1419,21 @@ pub fn conv_tile3_f32(
     }
     let mut x_load = Vec::new();
     for q in 0..x_loads {
+        let (ok, channel, global, shared, stored) = (
+            pred(&mut k),
+            u(&mut k),
+            rd(&mut k),
+            rd(&mut k),
+            pred(&mut k),
+        );
+        let value = f32r(&mut k);
         let load = Load {
-            ok: pred(&mut k),
-            channel: u(&mut k),
-            global: rd(&mut k),
-            shared: rd(&mut k),
-            stored: pred(&mut k),
-            value: f32r(&mut k),
+            ok,
+            channel,
+            global,
+            shared,
+            stored,
+            ahead: Ahead::new(&mut k, value, x_width),
         };
         let i = u(&mut k);
         k.line(format!("add.u32 {i}, {tid}, {};", q * GRAPH_KERNEL_BLOCK));
@@ -1403,14 +1471,14 @@ pub fn conv_tile3_f32(
             "shl.b64 {step_x}, {step_x}, {};",
             x_width.bytes().trailing_zeros()
         ));
-        for (loads, step, width) in [(&w_load, step_w, Stored::F32), (&x_load, step_x, x_width)] {
+        for (loads, step) in [(&w_load, step_w), (&x_load, step_x)] {
             for load in loads {
                 k.line(format!("add.u32 {t}, {base}, {};", load.channel));
                 k.line(format!("setp.lt.u32 {live}, {t}, {channels};"));
                 k.line(format!("and.pred {live}, {live}, {};", load.ok));
-                k.line(format!("mov.f32 {}, 0f00000000;", load.value));
+                load.ahead.zero(k);
                 k.line(format!("add.u64 {at}, {}, {step};", load.global));
-                emit_load(k, &format!("@{live} "), load.value, &at.to_string(), width);
+                load.ahead.load(k, &format!("@{live} "), &at.to_string());
             }
         }
     };
@@ -1439,9 +1507,10 @@ pub fn conv_tile3_f32(
     k.line(format!("setp.ge.u32 {done}, {c0}, {channels};"));
     k.line(format!("@{done} bra LEPI;"));
     for load in w_load.iter().chain(&x_load) {
+        load.ahead.widen(&mut k);
         k.line(format!(
             "@{} st.shared.f32 [{}], {};",
-            load.stored, load.shared, load.value
+            load.stored, load.shared, load.ahead.value
         ));
     }
     k.line("bar.sync 0;");
@@ -2505,29 +2574,33 @@ fn conv_pointwise_shaped(
     };
     // the next chunk's values are loaded into registers while this chunk computes (the loads of a chunk past the channels are all predicated off)
     let (tap_c, tap_x) = (r(&mut k), r(&mut k));
-    let pre_a: Vec<Reg> = (0..a_loads).map(|_| f32r(&mut k)).collect();
-    let pre_b: Vec<Reg> = (0..b_loads).map(|_| f32r(&mut k)).collect();
+    let pre_a: Vec<Ahead> = (0..a_loads)
+        .map(|_| {
+            let value = f32r(&mut k);
+            Ahead::new(&mut k, value, widths.w)
+        })
+        .collect();
+    let pre_b: Vec<Ahead> = (0..b_loads)
+        .map(|_| {
+            let value = f32r(&mut k);
+            Ahead::new(&mut k, value, widths.x)
+        })
+        .collect();
     let emit_loads = |k: &mut KernelBuilder, base: Reg| {
         for q in 0..a_loads as usize {
             k.line(format!("add.u32 {kg}, {kc}, {base};"));
             k.line(format!("setp.lt.u32 {ok_load}, {kg}, {kend};"));
             k.line(format!("and.pred {ok_load}, {ok_load}, {};", a_ok[q]));
-            k.line(format!("mov.f32 {}, 0f00000000;", pre_a[q]));
+            pre_a[q].zero(k);
             emit_stored_address(k, tmp64, a_global[q], base, widths.w);
-            emit_load(
-                k,
-                &format!("@{ok_load} "),
-                pre_a[q],
-                &tmp64.to_string(),
-                widths.w,
-            );
+            pre_a[q].load(k, &format!("@{ok_load} "), &tmp64.to_string());
         }
         for q in 0..b_loads {
             k.line(format!("add.u32 {kg}, {bki}, {};", b_rows * q));
             k.line(format!("add.u32 {kg}, {kg}, {base};"));
             k.line(format!("setp.lt.u32 {ok_load}, {kg}, {kend};"));
             k.line(format!("and.pred {ok_load}, {ok_load}, {b_ok};"));
-            k.line(format!("mov.f32 {}, 0f00000000;", pre_b[q as usize]));
+            pre_b[q as usize].zero(k);
             if rowconv {
                 // the sum's step kg is channel kg / kw, column kg % kw: the element sits at channel * row + column * dilation
                 k.line(format!("div.u32 {tap_c}, {kg}, {kernel_w};"));
@@ -2543,13 +2616,7 @@ fn conv_pointwise_shaped(
                 widths.x.bytes().trailing_zeros()
             ));
             k.line(format!("add.u64 {tmp64}, {tmp64}, {b_global};"));
-            emit_load(
-                k,
-                &format!("@{ok_load} "),
-                pre_b[q as usize],
-                &tmp64.to_string(),
-                widths.x,
-            );
+            pre_b[q as usize].load(k, &format!("@{ok_load} "), &tmp64.to_string());
         }
     };
     emit_loads(&mut k, k0);
@@ -2558,10 +2625,18 @@ fn conv_pointwise_shaped(
     k.line(format!("@{past} bra LEPI;"));
     // stage the weights and the input
     for q in 0..a_loads as usize {
-        k.line(format!("st.shared.f32 [{}], {};", a_shared[q], pre_a[q]));
+        pre_a[q].widen(&mut k);
+        k.line(format!(
+            "st.shared.f32 [{}], {};",
+            a_shared[q], pre_a[q].value
+        ));
     }
     for q in 0..b_loads as usize {
-        k.line(format!("st.shared.f32 [{}], {};", b_shared[q], pre_b[q]));
+        pre_b[q].widen(&mut k);
+        k.line(format!(
+            "st.shared.f32 [{}], {};",
+            b_shared[q], pre_b[q].value
+        ));
     }
     k.line("bar.sync 0;");
     k.line(format!("add.u32 {knext}, {k0}, {POINTWISE_CHUNK};"));
@@ -8462,9 +8537,90 @@ mod tests {
         }
     }
 
+    /// The source operands of a PTX line (every operand after the first, braces and the address's brackets stripped).
+    fn sources(line: &str) -> Vec<&str> {
+        let body = line.trim().trim_end_matches(';');
+        let operands = body
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest);
+        let operands = if body.starts_with('@') {
+            operands
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest)
+        } else {
+            operands
+        };
+        operands
+            .split(',')
+            .skip(1)
+            .map(|operand| {
+                operand
+                    .trim()
+                    .trim_matches(|c| matches!(c, '{' | '}' | '[' | ']'))
+            })
+            .collect()
+    }
+
+    /// The destination of a PTX line (its first operand, a guard skipped).
+    fn destination(line: &str) -> &str {
+        let body = line.trim();
+        let body = if body.starts_with('@') {
+            body.split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest)
+        } else {
+            body
+        };
+        body.split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest)
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+    }
+
+    /// **Every `binary16` load of `text` is read as a value**: the register each `ld.global.b16` lands in is the source of a
+    /// `cvt.f32.f16` (widened exactly), or of a `mov.b32` pair whose register a `min.NaN.f16x2` reads (a matrix unit's operand split
+    /// into its terms in its own type). The register of a load that is neither is the error.
+    fn every_half_load_is_read(text: &str) -> Result<(), String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let read_by = |register: &str, op: &str| {
+            lines
+                .iter()
+                .filter(|line| line.contains(op))
+                .any(|line| sources(line).contains(&register))
+        };
+        for load in lines.iter().filter(|line| line.contains("ld.global.b16")) {
+            let register = destination(load);
+            let split = lines
+                .iter()
+                .filter(|line| line.contains("mov.b32") && sources(line).contains(&register))
+                .any(|pair| read_by(destination(pair), "min.NaN.f16x2"));
+            if !read_by(register, "cvt.f32.f16") && !split {
+                return Err(register.to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// **The check of the `binary16` loads finds a load left unread**: a load whose register no `cvt.f32.f16` widens and no split reads
+    /// is named; a widened one, a split one and a guarded one pass.
+    #[test]
+    fn the_half_load_check_names_a_load_left_unread() {
+        let widened = "@%p1 ld.global.b16 %rs1, [%rd2];\n\tcvt.f32.f16 %f3, %rs1;";
+        assert_eq!(every_half_load_is_read(widened), Ok(()));
+        let split = "ld.global.b16 %rs1, [%rd2];\nld.global.b16 %rs2, [%rd3];\nmov.b32 %r4, {%rs1, %rs2};\n\
+                     min.NaN.f16x2 %r5, %r4, %r6;";
+        assert_eq!(every_half_load_is_read(split), Ok(()));
+        let unread = "ld.global.b16 %rs1, [%rd2];\ncvt.f32.f16 %f3, %rs2;";
+        assert_eq!(every_half_load_is_read(unread), Err("%rs1".to_owned()));
+        let unsplit =
+            "ld.global.b16 %rs1, [%rd2];\nmov.b32 %r4, {%rs1, %rs2};\nst.shared.b32 [%rd5], %r4;";
+        assert_eq!(every_half_load_is_read(unsplit), Err("%rs1".to_owned()));
+    }
+
     /// **A stored width changes only what it names** (ADR-0045 amendment of 2026-12-02, stored width): every kernel's text at no width,
     /// and at every width `binary32`, is the one text under the old name with no `binary16` global access; at `binary16` the name gains `_s` and
-    /// a letter an operand, the loads are `ld.global.b16` widened by `cvt.f32.f16`, the stores clamp to ±65504 keeping a NaN
+    /// a letter an operand, every `ld.global.b16` lands in a register a `cvt.f32.f16` widens (or a matrix unit's operand split into its terms as `binary16`), the stores clamp to ±65504 keeping a NaN
     /// (`min.NaN.f32`/`max.NaN.f32`) and round by `cvt.rn.f16.f32` before `st.global.b16`; a width past the kernel's activation operands
     /// is refused.
     ///
@@ -8590,10 +8746,10 @@ mod tests {
                 assert!(text.contains(line), "{name}: {line}");
             }
             if *loads {
-                assert!(
-                    text.contains("ld.global.b16") && text.contains("cvt.f32.f16"),
-                    "{name}"
-                );
+                assert!(text.contains("ld.global.b16"), "{name}");
+                if let Err(register) = every_half_load_is_read(text) {
+                    panic!("{name}: the binary16 load into {register} is never widened or split");
+                }
             }
             assert!(matches!(
                 build(&vec![Stored::F16; operands + 1]),

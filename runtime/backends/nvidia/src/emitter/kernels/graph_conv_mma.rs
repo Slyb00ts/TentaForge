@@ -29,7 +29,7 @@
 //! output pixel and the tap.
 
 use super::graph_program::{
-    CONV_WORDS, ChainStep, Stored, conv_operands, emit_chain_steps, emit_load, emit_store,
+    Ahead, CONV_WORDS, ChainStep, Stored, conv_operands, emit_chain_steps, emit_load, emit_store,
     emit_stored_address, stored_name, tail_inputs, tail_width, width_of,
 };
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -381,7 +381,10 @@ pub struct ConvTail {
 /// out`, words [`CONV_WORDS`]; launch [`conv_mma_threads`] of the same tile in blocks of [`CONV_MMA_BLOCK`]. With a `tail` the kernel also runs that chain on
 /// each output element and writes the chain's result (see [`ConvTail`]); the Conv's sums and the chain's operations are exactly those of the two
 /// kernels it replaces. `widths` are the stored widths of `x`, `out` and the tail's inputs ([`conv_operands`], [`Stored`]): a `binary16` input
-/// is widened exactly as it is loaded, so its pair's remainder term is zero and its sums are those of the `binary32` kernel on the same values.
+/// is rounded into its terms in `binary16` (`hi` clamped to ±65504, `lo = h - hi`), the bits the `binary32` road gives its widened value, so
+/// its sums are those of the `binary32` kernel on the same values. Its remainder is `+0` but for an infinity or a NaN, and a stage whose
+/// every staged remainder of the input is `+0` (the barrier's OR) skips the products `x_lo * w_hi`: their terms are exact zeros (or a NaN where
+/// `w_hi` is one, which `x_hi * w_hi` carries too) and an accumulator is never `-0`, so no bit moves.
 ///
 /// # Errors
 /// A builder error, or more widths than activation operands.
@@ -965,12 +968,13 @@ fn mma_kernel(
         pred(&mut k),
     );
     let addr = rd(&mut k);
-    let loaded_x: Vec<[Reg; 2]> = (0..pixel_slots)
-        .map(|_| [f32r(&mut k), f32r(&mut k)])
-        .collect();
-    let loaded_w: Vec<[Reg; 2]> = (0..filter_slots)
-        .map(|_| [f32r(&mut k), f32r(&mut k)])
-        .collect();
+    // a load lands a stage ahead of its staging (a `binary16` one in a register of its own, [`Ahead`])
+    let ahead = |k: &mut KernelBuilder, width: Stored| -> [Ahead; 2] {
+        let pair = [f32r(k), f32r(k)];
+        pair.map(|value| Ahead::new(k, value, width))
+    };
+    let loaded_x: Vec<[Ahead; 2]> = (0..pixel_slots).map(|_| ahead(&mut k, widths.x)).collect();
+    let loaded_w: Vec<[Ahead; 2]> = (0..filter_slots).map(|_| ahead(&mut k, widths.w)).collect();
     let emit_loads = |k: &mut KernelBuilder, base: Reg| {
         k.line(format!("mad.lo.u32 {}, {kp}, 2, {base};", kk[0]));
         k.line(format!("add.u32 {}, {}, 1;", kk[1], kk[0]));
@@ -1001,7 +1005,7 @@ fn mma_kernel(
         for i in 0..pixel_slots {
             for e in 0..2 {
                 let v = loaded_x[i][e];
-                k.line(format!("mov.f32 {v}, 0f00000000;"));
+                v.zero(k);
                 k.line(format!("add.u32 {row}, {}, {};", row0[i], dy[e]));
                 k.line(format!("add.u32 {col}, {}, {};", col0[i], dx[e]));
                 k.line(format!("setp.lt.u32 {ok}, {row}, {height};"));
@@ -1013,20 +1017,20 @@ fn mma_kernel(
                 k.line(format!("add.u32 {idx}, {idx}, {};", image_base[i]));
                 k.line(format!("add.u32 {idx}, {idx}, {};", coff[e]));
                 emit_stored_address(k, addr, x, idx, widths.x);
-                emit_load(k, &format!("@{ok} "), v, &addr.to_string(), widths.x);
+                v.load(k, &format!("@{ok} "), &addr.to_string());
             }
         }
         for i in 0..filter_slots {
             for e in 0..2 {
                 let v = loaded_w[i][e];
-                k.line(format!("mov.f32 {v}, 0f00000000;"));
+                v.zero(k);
                 k.line(format!(
                     "and.pred {ok}, {}, {};",
                     filter_valid[i], kvalid[e]
                 ));
                 k.line(format!("add.u32 {idx}, {}, {};", filter_base[i], kk[e]));
                 emit_stored_address(k, addr, w, idx, widths.w);
-                emit_load(k, &format!("@{ok} "), v, &addr.to_string(), widths.w);
+                v.load(k, &format!("@{ok} "), &addr.to_string());
             }
         }
     };
@@ -1045,8 +1049,52 @@ fn mma_kernel(
         f: [f32r(&mut k), f32r(&mut k)],
         packed: r32(&mut k),
     });
-    for (values, hi_at) in [(&loaded_x, x_tile), (&loaded_w, w_tile)] {
-        for (i, two) in values.iter().enumerate() {
+    // a `binary16` operand staged as binary16 terms is rounded in its own type: `hi = clamp(h)` to ±65504 and `lo = h - hi`, the bits
+    // of the `binary32` road on its widened value (a finite value is its own term and its remainder `+0`, an infinity ±65504 and the
+    // infinity, a NaN the canonical NaN in both terms), with no conversion
+    let half_terms =
+        operands != ConvMmaOperands::Brain && (widths.x == Stored::F16 || widths.w == Stored::F16);
+    let bounds = half_terms.then(|| {
+        let (top, bottom, raw) = (r32(&mut k), r32(&mut k), r32(&mut k));
+        k.line(format!("mov.b32 {top}, 0x7bff7bff;"));
+        k.line(format!("mov.b32 {bottom}, 0xfbfffbff;"));
+        (top, bottom, raw)
+    });
+    // a `binary16` input's remainders are `+0` but for an infinity or a NaN: a stage whose every remainder of the block's input is `+0`
+    // skips the products `x_lo * w_hi` (the barrier's OR of the threads' remainder bits), whose terms are exact zeros (or a NaN where
+    // `w_hi` is one, and `x_hi * w_hi` is then that NaN too): an accumulator is `+0` or nonzero, never `-0`, so adding them moves no bit
+    let lean = (pair && widths.x == Stored::F16).then(|| (r32(&mut k), pred(&mut k), pred(&mut k)));
+    if let Some((bits, _, _)) = lean {
+        k.line(format!("mov.b32 {bits}, 0;"));
+    }
+    for (values, hi_at, width) in [(&loaded_x, x_tile, widths.x), (&loaded_w, w_tile, widths.w)] {
+        let x_operand = hi_at == x_tile;
+        for (i, ahead) in values.iter().enumerate() {
+            let at = hi_at + i as u32 * 8 * ROW_BYTES;
+            if let Some((top, bottom, raw)) = bounds.filter(|_| width == Stored::F16) {
+                k.line(format!(
+                    "mov.b32 {raw}, {{{}, {}}};",
+                    ahead[0].raw, ahead[1].raw
+                ));
+                k.line(format!("min.NaN.f16x2 {packed}, {raw}, {top};"));
+                k.line(format!("max.NaN.f16x2 {packed}, {packed}, {bottom};"));
+                k.line(format!("st.shared.b32 [{stage_a}+{at}], {packed};"));
+                if pair {
+                    k.line(format!("sub.rn.f16x2 {raw}, {raw}, {packed};"));
+                    k.line(format!(
+                        "st.shared.b32 [{stage_a}+{}], {raw};",
+                        lo_offset + at
+                    ));
+                    if let Some((bits, _, _)) = lean.filter(|_| x_operand) {
+                        k.line(format!("or.b32 {bits}, {bits}, {raw};"));
+                    }
+                }
+                continue;
+            }
+            for one in ahead {
+                one.widen(&mut k);
+            }
+            let two = [ahead[0].value, ahead[1].value];
             if operands == ConvMmaOperands::Brain {
                 k.line(format!(
                     "cvt.rn.bf16x2.f32 {packed}, {}, {};",
@@ -1062,21 +1110,23 @@ fn mma_kernel(
                     clamp[1], clamp[0]
                 ));
             }
-            k.line(format!(
-                "st.shared.b32 [{stage_a}+{}], {packed};",
-                hi_at + i as u32 * 8 * ROW_BYTES
-            ));
+            k.line(format!("st.shared.b32 [{stage_a}+{at}], {packed};"));
             if let Some(lo_regs) = &lo_regs {
-                emit_residual(&mut k, two, packed, lo_regs);
+                emit_residual(&mut k, &two, packed, lo_regs);
                 k.line(format!(
                     "st.shared.b32 [{stage_a}+{}], {};",
-                    lo_offset + hi_at + i as u32 * 8 * ROW_BYTES,
+                    lo_offset + at,
                     lo_regs.packed
                 ));
             }
         }
     }
-    k.line("bar.sync 0;");
+    if let Some((bits, mine, any)) = lean {
+        k.line(format!("setp.ne.b32 {mine}, {bits}, 0;"));
+        k.line(format!("bar.red.or.pred {any}, 0, {mine};"));
+    } else {
+        k.line("bar.sync 0;");
+    }
     k.line(format!("add.u32 {knext}, {kbase}, {STAGE_K};"));
     emit_loads(&mut k, knext);
     // two 16-steps of k
@@ -1132,6 +1182,28 @@ fn mma_kernel(
             }
             continue;
         }
+        // the lean road (every remainder of the stage's input `+0`): the products of `x_hi` alone, in the same order; the vote is the
+        // barrier's reduction, the same in every thread of the block, so its branch is uniform (`bra.uni`)
+        if let Some((_, _, any)) = lean {
+            for (nt, frag) in b_lo.iter().enumerate() {
+                let base = lo_offset + nt as u32 * 8 * ROW_BYTES + ks * 32;
+                k.line(format!("ld.shared.b32 {}, [{frag_b}+{base}];", frag[0]));
+                k.line(format!(
+                    "ld.shared.b32 {}, [{frag_b}+{}];",
+                    frag[1],
+                    base + 16
+                ));
+            }
+            k.line(format!("@{any} bra.uni LFULL{ks};"));
+            for mt in 0..2 {
+                for nt in 0..fragments {
+                    k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b_lo[nt], acc[mt][nt])?;
+                    k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b[nt], acc[mt][nt])?;
+                }
+            }
+            k.line(format!("bra.uni LDONE{ks};"));
+            k.label(&format!("LFULL{ks}"))?;
+        }
         for (mt, frag) in a_lo.iter().enumerate() {
             let base = lo_offset + mt as u32 * 16 * ROW_BYTES + ks * 32;
             k.line(format!("ld.shared.b32 {}, [{frag_a}+{base}];", frag[0]));
@@ -1151,14 +1223,16 @@ fn mma_kernel(
                 base + 8 * ROW_BYTES + 16
             ));
         }
-        for (nt, frag) in b_lo.iter().enumerate() {
-            let base = lo_offset + nt as u32 * 8 * ROW_BYTES + ks * 32;
-            k.line(format!("ld.shared.b32 {}, [{frag_b}+{base}];", frag[0]));
-            k.line(format!(
-                "ld.shared.b32 {}, [{frag_b}+{}];",
-                frag[1],
-                base + 16
-            ));
+        if lean.is_none() {
+            for (nt, frag) in b_lo.iter().enumerate() {
+                let base = lo_offset + nt as u32 * 8 * ROW_BYTES + ks * 32;
+                k.line(format!("ld.shared.b32 {}, [{frag_b}+{base}];", frag[0]));
+                k.line(format!(
+                    "ld.shared.b32 {}, [{frag_b}+{}];",
+                    frag[1],
+                    base + 16
+                ));
+            }
         }
         for mt in 0..2 {
             for nt in 0..fragments {
@@ -1166,6 +1240,9 @@ fn mma_kernel(
                 k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b_lo[nt], acc[mt][nt])?;
                 k.mma_f16_m16n8k16_to(acc[mt][nt], a[mt], b[nt], acc[mt][nt])?;
             }
+        }
+        if lean.is_some() {
+            k.label(&format!("LDONE{ks}"))?;
         }
     }
     k.line("bar.sync 0;");
@@ -1383,6 +1460,68 @@ mod tests {
         assert_eq!(matmul_mma_blocks(96, 90, 8), 8 * 2 * 2);
         assert_eq!(matmul_mma_blocks(1, 1, 1), 1);
         assert_eq!(matmul_mma_blocks(65, 64, 3), 3 * 2);
+    }
+
+    /// **A `binary16` input of the half pairs is staged in its own type and skips its zero remainders' products by a block's vote**: the
+    /// input's terms are clamped and subtracted as `f16x2` (no `cvt.f32.f16` for it), the stage's barrier is `bar.red.or.pred` over the
+    /// remainders' bits, and each 16-step has a lean road of two products a fragment beside the full road of three. A `binary32` input
+    /// keeps `bar.sync` and three products a fragment, and the one-term modes keep their one.
+    ///
+    /// **Mutation.** Vote with `bar.sync`, drop the full road, take the lean road for a `binary32` input or for a one-term mode, or widen
+    /// the input before rounding it: a count or a pattern below fails.
+    #[test]
+    fn a_half_input_of_the_pairs_skips_its_zero_remainders_by_a_vote() {
+        use crate::emitter::kernels::graph_program::Stored::{F16, F32};
+        for tile in CONV_MMA_TILES {
+            let fragments = tile.warp_fragments() as usize;
+            let half = conv_mma(
+                Target::Sm121a,
+                ConvMmaOperands::HalfPair,
+                tile,
+                None,
+                &[F16, F32],
+            )
+            .expect("kernel");
+            let text = half.image.text();
+            assert_eq!(text.matches("bar.red.or.pred").count(), 1, "{tile:?}");
+            assert_eq!(
+                text.matches("mma.sync.aligned.").count(),
+                2 * (2 * 2 + 2 * 3) * fragments,
+                "{tile:?}"
+            );
+            assert!(text.contains("min.NaN.f16x2") && text.contains("sub.rn.f16x2"));
+            // only the weights' remainders unpack a pair: the input is never widened
+            let plain = conv_mma(Target::Sm121a, ConvMmaOperands::HalfPair, tile, None, &[])
+                .expect("kernel");
+            assert_eq!(
+                text.matches("cvt.f32.f16").count(),
+                plain.image.text().matches("cvt.f32.f16").count() * tile.filters() as usize
+                    / (tile.pixels() + tile.filters()) as usize,
+                "{tile:?}"
+            );
+            let wide = conv_mma(
+                Target::Sm121a,
+                ConvMmaOperands::HalfPair,
+                tile,
+                None,
+                &[F32, F16],
+            )
+            .expect("kernel");
+            let text = wide.image.text();
+            assert!(!text.contains("bar.red"), "{tile:?}");
+            assert_eq!(
+                text.matches("mma.sync.aligned.").count(),
+                2 * 2 * 3 * fragments
+            );
+            for operands in [ConvMmaOperands::Half, ConvMmaOperands::Brain] {
+                let one =
+                    conv_mma(Target::Sm121a, operands, tile, None, &[F16, F32]).expect("kernel");
+                assert!(
+                    !one.image.text().contains("bar.red"),
+                    "{operands:?} {tile:?}"
+                );
+            }
+        }
     }
 
     /// **Mutation caught.** The split reading a bias or running a tail, its share's end not clamped to the sum, its slice not

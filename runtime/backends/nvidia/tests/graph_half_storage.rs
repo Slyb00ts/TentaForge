@@ -14,7 +14,11 @@
 //              of widths; the elementwise kernels: the chain (c), Gather, Concat's copy, the sigmoid, Add and Mul (c) at every mix, the
 //              periodic Add, Mul, Sub and Div (c) at every mix, Where at every mix, the float sides of Cast (f32 to f32, f32 to a byte,
 //              a byte to f32); the rows and copies: the Transpose of the last two axes, both LayerNorms (c), the constant Pad (c, its
-//              constant past ±65504); the global average pool, the max pool, the linear Resize and the three softmax kernels. Ignored
+//              constant past ±65504); the global average pool, the max pool, the linear Resize and the three softmax kernels. The
+//              kernels that stage their operands a stage ahead (the matrix unit's Conv, split and MatMul in their three operand classes, the
+//              pointwise tiles, the tiled 3x3 and the tiled MatMul) are also given infinities and NaNs in their activations and their
+//              weights, beside finite values of the same tiles; the half pairs' lean road (a stage of `+0` remainders) answers the full
+//              road's signed zeros on planted sums of zeros. Ignored
 //              by default (a GPU process on card 0); run by name with `--ignored`.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test graph_half_storage -- --ignored --test-threads=1
 // =============================================================================
@@ -172,12 +176,20 @@ fn flat(threads: u64) -> Launch {
     }
 }
 
+/// `values` stored at `width`: an infinity is `binary16`'s infinity (an input, not a kernel's store: no clamp).
 fn encode(values: &[f32], width: Stored) -> Vec<u8> {
     match width {
         Stored::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
         Stored::F16 => values
             .iter()
-            .flat_map(|v| half_bits(*v).to_le_bytes())
+            .flat_map(|v| {
+                let bits = if v.is_infinite() {
+                    if v.is_sign_negative() { 0xfc00 } else { 0x7c00 }
+                } else {
+                    half_bits(*v)
+                };
+                bits.to_le_bytes()
+            })
             .collect(),
     }
 }
@@ -238,9 +250,9 @@ fn run(
     Ok(bytes)
 }
 
-/// Holds that every value of an activation input is one `binary16` holds (a NaN aside).
+/// Holds that every value of an activation input is one `binary16` holds (a NaN and an infinity aside).
 fn exact_inputs(label: &str, values: &[f32]) {
-    for v in values.iter().filter(|v| !v.is_nan()) {
+    for v in values.iter().filter(|v| v.is_finite()) {
         assert_eq!(
             half_value(half_bits(*v)).to_bits(),
             v.to_bits(),
@@ -262,9 +274,15 @@ fn held_clamp(label: &str, want: &[u8], clamps: bool) {
     );
 }
 
+std::thread_local! {
+    /// Whether a `binary32` output's NaN must carry the `binary32` kernel's bits too (the staged kernels' test), not only be a NaN (a copy
+    /// widens a `binary16` NaN to the canonical NaN, where the `binary32` kernel copies its input's bits).
+    static STRICT_NAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `got`, a kernel's output at `widths` (`out` its output's width, `None` for a byte output), against `want`, the `binary32` kernel's: a
-/// `binary16` output is `want` rounded to `binary16` after the clamp (a NaN a NaN), a `binary32` output the same bits, a byte output the
-/// same bytes.
+/// `binary16` output is `want` rounded to `binary16` after the clamp (a NaN a NaN), a `binary32` output the same bits (a NaN any NaN unless
+/// [`STRICT_NAN`]), a byte output the same bytes.
 fn compare(label: &str, widths: &[Stored], out: Option<Stored>, want: &[u8], got: &[u8]) {
     let words = || {
         want.chunks(4)
@@ -285,7 +303,10 @@ fn compare(label: &str, widths: &[Stored], out: Option<Stored>, want: &[u8], got
             for (at, (g, w)) in got.chunks(4).zip(words()).enumerate() {
                 let g = u32::from_le_bytes(g.try_into().unwrap());
                 assert!(
-                    g == w || (f32::from_bits(g).is_nan() && f32::from_bits(w).is_nan()),
+                    g == w
+                        || (!STRICT_NAN.get()
+                            && f32::from_bits(g).is_nan()
+                            && f32::from_bits(w).is_nan()),
                     "{label} {widths:?}: element {at}: {g:08x}, the binary32 kernel {w:08x}"
                 );
             }
@@ -1698,4 +1719,360 @@ fn the_transpose_layernorms_and_pad_answer_the_binary32_kernel_rounded_once() {
         true,
     )
     .unwrap();
+}
+
+/// A stage's operands with infinities and NaNs among finite values: `values` with `+inf`, `-inf`, a NaN and a `-0.0` at four places a
+/// fifth of it apart, each beside finite values.
+fn with_non_finite(mut values: Vec<f32>) -> Vec<f32> {
+    let stride = (values.len() / 5).max(1);
+    for (at, case) in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.0]
+        .iter()
+        .enumerate()
+    {
+        let place = (at * stride + 5) % values.len();
+        values[place] = *case;
+    }
+    values
+}
+
+/// Weights of `filters` filters with an infinity of each sign in the second filter and a NaN in the last: the other filters' outputs stay
+/// finite wherever their inputs are.
+fn weights_non_finite(mut w: Vec<f32>, filters: usize) -> Vec<f32> {
+    let per = w.len() / filters;
+    w[per + 1] = f32::INFINITY;
+    w[per + 2] = f32::NEG_INFINITY;
+    w[(filters - 1) * per] = f32::NAN;
+    w
+}
+
+/// **The kernels that stage their operands a stage ahead carry infinities and NaNs as the `binary32` kernel does**: a `binary16` operand
+/// is staged from a register of its own (the matrix unit's rounds it into its terms in `binary16`: `hi` the value clamped to ±65504, `lo` its
+/// remainder, an infinity's remainder the infinity, a NaN's a NaN), so a `+inf`, a `-inf` and a NaN in the input (and in a MatMul's left
+/// operand), and in the weights, answer the `binary32` kernel's bits on the same values (a NaN's bits too), the finite outputs beside them included: the matrix
+/// unit's Conv on every tile, its split and its MatMul in their three operand classes, every pointwise tile, the tiled 3x3 at every row the
+/// target names, the tiled MatMul.
+///
+/// **Mutation.** Drop the remainder term of a `binary16` operand (an infinity then answers `±inf` where the `binary32` kernel answers a NaN
+/// or the other way), clamp a `binary16` operand without its NaN keeping, or stage a raw register before its load lands: a comparison fails.
+#[test]
+#[ignore = "opens card 0"]
+#[allow(clippy::too_many_lines)]
+fn the_staged_kernels_carry_infinities_and_nans_as_the_binary32_kernel() {
+    STRICT_NAN.set(true);
+    let card = Driver::load().unwrap().open(0).unwrap();
+    let target = target_of(&card);
+    let operand_classes = [
+        ConvMmaOperands::HalfPair,
+        ConvMmaOperands::Half,
+        ConvMmaOperands::Brain,
+    ];
+    let conv = |x: &[f32], wt: &[f32], bias: &[f32], total: u64| {
+        vec![
+            Operand::Act(x.to_vec()),
+            raw_f32(wt),
+            raw_f32(bias),
+            Operand::Out(total as usize),
+        ]
+    };
+    // the matrix unit's Conv: 17 channels, 3x3, padding 1, to 33 filters over 10 x 12, every tile
+    let (n, c, h, w, m) = (2_u64, 17_u64, 10_u64, 12_u64, 33_u64);
+    let total = n * m * h * w;
+    let (x, wt, bias) = conv_data(0x0bad_cafe, n * c * h * w, m * c * 9, m);
+    let (x, wt) = (with_non_finite(x), weights_non_finite(wt, m as usize));
+    let words = conv_words((c, h, w, m), (c, m), (3, 3, h, w), (1, 1, total));
+    for operands in operand_classes {
+        for tile in CONV_MMA_TILES {
+            check(
+                &card,
+                &format!("non-finite mma {operands:?} {tile:?}"),
+                &|widths| conv_mma(target, operands, tile, None, widths),
+                &conv(&x, &wt, &bias, total),
+                &words,
+                Launch {
+                    threads: conv_mma_threads(total, m, tile),
+                    block: CONV_MMA_BLOCK,
+                    shared: 0,
+                },
+                &conv_variants(2),
+                false,
+            )
+            .unwrap();
+        }
+        // its split: the same Conv's sum of 153 in shares of 64
+        let (split_k, parts) = conv_mma_split_k(c * 9, 3);
+        check_split(
+            &card,
+            &format!("non-finite mma split {operands:?}"),
+            (
+                &|widths| conv_mma_split(target, operands, widths),
+                &|widths| conv_split_combine_f32(target, None, widths),
+            ),
+            &Split {
+                x: &x,
+                w: &wt,
+                bias: &bias,
+                tins: &[],
+                bias_pointer: true,
+                words: &words,
+                span: split_k as u32,
+                parts: parts as u32,
+                total: total as usize,
+                launch: Launch {
+                    threads: conv_mma_split_blocks(total, m, parts) * u64::from(CONV_MMA_BLOCK),
+                    block: CONV_MMA_BLOCK,
+                    shared: 0,
+                },
+            },
+            &conv_variants(2),
+            false,
+        )
+        .unwrap();
+    }
+    // the tiled 3x3, every row the target names at both strides
+    let mut tiles: Vec<Tile3> = Vec::new();
+    for row in conv_tile3_rows(target) {
+        for stride in [1, 2] {
+            let tile = Tile3 { stride, ..row };
+            if !tiles.contains(&tile) {
+                tiles.push(tile);
+            }
+        }
+    }
+    for tile in tiles {
+        let s = u64::from(tile.stride);
+        let (ho, wo) = ((h + 2 - 3) / s + 1, (w + 2 - 3) / s + 1);
+        let total = n * m * ho * wo;
+        check(
+            &card,
+            &format!("non-finite tile3 {tile:?}"),
+            &|widths| conv_tile3_f32(target, tile, None, widths),
+            &conv(&x, &wt, &bias, total),
+            &conv_words((c, h, w, m), (c, m), (3, 3, ho, wo), (1, s, total)),
+            Launch {
+                threads: conv_tile3_threads(tile, n, m, ho, wo),
+                block: GRAPH_KERNEL_BLOCK,
+                shared: 0,
+            },
+            &conv_variants(2),
+            false,
+        )
+        .unwrap();
+    }
+    // the pointwise Conv, every tile: 37 channels to 70 filters over 7 x 9
+    let (c, h, w, m) = (37_u64, 7_u64, 9_u64, 70_u64);
+    let total = n * m * h * w;
+    let (x, wt, bias) = conv_data(0xfeed_f00d, n * c * h * w, m * c, m);
+    let (x, wt) = (with_non_finite(x), weights_non_finite(wt, m as usize));
+    for tile in PointwiseTile::ALL {
+        check(
+            &card,
+            &format!("non-finite pointwise {}", tile.label()),
+            &|widths| conv_pointwise_f32(target, tile, None, widths),
+            &conv(&x, &wt, &bias, total),
+            &conv_words((c, h, w, m), (c, m), (1, 1, h, w), (0, 1, total)),
+            Launch {
+                threads: tile.threads(target, total, m),
+                block: tile.block(target),
+                shared: 0,
+            },
+            &conv_variants(2),
+            false,
+        )
+        .unwrap();
+    }
+    // the MatMuls of both operands: two batches of a 70 x 40 left operand and a broadcast 40 x 75 right one, at every mix of widths
+    let mut rng = Rng(0x5eed_1e55);
+    let (batches, m, k, n) = (2_u64, 70_u64, 40_u64, 75_u64);
+    let total = batches * m * n;
+    let left = with_non_finite((0..batches * m * k).map(|_| rng.half(16.0)).collect());
+    let right = with_non_finite((0..k * n).map(|_| rng.half(16.0)).collect());
+    let tiled = [
+        Operand::Act(right),
+        Operand::Act(left),
+        Operand::Out(total as usize),
+    ];
+    let words = matmul_words(batches, m, k, n);
+    check(
+        &card,
+        "non-finite matmul tiled",
+        &|widths| matmul_tiled_f32(target, widths),
+        &tiled,
+        &words,
+        Launch {
+            threads: matmul_tiled_blocks(m, n, batches) * u64::from(matmul_tiled_block()),
+            block: matmul_tiled_block(),
+            shared: 0,
+        },
+        &every_mix(3),
+        false,
+    )
+    .unwrap();
+    for operands in operand_classes {
+        check(
+            &card,
+            &format!("non-finite matmul mma {operands:?}"),
+            &|widths| matmul_mma(target, operands, widths),
+            &tiled,
+            &words,
+            Launch {
+                threads: matmul_mma_blocks(m, n, batches) * u64::from(CONV_MMA_BLOCK),
+                block: CONV_MMA_BLOCK,
+                shared: 0,
+            },
+            &every_mix(3),
+            false,
+        )
+        .unwrap();
+    }
+}
+
+/// Values `binary16` holds exactly, all of one sign: `sign` times `count` magnitudes in `[1/64, 4]`.
+fn one_signed(rng: &mut Rng, count: usize, sign: f32) -> Vec<f32> {
+    (0..count)
+        .map(|_| sign * (rng.half(4.0).abs() + 1.0 / 64.0))
+        .collect()
+}
+
+/// Holds that every planted `(row, column)` of the `binary32` kernel's output `want` (rows of `columns`) is a zero, and returns their bits.
+fn planted_zeros(label: &str, want: &[u8], columns: usize, planted: &[(usize, usize)]) -> Vec<u32> {
+    planted
+        .iter()
+        .map(|(row, column)| {
+            let at = 4 * (row * columns + column);
+            let bits = u32::from_le_bytes(want[at..at + 4].try_into().unwrap());
+            assert_eq!(
+                bits & 0x7fff_ffff,
+                0,
+                "{label}: ({row}, {column}) is {bits:08x}, not a zero"
+            );
+            bits
+        })
+        .collect()
+}
+
+/// **The lean road of the half pairs answers the full road's signed zeros**: a `binary16` input whose stage's remainders are all `+0`
+/// skips the products `x_lo * w_hi`, which is the same bits only if the matrix unit answers an accumulator of `+0` plus products that are
+/// all zeros as the full road's order does. Planted: an input column (a MatMul's) or pixel (a 1x1 Conv's, no bias) all `+0` and another all
+/// `-0`, against a weight row of all negative and one of all positive values, each held exactly by `binary16` (`w_lo = +0`) and, for the
+/// Conv, also not (`w_lo` of either sign): every such output's exact sum is a zero of a sign the order of its products decides. Every
+/// input is finite, so every stage takes the lean road; the `binary32` kernel takes the full road on the same values. Each output is
+/// compared by its bits, the sign of a zero included, and the planted ones are asserted zeros.
+///
+/// **Mutation.** Let the lean road skip a product whose terms are not all zeros (the remainder of the weights), or add the products in
+/// another order: a comparison fails.
+#[test]
+#[ignore = "opens card 0"]
+#[allow(clippy::too_many_lines)]
+fn the_lean_road_answers_the_full_roads_signed_zeros() {
+    STRICT_NAN.set(true);
+    let card = Driver::load().unwrap().open(0).unwrap();
+    let target = target_of(&card);
+    let mut rng = Rng(0x0005_1e0e);
+    // the MatMul: a 16 x 64 left operand, a 64 x 40 right one; columns 3 (+0) and 7 (-0) of the right one, rows 2 (negative) and 5
+    // (positive) of the left
+    let (m, k, n) = (16_usize, 64_usize, 40_usize);
+    let mut left: Vec<f32> = (0..m * k).map(|_| rng.half(4.0)).collect();
+    left[2 * k..3 * k].copy_from_slice(&one_signed(&mut rng, k, -1.0));
+    left[5 * k..6 * k].copy_from_slice(&one_signed(&mut rng, k, 1.0));
+    let mut right: Vec<f32> = (0..k * n).map(|_| rng.half(4.0)).collect();
+    for row in 0..k {
+        right[row * n + 3] = 0.0;
+        right[row * n + 7] = -0.0;
+    }
+    let operands = [Operand::Act(right), Operand::Act(left), Operand::Out(m * n)];
+    let words = matmul_words(1, m as u64, k as u64, n as u64);
+    let launch = Launch {
+        threads: matmul_mma_blocks(m as u64, n as u64, 1) * u64::from(CONV_MMA_BLOCK),
+        block: CONV_MMA_BLOCK,
+        shared: 0,
+    };
+    let build = |widths: &[Stored]| matmul_mma(target, ConvMmaOperands::HalfPair, widths);
+    let wide = run(
+        &card,
+        build(&[]).unwrap(),
+        &operands,
+        &[F, F, F],
+        &words,
+        launch,
+    )
+    .unwrap();
+    let zeros = planted_zeros("matmul", &wide, n, &[(2, 3), (2, 7), (5, 3), (5, 7)]);
+    println!("matmul mma: the full road's planted zeros {zeros:08x?}");
+    check(
+        &card,
+        "signed zeros matmul mma",
+        &build,
+        &operands,
+        &words,
+        launch,
+        &[vec![H, F, F], vec![H, H, F], vec![H, F, H], vec![H, H, H]],
+        false,
+    )
+    .unwrap();
+    // the 1x1 Conv: 48 channels over 6 x 8 to 24 filters, no bias; pixels 5 (+0) and 17 (-0); filters 2 and 9 negative, 5 and 11
+    // positive, the first two of each sign held by binary16 and the other two not
+    let (c, h, w, filters) = (48_usize, 6_usize, 8_usize, 24_usize);
+    let plane = h * w;
+    let mut x: Vec<f32> = (0..c * plane).map(|_| rng.half(4.0)).collect();
+    for channel in 0..c {
+        x[channel * plane + 5] = 0.0;
+        x[channel * plane + 17] = -0.0;
+    }
+    let mut weights: Vec<f32> = (0..filters * c).map(|_| rng.unit()).collect();
+    weights[2 * c..3 * c].copy_from_slice(&one_signed(&mut rng, c, -1.0));
+    weights[5 * c..6 * c].copy_from_slice(&one_signed(&mut rng, c, 1.0));
+    for (filter, sign) in [(9, -1.0_f32), (11, 1.0)] {
+        for at in 0..c {
+            weights[filter * c + at] = sign * (rng.unit().abs() + 1.0 / 3.0);
+        }
+    }
+    let total = (filters * plane) as u64;
+    let mut words = conv_words(
+        (c as u64, h as u64, w as u64, filters as u64),
+        (c as u64, filters as u64),
+        (1, 1, h as u64, w as u64),
+        (0, 1, total),
+    );
+    words[14] = 0;
+    let operands = [
+        Operand::Act(x),
+        raw_f32(&weights),
+        raw_f32(&vec![0.0; filters]),
+        Operand::Out(total as usize),
+    ];
+    let planted: Vec<(usize, usize)> = [2, 5, 9, 11]
+        .iter()
+        .flat_map(|filter| [(*filter, 5), (*filter, 17)])
+        .collect();
+    for tile in CONV_MMA_TILES {
+        let launch = Launch {
+            threads: conv_mma_threads(total, filters as u64, tile),
+            block: CONV_MMA_BLOCK,
+            shared: 0,
+        };
+        let build =
+            |widths: &[Stored]| conv_mma(target, ConvMmaOperands::HalfPair, tile, None, widths);
+        let wide = run(
+            &card,
+            build(&[]).unwrap(),
+            &operands,
+            &[F, F],
+            &words,
+            launch,
+        )
+        .unwrap();
+        let zeros = planted_zeros(&format!("conv {tile:?}"), &wide, plane, &planted);
+        println!("conv mma {tile:?}: the full road's planted zeros {zeros:08x?}");
+        check(
+            &card,
+            &format!("signed zeros conv mma {tile:?}"),
+            &build,
+            &operands,
+            &words,
+            launch,
+            &[vec![H, F], vec![H, H]],
+            false,
+        )
+        .unwrap();
+    }
 }
