@@ -121,7 +121,14 @@ fn quantise(x: &[f32]) -> Quantised {
         asum: Vec::new(),
     };
     for (b, block) in x.chunks(32).enumerate() {
-        let amax = block.iter().fold(0f32, |a, v| a.max(v.abs()));
+        // a NaN element makes the block's maximum NaN (`max.NaN`), so the block's scale is NaN
+        let amax = block.iter().fold(0f32, |a, v| {
+            if a.is_nan() || v.is_nan() {
+                f32::NAN
+            } else {
+                a.max(v.abs())
+            }
+        });
         let mut sum = 0;
         let da = if amax == 0.0 {
             0.0
@@ -497,7 +504,10 @@ fn the_activation_quantiser_is_the_definitions_bits() {
     let (card, map) = open_card();
     for (m, k) in [(1usize, 256usize), (7, 4096), (33, 11264), (100, 256)] {
         let mut rng = Rng(0x1234_5678 ^ (m * 31 + k) as u64);
-        let x = random_activations(m, k, &mut rng);
+        let mut x = random_activations(m, k, &mut rng);
+        // one NaN element in a block of the first token and of the last: the whole block takes a NaN scale
+        x[5] = f32::NAN;
+        x[(m - 1) * k + k / 2 + 7] = f32::NAN;
         let got = quantise_on_card(&card, &map, &x, k);
         card.synchronize().unwrap();
         let mut q = vec![0u8; m * k];
@@ -510,10 +520,11 @@ fn the_activation_quantiser_is_the_definitions_bits() {
             let want = quantise(&x[token * k..(token + 1) * k]);
             for b in 0..k / 32 {
                 let i = token * k / 32 + b;
-                assert_eq!(
-                    da[i],
-                    want.da[b].to_bits(),
-                    "m={m} k={k} token {token} block {b}: da"
+                let got_da = f32::from_bits(da[i]);
+                assert!(
+                    da[i] == want.da[b].to_bits() || (got_da.is_nan() && want.da[b].is_nan()),
+                    "m={m} k={k} token {token} block {b}: da {got_da} against {}",
+                    want.da[b]
                 );
                 assert_eq!(
                     asum[i] as i32, want.asum[b],

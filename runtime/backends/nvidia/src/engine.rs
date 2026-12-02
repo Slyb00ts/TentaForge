@@ -6165,8 +6165,8 @@ impl Engine {
     /// for prefill: its tokens at consecutive positions); every row's logits are left for [`Self::logits`].
     ///
     /// # Errors
-    /// More rows than the limits, rows not a multiple of `per_seat`, a slot outside the limits, a position past the
-    /// block table, or a driver refusal.
+    /// More rows than the limits, rows not a multiple of `per_seat`, a chunk that is not one seat's consecutive
+    /// positions, a slot outside the limits, a position past the block table, or a driver refusal.
     pub fn step(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
         self.step_queued(rows, per_seat, 0)
     }
@@ -6573,6 +6573,17 @@ impl Engine {
                     "row of seat {} at position {} is outside the limits",
                     row.slot, row.position
                 )));
+            }
+        }
+        // a prompt tile and its block table are one chunk's, so a chunk is one seat's rows
+        for chunk in rows.chunks(per_seat) {
+            if chunk
+                .windows(2)
+                .any(|w| w[1].slot != w[0].slot || w[1].position != w[0].position + 1)
+            {
+                return Err(EngineError(
+                    "a chunk is not one seat's tokens at consecutive positions".into(),
+                ));
             }
         }
         let prompt = per_seat > 1 || self.prompt_class;

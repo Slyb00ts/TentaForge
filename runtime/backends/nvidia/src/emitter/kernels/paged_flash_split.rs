@@ -2794,6 +2794,16 @@ mod flash_order {
         max_blocks: usize,
     }
 
+    /// What the fixture's pool holds past its random halves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Poison {
+        Clean,
+        /// An infinity in element 3 of key head 0 at the third seat's position 2,010.
+        InfiniteKey,
+        /// Every value of the third seat's blocks NaN.
+        ThirdSeatValues,
+    }
+
     /// The half's value.
     fn widen(h: u16) -> f64 {
         let (sign, exp, man) = (h >> 15, (h >> 10) & 0x1f, f64::from(h & 0x3ff));
@@ -2808,8 +2818,8 @@ mod flash_order {
     /// Three seats of 128 prompt rows (positions from 0, 300 and 2,000) through the split attention: the decode kernel in
     /// batches and every row alone, and the prompt pass as the engine cuts it. `window` `None` runs the kernels without a
     /// window; `Some(w)` the windowed kernels at `w`, the pool blocks wholly below each seat's first row's first visible
-    /// position filled with NaN keys and values (a read of one would reach an output). `infinite_key` puts an infinity in
-    /// element 3 of key head 0 at the third seat's position 2,010.
+    /// position filled with NaN keys and values (a read of one would reach an output); `poison` adds its non-finite
+    /// halves.
     #[allow(clippy::too_many_lines)]
     fn windowed(
         head_dim: u32,
@@ -2817,7 +2827,7 @@ mod flash_order {
         kv_heads: u32,
         window: Option<u32>,
         accumulate: Option<AttentionAccumulate>,
-        infinite_key: bool,
+        poison: Poison,
     ) -> Windowed {
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
@@ -2886,7 +2896,11 @@ mod flash_order {
                 }
             }
         }
-        if infinite_key {
+        if poison == Poison::ThirdSeatValues {
+            let at = 2 * max_blocks * block_elems;
+            values[at..at + max_blocks * block_elems].fill(0x7e00);
+        }
+        if poison == Poison::InfiniteKey {
             let (seat, at) = (2, 2010);
             keys[((seat * max_blocks + at / bp as usize) * kv_heads as usize * bp as usize
                 + at % bp as usize)
@@ -3092,7 +3106,14 @@ mod flash_order {
         tolerance: f64,
     ) {
         let what = format!("d{head_dim} q{q_heads} kv{kv_heads} window {window} {accumulate:?}");
-        let run = windowed(head_dim, q_heads, kv_heads, Some(window), accumulate, true);
+        let run = windowed(
+            head_dim,
+            q_heads,
+            kv_heads,
+            Some(window),
+            accumulate,
+            Poison::InfiniteKey,
+        );
         assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
         same_bits(
             &run.batch,
@@ -3208,12 +3229,82 @@ mod flash_order {
     #[ignore = "opens card 0"]
     fn a_window_past_every_row_answers_the_kernels_without_one() {
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
-            let plain = windowed(head_dim, q_heads, kv_heads, None, None, false);
+            let plain = windowed(head_dim, q_heads, kv_heads, None, None, Poison::Clean);
             for window in [0, 1 << 20] {
-                let run = windowed(head_dim, q_heads, kv_heads, Some(window), None, false);
+                let run = windowed(
+                    head_dim,
+                    q_heads,
+                    kv_heads,
+                    Some(window),
+                    None,
+                    Poison::Clean,
+                );
                 let what = format!("d{head_dim} kv{kv_heads} window {window}");
                 same_bits(&run.batch, &plain.batch, &format!("{what}: decode"));
                 same_bits(&run.tile, &plain.tile, &format!("{what}: prompt"));
+            }
+        }
+    }
+
+    /// **A tile holds one sequence's keys and values** (ignored: a card): with every value of the third seat NaN, the
+    /// first two seats' rows answer, decode in a batch, alone and in prompt tiles, the bits of the same pool without the
+    /// NaN, with a window and without one; the third seat's rows are NaN (the kernels without a window under half
+    /// accumulators too: their saturation keeps a NaN). A row's tile and block table are its seat's,
+    /// so another request's non-finite value never reaches it.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_tile_never_holds_another_sequences_values() {
+        for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
+            for window in [None, Some(100), Some(512)] {
+                let clean = windowed(head_dim, q_heads, kv_heads, window, None, Poison::Clean);
+                let run = windowed(
+                    head_dim,
+                    q_heads,
+                    kv_heads,
+                    window,
+                    None,
+                    Poison::ThirdSeatValues,
+                );
+                let what = format!("d{head_dim} kv{kv_heads} window {window:?}");
+                let others = 2 * 128 * (q_heads * head_dim) as usize;
+                same_bits(
+                    &run.batch[..others],
+                    &clean.batch[..others],
+                    &format!("{what}: decode"),
+                );
+                same_bits(
+                    &run.solo[..others],
+                    &clean.solo[..others],
+                    &format!("{what}: alone"),
+                );
+                same_bits(
+                    &run.tile[..others],
+                    &clean.tile[..others],
+                    &format!("{what}: prompt"),
+                );
+                assert!(run.tiled > 0, "{what}: no row ran through the prompt tiles");
+                let finite = run.batch[others..]
+                    .iter()
+                    .chain(&run.solo[others..])
+                    .chain(&run.tile[others..])
+                    .filter(|v| !v.is_nan())
+                    .count();
+                eprintln!(
+                    "ONE SEQUENCE {what}: the first two seats' bits held; third seat outputs not NaN: {finite}"
+                );
+                assert_eq!(
+                    finite, 0,
+                    "{what}: a row of the third seat is finite over its NaN values"
+                );
+                assert!(
+                    clean
+                        .batch
+                        .iter()
+                        .chain(&clean.solo)
+                        .chain(&clean.tile)
+                        .all(|v| v.is_finite()),
+                    "{what}: clean"
+                );
             }
         }
     }

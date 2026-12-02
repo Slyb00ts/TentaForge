@@ -1261,15 +1261,24 @@ mod tests {
         }
     }
 
-    /// **A half accumulator that overflowed is saturated, a single-precision kernel carries no such code.**
+    /// **A half accumulator that overflowed is saturated and a NaN kept, a single-precision kernel carries no such
+    /// code.**
     #[test]
     fn half_precision_accumulators_are_saturated_when_converted() {
         for d in [64, 128, 256] {
             let half = paged_flash_decode_split_f16(Target::Sm86, d, AttentionAccumulate::F16)
                 .expect("builds");
             let text = half.image.text();
-            assert!(text.contains("min.f32") && text.contains("0f477FE000"));
-            assert!(text.contains("0fC77FE000"));
+            assert!(text.contains("0f477FE000") && text.contains("0fC77FE000"));
+            for line in text
+                .lines()
+                .filter(|l| l.contains("0f477FE000") || l.contains("0fC77FE000"))
+            {
+                assert!(
+                    line.contains("min.NaN.f32") || line.contains("max.NaN.f32"),
+                    "{line}"
+                );
+            }
             let single = paged_flash_decode_split_f16(Target::Sm86, d, AttentionAccumulate::F32)
                 .expect("builds");
             assert!(!single.image.text().contains("0f477FE000"));

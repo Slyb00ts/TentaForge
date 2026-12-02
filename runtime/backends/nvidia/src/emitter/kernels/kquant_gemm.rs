@@ -574,7 +574,7 @@ pub(crate) fn emit_quantize_quad(
     k.line(format!("abs.f32 {amax}, {};", xs[0]));
     for &v in &xs[1..] {
         k.line(format!("abs.f32 {a}, {v};"));
-        k.line(format!("max.f32 {amax}, {amax}, {a};"));
+        k.line(format!("max.NaN.f32 {amax}, {amax}, {a};"));
     }
     for offset in [1, 2] {
         k.line(format!("mov.b32 {bits}, {amax};"));
@@ -582,7 +582,7 @@ pub(crate) fn emit_quantize_quad(
             "shfl.sync.bfly.b32 {other_bits}, {bits}, {offset}, 0x1f, 0xffffffff;"
         ));
         k.line(format!("mov.b32 {other}, {other_bits};"));
-        k.line(format!("max.f32 {amax}, {amax}, {other};"));
+        k.line(format!("max.NaN.f32 {amax}, {amax}, {other};"));
     }
     let da = fr(k);
     // 127.0; amax == 0 gives da = +0, and every element is then zero, whose code is zero below
@@ -2591,16 +2591,17 @@ mod tests {
     }
 
     /// Adding the Q5_K kernels leaves the text of every Q4_K and Q6_K kernel as it was (the digests of
-    /// `origin/main` 7539aabc, before the Q5_K format).
+    /// `origin/main` 7539aabc, before the Q5_K format: sm_86 `1402b171...`, sm_121a `ef034b4c...`), but for the activation quantiser's block maximum,
+    /// which keeps a NaN (`max.NaN.f32`) since 2026-12-02.
     #[test]
     fn the_q4k_and_q6k_kernels_are_the_same_text() {
         assert_eq!(
             q4k_q6k_text_digest(Target::Sm86),
-            "1402b1718f4bfe49c80034eb2135c0665678337c655aa54c403dae417d1dc3ea"
+            "22b4827a226c576a64ef1225bcfc47bcb003358b3e9808e9e1e8d18ee9b4a4a3"
         );
         assert_eq!(
             q4k_q6k_text_digest(Target::Sm121a),
-            "ef034b4c0e045dc70e73cae12bca63480d7b398391fa460b614e93c458e81b08"
+            "eb727e545f219c1b1187c5588a494cae65e694f9309efbcaec5f4a33f41aadfd"
         );
     }
 

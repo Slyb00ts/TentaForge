@@ -70,8 +70,10 @@ pub(super) fn emit_mma_half(k: &mut KernelBuilder, acc: [Reg; 2], a: [Reg; 4], b
 }
 
 /// Converts a pair of half accumulators to the four `f32` values of the fragment (the same element order). A half
-/// accumulator that overflowed (an infinity, or the NaN of an infinity times zero) is saturated to the largest finite half,
-/// so one overflowing score or sum never turns a whole row into NaN; a value inside the half range is unchanged.
+/// accumulator that overflowed to an infinity is saturated to the largest finite half; a value inside the half range is
+/// unchanged, and a NaN stays a NaN (`min.NaN`, `max.NaN`), so a NaN propagates to the no-token pick. That includes the
+/// NaN an overflowed accumulator makes when a rescale by zero meets it (an infinity times zero) or an overflow of the
+/// other sign: its row's output had no meaning, and the row is NaN.
 pub(super) fn emit_half_to_f32(k: &mut KernelBuilder, acc: [Reg; 2], out: [Reg; 4]) {
     let (lo, hi) = (k.reg(RegClass::B16), k.reg(RegClass::B16));
     k.line(format!("mov.b32 {{{lo}, {hi}}}, {};", acc[0]));
@@ -81,8 +83,8 @@ pub(super) fn emit_half_to_f32(k: &mut KernelBuilder, acc: [Reg; 2], out: [Reg; 
     k.line(format!("cvt.f32.f16 {}, {lo};", out[2]));
     k.line(format!("cvt.f32.f16 {}, {hi};", out[3]));
     for value in out {
-        k.line(format!("min.f32 {value}, {value}, 0f477FE000;"));
-        k.line(format!("max.f32 {value}, {value}, 0fC77FE000;"));
+        k.line(format!("min.NaN.f32 {value}, {value}, 0f477FE000;"));
+        k.line(format!("max.NaN.f32 {value}, {value}, 0fC77FE000;"));
     }
 }
 
