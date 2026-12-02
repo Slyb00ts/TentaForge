@@ -9,6 +9,7 @@ use crate::memory::{CacheArena, MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
+use tenta_schedule::shared_kv::RowsRead;
 
 /// The E2B file under the test-models directory.
 const MODEL: &str = "bench/gemma-4-E2B_q4_0-it.gguf";
@@ -118,12 +119,22 @@ impl Image {
         let engine = Gemma4Engine::new(
             context,
             &self.metadata,
-            Gemma4Weights { card, table },
+            Gemma4Weights {
+                card: card.va(),
+                card_bytes: card.size() as u64,
+                table: table
+                    .as_ref()
+                    .map(|pages| (pages.va(), pages.size() as u64)),
+            },
             &self.constants,
         )
         .expect("the engine");
         let pool = TestPool::new(context, &engine, size);
-        Rig { engine, pool }
+        Rig {
+            engine,
+            pool,
+            _weights: (card, table),
+        }
     }
 }
 
@@ -265,6 +276,8 @@ struct Ask<'a> {
 struct Rig {
     engine: Gemma4Engine,
     pool: TestPool,
+    /// The weights' memory the engine reads: the arena on the card and the table's host pages.
+    _weights: (MemoryBuffer, Option<MemoryBuffer>),
 }
 
 impl Rig {
@@ -315,7 +328,11 @@ impl Rig {
                     mapped: blocks.len() * 16,
                     tokens: ask.tokens,
                     first: ask.first,
-                    logits: ask.logits,
+                    logits: if ask.logits {
+                        RowsRead::Last
+                    } else {
+                        RowsRead::None
+                    },
                 }
             })
             .collect();
@@ -614,7 +631,7 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
         mapped,
         tokens,
         first,
-        logits: true,
+        logits: RowsRead::Last,
     };
     let mut narrow = view.clone();
     narrow.row_bytes /= 2;
@@ -765,8 +782,9 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
         &context,
         &image.metadata,
         Gemma4Weights {
-            card: card_arena,
-            table: Some(short),
+            card: card_arena.va(),
+            card_bytes: card_arena.size() as u64,
+            table: Some((short.va(), short.size() as u64)),
         },
         &image.constants,
     );
@@ -857,4 +875,220 @@ fn the_dense_engines_pool_cut_holds_gemma4s_rows_with_the_test_pools_bits() {
     );
     assert_eq!(want.len(), got.len());
     assert_eq!(differing, 0);
+}
+
+/// **Gemma 4 as a program of the dense engine** (the owner's order of 2026-12-02): `NativePrefillEngine::with_gemma4`
+/// cuts the engine's one pool over the model's rows, places the weights arena (whole on the card, and with the
+/// per-layer token table alone in host memory under a card ask that ends where the table begins), and its step over
+/// the engine's own seats and block table answers the bits of the program over the test pool, prompts and decodes of
+/// two seats in one pass; a card ask that leaves more than the table off the card is refused by name.
+///
+/// Fails on: a row the engine's road maps differently from the test pool's (a seat's table row, the arenas' rows),
+/// the table's host part read from the wrong address, or a split past the table taken.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B file"]
+fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
+    use crate::kernels::chunk::{CacheExtent, KvPoolSize, NativePrefillEngine};
+    use tenta_core_types::seat::Seat;
+    use tenta_placement::WeightsOnCard;
+    let image = Image::read();
+    let context = card();
+    let first = tokens(70, 61);
+    let second = tokens(33, 67);
+    let decodes = tokens(3, 71);
+    let asks = |index: Option<usize>| -> Vec<(usize, Vec<u32>, usize)> {
+        match index {
+            None => vec![(0, first.clone(), 0), (1, second.clone(), 0)],
+            Some(index) => vec![
+                (0, vec![decodes[index]], first.len() + index),
+                (1, vec![decodes[index]], second.len() + index),
+            ],
+        }
+    };
+    let mut want = Vec::new();
+    {
+        let mut rig = image.engine(&context, POOL);
+        let (a, b) = (rig.open_seat().expect("a"), rig.open_seat().expect("b"));
+        assert_eq!((a, b), (0, 1));
+        for index in std::iter::once(None).chain((0..decodes.len()).map(Some)) {
+            let runs = asks(index);
+            let step: Vec<Ask<'_>> = runs
+                .iter()
+                .map(|(seat, tokens, first)| Ask {
+                    seat: *seat,
+                    tokens,
+                    first: *first,
+                    logits: true,
+                })
+                .collect();
+            want.extend(
+                rig.step(&step)
+                    .expect("a step")
+                    .into_iter()
+                    .map(|row| row.expect("logits")),
+            );
+        }
+    }
+    let [_, part] = tenta_execution_artifact::gemma4_weight_parts(&image.metadata).expect("parts");
+    let extent = CacheExtent {
+        regions: POOL.seats,
+        positions: POOL.positions,
+        pool: KvPoolSize::Positions(POOL.blocks * 16),
+    };
+    let dense = |on_card: WeightsOnCard| {
+        NativePrefillEngine::with_gemma4(
+            image.metadata.clone(),
+            extent,
+            on_card,
+            0,
+            Some(context.clone()),
+            None,
+        )
+    };
+    for (on_card, table_in_host) in [
+        (WeightsOnCard::Whole, false),
+        (WeightsOnCard::AtMost(part.offset), true),
+    ] {
+        let mut engine = dense(on_card).expect("the dense engine");
+        let placed = engine.placement().expect("the placement").0;
+        // the split placement puts the table in host memory and nothing else: the card part ends at its offset
+        if table_in_host {
+            assert!(placed.weights_in_host() > 0, "{placed:?}");
+            assert_eq!(placed.weights_on_card(), part.offset, "{placed:?}");
+        } else {
+            assert_eq!(placed.weights_in_host(), 0, "{placed:?}");
+        }
+        engine.load_weights(0, &image.weights).expect("the weights");
+        engine
+            .make_gemma4_resident(&image.constants)
+            .expect("the program");
+        let mut got = Vec::new();
+        for index in std::iter::once(None).chain((0..decodes.len()).map(Some)) {
+            let runs = asks(index);
+            let step: Vec<(Seat, &[u32], usize, RowsRead)> = runs
+                .iter()
+                .map(|(seat, tokens, first)| {
+                    (
+                        Seat::admitted(*seat),
+                        tokens.as_slice(),
+                        *first,
+                        RowsRead::Last,
+                    )
+                })
+                .collect();
+            got.extend(
+                engine
+                    .gemma4_step(&step)
+                    .expect("a step")
+                    .into_iter()
+                    .map(|row| row.expect("logits")),
+            );
+        }
+        let differing: usize = want
+            .iter()
+            .zip(&got)
+            .map(|(want, got)| {
+                bits(want)
+                    .iter()
+                    .zip(bits(got))
+                    .filter(|(a, b)| **a != *b)
+                    .count()
+            })
+            .sum();
+        println!(
+            "gemma4_dense_program table_in_host={table_in_host} rows={} differing={differing} placement={placed:?}",
+            got.len()
+        );
+        assert_eq!(want.len(), got.len());
+        assert_eq!(differing, 0);
+    }
+    // **a verify pass** (the dense engine's `verify_rows`, the flattened streams of both seats): every decode token of
+    // each seat in one run, each row the bits that token answered as a step of its own
+    let mut engine = dense(WeightsOnCard::Whole).expect("the dense engine");
+    engine.load_weights(0, &image.weights).expect("the weights");
+    engine
+        .make_gemma4_resident(&image.constants)
+        .expect("the program");
+    let prompts = asks(None);
+    let step: Vec<(Seat, &[u32], usize, RowsRead)> = prompts
+        .iter()
+        .map(|(seat, tokens, first)| {
+            (
+                Seat::admitted(*seat),
+                tokens.as_slice(),
+                *first,
+                RowsRead::Last,
+            )
+        })
+        .collect();
+    engine.gemma4_step(&step).expect("the prompts");
+    let mut tokens = Vec::new();
+    let mut streams = Vec::new();
+    for (seat, prompt) in [(0_u32, first.len()), (1, second.len())] {
+        for (index, token) in decodes.iter().enumerate() {
+            tokens.push(*token);
+            streams.push(crate::kernels::chunk::BatchStream {
+                position: (prompt + index) as u32,
+                region: seat,
+            });
+        }
+    }
+    engine
+        .verify_rows(&tokens, &streams)
+        .expect("the verify pass");
+    let vocabulary = image.metadata.gemma4.as_ref().expect("block").vocabulary as usize;
+    let mut verified = vec![vec![0.0_f32; vocabulary]; tokens.len()];
+    let mut rows: Vec<&mut [f32]> = verified.iter_mut().map(Vec::as_mut_slice).collect();
+    assert_eq!(
+        engine
+            .run_output_head_batch_logits_rows(&mut rows)
+            .expect("the rows"),
+        tokens.len()
+    );
+    // `want`: both prompts' rows, then each decode step's row of seat 0 and of seat 1
+    let differing: usize = (0..2)
+        .flat_map(|seat| (0..decodes.len()).map(move |index| (seat, index)))
+        .map(|(seat, index)| &want[2 + 2 * index + seat])
+        .zip(&verified)
+        .map(|(want, got)| {
+            bits(want)
+                .iter()
+                .zip(bits(got))
+                .filter(|(a, b)| **a != *b)
+                .count()
+        })
+        .sum();
+    println!(
+        "gemma4_dense_verify rows={} differing={differing}",
+        verified.len()
+    );
+    assert_eq!(differing, 0);
+    // **a run past its seat's holding** is refused before a block is mapped: seat 2 was never written, so a run at
+    // position 32 of it reads blocks no step wrote; the seat still holds nothing after the refusal
+    let past: &[u32] = &decodes[..1];
+    let refusal = engine
+        .gemma4_step(&[(Seat::admitted(2), past, 32, RowsRead::Last)])
+        .expect_err("a run past its seat's holding");
+    assert!(
+        refusal
+            .to_string()
+            .contains("starting past what its seat holds"),
+        "{refusal}"
+    );
+    assert!(
+        engine
+            .gemma4_step(&[(Seat::admitted(2), past, 0, RowsRead::Last)])
+            .expect("the seat's first position")[0]
+            .is_some()
+    );
+    drop(engine);
+    match dense(WeightsOnCard::AtMost(part.offset - 2 * 1024 * 1024)) {
+        Ok(_) => panic!("weights split past the table were taken"),
+        Err(refusal) => assert!(
+            refusal
+                .to_string()
+                .contains(crate::kernels::chunk::gemma4_program::GEMMA4_SPLIT_WEIGHTS_REFUSED),
+            "{refusal}"
+        ),
+    }
 }

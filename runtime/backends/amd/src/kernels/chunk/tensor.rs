@@ -605,7 +605,7 @@ impl NativePrefillEngine {
         }
         let layers = self
             .program
-            .bielik()
+            .bielik()?
             .resident
             .as_ref()
             .ok_or_else(|| refused("no model is resident in this engine"))?
@@ -1038,11 +1038,7 @@ impl NativePrefillEngine {
 
     /// The layers a resident model has, zero before one is.
     fn resident_layers(&self) -> usize {
-        self.program
-            .bielik()
-            .resident
-            .as_ref()
-            .map_or(0, |resident| resident.layers.len())
+        self.program.layers().unwrap_or(0)
     }
 
     /// Whether this engine runs its batched steps tensor-parallel.

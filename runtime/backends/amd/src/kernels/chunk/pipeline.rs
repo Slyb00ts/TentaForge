@@ -533,12 +533,16 @@ impl NativePrefillEngine {
     }
 
     /// The seam copy of a pass: this card's rows into the other card's slot.
-    pub(super) fn seam_export(&self, destination: u64, rows: usize) -> Dispatch {
-        copy(destination, self.program.hidden_va(), rows * HIDDEN * 4)
+    pub(super) fn seam_export(&self, destination: u64, rows: usize) -> io::Result<Dispatch> {
+        Ok(copy(
+            destination,
+            self.program.hidden_va()?,
+            rows * HIDDEN * 4,
+        ))
     }
 
     /// The seam copy of a pass: the rows the other card handed over, into this card's hidden state.
-    pub(super) fn seam_import(&self, source: u64, rows: usize) -> Dispatch {
-        copy(self.program.hidden_va(), source, rows * HIDDEN * 4)
+    pub(super) fn seam_import(&self, source: u64, rows: usize) -> io::Result<Dispatch> {
+        Ok(copy(self.program.hidden_va()?, source, rows * HIDDEN * 4))
     }
 }

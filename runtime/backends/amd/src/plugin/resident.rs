@@ -8085,6 +8085,13 @@ enum WeightsDestination {
         /// need, so the model's own shape is carried beside it to the sealed model.
         shape: ModelShape,
     },
+    /// **The dense engine running Gemma 4's program** (profile kind 16), cut and written straight into as the Bielik
+    /// plan's is; the program is made resident at the seal over the constants span.
+    Gemma4 {
+        engine: Box<NativePrefillEngine>,
+        shape: ModelShape,
+        arena_bytes: u64,
+    },
     /// The mixed engine's arena, **cut and written straight into** (S2d), as the dense one is.
     ///
     /// This was a staged host copy of the whole arena — 17.7 GiB for `qwen38-27b` — copied into
@@ -8405,10 +8412,6 @@ impl PendingLoad {
                 "the manifest and the load declare different resident profiles".to_owned(),
             ));
         }
-        // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) before anything is
-        // reserved: its class-1 shape with no recurrence would otherwise reach the mixed engine, which reads no
-        // per-layer table, no shared key/value layers and no sliding window
-        crate::plugin::placement::refuse_gemma4_text(declared_profile)?;
         if manifest.model_snapshot_hash
             != snapshot
                 .snapshot_hash
@@ -8498,7 +8501,7 @@ impl PendingLoad {
         {
             return Err(AmdPluginRefusal::MalformedStruct("PrecisionRoleRepr"));
         }
-        let shape = super::placement::shape_of(&self.snapshot.shape)?;
+        let shape = super::placement::plan_shape(&self.snapshot.shape)?;
         let (planned, answers) = match super::precision::resolve_plan(plan, Some(&shape)) {
             Ok(value) => value,
             Err(why) => return Ok(Err(why)),
@@ -9275,11 +9278,62 @@ impl PendingLoad {
     /// A weights chunk that arrives before the first two are complete is refused by name: the
     /// arena's size, the planes inside it and the norms the engine uploads all come out of the
     /// metadata, so there is nowhere for that byte to go.
+    /// **The cut of a Gemma 4 text load** (profile kind 16) on AMD's dense engine
+    /// (`NativePrefillEngine::with_gemma4`): one card, half-precision cache, the pool priced by the model's
+    /// `KvRows` (`dense_budget_extent` over its rows and their width). A span, a tensor group (in process, emulated
+    /// or across processes), a weight tier the host set (`set_tiers`: weights streamed from disk) and an FP8 cache
+    /// are refused by name, as is a weights placement that splits past the per-layer token table.
+    fn cut_gemma4(&mut self, metadata: ResidentMetadata) -> AmdPluginResult<WeightsDestination> {
+        if !self.span.is_empty()
+            || self.tensor_span
+            || self.member.is_some()
+            || self.emulated.is_some()
+            || self.tiers.is_some()
+        {
+            return Err(AmdPluginRefusal::ModelManifest(format!(
+                "{}; a span, a tensor group or streamed weights were asked",
+                crate::plugin::placement::GEMMA4_PRICED_BY_ITS_ROWS
+            )));
+        }
+        let cache = self.precision.cache;
+        if cache != crate::kernels::catalogue::CacheStreams::HALF {
+            return Err(AmdPluginRefusal::ModelManifest(
+                "a Gemma 4 pool is cut in half precision alone on this backend: no FP8 cache"
+                    .to_owned(),
+            ));
+        }
+        let rows = tenta_pool_runtime::KvRows::of(&metadata.shape).ok_or_else(|| {
+            AmdPluginRefusal::ModelManifest("the Gemma 4 shape states no key/value rows".to_owned())
+        })?;
+        self.promise_move_pool();
+        let (extent, budget) =
+            self.dense_budget_extent(self.extent()?, &[rows.rows()], rows.row_elements(), cache)?;
+        let shape = metadata.shape;
+        let arena_bytes = tenta_execution_artifact::gemma4_weight_parts(&metadata)
+            .map(|[_, table]| table.offset + table.length)
+            .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+        let engine = NativePrefillEngine::with_gemma4(
+            metadata,
+            extent,
+            self.weights_on_card()?,
+            self.policy.kv_in_host,
+            self.card.clone(),
+            budget,
+        )
+        .map_err(|error| load_refusal(&error))?;
+        Ok(WeightsDestination::Gemma4 {
+            engine: Box::new(engine),
+            shape,
+            arena_bytes,
+        })
+    }
+
     fn plan_now(&mut self) -> AmdPluginResult<()> {
         match self.weights {
             WeightsDestination::Unplanned => {}
             WeightsDestination::Released => return Err(AmdPluginRefusal::ModelLoadPoisoned),
             WeightsDestination::Dense { .. }
+            | WeightsDestination::Gemma4 { .. }
             | WeightsDestination::Mixed { .. }
             | WeightsDestination::DenseStages { .. }
             | WeightsDestination::MixedStages { .. }
@@ -9319,13 +9373,6 @@ impl PendingLoad {
             )));
         }
         let metadata = self.decode_metadata()?;
-        // the same refusal where the metadata is read, whatever profile name the load carried: a Gemma 4 text block
-        // has no engine here (ADR-0016 amendment of 2026-12-02)
-        if metadata.gemma4.is_some() {
-            crate::plugin::placement::refuse_gemma4_text(
-                tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
-            )?;
-        }
         let constants_end = metadata
             .sources
             .iter()
@@ -9408,6 +9455,14 @@ impl PendingLoad {
                     engine: Box::new(engine),
                     shape: metadata.shape,
                 }
+            }
+            // **Gemma 4's text program runs on AMD's dense engine** (profile kind 16, the owner's order of
+            // 2026-12-02: a dense model like the others), told apart by the Gemma 4 block its metadata carries
+            // under its schedule class 1: one card, its pool cut over the model's rows under the one byte budget
+            // where the plan names it, the weights whole on the card or with the per-layer token table alone in
+            // host memory
+            tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS if metadata.gemma4.is_some() => {
+                self.cut_gemma4(metadata)?
             }
             // **The post-norm cross-encoder runs on one card** (profile kind 15, ADR-0043 amendment of
             // 2026-12-01), on the mixed engine's schedule number under its own profile, told apart by
@@ -10391,6 +10446,7 @@ impl PendingLoad {
     pub fn abort(mut self) -> u64 {
         let released = match &self.weights {
             WeightsDestination::Dense { plan, .. } => plan.arena_bytes,
+            WeightsDestination::Gemma4 { arena_bytes, .. } => *arena_bytes,
             WeightsDestination::Mixed { plan, .. } => plan.arena_bytes,
             WeightsDestination::DenseStages { engines, .. } => {
                 engines.iter().map(|(_, window)| window.bytes()).sum()
@@ -10528,7 +10584,8 @@ impl PendingLoad {
                 "the weights destination was not cut".to_owned(),
             )),
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),
-            WeightsDestination::Dense { engine, .. } => engine
+            WeightsDestination::Dense { engine, .. }
+            | WeightsDestination::Gemma4 { engine, .. } => engine
                 .load_weights(offset, bytes)
                 .map_err(|error| load_refusal(&error)),
             WeightsDestination::Mixed { arena, .. } => arena
@@ -10665,30 +10722,51 @@ impl PendingLoad {
                 "a drafter is sealed as a drafter".to_owned(),
             )),
             WeightsDestination::Released => Err(AmdPluginRefusal::ModelLoadPoisoned),
-            WeightsDestination::Dense {
-                plan,
-                mut engine,
-                shape,
-            } => {
-                covered(&plan.arena_sources)?;
-                engine
-                    .build_rotary_table(plan.rope_frequency_base)
-                    .map_err(|error| load_refusal(&error))?;
-                engine
-                    .make_resident(crate::kernels::chunk::ResidentLayout {
-                        layers: plan.layers.clone(),
-                        head: plan.head,
-                        output_norm: plan.output_norm.clone(),
-                        embedding_offset: plan.embedding_offset,
-                        embedding_row_bytes: plan.embedding_row_bytes,
-                        vocabulary: plan.vocabulary,
-                    })
-                    .map_err(|error| load_refusal(&error))?;
+            // **the dense engine, whichever program it runs**: the Bielik plan made resident over its layout, or
+            // Gemma 4's program over the constants span; one sealed model either way
+            dense @ (WeightsDestination::Dense { .. } | WeightsDestination::Gemma4 { .. }) => {
+                let (engine, vocabulary, shape) = match dense {
+                    WeightsDestination::Dense {
+                        plan,
+                        mut engine,
+                        shape,
+                    } => {
+                        covered(&plan.arena_sources)?;
+                        engine
+                            .build_rotary_table(plan.rope_frequency_base)
+                            .map_err(|error| load_refusal(&error))?;
+                        engine
+                            .make_resident(crate::kernels::chunk::ResidentLayout {
+                                layers: plan.layers.clone(),
+                                head: plan.head,
+                                output_norm: plan.output_norm.clone(),
+                                embedding_offset: plan.embedding_offset,
+                                embedding_row_bytes: plan.embedding_row_bytes,
+                                vocabulary: plan.vocabulary,
+                            })
+                            .map_err(|error| load_refusal(&error))?;
+                        (engine, plan.vocabulary, shape)
+                    }
+                    WeightsDestination::Gemma4 {
+                        mut engine, shape, ..
+                    } => {
+                        engine
+                            .make_gemma4_resident(&constants.bytes)
+                            .map_err(|error| load_refusal(&error))?;
+                        let vocabulary = engine.vocabulary();
+                        (engine, vocabulary, shape)
+                    }
+                    _ => {
+                        return Err(AmdPluginRefusal::ModelManifest(
+                            "a dense seal of another destination".to_owned(),
+                        ));
+                    }
+                };
                 Ok(LoadedModel {
                     device,
                     physical,
                     snapshot: snapshot.snapshot_hash,
-                    vocabulary: plan.vocabulary,
+                    vocabulary,
                     seats,
                     minimum_prefill_chunk: declared_prefill_chunk(false),
                     window,

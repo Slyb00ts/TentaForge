@@ -2586,20 +2586,37 @@ impl AmdBackend {
                 crate::plugin::placement::stream_refusal(),
             ));
         }
-        // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands
-        crate::plugin::placement::refuse_gemma4_text(
-            profile
-                .name()
-                .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?,
-        )?;
+        // **Gemma 4's text program** (profile kind 16, the dense engine's) reads every tensor in its file's
+        // encoding: `F32` (0), `F16` (2), `Q6_K` (4) and, in the registry's words, `Q4_0` as stored (108), on its
+        // schedule class 1; no other profile is offered `Q4_0`
+        let (supported_encodings, supported_registry_encodings) = if profile
+            .name()
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
+            == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
+        {
+            let (word, bit) = tenta_core_types::encoding_code::registry_capability_bit(
+                tenta_core_types::encoding_code::Q4_0_SOURCE,
+            )
+            .ok_or(AmdPluginRefusal::MalformedStruct(
+                "the Q4_0 registry source",
+            ))?;
+            let mut registry = [0_u64; 8];
+            registry[word] |= 1 << bit;
+            ((1 << 0) | (1 << 2) | (1 << 4), registry)
+        } else {
+            (
+                Self::AMD_SUPPORTED_ENCODINGS,
+                Self::AMD_SUPPORTED_REGISTRY_ENCODINGS,
+            )
+        };
         Ok(ModelArtifactLoadCapabilityRepr {
             struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
             profile: *profile,
             manifest_version: ModelArtifactLoadCapabilityRepr::MANIFEST_VERSION,
-            supported_encodings: Self::AMD_SUPPORTED_ENCODINGS,
+            supported_encodings,
             supported_schedule_classes: Self::AMD_SUPPORTED_SCHEDULE_CLASSES,
             max_chunk_bytes: ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES,
-            supported_registry_encodings: Self::AMD_SUPPORTED_REGISTRY_ENCODINGS,
+            supported_registry_encodings,
 
             // ABI 44 group 41: a hybrid text model may hold two chained greedy rounds; a loaded
             // model whose engine cannot chain one answers every chained enqueue `BUSY`
@@ -3157,6 +3174,23 @@ impl AmdBackend {
         let physical = self.device_physical(device)?;
         // **A post-norm cross-encoder** (profile kind 15) is priced from its block at the window the
         // plan asks: one sequence's buffers, the graph programs' code and queue, and its weights
+        // **A Gemma 4 text program** (profile kind 16) is priced from its block as the dense engine cuts it: its
+        // runner, constants and a wave's scratch (`kernels::gemma4::gemma4_working_set`), its weights as uploaded
+        if let Some(metadata) = metadata
+            && metadata.gemma4.is_some()
+        {
+            let model_shape = crate::plugin::placement::plan_shape(shape)?;
+            if let Err(why) = crate::plugin::precision::resolve_plan(plan, Some(&model_shape)) {
+                return Ok(Err(why));
+            }
+            let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
+            let mut working = crate::kernels::gemma4::gemma4_working_set(metadata, cwsr_size)
+                .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            working.device_weight_bytes = tenta_execution_artifact::gemma4_weight_parts(metadata)
+                .map(|[_, table]| table.offset + table.length)
+                .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
+            return Ok(Ok(working));
+        }
         if let Some(metadata) = metadata
             && metadata.post_norm.is_some()
         {

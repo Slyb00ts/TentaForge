@@ -1195,7 +1195,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-model-formats` — 67
 - `tenta-model-runtime` — 147
 - `tenta-placement` — 1
-- `tenta-placement-host` — 2
+- `tenta-placement-host` — 0
 - `tenta-plan` — 10
 - `tenta-pool-runtime` — 21
 - `tenta-processors` — 25

@@ -6648,3 +6648,5 @@ fn an_image_the_budget_can_never_hold_is_a_miss_of_its_own_never_a_wait() {
     drop(host);
     executor::reset();
 }
+
+mod gemma4_roads;

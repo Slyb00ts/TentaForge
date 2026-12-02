@@ -147,17 +147,12 @@ pub(crate) fn cache_encodings() -> tenta_device::plugin::repr::CacheEncodingRowR
 /// **A model shape as this backend's engines read it**, or the refusal that says which figure does
 /// not fit this platform's words. The host admitted the shape's rules; this is the conversion.
 pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    // **A Gemma 4 text shape has no engine here yet** (ADR-0016 amendment of 2026-12-02): `ModelShapeRepr` carries its
-    // widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning layers hold), never a price,
-    // so no placement word answers them; the engine's slice prices `tenta_pool_runtime::KvRows` of the closed shape.
-    if tenta_execution_artifact::gemma4_text_shapes()
-        .unwrap_or_default()
-        .iter()
-        .any(|(known, _)| repr.is_exactly(known))
-    {
-        return Err(unanswered(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
-        ));
+    // **A Gemma 4 text shape is priced by its rows, never by these figures** (ADR-0016 amendment of 2026-12-02):
+    // `ModelShapeRepr` carries its widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning
+    // layers hold), so the words that answer it ([`kv_block_bytes`], the plan's working set over the image's metadata)
+    // read `tenta_pool_runtime::KvRows` of the closed shape ([`gemma4_shape`]) first, and every other word refuses it
+    if gemma4_shape(repr).is_some() {
+        return Err(unanswered(GEMMA4_PRICED_BY_ITS_ROWS));
     }
     // **A routed-stream shape has no engine here yet** (ADR-0068): no figure of this backend's
     // describes it, so a placement word answers none rather than the figures of another engine.
@@ -324,17 +319,58 @@ pub(crate) fn stream_refusal() -> String {
     )
 }
 
-/// **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands: its
-/// profile `gemma4-text` (kind 16) declares schedule class 1 and a shape with no recurrence, which `admit_shape` would
-/// hand to the mixed engine, so every door that knows the profile or the metadata asks this first. `admit_shape` itself
-/// sees only the class and the shape, which carry nothing of Gemma 4's.
-pub(crate) fn refuse_gemma4_text(profile_name: &str) -> AmdPluginResult<()> {
-    if profile_name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
-        return Err(AmdPluginRefusal::ModelManifest(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
-        ));
+/// **Why a placement word other than those that price a Gemma 4 shape by its rows refuses it**: a span, a tensor
+/// group, a stage's working set and the streaming window have no Gemma 4 road on this backend.
+pub(crate) const GEMMA4_PRICED_BY_ITS_ROWS: &str = "a Gemma 4 text shape (profile kind 16) is priced by its key/value \
+     rows on one AMD card (the pool block and the working set beside its metadata); no span, tensor group or weight \
+     stream of it is served on this backend yet";
+
+/// **The closed Gemma 4 shape a wire shape names, with its block** (`tenta_execution_artifact::gemma4_text_shapes`): the
+/// honest shape, its key/value layout included, which `ModelShapeRepr` has no word for; `None` for every other shape.
+pub(crate) fn gemma4_shape(
+    repr: &ModelShapeRepr,
+) -> Option<(ModelShape, tenta_execution_artifact::Gemma4Metadata)> {
+    tenta_execution_artifact::gemma4_text_shapes()
+        .ok()?
+        .into_iter()
+        .find(|(known, _)| repr.is_exactly(known))
+}
+
+/// **The shape a precision plan is resolved against** (ABI 22): a Gemma 4 shape's honest one, every other shape as
+/// [`shape_of`] reads it.
+pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
+    gemma4_shape(repr).map_or_else(|| shape_of(repr), |(shape, _)| Ok(shape))
+}
+
+/// **A Gemma 4 pool's block** (profile kind 16, AMD's dense engine): `tenta_pool_runtime::KvRows` rows of its widest
+/// owning layer's width (E2B: 9 rows of 512), half precision keys and values, [`KV_BLOCK_POSITIONS`] positions a block
+/// and the dense engine's slack rows, as `NativePrefillEngine::with_gemma4` cuts it. Half precision alone.
+fn gemma4_block_bytes(
+    shape: &ModelShape,
+    key_encoding: u32,
+    value_encoding: u32,
+) -> AmdPluginResult<KvBlockBytesRepr> {
+    use KvBlockBytesRepr as Kv;
+    if (key_encoding, value_encoding) != (Kv::ENCODING_FP16, Kv::ENCODING_FP16) {
+        return Err(unanswered(format!(
+            "a Gemma 4 pool is cut in half precision alone on this backend; keys encoded {key_encoding} beside values \
+             encoded {value_encoding} are not read"
+        )));
     }
-    Ok(())
+    let rows = tenta_pool_runtime::KvRows::of(shape)
+        .ok_or_else(|| unanswered("the Gemma 4 shape states no key/value rows"))?;
+    let row = CacheRow::Half.bytes(rows.row_elements()) as u64;
+    Ok(KvBlockBytesRepr {
+        struct_size: std::mem::size_of::<KvBlockBytesRepr>(),
+        key_encoding,
+        value_encoding,
+        block_positions: KV_BLOCK_POSITIONS as u64,
+        cache_layers: rows.rows() as u64,
+        key_bytes_per_block: KV_BLOCK_POSITIONS as u64 * row,
+        value_bytes_per_block: KV_BLOCK_POSITIONS as u64 * row,
+        key_slack_bytes: crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * row,
+        value_slack_bytes: crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * row,
+    })
 }
 
 /// Why no span answers for a routed shape (ADR-0066 §7).
@@ -466,6 +502,9 @@ pub(crate) fn kv_block_bytes(
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
+    if let Some((shape, _)) = gemma4_shape(repr) {
+        return gemma4_block_bytes(&shape, key_encoding, value_encoding);
+    }
     let shape = shape_of(repr)?;
     let engine = match engine_of(&shape) {
         Ok(engine) => engine,
@@ -2673,73 +2712,40 @@ mod tests {
         }
     }
 
-    /// **Gemma 4's text decoder is refused by name at every AMD door** (ADR-0016 amendment of 2026-12-02): the load
-    /// capability word, `PendingLoad::begin` (the profile the load declares, before anything is reserved) and the
-    /// metadata's read (a Gemma 4 text block, whatever name the load carried) each ask `refuse_gemma4_text`, which
-    /// answers the one sentence every backend says as a manifest refusal (`INVALID`) and lets every other registered
-    /// profile through.
+    /// **A Gemma 4 text shape's pool block is its rows'** (ADR-0016 amendment of 2026-12-02, slice 5): the block word
+    /// answers E2B's 9 rows of 512 half-precision elements (`KvRows`), never the wire shape's 35 layers of 512, and
+    /// refuses a narrow pair by name; every other placement word (`shape_of`, their one door) refuses the shape by the
+    /// sentence that names the roads it has, and Bielik's shape still answers.
     ///
-    /// **Mutation caught:** any of the three calls dropped (a class-1 shape with no recurrence then reaches the mixed
-    /// engine), or the helper's name test inverted.
+    /// **Mutation caught:** the block word reading the wire shape's figures, a narrow pair answered, or `shape_of`
+    /// answering the widest figures.
     #[test]
-    fn the_gemma4_text_profile_is_refused_by_name_at_every_door() {
-        match refuse_gemma4_text(tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME) {
-            Err(refusal @ AmdPluginRefusal::ModelManifest(_)) => {
-                assert_eq!(refusal.status(), tenta_device::plugin::Status::INVALID);
-                assert!(
-                    refusal
-                        .to_string()
-                        .contains(tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED),
-                    "{refusal}"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        for profile in tenta_execution_artifact::resident_profiles().expect("the registry") {
-            if profile.name != tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
-                refuse_gemma4_text(profile.name).expect("another profile passes");
-            }
-        }
-        let flat = |text: &str| text.split_whitespace().collect::<String>();
-        let executor = flat(include_str!("executor.rs"));
-        let resident = flat(include_str!("resident.rs"));
-        let call = "crate::plugin::placement::refuse_gemma4_text(";
-        let body = |text: &str, signature: &str| {
-            let (start, end) = crate::memory::retention::tests::body_after(text, signature, 0);
-            text[start..end].to_owned()
-        };
-        assert!(
-            body(&executor, "pubfnget_model_load_capability(").contains(call),
-            "the capability word"
-        );
-        let begin = body(&resident, "pubfnbegin(");
-        assert!(
-            begin.contains(&format!("{call}declared_profile)?")),
-            "PendingLoad::begin"
-        );
-        let plan = body(&resident, "fnplan_now(&mutself)");
-        assert!(
-            plan.contains(&format!("ifmetadata.gemma4.is_some(){{{call}")),
-            "the metadata's read"
-        );
-    }
-
-    /// **No placement word answers a Gemma 4 text shape** (ADR-0016 amendment of 2026-12-02, slice 4): its wire shape
-    /// carries the widest figures (35 layers of 512 on E2B), never a price, so `shape_of`, the one door of every
-    /// placement word, refuses it by the engine's sentence; Bielik's shape still answers.
-    ///
-    /// **Mutation caught:** the closed-shape test dropped from `shape_of` (the block word answers 35 layers of 512).
-    #[test]
-    fn no_placement_word_answers_a_gemma4_text_shape() {
+    fn a_gemma4_text_shapes_block_is_its_rows() {
         use KvBlockBytesRepr as Kv;
         for (shape, _) in tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
         {
-            match kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16) {
+            let block = kv_block_bytes(&repr(&shape), Kv::ENCODING_FP16, Kv::ENCODING_FP16)
+                .expect("the block");
+            let rows = tenta_pool_runtime::KvRows::of(&shape).expect("the rows");
+            assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
+            assert_eq!(block.cache_layers, 9);
+            assert_eq!(block.key_bytes_per_block, 16 * 512 * 2);
+            assert_eq!(block.value_bytes_per_block, 16 * 512 * 2);
+            assert_eq!(
+                block.key_slack_bytes,
+                crate::kernels::chunk::CACHE_SLACK_ROWS as u64 * 512 * 2
+            );
+            assert!(matches!(
+                kv_block_bytes(&repr(&shape), Kv::ENCODING_INT4, Kv::ENCODING_FP16),
+                Err(AmdPluginRefusal::PlacementUnanswered(_))
+            ));
+            match shape_of(&repr(&shape)) {
                 Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
-                    assert_eq!(why, tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED);
+                    assert_eq!(why, GEMMA4_PRICED_BY_ITS_ROWS);
                 }
                 other => panic!("{other:?}"),
             }
+            assert_eq!(plan_shape(&repr(&shape)).expect("the plan's shape"), shape);
         }
         let bielik = tenta_execution_artifact::dense_native_shapes()[0];
         shape_of(&repr(&bielik)).expect("Bielik's shape answers");

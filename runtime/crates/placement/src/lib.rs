@@ -88,7 +88,10 @@ use std::num::NonZeroU64;
 /// `tenta-placement-host`, the half of placement a host reaches through the serving core. This
 /// crate decides against them; the one decision a weight ask has, `arena_now`, is
 /// [`WeightsArena`]'s, a sealed trait implemented here for the host half's type.
-pub use tenta_placement_host::{KvPoolSize, SPILL_PAGE, StreamingAsk, TierRefusal, WeightsOnCard};
+pub use tenta_placement_host::{
+    GatherPart, GatherPlacement, KvPoolSize, SPILL_PAGE, StreamingAsk, TierRefusal, WeightsOnCard,
+    place_gather_part,
+};
 
 /// **What a device charges for a buffer, what it aligns a seam on, and what a fit leaves free.**
 ///
