@@ -445,3 +445,77 @@ fn packed_rows_answer_the_bits_of_a_row_a_layer() {
 fn body_of(program: &DenseProgram) -> &Gemma4Body {
     program.gemma4.as_deref().expect("a Gemma 4 program")
 }
+
+/// **A visible position's `−∞` score is NaN in Gemma 4's attention, never a weight of zero** (ADR-0016 amendment of
+/// 2026-12-02, the card's rule): two key heads of 256 over 40 positions, a key of `+∞` at position 17 of the first
+/// meeting a query value of `−0.5`; at every ISA level the machine has, that head answers NaN in every element, the
+/// other head's bits are those without the rule, and a clean head's bits are unchanged by it.
+///
+/// **Mutation caught.** The rule left out (the `−∞` score weighs zero) answers the first head's numbers.
+#[test]
+fn an_infinite_key_under_a_negative_query_answers_a_nan_head_and_leaves_the_rest() {
+    const HEAD: usize = 256;
+    const CONTEXT: usize = 40;
+    let row = 2 * HEAD;
+    let mut random = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut half = |count: usize| -> Vec<u16> {
+        (0..count)
+            .map(|_| tenta_quant::encode::f32_to_fp16(random.unit() * 0.8))
+            .collect()
+    };
+    let clean_keys = half(CONTEXT * row);
+    let values = half(CONTEXT * row);
+    let mut keys = clean_keys.clone();
+    keys[17 * row] = 0x7c00;
+    let mut query: Vec<f32> = half(HEAD)
+        .into_iter()
+        .map(tenta_quant::fp16_to_f32)
+        .collect();
+    query[0] = -0.5;
+    let attend = |isa: &Isa, keys: &[u16], offset: usize, rule: bool| -> Vec<f32> {
+        let runs = [KvRun {
+            first: 0,
+            cells: keys,
+        }];
+        let value_runs = [KvRun {
+            first: 0,
+            cells: &values,
+        }];
+        let mut scores = vec![0.0_f32; CONTEXT];
+        let mut result = vec![0.0_f32; HEAD];
+        isa.dispatch(Attend {
+            query: &query,
+            gate: None,
+            keys: KvView { runs: &runs, row },
+            values: KvView {
+                runs: &value_runs,
+                row,
+            },
+            offset,
+            context: CONTEXT,
+            scale: 1.0,
+            infinite_score_is_nan: rule,
+            scores: &mut scores,
+            accumulator: &mut result,
+        });
+        result
+    };
+    let bits = |values: &[f32]| -> Vec<u32> { values.iter().map(|v| v.to_bits()).collect() };
+    for level in Isa::detect().available_levels() {
+        let isa = Isa::detect().restricted_to(level).expect("a level it has");
+        let poisoned = attend(&isa, &keys, 0, true);
+        assert!(poisoned.iter().all(|v| v.is_nan()), "{level:?}");
+        assert!(
+            attend(&isa, &keys, 0, false).iter().all(|v| v.is_finite()),
+            "{level:?}: the infinite key weighs zero without the rule"
+        );
+        let other = attend(&isa, &keys, HEAD, true);
+        assert!(other.iter().all(|v| v.is_finite()), "{level:?}");
+        assert_eq!(bits(&other), bits(&attend(&isa, &keys, HEAD, false)));
+        assert_eq!(
+            bits(&attend(&isa, &clean_keys, 0, true)),
+            bits(&attend(&isa, &clean_keys, 0, false)),
+            "{level:?}"
+        );
+    }
+}

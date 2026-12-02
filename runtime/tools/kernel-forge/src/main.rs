@@ -549,6 +549,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "gemma4_gelu_gate_gfx1201_v1.s",
         ),
         "gemma4-rotary" => (kernels::gemma4::rotary(), "gemma4_rotary_gfx1201_v1.s"),
+        "gemma4-attention" => (
+            kernels::gemma4::attention(),
+            "gemma4_attention_gfx1201_v1.s",
+        ),
         "gemma4-gather" => (kernels::gemma4::gather(), "gemma4_gather_gfx1201_v1.s"),
         "gemma4-scale-add" => (
             kernels::gemma4::scale_add(),
@@ -1339,6 +1343,7 @@ const EVERY: &[(&str, &str)] = &[
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     ("gemma4-rotary", "gemma4_rotary"),
+    ("gemma4-attention", "gemma4_attention"),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
     ("w4a8-quantize", "w4a8_quantize"),
@@ -2780,6 +2785,16 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::gemma4::ELEMENT_THREADS),
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_ELEMENT_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::ATTENTION_WORKGROUP),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_ATTENTION_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::ATTENTION_GROUP_BYTES),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_ATTENTION_GROUP_BYTES",
         },
         // **The FP8 W8A8 programs' geometry** (TF-P02-139): what the backend's `kernels::fp8_channel`
         // declares its dispatches and group segments by.

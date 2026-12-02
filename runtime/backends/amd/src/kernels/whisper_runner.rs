@@ -148,7 +148,8 @@ impl RunnerProgram for PostNormKernel {
 impl RunnerProgram for Gemma4Kernel {
     const CODE_BYTES: u64 = GRAPH_MODULE_BYTES * Gemma4Kernel::ALL.len() as u64;
     const MODULE_BYTES: u64 = GRAPH_MODULE_BYTES;
-    const KERNARG_SLOT: usize = 64;
+    // the attention's 72 bytes, rounded to the arena's 64-byte alignment
+    const KERNARG_SLOT: usize = 128;
     fn all() -> &'static [Self] {
         &Self::ALL
     }

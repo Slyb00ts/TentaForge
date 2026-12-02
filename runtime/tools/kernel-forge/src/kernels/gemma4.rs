@@ -1058,3 +1058,269 @@ pub fn scale_add() -> String {
     out.line("s_endpgm");
     out.finish()
 }
+
+/// Threads of the attention's workgroup: one a position of a tile, then one (or two) a value of the head.
+pub const ATTENTION_WORKGROUP: u32 = 256;
+/// Bytes of the attention's group segment: the query head (2,048), a tile's weights (1,024), the eight waves' maxima
+/// and sums (64).
+pub const ATTENTION_GROUP_BYTES: u32 = 3_136;
+
+/// The workgroup's maximum (`max`) or sum of `value` into every lane: the wave's by the xor butterfly, the eight waves'
+/// through the group segment at `at` by the fixed tree `((0,1),(2,3)),((4,5),(6,7))`. `scratch` holds nine registers.
+fn workgroup_fold(out: &mut Source, op: &str, value: u32, at: u32, scratch: u32) {
+    for mask in [1, 2, 4, 8, 16] {
+        out.line(&format!(
+            "ds_swizzle_b32 v{scratch}, v{value} offset:swizzle(SWAP,{mask})"
+        ));
+        out.line("s_wait_dscnt 0x0");
+        out.line(&format!("{op} v{value}, v{value}, v{scratch}"));
+    }
+    out.line("v_and_b32 v3, 31, v0");
+    out.line("v_cmp_eq_u32 vcc_lo, 0, v3");
+    out.line("s_and_saveexec_b32 s60, vcc_lo");
+    out.line("v_lshrrev_b32 v3, 5, v0");
+    out.line("v_lshlrev_b32 v3, 2, v3");
+    out.line(&format!("ds_store_b32 v3, v{value} offset:{at}"));
+    out.line("s_mov_b32 exec_lo, s60");
+    barrier(out);
+    out.line("v_mov_b32 v3, 0");
+    for wave in 0..8 {
+        out.line(&format!(
+            "ds_load_b32 v{}, v3 offset:{}",
+            scratch + 1 + wave,
+            at + 4 * wave
+        ));
+    }
+    out.line("s_wait_dscnt 0x0");
+    let s = scratch + 1;
+    out.line(&format!("{op} v{s}, v{s}, v{}", s + 1));
+    out.line(&format!("{op} v{}, v{}, v{}", s + 2, s + 2, s + 3));
+    out.line(&format!("{op} v{}, v{}, v{}", s + 4, s + 4, s + 5));
+    out.line(&format!("{op} v{}, v{}, v{}", s + 6, s + 6, s + 7));
+    out.line(&format!("{op} v{s}, v{s}, v{}", s + 2));
+    out.line(&format!("{op} v{}, v{}, v{}", s + 4, s + 4, s + 6));
+    out.line(&format!("{op} v{value}, v{s}, v{}", s + 4));
+}
+
+/// **The attention of one query head over a seat's keys and values in the paged pool** (`gemma4-attention`): one
+/// workgroup a (row, query head), the row's visible positions (`max(0, p + 1 − window) ..= p`, every position up to `p`
+/// without a window: `tenta_schedule::shared_kv`'s sliding mask) walked in tiles of 256. A tile's lane `j` scores its
+/// position, `q · k` with the products added in ascending order by `v_fmac_f32` (scale 1); the tile's maximum and the
+/// running one give the correction `2^((M − M′)·log2 e)` and the weights `2^((s − M′)·log2 e)`; lane `d` (and
+/// `d + 256` for a head of 512) adds `w · v[d]` in ascending position after scaling its sum by the correction; the
+/// answer is the sum over the weights' total by the IEEE division. Every order is the row's own, so a row answers the
+/// same bits alone and in any batch. A NaN or an infinity in a visible key or in the query answers a NaN head: a NaN
+/// score's weight is NaN, a `+∞` score's is `∞ − ∞`, and a `−∞` score is made NaN before the maximum.
+///
+/// Keys and values are half precision, a position a row of one of the pool's arenas (`row_bytes` apart: a
+/// `tenta_pool_runtime::KvRows` row) and a layer's key heads at its place's element offset, `head` apart (a shared
+/// layer reads its producer's place); a seat's position `p` lies in block `table[first + p / 16]`, row
+/// `16 · block + p % 16`. **The kernel trusts the row table**: a row's position past its seat's mapped blocks reads
+/// past them, so the engine promises every row's `p` within its seat's blocks by a host check before the dispatch, in
+/// its admission. Kernel arguments: out (`0x00`, binary32 rows of
+/// `heads · head`), the queries (`0x08`, the same rows), the keys (`0x10`), the values (`0x18`), the block table
+/// (`0x20`, `u32`), the rows (`0x28`, two `u32` a row: its seat's first table entry and its position), the pool row's
+/// bytes (`0x30`), the place's element offset (`0x34`), the head (`0x38`, 256 or 512), the window (`0x3c`, 0 for
+/// none), `log2(heads)` (`0x40`) and `log2(heads / key heads)` (`0x44`).
+pub fn attention() -> String {
+    let mut out = Source::new(
+        "gemma4_attention_gfx1201_v1.s",
+        "Project-owned gfx1201 attention of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row's query head over its seat's half-precision keys and values in the paged pool (blocks of 16 positions through the block table, a layer's heads at its place's offset), the sliding mask max(0, p + 1 - window) ..= p, scale 1, tiles of 256 positions under the running maximum, the scores' products added in ascending order, the weighted values in ascending position, the total by the IEEE division; every order the row's own, so a row's bits are the same alone and in any batch; denormals kept.",
+    );
+    out.comment(
+        "s[4:5] out, s[6:7] q, s[8:9] keys, s[10:11] values, s[12:13] table, s[14:15] rows",
+    );
+    out.comment(
+        "s16 row bytes, s17 place offset, s18 head, s19 window, s20 log2(heads), s21 log2(group)",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_load_dwordx4 s[16:19], s[0:1], 0x30");
+    out.line("s_load_dwordx2 s[20:21], s[0:1], 0x40");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s22 row, s23 query head, s24 key head");
+    out.line("s_lshr_b32 s22, ttmp9, s20");
+    out.line("s_lshl_b32 s23, 1, s20");
+    out.line("s_sub_u32 s23, s23, 1");
+    out.line("s_and_b32 s23, ttmp9, s23");
+    out.line("s_lshr_b32 s24, s23, s21");
+    out.comment("s26 the seat's first table entry, s27 the position");
+    out.line("s_lshl_b32 s25, s22, 3");
+    out.line("s_load_dwordx2 s[26:27], s[14:15], s25");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s28 = p + 1; s29 the first visible position; s30 the visible positions");
+    out.line("s_add_u32 s28, s27, 1");
+    out.line("s_mov_b32 s29, 0");
+    out.line("s_cmp_eq_u32 s19, 0");
+    out.line("s_cbranch_scc1 .La_low");
+    out.line("s_cmp_le_u32 s28, s19");
+    out.line("s_cbranch_scc1 .La_low");
+    out.line("s_sub_u32 s29, s28, s19");
+    out.label(".La_low");
+    out.line("s_sub_u32 s30, s28, s29");
+    out.comment("s31: the head's first query value in bytes (row * heads + head is the workgroup)");
+    out.line("s_mul_i32 s31, ttmp9, s18");
+    out.line("s_lshl_b32 s31, s31, 2");
+    out.comment("s32: the key head's bytes within a pool row, (offset + key head * head) * 2");
+    out.line("s_mul_i32 s32, s24, s18");
+    out.line("s_add_u32 s32, s32, s17");
+    out.line("s_lshl_b32 s32, s32, 1");
+    out.comment("s33: values a lane holds, 1 or 2");
+    out.line("s_lshr_b32 s33, s18, 8");
+    out.comment("the query head into the group segment: lane l its values l and l + 256");
+    out.line("v_lshlrev_b32 v1, 2, v0");
+    out.line("v_add_nc_u32 v2, s31, v1");
+    out.line("global_load_dword v4, v2, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("ds_store_b32 v1, v4");
+    out.line("s_cmp_lt_u32 s33, 2");
+    out.line("s_cbranch_scc1 .La_q_done");
+    out.line("global_load_dword v4, v2, s[6:7] offset:1024");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("ds_store_b32 v1, v4 offset:1024");
+    out.label(".La_q_done");
+    barrier(&mut out);
+    // v40 M, v41 S, v42/v43 the lane's sums, v44 score, v45 correction
+    out.line(&format!("v_mov_b32 v40, {NEG_INFINITY:#010x}"));
+    out.line("v_mov_b32 v41, 0");
+    out.line("v_mov_b32 v42, 0");
+    out.line("v_mov_b32 v43, 0");
+    out.comment("v[48:49]: the keys' base plus the key head's bytes");
+    out.line("v_mov_b32 v48, s8");
+    out.line("v_mov_b32 v49, s9");
+    out.line("v_add_co_u32 v48, vcc_lo, v48, s32");
+    out.line("v_add_co_ci_u32_e32 v49, vcc_lo, 0, v49, vcc_lo");
+    out.line("s_mov_b32 s34, 0");
+    out.label(".La_tile");
+    out.comment("lane j scores position low + tile + j where it is visible");
+    out.line(&format!("v_mov_b32 v44, {NEG_INFINITY:#010x}"));
+    out.line("v_add_nc_u32 v5, s34, v0");
+    out.line("v_cmp_gt_u32 vcc_lo, s30, v5");
+    out.line("s_and_saveexec_b32 s61, vcc_lo");
+    out.line("s_cbranch_execz .La_scored");
+    out.line("v_add_nc_u32 v5, s29, v5");
+    out.comment("v6: the block's table entry; v7 its block; v8 the pool row");
+    out.line("v_lshrrev_b32 v6, 4, v5");
+    out.line("v_add_nc_u32 v6, s26, v6");
+    out.line("v_lshlrev_b32 v6, 2, v6");
+    out.line("global_load_dword v7, v6, s[12:13]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_and_b32 v9, 15, v5");
+    out.line("v_lshl_or_b32 v8, v7, 4, v9");
+    out.line("v_mad_u64_u32 v[46:47], null, v8, s16, v[48:49]");
+    out.line("v_mov_b32 v44, 0");
+    out.line("s_mov_b32 s35, 0");
+    out.label(".La_dot");
+    out.line("global_load_dwordx4 v[50:53], v[46:47], off");
+    out.line("v_mov_b32 v10, s35");
+    out.line("ds_load_b128 v[54:57], v10");
+    out.line("ds_load_b128 v[58:61], v10 offset:16");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_wait_dscnt 0x0");
+    for (index, word) in (50..54).enumerate() {
+        let (low, high) = (54 + 2 * index as u32, 55 + 2 * index as u32);
+        let (low, high) = if index < 2 {
+            (low, high)
+        } else {
+            (58 + 2 * (index as u32 - 2), 59 + 2 * (index as u32 - 2))
+        };
+        out.line(&format!("v_cvt_f32_f16 v11, v{word}"));
+        out.line(&format!("v_lshrrev_b32 v12, 16, v{word}"));
+        out.line("v_cvt_f32_f16 v12, v12");
+        out.line(&format!("v_fmac_f32 v44, v{low}, v11"));
+        out.line(&format!("v_fmac_f32 v44, v{high}, v12"));
+    }
+    out.line("v_add_co_u32 v46, vcc_lo, v46, 16");
+    out.line("v_add_co_ci_u32_e32 v47, vcc_lo, 0, v47, vcc_lo");
+    out.line("s_add_u32 s35, s35, 32");
+    out.line("s_lshl_b32 s36, s18, 2");
+    out.line("s_cmp_lt_u32 s35, s36");
+    out.line("s_cbranch_scc1 .La_dot");
+    out.comment(
+        "a visible position's -inf score (an infinite key or query) is NaN, never a weight of zero",
+    );
+    out.line("v_cmp_class_f32 vcc_lo, v44, 0x4");
+    out.line(&format!(
+        "v_cndmask_b32_e64 v44, v44, {QUIET_NAN:#010x}, vcc_lo"
+    ));
+    out.label(".La_scored");
+    out.line("s_mov_b32 exec_lo, -1");
+    out.comment("the tile's maximum, M' = max(M, it), the correction and the weights");
+    out.line("v_mov_b32 v13, v44");
+    workgroup_fold(&mut out, "v_max_num_f32", 13, 3072, 14);
+    out.line("v_max_num_f32 v13, v40, v13");
+    out.line("v_sub_f32 v45, v40, v13");
+    out.line(&format!("v_mul_f32 v45, {LOG2_E:#010x}, v45"));
+    out.line("v_exp_f32 v45, v45");
+    out.line("v_mov_b32 v40, v13");
+    out.line("v_sub_f32 v44, v44, v40");
+    out.line(&format!("v_mul_f32 v44, {LOG2_E:#010x}, v44"));
+    out.line("v_exp_f32 v44, v44");
+    out.line("ds_store_b32 v1, v44 offset:2048");
+    out.line("v_mov_b32 v13, v44");
+    workgroup_fold(&mut out, "v_add_f32", 13, 3104, 14);
+    out.line("v_mul_f32 v41, v41, v45");
+    out.line("v_add_f32 v41, v41, v13");
+    out.line("v_mul_f32 v42, v42, v45");
+    out.line("v_mul_f32 v43, v43, v45");
+    out.comment("s37: the tile's visible positions, at most 256");
+    out.line("s_sub_u32 s37, s30, s34");
+    out.line("s_min_u32 s37, s37, 256");
+    out.line("s_mov_b32 s38, 0");
+    out.label(".La_value");
+    out.comment("s39 the position; s40 its block (scalar); s[42:43] its value row");
+    out.line("s_add_u32 s39, s29, s34");
+    out.line("s_add_u32 s39, s39, s38");
+    out.line("s_lshr_b32 s40, s39, 4");
+    out.line("s_add_u32 s40, s40, s26");
+    out.line("s_lshl_b32 s40, s40, 2");
+    out.line("s_load_dword s41, s[12:13], s40");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_and_b32 s40, s39, 15");
+    out.line("s_lshl_b32 s41, s41, 4");
+    out.line("s_or_b32 s41, s41, s40");
+    out.line("s_mul_i32 s42, s41, s16");
+    out.line("s_mul_hi_u32 s43, s41, s16");
+    out.line("s_add_u32 s42, s42, s10");
+    out.line("s_addc_u32 s43, s43, s11");
+    out.line("s_add_u32 s42, s42, s32");
+    out.line("s_addc_u32 s43, s43, 0");
+    out.line("v_lshlrev_b32 v15, 1, v0");
+    out.line("global_load_u16 v16, v15, s[42:43]");
+    out.line("s_lshl_b32 s44, s38, 2");
+    out.line("v_mov_b32 v17, s44");
+    out.line("ds_load_b32 v18, v17 offset:2048");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_cvt_f32_f16 v16, v16");
+    out.line("v_fmac_f32 v42, v18, v16");
+    out.line("s_cmp_lt_u32 s33, 2");
+    out.line("s_cbranch_scc1 .La_value_next");
+    out.line("global_load_u16 v16, v15, s[42:43] offset:512");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_cvt_f32_f16 v16, v16");
+    out.line("v_fmac_f32 v43, v18, v16");
+    out.label(".La_value_next");
+    out.line("s_add_u32 s38, s38, 1");
+    out.line("s_cmp_lt_u32 s38, s37");
+    out.line("s_cbranch_scc1 .La_value");
+    barrier(&mut out);
+    out.line("s_add_u32 s34, s34, 256");
+    out.line("s_cmp_lt_u32 s34, s30");
+    out.line("s_cbranch_scc1 .La_tile");
+    out.comment("the answer: the sums over the weights' total");
+    out.line("v_add_nc_u32 v2, s31, v1");
+    divide_f32(&mut out, 20, 42, 41, [21, 22, 23, 24, 25]);
+    out.line("global_store_dword v2, v20, s[4:5]");
+    out.line("s_cmp_lt_u32 s33, 2");
+    out.line("s_cbranch_scc1 .La_end");
+    divide_f32(&mut out, 20, 43, 41, [21, 22, 23, 24, 25]);
+    out.line("global_store_dword v2, v20, s[4:5] offset:1024");
+    out.label(".La_end");
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// `−∞` and `log2(e)` in binary32.
+const NEG_INFINITY: u32 = 0xff80_0000;
+const LOG2_E: u32 = 0x3fb8_aa3b;

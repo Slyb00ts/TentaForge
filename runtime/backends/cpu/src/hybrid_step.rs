@@ -520,10 +520,14 @@ fn attend_gated(
     offset: usize,
     context: usize,
     scale: f32,
+    infinite_score_is_nan: bool,
     scores: &mut [f32],
     accumulator: &mut [f32],
 ) {
     gated_scores(query, keys, offset, context, scale, scores);
+    if infinite_score_is_nan {
+        negative_infinity_to_nan(&mut scores[..context]);
+    }
     let total = softmax(&mut scores[..context]);
     gated_values(
         values,
@@ -555,6 +559,16 @@ fn gated_scores(
         for position in span {
             let at = (position - first) * row + offset;
             scores[position] = dot_half(query, &cells[at..at + width]) * scale;
+        }
+    }
+}
+
+/// **[`Attend::infinite_score_is_nan`]'s rule**: every `−∞` score becomes NaN, every other keeps its bits.
+#[inline(always)]
+fn negative_infinity_to_nan(scores: &mut [f32]) {
+    for score in scores.iter_mut() {
+        if *score == f32::NEG_INFINITY {
+            *score = f32::NAN;
         }
     }
 }
@@ -630,6 +644,10 @@ pub(crate) struct Attend<'a> {
     pub(crate) offset: usize,
     pub(crate) context: usize,
     pub(crate) scale: f32,
+    /// **A visible position's `−∞` score is NaN** (Gemma 4, ADR-0016 amendment of 2026-12-02: an infinite key or query
+    /// propagates to the row, never a weight of zero; every score here is a visible position's, a masked one is not
+    /// scored). Finite scores keep their bits.
+    pub(crate) infinite_score_is_nan: bool,
     pub(crate) scores: &'a mut [f32],
     pub(crate) accumulator: &'a mut [f32],
 }
@@ -700,6 +718,7 @@ impl Attend<'_> {
                 self.offset,
                 self.context,
                 self.scale,
+                self.infinite_score_is_nan,
                 self.scores,
                 self.accumulator,
             );
@@ -716,6 +735,9 @@ impl Attend<'_> {
             self.scale,
             scores,
         );
+        if self.infinite_score_is_nan {
+            negative_infinity_to_nan(scores);
+        }
         let total = softmax(scores);
         let accumulator = &mut self.accumulator[..width];
         lane_values(
@@ -2579,6 +2601,7 @@ impl Run<'_> {
                             offset: (head / group) * width,
                             context: position[token] + 1,
                             scale,
+                            infinite_score_is_nan: false,
                             scores: own_scores,
                             accumulator: &mut *accumulator,
                         });

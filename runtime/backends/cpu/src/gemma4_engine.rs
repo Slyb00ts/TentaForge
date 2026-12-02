@@ -839,6 +839,7 @@ impl Gemma4Body {
                 offset: place.offset + (index / group) * head,
                 context,
                 scale: 1.0,
+                infinite_score_is_nan: true,
                 scores: &mut scores,
                 accumulator: &mut result,
             });

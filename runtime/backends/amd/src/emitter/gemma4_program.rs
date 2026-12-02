@@ -47,6 +47,10 @@ pub(crate) const GEMMA4_ELEMENT_THREADS: u64 = 256;
 const ROTARY_ARGUMENT_BYTES: u16 = 32;
 const GATHER_KERNARG_BYTES: u16 = 40;
 const SCALE_ADD_KERNARG_BYTES: u16 = 40;
+/// The attention's workgroup, group segment and argument block.
+pub(crate) const GEMMA4_ATTENTION_THREADS: u64 = 256;
+pub(crate) const GEMMA4_ATTENTION_GROUP_BYTES: u64 = 3_136;
+const ATTENTION_KERNARG_BYTES: u16 = 72;
 
 /// **Gemma 4's programs.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,10 +64,11 @@ pub(crate) enum Gemma4Kernel {
     Rotary,
     Gather,
     ScaleAdd,
+    Attention,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Quantize,
         Self::ProductQ4_0,
         Self::ProductQ6K,
@@ -73,6 +78,7 @@ impl Gemma4Kernel {
         Self::Rotary,
         Self::Gather,
         Self::ScaleAdd,
+        Self::Attention,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -88,6 +94,7 @@ impl Gemma4Kernel {
             Self::Norm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Rotary | Self::Gather | Self::ScaleAdd => GEMMA4_ELEMENT_THREADS as u16,
+            Self::Attention => GEMMA4_ATTENTION_THREADS as u16,
         }
     }
 
@@ -100,13 +107,16 @@ impl Gemma4Kernel {
             Self::Rotary => ROTARY_ARGUMENT_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
+            Self::Attention => ATTENTION_KERNARG_BYTES,
         }
     }
 
-    /// The norm's eight wave sums; no other program of the list holds local memory.
+    /// The norm's eight wave sums and the attention's query head, tile weights and wave folds; no other program of the
+    /// list holds local memory.
     pub(crate) const fn group_segment(self) -> u32 {
         match self {
             Self::Norm => 32,
+            Self::Attention => GEMMA4_ATTENTION_GROUP_BYTES as u32,
             _ => 0,
         }
     }
@@ -123,6 +133,7 @@ impl Gemma4Kernel {
             Self::Rotary => b"tf.gemma4.rotary",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
+            Self::Attention => b"tf.gemma4.attention",
         };
         let mut bytes = [0_u8; 24];
         bytes[..name.len()].copy_from_slice(name);
@@ -146,6 +157,7 @@ impl Gemma4Kernel {
             Self::Rotary => emitter.emit_gemma4_rotary(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
+            Self::Attention => emitter.emit_gemma4_attention(),
         }
     }
 }
@@ -716,6 +728,114 @@ impl ScaleAddArguments {
     }
 }
 
+/// **Where a layer's keys and values lie in the pool** for the attention: the key and value arenas of its producer's
+/// pool row (`KvRows`' place, so a shared layer reads its producer's), a position's row `row_bytes` apart, the layer's
+/// key heads from element `offset`, one head width apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolPlace {
+    pub(crate) keys: u64,
+    pub(crate) values: u64,
+    pub(crate) row_bytes: u64,
+    pub(crate) offset: u64,
+}
+
+/// **One attention's arguments**: `rows` query rows of `heads` heads of `head` values, each over its seat's positions
+/// up to its own (`row_table`: two `u32` a row, its seat's first entry in `table` and its position) under the sliding
+/// `window` (`None` for a full layer).
+///
+/// **The program trusts the row table**: a row whose position lies past its seat's mapped blocks reads past them, and
+/// these arguments cannot see the table. The engine promises every row's position within its seat's blocks by a host
+/// check before the dispatch, in its admission, held by a test of the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AttentionArguments {
+    out: u64,
+    queries: u64,
+    place: PoolPlace,
+    table: u64,
+    row_table: u64,
+    rows: u32,
+    head: u32,
+    window: u32,
+    heads_shift: u32,
+    group_shift: u32,
+}
+
+impl AttentionArguments {
+    /// # Errors
+    /// No row; a head other than 256 or 512; heads or key heads that are not powers of two, or more key heads than
+    /// heads; a window of zero; a place whose heads pass its row; or rows past 32-bit offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        out: u64,
+        queries: u64,
+        place: PoolPlace,
+        table: u64,
+        row_table: u64,
+        rows: u64,
+        heads: u64,
+        kv_heads: u64,
+        head: u64,
+        window: Option<u64>,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if rows == 0
+            || !(head == 256 || head == 512)
+            || !heads.is_power_of_two()
+            || !kv_heads.is_power_of_two()
+            || kv_heads > heads
+            || window == Some(0)
+        {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 attention of no row, of a head other than 256 or 512, of heads that are not powers of two, or of an empty window",
+            ));
+        }
+        if (place.offset + kv_heads * head) * 2 > place.row_bytes {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 attention's heads pass their pool row",
+            ));
+        }
+        below_offsets(
+            rows * heads * head * 4,
+            "a Gemma 4 attention's rows past 32-bit offsets",
+        )?;
+        // the pool row's bytes and the place's offset are 32-bit words of the arguments
+        size(place.row_bytes)?;
+        size(place.offset)?;
+        Ok(Self {
+            out,
+            queries,
+            place,
+            table,
+            row_table,
+            rows: size(rows)?,
+            head: size(head)?,
+            window: size(window.unwrap_or(0))?,
+            heads_shift: heads.trailing_zeros(),
+            group_shift: (heads / kv_heads).trailing_zeros(),
+        })
+    }
+
+    pub(crate) fn kernarg(&self) -> Vec<u8> {
+        let mut block = vec![0_u8; usize::from(ATTENTION_KERNARG_BYTES)];
+        put_u64(&mut block, 0x00, self.out);
+        put_u64(&mut block, 0x08, self.queries);
+        put_u64(&mut block, 0x10, self.place.keys);
+        put_u64(&mut block, 0x18, self.place.values);
+        put_u64(&mut block, 0x20, self.table);
+        put_u64(&mut block, 0x28, self.row_table);
+        put_u32(&mut block, 0x30, self.place.row_bytes as u32);
+        put_u32(&mut block, 0x34, self.place.offset as u32);
+        put_u32(&mut block, 0x38, self.head);
+        put_u32(&mut block, 0x3c, self.window);
+        put_u32(&mut block, 0x40, self.heads_shift);
+        put_u32(&mut block, 0x44, self.group_shift);
+        block
+    }
+
+    pub(crate) const fn workgroups(&self) -> u32 {
+        self.rows << self.heads_shift
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,7 +905,7 @@ mod tests {
     #[test]
     fn every_program_states_its_block_and_workgroup() {
         for kernel in Gemma4Kernel::ALL {
-            assert!(kernel.kernarg_bytes() >= 32 && kernel.kernarg_bytes() <= 64);
+            assert!(kernel.kernarg_bytes() >= 32 && kernel.kernarg_bytes() <= 128);
             assert!(kernel.threads() > 0);
             assert_eq!(Gemma4Kernel::ALL[kernel.index()], kernel);
         }

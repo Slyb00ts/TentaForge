@@ -188,7 +188,7 @@ use super::{
     gelu_tanh_half_program,
 };
 use super::{
-    gemma4_gather_program, gemma4_gelu_gate_program, gemma4_norm_program,
+    gemma4_attention_program, gemma4_gather_program, gemma4_gelu_gate_program, gemma4_norm_program,
     gemma4_product_f16_program, gemma4_product_q4_0_program, gemma4_product_q6_k_program,
     gemma4_quantize_program, gemma4_rotary_program, gemma4_scale_add_program,
 };
@@ -1273,6 +1273,7 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::ProductF16 => gemma4_product_f16_spec(),
         Gemma4Kernel::Norm => gemma4_norm_spec(),
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
+        Gemma4Kernel::Attention => gemma4_attention_spec(),
         Gemma4Kernel::Rotary => gemma4_rotary_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
@@ -1348,6 +1349,18 @@ fn gemma4_gelu_gate_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0001,
         source_bytes: Gemma4Kernel::GeluGate.source_ir(),
         program: gemma4_gelu_gate_program().to_vec(),
+    }
+}
+
+/// The attention: `v0` to `v61`, eight granules.
+fn gemma4_attention_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::Attention.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0007,
+        source_bytes: Gemma4Kernel::Attention.source_ir(),
+        program: gemma4_attention_program().to_vec(),
     }
 }
 
@@ -6302,6 +6315,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-product-f16-v1" => Ok(gemma4_product_f16_spec()),
         "gfx1201-gemma4-norm-v1" => Ok(gemma4_norm_spec()),
         "gfx1201-gemma4-gelu-gate-v1" => Ok(gemma4_gelu_gate_spec()),
+        "gfx1201-gemma4-attention-v1" => Ok(gemma4_attention_spec()),
         "gfx1201-gemma4-rotary-v1" => Ok(gemma4_rotary_spec()),
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),

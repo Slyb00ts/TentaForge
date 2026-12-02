@@ -121,6 +121,7 @@ mod fp8_probe;
 mod fp8_quantize_half;
 mod gated_silu_q8;
 mod gelu_tanh_half;
+mod gemma4_attention;
 mod gemma4_gather;
 mod gemma4_gelu_gate;
 mod gemma4_norm;
@@ -675,6 +676,7 @@ pub enum Instruction {
     Gemma4ProductF16Program,
     Gemma4NormProgram,
     Gemma4GeluGateProgram,
+    Gemma4AttentionProgram,
     Gemma4RotaryProgram,
     Gemma4GatherProgram,
     Gemma4ScaleAddProgram,
@@ -7414,6 +7416,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_gelu_gate::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionProgram => {
+                output.extend_from_slice(&gemma4_attention::program());
+                return Ok(());
+            }
             Instruction::Gemma4RotaryProgram => {
                 output.extend_from_slice(&gemma4_rotary::program());
                 return Ok(());
@@ -8851,6 +8857,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::GeluGate)
     }
 
+    /// **Gemma 4: the attention of a query head over the paged pool, the sliding mask, scale 1.**
+    pub fn emit_gemma4_attention(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Attention)
+    }
+
     /// **Gemma 4: the rotary from the host's angle tables, in place.**
     pub fn emit_gemma4_rotary(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::Rotary)
@@ -10186,6 +10197,10 @@ fn gemma4_norm_program() -> [Instruction; 1] {
 
 fn gemma4_gelu_gate_program() -> [Instruction; 1] {
     [Instruction::Gemma4GeluGateProgram]
+}
+
+fn gemma4_attention_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionProgram]
 }
 
 fn gemma4_rotary_program() -> [Instruction; 1] {

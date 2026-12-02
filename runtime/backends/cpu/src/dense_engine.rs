@@ -1195,6 +1195,7 @@ impl DenseProgram {
                 offset: (head / group) * self.head_dim,
                 context,
                 scale,
+                infinite_score_is_nan: false,
                 scores: &mut scores,
                 accumulator: &mut result,
             });
