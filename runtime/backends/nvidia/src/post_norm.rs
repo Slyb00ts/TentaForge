@@ -3,7 +3,7 @@
 // Description: The post-norm encoder on NVIDIA (profile kind 15, the Polish reranker, ADR-0043 amendment of 2026-12-01):
 //              RoBERTa's learned positions, a LayerNorm after every residual, bidirectional attention and the erf GELU,
 //              every weight and every value in `f32`, several whole sequences a pass.
-// Example: let mut engine = NvidiaPostNormEngine::from_tensors(&card, shape, &mut tensors, 8192)?; engine.answers(&[&ids], 4)?;
+// Example: let mut engine = NvidiaPostNormEngine::from_tensors(&card, shape, &mut tensors, shape.pass_rows())?; engine.answers(&[&ids], 4)?;
 // =============================================================================
 
 //! **The graph** is the CPU oracle's (`tenta-backend-cpu`'s `post_norm_engine`): `x = LN(token[id] + position[t])`, then a
@@ -21,7 +21,7 @@
 use std::sync::Arc;
 
 use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule};
-use crate::emitter::kernels::{encoder_attention, post_norm_kernels, whisper_kernels};
+use crate::emitter::kernels::{post_norm_kernels, whisper_kernels};
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
@@ -86,11 +86,13 @@ impl NvidiaPostNormShape {
             || !self.feed_forward.is_multiple_of(tile)
             || self.heads == 0
             || !self.hidden.is_multiple_of(self.heads)
-            || !self.head_width().is_multiple_of(4)
+            || self.head_width() != post_norm_kernels::ATTENTION_HEAD as usize
             || self.layers == 0
             || self.positions == 0
             || self.vocabulary == 0
             || u32::try_from(self.vocabulary).is_err()
+            // a pass's planes are indexed by 32-bit elements: the query, key and value, and the feed-forward's rows
+            || u32::try_from(self.pass_rows() * (3 * self.hidden).max(self.feed_forward)).is_err()
             || !self.epsilon.is_finite()
             || self.epsilon <= 0.0
         {
@@ -107,27 +109,34 @@ impl NvidiaPostNormShape {
         self.hidden / self.heads
     }
 
-    /// The longest sequence, and the most rows of one pass: the position table, at most the attention's key rows.
+    /// The longest sequence: the position table.
     #[must_use]
-    pub fn window(&self) -> usize {
+    pub const fn window(&self) -> usize {
         self.positions
-            .min(encoder_attention::ENCODER_MAX_KEYS as usize)
+    }
+
+    /// The most rows of one pass: [`PASS_ROWS`], or the window where it is longer.
+    #[must_use]
+    pub const fn pass_rows(&self) -> usize {
+        if self.positions > PASS_ROWS {
+            self.positions
+        } else {
+            PASS_ROWS
+        }
     }
 }
 
+/// **The rows one pass takes at least**: sixteen 512-token pairs (8,502 rows of the Polish reranker) run as one pass, where
+/// a pass of the 8,192-row window ran them as fifteen and one, the one at a third of the large pass's rate a row (28 against
+/// 19 ms for its 521 rows on a 3090).
+pub const PASS_ROWS: usize = 16_384;
+
 /// **The step buffers of a pass of `window` rows, in the build's order**: the residual stream, the query, key and value
-/// planes, the attention's output, the regrouped keys, the feed-forward's rows and the token ids.
+/// planes, the attention's output, the feed-forward's rows and the token ids.
 #[must_use]
-pub(crate) fn step_buffer_sizes(hidden: usize, feed_forward: usize, window: usize) -> [u64; 6] {
+pub(crate) fn step_buffer_sizes(hidden: usize, feed_forward: usize, window: usize) -> [u64; 5] {
     let (h, f, w) = (hidden as u64, feed_forward as u64, window as u64);
-    [
-        w * h * 4,
-        3 * w * h * 4,
-        w * h * 4,
-        w * h * 4,
-        w * f * 4,
-        w * 4,
-    ]
+    [w * h * 4, 3 * w * h * 4, w * h * 4, w * f * 4, w * 4]
 }
 
 /// **The weights the build uploads, in its order**, from the manifest's tensors: a layer's query, key and value as one
@@ -209,14 +218,15 @@ struct Layer {
 struct Kernels {
     _modules: Vec<Arc<LoadedModule>>,
     linear: Function,
+    linear_narrow: Function,
+    /// The card's multiprocessors, which choose a product's tile ([`post_norm_kernels::linear_runs_wide`]).
+    multiprocessors: u32,
     embed: Function,
     layer_norm: Function,
     attention: Function,
-    attention_tiled: Function,
-    k_blocks: Function,
 }
 
-/// The step buffers of one pass of at most `window` rows.
+/// The step buffers of one pass of at most `pass_rows` rows.
 struct Scratch {
     /// The residual stream, `[row][hidden]`.
     x: DeviceBuffer,
@@ -224,8 +234,6 @@ struct Scratch {
     qkv: DeviceBuffer,
     /// The attention's output, `[row][hidden]`.
     context: DeviceBuffer,
-    /// The keys regrouped for the tiled attention.
-    k_blocks: DeviceBuffer,
     /// The feed-forward's rows, `[row][feed_forward]`.
     wide: DeviceBuffer,
     /// The pass's token ids.
@@ -236,7 +244,7 @@ struct Scratch {
 pub struct NvidiaPostNormEngine {
     card: Arc<Card>,
     shape: NvidiaPostNormShape,
-    window: usize,
+    pass_rows: usize,
     kernels: Kernels,
     token_table: DeviceBuffer,
     position_table: DeviceBuffer,
@@ -316,7 +324,7 @@ fn table(
 }
 
 impl NvidiaPostNormEngine {
-    /// Loads the encoder of `source` onto `card` for passes of at most `window` rows (at most the shape's window).
+    /// Loads the encoder of `source` onto `card` for passes of at most `pass_rows` rows (at most the shape's).
     ///
     /// # Errors
     /// A geometry the kernels do not compute, a tensor missing or of another shape, or a driver refusal.
@@ -324,15 +332,15 @@ impl NvidiaPostNormEngine {
         card: &Arc<Card>,
         shape: NvidiaPostNormShape,
         source: &mut dyn VisionTensors,
-        window: usize,
+        pass_rows: usize,
     ) -> R<Self> {
         let weights_held = held::Held::open(card, HeldKind::Weights);
         let steps_held = held::Held::open(card, HeldKind::Steps);
         shape.admit()?;
-        if window == 0 || window > shape.window() {
+        if pass_rows == 0 || pass_rows > shape.pass_rows() {
             return Err(EngineError(format!(
-                "a post-norm window of {window} rows, not 1 to {}",
-                shape.window()
+                "a post-norm pass of {pass_rows} rows, not 1 to {}",
+                shape.pass_rows()
             )));
         }
         let t: Target = crate::engine::target_of(card)?;
@@ -343,6 +351,12 @@ impl NvidiaPostNormEngine {
                 e(post_norm_kernels::post_norm_linear_f32(t))?,
                 &mut keep,
             )?,
+            linear_narrow: load_kernel(
+                card,
+                e(post_norm_kernels::post_norm_linear_narrow_f32(t))?,
+                &mut keep,
+            )?,
+            multiprocessors: card.info().multiprocessors,
             embed: load_kernel(
                 card,
                 e(post_norm_kernels::post_norm_embed_f32(t))?,
@@ -355,17 +369,7 @@ impl NvidiaPostNormEngine {
             )?,
             attention: load_kernel(
                 card,
-                e(encoder_attention::encoder_attention_f32(t))?,
-                &mut keep,
-            )?,
-            attention_tiled: load_kernel(
-                card,
-                e(encoder_attention::encoder_attention_tiled_f32(t))?,
-                &mut keep,
-            )?,
-            k_blocks: load_kernel(
-                card,
-                e(encoder_attention::encoder_k_blocks_f32(t))?,
+                e(post_norm_kernels::post_norm_attention_f32(t))?,
                 &mut keep,
             )?,
             _modules: keep,
@@ -392,13 +396,12 @@ impl NvidiaPostNormEngine {
         let token_table = table(card, source, "token_embd.weight", shape.vocabulary, h)?;
         let position_table = table(card, source, "position_embd.weight", shape.positions, h)?;
         let embedding_norm = norm(card, source, "token_embd_norm", h)?;
-        let [x, qkv, context, k_blocks, wide, ids] =
-            step_buffer_sizes(h, ff, window).map(|bytes| bytes as usize);
+        let [x, qkv, context, wide, ids] =
+            step_buffer_sizes(h, ff, pass_rows).map(|bytes| bytes as usize);
         let scratch = Scratch {
             x: held::step_zeros(card, x)?,
             qkv: held::step_zeros(card, qkv)?,
             context: held::step_zeros(card, context)?,
-            k_blocks: held::step_zeros(card, k_blocks)?,
             wide: held::step_zeros(card, wide)?,
             ids: held::step_zeros(card, ids)?,
         };
@@ -408,7 +411,7 @@ impl NvidiaPostNormEngine {
         Ok(Self {
             card: Arc::clone(card),
             shape,
-            window,
+            pass_rows,
             kernels,
             token_table,
             position_table,
@@ -423,10 +426,16 @@ impl NvidiaPostNormEngine {
         })
     }
 
-    /// The longest sequence, and the most rows of one pass.
+    /// The longest sequence.
     #[must_use]
     pub const fn window(&self) -> usize {
-        self.window
+        self.shape.window()
+    }
+
+    /// The most rows of one pass.
+    #[must_use]
+    pub const fn pass_rows(&self) -> usize {
+        self.pass_rows
     }
 
     /// The card the engine runs on.
@@ -478,10 +487,10 @@ impl NvidiaPostNormEngine {
     fn admit(&self, inputs: &[&[u32]]) -> R<()> {
         let mut rows = 0_usize;
         for tokens in inputs {
-            if tokens.is_empty() || tokens.len() > self.window {
+            if tokens.is_empty() || tokens.len() > self.window() {
                 return Err(EngineError(format!(
                     "a post-norm sequence holds 1 to {} tokens, not {}",
-                    self.window,
+                    self.window(),
                     tokens.len()
                 )));
             }
@@ -496,10 +505,10 @@ impl NvidiaPostNormEngine {
             }
             rows += tokens.len();
         }
-        if inputs.is_empty() || rows > self.window {
+        if inputs.is_empty() || rows > self.pass_rows {
             return Err(EngineError(format!(
                 "a post-norm pass of {rows} rows, not 1 to {}",
-                self.window
+                self.pass_rows
             )));
         }
         Ok(())
@@ -515,8 +524,20 @@ impl NvidiaPostNormEngine {
         part: u32,
         flags: u32,
     ) -> R<()> {
-        let c = post_norm_kernels::linear_launch_config(rows, w.m).ok_or("product launch")?;
-        self.kernels.linear.launch(
+        let (c, function) =
+            if post_norm_kernels::linear_runs_wide(rows, w.m, self.kernels.multiprocessors) {
+                (
+                    post_norm_kernels::linear_launch_config(rows, w.m),
+                    &self.kernels.linear,
+                )
+            } else {
+                (
+                    post_norm_kernels::linear_narrow_launch_config(rows, w.m),
+                    &self.kernels.linear_narrow,
+                )
+            };
+        let c = c.ok_or("product launch")?;
+        function.launch(
             c.grid,
             c.block,
             0,
@@ -562,56 +583,32 @@ impl NvidiaPostNormEngine {
     /// query, key and value planes `rows` rows apart).
     fn attention(&self, first: u32, length: u32, rows: u32) -> R<()> {
         let s = &self.scratch;
-        let (heads, d) = (self.shape.heads as u32, self.shape.head_width() as u32);
         let h = self.shape.hidden;
         let plane = rows as usize * h * 4;
         let (at, bytes) = (first as usize * h * 4, length as usize * h * 4);
-        let (q, k, v, out, k_blocks) = (
+        let (q, k, v, out) = (
             s.qkv.view(at, bytes).map_err(fail)?,
             s.qkv.view(plane + at, bytes).map_err(fail)?,
             s.qkv.view(2 * plane + at, bytes).map_err(fail)?,
             s.context.view(at, bytes).map_err(fail)?,
-            s.k_blocks.view(at, bytes).map_err(fail)?,
         );
-        let tiled = encoder_attention::tiled_launch_config(length, heads);
-        let (c, function) = match tiled {
-            Some(c) => {
-                let regroup = encoder_attention::k_blocks_launch_config(length, heads, d)
-                    .ok_or("key regrouping launch")?;
-                self.kernels.k_blocks.launch(
-                    regroup.grid,
-                    regroup.block,
-                    0,
-                    &[
-                        Arg::View(&k),
-                        Arg::View(&k_blocks),
-                        Arg::U32(length),
-                        Arg::U32(heads),
-                        Arg::U32(d),
-                    ],
-                    None,
-                )?;
-                (c, &self.kernels.attention_tiled)
-            }
-            None => (
-                encoder_attention::launch_config(length, heads).ok_or("attention launch")?,
-                &self.kernels.attention,
-            ),
-        };
-        let mut arguments = vec![Arg::View(&q), Arg::View(&k), Arg::View(&v), Arg::View(&out)];
-        if tiled.is_some() {
-            arguments.push(Arg::View(&k_blocks));
-        }
-        arguments.extend([
-            Arg::U32(length),
-            Arg::U32(heads),
-            Arg::U32(heads),
-            Arg::U32(d),
-            Arg::U32(0),
-            Arg::U32(encoder_attention::NO_RADIUS),
-            f(1.0 / (d as f32).sqrt()),
-        ]);
-        function.launch(c.grid, c.block, 0, &arguments, None)?;
+        let c = post_norm_kernels::attention_launch_config(length, self.shape.heads as u32)
+            .ok_or("attention launch")?;
+        self.kernels.attention.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::View(&q),
+                Arg::View(&k),
+                Arg::View(&v),
+                Arg::View(&out),
+                Arg::U32(length),
+                Arg::U32(h as u32),
+                f(1.0 / (self.shape.head_width() as f32).sqrt()),
+            ],
+            None,
+        )?;
         Ok(())
     }
 
@@ -661,27 +658,8 @@ impl NvidiaPostNormEngine {
         self.layer_norm(&self.embedding_norm, rows)?;
         let hidden = h as u32;
         for layer in &self.layers {
-            // the query, key and value rows to three planes of the window's rows each
-            let c = post_norm_kernels::linear_launch_config(rows, layer.qkv.m)
-                .ok_or("product launch")?;
-            self.kernels.linear.launch(
-                c.grid,
-                c.block,
-                0,
-                &[
-                    Arg::Ptr(&s.x),
-                    Arg::Ptr(&layer.qkv.w),
-                    Arg::Ptr(&layer.qkv.bias),
-                    Arg::Ptr(&s.qkv),
-                    Arg::Ptr(&s.qkv),
-                    Arg::U32(rows),
-                    Arg::U32(layer.qkv.k),
-                    Arg::U32(layer.qkv.m),
-                    Arg::U32(hidden),
-                    Arg::U32(0),
-                ],
-                None,
-            )?;
+            // the query, key and value rows to three planes of the pass's rows each
+            self.product(&s.x, &layer.qkv, &s.qkv, rows, hidden, 0)?;
             for &(first, length) in &spans {
                 self.attention(first, length, rows)?;
             }
@@ -713,6 +691,18 @@ impl NvidiaPostNormEngine {
             self.layer_norm(&layer.output_norm, rows)?;
         }
         self.card.synchronize().map_err(fail)?;
+        // `--diagnostics nvidia-kernel-profile`: the time of each kernel of this pass, by name (diagnostic, to stderr)
+        if crate::diagnostics::kernel_profile_on() {
+            if let Ok(report) = crate::driver::profile::report() {
+                for (name, launches, ms) in report.iter().take(16) {
+                    eprintln!(
+                        "post-norm profile inputs {} rows {rows} {name}: {launches} launches, {ms:.3} ms",
+                        spans.len()
+                    );
+                }
+            }
+            crate::driver::profile::reset();
+        }
         Ok(spans)
     }
 
@@ -861,17 +851,38 @@ mod tests {
         assert_eq!(weight_sizes(&without_a_bias), None);
     }
 
-    /// **A pass's step buffers are the window's rows of every plane**: 32 MiB of residual stream at 8,192 rows of 1,024, the
-    /// query, key and value three times that, the feed-forward's four times.
+    /// **A pass's step buffers are a pass's rows of every plane**: the reranker's sequence of at most 8,192 rows, a pass
+    /// of 16,384, so 64 MiB of residual stream at 16,384 rows of 1,024, the query, key and value three times that, the
+    /// feed-forward's four times; a window past [`PASS_ROWS`] is a pass's rows.
     #[test]
-    fn the_step_buffers_are_the_windows_rows() {
+    fn the_step_buffers_are_a_passs_rows() {
         let shape = NvidiaPostNormShape::of(&reranker()).expect("the shape");
-        assert_eq!(shape.window(), 8192);
+        assert_eq!((shape.window(), shape.pass_rows()), (8192, 16_384));
         assert_eq!(
-            step_buffer_sizes(shape.hidden, shape.feed_forward, shape.window()),
-            [32 << 20, 96 << 20, 32 << 20, 32 << 20, 128 << 20, 32 << 10]
+            NvidiaPostNormShape {
+                positions: 20_000,
+                ..shape
+            }
+            .pass_rows(),
+            20_000
+        );
+        assert_eq!(
+            step_buffer_sizes(shape.hidden, shape.feed_forward, shape.pass_rows()),
+            [64 << 20, 192 << 20, 64 << 20, 256 << 20, 64 << 10]
         );
         let narrow = NvidiaPostNormShape { heads: 3, ..shape };
         assert!(narrow.admit().is_err());
+        // 65,536 positions of 24,576 hidden values pass a 32-bit element index in the query, key and value planes, and
+        // of 65,536 feed-forward values in its rows
+        let wide = |hidden: usize, feed_forward: usize| NvidiaPostNormShape {
+            positions: 65_536,
+            hidden,
+            heads: hidden / 64,
+            feed_forward,
+            ..shape
+        };
+        assert!(wide(8192, 32_768).admit().is_ok());
+        assert!(wide(24_576, 4096).admit().is_err());
+        assert!(wide(1024, 65_536).admit().is_err());
     }
 }

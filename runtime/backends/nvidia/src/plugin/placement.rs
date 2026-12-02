@@ -666,13 +666,13 @@ pub fn packed_pass_ceiling(card_total: Option<u64>, compute_capability: Option<(
 }
 
 /// **The post-norm encoder's step buffers on the card** (`post_norm::NvidiaPostNormEngine::from_tensors`), each as the build
-/// lays it out: a pass of the shape's whole window.
+/// lays it out: a pass of the shape's most rows.
 pub(crate) fn post_norm_step_allocations(
     shape: &crate::post_norm::NvidiaPostNormShape,
     integrated: bool,
 ) -> Vec<u64> {
     crate::engine::held_allocations(
-        crate::post_norm::step_buffer_sizes(shape.hidden, shape.feed_forward, shape.window()),
+        crate::post_norm::step_buffer_sizes(shape.hidden, shape.feed_forward, shape.pass_rows()),
         integrated,
     )
 }

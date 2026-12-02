@@ -2,7 +2,8 @@
 // File: post_norm_kernels.rs
 // Description: The post-norm encoder's own kernels (profile kind 15, the Polish reranker, ADR-0043 amendment of 2026-12-01):
 //              the exact `f32` linear product of token rows with a weight matrix as released (bias, then an optional residual
-//              or GELU, its outputs optionally split into equal parts) and the embedding sum of a token row and a position row.
+//              or GELU, its outputs optionally split into equal parts), the `f32` attention of one sequence over its own rows
+//              and the embedding sum of a token row and a position row.
 // Example: post_norm_linear_f32(Target::Sm86)?
 // =============================================================================
 
@@ -12,8 +13,9 @@
 //! GELU of [`super::whisper_kernels`]. **An output is a function of its own token row and weight row alone**: no tile,
 //! token count or grid enters its order, so a sequence's rows are the same bits alone and beside another sequence.
 //!
-//! **Layout.** A block of 256 threads computes 128 tokens by 64 outputs in stages of 16 columns, each thread 8 tokens by 4
-//! outputs. A stage's token and weight values are staged transposed in shared memory (two stages, so one barrier a
+//! **Layout.** A block of 256 threads computes 128 tokens by 128 outputs ([`post_norm_linear_f32`], each thread 8 tokens
+//! by two quads of outputs 64 apart) or by 64 ([`post_norm_linear_narrow_f32`], 8 tokens by one quad) in stages of 16
+//! columns. A stage's token and weight values are staged transposed in shared memory (two stages, so one barrier a
 //! stage), the next stage's loads in flight while this one's products run. The outputs of part `p` (columns
 //! `[p part, (p + 1) part)`) are written as their own `n x part` row-major matrix at `p n part`, so one product can write
 //! the query, key and value rows to three planes.
@@ -24,11 +26,13 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 /// Tokens one block computes.
 pub const LINEAR_TILE_TOKENS: u32 = 128;
-/// Outputs one block computes: `m` is a multiple of it.
-pub const LINEAR_TILE_OUTPUTS: u32 = 64;
+/// Outputs one block of the wide product computes ([`post_norm_linear_f32`]): `m` is a multiple of it.
+pub const LINEAR_TILE_OUTPUTS: u32 = 128;
+/// Outputs one block of the narrow product computes ([`post_norm_linear_narrow_f32`]).
+pub const LINEAR_NARROW_OUTPUTS: u32 = 64;
 /// Columns one stage takes: `k` is a multiple of it.
 pub const LINEAR_STAGE: u32 = 16;
-/// Threads of a block of [`post_norm_linear_f32`].
+/// Threads of a block of either product.
 pub const LINEAR_THREADS: u32 = 256;
 /// Flag: add `res[t][o]` after the bias.
 pub const LINEAR_RESIDUAL: u32 = 1;
@@ -37,22 +41,48 @@ pub const LINEAR_GELU: u32 = 2;
 
 /// A staged token column: 128 tokens and four words against bank conflicts.
 const A_ROW: u32 = LINEAR_TILE_TOKENS + 4;
-/// A staged weight column: 64 outputs and four words.
-const B_ROW: u32 = LINEAR_TILE_OUTPUTS + 4;
 const A_BYTES: u32 = LINEAR_STAGE * A_ROW * 4;
-const STAGE_BYTES: u32 = A_BYTES + LINEAR_STAGE * B_ROW * 4;
+/// A staged weight column of a tile of `outputs`: the outputs and four words.
+const fn b_row(outputs: u32) -> u32 {
+    outputs + 4
+}
+const fn stage_bytes(outputs: u32) -> u32 {
+    A_BYTES + LINEAR_STAGE * b_row(outputs) * 4
+}
 
-/// Builds `post_norm_linear_f32`. Parameters `x, w, bias, res, out` (`f32`; `res` read only under [`LINEAR_RESIDUAL`], where
+/// Builds `post_norm_linear_f32`, the wide product: 128 tokens by 128 outputs a block, each thread 8 tokens by two quads
+/// of outputs 64 apart. Parameters `x, w, bias, res, out` (`f32`; `res` read only under [`LINEAR_RESIDUAL`], where
 /// `part == m`), `n` (tokens), `k`, `m`, `part` (outputs a part, a multiple of four dividing `m`), `flags`; launch
 /// [`linear_launch_config`]. `k` is a multiple of [`LINEAR_STAGE`] and `m` of [`LINEAR_TILE_OUTPUTS`].
 ///
 /// # Errors
 /// Only a builder error.
-#[allow(clippy::too_many_lines)]
 pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "post_norm_linear_f32")?;
+    build_linear(target, "post_norm_linear_f32", 2)
+}
+
+/// Builds `post_norm_linear_narrow_f32`, the narrow product: 128 tokens by 64 outputs a block, each thread 8 tokens by
+/// one quad. The same parameters and the same bits as [`post_norm_linear_f32`] (an output's sum is the same `fma`s in
+/// the same order on either tile); launch [`linear_narrow_launch_config`], `m` a multiple of [`LINEAR_NARROW_OUTPUTS`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn post_norm_linear_narrow_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    build_linear(target, "post_norm_linear_narrow_f32", 1)
+}
+
+/// The product of `quads` quads of outputs a thread (a tile of `64 quads` outputs).
+#[allow(clippy::too_many_lines)]
+fn build_linear(target: Target, name: &str, quads: u32) -> Result<PtxKernel, EmitError> {
+    let outputs = 64 * quads;
+    let (b_row, stage_bytes) = (b_row(outputs), stage_bytes(outputs));
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([LINEAR_THREADS, 1, 1])?;
-    k.shared(2 * STAGE_BYTES, 0);
+    if quads == 2 {
+        // two blocks a multiprocessor: 128 registers a thread for the wide tile (one block of 132 hid too little latency)
+        k.min_ctas(2);
+    }
+    k.shared(2 * stage_bytes, 0);
     for name in ["x", "w", "bias", "res", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -88,14 +118,14 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("and.b32 {tx}, {tid}, 15;"));
     k.line(format!("shr.u32 {ty}, {tid}, 4;"));
     k.line(format!("mov.u32 {bn}, %ctaid.x;"));
-    k.line(format!("mul.lo.u32 {bn}, {bn}, {LINEAR_TILE_OUTPUTS};"));
+    k.line(format!("mul.lo.u32 {bn}, {bn}, {outputs};"));
     k.line(format!("mov.u32 {bm}, %ctaid.y;"));
     k.line(format!("mul.lo.u32 {bm}, {bm}, {LINEAR_TILE_TOKENS};"));
     let smem = r(&mut k);
     k.line(format!("mov.u32 {smem}, smem;"));
 
-    // the loads of a stage: two quads of token columns (token `q / 4`, columns `4 (q % 4)..`) and one quad of weight
-    // columns, the global addresses of column zero kept and advanced a stage at a time
+    // the loads of a stage: two quads of token columns (token `q / 4`, columns `4 (q % 4)..`) and `quads` quads of
+    // weight columns, the global addresses of column zero kept and advanced a stage at a time
     let mut a_addr = Vec::new();
     let mut a_ok = Vec::new();
     let mut a_store = Vec::new();
@@ -121,23 +151,31 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
         a_ok.push(ok);
         a_store.push(store);
     }
-    let (b_addr, b_store) = (rd(&mut k), r(&mut k));
-    {
-        let (row, quad, o) = (r(&mut k), r(&mut k), r(&mut k));
-        k.line(format!("shr.u32 {row}, {tid}, 2;"));
-        k.line(format!("and.b32 {quad}, {tid}, 3;"));
+    let mut b_addr = Vec::new();
+    let mut b_store = Vec::new();
+    for j in 0..quads {
+        let (q, row, quad, o) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("add.u32 {q}, {tid}, {};", 256 * j));
+        k.line(format!("shr.u32 {row}, {q}, 2;"));
+        k.line(format!("and.b32 {quad}, {q}, 3;"));
         k.line(format!("shl.b32 {quad}, {quad}, 2;"));
         k.line(format!("add.u32 {o}, {bn}, {row};"));
+        let addr = rd(&mut k);
         k.line(format!("mad.lo.u32 {tmp}, {o}, {kdim}, {quad};"));
-        k.line(format!("mul.wide.u32 {b_addr}, {tmp}, 4;"));
-        k.line(format!("add.u64 {b_addr}, {b_addr}, {w};"));
-        k.line(format!("mad.lo.u32 {b_store}, {quad}, {B_ROW}, {row};"));
-        k.line(format!("shl.b32 {b_store}, {b_store}, 2;"));
-        k.line(format!("add.u32 {b_store}, {b_store}, {smem};"));
-        k.line(format!("add.u32 {b_store}, {b_store}, {A_BYTES};"));
+        k.line(format!("mul.wide.u32 {addr}, {tmp}, 4;"));
+        k.line(format!("add.u64 {addr}, {addr}, {w};"));
+        let store = r(&mut k);
+        k.line(format!("mad.lo.u32 {store}, {quad}, {b_row}, {row};"));
+        k.line(format!("shl.b32 {store}, {store}, 2;"));
+        k.line(format!("add.u32 {store}, {store}, {smem};"));
+        k.line(format!("add.u32 {store}, {store}, {A_BYTES};"));
+        b_addr.push(addr);
+        b_store.push(store);
     }
     let a_val: Vec<[Reg; 4]> = (0..2).map(|_| std::array::from_fn(|_| f(&mut k))).collect();
-    let b_val: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+    let b_val: Vec<[Reg; 4]> = (0..quads)
+        .map(|_| std::array::from_fn(|_| f(&mut k)))
+        .collect();
     let emit_loads = |k: &mut KernelBuilder| {
         for j in 0..2 {
             for v in &a_val[j] {
@@ -149,11 +187,12 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
                 a_ok[j], a_addr[j]
             ));
         }
-        let [v0, v1, v2, v3] = b_val;
-        k.line(format!(
-            "ld.global.nc.v4.f32 {{{v0}, {v1}, {v2}, {v3}}}, [{b_addr}];"
-        ));
-        for addr in a_addr.iter().chain([&b_addr]) {
+        for (addr, [v0, v1, v2, v3]) in b_addr.iter().zip(&b_val) {
+            k.line(format!(
+                "ld.global.nc.v4.f32 {{{v0}, {v1}, {v2}, {v3}}}, [{addr}];"
+            ));
+        }
+        for addr in a_addr.iter().chain(&b_addr) {
             k.line(format!("add.u64 {addr}, {addr}, {};", LINEAR_STAGE * 4));
         }
     };
@@ -169,21 +208,28 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
                 ));
             }
         }
-        k.line(format!("add.u32 {at}, {b_store}, {buffer};"));
-        for (e, v) in b_val.iter().enumerate() {
-            k.line(format!(
-                "st.shared.f32 [{at}+{}], {v};",
-                e as u32 * B_ROW * 4
-            ));
+        for (store, values) in b_store.iter().zip(&b_val) {
+            k.line(format!("add.u32 {at}, {store}, {buffer};"));
+            for (e, v) in values.iter().enumerate() {
+                k.line(format!(
+                    "st.shared.f32 [{at}+{}], {v};",
+                    e as u32 * b_row * 4
+                ));
+            }
         }
     };
-    let acc: Vec<[Reg; 4]> = (0..8).map(|_| std::array::from_fn(|_| f(&mut k))).collect();
-    for row in &acc {
-        for v in row {
-            k.line(format!("mov.b32 {v}, 0f00000000;"));
-        }
+    // `acc[i][q][j]`: token `8 ty + i`, output `64 q + 4 tx + j`
+    let acc: Vec<Vec<[Reg; 4]>> = (0..8)
+        .map(|_| {
+            (0..quads)
+                .map(|_| std::array::from_fn(|_| f(&mut k)))
+                .collect()
+        })
+        .collect();
+    for v in acc.iter().flatten().flatten() {
+        k.line(format!("mov.b32 {v}, 0f00000000;"));
     }
-    // this thread's fragment reads: tokens `8 ty..`, outputs `4 tx..` of a column
+    // this thread's fragment reads: tokens `8 ty..`, outputs `64 q + 4 tx..` of a column
     let (a_read, b_read) = (r(&mut k), r(&mut k));
     k.line(format!("shl.b32 {a_read}, {ty}, 5;"));
     k.line(format!("add.u32 {a_read}, {a_read}, {smem};"));
@@ -206,18 +252,20 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
     emit_stores(&mut k, buffer);
     k.line("bar.sync 0;");
     let a: [Reg; 8] = std::array::from_fn(|_| f(&mut k));
-    let b: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+    let b: Vec<[Reg; 4]> = (0..quads)
+        .map(|_| std::array::from_fn(|_| f(&mut k)))
+        .collect();
     k.label("STAGE")?;
     k.line(format!("add.u32 {tmp}, {s}, 1;"));
     k.line(format!("setp.lt.u32 {more}, {tmp}, {stages};"));
-    k.line(format!("xor.b32 {other}, {buffer}, {STAGE_BYTES};"));
+    k.line(format!("xor.b32 {other}, {buffer}, {stage_bytes};"));
     k.line(format!("@!{more} bra COMPUTE;"));
     emit_loads(&mut k);
     k.label("COMPUTE")?;
     k.line(format!("add.u32 {at_a}, {a_read}, {buffer};"));
     k.line(format!("add.u32 {at_b}, {b_read}, {buffer};"));
     for kk in 0..LINEAR_STAGE {
-        let (oa, ob) = (kk * A_ROW * 4, kk * B_ROW * 4);
+        let (oa, ob) = (kk * A_ROW * 4, kk * b_row * 4);
         k.line(format!(
             "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{at_a}+{oa}];",
             a[0], a[1], a[2], a[3]
@@ -230,13 +278,21 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
             a[7],
             oa + 16
         ));
-        k.line(format!(
-            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{at_b}+{ob}];",
-            b[0], b[1], b[2], b[3]
-        ));
+        for (q, bq) in b.iter().enumerate() {
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{at_b}+{}];",
+                bq[0],
+                bq[1],
+                bq[2],
+                bq[3],
+                ob + q as u32 * 256
+            ));
+        }
         for (i, row) in acc.iter().enumerate() {
-            for (j, c) in row.iter().enumerate() {
-                k.line(format!("fma.rn.f32 {c}, {}, {}, {c};", a[i], b[j]));
+            for (bq, quad) in b.iter().zip(row) {
+                for (j, c) in quad.iter().enumerate() {
+                    k.line(format!("fma.rn.f32 {c}, {}, {}, {c};", a[i], bq[j]));
+                }
             }
         }
     }
@@ -249,73 +305,81 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.lt.u32 {last}, {s}, {stages};"));
     k.line(format!("@{last} bra STAGE;"));
 
-    // the epilogue: outputs `bn + 4 tx..` of tokens `bm + 8 ty + i`, bias, residual, GELU, one quad a token
-    let (o, pi, po, t, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    // the epilogue: outputs `bn + 64 q + 4 tx..` of tokens `bm + 8 ty + i`, bias, residual, GELU, one quad a token
+    let (t, idx) = (r(&mut k), r(&mut k));
     let (residual, gelu, ok) = (p(&mut k), p(&mut k), p(&mut k));
     k.line(format!("and.b32 {tmp}, {flags}, {LINEAR_RESIDUAL};"));
     k.line(format!("setp.ne.u32 {residual}, {tmp}, 0;"));
     k.line(format!("and.b32 {tmp}, {flags}, {LINEAR_GELU};"));
     k.line(format!("setp.ne.u32 {gelu}, {tmp}, 0;"));
-    k.line(format!("shl.b32 {o}, {tx}, 2;"));
-    k.line(format!("add.u32 {o}, {o}, {bn};"));
-    k.line(format!("div.u32 {pi}, {o}, {part};"));
-    k.line(format!("rem.u32 {po}, {o}, {part};"));
-    let bias_v: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
-    let addr = rd(&mut k);
-    k.line(format!("mul.wide.u32 {addr}, {o}, 4;"));
-    k.line(format!("add.u64 {addr}, {addr}, {bias};"));
-    k.line(format!(
-        "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
-        bias_v[0], bias_v[1], bias_v[2], bias_v[3]
-    ));
+    // each quad's part, offset in its part, the part's plane (`pi n` rows) and its bias
+    let mut quad_at = Vec::new();
+    for q in 0..quads {
+        let (o, pi, po, plane) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("shl.b32 {o}, {tx}, 2;"));
+        k.line(format!("add.u32 {o}, {o}, {bn};"));
+        k.line(format!("add.u32 {o}, {o}, {};", 64 * q));
+        k.line(format!("div.u32 {pi}, {o}, {part};"));
+        k.line(format!("rem.u32 {po}, {o}, {part};"));
+        k.line(format!("mul.lo.u32 {plane}, {pi}, {n};"));
+        let bias_v: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+        let addr = rd(&mut k);
+        k.line(format!("mul.wide.u32 {addr}, {o}, 4;"));
+        k.line(format!("add.u64 {addr}, {addr}, {bias};"));
+        k.line(format!(
+            "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
+            bias_v[0], bias_v[1], bias_v[2], bias_v[3]
+        ));
+        quad_at.push((po, plane, bias_v));
+    }
     let res_v: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
     let out_v: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
     let temps: Vec<([Reg; 4], Reg)> = (0..4)
         .map(|_| (std::array::from_fn(|_| f(&mut k)), p(&mut k)))
         .collect();
-    let (res_addr, plane) = (rd(&mut k), r(&mut k));
-    // the part's plane starts at `pi n part` values
-    k.line(format!("mul.lo.u32 {plane}, {pi}, {n};"));
+    let (addr, res_addr) = (rd(&mut k), rd(&mut k));
     for (i, row) in acc.iter().enumerate() {
         k.line(format!("mad.lo.u32 {t}, {ty}, 8, {bm};"));
         k.line(format!("add.u32 {t}, {t}, {i};"));
         k.line(format!("setp.lt.u32 {ok}, {t}, {n};"));
-        k.line(format!("add.u32 {idx}, {plane}, {t};"));
-        k.line(format!("mad.lo.u32 {idx}, {idx}, {part}, {po};"));
-        k.line(format!("mul.wide.u32 {addr}, {idx}, 4;"));
-        k.line(format!("add.u64 {res_addr}, {addr}, {res};"));
-        k.line(format!("add.u64 {addr}, {addr}, {out};"));
-        for j in 0..4 {
+        for (q, (quad, (po, plane, bias_v))) in row.iter().zip(&quad_at).enumerate() {
+            k.line(format!("add.u32 {idx}, {plane}, {t};"));
+            k.line(format!("mad.lo.u32 {idx}, {idx}, {part}, {po};"));
+            k.line(format!("mul.wide.u32 {addr}, {idx}, 4;"));
+            k.line(format!("add.u64 {res_addr}, {addr}, {res};"));
+            k.line(format!("add.u64 {addr}, {addr}, {out};"));
+            for j in 0..4 {
+                k.line(format!(
+                    "add.rn.f32 {}, {}, {};",
+                    out_v[j], quad[j], bias_v[j]
+                ));
+            }
             k.line(format!(
-                "add.rn.f32 {}, {}, {};",
-                out_v[j], row[j], bias_v[j]
+                "and.pred {tmp_p}, {residual}, {ok};",
+                tmp_p = temps[0].1
+            ));
+            k.line(format!(
+                "@{} ld.global.v4.f32 {{{}, {}, {}, {}}}, [{res_addr}];",
+                temps[0].1, res_v[0], res_v[1], res_v[2], res_v[3]
+            ));
+            for j in 0..4 {
+                k.line(format!(
+                    "@{residual} add.rn.f32 {}, {}, {};",
+                    out_v[j], out_v[j], res_v[j]
+                ));
+            }
+            let gelu_label = format!("NOGELU{i}_{q}");
+            k.line(format!("@!{gelu} bra {gelu_label};"));
+            let values: Vec<(Reg, Reg, [Reg; 4], Reg)> = (0..4)
+                .map(|j| (out_v[j], out_v[j], temps[j].0, temps[j].1))
+                .collect();
+            emit_gelu_lockstep(&mut k, &values);
+            k.label(&gelu_label)?;
+            k.line(format!(
+                "@{ok} st.global.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
+                out_v[0], out_v[1], out_v[2], out_v[3]
             ));
         }
-        k.line(format!(
-            "and.pred {tmp_p}, {residual}, {ok};",
-            tmp_p = temps[0].1
-        ));
-        k.line(format!(
-            "@{} ld.global.v4.f32 {{{}, {}, {}, {}}}, [{res_addr}];",
-            temps[0].1, res_v[0], res_v[1], res_v[2], res_v[3]
-        ));
-        for j in 0..4 {
-            k.line(format!(
-                "@{residual} add.rn.f32 {}, {}, {};",
-                out_v[j], out_v[j], res_v[j]
-            ));
-        }
-        let gelu_label = format!("NOGELU{i}");
-        k.line(format!("@!{gelu} bra {gelu_label};"));
-        let values: Vec<(Reg, Reg, [Reg; 4], Reg)> = (0..4)
-            .map(|j| (out_v[j], out_v[j], temps[j].0, temps[j].1))
-            .collect();
-        emit_gelu_lockstep(&mut k, &values);
-        k.label(&gelu_label)?;
-        k.line(format!(
-            "@{ok} st.global.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
-            out_v[0], out_v[1], out_v[2], out_v[3]
-        ));
     }
     k.line("ret;");
     k.finish()
@@ -324,10 +388,405 @@ pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// The launch of [`post_norm_linear_f32`] for `n` tokens and `m` outputs, or `None` for a shape it does not take.
 #[must_use]
 pub fn linear_launch_config(n: u32, m: u32) -> Option<LaunchConfig> {
-    (n > 0 && m > 0 && m.is_multiple_of(LINEAR_TILE_OUTPUTS)).then_some(LaunchConfig {
-        grid: [m / LINEAR_TILE_OUTPUTS, n.div_ceil(LINEAR_TILE_TOKENS), 1],
+    tiled_launch(n, m, LINEAR_TILE_OUTPUTS)
+}
+
+/// The launch of [`post_norm_linear_narrow_f32`] for `n` tokens and `m` outputs, or `None` for a shape it does not take.
+#[must_use]
+pub fn linear_narrow_launch_config(n: u32, m: u32) -> Option<LaunchConfig> {
+    tiled_launch(n, m, LINEAR_NARROW_OUTPUTS)
+}
+
+/// **Whether a product of `n` tokens and `m` outputs runs the wide tile** on a card of `multiprocessors`: where its grid
+/// holds at least one and a half blocks a multiprocessor (each holds two). A smaller grid leaves multiprocessors idle,
+/// and the narrow tile's twice as many blocks fill them. Both tiles give an output the same bits (`tests/post_norm_tiles`
+/// holds it on a card), so this choice by the pass's rows moves no bit. On sm_86 (82 multiprocessors) the wide tile took
+/// the products of a pass of 7981 rows 4 to 16 % below the narrow one and lost 7 to 46 % on a grid of 40 to 120 blocks
+/// (`examples/post_norm_linear_rows`).
+#[must_use]
+pub const fn linear_runs_wide(n: u32, m: u32, multiprocessors: u32) -> bool {
+    let blocks = (m / LINEAR_TILE_OUTPUTS) as u64 * n.div_ceil(LINEAR_TILE_TOKENS) as u64;
+    2 * blocks >= 3 * multiprocessors as u64
+}
+
+fn tiled_launch(n: u32, m: u32, outputs: u32) -> Option<LaunchConfig> {
+    (n > 0 && m > 0 && m.is_multiple_of(outputs)).then_some(LaunchConfig {
+        grid: [m / outputs, n.div_ceil(LINEAR_TILE_TOKENS), 1],
         block: [LINEAR_THREADS, 1, 1],
         dynamic_shared_bytes: 0,
+    })
+}
+
+/// The head width [`post_norm_attention_f32`] computes.
+pub const ATTENTION_HEAD: u32 = 64;
+/// Queries one block of [`post_norm_attention_f32`] computes, and keys one of its tiles holds.
+pub const ATTENTION_TILE: u32 = 64;
+/// Threads of a block of [`post_norm_attention_f32`].
+pub const ATTENTION_THREADS: u32 = 256;
+/// The transposed queries `[d][query]` and the transposed keys `[d][column]` (the keys `c, c + 16, c + 32, c + 48` in
+/// columns `4 (c % 16)..`), then the tile's weights `[key][query]` over the keys' bytes at rows of 68 words, then the
+/// values `[key][d]`.
+const ATTENTION_Q_BYTES: u32 = ATTENTION_HEAD * ATTENTION_TILE * 4;
+const ATTENTION_P_ROW: u32 = ATTENTION_TILE + 4;
+const ATTENTION_KP_BYTES: u32 = ATTENTION_TILE * ATTENTION_P_ROW * 4;
+const ATTENTION_V_BYTES: u32 = ATTENTION_TILE * ATTENTION_HEAD * 4;
+/// The shared memory of a block: two blocks fit a multiprocessor of 100 KiB.
+pub const ATTENTION_SHARED_BYTES: u32 = ATTENTION_Q_BYTES + ATTENTION_KP_BYTES + ATTENTION_V_BYTES;
+
+/// Builds `post_norm_attention_f32`: bidirectional attention of one sequence over its own rows, heads of
+/// [`ATTENTION_HEAD`]. Parameters `q, k, v, out` (`f32`, each the sequence's first row of a plane of rows of `stride`
+/// values, head `j` at column `64 j`), `length`, `stride`, `scale`; launch [`attention_launch_config`] with
+/// [`ATTENTION_SHARED_BYTES`] of dynamic shared memory.
+///
+/// **Definition.** For a query row of head `j`, a key's score is `(sum_d q_d k_d) * scale`, the sum from `+0` one `fma`
+/// a dimension in ascending order. The keys are taken in tiles of [`ATTENTION_TILE`] in ascending order (the last holds
+/// what is left), with the running maximum `m` (from `-inf`), sum `l` and outputs `o` (from `+0`). For each tile:
+/// `M = max(m, the tile's scores)`, `a = 2^((m - M) log2 e)`, a key's weight `p = 2^((s - M) log2 e)` (`sub.rn`, `mul.rn`,
+/// `ex2.approx.ftz`); the tile's sum `t` is each of 16 lanes' four keys `c, c + 16, c + 32, c + 48` added in that order,
+/// then the lanes' sums added in a butterfly over lane distances 8, 4, 2 and 1; `l = l a + t` (`mul.rn`, `add.rn`);
+/// `o = o a` (`mul.rn`), then `o += p v` one `fma` a key in ascending order. The output is `o * (1 / l)` (`rcp.rn`,
+/// `mul.rn`). **A row's bits are a function of its own sequence's rows and length alone**: no other sequence, pass size
+/// or grid enters, so a sequence's rows are the same bits alone and beside others.
+///
+/// **Layout.** A block of 256 threads takes 64 queries of one head. A thread scores 4 queries by the keys `c, c + 16, c +
+/// 32, c + 48` of a tile and then sums the outputs of 4 queries by 4 dimensions; a query's 16 lanes share their maximum
+/// and sum through shuffles.
+///
+/// # Errors
+/// Only a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn post_norm_attention_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "post_norm_attention_f32")?;
+    k.exact_block([ATTENTION_THREADS, 1, 1])?;
+    k.min_ctas(2);
+    k.shared(0, ATTENTION_SHARED_BYTES);
+    for name in ["q", "k", "v", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["length", "stride"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    k.param("scale", ArgKind::F32)?;
+    let (q, kp, v, out) = (
+        k.ld_param("q")?,
+        k.ld_param("k")?,
+        k.ld_param("v")?,
+        k.ld_param("out")?,
+    );
+    let (length, stride, scale) = (
+        k.ld_param("length")?,
+        k.ld_param("stride")?,
+        k.ld_param("scale")?,
+    );
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let (tid, qg, lane16, q0, head_col, smem, tmp, tmp2) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {qg}, {tid}, 4;"));
+    k.line(format!("and.b32 {lane16}, {tid}, 15;"));
+    k.line(format!("mov.u32 {q0}, %ctaid.x;"));
+    k.line(format!("mul.lo.u32 {q0}, {q0}, {ATTENTION_TILE};"));
+    k.line(format!("mov.u32 {head_col}, %ctaid.y;"));
+    k.line(format!(
+        "mul.lo.u32 {head_col}, {head_col}, {ATTENTION_HEAD};"
+    ));
+    k.line(format!("mov.u32 {smem}, smem;"));
+    let (kp_base, v_base) = (r(&mut k), r(&mut k));
+    k.line(format!("add.u32 {kp_base}, {smem}, {ATTENTION_Q_BYTES};"));
+    k.line(format!(
+        "add.u32 {v_base}, {smem}, {};",
+        ATTENTION_Q_BYTES + ATTENTION_KP_BYTES
+    ));
+    // the byte address in a plane of row `row` (of this sequence), dimension quad `dq` of this head
+    let row_addr = |k: &mut KernelBuilder, base: Reg, row: Reg, dq: Reg, addr: Reg| {
+        let t = k.reg(RegClass::B32);
+        k.line(format!("mad.lo.u32 {t}, {row}, {stride}, {head_col};"));
+        k.line(format!("mad.lo.u32 {t}, {dq}, 4, {t};"));
+        k.line(format!("mul.wide.u32 {addr}, {t}, 4;"));
+        k.line(format!("add.u64 {addr}, {addr}, {base};"));
+    };
+    let quad: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+    let (row, dq, ok, addr) = (r(&mut k), r(&mut k), p(&mut k), rd(&mut k));
+    let zero_quad = |k: &mut KernelBuilder| {
+        for value in &quad {
+            k.line(format!("mov.b32 {value}, 0f00000000;"));
+        }
+    };
+    // the queries: quad `i` of a thread is query `x % 64`, dimensions `4 (x / 64)..` for `x = tid + 256 i`, stored
+    // transposed (a warp's 32 queries of one dimension are 32 consecutive words)
+    for i in 0..4_u32 {
+        k.line(format!("add.u32 {tmp}, {tid}, {};", 256 * i));
+        k.line(format!("and.b32 {row}, {tmp}, 63;"));
+        k.line(format!("shr.u32 {dq}, {tmp}, 6;"));
+        k.line(format!("add.u32 {tmp2}, {q0}, {row};"));
+        k.line(format!("setp.lt.u32 {ok}, {tmp2}, {length};"));
+        zero_quad(&mut k);
+        row_addr(&mut k, q, tmp2, dq, addr);
+        k.line(format!(
+            "@{ok} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
+            quad[0], quad[1], quad[2], quad[3]
+        ));
+        for (e, value) in quad.iter().enumerate() {
+            k.line(format!("mad.lo.u32 {tmp2}, {dq}, 4, {e};"));
+            k.line(format!(
+                "mad.lo.u32 {tmp2}, {tmp2}, {ATTENTION_TILE}, {row};"
+            ));
+            k.line(format!("shl.b32 {tmp2}, {tmp2}, 2;"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {smem};"));
+            k.line(format!("st.shared.f32 [{tmp2}], {value};"));
+        }
+    }
+    // the running state of this thread's four queries `4 qg + i` and its outputs `[i][4 lane16 + e]`
+    let m: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+    let l: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+    let o: [[Reg; 4]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| f(&mut k)));
+    for i in 0..4 {
+        k.line(format!("mov.b32 {}, 0fFF800000;", m[i]));
+        k.line(format!("mov.b32 {}, 0f00000000;", l[i]));
+        for value in &o[i] {
+            k.line(format!("mov.b32 {value}, 0f00000000;"));
+        }
+    }
+    let s: [[Reg; 4]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| f(&mut k)));
+    let (qv, kv): ([Reg; 4], [Reg; 4]) = (
+        std::array::from_fn(|_| f(&mut k)),
+        std::array::from_fn(|_| f(&mut k)),
+    );
+    let (t0, key, more) = (r(&mut k), r(&mut k), p(&mut k));
+    let (q_read, k_read, p_write, p_read, v_read) =
+        (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    // the scores read the queries `4 qg..` and the key columns `4 lane16..` of a dimension
+    k.line(format!("shl.b32 {q_read}, {qg}, 4;"));
+    k.line(format!("add.u32 {q_read}, {q_read}, {smem};"));
+    k.line(format!("shl.b32 {k_read}, {lane16}, 4;"));
+    k.line(format!("add.u32 {k_read}, {k_read}, {kp_base};"));
+    // the weights are written at key row `lane16 + 16 c`, queries `4 qg..`; the sums read key row `j`, queries `4 qg..`,
+    // and the values of key `j`, dimensions `4 lane16..`
+    k.line(format!(
+        "mad.lo.u32 {p_write}, {lane16}, {}, {kp_base};",
+        ATTENTION_P_ROW * 4
+    ));
+    k.line(format!("shl.b32 {tmp}, {qg}, 4;"));
+    k.line(format!("add.u32 {p_write}, {p_write}, {tmp};"));
+    k.line(format!("add.u32 {p_read}, {kp_base}, {tmp};"));
+    k.line(format!("shl.b32 {v_read}, {lane16}, 4;"));
+    k.line(format!("add.u32 {v_read}, {v_read}, {v_base};"));
+    k.line(format!("mov.u32 {t0}, 0;"));
+    k.line("bar.sync 0;");
+    k.label("TILE")?;
+    // the tile's keys (transposed into the permuted columns) and values (rows as they are)
+    for i in 0..4_u32 {
+        k.line(format!("add.u32 {tmp}, {tid}, {};", 256 * i));
+        k.line(format!("and.b32 {row}, {tmp}, 63;"));
+        k.line(format!("shr.u32 {dq}, {tmp}, 6;"));
+        k.line(format!("add.u32 {key}, {t0}, {row};"));
+        k.line(format!("setp.lt.u32 {ok}, {key}, {length};"));
+        zero_quad(&mut k);
+        row_addr(&mut k, kp, key, dq, addr);
+        k.line(format!(
+            "@{ok} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
+            quad[0], quad[1], quad[2], quad[3]
+        ));
+        // column `4 (row % 16) + row / 16`
+        let column = r(&mut k);
+        k.line(format!("and.b32 {column}, {row}, 15;"));
+        k.line(format!("shl.b32 {column}, {column}, 2;"));
+        k.line(format!("shr.u32 {tmp2}, {row}, 4;"));
+        k.line(format!("add.u32 {column}, {column}, {tmp2};"));
+        for (e, value) in quad.iter().enumerate() {
+            k.line(format!("mad.lo.u32 {tmp2}, {dq}, 4, {e};"));
+            k.line(format!(
+                "mad.lo.u32 {tmp2}, {tmp2}, {ATTENTION_TILE}, {column};"
+            ));
+            k.line(format!("shl.b32 {tmp2}, {tmp2}, 2;"));
+            k.line(format!("add.u32 {tmp2}, {tmp2}, {kp_base};"));
+            k.line(format!("st.shared.f32 [{tmp2}], {value};"));
+        }
+        // the values: quad `i` is key `x / 16`, dimensions `4 (x % 16)..`
+        k.line(format!("shr.u32 {row}, {tmp}, 4;"));
+        k.line(format!("and.b32 {dq}, {tmp}, 15;"));
+        k.line(format!("add.u32 {key}, {t0}, {row};"));
+        k.line(format!("setp.lt.u32 {ok}, {key}, {length};"));
+        zero_quad(&mut k);
+        row_addr(&mut k, v, key, dq, addr);
+        k.line(format!(
+            "@{ok} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{addr}];",
+            quad[0], quad[1], quad[2], quad[3]
+        ));
+        k.line(format!("mad.lo.u32 {tmp2}, {row}, {ATTENTION_HEAD}, {dq};"));
+        k.line(format!("mad.lo.u32 {tmp2}, {dq}, 3, {tmp2};"));
+        k.line(format!("shl.b32 {tmp2}, {tmp2}, 2;"));
+        k.line(format!("add.u32 {tmp2}, {tmp2}, {v_base};"));
+        k.line(format!(
+            "st.shared.v4.f32 [{tmp2}], {{{}, {}, {}, {}}};",
+            quad[0], quad[1], quad[2], quad[3]
+        ));
+    }
+    k.line("bar.sync 0;");
+    // the scores: one fma a dimension, ascending, from +0
+    for row_s in &s {
+        for value in row_s {
+            k.line(format!("mov.b32 {value}, 0f00000000;"));
+        }
+    }
+    for d in 0..ATTENTION_HEAD {
+        let at = d * ATTENTION_TILE * 4;
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{q_read}+{at}];",
+            qv[0], qv[1], qv[2], qv[3]
+        ));
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{k_read}+{at}];",
+            kv[0], kv[1], kv[2], kv[3]
+        ));
+        for i in 0..4 {
+            for c in 0..4 {
+                k.line(format!(
+                    "fma.rn.f32 {v}, {}, {}, {v};",
+                    qv[i],
+                    kv[c],
+                    v = s[i][c]
+                ));
+            }
+        }
+    }
+    // the scale, and a key past the sequence weighs nothing
+    let (minf, big, tile_sum, shuffled) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k));
+    k.line(format!("mov.b32 {minf}, 0fFF800000;"));
+    for c in 0..4_u32 {
+        k.line(format!("mad.lo.u32 {key}, 16, {c}, {lane16};"));
+        k.line(format!("add.u32 {key}, {key}, {t0};"));
+        k.line(format!("setp.lt.u32 {ok}, {key}, {length};"));
+        for row_s in &s {
+            let value = row_s[c as usize];
+            k.line(format!("mul.rn.f32 {value}, {value}, {scale};"));
+            k.line(format!("selp.f32 {value}, {value}, {minf}, {ok};"));
+        }
+    }
+    let alpha: [Reg; 4] = std::array::from_fn(|_| f(&mut k));
+    for i in 0..4 {
+        // the tile's maximum over the query's 16 lanes (exact in any order)
+        k.line(format!("max.f32 {big}, {}, {};", s[i][0], s[i][1]));
+        k.line(format!("max.f32 {big}, {big}, {};", s[i][2]));
+        k.line(format!("max.f32 {big}, {big}, {};", s[i][3]));
+        for distance in [8, 4, 2, 1] {
+            k.line(format!(
+                "shfl.sync.bfly.b32 {shuffled}, {big}, {distance}, 31, 0xffffffff;"
+            ));
+            k.line(format!("max.f32 {big}, {big}, {shuffled};"));
+        }
+        k.line(format!("max.f32 {big}, {big}, {};", m[i]));
+        // a = 2^((m - M) log2 e), then the keys' weights
+        k.line(format!("sub.rn.f32 {}, {}, {big};", alpha[i], m[i]));
+        k.line(format!("mul.rn.f32 {a}, {a}, 0f3FB8AA3B;", a = alpha[i]));
+        k.line(format!("ex2.approx.ftz.f32 {a}, {a};", a = alpha[i]));
+        k.line(format!("mov.f32 {}, {big};", m[i]));
+        for &value in &s[i] {
+            k.line(format!("sub.rn.f32 {value}, {value}, {big};"));
+            k.line(format!("mul.rn.f32 {value}, {value}, 0f3FB8AA3B;"));
+            k.line(format!("ex2.approx.ftz.f32 {value}, {value};"));
+        }
+        k.line(format!("add.rn.f32 {tile_sum}, {}, {};", s[i][0], s[i][1]));
+        k.line(format!("add.rn.f32 {tile_sum}, {tile_sum}, {};", s[i][2]));
+        k.line(format!("add.rn.f32 {tile_sum}, {tile_sum}, {};", s[i][3]));
+        for distance in [8, 4, 2, 1] {
+            k.line(format!(
+                "shfl.sync.bfly.b32 {shuffled}, {tile_sum}, {distance}, 31, 0xffffffff;"
+            ));
+            k.line(format!("add.rn.f32 {tile_sum}, {tile_sum}, {shuffled};"));
+        }
+        k.line(format!("mul.rn.f32 {li}, {li}, {};", alpha[i], li = l[i]));
+        k.line(format!("add.rn.f32 {li}, {li}, {tile_sum};", li = l[i]));
+    }
+    // the weights over the keys' bytes once every score is read: key row `lane16 + 16 c`, this thread's queries
+    k.line("bar.sync 0;");
+    for c in 0..4_u32 {
+        k.line(format!(
+            "st.shared.v4.f32 [{p_write}+{}], {{{}, {}, {}, {}}};",
+            16 * c * ATTENTION_P_ROW * 4,
+            s[0][c as usize],
+            s[1][c as usize],
+            s[2][c as usize],
+            s[3][c as usize]
+        ));
+    }
+    k.line("bar.sync 0;");
+    // o = o a, then one fma a key in ascending order
+    for i in 0..4 {
+        for value in &o[i] {
+            k.line(format!("mul.rn.f32 {value}, {value}, {};", alpha[i]));
+        }
+    }
+    for j in 0..ATTENTION_TILE {
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{p_read}+{}];",
+            qv[0],
+            qv[1],
+            qv[2],
+            qv[3],
+            j * ATTENTION_P_ROW * 4
+        ));
+        k.line(format!(
+            "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{v_read}+{}];",
+            kv[0],
+            kv[1],
+            kv[2],
+            kv[3],
+            j * ATTENTION_HEAD * 4
+        ));
+        for i in 0..4 {
+            for e in 0..4 {
+                k.line(format!(
+                    "fma.rn.f32 {v}, {}, {}, {v};",
+                    qv[i],
+                    kv[e],
+                    v = o[i][e]
+                ));
+            }
+        }
+    }
+    k.line("bar.sync 0;");
+    k.line(format!("add.u32 {t0}, {t0}, {ATTENTION_TILE};"));
+    k.line(format!("setp.lt.u32 {more}, {t0}, {length};"));
+    k.line(format!("@{more} bra TILE;"));
+    // the outputs: o / l, the query's row if it is one of the sequence's
+    for i in 0..4_u32 {
+        let inverse = l[i as usize];
+        k.line(format!("rcp.rn.f32 {inverse}, {inverse};"));
+        for value in &o[i as usize] {
+            k.line(format!("mul.rn.f32 {value}, {value}, {inverse};"));
+        }
+        k.line(format!("mad.lo.u32 {row}, {qg}, 4, {i};"));
+        k.line(format!("add.u32 {row}, {row}, {q0};"));
+        k.line(format!("setp.lt.u32 {ok}, {row}, {length};"));
+        row_addr(&mut k, out, row, lane16, addr);
+        let [o0, o1, o2, o3] = o[i as usize];
+        k.line(format!(
+            "@{ok} st.global.v4.f32 [{addr}], {{{o0}, {o1}, {o2}, {o3}}};"
+        ));
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The launch of [`post_norm_attention_f32`] for a sequence of `length` rows and `heads` heads, or `None` for none.
+#[must_use]
+pub fn attention_launch_config(length: u32, heads: u32) -> Option<LaunchConfig> {
+    (length > 0 && heads > 0).then_some(LaunchConfig {
+        grid: [length.div_ceil(ATTENTION_TILE), heads, 1],
+        block: [ATTENTION_THREADS, 1, 1],
+        dynamic_shared_bytes: ATTENTION_SHARED_BYTES,
     })
 }
 
@@ -406,41 +865,101 @@ pub fn embed_launch_config(n: u32, h: u32) -> Option<LaunchConfig> {
 mod tests {
     use super::*;
 
-    /// **A stage is 16 columns of 32 `fma` a thread, staged transposed in two buffers, and the epilogue adds the bias,
-    /// the residual and the GELU in that order.**
+    /// **A stage is 16 columns of 64 `fma` a thread on the wide tile and 32 on the narrow, staged transposed in two
+    /// buffers, and the epilogue adds the bias, the residual and the GELU in that order.**
     ///
     /// **Mutation caught.** A product that rounds between its multiply and add, a missing stage buffer, a bias added before
     /// the sum or a store that is not one quad a token.
     #[test]
     fn the_product_is_one_fma_a_column_and_its_epilogue_in_order() {
-        let kernel = post_norm_linear_f32(Target::Sm86).expect("kernel");
-        let text = kernel.image.text();
-        // 16 columns x 32 products, then the GELU's polynomial (six fma a value, four values, eight tokens)
-        assert_eq!(text.matches("fma.rn.f32").count(), 16 * 32 + 8 * 4 * 6);
-        assert!(text.contains(&format!("smem[{}]", 2 * STAGE_BYTES)));
-        assert_eq!(text.matches("st.global.v4.f32").count(), 8);
-        assert_eq!(text.matches("bar.sync 0;").count(), 2);
-        // the products round once, in their fma: no multiply before the epilogue
-        let stage_end = text.rfind("bra STAGE;").expect("the stage loop");
-        assert!(!text[..stage_end].contains("mul.rn.f32"));
-        // the epilogue: the bias, then the residual, then the GELU
-        let epilogue = &text[stage_end..];
-        let (bias, residual, gelu) = (
-            epilogue.find("add.rn.f32").expect("the bias"),
-            epilogue.find("ld.global.v4.f32").expect("the residual"),
-            epilogue.find("abs.f32").expect("the GELU"),
-        );
-        assert!(bias < residual && residual < gelu);
+        for (kernel, quads) in [
+            (post_norm_linear_f32(Target::Sm86).expect("wide"), 2),
+            (
+                post_norm_linear_narrow_f32(Target::Sm86).expect("narrow"),
+                1,
+            ),
+        ] {
+            let text = kernel.image.text();
+            // 16 columns of 8 tokens by `4 quads` outputs, then the GELU's polynomial (six fma a value)
+            assert_eq!(
+                text.matches("fma.rn.f32").count(),
+                (16 * 8 * 4 * quads + 8 * 4 * quads * 6) as usize
+            );
+            assert!(text.contains(&format!("smem[{}]", 2 * stage_bytes(64 * quads))));
+            assert_eq!(text.matches("st.global.v4.f32").count(), 8 * quads as usize);
+            assert_eq!(text.matches("bar.sync 0;").count(), 2);
+            // the products round once, in their fma: no multiply before the epilogue
+            let stage_end = text.rfind("bra STAGE;").expect("the stage loop");
+            assert!(!text[..stage_end].contains("mul.rn.f32"));
+            // the epilogue: the bias, then the residual, then the GELU
+            let epilogue = &text[stage_end..];
+            let (bias, residual, gelu) = (
+                epilogue.find("add.rn.f32").expect("the bias"),
+                epilogue.find("ld.global.v4.f32").expect("the residual"),
+                epilogue.find("abs.f32").expect("the GELU"),
+            );
+            assert!(bias < residual && residual < gelu);
+        }
         assert_eq!(
             linear_launch_config(66, 3072).map(|c| c.grid),
-            Some([48, 1, 1])
+            Some([24, 1, 1])
         );
         assert_eq!(
             linear_launch_config(129, 1024).map(|c| c.grid),
+            Some([8, 2, 1])
+        );
+        assert_eq!(
+            linear_narrow_launch_config(129, 1024).map(|c| c.grid),
             Some([16, 2, 1])
         );
-        assert!(linear_launch_config(10, 100).is_none());
-        assert!(linear_launch_config(0, 64).is_none());
+        // the reranker's passes on 82 multiprocessors: one pair of 521 rows runs the narrow tile but for its 4096
+        // outputs, fifteen pairs of 7981 rows the wide tile everywhere
+        assert!(!linear_runs_wide(521, 3072, 82));
+        assert!(!linear_runs_wide(521, 1024, 82));
+        assert!(linear_runs_wide(521, 4096, 82));
+        assert!(linear_runs_wide(7981, 1024, 82));
+        assert!(linear_runs_wide(129, 4096, 32) && !linear_runs_wide(128, 4096, 32));
+        assert!(linear_launch_config(10, 64).is_none());
+        assert!(linear_narrow_launch_config(10, 100).is_none());
+        assert!(linear_launch_config(0, 128).is_none());
+    }
+
+    /// **A tile is 64 `fma` a score and 64 a value sum, in that order, and the softmax state moves by its definition**:
+    /// four queries a thread, so 1,024 `fma` of each; five `ex2` a query (its rescale and its four keys); four maximum
+    /// and four sum shuffles a query; the scale before the maximum; a key past the sequence weighed by `-inf`.
+    ///
+    /// **Mutation caught.** A score that rounds between its multiply and add, a softmax with no rescale of the running
+    /// sums, a tile sum that is not a butterfly over the query's 16 lanes, or a launch that is not one block of 64 queries
+    /// of one head.
+    #[test]
+    fn the_attention_is_its_definition_a_tile() {
+        let kernel = post_norm_attention_f32(Target::Sm86).expect("kernel");
+        let text = kernel.image.text();
+        assert_eq!(text.matches("fma.rn.f32").count(), 2 * 64 * 16);
+        assert_eq!(text.matches("ex2.approx.ftz.f32").count(), 4 * 5);
+        assert_eq!(text.matches("shfl.sync.bfly.b32").count(), 4 * 8);
+        assert_eq!(text.matches("rcp.rn.f32").count(), 4);
+        assert_eq!(text.matches("selp.f32").count(), 16);
+        // the scores, then the scale, the weights' exponentials, then the value sums
+        let fmas: Vec<usize> = text.match_indices("fma.rn.f32").map(|(at, _)| at).collect();
+        let (last_score, first_sum) = (fmas[1023], fmas[1024]);
+        let scale = last_score + text[last_score..].find("mul.rn.f32").expect("the scale");
+        let (first_exp, last_exp) = (
+            text.find("ex2.approx").expect("an exponential"),
+            text.rfind("ex2.approx").expect("an exponential"),
+        );
+        assert!(last_score < scale && scale < first_exp && last_exp < first_sum);
+        assert!(text.contains("0fFF800000"));
+        assert!(text.contains(".minnctapersm 2"));
+        assert_eq!(ATTENTION_SHARED_BYTES, 16_384 + 17_408 + 16_384);
+        let c = attention_launch_config(531, 16).expect("a launch");
+        assert_eq!(
+            (c.grid, c.block, c.dynamic_shared_bytes),
+            ([9, 16, 1], [256, 1, 1], ATTENTION_SHARED_BYTES)
+        );
+        assert!(
+            attention_launch_config(0, 16).is_none() && attention_launch_config(5, 0).is_none()
+        );
     }
 
     #[test]

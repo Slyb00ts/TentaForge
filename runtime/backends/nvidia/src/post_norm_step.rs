@@ -80,13 +80,13 @@ impl StepEngine for NvidiaPostNormEngine {
         Ok(self.answers(&[tokens], output)?.remove(0))
     }
 
-    /// Consecutive inputs of one output and no selection share a pass while their rows fit the window: each answer is
+    /// Consecutive inputs of one output and no selection share a pass while their rows fit a pass: each answer is
     /// the bits the input has alone (`post_norm`'s numerics).
     fn encode_many(
         &mut self,
         inputs: &[(&[u32], u32, &[u32])],
     ) -> Result<Vec<Vec<f32>>, EngineError> {
-        let window = self.window();
+        let pass_rows = self.pass_rows();
         let mut answers = Vec::with_capacity(inputs.len());
         let mut at = 0;
         while at < inputs.len() {
@@ -99,7 +99,7 @@ impl StepEngine for NvidiaPostNormEngine {
             while end < inputs.len()
                 && inputs[end].1 == output
                 && inputs[end].2.is_empty()
-                && rows + inputs[end].0.len() <= window
+                && rows + inputs[end].0.len() <= pass_rows
             {
                 rows += inputs[end].0.len();
                 end += 1;

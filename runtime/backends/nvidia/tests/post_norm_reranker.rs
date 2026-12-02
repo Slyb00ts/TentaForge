@@ -112,8 +112,9 @@ fn the_reranker_answers_the_reference_and_its_rows_in_any_pass() {
     )
     .expect("the head");
     let card = Driver::load().expect("driver").open(0).expect("card");
-    let mut engine = NvidiaPostNormEngine::from_tensors(&card, shape, &mut source, shape.window())
-        .expect("engine");
+    let mut engine =
+        NvidiaPostNormEngine::from_tensors(&card, shape, &mut source, shape.pass_rows())
+            .expect("engine");
     let pairs = reference();
     assert_eq!(pairs.len(), 13);
     let inputs: Vec<&[u32]> = pairs.iter().map(|pair| pair.2.as_slice()).collect();

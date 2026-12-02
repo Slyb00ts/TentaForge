@@ -758,7 +758,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             card,
             shape,
             &mut weights,
-            shape.window(),
+            shape.pass_rows(),
         )
         .map(|engine| NvidiaResidentEngine::PostNorm(Box::new(engine)))
         .map_err(not_computed);
