@@ -32,6 +32,7 @@ pub mod paged_flash;
 pub mod paged_flash_decode;
 pub mod paged_flash_split;
 pub mod post_norm_kernels;
+pub mod q4_0_gemm;
 pub mod q8_gemm;
 pub mod q8_gemm_f16;
 pub mod recurrence;

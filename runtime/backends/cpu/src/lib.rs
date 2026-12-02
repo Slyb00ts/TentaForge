@@ -55,6 +55,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod executor;
 mod ffi;
+pub mod gemma4_oracle;
 pub mod graph;
 pub mod graph_kernels;
 mod graph_simd;

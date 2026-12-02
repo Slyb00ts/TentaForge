@@ -22,10 +22,10 @@
 //! byte `j` holding `q_j` in its low nibble and `q_(j+16)` in its high nibble. Its value is
 //! `f32(d) * (q - 8)`, exact in `f32`.
 
+use tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES;
+
 /// Values one block covers.
 pub const Q4_0_BLOCK: usize = 32;
-/// Bytes of one stored block.
-pub const Q4_0_BLOCK_BYTES: usize = 18;
 /// How many candidate scales a block tries (`k = 0..=8`).
 const CANDIDATES: u32 = 9;
 

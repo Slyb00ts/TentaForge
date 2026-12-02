@@ -216,7 +216,10 @@ impl RowEncoding {
                     .as_chunks_mut::<{ super::q4_0::Q4_0_BLOCK }>()
                     .0
                     .iter_mut()
-                    .zip(row.as_chunks::<{ super::q4_0::Q4_0_BLOCK_BYTES }>().0)
+                    .zip(
+                        row.as_chunks::<{ tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES }>()
+                            .0,
+                    )
                 {
                     values.copy_from_slice(&super::q4_0::dequantize_block(block));
                 }

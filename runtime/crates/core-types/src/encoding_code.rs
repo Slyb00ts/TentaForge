@@ -77,6 +77,9 @@ pub const fn registry_capability_bit(code: u32) -> Option<(usize, u32)> {
 /// amendment of 2026-12-02). Pinned against the registry by `tenta-quant`.
 pub const Q4_0_SOURCE: u32 = 108;
 
+/// Bytes of one stored [`Q4_0_SOURCE`] block: the `F16` scale, then sixteen bytes of codes.
+pub const Q4_0_BLOCK_BYTES: usize = 18;
+
 /// `Q5_K` as stored in GGUF, ordinal 28 of `STANDARD_FORMAT_ALIASES`: the first registry code a
 /// manifest carries (TF-P02-079). Pinned against the registry by `tenta-quant`.
 pub const Q5_K_SOURCE: u32 = 120;
