@@ -512,6 +512,7 @@ pub fn linear_deep_launch_config(n: u32, m: u32, rows: u32) -> Option<LaunchConf
 }
 
 /// The tile a product runs ([`linear_tile`]).
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinearTile {
     /// [`post_norm_linear_f32`].
@@ -530,6 +531,7 @@ pub(crate) enum LinearTile {
 /// `examples/post_norm_linear_rows`): the wide tile took the products of a pass of 7,981 rows 4 to 16 % below the narrow
 /// one and lost 7 to 46 % on a grid of 40 to 120 blocks; at one pair of 521 rows the deep tile took the output and down
 /// products 13 to 14 % below the narrow one (80 blocks) and lost 17 % on the query, key and value's 240.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[must_use]
 pub(crate) const fn linear_tile(n: u32, m: u32, multiprocessors: u32) -> LinearTile {
     let row_tiles = n.div_ceil(LINEAR_TILE_TOKENS) as u64;
