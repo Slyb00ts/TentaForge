@@ -22,7 +22,7 @@
 //! graph kernels (TF-P02-092) and the project-owned JPEG decoder (TF-P02-080 image path, slice B).
 //! Both stay `#![forbid(unsafe_code)]` (or `deny`). Every `unsafe` they would otherwise need lives
 //! here, once, under one review: the entry into `#[target_feature]` code, the pointer-taking
-//! vector loads and stores, the pool's scoped lifetime erasure, the thread-affinity system call
+//! vector loads and stores, the pool's scoped lifetime erasure, the thread-affinity system calls
 //! and the ownership of a zeroed allocation ([`memory`]). The readiness packets are
 //! `evidence/TF-P02-080/cpu-graph-perf-readiness-20261012/README.md` §6 and
 //! `evidence/TF-P02-080/cpu-image-perf-readiness-20261012/README.md` §5.2/§5.5.
@@ -88,6 +88,7 @@ pub mod neon_pixel;
 #[cfg(target_arch = "aarch64")]
 pub mod neon_w4a8;
 
+pub use affinity::FastCoreTurn;
 pub use bands::{Cell, Grid, GridError, PlaneSplit};
 pub use columns::{ColumnError, ColumnSplit, Columns};
 pub use isa::{

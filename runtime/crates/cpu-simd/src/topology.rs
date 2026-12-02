@@ -171,28 +171,74 @@ pub fn group(
 /// uniform machine, or no capacity information).
 #[must_use]
 pub fn performance_split(cpus: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
-    // the kernel's capacity where it states one (Arm, RISC-V), else the core's maximum frequency (Intel hybrid parts differ by far more than 15 %)
-    let capacity = |cpu: usize| -> Option<u64> {
-        let base = format!("/sys/devices/system/cpu/cpu{cpu}");
-        std::fs::read_to_string(format!("{base}/cpu_capacity"))
-            .or_else(|_| std::fs::read_to_string(format!("{base}/cpufreq/cpuinfo_max_freq")))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
-    };
-    let all: Vec<(usize, u64)> = cpus
+    let capacities: Vec<(usize, Option<u64>)> =
+        cpus.iter().map(|&cpu| (cpu, capacity(cpu))).collect();
+    split_by_capacity(&capacities)
+}
+
+/// The share of the largest capacity, in percent, at or above which a core is a performance core ([`split_by_capacity`]).
+const PERFORMANCE_PERCENT: u64 = 85;
+
+/// **The one rule for the performance cores**, over each CPU's capacity: a core whose capacity is at least 85 % of the largest is a performance core,
+/// the rest are efficiency cores. `Some((fast, slow))`, each in the order given, only where both are non-empty; `None` where every core is within 85 %
+/// of the largest (a uniform machine), where the list is empty, or where any capacity is unknown (a CPU the kernel states nothing for makes the whole
+/// answer unknown, never a guess). Pure: the tests drive it with literal lists.
+///
+/// **Why 85 % of the largest.** The kernel normalises `cpu_capacity` so the largest core is 1024 and states each core's own measured figure, so the cores
+/// of one cluster differ by a few percent (the GB10's fast cluster reads 997, 1017 and 1024: 2.6 % apart) while clusters differ by far more (its slow
+/// cluster reads 718 and 731, 70 to 71 % of the largest; Intel hybrid parts' maximum frequencies differ by more than 20 %). A threshold relative to the largest
+/// keeps a cluster whole however its members scatter, and 85 % sits with a margin of more than ten points on both sides of the GB10's gap (71 % and
+/// 97 %). The slowest core plays no part, so a third, slower cluster cannot pull a middle one into the fast set.
+#[must_use]
+pub(crate) fn split_by_capacity(
+    capacities: &[(usize, Option<u64>)],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let known: Vec<(usize, u64)> = capacities
         .iter()
-        .map(|&c| Some((c, capacity(c)?)))
+        .map(|&(cpu, capacity)| Some((cpu, capacity?)))
         .collect::<Option<_>>()?;
-    let top = all.iter().map(|&(_, c)| c).max()?;
-    let (fast, slow): (Vec<_>, Vec<_>) = all.iter().partition(|&&(_, c)| c * 100 >= top * 85);
+    let top = known.iter().map(|&(_, capacity)| capacity).max()?;
+    let (fast, slow): (Vec<_>, Vec<_>) = known.iter().partition(|&&(_, capacity)| {
+        u128::from(capacity) * 100 >= u128::from(top) * u128::from(PERFORMANCE_PERCENT)
+    });
     (!fast.is_empty() && !slow.is_empty()).then(|| {
         (
-            fast.into_iter().map(|(c, _)| c).collect(),
-            slow.into_iter().map(|(c, _)| c).collect(),
+            fast.into_iter().map(|(cpu, _)| cpu).collect(),
+            slow.into_iter().map(|(cpu, _)| cpu).collect(),
         )
     })
+}
+
+/// A CPU's capacity: the kernel's `cpu_capacity` where it states one (Arm, RISC-V), else the core's maximum frequency (`cpufreq/cpuinfo_max_freq`: Intel
+/// hybrid parts state no capacity, and their core classes differ by far more than 15 %). `None` where neither is readable.
+fn capacity(cpu: usize) -> Option<u64> {
+    let base = format!("/sys/devices/system/cpu/cpu{cpu}");
+    std::fs::read_to_string(format!("{base}/cpu_capacity"))
+        .or_else(|_| std::fs::read_to_string(format!("{base}/cpufreq/cpuinfo_max_freq")))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// **The machine's performance cores**: the online CPUs (`/sys/devices/system/cpu/online`) that [`split_by_capacity`] puts in its fast set, read once a
+/// process and kept. `None` on a machine whose cores are one class, where a capacity or the online list cannot be read, and on every system but Linux.
+/// The set names the machine's cores, not this process's: a decode's turn narrows its thread to the part of it the process may use ([`crate::FastCoreTurn`]), never widens it.
+#[must_use]
+pub fn fast_cores() -> Option<&'static [usize]> {
+    static FAST: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+    FAST.get_or_init(read_fast_cores).as_deref()
+}
+
+#[cfg(target_os = "linux")]
+fn read_fast_cores() -> Option<Vec<usize>> {
+    let online = parse_cpu_list(&fs::read_to_string("/sys/devices/system/cpu/online").ok()?)?;
+    performance_split(&online).map(|(fast, _)| fast)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_fast_cores() -> Option<Vec<usize>> {
+    None
 }
 
 /// **The core and L3 masks of a Windows machine** from the records `GetLogicalProcessorInformationEx(RelationAll)` writes: for each `RelationProcessorCore` record the mask of the logical
@@ -533,5 +579,92 @@ mod tests {
         }
         assert_eq!(performance_split(&[]), None);
         assert_eq!(performance_split(&[usize::MAX]), None);
+    }
+
+    /// Each CPU of `capacities`, numbered from 0, with a known capacity.
+    fn known(capacities: &[u64]) -> Vec<(usize, Option<u64>)> {
+        capacities
+            .iter()
+            .enumerate()
+            .map(|(cpu, &capacity)| (cpu, Some(capacity)))
+            .collect()
+    }
+
+    /// **The GB10's own figures** (`cpu_capacity` of cpu0..cpu19 as its kernel states them): the ten cores of 997 to 1024 are the fast set, the
+    /// ten of 718 to 731 the slow one. **Mutation caught:** a threshold above 97.4 % of the largest drops cpu15..cpu19 (997) from the fast set; one
+    /// below 71.4 % puts the slow cluster in it.
+    #[test]
+    fn the_gb10s_capacities_split_into_its_two_clusters() {
+        let gb10 = [
+            718, 731, 731, 731, 731, 731, 1017, 1017, 1017, 1017, 1024, 718, 718, 718, 718, 997,
+            997, 997, 997, 997,
+        ];
+        let (fast, slow) = split_by_capacity(&known(&gb10)).expect("two clusters");
+        assert_eq!(fast, vec![6, 7, 8, 9, 10, 15, 16, 17, 18, 19]);
+        assert_eq!(slow, vec![0, 1, 2, 3, 4, 5, 11, 12, 13, 14]);
+    }
+
+    /// **Three clusters keep only the largest** (a phone's 1024, 800 and 400): a middle cluster is not a performance core however slow the
+    /// slowest is. **Mutation caught:** a threshold at the midpoint of the smallest and the largest (712) puts the 800s in the fast set.
+    #[test]
+    fn three_clusters_keep_only_the_largest() {
+        let (fast, slow) =
+            split_by_capacity(&known(&[400, 400, 800, 800, 1024, 1000])).expect("a split");
+        assert_eq!(fast, vec![4, 5]);
+        assert_eq!(slow, vec![0, 1, 2, 3]);
+    }
+
+    /// **One class, one core, nothing or an unknown capacity give no split**: equal cores, cores within 15 % of the largest, a single core,
+    /// an empty list, and one CPU whose capacity the kernel does not state (the whole answer is unknown, never a guess).
+    #[test]
+    fn a_uniform_single_empty_or_partly_unknown_list_gives_no_split() {
+        assert_eq!(split_by_capacity(&known(&[1024; 8])), None);
+        assert_eq!(split_by_capacity(&known(&[1024, 1000, 900, 871])), None);
+        assert_eq!(split_by_capacity(&known(&[1024])), None);
+        assert_eq!(split_by_capacity(&[]), None);
+        let mut partly = known(&[718, 1024, 1024]);
+        partly[0].1 = None;
+        assert_eq!(split_by_capacity(&partly), None);
+        assert_eq!(split_by_capacity(&[(0, None), (1, None)]), None);
+    }
+
+    /// **The `cpuinfo_max_freq` fallback (kHz) splits Intel hybrid parts and keeps favoured cores whole**: Turbo Boost Max 3.0's two favoured
+    /// cores at 5.8 GHz beside six at 5.5 GHz (95 %) are one class; 5.4 GHz P-cores beside 4.0 GHz E-cores (74 %) give the P-cores.
+    #[test]
+    fn the_frequency_fallback_splits_hybrid_parts_and_not_favoured_cores() {
+        let favoured = known(&[
+            5_500_000, 5_800_000, 5_500_000, 5_500_000, 5_800_000, 5_500_000, 5_500_000, 5_500_000,
+        ]);
+        assert_eq!(split_by_capacity(&favoured), None);
+        let mut hybrid = vec![5_400_000; 8];
+        hybrid.extend([4_000_000; 16]);
+        let (fast, slow) = split_by_capacity(&known(&hybrid)).expect("P and E cores");
+        assert_eq!(fast, (0..8).collect::<Vec<_>>());
+        assert_eq!(slow, (8..24).collect::<Vec<_>>());
+    }
+
+    /// **The boundary is 85 % of the largest, inclusive.**
+    #[test]
+    fn a_core_at_exactly_85_percent_is_fast() {
+        let (fast, slow) = split_by_capacity(&known(&[85, 84, 100])).expect("a split");
+        assert_eq!(fast, vec![0, 2]);
+        assert_eq!(slow, vec![1]);
+    }
+
+    /// **The running machine's fast set is a strict, ascending subset of its online CPUs, or none**, and the same slice on every call.
+    #[test]
+    fn the_machines_fast_set_is_a_strict_subset_of_its_online_cpus_or_none() {
+        let Some(fast) = fast_cores() else {
+            return;
+        };
+        assert!(!fast.is_empty());
+        assert!(fast.windows(2).all(|pair| pair[0] < pair[1]));
+        let online = parse_cpu_list(
+            &std::fs::read_to_string("/sys/devices/system/cpu/online").expect("the online list"),
+        )
+        .expect("a CPU list");
+        assert!(fast.iter().all(|cpu| online.contains(cpu)));
+        assert!(fast.len() < online.len());
+        assert!(std::ptr::eq(fast, fast_cores().expect("kept")));
     }
 }

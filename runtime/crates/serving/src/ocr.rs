@@ -264,6 +264,9 @@ fn decode_outputs<O: RunOutput>(
 ) -> (Vec<OcrLine>, Held) {
     let mut lines = Vec::new();
     for Decoding { prepared, output } in waiting {
+        // the CTC decode, counted and on the fast cores while the decodes in flight fit them (this thread
+        // inherits whatever set its reader's last turn left)
+        let turn = tenta_cpu_simd::FastCoreTurn::take();
         let (ids, values) = output.picks();
         let line = profile
             .bind_picks(
@@ -280,6 +283,7 @@ fn decode_outputs<O: RunOutput>(
                     .map_err(|_| processor("ctc decode"))
             });
         drop(output);
+        drop(turn);
         match line {
             Ok(line) => {
                 if let (Some(text), Some(score)) = (line.text, line.score) {
@@ -333,19 +337,22 @@ where
         let preparing = scope.spawn(move || {
             let mut regions = 0;
             for (index, detection) in detections.iter().take(MAX_OCR_LINES).enumerate() {
-                let sent =
-                    match prepare_region(recognition_model, index, detection, rgb, (width, height))
-                    {
-                        Ok(Some(prepared)) => {
-                            regions += 1;
-                            framed.send(Ok(prepared)).is_ok()
-                        }
-                        Ok(None) => true,
-                        Err(refusal) => {
-                            let _ = framed.send(Err((index, refusal)));
-                            false
-                        }
-                    };
+                // each crop's preparation on the fast cores while the decodes in flight fit them
+                let region = {
+                    let _turn = tenta_cpu_simd::FastCoreTurn::take();
+                    prepare_region(recognition_model, index, detection, rgb, (width, height))
+                };
+                let sent = match region {
+                    Ok(Some(prepared)) => {
+                        regions += 1;
+                        framed.send(Ok(prepared)).is_ok()
+                    }
+                    Ok(None) => true,
+                    Err(refusal) => {
+                        let _ = framed.send(Err((index, refusal)));
+                        false
+                    }
+                };
                 if !sent {
                     break;
                 }

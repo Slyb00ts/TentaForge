@@ -138,6 +138,11 @@ trait Seats: Sync {
     fn take(&self) -> ServingResult<Self::Backend>;
     /// The seat back, emptied.
     fn give(&self, backend: Self::Backend) -> ServingResult<()>;
+    /// A turn on the fast cores for one step of the front end (the audio's decode, a piece's log-mel), where the request runs on a thread of its
+    /// own whose model words go to a loop over channels; `None` where the caller may be the loop or a thread that runs the model.
+    fn front_end_turn(&self) -> Option<tenta_cpu_simd::FastCoreTurn> {
+        None
+    }
 }
 
 /// **A backend whose encoder already holds a window**: the first encode asked of it, when it is of that same window
@@ -355,14 +360,20 @@ impl Voice {
         request: &SpeechRequest<'_>,
         seats: &S,
     ) -> ServingResult<SpeechAnswer> {
-        let mut prepared = self.prepare(request)?;
+        let mut prepared = {
+            let _turn = seats.front_end_turn();
+            self.prepare(request)?
+        };
         let pieces = self.pieces(&prepared.samples);
         // the seat the language was detected on, with the first piece's log-mel and first window: the first piece is
         // decoded on it, from the encoder's product the detection left
         let mut detected: Option<(S::Backend, Spectrogram, Vec<f32>)> = None;
         if self.detects(&prepared, pieces.len()) {
             let piece = pieces.first().cloned().unwrap_or_default();
-            let spectrogram = self.spectrogram(prepared.samples.get(piece).unwrap_or_default());
+            let spectrogram = {
+                let _turn = seats.front_end_turn();
+                self.spectrogram(prepared.samples.get(piece).unwrap_or_default())
+            };
             let mel = spectrogram.window(0);
             let mut backend = seats.take()?;
             match self.language(&mel, &mut backend) {
@@ -417,7 +428,10 @@ impl Voice {
                         seats.give(backend).and(transcript)
                     }
                     None => {
-                        let spectrogram = self.spectrogram(samples);
+                        let spectrogram = {
+                            let _turn = seats.front_end_turn();
+                            self.spectrogram(samples)
+                        };
                         seats.take().and_then(|mut backend| {
                             let transcript = self.transcript(
                                 &spectrogram,
@@ -652,6 +666,10 @@ impl Seats for ChannelSeats {
             asks: self.asks.clone(),
             replies,
         })
+    }
+
+    fn front_end_turn(&self) -> Option<tenta_cpu_simd::FastCoreTurn> {
+        Some(tenta_cpu_simd::FastCoreTurn::take())
     }
 
     fn give(&self, backend: ChannelBackend) -> ServingResult<()> {

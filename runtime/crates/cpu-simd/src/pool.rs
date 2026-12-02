@@ -1694,6 +1694,10 @@ fn worker_main(shared: &Shared, index: usize) {
         ))
     {
         shared.pinned.fetch_add(1, Ordering::Relaxed);
+    } else {
+        // an unpinned worker runs where the process may, never on the set of the thread that
+        // created the pool (a decoder narrowed to the fast cores, `crate::FastCoreTurn`)
+        affinity::widen_to_the_process_set();
     }
     shared.running_workers.fetch_add(1, Ordering::Relaxed);
     slot.active_since.store(shared.now_ns(), Ordering::Release);

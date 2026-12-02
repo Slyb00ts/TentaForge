@@ -2463,7 +2463,12 @@ impl Shared<'_> {
                     self.limits.fault != ReceiveFault::PanicBetweenPhases,
                     "an injected reader panic between phase 1 and the decode"
                 );
-                let prepared = match admitted.prepare() {
+                // the decode and the input half, on the fast cores while the decodes in flight fit them
+                let prepared = {
+                    let _turn = tenta_cpu_simd::FastCoreTurn::take();
+                    admitted.prepare()
+                };
+                let prepared = match prepared {
                     Ok(prepared) => prepared,
                     Err(stop) => {
                         let refusal = ask(
@@ -2570,7 +2575,12 @@ impl Shared<'_> {
         )
         .and_then(|admitted| admitted)
         .map_err(unwritten)?;
-        let prepared = match admitted.prepare() {
+        // the detector's decode and input half, on the fast cores while the decodes in flight fit them
+        let prepared = {
+            let _turn = tenta_cpu_simd::FastCoreTurn::take();
+            admitted.prepare()
+        };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(stop) => {
                 let refusal = ask(
@@ -2619,7 +2629,11 @@ impl Shared<'_> {
                     .account
                     .reserve_transient(demand)
                     .map_err(|refusal| unwritten(body_refusal(refusal)))?;
-                let image = crate::ocr::decode_upright(&file).map_err(unwritten)?;
+                let image = {
+                    let _turn = tenta_cpu_simd::FastCoreTurn::take();
+                    crate::ocr::decode_upright(&file)
+                }
+                .map_err(unwritten)?;
                 (image, funding, decode_started.elapsed())
             }
         };
@@ -2780,7 +2794,10 @@ impl DecodeThread {
                     .name("ocr-decode".to_owned())
                     .spawn(move || {
                         let started = Instant::now();
-                        let image = crate::ocr::decode_upright(&file);
+                        let image = {
+                            let _turn = tenta_cpu_simd::FastCoreTurn::take();
+                            crate::ocr::decode_upright(&file)
+                        };
                         (image, funding, started.elapsed())
                     })
                     .ok()
