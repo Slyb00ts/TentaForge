@@ -3145,6 +3145,290 @@ impl NativePrefillEngine {
     }
 }
 
+/// **What the dense engine's pool cut is asked** ([`cut_dense_pool`]): the card, the geometry whose row is the cached
+/// row's width, the pool kind and the card's reading before the engine allocated anything, the cached rows (a layer a
+/// row for the Bielik program, `KvRows::rows` for Gemma 4's), the host allowance, the cache's formats, the one byte
+/// budget, and whether the model is whole on this card, a rank of a tensor group, or streams its weights.
+pub(crate) struct DensePoolAsk<'a> {
+    pub(crate) context: &'a crate::submit::NativeContext,
+    pub(crate) geometry: CacheGeometry,
+    pub(crate) pool: KvPoolSize,
+    pub(crate) started_with: BudgetBaseline,
+    pub(crate) cache_layers: usize,
+    pub(crate) kv_in_host: u64,
+    pub(crate) streams: crate::kernels::catalogue::CacheStreams,
+    pub(crate) budget: Option<DenseBudget>,
+    pub(crate) whole_on_one_card: bool,
+    pub(crate) rank_of_a_group: bool,
+    pub(crate) weights_stream: bool,
+    pub(crate) sequences: usize,
+}
+
+/// **The dense engine's pool, cut** ([`cut_dense_pool`]): the reading it was fitted from and to, the block table's
+/// buffer and map, a key and a value arena a cached row, the budget's ledger and extents, the transfer's deep store and
+/// the stage window, and the account's cap.
+pub(crate) struct DensePoolCut {
+    pub(crate) fitted_from: Option<crate::submit::DeviceMemory>,
+    pub(crate) fitted_to: Option<u64>,
+    pub(crate) block_table: MemoryBuffer,
+    pub(crate) key_cache: Vec<CacheArena>,
+    pub(crate) value_cache: Vec<CacheArena>,
+    pub(crate) pool_ledger: Option<crate::memory::PoolLedger>,
+    pub(crate) kv_extents: Option<tenta_cache::kv_extents::KvExtents>,
+    pub(crate) map: BlockTable,
+    pub(crate) transfer: crate::kernels::transfer::CardTransfer,
+    pub(crate) kv_stage: Option<crate::kernels::schedule::kv_stage::KvStage>,
+    pub(crate) account_cap: Option<u64>,
+}
+
+/// **The dense engine's one pool cut**, for every program it runs: the pool decision (`pool_blocks_of`), the block
+/// table, and the arenas, under the one byte budget (`budget_cache`, with its host store and disk tier) or cut at the
+/// pool's size. The weights are on the card before this is asked, so a pool fitted to the card is sized from what is
+/// really left.
+pub(crate) fn cut_dense_pool(ask: DensePoolAsk<'_>) -> io::Result<DensePoolCut> {
+    let DensePoolAsk {
+        context,
+        geometry,
+        pool,
+        started_with,
+        cache_layers,
+        kv_in_host,
+        streams,
+        budget,
+        whole_on_one_card,
+        rank_of_a_group,
+        weights_stream,
+        sequences,
+    } = ask;
+    // **The whole product, counted rather than built.** This built a `BlockTable::identity`
+    // only to read `blocks_per_region()` off it, which inherits that constructor's ceiling on
+    // the identity permutation's highest entry — a ceiling a pool never reaches.
+    let whole_blocks = geometry.whole_blocks().map_err(io::Error::other)?;
+    let reading = match BudgetBaseline::reads_the_card(pool) {
+        true => Some(CardReading::of(context)?),
+        false => None,
+    };
+    let fitted_from = reading.as_ref().map(CardReading::memory);
+    // **The rows, named once**, and what one block costs in each: the seam has to land on a
+    // page in both arenas of a layer, and a four-bit key block is 9 216 bytes where an
+    // eight-bit value block is 16 384 — the mixed engine's pair, off the same streams.
+    let (key_row, value_row) = streams.dense_rows();
+    let a_block = geometry.block_run_elements(1).map_err(io::Error::other)?;
+    // **One decision, returned whole: the pool and the seam through it** — the mixed engine's
+    // call, with this engine's host allowance where it passed a zero and nothing to align
+    // (TF-P02-068 phase C item 2, slice D2). With no allowance the card holds every block, as
+    // every pool of this engine did before.
+    let plan = pool_blocks_of(
+        pool,
+        whole_blocks,
+        started_with,
+        reading.as_ref(),
+        cache_layers,
+        kv_in_host,
+        &[
+            key_row.bytes(a_block) as u64,
+            value_row.bytes(a_block) as u64,
+        ],
+        |blocks| layer_kv_bytes(geometry, blocks, streams, CACHE_SLACK_ROWS),
+    )?;
+    let (pool_blocks, fitted_to) = (plan.blocks(), plan.fitted_to());
+    let map = BlockTable::pooled(geometry, pool_blocks).map_err(io::Error::other)?;
+    let blocks_on_the_card = plan.on_the_card();
+    let block_table = {
+        let raw = map.to_le_bytes();
+        let mut buffer = MemoryBuffer::allocate(context, raw.len() as u64, MemoryKind::HostData)?;
+        buffer.write(0, &raw)?;
+        buffer
+    };
+    // **Each pool is sized by its own row and everything counted in positions is untouched** —
+    // the geometry, the block table, the slack. A position of keys is five hundred and
+    // seventy-six bytes in four bits where it is two thousand and forty-eight in halves; a
+    // position of values is a thousand and twenty-four in eight-bit floats where it is two
+    // thousand and forty-eight.
+    // **From the table, not from the local that built it.** These read `pool_blocks`, the
+    // same `usize` the fit produced and the table was cut from — which is one count until
+    // somebody writes `pool_blocks / 2` or `whole_blocks` on this line, and a critic wrote both
+    // with all 215 tests green. The engine that had this closed took the table; this one was
+    // said to be covered by that and was not. `layer_kv_bytes_of` asks the table, so the count
+    // is the free list's and its arithmetic is held by
+    // `the_buffer_a_table_names_holds_every_block_it_can_hand_out_and_no_more` in `tenta-cache`.
+    let (key_cache_bytes, value_cache_bytes) = layer_kv_bytes_of(&map, streams, CACHE_SLACK_ROWS)?;
+    // **A cache that does not fit says what it asked for.** The allocator answers `os error 12`
+    // and nothing else, and an operator reading that cannot tell whether to cut the window, cut
+    // the seats, or use another card. Until `TF-P02-054` stage two makes this a function of the
+    // blocks actually used, the arithmetic is a product of four numbers and every one of them
+    // is something the caller chose.
+    let whole = (value_cache_bytes + key_cache_bytes)
+        .checked_mul(cache_layers.max(1) as u64)
+        .ok_or_else(|| io::Error::other("this cache does not fit in sixty-four bits"))?;
+    // **Under the one byte budget the pool is the mixed engine's cut** (ADR-0069 amendment of
+    // 2026-11-25, step 3): every layer's two arenas in one reserved range spanning the table,
+    // each extent a grant of the card's account (`budget_cache`). A model whole on its card
+    // backs an extent where a promise or a mapping first needs it (`NativePrefillEngine::reserve_sequence`,
+    // `NativePrefillEngine::row_for`), so another model of the card finds what this one does not use; a
+    // stage of a span and a rank of a group back every extent once the engine stands
+    // (`NativePrefillEngine::back_the_whole_pool`: their cards keep their backing alike). Every other pool
+    // kind keeps its arenas cut at the pool's size.
+    // (`whole_on_one_card`: a model whole on this card keeps a store,
+    // [`NativePrefillEngine::whole_on_one_card`]'s rule: a rank of a tensor group is cut with a stage
+    // too, `tensor_prepare_in` admitting a sharded card alone)
+    // (`rank_of_a_group`: **a rank of a tensor group keeps a store too** (ADR-0069 amendment of
+    // 2026-11-25, its note of 2026-11-26): its spills and the fill of the block a step begins inside
+    // are made inside the word, every rank alike, and the load cuts every rank's store to the
+    // least any reserved (`LoadSession::cut_dense_stages`). A stage of a span keeps none)
+    let mut transfer = crate::kernels::transfer::CardTransfer::default();
+    let mut kv_stage = None;
+    let account_cap = budget
+        .as_ref()
+        .filter(|budget| budget.card)
+        .and_then(|budget| budget.cap);
+    let (key_cache, value_cache, pool_ledger, kv_extents, map) = match budget {
+        Some(budget) => {
+            // **A disk tier lies below the host store of one whole card** (plan role 21): a
+            // stage of a span and a rank of a group cut none, named once
+            let disk_store = budget.disk_store.as_ref().filter(|_| whole_on_one_card);
+            if let (Some(ask), None) = (budget.disk_store.as_ref(), disk_store) {
+                eprintln!(
+                    "tenta-backend-amd kv_disk_store asked={} slots=0 cut=\"a stage of a span \
+                         or a rank of a tensor group cuts no disk tier\"",
+                    ask.bytes
+                );
+            }
+            // (a static host allowance a plan of several models still divides is not drawn on
+            // under the budget, as the mixed engine draws on none: the range was cut from `P`,
+            // so the fit above placed every block on the card; a stage's or a rank's table
+            // past what `P` backs is refused by name below, `NativePrefillEngine::back_the_whole_pool`)
+            let cut = crate::kernels::schedule::budget_cache(
+                context,
+                &DENSE_EXTENTS,
+                geometry,
+                cache_layers.max(1),
+                (key_row, value_row),
+                &map,
+                None,
+                // **a model whole on this card and a rank of a group keep a host store**
+                // (plan role 19): a step below what its seat holds cuts the blocks past its
+                // base and fills the block it begins inside back (`NativePrefillEngine::ready_rows`), as a
+                // job on one whole card and inside the word on a rank
+                (
+                    Some(budget.p),
+                    crate::kernels::schedule::rewinding_store_bytes(
+                        true,
+                        whole_on_one_card || rank_of_a_group,
+                        budget.host_store,
+                    ),
+                    budget.move_pool,
+                ),
+                crate::kernels::schedule::LedgerShare {
+                    card: budget.card,
+                    cap: budget.cap,
+                },
+                // (a stage window only where the tier below is cut, and none where the
+                // weights stream from disk: such a pass is submitted in pieces, ADR-0040,
+                // and a staged pass is published whole; the tier then sinks and raises
+                // idle seats alone)
+                disk_store.filter(|_| !weights_stream).map(|ask| ask.bytes),
+            )?;
+            // (a pool with a host store is the table cut again over the card's extents and
+            // the store; its frozen blocks stay on the card: a cached prefix is not spilled)
+            let stored = cut.host_table.is_some();
+            let mut table = cut.host_table.unwrap_or(map);
+            let (keys, values, mut stage_window) = (cut.keys, cut.values, cut.stage);
+            match disk_store {
+                Some(ask) if !stored => eprintln!(
+                    "tenta-backend-amd kv_disk_store asked={} slots=0 cut=\"the pool has no \
+                         host store to lie below\"",
+                    ask.bytes
+                ),
+                Some(ask) => {
+                    // the table's deep slots, the tier's file and the queue that sinks and
+                    // raises the store's own pages (the mixed engine's cut, `deep_store`)
+                    if let Some(deep) = crate::kernels::deep_store::open_below(
+                        &mut table,
+                        (&keys, &values),
+                        [
+                            key_row.bytes(a_block) as u64,
+                            value_row.bytes(a_block) as u64,
+                        ],
+                        ask,
+                    )? {
+                        let mut held = None;
+                        // **the window makes one seat stageable** (decision 8): its passes
+                        // read through the staged table (`kv_stage`)
+                        if let Some(stage) = stage_window.take() {
+                            let slots = stage.slots().min(table.deep_slots());
+                            if slots > 0 {
+                                kv_stage = Some(crate::kernels::schedule::kv_stage::KvStage::open(
+                                    context,
+                                    table.blocks_per_region(),
+                                    keys.len(),
+                                )?);
+                                table.set_stage_window(slots).map_err(io::Error::other)?;
+                            }
+                            held = Some(stage);
+                        }
+                        transfer.hold_deep_store(deep, held);
+                    }
+                }
+                None => {}
+            }
+            // a pool backed on demand hands out no block until one is backed
+            table.limit_blocks(0).map_err(io::Error::other)?;
+            (keys, values, Some(cut.ledger), Some(cut.extents), table)
+        }
+        None => {
+            let mut key_cache = Vec::with_capacity(cache_layers.max(1));
+            let mut value_cache = Vec::with_capacity(cache_layers.max(1));
+            for _ in 0..cache_layers.max(1) {
+                // **Each half through the one cache-half decision**, with its own row: the card's share
+                // of it is decided and allocated in one call (`cache_arena`), off the plan's seam.
+                for (cut, row, bytes) in [
+                    (&mut key_cache, key_row, key_cache_bytes),
+                    (&mut value_cache, value_row, value_cache_bytes),
+                ] {
+                    cut.push(
+                        cache_arena(context, row, geometry, &map, blocks_on_the_card, bytes).map_err(
+                            |error| {
+                                io::Error::new(
+                                    error.kind(),
+                                    format!(
+                                        "the key and value cache does not fit: a pool of {pool_blocks} blocks ({} of them on the card) behind {sequences} regions of {} positions, over {} layers, is {:.2} GiB, and this half of one layer is {:.2} MiB ({error}). A smaller pool is a declared budget (--kv-positions)",
+                                        geometry.positions(),
+                                        blocks_on_the_card.get(),
+                                        cache_layers.max(1),
+                                        whole as f64 / (1024.0 * 1024.0 * 1024.0),
+                                        bytes as f64 / (1024.0 * 1024.0),
+                                    ),
+                                )
+                            },
+                        )?,
+                    );
+                }
+            }
+            (
+                key_cache.into_iter().map(CacheArena::Split).collect(),
+                value_cache.into_iter().map(CacheArena::Split).collect(),
+                None,
+                None,
+                map,
+            )
+        }
+    };
+    Ok(DensePoolCut {
+        fitted_from,
+        fitted_to,
+        block_table,
+        key_cache,
+        value_cache,
+        pool_ledger,
+        kv_extents,
+        map,
+        transfer,
+        kv_stage,
+        account_cap,
+    })
+}
+
 /// [`dense_geometry`] over a cache row of `row_elements`: the whole model's, or a card's share of
 /// the key heads on a tensor-parallel group (ADR-0049 S24-7b). Positions, regions and blocks are
 /// the same; a block holds the row the card caches.
@@ -3419,7 +3703,6 @@ impl NativePrefillEngine {
             tensor::admit_dense_attention_residency(&facts, group, narrow, split, heads)?;
         }
         let geometry = dense_geometry_of(sequences, cache_positions, heads.kv_elements())?;
-        let cache_positions = geometry.positions();
         let bytes = DenseWorkingBytes::of(feed_forward, query_heads, &geometry, sequences)?;
         // **The identity permutation, written once.** Region `r` holds blocks
         // `r * blocks_per_region .. (r + 1) * blocks_per_region`, in order, which is exactly where
@@ -3511,226 +3794,32 @@ impl NativePrefillEngine {
             )?,
             streaming_ask.as_ref(),
         )?);
-        // **The whole product, counted rather than built.** This built a `BlockTable::identity`
-        // only to read `blocks_per_region()` off it, which inherits that constructor's ceiling on
-        // the identity permutation's highest entry — a ceiling a pool never reaches.
-        let whole_blocks = geometry.whole_blocks().map_err(io::Error::other)?;
-        let reading = match BudgetBaseline::reads_the_card(pool) {
-            true => Some(CardReading::of(context)?),
-            false => None,
-        };
-        let fitted_from = reading.as_ref().map(CardReading::memory);
-        // **The rows, named once**, and what one block costs in each: the seam has to land on a
-        // page in both arenas of a layer, and a four-bit key block is 9 216 bytes where an
-        // eight-bit value block is 16 384 — the mixed engine's pair, off the same streams.
-        let (key_row, value_row) = streams.dense_rows();
-        let a_block = geometry.block_run_elements(1).map_err(io::Error::other)?;
-        // **One decision, returned whole: the pool and the seam through it** — the mixed engine's
-        // call, with this engine's host allowance where it passed a zero and nothing to align
-        // (TF-P02-068 phase C item 2, slice D2). With no allowance the card holds every block, as
-        // every pool of this engine did before.
-        let plan = pool_blocks_of(
+        let DensePoolCut {
+            fitted_from,
+            fitted_to,
+            block_table,
+            key_cache,
+            value_cache,
+            pool_ledger,
+            kv_extents,
+            map,
+            transfer,
+            kv_stage,
+            account_cap,
+        } = cut_dense_pool(DensePoolAsk {
+            context,
+            geometry,
             pool,
-            whole_blocks,
             started_with,
-            reading.as_ref(),
             cache_layers,
             kv_in_host,
-            &[
-                key_row.bytes(a_block) as u64,
-                value_row.bytes(a_block) as u64,
-            ],
-            |blocks| layer_kv_bytes(geometry, blocks, streams, CACHE_SLACK_ROWS),
-        )?;
-        let (pool_blocks, fitted_to) = (plan.blocks(), plan.fitted_to());
-        let map = BlockTable::pooled(geometry, pool_blocks).map_err(io::Error::other)?;
-        let blocks_on_the_card = plan.on_the_card();
-        let block_table = {
-            let raw = map.to_le_bytes();
-            let mut buffer =
-                MemoryBuffer::allocate(context, raw.len() as u64, MemoryKind::HostData)?;
-            buffer.write(0, &raw)?;
-            buffer
-        };
-        // **Each pool is sized by its own row and everything counted in positions is untouched** —
-        // the geometry, the block table, the slack. A position of keys is five hundred and
-        // seventy-six bytes in four bits where it is two thousand and forty-eight in halves; a
-        // position of values is a thousand and twenty-four in eight-bit floats where it is two
-        // thousand and forty-eight.
-        // **From the table, not from the local that built it.** These read `pool_blocks`, the
-        // same `usize` the fit produced and the table was cut from — which is one count until
-        // somebody writes `pool_blocks / 2` or `whole_blocks` on this line, and a critic wrote both
-        // with all 215 tests green. The engine that had this closed took the table; this one was
-        // said to be covered by that and was not. `layer_kv_bytes_of` asks the table, so the count
-        // is the free list's and its arithmetic is held by
-        // `the_buffer_a_table_names_holds_every_block_it_can_hand_out_and_no_more` in `tenta-cache`.
-        let (key_cache_bytes, value_cache_bytes) =
-            layer_kv_bytes_of(&map, streams, CACHE_SLACK_ROWS)?;
-        // **A cache that does not fit says what it asked for.** The allocator answers `os error 12`
-        // and nothing else, and an operator reading that cannot tell whether to cut the window, cut
-        // the seats, or use another card. Until `TF-P02-054` stage two makes this a function of the
-        // blocks actually used, the arithmetic is a product of four numbers and every one of them
-        // is something the caller chose.
-        let whole = (value_cache_bytes + key_cache_bytes)
-            .checked_mul(cache_layers.max(1) as u64)
-            .ok_or_else(|| io::Error::other("this cache does not fit in sixty-four bits"))?;
-        // **Under the one byte budget the pool is the mixed engine's cut** (ADR-0069 amendment of
-        // 2026-11-25, step 3): every layer's two arenas in one reserved range spanning the table,
-        // each extent a grant of the card's account (`budget_cache`). A model whole on its card
-        // backs an extent where a promise or a mapping first needs it (`Self::reserve_sequence`,
-        // `Self::row_for`), so another model of the card finds what this one does not use; a
-        // stage of a span and a rank of a group back every extent once the engine stands
-        // (`Self::back_the_whole_pool`: their cards keep their backing alike). Every other pool
-        // kind keeps its arenas cut at the pool's size.
-        // (a model whole on this card keeps a store, [`Self::whole_on_one_card`]'s rule: a rank
-        // of a tensor group is cut with a stage too, `tensor_prepare_in` admitting a sharded
-        // card alone)
-        let whole_on_one_card = stage.is_none();
-        // **a rank of a tensor group keeps a store too** (ADR-0069 amendment of 2026-11-25, its
-        // note of 2026-11-26): its spills and the fill of the block a step begins inside are
-        // made inside the word, every rank alike, and the load cuts every rank's store to the
-        // least any reserved (`LoadSession::cut_dense_stages`). A stage of a span keeps none
-        let rank_of_a_group = stage.as_ref().is_some_and(|cut| cut.tensor.is_some());
-        let mut transfer = crate::kernels::transfer::CardTransfer::default();
-        let mut kv_stage = None;
-        let account_cap = budget
-            .as_ref()
-            .filter(|budget| budget.card)
-            .and_then(|budget| budget.cap);
-        let (key_cache, value_cache, pool_ledger, kv_extents, map) = match budget {
-            Some(budget) => {
-                // **A disk tier lies below the host store of one whole card** (plan role 21): a
-                // stage of a span and a rank of a group cut none, named once
-                let disk_store = budget.disk_store.as_ref().filter(|_| whole_on_one_card);
-                if let (Some(ask), None) = (budget.disk_store.as_ref(), disk_store) {
-                    eprintln!(
-                        "tenta-backend-amd kv_disk_store asked={} slots=0 cut=\"a stage of a span \
-                         or a rank of a tensor group cuts no disk tier\"",
-                        ask.bytes
-                    );
-                }
-                // (a static host allowance a plan of several models still divides is not drawn on
-                // under the budget, as the mixed engine draws on none: the range was cut from `P`,
-                // so the fit above placed every block on the card; a stage's or a rank's table
-                // past what `P` backs is refused by name below, `Self::back_the_whole_pool`)
-                let cut = crate::kernels::schedule::budget_cache(
-                    context,
-                    &DENSE_EXTENTS,
-                    geometry,
-                    cache_layers.max(1),
-                    (key_row, value_row),
-                    &map,
-                    None,
-                    // **a model whole on this card and a rank of a group keep a host store**
-                    // (plan role 19): a step below what its seat holds cuts the blocks past its
-                    // base and fills the block it begins inside back (`Self::ready_rows`), as a
-                    // job on one whole card and inside the word on a rank
-                    (
-                        Some(budget.p),
-                        crate::kernels::schedule::rewinding_store_bytes(
-                            true,
-                            whole_on_one_card || rank_of_a_group,
-                            budget.host_store,
-                        ),
-                        budget.move_pool,
-                    ),
-                    crate::kernels::schedule::LedgerShare {
-                        card: budget.card,
-                        cap: budget.cap,
-                    },
-                    // (a stage window only where the tier below is cut, and none where the
-                    // weights stream from disk: such a pass is submitted in pieces, ADR-0040,
-                    // and a staged pass is published whole; the tier then sinks and raises
-                    // idle seats alone)
-                    disk_store
-                        .filter(|_| weights.tiers().first_streamed_layer().is_none())
-                        .map(|ask| ask.bytes),
-                )?;
-                // (a pool with a host store is the table cut again over the card's extents and
-                // the store; its frozen blocks stay on the card: a cached prefix is not spilled)
-                let stored = cut.host_table.is_some();
-                let mut table = cut.host_table.unwrap_or(map);
-                let (keys, values, mut stage_window) = (cut.keys, cut.values, cut.stage);
-                match disk_store {
-                    Some(ask) if !stored => eprintln!(
-                        "tenta-backend-amd kv_disk_store asked={} slots=0 cut=\"the pool has no \
-                         host store to lie below\"",
-                        ask.bytes
-                    ),
-                    Some(ask) => {
-                        // the table's deep slots, the tier's file and the queue that sinks and
-                        // raises the store's own pages (the mixed engine's cut, `deep_store`)
-                        if let Some(deep) = crate::kernels::deep_store::open_below(
-                            &mut table,
-                            (&keys, &values),
-                            [
-                                key_row.bytes(a_block) as u64,
-                                value_row.bytes(a_block) as u64,
-                            ],
-                            ask,
-                        )? {
-                            let mut held = None;
-                            // **the window makes one seat stageable** (decision 8): its passes
-                            // read through the staged table (`kv_stage`)
-                            if let Some(stage) = stage_window.take() {
-                                let slots = stage.slots().min(table.deep_slots());
-                                if slots > 0 {
-                                    kv_stage =
-                                        Some(crate::kernels::schedule::kv_stage::KvStage::open(
-                                            context,
-                                            table.blocks_per_region(),
-                                            keys.len(),
-                                        )?);
-                                    table.set_stage_window(slots).map_err(io::Error::other)?;
-                                }
-                                held = Some(stage);
-                            }
-                            transfer.hold_deep_store(deep, held);
-                        }
-                    }
-                    None => {}
-                }
-                // a pool backed on demand hands out no block until one is backed
-                table.limit_blocks(0).map_err(io::Error::other)?;
-                (keys, values, Some(cut.ledger), Some(cut.extents), table)
-            }
-            None => {
-                let mut key_cache = Vec::with_capacity(cache_layers.max(1));
-                let mut value_cache = Vec::with_capacity(cache_layers.max(1));
-                for _ in 0..cache_layers.max(1) {
-                    // **Each half through the one cache-half decision**, with its own row: the card's share
-                    // of it is decided and allocated in one call (`cache_arena`), off the plan's seam.
-                    for (cut, row, bytes) in [
-                        (&mut key_cache, key_row, key_cache_bytes),
-                        (&mut value_cache, value_row, value_cache_bytes),
-                    ] {
-                        cut.push(
-                        cache_arena(context, row, geometry, &map, blocks_on_the_card, bytes).map_err(
-                            |error| {
-                                io::Error::new(
-                                    error.kind(),
-                                    format!(
-                                        "the key and value cache does not fit: a pool of {pool_blocks} blocks ({} of them on the card) behind {sequences} regions of {cache_positions} positions, over {} layers, is {:.2} GiB, and this half of one layer is {:.2} MiB ({error}). A smaller pool is a declared budget (--kv-positions)",
-                                        blocks_on_the_card.get(),
-                                        cache_layers.max(1),
-                                        whole as f64 / (1024.0 * 1024.0 * 1024.0),
-                                        bytes as f64 / (1024.0 * 1024.0),
-                                    ),
-                                )
-                            },
-                        )?,
-                    );
-                    }
-                }
-                (
-                    key_cache.into_iter().map(CacheArena::Split).collect(),
-                    value_cache.into_iter().map(CacheArena::Split).collect(),
-                    None,
-                    None,
-                    map,
-                )
-            }
-        };
+            streams,
+            budget,
+            whole_on_one_card: stage.is_none(),
+            rank_of_a_group: stage.as_ref().is_some_and(|cut| cut.tensor.is_some()),
+            weights_stream: weights.tiers().first_streamed_layer().is_some(),
+            sequences,
+        })?;
         let sharded = stage.as_ref().is_some_and(|cut| cut.tensor.is_some());
         // **The seam**: the residual of a whole chunk, the widest pass this engine runs.
         let stage = match stage {
@@ -9839,7 +9928,7 @@ pub(crate) mod tests {
     // 2026-11-26: `kernels/chunk.rs` names `Placement` once more, the dense engine's plan over its
     // mapped pool under the one byte budget (`resident_weights::placement`'s second `of_arenas`).
     const MENTIONS: [&str; 12] = [
-        "kernels/chunk.rs [5, 3, 10, 0, 5, 1, 1, 1] [0, 0, 8, 0, 18, 0, 1, 1]",
+        "kernels/chunk.rs [5, 3, 10, 0, 6, 1, 1, 1] [0, 0, 8, 0, 18, 0, 1, 1]",
         "kernels/post_norm.rs [2, 2, 0, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "kernels/schedule.rs [3, 2, 0, 0, 2, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 0]",
         "kernels/tiers.rs [0, 0, 2, 1, 0, 0, 2, 2] [0, 0, 1, 0, 0, 0, 0, 0]",
@@ -12057,6 +12146,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// **The dense engine's constructor as it runs, read off the source**: `with_pooled_cache`'s body to the engine's
+    /// build, with [`cut_dense_pool`]'s body read in where the constructor asks it, so a test of the order or the
+    /// rows of the pool's cut reads the one cut both programs share.
+    fn dense_constructor_with_its_pool_cut(whole: &str) -> String {
+        let body = whole
+            .split_once("    pub fn with_pooled_cache(")
+            .expect("the dense engine's constructor")
+            .1
+            .split_once("        let engine = Self {")
+            .expect("the constructor builds the engine")
+            .0;
+        let cut = whole
+            .split_once("pub(crate) fn cut_dense_pool(")
+            .expect("the dense pool's cut")
+            .1
+            .split_once("\n}\n")
+            .expect("its end")
+            .0;
+        // **the constructor's ask, field by field** (the review of b5266a804): the cut's body read in below holds the
+        // cut's own order, and this holds what the constructor hands it, so an ask of another pool, another allowance
+        // or another store rule fails here
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            flat.matches(
+                "cut_dense_pool(DensePoolAsk { context, geometry, pool, started_with, cache_layers, kv_in_host, \
+                 streams, budget, whole_on_one_card: stage.is_none(), rank_of_a_group: stage.as_ref().is_some_and(|cut| \
+                 cut.tensor.is_some()), weights_stream: weights.tiers().first_streamed_layer().is_some(), sequences, })?;"
+            )
+            .count(),
+            1,
+            "the dense constructor does not ask the one cut with its own pool, allowance, streams and budget"
+        );
+        let (before, after) = body
+            .split_once("cut_dense_pool(DensePoolAsk {")
+            .expect("the constructor asks the one cut");
+        format!("{before}cut_dense_pool(DensePoolAsk {{ /* the cut: */ {cut} {after}")
+    }
+
     /// **The dense engine's weight fit sees its working set, and its pool sees the weights** —
     /// `schedule.rs`'s `the_weight_fit_sees_the_working_set_and_the_pool_sees_the_weights`, for the
     /// engine that placed no weight at all until TF-P02-068 phase C item 2.
@@ -12079,13 +12206,8 @@ pub(crate) mod tests {
     fn the_dense_weight_fit_sees_the_working_set_and_the_pool_sees_the_weights() {
         let whole =
             crate::kernels::schedule::tests::code_without_comments(include_str!("chunk.rs"));
-        let body = whole
-            .split_once("    pub fn with_pooled_cache(")
-            .expect("the dense engine's constructor")
-            .1
-            .split_once("        let engine = Self {")
-            .expect("the constructor builds the engine")
-            .0;
+        let body = dense_constructor_with_its_pool_cut(&whole);
+        let body = body.as_str();
         let at = |needle: &str| {
             body.find(needle)
                 .unwrap_or_else(|| panic!("`{needle}` is not in the dense engine's constructor"))
@@ -12201,13 +12323,8 @@ pub(crate) mod tests {
     fn the_dense_pool_is_split_by_the_mixed_engines_decision() {
         let whole =
             crate::kernels::schedule::tests::code_without_comments(include_str!("chunk.rs"));
-        let body = whole
-            .split_once("    pub fn with_pooled_cache(")
-            .expect("the dense engine's constructor")
-            .1
-            .split_once("        let engine = Self {")
-            .expect("the constructor builds the engine")
-            .0;
+        let body = dense_constructor_with_its_pool_cut(&whole);
+        let body = body.as_str();
         let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(
             flat.matches("let (key_row, value_row) = streams.dense_rows();")

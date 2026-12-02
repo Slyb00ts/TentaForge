@@ -171,7 +171,7 @@ struct Scratch {
 /// **One run of a step**: `tokens` written at positions `first ..` of a seat whose blocks lie in the table row at
 /// address `table` (`u32` block numbers from the seat's first block: the pool's row of the seat, or a staged seat's
 /// stage row), which holds `held` positions and has `mapped` positions' blocks mapped there; the logits of its last
-/// token answered where `logits` asks for them. Two runs of one step never name one table row.
+/// token answered where `logits` asks for them. Two runs of one step never name overlapping table rows.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Gemma4Run<'a> {
     pub(crate) table: u64,
@@ -180,6 +180,18 @@ pub(crate) struct Gemma4Run<'a> {
     pub(crate) tokens: &'a [u32],
     pub(crate) first: usize,
     pub(crate) logits: bool,
+}
+
+impl Gemma4Run<'_> {
+    /// **The bytes of the table row this run reads**: one `u32` block number a mapped block (at least one), from
+    /// `table`. Two runs whose ranges overlap would write one block twice, whether they name one address or not.
+    fn table_entries(&self) -> (u64, u64) {
+        let blocks = self
+            .mapped
+            .div_ceil(super::chunk::KV_BLOCK_POSITIONS)
+            .max(1) as u64;
+        (self.table, self.table.saturating_add(blocks * 4))
+    }
 }
 
 /// **The model's figures.**
@@ -600,11 +612,14 @@ impl Gemma4Engine {
             ));
         }
         for (index, run) in runs.iter().enumerate() {
-            if runs[..index]
-                .iter()
-                .any(|earlier| earlier.table == run.table)
-            {
-                return Err(refused("a Gemma 4 step names one seat twice"));
+            let (start, end) = run.table_entries();
+            if runs[..index].iter().any(|earlier| {
+                let (earlier_start, earlier_end) = earlier.table_entries();
+                earlier_start < end && start < earlier_end
+            }) {
+                return Err(refused(
+                    "a Gemma 4 step names one seat twice: two runs' table rows overlap",
+                ));
             }
             if run.tokens.is_empty() || run.first > run.held {
                 return Err(refused(

@@ -3786,10 +3786,15 @@ mod tests {
         assert_eq!(cut.matches("Working::allocate(").count(), 1);
         assert!(cut.contains("Working::allocate(runner.context(), Widths::of(&shape, pass))"));
         assert!(!cut.contains("MemoryBuffer::allocate("));
+        // (the constructor's buffers, then the one pool cut it asks, `cut_dense_pool`: the block table's)
         let dense = body_between(
             include_str!("../kernels/chunk.rs"),
             "    pub fn with_pooled_cache(",
             "        let engine = Self {",
+        ) + &body_between(
+            include_str!("../kernels/chunk.rs"),
+            "pub(crate) fn cut_dense_pool(",
+            "\n}\n",
         );
         assert_eq!(
             first_arguments(&dense, "MemoryBuffer::allocate("),

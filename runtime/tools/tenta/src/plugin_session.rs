@@ -2202,6 +2202,14 @@ impl PreparedModel {
         self.weight_arena_bytes
     }
 
+    /// **Whether this model is a Gemma 4 text file** (its profile's kind 16, `gemma4_artifact::is_gemma4_text`): the
+    /// host's tables that answer Gemma 4 by its own row read this, never its shape.
+    pub(crate) fn gemma4_text(&self) -> bool {
+        self.source
+            .model()
+            .is_some_and(|model| tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()))
+    }
+
     pub(crate) const fn shape(&self) -> ModelShapeRepr {
         self.artifact.snapshot.shape
     }
@@ -4239,6 +4247,8 @@ pub(crate) trait PlanModel {
     fn resident_weight_bytes(&self) -> u64;
     /// [`PreparedModel::weight_arena_bytes`].
     fn weight_arena_bytes(&self) -> u64;
+    /// [`PreparedModel::gemma4_text`].
+    fn gemma4_text(&self) -> bool;
 }
 
 impl PlanModel for PreparedModel {
@@ -4256,6 +4266,9 @@ impl PlanModel for PreparedModel {
     }
     fn weight_arena_bytes(&self) -> u64 {
         Self::weight_arena_bytes(self)
+    }
+    fn gemma4_text(&self) -> bool {
+        Self::gemma4_text(self)
     }
 }
 
@@ -4275,6 +4288,9 @@ impl<M: PlanModel> PlanModel for std::rc::Rc<M> {
     }
     fn weight_arena_bytes(&self) -> u64 {
         M::weight_arena_bytes(self)
+    }
+    fn gemma4_text(&self) -> bool {
+        M::gemma4_text(self)
     }
 }
 

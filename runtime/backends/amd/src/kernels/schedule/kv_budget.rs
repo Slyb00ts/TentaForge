@@ -2960,15 +2960,22 @@ mod tests {
         ));
         assert!(!compact.contains("if shape.rewinds() { 0 }"));
         // the dense cut: one whole card, or a rank of a tensor group; a span's stage keeps none
+        // (the production half alone: the tests' own copies of these words are no proof)
         let dense: String = include_str!("../chunk.rs")
+            .split_once("\n#[cfg(test)]\npub(crate) mod tests {")
+            .expect("the dense engine's tests")
+            .0
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
         let dense: String = dense.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(dense.contains(
-            "let rank_of_a_group = stage.as_ref().is_some_and(|cut| cut.tensor.is_some());"
-        ));
+        assert!(
+            dense.contains(
+                "rank_of_a_group: stage.as_ref().is_some_and(|cut| cut.tensor.is_some()),"
+            )
+        );
+        assert!(dense.contains("whole_on_one_card: stage.is_none(),"));
         assert!(dense.contains(
             "rewinding_store_bytes( true, whole_on_one_card || rank_of_a_group, \
              budget.host_store, )"

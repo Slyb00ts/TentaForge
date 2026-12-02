@@ -5,7 +5,7 @@
 // =============================================================================
 
 use super::gemma4::{Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights};
-use crate::memory::{MemoryBuffer, MemoryKind};
+use crate::memory::{CacheArena, MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use tenta_backend_cpu::gemma4_oracle;
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
@@ -130,8 +130,11 @@ impl Image {
 /// **The test's pool**: what the dense machinery's `SeatPool` gives the program in serving (a fixture, not an engine):
 /// one key and one value arena a `KvRows` row, a block table, seats of whole table rows and a free list.
 struct TestPool {
-    keys: Vec<MemoryBuffer>,
-    values: Vec<MemoryBuffer>,
+    /// What holds the arenas: the test's own buffers, or the dense engine's pool cut.
+    _buffers: Vec<MemoryBuffer>,
+    _cut: Vec<CacheArena>,
+    keys: Vec<u64>,
+    values: Vec<u64>,
     table: MemoryBuffer,
     row_bytes: u64,
     entries: usize,
@@ -169,9 +172,13 @@ impl TestPool {
         )
         .expect("the table");
         table.zero().expect("zeroed");
+        let keys: Vec<MemoryBuffer> = (0..rows.rows()).map(|_| arena()).collect();
+        let values: Vec<MemoryBuffer> = (0..rows.rows()).map(|_| arena()).collect();
         Self {
-            keys: (0..rows.rows()).map(|_| arena()).collect(),
-            values: (0..rows.rows()).map(|_| arena()).collect(),
+            keys: keys.iter().map(MemoryBuffer::va).collect(),
+            values: values.iter().map(MemoryBuffer::va).collect(),
+            _buffers: keys.into_iter().chain(values).collect(),
+            _cut: Vec::new(),
             table,
             row_bytes,
             entries,
@@ -180,10 +187,67 @@ impl TestPool {
         }
     }
 
+    /// **The pool the dense engine cuts for Gemma 4's rows** (`chunk::cut_dense_pool`, the one cut the Bielik program's
+    /// constructor asks): a geometry whose row is `KvRows::row_elements`, a key and a value arena a `KvRows` row, half
+    /// precision, `size.blocks` blocks behind `size.seats` regions of `size.positions`, and its block table, a row of
+    /// `blocks_per_region` entries a seat.
+    fn cut_by_the_dense_engine(
+        context: &NativeContext,
+        engine: &Gemma4Engine,
+        size: PoolSize,
+    ) -> Self {
+        use crate::kernels::chunk::{
+            DensePoolAsk, budget_baseline, cut_dense_pool, dense_geometry_of,
+        };
+        let rows = engine.rows();
+        let geometry = dense_geometry_of(size.seats, size.positions, rows.row_elements())
+            .expect("the geometry");
+        let pool = crate::kernels::chunk::KvPoolSize::Positions(size.blocks * 16);
+        let cut = cut_dense_pool(DensePoolAsk {
+            context,
+            geometry,
+            pool,
+            started_with: budget_baseline(context, pool).expect("the baseline"),
+            cache_layers: rows.rows(),
+            kv_in_host: 0,
+            streams: crate::kernels::catalogue::CacheStreams::HALF,
+            budget: None,
+            whole_on_one_card: true,
+            rank_of_a_group: false,
+            weights_stream: false,
+            sequences: size.seats,
+        })
+        .expect("the dense engine's pool cut");
+        assert_eq!(cut.key_cache.len(), rows.rows());
+        assert_eq!(cut.map.pool_blocks(), size.blocks);
+        // every arena spans the pool's blocks at the model's own row: a block is 16 positions of `row_elements` halves
+        let block_bytes = (16 * rows.row_elements() * 2) as u64;
+        for arena in cut.key_cache.iter().chain(&cut.value_cache) {
+            assert!(
+                arena.size() >= size.blocks as u64 * block_bytes,
+                "an arena of {} bytes under {} blocks of {block_bytes}",
+                arena.size(),
+                size.blocks
+            );
+        }
+        Self {
+            keys: cut.key_cache.iter().map(CacheArena::va).collect(),
+            values: cut.value_cache.iter().map(CacheArena::va).collect(),
+            table: cut.block_table,
+            row_bytes: (rows.row_elements() * 2) as u64,
+            entries: cut.map.blocks_per_region(),
+            // (the highest blocks first: the steps reach the arenas' far ends)
+            free: (0..size.blocks as u32).collect(),
+            seats: vec![None; size.seats],
+            _buffers: Vec::new(),
+            _cut: cut.key_cache.into_iter().chain(cut.value_cache).collect(),
+        }
+    }
+
     fn view(&self) -> Gemma4PoolView {
         Gemma4PoolView {
-            keys: self.keys.iter().map(MemoryBuffer::va).collect(),
-            values: self.values.iter().map(MemoryBuffer::va).collect(),
+            keys: self.keys.clone(),
+            values: self.values.clone(),
             row_bytes: self.row_bytes,
         }
     }
@@ -515,8 +579,9 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
 }
 
 /// **The position promise refuses a run before any effect**: a run starting past what its seat holds, a run past the
-/// positions the caller mapped for it, a token past the vocabulary, a pool not laid out by the model's rows and one seat
-/// named twice in a step are each refused by name; the seat steps on after them with the bits a fresh step answers.
+/// positions the caller mapped for it, a token past the vocabulary, a pool not laid out by the model's rows, one seat
+/// named twice in a step and a second run whose table row overlaps the first's (a staged row one entry in) are each
+/// refused by name; the seat steps on after them with the bits a fresh step answers.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_position_promise_refuses_a_run_before_any_effect() {
@@ -560,6 +625,16 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
         rig.engine.step(&narrow, &[run(&[100], 40, 40, 48)]),
         rig.engine
             .step(&view, &[run(&[100], 40, 40, 48), run(&[101], 40, 40, 48)]),
+        rig.engine.step(
+            &view,
+            &[
+                run(&[100], 40, 40, 48),
+                Gemma4Run {
+                    table: table + 4,
+                    ..run(&[101], 0, 0, 16)
+                },
+            ],
+        ),
     ];
     for answer in &refusals {
         if let Err(error) = answer {
@@ -695,5 +770,91 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
         },
         &image.constants,
     );
-    assert!(refused.is_err());
+    match refused {
+        Ok(_) => panic!("a table part past its host pages was taken"),
+        Err(refusal) => assert!(
+            refusal.to_string().contains("lies outside its host part"),
+            "{refusal}"
+        ),
+    }
+}
+
+/// **The dense engine's one pool cut holds Gemma 4's rows** (the owner's order of 2026-12-02: kind 16 in AMD's dense
+/// machinery, not beside it): the pool `chunk::cut_dense_pool` cuts over the model's `KvRows` (9 rows of 512 for E2B,
+/// half precision) and its block table answer two seats' prompts and decodes, stepped together, with the bits the
+/// test's own pool answers.
+///
+/// **Mutation caught:** the geometry cut at half the model's row: the arenas span half the pool's blocks and the cut's
+/// own size check fails (the bits alone did not catch it: the granule rounding kept the far blocks readable).
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_dense_engines_pool_cut_holds_gemma4s_rows_with_the_test_pools_bits() {
+    let image = Image::read();
+    let context = card();
+    let first = tokens(70, 61);
+    let second = tokens(33, 67);
+    let decodes = tokens(3, 71);
+    let run = |rig: &mut Rig| {
+        let (a, b) = (rig.open_seat().expect("a"), rig.open_seat().expect("b"));
+        let mut rows = Vec::new();
+        let prompt = rig
+            .step(&[
+                Ask {
+                    seat: a,
+                    tokens: &first,
+                    first: 0,
+                    logits: true,
+                },
+                Ask {
+                    seat: b,
+                    tokens: &second,
+                    first: 0,
+                    logits: true,
+                },
+            ])
+            .expect("the prompts");
+        rows.extend(prompt.into_iter().map(|row| row.expect("logits")));
+        for (index, token) in decodes.iter().enumerate() {
+            let step = rig
+                .step(&[
+                    Ask {
+                        seat: a,
+                        tokens: std::slice::from_ref(token),
+                        first: first.len() + index,
+                        logits: true,
+                    },
+                    Ask {
+                        seat: b,
+                        tokens: std::slice::from_ref(token),
+                        first: second.len() + index,
+                        logits: true,
+                    },
+                ])
+                .expect("a decode");
+            rows.extend(step.into_iter().map(|row| row.expect("logits")));
+        }
+        rows
+    };
+    let want = run(&mut image.engine(&context, POOL));
+    let mut cut = image.engine(&context, POOL);
+    cut.pool = TestPool::cut_by_the_dense_engine(&context, &cut.engine, POOL);
+    let got = run(&mut cut);
+    let differing: usize = want
+        .iter()
+        .zip(&got)
+        .map(|(want, got)| {
+            bits(want)
+                .iter()
+                .zip(bits(got))
+                .filter(|(a, b)| **a != *b)
+                .count()
+        })
+        .sum();
+    println!(
+        "gemma4_engine_dense_pool_cut rows={} entries={} differing={differing}",
+        cut.engine.rows().rows(),
+        cut.pool.entries
+    );
+    assert_eq!(want.len(), got.len());
+    assert_eq!(differing, 0);
 }
