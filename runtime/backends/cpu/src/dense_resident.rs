@@ -82,29 +82,14 @@ pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
     dense_native_shapes()
         .iter()
         .any(|known| shape.is_exactly(known))
-        || gemma4_block(shape).is_some()
-}
-
-/// **The closed Gemma 4 shape a shape names, with its block** (`tenta_execution_artifact::gemma4_text_shapes`): the
-/// honest shape, its key/value layout included, which `ModelShapeRepr` has no word for, and the block beside it; `None`
-/// for every other shape.
-pub(crate) fn gemma4_block(
-    shape: &ModelShapeRepr,
-) -> Option<(
-    tenta_core_types::ModelShape,
-    tenta_execution_artifact::Gemma4Metadata,
-)> {
-    tenta_execution_artifact::gemma4_text_shapes()
-        .ok()?
-        .into_iter()
-        .find(|(known, _)| shape.is_exactly(known))
+        || tenta_pool_runtime::closed_gemma4(shape).is_some()
 }
 
 /// **The widths a snapshot's shape declares**, held to the profiles' closed shapes. A Gemma 4 shape's key/value pool is
 /// the shared row layout of its honest shape (`tenta_pool_runtime::KvRows`): its owning layers packed into rows of the
 /// widest owning layer's width (E2B: 9 rows of 512), its shared layers holding none.
 pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuResidentError> {
-    if let Some((honest, block)) = gemma4_block(shape) {
+    if let Some((honest, block)) = tenta_pool_runtime::closed_gemma4(shape) {
         let rows = tenta_pool_runtime::KvRows::of(&honest)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         return Ok(DenseWidths {

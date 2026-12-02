@@ -126,7 +126,7 @@ pub use import_fit::{ImportFit, blocks_paid};
 pub use import_room::ImportRoom;
 pub use jobs::{CardJob, JobError, JobKey, JobProgress, JobState, JobWay, Jobs, Ordered};
 pub use kv_disk::{KvDisk, KvDiskGeometry};
-pub use kv_rows::{KvRows, RowPlace};
+pub use kv_rows::{KvRows, RowPlace, closed_gemma4};
 pub use paired::Paired;
 pub use place::{ArenaGeometry, ArenaId, ArenaKind, CopyOp, DeviceAddr, Fence, HostRegionId, Loc};
 pub use pricing::{

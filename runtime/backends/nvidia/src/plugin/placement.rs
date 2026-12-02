@@ -369,11 +369,7 @@ pub(crate) fn engine_shape(shape: &ModelShapeRepr) -> NvidiaResult<EngineShape> 
     // **A Gemma 4 text shape has no engine here yet** (ADR-0016 amendment of 2026-12-02): `ModelShapeRepr` carries its
     // widest figures, never a price, so no placement word answers them; the engine's slice prices
     // `tenta_pool_runtime::KvRows` of the closed shape.
-    if tenta_execution_artifact::gemma4_text_shapes()
-        .unwrap_or_default()
-        .iter()
-        .any(|(known, _)| shape.is_exactly(known))
-    {
+    if tenta_pool_runtime::closed_gemma4(shape).is_some() {
         return Err(NvidiaRefusal::PlacementUnanswered(
             tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
         ));

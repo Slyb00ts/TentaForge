@@ -4,7 +4,7 @@
 // Example: cargo test -p tenta-pool-runtime kv_rows
 // =============================================================================
 
-use super::{KvRows, RowPlace};
+use super::{KvRows, RowPlace, closed_gemma4};
 use tenta_cache::kv_extents::budget_range_blocks;
 use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 
@@ -151,4 +151,60 @@ fn a_layer_that_does_not_fit_opens_the_next_row() {
         rows.place(2),
         "the shared layer reads layer 2"
     );
+}
+
+/// The placement words' shape of `shape`: every figure `ModelShapeRepr::is_exactly` compares.
+fn repr_of(shape: &ModelShape) -> tenta_device::plugin::repr::ModelShapeRepr {
+    tenta_device::plugin::repr::ModelShapeRepr {
+        struct_size: std::mem::size_of::<tenta_device::plugin::repr::ModelShapeRepr>(),
+        layers: shape.layers as u64,
+        hidden: shape.hidden as u64,
+        feed_forward: shape.feed_forward as u64,
+        query_heads: shape.query_heads as u64,
+        kv_heads: shape.kv_heads as u64,
+        head_dim: shape.head_dim as u64,
+        kv_elements: shape.kv_elements as u64,
+        rotary_dim: shape.rotary_dim as u64,
+        rope_base_bits: shape.rope_base.to_bits(),
+        epsilon_bits: shape.epsilon.to_bits(),
+        context: shape.context as u64,
+        vocabulary: shape.vocabulary as u64,
+        recurrence_present: u32::from(shape.recurrence.is_some()),
+        recurrence_reserved: 0,
+        recurrence_state: 0,
+        recurrence_key_heads: 0,
+        recurrence_value_heads: 0,
+        recurrence_conv_kernel: 0,
+        recurrence_full_attention_interval: 0,
+        moe: tenta_device::plugin::repr::MoeShapeRepr::of(shape.moe.as_ref()),
+        stream: tenta_device::plugin::repr::StreamShapeRepr::of(shape.stream.as_ref()),
+    }
+}
+
+/// **A kind-16 shape is recognised from its placement words alone, and no other registered shape is**: E2B's wire shape
+/// answers its honest shape (its layout, so 9 rows of 512) and its block; every other registered shape answers `None`.
+///
+/// **Mutation caught:** the comparison dropped (every shape answers E2B), or the honest shape replaced by the wire one
+/// (no layout: 35 rows).
+#[test]
+fn a_closed_gemma4_shape_is_found_from_its_placement_words_alone() {
+    let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+    for (shape, block) in &closed {
+        let (honest, found) = closed_gemma4(&repr_of(shape)).expect("a closed shape");
+        assert_eq!(&honest, shape);
+        assert_eq!(&found, block);
+    }
+    // E2B, the first file: its honest shape's layout, never the wire shape's 35 rows
+    let (e2b, _) = closed_gemma4(&repr_of(&closed[0].0)).expect("E2B is closed");
+    let rows = KvRows::of(&e2b).expect("rows");
+    assert_eq!((rows.rows(), rows.row_elements()), (9, 512));
+    let mut others = 0;
+    for (name, shape) in tenta_execution_artifact::registered_shapes().expect("the registry") {
+        if closed.iter().any(|(known, _)| *known == shape) {
+            continue;
+        }
+        assert!(closed_gemma4(&repr_of(&shape)).is_none(), "{name}");
+        others += 1;
+    }
+    assert!(others > 10, "{others} other shapes");
 }
