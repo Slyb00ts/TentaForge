@@ -159,15 +159,20 @@ kernel void vt_nax_attention(device const half *query [[buffer(0)]],
         for (uint ri = 0; ri < 2; ++ri) {
             row_sum[ri] = row_sum[ri] * factor[ri] + sum_now[ri];
         }
-        #pragma unroll
-        for (uint c = 0; c < D / 32; ++c) {
+        // A step where no row's maximum moved rescales nothing: every factor is exactly one, and a product with
+        // one is the accumulator itself (a subnormal one included: what follows adds a P V of at least 2^-48 or
+        // nothing, and the output's own product flushes it as a product with one would have).
+        if (!simd_all(factor[0] == 1.0f && factor[1] == 1.0f)) {
             #pragma unroll
-            for (uint nn = 0; nn < 2; ++nn) {
+            for (uint c = 0; c < D / 32; ++c) {
                 #pragma unroll
-                for (uint ri = 0; ri < 2; ++ri) {
+                for (uint nn = 0; nn < 2; ++nn) {
                     #pragma unroll
-                    for (uint j = 0; j < 4; ++j) {
-                        o[c][nn * 8 + ri * 4 + j] *= factor[ri];
+                    for (uint ri = 0; ri < 2; ++ri) {
+                        #pragma unroll
+                        for (uint j = 0; j < 4; ++j) {
+                            o[c][nn * 8 + ri * 4 + j] *= factor[ri];
+                        }
                     }
                 }
             }
