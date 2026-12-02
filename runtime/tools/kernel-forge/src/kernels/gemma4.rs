@@ -1078,27 +1078,32 @@ pub const KV_WRITE_WIDEST: u32 = 4 * ELEMENT_THREADS;
 /// **The key/value write** (`gemma4-kv-write`): one workgroup a row, the row's keys and values (`width` binary32 each,
 /// an owning layer's after their norms and rotary) rounded to half precision by `v_cvt_f16_f32` (to nearest, ties to
 /// even: `tenta_quant`'s `f32_to_fp16` for every finite value) and stored at the layer's place in the paged pool: the
-/// row's seat's position `p` in block `table[first + p / 16]`, pool row `16 · block + p % 16`, `row_bytes` apart,
-/// elements `offset ..` of it. **The program trusts the row table** as the attention does: the engine promises every
-/// row's position within its seat's mapped blocks before the dispatch. Kernel arguments: the keys (`0x00`), the
-/// values (`0x08`), the key pool (`0x10`), the value pool (`0x18`), the block table (`0x20`, `u32`), the rows
-/// (`0x28`, two `u32` a row: its seat's first table entry and its position), the pool row's bytes (`0x30`), the
-/// place's element offset (`0x34`) and the width (`0x38`, at most [`KV_WRITE_WIDEST`]).
+/// row's seat's position `p` in block `table[p / 16]` of its seat's own table row, pool row `16 · block + p % 16`,
+/// `row_bytes` apart, elements `offset ..` of it. **The program trusts the row table** as the attention does: the
+/// engine promises every row's position within its seat's mapped blocks before the dispatch. Kernel arguments: the
+/// keys (`0x00`), the values (`0x08`), the key pool (`0x10`), the value pool (`0x18`), `0x20` not read, the rows
+/// (`0x28`, sixteen bytes a row: the address of its seat's table row of `u32` blocks, its position, and a word not
+/// read), the pool row's bytes (`0x30`), the place's element offset (`0x34`) and the width (`0x38`, at most
+/// [`KV_WRITE_WIDEST`]).
 pub fn kv_write() -> String {
     let mut out = Source::new(
         "gemma4_kv_write_gfx1201_v1.s",
-        "Project-owned gfx1201 key/value write of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row, its binary32 keys and values rounded to half precision (v_cvt_f16_f32, to nearest even) and stored at the layer's place in the paged pool (blocks of 16 positions through the block table, the row's seat's first entry and position from the row table); denormals kept.",
+        "Project-owned gfx1201 key/value write of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row, its binary32 keys and values rounded to half precision (v_cvt_f16_f32, to nearest even) and stored at the layer's place in the paged pool (blocks of 16 positions through the row's seat's own table row, its address and position from the row table); denormals kept.",
     );
-    out.comment("s[4:5] keys, s[6:7] values, s[8:9] key pool, s[10:11] value pool, s[12:13] table, s[14:15] rows");
+    out.comment("s[4:5] keys, s[6:7] values, s[8:9] key pool, s[10:11] value pool, s[14:15] rows");
     out.comment("s16 row bytes, s17 place offset, s18 width");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
     out.line("s_load_dwordx4 s[16:19], s[0:1], 0x30");
     out.line("s_wait_kmcnt 0x0");
-    out.comment("s22 the seat's first table entry, s23 the position");
-    out.line("s_lshl_b32 s21, ttmp9, 3");
-    out.line("s_load_dwordx2 s[22:23], s[14:15], s21");
+    out.comment("s[12:13] the row's seat's table row, s22 its first entry (0), s23 the position");
+    out.line("s_lshl_b32 s21, ttmp9, 4");
+    out.line("s_load_dwordx4 s[36:39], s[14:15], s21");
     out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s12, s36");
+    out.line("s_mov_b32 s13, s37");
+    out.line("s_mov_b32 s22, 0");
+    out.line("s_mov_b32 s23, s38");
     out.line("s_lshr_b32 s24, s23, 4");
     out.line("s_add_u32 s24, s24, s22");
     out.line("s_lshl_b32 s24, s24, 2");
@@ -1197,22 +1202,21 @@ fn workgroup_fold(out: &mut Source, op: &str, value: u32, at: u32, scratch: u32)
 ///
 /// Keys and values are half precision, a position a row of one of the pool's arenas (`row_bytes` apart: a
 /// `tenta_pool_runtime::KvRows` row) and a layer's key heads at its place's element offset, `head` apart (a shared
-/// layer reads its producer's place); a seat's position `p` lies in block `table[first + p / 16]`, row
-/// `16 · block + p % 16`. **The kernel trusts the row table**: a row's position past its seat's mapped blocks reads
+/// layer reads its producer's place); a seat's position `p` lies in block `table[p / 16]` of its seat's own table row,
+/// row `16 · block + p % 16`. **The kernel trusts the row table**: a row's position past its seat's mapped blocks reads
 /// past them, so the engine promises every row's `p` within its seat's blocks by a host check before the dispatch, in
 /// its admission. Kernel arguments: out (`0x00`, binary32 rows of
-/// `heads · head`), the queries (`0x08`, the same rows), the keys (`0x10`), the values (`0x18`), the block table
-/// (`0x20`, `u32`), the rows (`0x28`, two `u32` a row: its seat's first table entry and its position), the pool row's
+/// `heads · head`), the queries (`0x08`, the same rows), the keys (`0x10`), the values (`0x18`), `0x20` not read, the
+/// rows (`0x28`, sixteen bytes a row: the address of its seat's table row of `u32` blocks, its position, and a word not
+/// read), the pool row's
 /// bytes (`0x30`), the place's element offset (`0x34`), the head (`0x38`, 256 or 512), the window (`0x3c`, 0 for
 /// none), `log2(heads)` (`0x40`) and `log2(heads / key heads)` (`0x44`).
 pub fn attention() -> String {
     let mut out = Source::new(
         "gemma4_attention_gfx1201_v1.s",
-        "Project-owned gfx1201 attention of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row's query head over its seat's half-precision keys and values in the paged pool (blocks of 16 positions through the block table, a layer's heads at its place's offset), the sliding mask max(0, p + 1 - window) ..= p, scale 1, tiles of 256 positions under the running maximum, the scores' products added in ascending order, the weighted values in ascending position, the total by the IEEE division; every order the row's own, so a row's bits are the same alone and in any batch; denormals kept.",
+        "Project-owned gfx1201 attention of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row's query head over its seat's half-precision keys and values in the paged pool (blocks of 16 positions through the row's seat's own table row, a layer's heads at its place's offset), the sliding mask max(0, p + 1 - window) ..= p, scale 1, tiles of 256 positions under the running maximum, the scores' products added in ascending order, the weighted values in ascending position, the total by the IEEE division; every order the row's own, so a row's bits are the same alone and in any batch; denormals kept.",
     );
-    out.comment(
-        "s[4:5] out, s[6:7] q, s[8:9] keys, s[10:11] values, s[12:13] table, s[14:15] rows",
-    );
+    out.comment("s[4:5] out, s[6:7] q, s[8:9] keys, s[10:11] values, s[14:15] rows");
     out.comment(
         "s16 row bytes, s17 place offset, s18 head, s19 window, s20 log2(heads), s21 log2(group)",
     );
@@ -1227,10 +1231,14 @@ pub fn attention() -> String {
     out.line("s_sub_u32 s23, s23, 1");
     out.line("s_and_b32 s23, ttmp9, s23");
     out.line("s_lshr_b32 s24, s23, s21");
-    out.comment("s26 the seat's first table entry, s27 the position");
-    out.line("s_lshl_b32 s25, s22, 3");
-    out.line("s_load_dwordx2 s[26:27], s[14:15], s25");
+    out.comment("s[12:13] the row's seat's table row, s26 its first entry (0), s27 the position");
+    out.line("s_lshl_b32 s25, s22, 4");
+    out.line("s_load_dwordx4 s[36:39], s[14:15], s25");
     out.line("s_wait_kmcnt 0x0");
+    out.line("s_mov_b32 s12, s36");
+    out.line("s_mov_b32 s13, s37");
+    out.line("s_mov_b32 s26, 0");
+    out.line("s_mov_b32 s27, s38");
     out.comment("s28 = p + 1; s29 the first visible position; s30 the visible positions");
     out.line("s_add_u32 s28, s27, 1");
     out.line("s_mov_b32 s29, 0");

@@ -51,6 +51,19 @@ const SCALE_ADD_KERNARG_BYTES: u16 = 40;
 pub(crate) const GEMMA4_ATTENTION_THREADS: u64 = 256;
 pub(crate) const GEMMA4_ATTENTION_GROUP_BYTES: u64 = 3_136;
 const ATTENTION_KERNARG_BYTES: u16 = 72;
+/// **One row's entry of the row table** the attention and the key/value write read: the address of its seat's own
+/// table row (`u32` block numbers from the seat's first block; a staged seat's is its stage's), its position, and a
+/// word not read.
+pub(crate) const GEMMA4_ROW_ENTRY_BYTES: usize = 16;
+
+/// The row table's entry of one row (see [`GEMMA4_ROW_ENTRY_BYTES`]).
+pub(crate) fn gemma4_row_entry(table_row: u64, position: u32) -> [u8; GEMMA4_ROW_ENTRY_BYTES] {
+    let mut entry = [0_u8; GEMMA4_ROW_ENTRY_BYTES];
+    entry[..8].copy_from_slice(&table_row.to_le_bytes());
+    entry[8..12].copy_from_slice(&position.to_le_bytes());
+    entry
+}
+
 /// The key/value write's argument block and the widest row it takes (kernel-forge's `KV_WRITE_WIDEST`).
 const KV_WRITE_KERNARG_BYTES: u16 = 64;
 pub(crate) const GEMMA4_KV_WRITE_WIDEST: u64 = 1024;
@@ -773,7 +786,7 @@ impl ScaleAddArguments {
 }
 
 /// **One key/value write's arguments**: `rows` rows of `width` binary32 keys and values into the pool at `place`, each row
-/// at its seat's position (`row_table`: two `u32` a row, as the attention reads them).
+/// at its seat's position (`row_table`: [`GEMMA4_ROW_ENTRY_BYTES`] a row, as the attention reads them).
 ///
 /// **The program trusts the row table** as the attention does: the engine promises every row's position within its
 /// seat's mapped blocks by a host check before the dispatch.
@@ -782,7 +795,6 @@ pub(crate) struct KvWriteArguments {
     keys: u64,
     values: u64,
     place: PoolPlace,
-    table: u64,
     row_table: u64,
     rows: u32,
     width: u32,
@@ -796,7 +808,6 @@ impl KvWriteArguments {
         keys: u64,
         values: u64,
         place: PoolPlace,
-        table: u64,
         row_table: u64,
         rows: u64,
         width: u64,
@@ -822,7 +833,6 @@ impl KvWriteArguments {
             keys,
             values,
             place,
-            table,
             row_table,
             rows: size(rows)?,
             width: size(width)?,
@@ -835,7 +845,6 @@ impl KvWriteArguments {
         put_u64(&mut block, 0x08, self.values);
         put_u64(&mut block, 0x10, self.place.keys);
         put_u64(&mut block, 0x18, self.place.values);
-        put_u64(&mut block, 0x20, self.table);
         put_u64(&mut block, 0x28, self.row_table);
         put_u32(&mut block, 0x30, self.place.row_bytes as u32);
         put_u32(&mut block, 0x34, self.place.offset as u32);
@@ -860,7 +869,8 @@ pub(crate) struct PoolPlace {
 }
 
 /// **One attention's arguments**: `rows` query rows of `heads` heads of `head` values, each over its seat's positions
-/// up to its own (`row_table`: two `u32` a row, its seat's first entry in `table` and its position) under the sliding
+/// up to its own (`row_table`: [`GEMMA4_ROW_ENTRY_BYTES`] a row, the address of its seat's own table row and its
+/// position) under the sliding
 /// `window` (`None` for a full layer).
 ///
 /// **The program trusts the row table**: a row whose position lies past its seat's mapped blocks reads past them, and
@@ -871,7 +881,6 @@ pub(crate) struct AttentionArguments {
     out: u64,
     queries: u64,
     place: PoolPlace,
-    table: u64,
     row_table: u64,
     rows: u32,
     head: u32,
@@ -889,7 +898,6 @@ impl AttentionArguments {
         out: u64,
         queries: u64,
         place: PoolPlace,
-        table: u64,
         row_table: u64,
         rows: u64,
         heads: u64,
@@ -924,7 +932,6 @@ impl AttentionArguments {
             out,
             queries,
             place,
-            table,
             row_table,
             rows: size(rows)?,
             head: size(head)?,
@@ -940,7 +947,6 @@ impl AttentionArguments {
         put_u64(&mut block, 0x08, self.queries);
         put_u64(&mut block, 0x10, self.place.keys);
         put_u64(&mut block, 0x18, self.place.values);
-        put_u64(&mut block, 0x20, self.table);
         put_u64(&mut block, 0x28, self.row_table);
         put_u32(&mut block, 0x30, self.place.row_bytes as u32);
         put_u32(&mut block, 0x34, self.place.offset as u32);

@@ -49,6 +49,14 @@ pub const fn is_gemma4_text(profile: FrozenModelProfile) -> bool {
     profile.is_gemma4_text()
 }
 
+/// **Whether `shape` is a Gemma 4 text model's** (one of `tenta_execution_artifact::gemma4_text_shapes`, exactly): the
+/// host's tables that answer Gemma 4 by name on a road a backend's engine does not take for it yet read this.
+#[must_use]
+pub fn is_gemma4_text_shape(shape: &tenta_device::plugin::repr::ModelShapeRepr) -> bool {
+    tenta_execution_artifact::gemma4_text_shapes()
+        .is_ok_and(|shapes| shapes.iter().any(|(known, _)| shape.is_exactly(known)))
+}
+
 /// **Why a sampled Gemma 4 request is refused today** (decision 8 of the ADR-0016 amendment of 2026-12-02): the
 /// soft-cap `30·tanh(z/30)` belongs in the one sampled pick definition, and no definition carries it yet, so a draw
 /// from the raw head would answer another distribution. The greedy pick is the same under the cap and is served. The

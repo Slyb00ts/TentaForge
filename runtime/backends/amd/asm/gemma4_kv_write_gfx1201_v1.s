@@ -1,20 +1,24 @@
 // =============================================================================
 // File: gemma4_kv_write_gfx1201_v1.s
-// Description: Project-owned gfx1201 key/value write of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row, its binary32 keys and values rounded to half precision (v_cvt_f16_f32, to nearest even) and stored at the layer's place in the paged pool (blocks of 16 positions through the block table, the row's seat's first entry and position from the row table); denormals kept.
+// Description: Project-owned gfx1201 key/value write of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row, its binary32 keys and values rounded to half precision (v_cvt_f16_f32, to nearest even) and stored at the layer's place in the paged pool (blocks of 16 positions through the row's seat's own table row, its address and position from the row table); denormals kept.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj gemma4_kv_write_gfx1201_v1.s
 // =============================================================================
 
         .text
-        // s[4:5] keys, s[6:7] values, s[8:9] key pool, s[10:11] value pool, s[12:13] table, s[14:15] rows
+        // s[4:5] keys, s[6:7] values, s[8:9] key pool, s[10:11] value pool, s[14:15] rows
         // s16 row bytes, s17 place offset, s18 width
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[12:15], s[0:1], 0x20
         s_load_dwordx4 s[16:19], s[0:1], 0x30
         s_wait_kmcnt 0x0
-        // s22 the seat's first table entry, s23 the position
-        s_lshl_b32 s21, ttmp9, 3
-        s_load_dwordx2 s[22:23], s[14:15], s21
+        // s[12:13] the row's seat's table row, s22 its first entry (0), s23 the position
+        s_lshl_b32 s21, ttmp9, 4
+        s_load_dwordx4 s[36:39], s[14:15], s21
         s_wait_kmcnt 0x0
+        s_mov_b32 s12, s36
+        s_mov_b32 s13, s37
+        s_mov_b32 s22, 0
+        s_mov_b32 s23, s38
         s_lshr_b32 s24, s23, 4
         s_add_u32 s24, s24, s22
         s_lshl_b32 s24, s24, 2

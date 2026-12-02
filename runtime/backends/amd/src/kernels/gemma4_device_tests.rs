@@ -8,7 +8,7 @@ use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
     ActivationBlock, AttentionArguments, GatherArguments, GeluArguments, Gemma4Kernel,
     KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments,
-    RotaryArguments, ScaleAddArguments,
+    RotaryArguments, ScaleAddArguments, gemma4_row_entry,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -1369,9 +1369,10 @@ fn attention_on_card(
     let row_table: Vec<u8> = rows
         .iter()
         .flat_map(|(seat, position)| {
-            [(seat * SEAT_ENTRIES) as u32, *position as u32]
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
+            gemma4_row_entry(
+                cards.table.va() + (seat * SEAT_ENTRIES * 4) as u64,
+                *position as u32,
+            )
         })
         .collect();
     let row_table = buffer(context, &row_table);
@@ -1387,7 +1388,6 @@ fn attention_on_card(
             row_bytes: (pool.row * 2) as u64,
             offset: reading.place.offset as u64,
         },
-        cards.table.va(),
         row_table.va(),
         rows.len() as u64,
         reading.heads as u64,
@@ -1700,9 +1700,10 @@ fn the_kv_write_stores_half_rows_at_their_seats_positions() {
         let row_table: Vec<u8> = sites
             .iter()
             .flat_map(|(seat, position)| {
-                [(seat * SEAT_ENTRIES) as u32, *position as u32]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
+                gemma4_row_entry(
+                    cards.table.va() + (seat * SEAT_ENTRIES * 4) as u64,
+                    *position as u32,
+                )
             })
             .collect();
         let row_table = buffer(&context, &row_table);
@@ -1720,7 +1721,6 @@ fn the_kv_write_stores_half_rows_at_their_seats_positions() {
                 row_bytes: (pool.row * 2) as u64,
                 offset: place.offset as u64,
             },
-            cards.table.va(),
             row_table.va(),
             sites.len() as u64,
             width as u64,

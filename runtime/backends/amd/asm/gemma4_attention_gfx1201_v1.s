@@ -1,11 +1,11 @@
 // =============================================================================
 // File: gemma4_attention_gfx1201_v1.s
-// Description: Project-owned gfx1201 attention of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row's query head over its seat's half-precision keys and values in the paged pool (blocks of 16 positions through the block table, a layer's heads at its place's offset), the sliding mask max(0, p + 1 - window) ..= p, scale 1, tiles of 256 positions under the running maximum, the scores' products added in ascending order, the weighted values in ascending position, the total by the IEEE division; every order the row's own, so a row's bits are the same alone and in any batch; denormals kept.
+// Description: Project-owned gfx1201 attention of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5): one workgroup a row's query head over its seat's half-precision keys and values in the paged pool (blocks of 16 positions through the row's seat's own table row, a layer's heads at its place's offset), the sliding mask max(0, p + 1 - window) ..= p, scale 1, tiles of 256 positions under the running maximum, the scores' products added in ascending order, the weighted values in ascending position, the total by the IEEE division; every order the row's own, so a row's bits are the same alone and in any batch; denormals kept.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj gemma4_attention_gfx1201_v1.s
 // =============================================================================
 
         .text
-        // s[4:5] out, s[6:7] q, s[8:9] keys, s[10:11] values, s[12:13] table, s[14:15] rows
+        // s[4:5] out, s[6:7] q, s[8:9] keys, s[10:11] values, s[14:15] rows
         // s16 row bytes, s17 place offset, s18 head, s19 window, s20 log2(heads), s21 log2(group)
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx4 s[12:15], s[0:1], 0x20
@@ -18,10 +18,14 @@
         s_sub_u32 s23, s23, 1
         s_and_b32 s23, ttmp9, s23
         s_lshr_b32 s24, s23, s21
-        // s26 the seat's first table entry, s27 the position
-        s_lshl_b32 s25, s22, 3
-        s_load_dwordx2 s[26:27], s[14:15], s25
+        // s[12:13] the row's seat's table row, s26 its first entry (0), s27 the position
+        s_lshl_b32 s25, s22, 4
+        s_load_dwordx4 s[36:39], s[14:15], s25
         s_wait_kmcnt 0x0
+        s_mov_b32 s12, s36
+        s_mov_b32 s13, s37
+        s_mov_b32 s26, 0
+        s_mov_b32 s27, s38
         // s28 = p + 1; s29 the first visible position; s30 the visible positions
         s_add_u32 s28, s27, 1
         s_mov_b32 s29, 0

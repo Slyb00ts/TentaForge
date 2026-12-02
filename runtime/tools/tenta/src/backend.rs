@@ -835,6 +835,24 @@ pub(crate) const fn rewinding_seats_take_stores(
     }
 }
 
+/// **Whether `backend`'s dense engine takes the key/value stores below its device for Gemma 4's text block** (roles 19
+/// and 21; ADR-0016 amendment of 2026-12-02, the owner's order that kind 16 is a dense model like the others): its own
+/// row, read before [`rewinding_seats_take_stores`] for a Gemma 4 shape, because the engines that take them for the
+/// other dense models do not yet for it.
+/// - AMD: not yet. The dense engine (`NativePrefillEngine`) does not load kind 16 yet; the row turns on in the commit
+///   whose card check serves a Gemma 4 request from the host store.
+/// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
+/// - The Apple GPU and NVIDIA: no. Neither loads kind 16 yet (slices 6 and 7).
+pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
+    match backend {
+        Backend::Amd | Backend::Cpu => false,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => false,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => false,
+    }
+}
+
 /// **Whether `backend`'s engine for a model whose seats rewind takes the key/value disk store** (role 21) on a card
 /// that is `one_memory` or not: every engine [`rewinding_seats_take_stores`] lists, NVIDIA's dense engine only on a
 /// card whose memory is the host's. There its store IS the tier, one depth (`NvidiaResidentEngine::Dense` answers

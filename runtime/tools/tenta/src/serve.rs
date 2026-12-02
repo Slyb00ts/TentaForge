@@ -1545,7 +1545,7 @@ impl EncoderDeclaration {
 
     /// **The declaration an admitted model's identity makes.**
     ///
-    /// Exhaustive over the frozen identities, with no wildcard, for `is_qwen`'s reason: a model
+    /// Exhaustive over the frozen identities, with no wildcard, for `engine_family_of`'s reason: a model
     /// added later is declared an encoder or not deliberately. The two encoder identities are what
     /// their model cards say they are; the reranker's `yes` and `no` are read from the model's own
     /// tokenizer, one token each, and a tokenizer that splits either is refused rather than scored

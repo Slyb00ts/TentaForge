@@ -1,7 +1,7 @@
 // =============================================================================
 // File: gemma4.rs
 // Description: AMD's Gemma 4 text program on one card (ADR-0016 amendment of 2026-12-02, slice 5): the image's weights arena and constants on the card, and a step whose waves run the CPU oracle's order of operations through the gemma4 programs over the caller's key/value pool (laid out by tenta_pool_runtime::KvRows: an owning layer's keys and values at its place, a shared layer reading its producer's; blocks of 16 positions through the caller's block table), every row's position promised within what the caller mapped before any dispatch, the rows past the last owning layer cut to the rows read (decision 7).
-// Example: let logits = engine.step(&pool_view, &[Gemma4Run { first_entry, held, mapped, tokens: &prompt, first: 0, logits: true }])?;
+// Example: let logits = engine.step(&pool_view, &[Gemma4Run { table, held, mapped, tokens: &prompt, first: 0, logits: true }])?;
 // =============================================================================
 
 //! **What this is.** The device program of kind 16 on one whole card, the same model as `tenta_backend_cpu`'s
@@ -29,9 +29,9 @@
 
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::{
-    ActivationBlock, AttentionArguments, GatherArguments, GeluArguments, Gemma4Kernel,
-    KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace, ProductArguments, QuantizeArguments,
-    RotaryArguments, ScaleAddArguments,
+    ActivationBlock, AttentionArguments, GEMMA4_ROW_ENTRY_BYTES, GatherArguments, GeluArguments,
+    Gemma4Kernel, KvWriteArguments, NormArguments, PlaneEncoding, PoolPlace, ProductArguments,
+    QuantizeArguments, RotaryArguments, ScaleAddArguments, gemma4_row_entry,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -39,7 +39,7 @@ use std::io;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
-    Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
+    Gemma4Metadata, ResidentMetadata, ResidentMetadataSource, gemma4_weight_parts,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
 use tenta_schedule::rotary::{
@@ -96,16 +96,25 @@ struct Layer {
     output_scale: u64,
 }
 
+/// **Where the weights arena lies** (ADR-0016 amendment of 2026-12-02, decision 5, the fit of
+/// `tenta_placement_host::place_gather_part`): `card`, the arena from its first byte on the card (whole, or its head
+/// before the per-layer token table's part where the card could not hold it), and `table`, that part from its first
+/// byte in host memory mapped into the card's address space (registered user pages: the gather reads a token's row
+/// over the bus), or `None` where the arena is whole on the card.
+pub(crate) struct Gemma4Weights {
+    pub(crate) card: MemoryBuffer,
+    pub(crate) table: Option<MemoryBuffer>,
+}
+
 /// **The caller's key/value pool, as the programs read it**: one key arena and one value arena a
-/// `tenta_pool_runtime::KvRows` row (a position's row of `row_bytes` half-precision bytes), and the block table (`u32`
-/// block numbers, a seat's run of entries from its first). The engine owns none of it: the seats, the blocks, their
+/// `tenta_pool_runtime::KvRows` row (a position's row of `row_bytes` half-precision bytes); each run names its seat's own
+/// table row ([`Gemma4Run::table`]). The engine owns none of it: the seats, the blocks, their
 /// mapping and every road below the card (spill, swap, the stores, the prefix cache) are the dense machinery's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Gemma4PoolView {
     pub(crate) keys: Vec<u64>,
     pub(crate) values: Vec<u64>,
     pub(crate) row_bytes: u64,
-    pub(crate) table: u64,
 }
 
 impl Gemma4PoolView {
@@ -159,12 +168,13 @@ struct Scratch {
     logits: MemoryBuffer,
 }
 
-/// **One run of a step**: `tokens` written at positions `first ..` of a seat whose table entries begin at
-/// `first_entry`, which holds `held` positions and has `mapped` positions' blocks mapped in the table; the logits of its
-/// last token answered where `logits` asks for them.
+/// **One run of a step**: `tokens` written at positions `first ..` of a seat whose blocks lie in the table row at
+/// address `table` (`u32` block numbers from the seat's first block: the pool's row of the seat, or a staged seat's
+/// stage row), which holds `held` positions and has `mapped` positions' blocks mapped there; the logits of its last
+/// token answered where `logits` asks for them. Two runs of one step never name one table row.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Gemma4Run<'a> {
-    pub(crate) first_entry: u32,
+    pub(crate) table: u64,
     pub(crate) held: usize,
     pub(crate) mapped: usize,
     pub(crate) tokens: &'a [u32],
@@ -195,12 +205,13 @@ struct Figures {
 /// **Gemma 4's text engine on one card.**
 pub(crate) struct Gemma4Engine {
     runner: WhisperRunner<Gemma4Kernel>,
-    weights: MemoryBuffer,
+    weights: Gemma4Weights,
+    /// The per-layer token table's first byte: in the card's arena, or in the host's part.
+    table_at: u64,
     constants: MemoryBuffer,
     figures: Figures,
     layers: Vec<Layer>,
     embedding: Plane,
-    table: Plane,
     projection: Plane,
     projection_norm: u64,
     output_norm: u64,
@@ -298,8 +309,8 @@ fn words<T: Copy>(values: &[T], bytes: fn(T) -> [u8; 4]) -> Vec<u8> {
 
 impl Gemma4Engine {
     /// **The engine of a Gemma 4 text image** on `context`'s card: every source found by name and held to the block's
-    /// dimensions and the file's encodings, the weights arena `weights` (already on the card) read in place, the
-    /// constants copied to the card. The pool is the caller's ([`Gemma4PoolView`], laid out by [`Self::rows`]).
+    /// dimensions and the file's encodings, the weights read in place where `weights` holds them (the arena on the card,
+    /// or its head there and the per-layer token table in host memory), the constants copied to the card. The pool is the caller's ([`Gemma4PoolView`], laid out by [`Self::rows`]).
     ///
     /// # Errors
     ///
@@ -309,7 +320,7 @@ impl Gemma4Engine {
     pub(crate) fn new(
         context: &NativeContext,
         metadata: &ResidentMetadata,
-        weights: MemoryBuffer,
+        weights: Gemma4Weights,
         constants: &[u8],
     ) -> io::Result<Self> {
         let block: &Gemma4Metadata = metadata
@@ -450,10 +461,31 @@ impl Gemma4Engine {
                 planes.extend([key, value]);
             }
         }
-        if planes.iter().any(|plane| {
+        let end = |plane: &Plane| {
             plane.offset + plane.rows as u64 * plane.encoding.row_bytes(plane.columns as u64)
-                > weights.size() as u64
-        }) {
+        };
+        let [_, part] = gemma4_weight_parts(metadata)
+            .map_err(|error| invalid(format!("the Gemma 4 weights parts: {error}")))?;
+        let card_end = match &weights.table {
+            None => weights.card.size() as u64,
+            Some(_) => part.offset.min(weights.card.size() as u64),
+        };
+        let table_at = match &weights.table {
+            None => weights.card.va() + table.offset,
+            Some(host) => {
+                if table.offset < part.offset || end(&table) - part.offset > host.size() as u64 {
+                    return Err(invalid(
+                        "the Gemma 4 per-layer token table lies outside its host part",
+                    ));
+                }
+                host.va() + (table.offset - part.offset)
+            }
+        };
+        if planes
+            .iter()
+            .filter(|plane| weights.table.is_none() || plane.offset != table.offset)
+            .any(|plane| end(plane) > card_end)
+        {
             return Err(invalid("a Gemma 4 plane lies outside the weights arena"));
         }
         let queries = layers
@@ -488,11 +520,11 @@ impl Gemma4Engine {
         Ok(Self {
             runner: WhisperRunner::open(context)?,
             weights,
+            table_at,
             constants: on_card,
             figures,
             layers,
             embedding,
-            table,
             projection,
             projection_norm,
             output_norm,
@@ -512,7 +544,7 @@ impl Gemma4Engine {
         let f32s = |count: usize| device(context, rows * count * 4);
         Ok(Scratch {
             tokens: device(context, rows * 4)?,
-            row_table: device(context, 2 * rows * 8)?,
+            row_table: device(context, 2 * rows * GEMMA4_ROW_ENTRY_BYTES)?,
             angles: device(
                 context,
                 2 * rows * 2 * (figures.sliding_half + figures.full_half) * 4,
@@ -570,7 +602,7 @@ impl Gemma4Engine {
         for (index, run) in runs.iter().enumerate() {
             if runs[..index]
                 .iter()
-                .any(|earlier| earlier.first_entry == run.first_entry)
+                .any(|earlier| earlier.table == run.table)
             {
                 return Err(refused("a Gemma 4 step names one seat twice"));
             }
@@ -663,17 +695,16 @@ impl Gemma4Engine {
         Ok(answers)
     }
 
-    /// The pairs (seat's first table entry, position) of `rows` and their angle tables (sliding, then full), written
+    /// The entries (the seat's table row, the position) of `rows` and their angle tables (sliding, then full), written
     /// at the `half`'th half of the row table and the angles.
-    fn write_rows(&mut self, rows: &[(u32, usize)], half: usize) -> io::Result<()> {
-        let pairs: Vec<u32> = rows
+    fn write_rows(&mut self, rows: &[(u64, usize)], half: usize) -> io::Result<()> {
+        let entries: Vec<u8> = rows
             .iter()
-            .flat_map(|(entry, position)| [*entry, *position as u32])
+            .flat_map(|(table, position)| gemma4_row_entry(*table, *position as u32))
             .collect();
-        self.scratch.row_table.write(
-            half * GEMMA4_WAVE_ROWS * 8,
-            &words(&pairs, u32::to_le_bytes),
-        )?;
+        self.scratch
+            .row_table
+            .write(half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES, &entries)?;
         let (sliding, full) = (self.figures.sliding_half, self.figures.full_half);
         let mut angles = vec![0.0_f32; rows.len() * 2 * (sliding + full)];
         let (low, high) = angles.split_at_mut(rows.len() * 2 * sliding);
@@ -756,7 +787,7 @@ impl Gemma4Engine {
         let args = ProductArguments::new(
             plane.encoding,
             out,
-            self.weights.va() + plane.offset,
+            self.weights.card.va() + plane.offset,
             codes,
             scales,
             sums,
@@ -847,12 +878,12 @@ impl Gemma4Engine {
         self.scratch
             .tokens
             .write(0, &words(&tokens, u32::to_le_bytes))?;
-        let places: Vec<(u32, usize)> = wave
+        let places: Vec<(u64, usize)> = wave
             .iter()
-            .map(|(run, position, _)| (runs[*run].first_entry, *position))
+            .map(|(run, position, _)| (runs[*run].table, *position))
             .collect();
         self.write_rows(&places, 0)?;
-        let kept_places: Vec<(u32, usize)> = deciding.iter().map(|(_, row)| places[*row]).collect();
+        let kept_places: Vec<(u64, usize)> = deciding.iter().map(|(_, row)| places[*row]).collect();
         if !kept_places.is_empty() {
             self.write_rows(&kept_places, 1)?;
         }
@@ -861,7 +892,7 @@ impl Gemma4Engine {
         // the word table times the embedding scale
         let args = GatherArguments::new(
             state,
-            self.weights.va() + self.embedding.offset,
+            self.weights.card.va() + self.embedding.offset,
             s(&self.scratch.tokens),
             &tokens,
             figures.vocabulary as u64,
@@ -891,7 +922,7 @@ impl Gemma4Engine {
         )?;
         let args = GatherArguments::new(
             second,
-            self.weights.va() + self.table.offset,
+            self.table_at,
             s(&self.scratch.tokens),
             &tokens,
             figures.vocabulary as u64,
@@ -1017,7 +1048,8 @@ impl Gemma4Engine {
             s(&scratch.small),
             s(&scratch.small_gated),
         );
-        let row_table = s(&scratch.row_table) + (half * GEMMA4_WAVE_ROWS * 8) as u64;
+        let row_table =
+            s(&scratch.row_table) + (half * GEMMA4_WAVE_ROWS * GEMMA4_ROW_ENTRY_BYTES) as u64;
         let angles = self.angles(half, sliding);
         let heads = figures.query_heads;
         let kv_width = figures.kv_heads * head;
@@ -1034,7 +1066,6 @@ impl Gemma4Engine {
             .map_err(argument)?;
         self.push(Gemma4Kernel::Rotary, args.workgroups(), &args.kernarg())?;
         let pool_place = pool.place(place)?;
-        let table = pool.table;
         if let Some((_, _, key_norm)) = key_value {
             self.norm(
                 kn,
@@ -1055,23 +1086,15 @@ impl Gemma4Engine {
             .map_err(argument)?;
             self.push(Gemma4Kernel::Rotary, args.workgroups(), &args.kernarg())?;
             self.norm(vn, v, None, rows * figures.kv_heads, head, false, None)?;
-            let args = KvWriteArguments::new(
-                kn,
-                vn,
-                pool_place,
-                table,
-                row_table,
-                rows as u64,
-                kv_width as u64,
-            )
-            .map_err(argument)?;
+            let args =
+                KvWriteArguments::new(kn, vn, pool_place, row_table, rows as u64, kv_width as u64)
+                    .map_err(argument)?;
             self.push(Gemma4Kernel::KvWrite, args.workgroups(), &args.kernarg())?;
         }
         let args = AttentionArguments::new(
             attended,
             qn,
             pool_place,
-            table,
             row_table,
             rows as u64,
             heads as u64,

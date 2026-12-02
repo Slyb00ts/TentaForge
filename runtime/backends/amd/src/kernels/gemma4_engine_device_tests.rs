@@ -4,7 +4,7 @@
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_engine_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-use super::gemma4::{Gemma4Engine, Gemma4PoolView, Gemma4Run};
+use super::gemma4::{Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights};
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use tenta_backend_cpu::gemma4_oracle;
@@ -80,17 +80,48 @@ impl Image {
         }
     }
 
-    /// The engine over this image on `context`'s card beside a test pool of `size`.
+    /// The engine over this image on `context`'s card beside a test pool of `size`, the arena whole on the card.
     fn engine(&self, context: &NativeContext, size: PoolSize) -> Rig {
-        let mut weights = MemoryBuffer::allocate(
+        self.engine_placed(context, size, false)
+    }
+
+    /// The engine over this image beside a test pool of `size`: the arena whole on the card, or (`table_in_host`) its
+    /// head there and the per-layer token table's part in registered host pages, as `place_gather_part` places it
+    /// where the card is short.
+    fn engine_placed(&self, context: &NativeContext, size: PoolSize, table_in_host: bool) -> Rig {
+        let [_, part] =
+            tenta_execution_artifact::gemma4_weight_parts(&self.metadata).expect("the parts");
+        let on_card = if table_in_host {
+            part.offset as usize
+        } else {
+            self.weights.len()
+        };
+        let mut card = MemoryBuffer::allocate(
             context,
-            (self.weights.len() as u64).next_multiple_of(4096),
+            (on_card as u64).next_multiple_of(4096),
             MemoryKind::DeviceData,
         )
         .expect("the weights arena");
-        weights.write(0, &self.weights).expect("the weights");
-        let engine = Gemma4Engine::new(context, &self.metadata, weights, &self.constants)
-            .expect("the engine");
+        card.write(0, &self.weights[..on_card])
+            .expect("the weights");
+        let table = table_in_host.then(|| {
+            let host = &self.weights[on_card..];
+            let (mut pages, _) = MemoryBuffer::allocate_user_pages(
+                context,
+                (host.len() as u64).next_multiple_of(4096),
+                MemoryKind::UserPages,
+            )
+            .expect("the table's host pages");
+            pages.write(0, host).expect("the table");
+            pages
+        });
+        let engine = Gemma4Engine::new(
+            context,
+            &self.metadata,
+            Gemma4Weights { card, table },
+            &self.constants,
+        )
+        .expect("the engine");
         let pool = TestPool::new(context, &engine, size);
         Rig { engine, pool }
     }
@@ -154,7 +185,6 @@ impl TestPool {
             keys: self.keys.iter().map(MemoryBuffer::va).collect(),
             values: self.values.iter().map(MemoryBuffer::va).collect(),
             row_bytes: self.row_bytes,
-            table: self.table.va(),
         }
     }
 }
@@ -216,7 +246,7 @@ impl Rig {
             .map(|ask| {
                 let (blocks, held) = self.pool.seats[ask.seat].as_ref().expect("an open seat");
                 Gemma4Run {
-                    first_entry: (ask.seat * entries) as u32,
+                    table: self.pool.table.va() + (ask.seat * entries * 4) as u64,
                     held: *held,
                     mapped: blocks.len() * 16,
                     tokens: ask.tokens,
@@ -512,9 +542,9 @@ fn the_position_promise_refuses_a_run_before_any_effect() {
         .clone()
         .expect("logits");
     let view = rig.pool.view();
-    let first_entry = (seat * rig.pool.entries) as u32;
+    let table = rig.pool.table.va() + (seat * rig.pool.entries * 4) as u64;
     let run = |tokens: &'static [u32], first: usize, held: usize, mapped: usize| Gemma4Run {
-        first_entry,
+        table,
         held,
         mapped,
         tokens,
@@ -611,4 +641,59 @@ fn a_step_that_fails_part_way_has_no_effect() {
         got.1, want.1
     );
     assert_eq!(got, want);
+}
+
+/// **The per-layer token table read from host memory answers the card's bits** (ADR-0016 amendment of 2026-12-02,
+/// decision 5): with the arena's head on the card and the table's part in registered host pages (where
+/// `place_gather_part` sends it when the card is short), a prompt of 300 tokens and four decode tokens answer every
+/// logits bit of the arena whole on the card; a table part shorter than the table is refused.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_table_read_from_host_memory_answers_the_cards_bits() {
+    let image = Image::read();
+    let context = card();
+    let (prompt, decodes) = (tokens(300, 53), tokens(4, 59));
+    let mut whole = image.engine_placed(&context, POOL, false);
+    let want: Vec<Vec<u32>> = seat_rows(&mut whole, &prompt, prompt.len(), &decodes)
+        .iter()
+        .map(|row| bits(row))
+        .collect();
+    drop(whole);
+    let mut split = image.engine_placed(&context, POOL, true);
+    let got: Vec<Vec<u32>> = seat_rows(&mut split, &prompt, prompt.len(), &decodes)
+        .iter()
+        .map(|row| bits(row))
+        .collect();
+    let differing: usize = want
+        .iter()
+        .flatten()
+        .zip(got.iter().flatten())
+        .filter(|(a, b)| a != b)
+        .count();
+    println!("gemma4_engine_table_in_host differing={differing}");
+    assert_eq!(differing, 0);
+    let [_, part] =
+        tenta_execution_artifact::gemma4_weight_parts(&image.metadata).expect("the parts");
+    let card_bytes = part.offset as usize;
+    let mut card_arena = MemoryBuffer::allocate(
+        &context,
+        (card_bytes as u64).next_multiple_of(4096),
+        MemoryKind::DeviceData,
+    )
+    .expect("the arena");
+    card_arena
+        .write(0, &image.weights[..card_bytes])
+        .expect("the weights");
+    let (short, _) =
+        MemoryBuffer::allocate_user_pages(&context, 4096, MemoryKind::UserPages).expect("pages");
+    let refused = Gemma4Engine::new(
+        &context,
+        &image.metadata,
+        Gemma4Weights {
+            card: card_arena,
+            table: Some(short),
+        },
+        &image.constants,
+    );
+    assert!(refused.is_err());
 }

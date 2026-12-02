@@ -2196,26 +2196,40 @@ const fn host_store_of(serving: bool, mixed: bool, recurrent: bool) -> HostStore
 /// ([`load_and_serve_replicas`], AMD's card check of 2026-11-25), and so do several models' on one card
 /// ([`several_models_kv_host_stores`], AMD's card check of 2026-11-26). A tensor group in one process asks
 /// [`group_offered_a_store_below`]; a member's host store stays a recurrent shape's.
-const fn offered_a_store_below(
+fn offered_a_store_below(
     backend: backend::Backend,
     mixed: bool,
     shape: &tenta_serving::plugin::ModelShapeRepr,
 ) -> bool {
-    shape.recurrence_present != 0 || backend::rewinding_seats_take_stores(backend, mixed, shape)
+    shape.recurrence_present != 0 || seats_that_rewind_take_stores(backend, mixed, shape)
+}
+
+/// **[`backend::rewinding_seats_take_stores`], with Gemma 4's text block answered by its own row**
+/// ([`backend::gemma4_text_takes_stores`]): a dense model whose engine on a backend does not take the stores yet.
+fn seats_that_rewind_take_stores(
+    backend: backend::Backend,
+    mixed: bool,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    if tenta_serving::gemma4_artifact::is_gemma4_text_shape(shape) {
+        return backend::gemma4_text_takes_stores(backend);
+    }
+    backend::rewinding_seats_take_stores(backend, mixed, shape)
 }
 
 /// **Whether one served model is offered the key/value disk store** (role 21): a shape that declares a recurrence, and
 /// a shape whose seats rewind where its backend's engine takes the disk store
 /// ([`backend::rewinding_seats_take_the_disk_store`]: every engine that takes the host store, NVIDIA's dense one
 /// only on a card whose memory is the host's, `one_memory`, where the tier is its one-depth store).
-const fn offered_a_disk_store_below(
+fn offered_a_disk_store_below(
     backend: backend::Backend,
     mixed: bool,
     shape: &tenta_serving::plugin::ModelShapeRepr,
     one_memory: bool,
 ) -> bool {
     shape.recurrence_present != 0
-        || backend::rewinding_seats_take_the_disk_store(backend, mixed, shape, one_memory)
+        || (seats_that_rewind_take_stores(backend, mixed, shape)
+            && backend::rewinding_seats_take_the_disk_store(backend, mixed, shape, one_memory))
 }
 
 /// **Whether a tensor group in one process is offered the host key/value store** (role 19; ADR-0069 amendment of
@@ -2225,13 +2239,13 @@ const fn offered_a_disk_store_below(
 /// 2026-11-26). Not a mixed engine's shape that rewinds: the routed schedule is one card's, and a rank of the mixed
 /// engine keeps no store for it. A member across processes is not asked here ([`member_span_plan`]): AMD's dense
 /// engine cuts a member's pool under no budget.
-const fn group_offered_a_store_below(
+fn group_offered_a_store_below(
     backend: backend::Backend,
     mixed: bool,
     shape: &tenta_serving::plugin::ModelShapeRepr,
 ) -> bool {
     shape.recurrence_present != 0
-        || (!mixed && backend::rewinding_seats_take_stores(backend, mixed, shape))
+        || (!mixed && seats_that_rewind_take_stores(backend, mixed, shape))
 }
 
 /// **The host bytes a served model may swap requests out to by default** (ADR-0055): about six
@@ -5262,34 +5276,56 @@ fn tower_card(arguments: &Arguments) -> io::Result<Option<u64>> {
     )
 }
 
-/// The frozen files this binary admits are told apart by their length, which is part of the
-/// contract each of them is frozen against.
-/// Which of the two engines this file needs, from the profile the serving core identifies.
+/// **The engine family a model runs on** (the host's word for which engine's decisions a model takes: its seats, its
+/// one-shot extent, its stores). Whether its seats rewind is the model's own answer (`AdmittedModel::seats_rewind`, its
+/// shape's recurrence), never a second table here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineFamily {
+    /// The dense decoders' engine: Bielik, and Gemma 4's text block (its shared layers own no pool row: the pool is
+    /// `tenta_pool_runtime::KvRows`'; AMD's `NativePrefillEngine` and the CPU's dense decoder run it).
+    Dense,
+    /// The mixed schedule's engine: the hybrids, the routed experts and the encoders.
+    Mixed,
+}
+
+impl EngineFamily {
+    /// Whether the family is the mixed schedule's (the word every host decision below reads as `mixed`).
+    const fn mixed(self) -> bool {
+        matches!(self, Self::Mixed)
+    }
+}
+
+/// **The engine family of a file**, from the profile the serving core identifies ([`engine_family_of`]).
 ///
 /// The file length that used to be written here was a third copy of a number
 /// `FrozenModelProfile::file_len` already holds — `session.rs` had two more. A binary that decides
 /// what a file *is* has performed the first half of step 1 outside the entry; the core decides now,
 /// and this reads its answer.
-fn is_qwen(
+fn engine_family(
     source: &plugin_session::OriginalPreparedSourceSlot,
     path: &std::path::Path,
-) -> io::Result<bool> {
-    let profile = source.profile_original(path)?;
+) -> io::Result<EngineFamily> {
+    Ok(engine_family_of(source.profile_original(path)?))
+}
+
+/// **The engine family of a frozen profile.**
+const fn engine_family_of(profile: tenta_serving::FrozenModelProfile) -> EngineFamily {
+    use EngineFamily::{Dense, Mixed};
     // Exhaustive, with no wildcard: a frozen profile added later has to be routed to an engine
     // deliberately rather than falling into the Bielik path because it is not one of two names.
-    Ok(match profile {
+    match profile {
         tenta_serving::FrozenModelProfile::Qwen3827BQ4Km
         | tenta_serving::FrozenModelProfile::Qwen3827BStockQ4Km
         | tenta_serving::FrozenModelProfile::Qwen3827BMxfp4
         | tenta_serving::FrozenModelProfile::Qwen3827BNvfp4
         | tenta_serving::FrozenModelProfile::Qwen36Nvfp4
         | tenta_serving::FrozenModelProfile::Qwen35_08BQ4Km
-        | tenta_serving::FrozenModelProfile::Qwen35_4BQ4Km => true,
+        | tenta_serving::FrozenModelProfile::Qwen35_4BQ4Km => Mixed,
         tenta_serving::FrozenModelProfile::BielikQ4Km
-        | tenta_serving::FrozenModelProfile::Bielik7BQ4Km => false,
+        | tenta_serving::FrozenModelProfile::Bielik7BQ4Km => Dense,
         // The routed-experts engine is the mixed schedule's (AMD's class 4, ADR-0066 amendment
         // of 2026-11-05): no recurrence, the mixed road's host allowance and cache decisions.
-        tenta_serving::FrozenModelProfile::Olmoe1b7bQ4Km => true,
+        tenta_serving::FrozenModelProfile::Olmoe1b7bQ4Km => Mixed,
         // The dense `qwen3` block these two identities are runs on the mixed schedule engine
         // with no recurrence (`amd-qwen3-dense`, TF-P02-079): it holds no prefix store, as the
         // mixed engine holds none, so it takes the mixed road here.
@@ -5303,11 +5339,11 @@ fn is_qwen(
         | tenta_serving::FrozenModelProfile::JinaRerankerV3Q8
         | tenta_serving::FrozenModelProfile::JinaRerankerV3MlxQ8
         | tenta_serving::FrozenModelProfile::Qwen3Reranker4BQ8
-        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BBf16 => true,
+        | tenta_serving::FrozenModelProfile::Qwen3Reranker4BBf16 => Mixed,
         // The Llama bidirectional encoders (Nemotron) run on the same schedule engine, with no
         // recurrence and no causal mask (`amd-llama-bidirectional`, TF-P02-079).
         tenta_serving::FrozenModelProfile::NemotronEmbed1bQ8
-        | tenta_serving::FrozenModelProfile::NemotronRerank1bQ8 => true,
+        | tenta_serving::FrozenModelProfile::NemotronRerank1bQ8 => Mixed,
         tenta_serving::FrozenModelProfile::EmbeddingGemma2Q8
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2UdQ4KXl
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2UdQ5KXl
@@ -5317,13 +5353,15 @@ fn is_qwen(
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx4Bit
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx5Bit
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx8Bit => true,
+        | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx8Bit => Mixed,
         // The post-norm encoder (kind 15) holds no prefix store, as the other encoders hold none.
-        tenta_serving::FrozenModelProfile::PolishRerankerRobertaV3F32 => true,
-        // Gemma 4's text block is the mixed engine's, schedule class 1 with no recurrence (ADR-0016
-        // amendment of 2026-12-02); its resident profile refuses the load until that engine lands.
-        tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0 => true,
-    })
+        tenta_serving::FrozenModelProfile::PolishRerankerRobertaV3F32 => Mixed,
+        // Gemma 4's text block is the dense decoders' (ADR-0016 amendment of 2026-12-02, the owner's order of the same
+        // day: a dense model like the others, not a side engine): its seats rewind, its pool is `KvRows`'. Where a
+        // backend's dense engine does not yet take a road for it, the table of that road answers it by name
+        // (`backend::rewinding_seats_take_stores`, [`host_store_of`]).
+        tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0 => Dense,
+    }
 }
 
 /// **The HTTP server, once for both engines.**
@@ -13101,7 +13139,7 @@ fn load_and_serve_replicas(
         // (each replica's plan yields its own staging: the review of ae8fccec6, its Low)
         memory_ceiling::note_disk_staging_kept(&declared.name, None);
         let source = sources.original(replica, declared)?;
-        let mixed = is_qwen(&source, &declared.path)?;
+        let mixed = engine_family(&source, &declared.path)?.mixed();
         let artifact = match first.take() {
             Some(artifact) => artifact,
             None => source.prepare_original(&declared.path)?,
@@ -13379,7 +13417,7 @@ fn execute_serve(
         // engine takes `--weights-on-card` since D1 and `--kv-in-host` since D2, by the mixed
         // engine's decisions, so both mean on a Bielik what they mean on a Qwen.
         let source = sources.original(index, declared)?;
-        let mixed = is_qwen(&source, &declared.path)?;
+        let mixed = engine_family(&source, &declared.path)?.mixed();
         admitted.push((declared, mixed, source.prepare_original(&declared.path)?));
     }
     // **The vision tower, planned before the card is read** (TF-P02-136, `--mmproj`): refused by
@@ -18990,7 +19028,7 @@ fn execute(
     execute_one_model(
         arguments,
         &tokens,
-        is_qwen(&source, arguments.model())?,
+        engine_family(&source, arguments.model())?.mixed(),
         opening,
         sources,
     )
@@ -20828,6 +20866,44 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 
 #[cfg(test)]
 mod tests {
+    /// **Every frozen profile keeps the engine family it had, and Gemma 4's text block is the dense decoders'** (the owner's
+    /// order of 2026-12-02: kind 16 is a dense model like the others): the dense family is Bielik's two profiles and Gemma
+    /// 4 E2B, every other profile the mixed schedule's, as the boolean this replaced answered. And no backend's dense
+    /// engine takes the stores below its device for Gemma 4 yet (`backend::gemma4_text_takes_stores`).
+    #[test]
+    fn every_profile_keeps_its_engine_family_and_gemma4_text_is_dense() {
+        use tenta_serving::FrozenModelProfile as Profile;
+        let dense = [
+            Profile::BielikQ4Km,
+            Profile::Bielik7BQ4Km,
+            Profile::Gemma4E2bQatQ4_0,
+        ];
+        for profile in Profile::ALL {
+            assert_eq!(
+                super::engine_family_of(profile),
+                if dense.contains(&profile) {
+                    super::EngineFamily::Dense
+                } else {
+                    super::EngineFamily::Mixed
+                },
+                "{profile:?}"
+            );
+        }
+        for backend in [
+            crate::backend::Backend::Amd,
+            crate::backend::Backend::Cpu,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            crate::backend::Backend::AppleGpu,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            crate::backend::Backend::Nvidia,
+        ] {
+            assert!(
+                !crate::backend::gemma4_text_takes_stores(backend),
+                "{backend:?}"
+            );
+        }
+    }
+
     /// **A voice's `.onnx` and a graph's are one kind to detection**, with or without the
     /// `.onnx.json` beside it, and a file of another kind is not that kind. Fails if either is
     /// read as a model of another kind (a line of them would be refused on a machine with no
