@@ -1252,6 +1252,330 @@ fn prefill_product_throughput_by_format() {
     }
 }
 
+/// **The Qwen3-Reranker 4B's seven products at one 8,192-row pass** (diagnostic, prints `PASSGEMM`): q, k, v, o, gate,
+/// up and down, each in its own run of four dispatches (best of four runs), then the seven in one command buffer as a
+/// layer issues them; the layer's time times 36 is what a pass's products cost on a calm device, beside what a served
+/// pass takes.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn encoder_pass_products_at_8192_rows() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let tokens = 8_192_u32;
+    // probe libraries on the same bytes: the product with no weight stage, with no activation read, and reading the
+    // activation laid out as [k / 128][token][128]
+    let probes: Vec<(&str, crate::kernels::KernelSet)> = [
+        ("no stage", "#define NAX_PROBE_NO_STAGE 1\n"),
+        ("no activation", "#define NAX_PROBE_NO_A 1\n"),
+        ("blocked activation", "#define NAX_PROBE_BLOCKED_A 1\n"),
+    ]
+    .into_iter()
+    .map(|(label, text)| {
+        (
+            label,
+            crate::kernels::KernelSet::compile_probing(device, Some(text))
+                .expect("a probe library"),
+        )
+    })
+    .collect();
+    // (outputs, inputs): q, k, v, o, gate, up, down
+    let shapes = [
+        (4_096_u32, 2_560_u32),
+        (1_024, 2_560),
+        (1_024, 2_560),
+        (2_560, 4_096),
+        (9_728, 2_560),
+        (9_728, 2_560),
+        (2_560, 9_728),
+    ];
+    for format in [BlockFormat::Q8Step, BlockFormat::Bf16] {
+        let mut layer = Vec::new();
+        let mut flops_layer = 0.0;
+        for (rows, columns) in shapes {
+            let input: Vec<u8> = (0..tokens * columns)
+                .flat_map(|index| ((index % 7) as f32 * 0.125 - 0.4).to_le_bytes())
+                .collect();
+            let source = filled(device, &input);
+            let mut half_input = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+            device
+                .run(&[kernels
+                    .convert_f16(tokens * columns, &source, &mut half_input)
+                    .expect("a conversion")])
+                .expect("converted");
+            let shape = GemmShape::new(format, tokens, rows, columns)
+                .and_then(|shape| shape.with_group_shift(0))
+                .expect("a shape");
+            let bytes = GemvShape::new(format, rows, columns)
+                .expect("a shape")
+                .weight_bytes();
+            let mut state = 0x9e37_79b9_u32;
+            let content: Vec<u8> = (0..bytes)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // a BF16 weight of a moderate exponent (every other byte the high one)
+                    (state >> 24) as u8
+                        & if format == BlockFormat::Bf16 {
+                            0xBF
+                        } else {
+                            0xFF
+                        }
+                })
+                .collect();
+            let weights = filled(device, &content);
+            let output = filled(device, &vec![0_u8; (tokens * rows) as usize * 4]);
+            let mut outputs: Vec<MetalBuffer> = (0..4)
+                .map(|_| filled(device, &vec![0_u8; (tokens * rows) as usize * 4]))
+                .collect();
+            let mut best = f64::MAX;
+            for _ in 0..4 {
+                let dispatches: Vec<_> = outputs
+                    .iter_mut()
+                    .map(|output| {
+                        kernels
+                            .gemm_mpp_f16(shape, &weights, &half_input, output)
+                            .expect("a dispatch")
+                    })
+                    .collect();
+                best = best.min(device.run(&dispatches).expect("ran").gpu_seconds / 4.0);
+            }
+            let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
+            flops_layer += flops;
+            let mut narrow = f64::MAX;
+            for _ in 0..4 {
+                let dispatches: Vec<_> = outputs
+                    .iter_mut()
+                    .map(|output| {
+                        kernels
+                            .gemm_mpp_f16_tiled(shape, 64, &weights, &half_input, output)
+                            .expect("a dispatch")
+                    })
+                    .collect();
+                narrow = narrow.min(device.run(&dispatches).expect("ran").gpu_seconds / 4.0);
+            }
+            eprintln!(
+                "PASSGEMM {format:?} (tile {} served, 64 here) {tokens}x{rows}x{columns}: {:.3} ms, {:.1} TFLOPS",
+                kernels.token_tile_of(shape),
+                narrow * 1e3,
+                flops / narrow / 1e12
+            );
+            for (label, library) in &probes {
+                let mut probe = f64::MAX;
+                for _ in 0..4 {
+                    let dispatches: Vec<_> = outputs
+                        .iter_mut()
+                        .map(|output| {
+                            library
+                                .gemm_mpp_f16(shape, &weights, &half_input, output)
+                                .expect("a dispatch")
+                        })
+                        .collect();
+                    probe = probe.min(device.run(&dispatches).expect("ran").gpu_seconds / 4.0);
+                }
+                eprintln!(
+                    "PASSGEMM {format:?} ({label}) {tokens}x{rows}x{columns}: {:.3} ms, {:.1} TFLOPS",
+                    probe * 1e3,
+                    flops / probe / 1e12
+                );
+            }
+            eprintln!(
+                "PASSGEMM {format:?} {tokens}x{rows}x{columns}: {:.3} ms, {:.1} TFLOPS",
+                best * 1e3,
+                flops / best / 1e12
+            );
+            layer.push((shape, weights, half_input, output));
+        }
+        let mut best = f64::MAX;
+        for _ in 0..4 {
+            let dispatches: Vec<_> = layer
+                .iter_mut()
+                .map(|(shape, weights, input, output)| {
+                    kernels
+                        .gemm_mpp_f16(*shape, &*weights, &*input, output)
+                        .expect("a dispatch")
+                })
+                .collect();
+            best = best.min(device.run(&dispatches).expect("ran").gpu_seconds);
+        }
+        eprintln!(
+            "PASSGEMM {format:?} layer: {:.3} ms, {:.1} TFLOPS; 36 layers {:.3} s",
+            best * 1e3,
+            flops_layer / best / 1e12,
+            best * 36.0
+        );
+    }
+}
+
+/// **A row's bits at the long pass's edge** (`kernels::MPP_LONG_PASS_COLUMNS`): the served product (`gemm_mpp_f16`,
+/// whose token tile follows the pass's rows) of 6,144 columns over 4,095 and 4,096 token rows in the Q8 step, BF16 and
+/// Q4_K, and over 8,191 and 8,192 in Q6_K, writes every shared row the same bits, and the same bits as those rows' first
+/// 64 alone. On a device where the rule reaches (more than 16 cores) the two passes are asserted to run in different
+/// tiles, so the edge itself is held; elsewhere the bits are still compared.
+#[test]
+fn a_rows_bits_hold_across_the_long_pass_edge() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x7117_4096);
+    let (rows, columns) = (64_u32, 6_144_u32);
+    for (format, edge) in [
+        (BlockFormat::Q8Step, 4_096_u32),
+        (BlockFormat::Bf16, 4_096),
+        (BlockFormat::Q4K, 4_096),
+        (BlockFormat::Q6K, 8_192),
+    ] {
+        if !kernels.mpp_gemm_serves(format, 64, columns) {
+            eprintln!("{format:?}: the matrix-unit kernels do not serve it here: skipped");
+            continue;
+        }
+        let matrix = match format {
+            BlockFormat::Q8Step | BlockFormat::Bf16 => {
+                tile_residents(&mut numbers, rows, columns)
+                    .into_iter()
+                    .find(|(_, at, _)| *at == format)
+                    .expect("a resident")
+                    .2
+            }
+            _ => block_matrix(&mut numbers, format, rows, columns),
+        };
+        let weights = filled(device, &matrix);
+        let input: Vec<f32> = crate::test_support::round_half(
+            &(0..edge * columns)
+                .map(|_| numbers.signed_unit())
+                .collect::<Vec<f32>>(),
+        );
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (edge * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(edge * columns, &source, &mut half)
+                .expect("a conversion")])
+            .expect("it converts");
+        let mut tiles = Vec::new();
+        let mut answers = Vec::new();
+        for tokens in [64, edge - 1, edge] {
+            let shape = GemmShape::new(format, tokens, rows, columns)
+                .and_then(|shape| shape.with_group_shift(0))
+                .expect("a shape");
+            tiles.push(kernels.token_tile_of(shape));
+            let mut output = filled(device, &vec![0xff_u8; (tokens * rows) as usize * 4]);
+            device
+                .run(&[kernels
+                    .gemm_mpp_f16(shape, &weights, &half, &mut output)
+                    .expect("a dispatch")])
+                .expect("it runs");
+            answers.push(read(&output));
+        }
+        if kernels.gpu_cores().is_some_and(|cores| cores > 16) {
+            assert_ne!(
+                tiles[1], tiles[2],
+                "{format:?}: the edge runs in one tile ({tiles:?})"
+            );
+        }
+        let shared = ((edge - 1) * rows) as usize;
+        for (index, (below, at)) in answers[1].iter().zip(&answers[2][..shared]).enumerate() {
+            assert_eq!(
+                below.to_bits(),
+                at.to_bits(),
+                "{format:?}: element {index} differs between {} and {edge} rows",
+                edge - 1
+            );
+        }
+        for (index, alone) in answers[0].iter().enumerate() {
+            assert_eq!(
+                alone.to_bits(),
+                answers[2][index].to_bits(),
+                "{format:?}: element {index} differs between 64 rows alone and {edge}"
+            );
+        }
+        assert!(
+            answers[2].iter().all(|value| value.is_finite()),
+            "{format:?}: finite rows"
+        );
+        eprintln!("{format:?}: the long pass's edge holds the bits (tiles {tiles:?})");
+    }
+}
+
+/// **The two token tiles at long passes** (diagnostic, prints `TILESCAN`): each product forced to the wide and the
+/// narrow tile (the same bits, `the_two_token_tiles_write_the_same_bits_in_every_format`) at 512 to 8,192 rows, best of
+/// four runs of four dispatches, beside the tile `token_tile_of` serves.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn token_tiles_at_long_passes() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    for (rows, columns) in [
+        (4_096_u32, 2_560_u32),
+        (1_024, 2_560),
+        (2_560, 4_096),
+        (9_728, 2_560),
+        (2_560, 9_728),
+        (3_072, 1_024),
+        (1_024, 3_072),
+        (5_120, 17_408),
+    ] {
+        for format in [
+            BlockFormat::Q8Step,
+            BlockFormat::Bf16,
+            BlockFormat::Q4K,
+            BlockFormat::Q6K,
+        ] {
+            let bytes = GemvShape::new(format, rows, columns)
+                .expect("a shape")
+                .weight_bytes();
+            let mut state = 0x9e37_79b9_u32;
+            let content: Vec<u8> = (0..bytes)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                        & if format == BlockFormat::Bf16 {
+                            0xBF
+                        } else {
+                            0xFF
+                        }
+                })
+                .collect();
+            let weights = filled(device, &content);
+            for tokens in [512_u32, 1_024, 2_048, 4_096, 8_192] {
+                if !kernels.mpp_gemm_serves(format, tokens, columns) {
+                    continue;
+                }
+                let half_input = filled(device, &vec![0x3c_u8; (tokens * columns) as usize * 2]);
+                let shape = GemmShape::new(format, tokens, rows, columns)
+                    .and_then(|shape| shape.with_group_shift(0))
+                    .expect("a shape");
+                let mut outputs: Vec<MetalBuffer> = (0..4)
+                    .map(|_| filled(device, &vec![0_u8; (tokens * rows) as usize * 4]))
+                    .collect();
+                let mut times = [f64::MAX; 2];
+                // alternate the tiles so neither always runs on a warmer device
+                for _ in 0..4 {
+                    for (at, tile) in [128_usize, 64].into_iter().enumerate() {
+                        let dispatches: Vec<_> = outputs
+                            .iter_mut()
+                            .map(|output| {
+                                kernels
+                                    .gemm_mpp_f16_tiled(shape, tile, &weights, &half_input, output)
+                                    .expect("a dispatch")
+                            })
+                            .collect();
+                        times[at] =
+                            times[at].min(device.run(&dispatches).expect("ran").gpu_seconds / 4.0);
+                    }
+                }
+                eprintln!(
+                    "TILESCAN {format:?} {tokens}x{rows}x{columns} served={} wide={:.1}us narrow={:.1}us narrow/wide={:.3}",
+                    kernels.token_tile_of(shape),
+                    times[0] * 1e6,
+                    times[1] * 1e6,
+                    times[1] / times[0]
+                );
+            }
+        }
+    }
+}
+
 /// The single-token decode product's weight bandwidth per shape (diagnostic, prints `DECODEGEMV`):
 /// distinct weight copies totalling over 1.5 GB in one command buffer, so no cache holds them.
 #[test]

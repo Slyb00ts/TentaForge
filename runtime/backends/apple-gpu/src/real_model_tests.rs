@@ -482,6 +482,12 @@ fn long_inputs_answer_the_bits_of_one_pass(names: &[&str]) {
             past,
             "{name}: 9,000 tokens in passes of 4,096 rows"
         );
+        // a long pass's products may take the other token tile (`MPP_LONG_PASS_COLUMNS`): passes under its rows
+        assert_eq!(
+            run(&long, 1_024),
+            past,
+            "{name}: 9,000 tokens in passes of 1,024 rows"
+        );
         eprintln!("encoder long input {name}: one pass = several passes, bit for bit");
     }
     executor::reset();
@@ -602,7 +608,8 @@ fn encoder_inputs_answer_the_same_alone_and_in_any_pack(names: &[&str]) {
 
 /// **The Qwen3-Reranker 4B kept as released in BF16 keeps the encoder's bits and answers the `Q8_0` file's margins**
 /// (ignored: it loads the 8 GB BF16 file and the 4.3 GB `Q8_0` file). Its long inputs answer the bits of one pass in
-/// several, and its inputs the same bits alone and in any pack (the bodies of the two tests above). Then three inputs
+/// several, and its inputs the same bits alone and in any pack (the bodies of the two tests above; the long inputs on the `Q8_0` file too, whose products of 4,096 and 9,728 columns
+/// take the long pass's tile). Then three inputs
 /// of 17, 600 and 3,000 tokens run on both files: each margin (`yes` less `no`, ids 9693 and 2152) of the BF16 file is
 /// within 0.25 nat of the `Q8_0` file's, the `Q8_0` rounding of the same release being the only difference between them
 /// (over eval set v2's rerank cases the served BF16 file is 0.0868 nat at most from the frozen `Q8_0` reference).
@@ -618,7 +625,7 @@ fn the_bf16_reranker_keeps_its_bits_and_answers_the_q8_reranker() {
             return;
         }
     }
-    long_inputs_answer_the_bits_of_one_pass(&[QWEN3_RERANKER_4B_BF16]);
+    long_inputs_answer_the_bits_of_one_pass(&[QWEN3_RERANKER_4B_BF16, q8]);
     encoder_inputs_answer_the_same_alone_and_in_any_pack(&[QWEN3_RERANKER_4B_BF16]);
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = || {

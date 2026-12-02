@@ -2816,9 +2816,22 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                             const uint token = min(
                                 first_token + tm + i * 16 + map_a.minor[4 * q], params.tokens - 1);
                             device const half *row = input + ulong(token) * columns + k0 + kk;
+// `NAX_PROBE_NO_A`: a timing probe's library reads no activation (`encoder_pass_products_at_8192_rows`)
+#if defined(NAX_PROBE_NO_A)
+                            if (Quads) {
+                                const half4 run = half4(half(kk), half(q), half(i), half(token & 7));
+#elif defined(NAX_PROBE_BLOCKED_A)
+                            // a timing probe: the activation laid out as [k / 128][token][128]
+                            if (Quads) {
+                                (void)row;
+                                const half4 run = *(device const half4 *)(
+                                    input + ulong(k0 / 128) * params.tokens * 128 + ulong(token) * 128 + kk
+                                    + matrix_k(map_a.major[4 * q]));
+#else
                             if (Quads) {
                                 const half4 run = *(device const half4 *)(
                                     row + matrix_k(map_a.major[4 * q]));
+#endif
                                 a[i][4 * q + 0] = run.x;
                                 a[i][4 * q + 1] = run.y;
                                 a[i][4 * q + 2] = run.z;
