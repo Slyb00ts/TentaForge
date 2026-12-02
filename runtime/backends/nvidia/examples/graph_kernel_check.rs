@@ -65,7 +65,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (_mrw, conv_rw) = load(g::conv_row_f32(target).map_err(e)?)?;
     let (_mx3, conv_x3) = load(g::conv_direct3_f32(target, None).map_err(e)?)?;
     let (_mdn, conv_dn) = load(g::conv_dense_f32(target, None).map_err(e)?)?;
-    let (_mdw, conv_dw) = load(g::conv_depthwise3_f32(target, None).map_err(e)?)?;
+    // a depthwise Conv runs the kernel built for its size (the served road runs a one-row output on the general kernel; this checks the kernel)
+    let depthwise = |kernel: [u64; 2]| {
+        load(g::conv_depthwise_f32(target, [kernel[0] as u32, kernel[1] as u32], None).map_err(e)?)
+    };
     let (_m1, pool) = load(g::maxpool_f32(target).map_err(e)?)?;
     let (_m2, relu) = load(g::relu_f32(target).map_err(e)?)?;
     let (_m3, sigmoid) = load(g::sigmoid_f32(target).map_err(e)?)?;
@@ -775,15 +778,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (xb, wb, bb) = (up(&bytes_of(&x))?, up(&bytes_of(&w))?, up(&bytes_of(&b))?);
         let out = card.alloc(total as usize * 4)?;
         let variant = g::conv_variant(t.group, t.k, t.pads, t.strides, t.c, t.m);
+        let built = if variant == g::ConvVariant::Depthwise {
+            Some(depthwise(t.k)?)
+        } else {
+            None
+        };
         let function = match variant {
             g::ConvVariant::General => &conv,
             g::ConvVariant::Pointwise => &conv_pw,
-            g::ConvVariant::Depthwise3 => &conv_dw,
+            g::ConvVariant::Depthwise => &built.as_ref().ok_or("a depthwise kernel")?.1,
             g::ConvVariant::Dense => &conv_dn,
             g::ConvVariant::Direct3 => &conv_x3,
         };
-        let threads = if variant == g::ConvVariant::Depthwise3 {
-            g::conv_depthwise3_threads(t.n * t.m, ho, wo)
+        let threads = if variant == g::ConvVariant::Depthwise {
+            g::conv_depthwise_threads(t.n * t.m, ho, wo)
         } else {
             g::conv_threads(variant, total, t.m)
         };
@@ -2439,8 +2447,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     {
-        // the dilated Conv through the general kernel (the shapes of the Supertonic graphs: depthwise k 5 and 7, dilations 1, 2, 4, 8)
-        println!("Dilated Conv (the general kernel, bit for bit with conv_f32)");
+        // the dilated Conv through the kernel its variant names (the shapes of the Supertonic graphs: depthwise k 5 and 7, dilations 1, 2, 4,
+        // 8, on the depthwise kernel; a grouped one on the general kernel)
+        println!("Dilated Conv (the variant's kernel, bit for bit with conv_f32)");
         for (n, c, m, group, kw, dilation, width, stride, bias) in [
             (
                 1_u64, 8_u64, 8_u64, 8_u64, 5_u64, 1_u64, 40_u64, 1_u64, true,
@@ -2488,7 +2497,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 c,
                 m,
             );
-            assert_eq!(variant, g::ConvVariant::General);
+            assert_eq!(
+                variant,
+                if group == c && group == m {
+                    g::ConvVariant::Depthwise
+                } else {
+                    g::ConvVariant::General
+                }
+            );
             let words = [
                 c,
                 1,
@@ -2511,8 +2527,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ];
             let mut a = vec![Arg::Ptr(&xb), Arg::Ptr(&wb), Arg::Ptr(&bb), Arg::Ptr(&out)];
             a.extend(words.iter().map(|v| Arg::U32(*v as u32)));
-            let cfg = g::launch_config(total)?;
-            conv.launch(cfg.grid, cfg.block, 0, &a, None)?;
+            let built = if variant == g::ConvVariant::Depthwise {
+                Some(depthwise([1, kw])?)
+            } else {
+                None
+            };
+            let (function, threads) = if variant == g::ConvVariant::Depthwise {
+                (
+                    &built.as_ref().ok_or("a depthwise kernel")?.1,
+                    g::conv_depthwise_threads(n * m, ho, wo),
+                )
+            } else {
+                (&conv, total)
+            };
+            let cfg = g::launch_config(threads)?;
+            function.launch(cfg.grid, cfg.block, 0, &a, None)?;
             card.synchronize()?;
             mismatch(
                 &format!(

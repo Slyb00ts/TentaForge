@@ -162,11 +162,39 @@ const SM86_TILE_ROWS: [TileRow; 4] = [
     },
 ];
 
+/// The GB10's rows, measured by `examples/conv_mma_tile_rows` twice, one and four images a launch, on the same shapes
+/// (`evidence/TF-P02-104/gb10-conv-mma-narrow-tiles-20261202.md`): a tile as wide as the filters is fastest or within 10 % of the fastest
+/// up to 24 filters at every size timed, and 32 filters take the 128 x 32 tile from 3,600 positions (sm_86 from 25,600); below, the
+/// 128 x 16 tile; 48 filters keep the wide tile.
+const SM121A_TILE_ROWS: [TileRow; 4] = [
+    TileRow {
+        max_filters: 16,
+        min_pixels: 0,
+        tile: ConvMmaTile::Narrow16,
+    },
+    TileRow {
+        max_filters: 24,
+        min_pixels: 0,
+        tile: ConvMmaTile::Narrow24,
+    },
+    TileRow {
+        max_filters: 32,
+        min_pixels: 3_600,
+        tile: ConvMmaTile::Narrow32,
+    },
+    TileRow {
+        max_filters: 32,
+        min_pixels: 0,
+        tile: ConvMmaTile::Narrow16,
+    },
+];
+
 /// The rows of `target`, first match wins.
 const fn tile_rows(target: Target) -> &'static [TileRow] {
     match target {
         Target::Sm86 => &SM86_TILE_ROWS,
-        Target::Sm121a | Target::Sm89 => &[],
+        Target::Sm121a => &SM121A_TILE_ROWS,
+        Target::Sm89 => &[],
     }
 }
 
@@ -177,7 +205,8 @@ const fn tile_rows(target: Target) -> &'static [TileRow] {
 /// | target | rows |
 /// | --- | --- |
 /// | `Sm86` | up to 16 filters: 128 x 16; up to 24 from 14,400 positions: 128 x 24; up to 32 from 25,600 positions: 128 x 32; up to 32 below: 128 x 16 (`SM86_TILE_ROWS`) |
-/// | `Sm121a`, `Sm89` | none until the card measures its rows |
+/// | `Sm121a` | up to 16 filters: 128 x 16; up to 24: 128 x 24; up to 32 from 3,600 positions: 128 x 32; up to 32 below: 128 x 16 (`SM121A_TILE_ROWS`) |
+/// | `Sm89` | none until the card measures its rows |
 #[must_use]
 pub fn conv_mma_tile(target: Target, filters: u64, pixels: u64) -> ConvMmaTile {
     tile_rows(target)
@@ -1459,10 +1488,29 @@ mod tests {
                 "{filters} {pixels}"
             );
         }
-        for target in [Target::Sm121a, Target::Sm89] {
-            assert_eq!(conv_mma_tiles(target), [ConvMmaTile::Wide]);
-            assert_eq!(conv_mma_tile(target, 24, 57_600), ConvMmaTile::Wide);
+        let gb10 = Target::Sm121a;
+        assert_eq!(conv_mma_tiles(gb10), CONV_MMA_TILES);
+        for (filters, pixels, tile) in [
+            (1, 0, ConvMmaTile::Narrow16),
+            (16, 230_400, ConvMmaTile::Narrow16),
+            (17, 0, ConvMmaTile::Narrow24),
+            (24, 900, ConvMmaTile::Narrow24),
+            (24, 57_600, ConvMmaTile::Narrow24),
+            (25, 3600, ConvMmaTile::Narrow32),
+            (32, 230_400, ConvMmaTile::Narrow32),
+            (32, 3599, ConvMmaTile::Narrow16),
+            (32, 900, ConvMmaTile::Narrow16),
+            (33, 230_400, ConvMmaTile::Wide),
+            (48, 57_600, ConvMmaTile::Wide),
+        ] {
+            assert_eq!(
+                conv_mma_tile(gb10, filters, pixels),
+                tile,
+                "{filters} {pixels}"
+            );
         }
+        assert_eq!(conv_mma_tiles(Target::Sm89), [ConvMmaTile::Wide]);
+        assert_eq!(conv_mma_tile(Target::Sm89, 24, 57_600), ConvMmaTile::Wide);
     }
 
     #[test]

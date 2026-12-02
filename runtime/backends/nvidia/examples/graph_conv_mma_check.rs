@@ -415,7 +415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let total = n * m * ho * wo;
         let variant = g::conv_variant_dilated(1, *k, *pads, *strides, *dil, *c, *m);
         let f32_function = match variant {
-            g::ConvVariant::General | g::ConvVariant::Depthwise3 => &conv,
+            g::ConvVariant::General | g::ConvVariant::Depthwise => &conv,
             g::ConvVariant::Pointwise => &conv_pw,
             g::ConvVariant::Dense => &conv_dn,
             g::ConvVariant::Direct3 => &conv_x3,

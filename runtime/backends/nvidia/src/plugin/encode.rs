@@ -44,7 +44,7 @@ fn requests(inputs: &[EncodeInputRepr], window: usize) -> Result<Vec<NvidiaEncod
 }
 
 /// The longest input the model takes, after the seat and executable are admitted.
-fn window_of(executable: ExecutableHandle, seat: &SeatContextRepr) -> NvidiaResult<usize> {
+fn window_of(executable: ExecutableHandle, seat: &SeatContextRepr) -> NvidiaResult<(usize, bool)> {
     crate::plugin::model_tables::admitted(GroupFunction::Encode)?;
     on_served(
         GroupFunction::Encode,
@@ -77,10 +77,6 @@ extern "C" fn encode(
         ) else {
             return Status::INVALID;
         };
-        // ABI 68: no first position is laid out here (`model-encode-first` undeclared)
-        if tenta_device::plugin::repr::names_first_hidden(&inputs) {
-            return Status::UNSUPPORTED;
-        }
         // the counts first, then the lengths, then the copies
         if outputs.len != inputs.len() {
             return Status::INVALID;
@@ -93,10 +89,15 @@ extern "C" fn encode(
         ) else {
             return Status::INVALID;
         };
-        let window = match window_of(executable, &seat) {
-            Ok(window) => window,
+        let (window, first) = match window_of(executable, &seat) {
+            Ok(answers) => answers,
             Err(refusal) => return refusal.cross(),
         };
+        // ABI 68: only the post-norm encoder lays out the first position; any other model refuses the code by name
+        // before any work
+        if !first && tenta_device::plugin::repr::names_first_hidden(&inputs) {
+            return Status::UNSUPPORTED;
+        }
         let owned = match requests(&inputs, window) {
             Ok(owned) => owned,
             Err(status) => return status,

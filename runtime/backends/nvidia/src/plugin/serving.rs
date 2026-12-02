@@ -790,6 +790,19 @@ pub(crate) trait StepEngine {
     fn encode_window(&self) -> usize {
         0
     }
+    /// Whether [`Self::encode`] answers the first position's hidden row (`ENCODE_OUTPUT_FIRST_HIDDEN`, ABI 68): the
+    /// post-norm encoder alone lays one out.
+    fn encodes_first_position(&self) -> bool {
+        false
+    }
+    /// Refuses an encode word's inputs the engine would refuse, before any work: the word answers the request's own fault
+    /// `INVALID` instead of a failed engine.
+    ///
+    /// # Errors
+    /// The reason, by name.
+    fn admit_encode(&self, _inputs: &[(&[u32], u32, &[u32])]) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Encodes one whole input (ADR-0043): `output` 1 answers the last position's hidden state after the output norm,
     /// 2 its logits at `select`, 3 the mean over every position.
     ///
@@ -5935,6 +5948,14 @@ mod tests {
                     })
                     .collect(),
             ))
+        }
+
+        /// Output 7 stands for an input the engine refuses at the word's admission.
+        fn admit_encode(&self, inputs: &[(&[u32], u32, &[u32])]) -> Result<(), EngineError> {
+            if inputs.iter().any(|input| input.1 == 7) {
+                return Err("output 7 is refused at admission".into());
+            }
+            Ok(())
         }
 
         fn encode(
@@ -11985,7 +12006,7 @@ mod tests {
         }
         assert_eq!(a, [6.0; 4]);
         assert_eq!(b, [19.0, 29.0]);
-        assert_eq!(served.encode_window(), 8);
+        assert_eq!(served.encode_window(), (8, false));
         // a destination of the wrong width: nothing is written
         let (mut wrong, mut again) = ([0f32; 3], [0f32; 2]);
         {
@@ -12011,6 +12032,19 @@ mod tests {
                 .is_err()
         );
         assert!(served.encode(0, &inputs, &mut [&mut one[..]]).is_err());
+        // an input the engine refuses at the word's admission is the caller's fault before any work, never a failed engine
+        let mut kept = [7f32; 4];
+        assert_eq!(
+            served.encode(
+                0,
+                &[request(&[1], 1, &[]), request(&[1], 7, &[])],
+                &mut [&mut kept[..], &mut one[..]]
+            ),
+            Err(NvidiaRefusal::InvalidCall(
+                "an encode input the model does not answer"
+            ))
+        );
+        assert_eq!(kept, [7.0; 4]);
         // a seat that holds positions is refused with the retryable class
         let mut held = served_with_prompt(4);
         let outcome = held.encode(0, &inputs[..1], &mut [&mut one[..]]);

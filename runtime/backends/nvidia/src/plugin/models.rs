@@ -603,9 +603,15 @@ fn sealed_pool_blocks(
     profile: &str,
 ) -> NvidiaResult<usize> {
     use crate::plugin::model_load::{
-        ENCODER_PROFILE_NAMES, NVIDIA_VISION_PROFILE, NVIDIA_WHISPER_PROFILE,
+        ENCODER_PROFILE_NAMES, NVIDIA_POST_NORM_PROFILE, NVIDIA_VISION_PROFILE,
+        NVIDIA_WHISPER_PROFILE,
     };
-    let decoder = ![NVIDIA_WHISPER_PROFILE, NVIDIA_VISION_PROFILE].contains(&profile)
+    let decoder = ![
+        NVIDIA_WHISPER_PROFILE,
+        NVIDIA_VISION_PROFILE,
+        NVIDIA_POST_NORM_PROFILE,
+    ]
+    .contains(&profile)
         && !ENCODER_PROFILE_NAMES.contains(&profile);
     if !(kv_e4m3 && decoder && policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET) {
         return Ok(limits.pool_blocks);
@@ -657,7 +663,12 @@ fn plan_workspace(
         return Err(NvidiaRefusal::PlacementUnanswered("no seat or no context"));
     }
     let block = u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS);
-    let vision = placement::is_vision(&snapshot.shape);
+    let post_norm = snapshot
+        .profile
+        .name()
+        .is_ok_and(crate::plugin::post_norm_profile);
+    // the profile first: a post-norm shape whose feed-forward is not four times its width reads as the tower's
+    let vision = !post_norm && placement::is_vision(&snapshot.shape);
     // A tower's pool is its region: blocks of image rows, at the most `max_rows` rows (a merge group of patches a row) a seat.
     let (per_seat, block_bytes) = if vision {
         (
@@ -690,7 +701,13 @@ fn plan_workspace(
     }
     // the dense engine's working set, and for a speech model its encoder's window buffers and the rows' logits
     let working = |limits: &EngineLimits| {
-        if placement::is_vision(&snapshot.shape) {
+        if post_norm {
+            return placement::post_norm_working_bytes(
+                &snapshot.shape,
+                device.card.info().integrated,
+            );
+        }
+        if vision {
             return placement::vision_working_bytes(&snapshot.shape);
         }
         shape
@@ -1346,6 +1363,9 @@ impl Models {
             }
             crate::plugin::span::NvidiaResidentEngine::Encoder(engine) => {
                 engine.weights_on_card_bytes()
+            }
+            crate::plugin::span::NvidiaResidentEngine::PostNorm(engine) => {
+                engine.held_on_card_bytes().0
             }
             _ => weights,
         };

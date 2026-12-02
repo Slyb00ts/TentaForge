@@ -18,78 +18,133 @@ kernel void pn_embed(device const float *tokens [[buffer(0)]], device const floa
     out[ulong(gid.y) * hidden + gid.x] = tokens[id * hidden + gid.x] + positions[position * hidden + gid.x];
 }
 
-// The keys one pass of `pn_attention` scores into threadgroup memory before it moves on.
-constant uint PN_KEY_BLOCK = 1024;
+// The keys one step of `pn_attention` scores, and the threadgroup strides of its value and weight tiles.
+constant uint PN_KEY_STEP = 32;
+constant uint PN_V_STRIDE = 68;
+constant uint PN_P_STRIDE = 36;
 
-// Bidirectional attention, head width 64, over the rows of one pass: query row `qi` sees the keys of its own
-// sequence, rows `segments[2 qi]` to `segments[2 qi] + segments[2 qi + 1]`. One threadgroup of 128 threads a
-// (query, head). The softmax is exact: a first walk over the keys finds the row's maximum, a second sums the
-// exponentials and the weighted values, both in blocks of `PN_KEY_BLOCK` keys in ascending order; every sum's order
-// is a function of the sequence alone, so a row's answer is the same bits whatever else the pass holds.
-// p = {rows, heads, scale bits}; grid x rows, y heads.
+// Bidirectional attention, head width 64, on the simdgroup matrix unit. A threadgroup of four simdgroups takes one tile
+// of 32 queries of one sequence and one head, `tiles[4 t]` the sequence's first row, `tiles[4 t + 1]` its length and
+// `tiles[4 t + 2]` the tile's first query; a sequence's tiles start at its own first row, so a tile holds the same
+// queries alone and in any batch. Each simdgroup holds eight queries' rows of Q and of the output as 8 x 8 fragments.
+// The keys are walked in ascending steps of 32: the scores Q K^T (each a sum over the head's 64 dimensions in ascending
+// steps of eight), scaled; a key past the sequence is minus infinity; the row's running maximum and sum (online
+// softmax, the four lanes of a row combined in one fixed order); the output rescaled by exp(old maximum - new) as a
+// diagonal product; then the weights times the step's values, staged in threadgroup memory with zeros past the
+// sequence. A query past its sequence in the tile keeps weights of zero and a rescale of one, so its fragment rows stay
+// exactly zero: neither another row's value nor another row's query (the next sequence's, or a stale row past the pass,
+// even a non-finite one) reaches a live row's sum. Every sum's order is a function of the row's own sequence, so a row
+// is the same bits whatever else the pass holds. The row buffers hold 32 rows past the pass, which a tile's last step
+// reads and leaves unused.
+// p = {rows, heads, scale bits}; grid x tiles, y heads; 128 threads.
 kernel void pn_attention(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
-                         device const float *v [[buffer(2)]], device const uint *segments [[buffer(3)]],
+                         device const float *v [[buffer(2)]], device const uint *tiles [[buffer(3)]],
                          device float *output [[buffer(4)]], constant P8 &args [[buffer(5)]],
                          uint2 group [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]],
                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
     constant uint *p = args.w;
-    threadgroup float query[64];
-    threadgroup float scores[PN_KEY_BLOCK];
-    threadgroup float shared[32];
-    threadgroup float parts[256];
+    threadgroup float v_tile[PN_KEY_STEP * PN_V_STRIDE];
+    threadgroup float p_tiles[4 * 8 * PN_P_STRIDE];
+    threadgroup float d_tiles[4 * 64];
     const uint heads = p[1];
     const float scale = as_type<float>(p[2]);
-    const uint qi = group.x, head = group.y;
-    const uint first = segments[2 * qi], length = segments[2 * qi + 1];
+    const uint first = tiles[4 * group.x], length = tiles[4 * group.x + 1];
+    const uint queries = tiles[4 * group.x + 2] + simd_group * 8;
     const uint row_width = heads * 64;
-    if (tid < 64) {
-        query[tid] = q[ulong(qi) * row_width + head * 64 + tid];
+    const uint column = group.y * 64;
+    threadgroup float *weights = p_tiles + simd_group * 8 * PN_P_STRIDE;
+    threadgroup float *diagonal = d_tiles + simd_group * 64;
+    simdgroup_float8x8 qf[8], of[8];
+    device const float *query_rows = q + ulong(queries) * row_width + column;
+    for (uint d = 0; d < 8; ++d) {
+        simdgroup_load(qf[d], query_rows + d * 8, row_width);
+        of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float q0 = query[lane * 2], q1 = query[lane * 2 + 1];
-    device const float *keys = k + ulong(first) * row_width + head * 64 + lane * 2;
-    device const float *values = v + ulong(first) * row_width + head * 64 + lane * 2;
-    // the row's maximum score
-    float best = -INFINITY;
-    for (uint j = simd_group; j < length; j += 4) {
-        device const float *key = keys + ulong(j) * row_width;
-        best = max(best, simd_sum(q0 * key[0] + q1 * key[1]) * scale);
-    }
-    best = block_max(best, shared, tid, 128, lane, simd_group);
-    // the exponentials and the weighted values, a block of keys at a time
-    float total = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
-    for (uint base = 0; base < length; base += PN_KEY_BLOCK) {
-        const uint limit = min(PN_KEY_BLOCK, length - base);
-        for (uint j = simd_group; j < limit; j += 4) {
-            device const float *key = keys + ulong(base + j) * row_width;
-            const float score = simd_sum(q0 * key[0] + q1 * key[1]) * scale;
-            if (lane == 0) {
-                scores[j] = score;
+    device const float *keys = k + ulong(first) * row_width + column;
+    device const float *values = v + ulong(first) * row_width + column;
+    // lane l holds row l / 4 of its simdgroup's eight, the eight columns from (l % 4) 8 of a step
+    const uint r = lane / 4, c0 = (lane % 4) * 8;
+    // a query past the sequence (the next sequence's row, or a row past the pass, whatever it holds) keeps weights of
+    // zero and a rescale of one, so its output fragment stays exactly zero and the diagonal product carries no
+    // non-finite value into a live row
+    const bool live = queries + r < first + length;
+    float best = -INFINITY, total = 0.0f;
+    for (uint base = 0; base < length; base += PN_KEY_STEP) {
+        for (uint e = tid; e < PN_KEY_STEP * 16; e += 128) {
+            const uint key = e / 16, at = (e % 16) * 4;
+            const float4 value = base + key < length
+                ? *(device const float4 *)(values + ulong(base + key) * row_width + at)
+                : float4(0.0f);
+            *(threadgroup float4 *)(v_tile + key * PN_V_STRIDE + at) = value;
+        }
+        for (uint j = 0; j < 4; ++j) {
+            simdgroup_float8x8 score = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            device const float *key_rows = keys + ulong(base + j * 8) * row_width;
+            for (uint d = 0; d < 8; ++d) {
+                simdgroup_float8x8 kf;
+                simdgroup_load(kf, key_rows + d * 8, row_width, 0, true);
+                simdgroup_multiply_accumulate(score, qf[d], kf, score);
+            }
+            simdgroup_store(score, weights + j * 8, PN_P_STRIDE);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float scores[8];
+        float step_best = -INFINITY;
+        for (uint c = 0; c < 8; ++c) {
+            const float score = weights[r * PN_P_STRIDE + c0 + c] * scale;
+            scores[c] = base + c0 + c < length ? score : -INFINITY;
+            step_best = max(step_best, scores[c]);
+        }
+        step_best = max(step_best, simd_shuffle_xor(step_best, 1));
+        step_best = max(step_best, simd_shuffle_xor(step_best, 2));
+        const float next = max(best, step_best);
+        const float rescale = live ? exp(best - next) : 1.0f;
+        float step_total = 0.0f;
+        for (uint c = 0; c < 8; ++c) {
+            const float weight = live ? exp(scores[c] - next) : 0.0f;
+            weights[r * PN_P_STRIDE + c0 + c] = weight;
+            step_total += weight;
+        }
+        step_total += simd_shuffle_xor(step_total, 1);
+        step_total += simd_shuffle_xor(step_total, 2);
+        total = total * rescale + step_total;
+        best = next;
+        // the rescale as a diagonal matrix: row i's factor is lane 4 i's
+        const float upper = simd_shuffle(rescale, (lane / 8) * 4);
+        const float lower = simd_shuffle(rescale, (lane / 8 + 4) * 4);
+        diagonal[lane] = lane % 9 == 0 ? upper : 0.0f;
+        diagonal[lane + 32] = (lane + 32) % 9 == 0 ? lower : 0.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 dm;
+        simdgroup_load(dm, diagonal, 8);
+        for (uint j = 0; j < 8; ++j) {
+            simdgroup_multiply(of[j], dm, of[j]);
+        }
+        for (uint kb = 0; kb < 4; ++kb) {
+            simdgroup_float8x8 pf;
+            simdgroup_load(pf, weights + kb * 8, PN_P_STRIDE);
+            for (uint j = 0; j < 8; ++j) {
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, v_tile + kb * 8 * PN_V_STRIDE + j * 8, PN_V_STRIDE);
+                simdgroup_multiply_accumulate(of[j], pf, vf, of[j]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = tid; j < limit; j += 128) {
-            const float weight = exp(scores[j] - best);
-            scores[j] = weight;
-            total += weight;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint j = simd_group; j < limit; j += 4) {
-            device const float *row = values + ulong(base + j) * row_width;
-            acc0 += scores[j] * row[0];
-            acc1 += scores[j] * row[1];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    total = block_sum(total, shared, tid, 128, lane, simd_group);
-    parts[simd_group * 64 + lane * 2] = acc0;
-    parts[simd_group * 64 + lane * 2 + 1] = acc1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 64) {
-        output[ulong(qi) * row_width + head * 64 + tid] =
-            (((parts[tid] + parts[tid + 64]) + parts[tid + 128]) + parts[tid + 192]) / total;
+    // the output over the row's sum, through the value tile's memory (each simdgroup its own 8 x 64)
+    threadgroup float *rows = v_tile + simd_group * 8 * 64;
+    for (uint j = 0; j < 8; ++j) {
+        simdgroup_store(of[j], rows + j * 8, 64);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (queries + r < first + length) {
+        device float *out = output + ulong(queries + r) * row_width + column + (lane % 4) * 16;
+        for (uint c = 0; c < 16; ++c) {
+            out[c] = rows[r * 64 + (lane % 4) * 16 + c] / total;
+        }
     }
 }
 

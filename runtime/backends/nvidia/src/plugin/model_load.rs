@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 11] = [
+pub(crate) const PROFILE_NAMES: [&str; 12] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -64,6 +64,7 @@ pub(crate) const PROFILE_NAMES: [&str; 11] = [
     NVIDIA_WHISPER_PROFILE,
     NVIDIA_VISION_PROFILE,
     NVIDIA_VOICE_PROFILE,
+    NVIDIA_POST_NORM_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -84,6 +85,10 @@ pub(crate) const WHISPER_SCHEDULE_CLASS: u32 = 2;
 /// The resident profile of the Qwen3-VL vision tower (ADR-0016 amendment of 2026-11-01, ADR-0065): BF16 row-major matrices
 /// (destination code 1) and F32 constants, on the encoder-decoder schedule's class.
 pub(crate) const NVIDIA_VISION_PROFILE: &str = "qwen3vl-vision-tower";
+
+/// The resident profile of the post-norm cross-encoder (ADR-0043 amendment of 2026-12-01, the Polish reranker): `F32`
+/// matrices and constants as released, on the text encoders' schedule (class 1), answered by the `encode` word.
+pub(crate) const NVIDIA_POST_NORM_PROFILE: &str = tenta_execution_artifact::POST_NORM_PROFILE_NAME;
 
 /// The resident profile of a Piper voice (ADR-0016 amendment of 2026-11-01): F32 constants only (no weights span), run
 /// by the voice schedule (class 3) through group 34 (`crate::piper`, `plugin::voice`).
@@ -327,6 +332,7 @@ pub(crate) fn capability_row(
         schedule_class_of(profile),
         NVIDIA_DENSE_SCHEDULE_CLASS | MIXED_SCHEDULE_CLASS
     ) && !ENCODER_PROFILE_NAMES.contains(&profile.name)
+        && profile.name != NVIDIA_POST_NORM_PROFILE
     {
         2
     } else {
@@ -419,6 +425,7 @@ pub(crate) fn admit_manifest(
         || profile.name == NVIDIA_DENSE_PROFILE_NAME
         || profile.name == NVIDIA_WHISPER_PROFILE
         || profile.name == NVIDIA_VISION_PROFILE
+        || profile.name == NVIDIA_POST_NORM_PROFILE
         || ENCODER_PROFILE_NAMES.contains(&profile.name);
     if engine.is_dense() != recurrence_free {
         return Err(NvidiaRefusal::NotComputed(format!(

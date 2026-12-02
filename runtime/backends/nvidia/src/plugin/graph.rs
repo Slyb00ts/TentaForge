@@ -1018,7 +1018,8 @@ enum Which {
     ConvPointwiseSplit(kernels::PointwiseTile, u32),
     /// The tiled kernel for a one-group Conv over a one-row input with a one-row kernel (the vocoder's `[2048, 512, 1, 3]`).
     ConvRow,
-    ConvDepthwise3,
+    /// The depthwise Conv of a kernel `[kh, kw]`: built once a binding for its kernel (`grouped_launches`), as a Conv's tail is.
+    ConvDepthwise([u32; 2]),
     Pool,
     Relu,
     Sigmoid,
@@ -1106,7 +1107,6 @@ struct Kernels {
     /// The target the kernels were built for.
     target: Target,
     conv_row: Function,
-    conv_depthwise3: Function,
     conv_dense: Function,
     conv_direct3: Function,
     /// The tiled 3x3 kernels, one for each row the target's table names ([`kernels::conv_tile3_rows`]).
@@ -1201,7 +1201,6 @@ impl Kernels {
             conv_split_combine: load(kernels::conv_split_combine_f32(target, None))?,
             target,
             conv_row: load(kernels::conv_row_f32(target))?,
-            conv_depthwise3: load(kernels::conv_depthwise3_f32(target, None))?,
             conv_dense: load(kernels::conv_dense_f32(target, None))?,
             conv_direct3: load(kernels::conv_direct3_f32(target, None))?,
             conv_tile3: kernels::conv_tile3_rows(target)
@@ -1303,7 +1302,8 @@ impl Kernels {
             // the combine: the split kernel is looked up by its tile where the launch is issued (`launch_all`)
             Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => &self.conv_split_combine,
             Which::ConvRow => &self.conv_row,
-            Which::ConvDepthwise3 => &self.conv_depthwise3,
+            // a depthwise Conv carries its kernel, built by its size (`grouped_launches`); one without it is refused (`launch_all`)
+            Which::ConvDepthwise(..) => &self.conv,
             Which::ConvDense => &self.conv_dense,
             Which::ConvDirect3 => &self.conv_direct3,
             // a row the load did not build is refused before the lookup (`launch_all`); never asked here
@@ -1780,6 +1780,31 @@ fn chain_kernel(
     Ok(function)
 }
 
+/// The depthwise Conv of `kernel` with no tail, built once a distinct kernel of a binding.
+fn depthwise_kernel(
+    card: &Arc<Card>,
+    target: Target,
+    built: &mut BTreeMap<String, Arc<Function>>,
+    kernel: [u32; 2],
+) -> Result<Arc<Function>, NvidiaGraphError> {
+    let signature = format!("depthwise:{kernel:?}");
+    if let Some(function) = built.get(&signature) {
+        return Ok(Arc::clone(function));
+    }
+    let ptx = kernels::conv_depthwise_f32(target, kernel, None)
+        .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
+    let module = card
+        .load_ptx(ptx.image.text())
+        .map_err(|error| NvidiaGraphError::device(&error))?;
+    let function = Arc::new(
+        module
+            .function(&ptx.descriptor.name)
+            .map_err(|error| NvidiaGraphError::device(&error))?,
+    );
+    built.insert(signature, Arc::clone(&function));
+    Ok(function)
+}
+
 /// The kernel of the Conv `which` with `tail` in its epilogue, built once a distinct pair of a binding.
 fn tail_kernel(
     card: &Arc<Card>,
@@ -1797,9 +1822,9 @@ fn tail_kernel(
         return Ok(Arc::clone(function));
     }
     let kernel = match which {
-        Which::ConvDepthwise3 => {
-            tail.name = format!("graph_conv_depthwise3_f32_tail_{}", built.len());
-            kernels::conv_depthwise3_f32(target, Some(&tail))
+        Which::ConvDepthwise(kernel) => {
+            tail.name = format!("graph_conv_depthwise_f32_tail_{}", built.len());
+            kernels::conv_depthwise_f32(target, kernel, Some(&tail))
         }
         Which::ConvTranspose(per_thread) => {
             tail.name = format!("graph_convtranspose_{per_thread}_f32_tail_{}", built.len());
@@ -1964,6 +1989,11 @@ fn grouped_launches(
         if plan.elided.contains(&at) {
             continue;
         }
+        if let Which::ConvDepthwise(kernel) = launch.kernel
+            && launch.function.is_none()
+        {
+            launch.function = Some(depthwise_kernel(card, target, &mut built, kernel)?);
+        }
         if matches!(
             launch.kernel,
             Which::Add | Which::Mul | Which::Sub | Which::Div
@@ -2064,6 +2094,9 @@ fn launch_all(
         {
             return Err(NvidiaGraphError::Invalid("the matrix-unit kernel"));
         }
+        if matches!(launch.kernel, Which::ConvDepthwise(..)) && launch.function.is_none() {
+            return Err(NvidiaGraphError::Invalid("the depthwise kernel"));
+        }
         if let Which::ConvPointwise(tile) = launch.kernel
             && launch.function.is_none()
             && !kernels.conv_pointwise.iter().any(|(row, _)| *row == tile)
@@ -2090,7 +2123,7 @@ fn launch_all(
             | Which::ConvPointwiseSplit(..)
             | Which::ConvMmaSplit(..)
             | Which::ConvRow
-            | Which::ConvDepthwise3
+            | Which::ConvDepthwise(..)
             | Which::ConvDense
             | Which::ConvDirect3
             | Which::ConvTile3(_)
@@ -3691,17 +3724,30 @@ fn prepare(
                         let variant = kernels::conv_variant_dilated(
                             *group, *kernel, *pads, *strides, *dilations, c, m,
                         );
+                        // a depthwise output of one row runs the general kernel (`kernels::depthwise_runs`)
+                        let variant = if variant == kernels::ConvVariant::Depthwise
+                            && !kernels::depthwise_runs(ho)
+                        {
+                            kernels::ConvVariant::General
+                        } else {
+                            variant
+                        };
                         launch.kernel = match variant {
                             kernels::ConvVariant::General => Which::Conv,
                             kernels::ConvVariant::Pointwise => {
                                 Which::ConvPointwise(kernels::PointwiseTile::Wide)
                             }
-                            kernels::ConvVariant::Depthwise3 => Which::ConvDepthwise3,
+                            kernels::ConvVariant::Depthwise => Which::ConvDepthwise([
+                                u32::try_from(kernel[0])
+                                    .map_err(|_| NvidiaGraphError::Invalid("conv kernel"))?,
+                                u32::try_from(kernel[1])
+                                    .map_err(|_| NvidiaGraphError::Invalid("conv kernel"))?,
+                            ]),
                             kernels::ConvVariant::Dense => Which::ConvDense,
                             kernels::ConvVariant::Direct3 => Which::ConvDirect3,
                         };
-                        launch.total = if variant == kernels::ConvVariant::Depthwise3 {
-                            kernels::conv_depthwise3_threads(
+                        launch.total = if variant == kernels::ConvVariant::Depthwise {
+                            kernels::conv_depthwise_threads(
                                 x.first()
                                     .copied()
                                     .ok_or(NvidiaGraphError::Invalid("operand"))?

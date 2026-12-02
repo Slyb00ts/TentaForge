@@ -73,6 +73,9 @@ pub mod asr_tower;
 pub mod vision;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod post_norm;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod whisper;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -83,6 +86,9 @@ mod encoder_step;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod vision_step;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod post_norm_step;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod whisper_step;

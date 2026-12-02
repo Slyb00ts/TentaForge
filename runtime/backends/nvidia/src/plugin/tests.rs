@@ -295,7 +295,7 @@ const PINNED_GROUPS: [&str; 36] = [
     "disk-directory",
     "tensor-graph-async",
 ];
-const PINNED_PREDICATE_BITS: &str = "0xef9bffeffbf403";
+const PINNED_PREDICATE_BITS: &str = "0x1ef9bffeffbf403";
 
 #[test]
 fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
@@ -321,6 +321,7 @@ fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
         .with(CapabilityPredicate::ComputePrecision)
         .with(CapabilityPredicate::ModelEncode)
         .with(CapabilityPredicate::ModelEncodeMean)
+        .with(CapabilityPredicate::ModelEncodeFirst)
         .with(CapabilityPredicate::TensorGraph)
         .with(CapabilityPredicate::SpeechWindow)
         .with(CapabilityPredicate::GreedyRows)

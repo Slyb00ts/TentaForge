@@ -19,14 +19,15 @@
 //! output one sum over its inputs in ascending steps of eight, the same steps for every row whatever
 //! tile serves it, then the bias, the exact GELU and the residual added after it. LayerNorm is
 //! `ws_layer_norm` (the row's mean, then its mean squared deviation, each a fixed reduction of 256
-//! threads). The attention is `pn_attention`: the row's maximum, then the exponentials and the
-//! weighted values in ascending key order. **No sum's order depends on where a row sits in the pass
+//! threads). The attention is `pn_attention` on the matrix unit: tiles of 32 queries from their
+//! sequence's first row, the keys in ascending steps of 32, an online softmax whose rescale is a
+//! diagonal product, and values past the sequence staged as zeros. **No sum's order depends on where a row sits in the pass
 //! or on what else the pass holds**, so a sequence's rows are the same bits alone and beside any
 //! other sequence (`post_norm_tests`).
 //!
 //! **One pass.** Several sequences share one pass: their rows lie one after another, every product
-//! and norm runs over all of them, and each row's attention reads its own sequence's keys
-//! (`segments`). The pass holds at most the window's rows; the engine cuts a longer call into passes
+//! and norm runs over all of them, and each row's attention reads its own sequence's keys (the
+//! tiles in `ATTENTION_TILES`). The pass holds at most the window's rows; the engine cuts a longer call into passes
 //! in input order. Each pass is one command buffer.
 
 use crate::device::{MetalBuffer, MetalDevice, MetalPipeline};
@@ -40,6 +41,9 @@ use tenta_execution_artifact::ResidentMetadata;
 
 /// The Metal source of the post-norm encoder's own kernels, compiled after `WHISPER_SOURCE`.
 const POST_NORM_SOURCE: &str = include_str!("post_norm.metal");
+
+/// The queries one threadgroup of `pn_attention` takes, from its sequence's first row.
+const ATTENTION_TILE_ROWS: usize = 32;
 
 /// The head width `pn_attention` computes.
 const ATTENTION_HEAD_WIDTH: usize = 64;
@@ -58,7 +62,7 @@ const VALUES: usize = 6;
 const CONTEXT: usize = 7;
 const WIDE: usize = 8;
 const MAP: usize = 9;
-const SEGMENTS: usize = 10;
+const ATTENTION_TILES: usize = 10;
 const SLOTS: usize = 11;
 
 fn malformed(reason: impl Into<String>) -> AppleRefusal {
@@ -564,22 +568,27 @@ impl PostNormEngine {
     ) -> AppleResult<Vec<Vec<f32>>> {
         let rows: usize = inputs.iter().map(|input| input.len()).sum();
         let (h, f) = (self.shape.hidden, self.shape.feed_forward);
-        // each row's token id and position, then each row's sequence (its first row and its length)
+        // each row's token id and position, then the attention's tiles: a sequence's queries from its own first row
+        // in tiles of `ATTENTION_TILE_ROWS`, each its sequence's first row, its length and the tile's first query
         let mut map = Vec::with_capacity(rows * 8);
-        let mut segments = Vec::with_capacity(rows * 8);
+        let mut tiles = Vec::with_capacity(rows * 16);
         let mut start = 0_u32;
         for input in inputs {
             let length = narrow(input.len())?;
             for (position, token) in input.iter().enumerate() {
                 map.extend(token.to_le_bytes());
                 map.extend(narrow(position)?.to_le_bytes());
-                segments.extend(start.to_le_bytes());
-                segments.extend(length.to_le_bytes());
+            }
+            for query in (0..length).step_by(ATTENTION_TILE_ROWS) {
+                for word in [start, length, start + query, 0] {
+                    tiles.extend(word.to_le_bytes());
+                }
             }
             start += length;
         }
+        let tile_count = tiles.len() / 16;
         self.set[MAP].as_bytes_mut()[..map.len()].copy_from_slice(&map);
-        self.set[SEGMENTS].as_bytes_mut()[..segments.len()].copy_from_slice(&segments);
+        self.set[ATTENTION_TILES].as_bytes_mut()[..tiles.len()].copy_from_slice(&tiles);
         let rows_word = narrow(rows)?;
         let words = Words {
             rows,
@@ -639,10 +648,15 @@ impl PostNormEngine {
             run(
                 &mut pass,
                 &pipelines.attention,
-                [whole(QUERIES), whole(KEYS), whole(VALUES), whole(SEGMENTS)],
+                [
+                    whole(QUERIES),
+                    whole(KEYS),
+                    whole(VALUES),
+                    whole(ATTENTION_TILES),
+                ],
                 [whole(CONTEXT)],
                 &[rows_word, narrow(words.heads)?, words.scale],
-                [rows, words.heads, 1],
+                [tile_count, words.heads, 1],
                 [128, 1, 1],
             )?;
             gemm(

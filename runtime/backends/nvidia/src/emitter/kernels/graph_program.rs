@@ -351,9 +351,9 @@ pub enum ConvVariant {
     General,
     /// [`conv_pointwise_f32`]: a 1x1 kernel, no padding, stride 1, one group.
     Pointwise,
-    /// [`conv_depthwise3_f32`]: a 3x3 kernel with one filter a channel (`group == channels == filters`), any padding
-    /// and a stride of at most [`DEPTHWISE_MAX_STRIDE`].
-    Depthwise3,
+    /// [`conv_depthwise_f32`]: one filter a channel (`group == channels == filters`), any kernel, padding, stride and dilation whose
+    /// windows fit ([`depthwise_fits`]).
+    Depthwise,
     /// [`conv_dense_f32`]: one group, any kernel, padding and stride (a pixel and eight filters a thread).
     Dense,
     /// [`conv_direct3_f32`]: a 3x3 kernel of one group (a thread an output, nine taps' loads issued together).
@@ -381,12 +381,8 @@ pub fn conv_variant(
 ) -> ConvVariant {
     if group == 1 && kernel == [1, 1] && pads == [0; 4] && strides == [1, 1] {
         ConvVariant::Pointwise
-    } else if kernel == [3, 3]
-        && group == channels
-        && group == filters
-        && strides.iter().all(|stride| *stride <= DEPTHWISE_MAX_STRIDE)
-    {
-        ConvVariant::Depthwise3
+    } else if group == channels && group == filters && depthwise_fits(kernel, strides, [1, 1]) {
+        ConvVariant::Depthwise
     } else if group == 1 && channels * kernel[0] * kernel[1] <= DENSE_MAX_TAPS {
         ConvVariant::Dense
     } else if kernel == [3, 3] {
@@ -396,8 +392,8 @@ pub fn conv_variant(
     }
 }
 
-/// The variant a Conv with these parameters and dilations runs: a dilated one runs the general kernel, whose taps read `i * dilation`
-/// (the others read the kernel's own extent).
+/// The variant a Conv with these parameters and dilations runs: a dilated one runs the depthwise kernel where it is depthwise and fits, else
+/// the general kernel, whose taps read `i * dilation` (the others read the kernel's own extent).
 #[must_use]
 pub fn conv_variant_dilated(
     group: u64,
@@ -410,6 +406,8 @@ pub fn conv_variant_dilated(
 ) -> ConvVariant {
     if dilations == [1, 1] {
         conv_variant(group, kernel, pads, strides, channels, filters)
+    } else if group == channels && group == filters && depthwise_fits(kernel, strides, dilations) {
+        ConvVariant::Depthwise
     } else {
         ConvVariant::General
     }
@@ -421,7 +419,7 @@ pub fn conv_threads(variant: ConvVariant, total: u64, filters: u64) -> u64 {
     match variant {
         ConvVariant::Pointwise => pointwise_threads(total, filters),
         ConvVariant::Dense => (total / filters.max(1)) * filters.div_ceil(POINTWISE_TILE),
-        ConvVariant::General | ConvVariant::Depthwise3 | ConvVariant::Direct3 => total,
+        ConvVariant::General | ConvVariant::Depthwise | ConvVariant::Direct3 => total,
     }
 }
 
@@ -2443,19 +2441,56 @@ fn conv_pointwise_shaped(
     k.finish()
 }
 
-/// Output columns of the tile one block of [`conv_depthwise3_f32`] computes for one plane.
-pub const DEPTHWISE_TILE_W: u32 = 32;
-/// Output rows of the tile one block of [`conv_depthwise3_f32`] computes for one plane.
-pub const DEPTHWISE_TILE_H: u32 = 8;
-/// The largest stride (either axis) of a Conv [`conv_depthwise3_f32`] runs: the input window of a tile is `(tile - 1) * stride + 3` wide.
-pub const DEPTHWISE_MAX_STRIDE: u64 = 2;
+/// Output rows of the tile one block of [`conv_depthwise_f32`] computes of one plane.
+pub const DEPTHWISE_TILE_H: u64 = 8;
+/// Output columns of the tile one block of [`conv_depthwise_f32`] computes of one plane.
+pub const DEPTHWISE_TILE_W: u64 = 32;
 
-/// The threads a launch of [`conv_depthwise3_f32`] needs for `planes` planes (`N * C`) of `ho * wo` outputs: a block of [`GRAPH_KERNEL_BLOCK`] a tile.
+/// The input positions a tile's window holds for a depthwise Conv of `kernel` taps, `strides` and `dilations`:
+/// `((tile - 1) * stride + (kernel - 1) * dilation + 1)` along each axis.
 #[must_use]
-pub fn conv_depthwise3_threads(planes: u64, ho: u64, wo: u64) -> u64 {
+pub const fn depthwise_window(kernel: [u64; 2], strides: [u64; 2], dilations: [u64; 2]) -> u64 {
+    let rows = (DEPTHWISE_TILE_H - 1) * strides[0] + (kernel[0] - 1) * dilations[0] + 1;
+    let cols = (DEPTHWISE_TILE_W - 1) * strides[1] + (kernel[1] - 1) * dilations[1] + 1;
+    rows.saturating_mul(cols)
+}
+
+/// The input positions (`f32`) of the shared window every block of [`conv_depthwise_f32`] reserves: a depthwise Conv runs it where its window
+/// fits ([`depthwise_fits`]). 16 KiB, six blocks of 256 threads an SM on every target.
+pub const DEPTHWISE_WINDOW: u64 = 4096;
+
+/// The most taps (`kernel_h * kernel_w`) of a filter [`conv_depthwise_f32`] runs: a thread holds its filter's weights in registers.
+pub const DEPTHWISE_MAX_TAPS: u64 = 49;
+
+/// Whether a depthwise Conv of `kernel`, `strides` and `dilations` can run [`conv_depthwise_f32`]: at most [`DEPTHWISE_MAX_TAPS`] taps, and its
+/// window fits [`DEPTHWISE_WINDOW`]. Whether it does is [`depthwise_runs`]'s too.
+#[must_use]
+pub const fn depthwise_fits(kernel: [u64; 2], strides: [u64; 2], dilations: [u64; 2]) -> bool {
+    kernel[0] >= 1
+        && kernel[1] >= 1
+        && kernel[0] * kernel[1] <= DEPTHWISE_MAX_TAPS
+        && strides[0] >= 1
+        && strides[1] >= 1
+        && dilations[0] >= 1
+        && dilations[1] >= 1
+        && depthwise_window(kernel, strides, dilations) <= DEPTHWISE_WINDOW
+}
+
+/// **Whether a depthwise Conv whose output has `ho` rows runs [`conv_depthwise_f32`]** (else the general kernel, the same bits): a plane of one
+/// row (the voice's one-dimensional Convs) leaves seven of the tile's eight rows idle, and there the general kernel's thread an output ran 4.1
+/// against 10.2 us on a 1 x 96 row and 10.2 against 47.5 on 1 x 576 on the GB10 (`examples/graph_conv_depthwise_rows`,
+/// `evidence/TF-P02-104/gb10-depthwise-any-kernel-20261202.md`). A function of one image's shape, never of the batch.
+#[must_use]
+pub const fn depthwise_runs(ho: u64) -> bool {
+    ho > 1
+}
+
+/// The threads a launch of [`conv_depthwise_f32`] needs for `planes` planes (`N * C`) of `ho * wo` outputs: a block of [`GRAPH_KERNEL_BLOCK`] a tile.
+#[must_use]
+pub fn conv_depthwise_threads(planes: u64, ho: u64, wo: u64) -> u64 {
     planes
-        * ho.div_ceil(u64::from(DEPTHWISE_TILE_H))
-        * wo.div_ceil(u64::from(DEPTHWISE_TILE_W))
+        * ho.div_ceil(DEPTHWISE_TILE_H)
+        * wo.div_ceil(DEPTHWISE_TILE_W)
         * u64::from(GRAPH_KERNEL_BLOCK)
 }
 
@@ -2491,21 +2526,30 @@ fn emit_thread_tail(
     })
 }
 
-/// Builds `graph_conv_depthwise3_f32` (version 2): the parameters of [`conv_f32`], for a 3x3 kernel with one filter a channel and strides of at most
-/// [`DEPTHWISE_MAX_STRIDE`]. **A block of 256 threads computes a tile of [`DEPTHWISE_TILE_H`] rows by [`DEPTHWISE_TILE_W`] columns of one plane**: the
-/// input window the tile reads (a padding position is a staged `+0.0`) is staged once in shared memory, and each thread sums its nine taps from it in the
-/// reference's order (row, then column), each `acc + f32(x * w)` from `+0.0` with a padding tap still adding the product `+0.0 * w`, then the bias: the
-/// bits of the thread-per-output kernel it replaces. Launch [`conv_depthwise3_threads`] threads. With a `tail` the kernel also runs that chain on the
-/// result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
+/// Builds `graph_conv_depthwise_f32_{kh}x{kw}`: the parameters of [`conv_f32`], for a Conv of one filter a channel (`group == channels == filters`)
+/// of the kernel `kernel` (the words' `kernel_h` and `kernel_w` must name it), any padding, stride and dilation whose window fits ([`depthwise_fits`]).
+/// **A block of 256 threads computes a tile of [`DEPTHWISE_TILE_H`] rows by [`DEPTHWISE_TILE_W`] columns of one plane**: the input window the tile reads (a
+/// padding position is a staged `+0.0`) is staged once in shared memory while each thread loads its filter's taps into registers, and each thread sums
+/// its taps, unrolled, in the reference's order (kernel row, then column, a tap at `i * dilation`), each `acc + f32(x * w)` from `+0.0` with a padding
+/// tap still adding the product `+0.0 * w`, then the bias: the bits of [`conv_f32`]. Launch [`conv_depthwise_threads`] threads. With a `tail` the kernel
+/// also runs that chain on the result before the store (see [`ConvTail`]); its pointers `tin{k}` follow `out`.
 ///
 /// # Errors
 /// Only a builder error.
 #[allow(clippy::too_many_lines)]
-pub fn conv_depthwise3_f32(
+pub fn conv_depthwise_f32(
     target: Target,
+    kernel: [u32; 2],
     tail: Option<&ConvTail>,
 ) -> Result<PtxKernel, EmitError> {
-    let name = tail.map_or("graph_conv_depthwise3_f32", |tail| tail.name.as_str());
+    let [taps_h, taps_w] = kernel;
+    if taps_h == 0 || taps_w == 0 || u64::from(taps_h) * u64::from(taps_w) > DEPTHWISE_MAX_TAPS {
+        return Err(EmitError::BadName(format!(
+            "a depthwise kernel of {taps_h}x{taps_w} taps"
+        )));
+    }
+    let plain = format!("graph_conv_depthwise_f32_{taps_h}x{taps_w}");
+    let name = tail.map_or(plain.as_str(), |tail| tail.name.as_str());
     let mut pointers = vec![
         "x".to_owned(),
         "w".to_owned(),
@@ -2521,12 +2565,9 @@ pub fn conv_depthwise3_f32(
     }
     let pointer_refs: Vec<&str> = pointers.iter().map(String::as_str).collect();
     let mut k = setup(name, target, &pointer_refs, &CONV_WORDS)?;
-    let window = u64::from(DEPTHWISE_TILE_H - 1) * DEPTHWISE_MAX_STRIDE + 3;
-    let window_cols = u64::from(DEPTHWISE_TILE_W - 1) * DEPTHWISE_MAX_STRIDE + 3;
-    k.shared(
-        u32::try_from(window * window_cols * 4).unwrap_or(u32::MAX),
-        0,
-    );
+    k.shared(u32::try_from(DEPTHWISE_WINDOW * 4).unwrap_or(u32::MAX), 0);
+    let (tile_h, tile_w) = (DEPTHWISE_TILE_H, DEPTHWISE_TILE_W);
+    let lanes = tile_w.trailing_zeros();
     let (x, w, bias, out) = (
         k.ld_param("x")?,
         k.ld_param("w")?,
@@ -2534,7 +2575,7 @@ pub fn conv_depthwise3_f32(
         k.ld_param("out")?,
     );
     let mut word = |name: &str| k.ld_param(name);
-    let (height, width, filters, ho, wo, pt, pl, sh, sw, has_bias) = (
+    let (height, width, filters, ho, wo, pt, pl) = (
         word("height")?,
         word("width")?,
         word("filters")?,
@@ -2542,9 +2583,13 @@ pub fn conv_depthwise3_f32(
         word("out_w")?,
         word("pad_top")?,
         word("pad_left")?,
+    );
+    let (sh, sw, has_bias, dh, dw) = (
         word("stride_h")?,
         word("stride_w")?,
         word("has_bias")?,
+        word("dilation_h")?,
+        word("dilation_w")?,
     );
     let (tid, blk) = (r32(&mut k), r32(&mut k));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
@@ -2558,16 +2603,10 @@ pub fn conv_depthwise3_f32(
         r32(&mut k),
         r32(&mut k),
     );
-    k.line(format!(
-        "add.u32 {tiles_x}, {wo}, {};",
-        DEPTHWISE_TILE_W - 1
-    ));
-    k.line(format!("div.u32 {tiles_x}, {tiles_x}, {DEPTHWISE_TILE_W};"));
-    k.line(format!(
-        "add.u32 {tiles_y}, {ho}, {};",
-        DEPTHWISE_TILE_H - 1
-    ));
-    k.line(format!("div.u32 {tiles_y}, {tiles_y}, {DEPTHWISE_TILE_H};"));
+    k.line(format!("add.u32 {tiles_x}, {wo}, {};", tile_w - 1));
+    k.line(format!("div.u32 {tiles_x}, {tiles_x}, {tile_w};"));
+    k.line(format!("add.u32 {tiles_y}, {ho}, {};", tile_h - 1));
+    k.line(format!("div.u32 {tiles_y}, {tiles_y}, {tile_h};"));
     k.line(format!("rem.u32 {tx}, {blk}, {tiles_x};"));
     k.line(format!("div.u32 {ty}, {blk}, {tiles_x};"));
     k.line(format!("div.u32 {plane_index}, {ty}, {tiles_y};"));
@@ -2577,31 +2616,46 @@ pub fn conv_depthwise3_f32(
     k.line(format!("mul.lo.u32 {plane}, {height}, {width};"));
     k.line(format!("mul.lo.u32 {xbase}, {plane_index}, {plane};"));
     // the window of input the tile reads: `rows` by `cols` positions from (row_base, col_base), which a padded tile puts before the image
-    let (row_base, col_base, rows, cols, count) = (
+    let (row_base, col_base, rows, cols, count, reach) = (
+        r32(&mut k),
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
     );
-    k.line(format!("mul.lo.u32 {row_base}, {ty}, {DEPTHWISE_TILE_H};"));
+    k.line(format!("mul.lo.u32 {row_base}, {ty}, {tile_h};"));
     k.line(format!("mul.lo.u32 {row_base}, {row_base}, {sh};"));
     k.line(format!("sub.s32 {row_base}, {row_base}, {pt};"));
-    k.line(format!("mul.lo.u32 {col_base}, {tx}, {DEPTHWISE_TILE_W};"));
+    k.line(format!("mul.lo.u32 {col_base}, {tx}, {tile_w};"));
     k.line(format!("mul.lo.u32 {col_base}, {col_base}, {sw};"));
     k.line(format!("sub.s32 {col_base}, {col_base}, {pl};"));
-    k.line(format!(
-        "mad.lo.u32 {rows}, {sh}, {}, 3;",
-        DEPTHWISE_TILE_H - 1
-    ));
-    k.line(format!(
-        "mad.lo.u32 {cols}, {sw}, {}, 3;",
-        DEPTHWISE_TILE_W - 1
-    ));
+    k.line(format!("mul.lo.u32 {reach}, {dh}, {};", taps_h - 1));
+    k.line(format!("mad.lo.u32 {rows}, {sh}, {}, {reach};", tile_h - 1));
+    k.line(format!("add.u32 {rows}, {rows}, 1;"));
+    k.line(format!("mul.lo.u32 {reach}, {dw}, {};", taps_w - 1));
+    k.line(format!("mad.lo.u32 {cols}, {sw}, {}, {reach};", tile_w - 1));
+    k.line(format!("add.u32 {cols}, {cols}, 1;"));
     k.line(format!("mul.lo.u32 {count}, {rows}, {cols};"));
+    // a window past the shared memory (words the host's `depthwise_fits` did not admit) writes nothing, every thread of the block alike
+    let past = pred(&mut k);
+    k.line(format!("setp.gt.u32 {past}, {count}, {DEPTHWISE_WINDOW};"));
+    k.line(format!("@{past} ret;"));
+    // the filter's taps, in registers while the window stages
+    let taps = taps_h * taps_w;
+    let wbase = r32(&mut k);
+    k.line(format!("mul.lo.u32 {wbase}, {c}, {taps};"));
+    let wfirst = element_address(&mut k, w, wbase);
+    let weights: Vec<Reg> = (0..taps)
+        .map(|tap| {
+            let value = f32r(&mut k);
+            k.line(format!("ld.global.f32 {value}, [{wfirst}+{}];", tap * 4));
+            value
+        })
+        .collect();
     let sm = rd(&mut k);
     k.line(format!("mov.u64 {sm}, smem;"));
-    let (at, r, col, srow, scol, idx, inside, ok, ok2) = (
+    let (at, r, col, srow, scol, idx, done, ok, ok2) = (
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
@@ -2613,30 +2667,28 @@ pub fn conv_depthwise3_f32(
         pred(&mut k),
     );
     let (v, addr, saddr) = (f32r(&mut k), rd(&mut k), rd(&mut k));
-    let stages = (window * window_cols).div_ceil(u64::from(GRAPH_KERNEL_BLOCK));
-    for stage in 0..stages {
-        k.line(format!(
-            "add.u32 {at}, {tid}, {};",
-            stage * u64::from(GRAPH_KERNEL_BLOCK)
-        ));
-        k.line(format!("setp.lt.u32 {inside}, {at}, {count};"));
-        k.line(format!("div.u32 {r}, {at}, {cols};"));
-        k.line(format!("mul.lo.u32 {col}, {r}, {cols};"));
-        k.line(format!("sub.u32 {col}, {at}, {col};"));
-        k.line(format!("add.s32 {srow}, {row_base}, {r};"));
-        k.line(format!("add.s32 {scol}, {col_base}, {col};"));
-        k.line(format!("setp.lt.u32 {ok}, {srow}, {height};"));
-        k.line(format!("setp.lt.u32 {ok2}, {scol}, {width};"));
-        k.line(format!("and.pred {ok}, {ok}, {ok2};"));
-        k.line(format!("and.pred {ok}, {ok}, {inside};"));
-        k.line(format!("mad.lo.u32 {idx}, {srow}, {width}, {scol};"));
-        k.line(format!("add.u32 {idx}, {idx}, {xbase};"));
-        k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
-        k.line(format!("mov.f32 {v}, 0f00000000;"));
-        k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
-        k.line(format!("mad.wide.u32 {saddr}, {at}, 4, {sm};"));
-        k.line(format!("@{inside} st.shared.f32 [{saddr}], {v};"));
-    }
+    k.line(format!("mov.u32 {at}, {tid};"));
+    k.label("LS")?;
+    k.line(format!("setp.ge.u32 {done}, {at}, {count};"));
+    k.line(format!("@{done} bra LSEND;"));
+    k.line(format!("div.u32 {r}, {at}, {cols};"));
+    k.line(format!("mul.lo.u32 {col}, {r}, {cols};"));
+    k.line(format!("sub.u32 {col}, {at}, {col};"));
+    k.line(format!("add.s32 {srow}, {row_base}, {r};"));
+    k.line(format!("add.s32 {scol}, {col_base}, {col};"));
+    k.line(format!("setp.lt.u32 {ok}, {srow}, {height};"));
+    k.line(format!("setp.lt.u32 {ok2}, {scol}, {width};"));
+    k.line(format!("and.pred {ok}, {ok}, {ok2};"));
+    k.line(format!("mad.lo.u32 {idx}, {srow}, {width}, {scol};"));
+    k.line(format!("add.u32 {idx}, {idx}, {xbase};"));
+    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {x};"));
+    k.line(format!("mov.f32 {v}, 0f00000000;"));
+    k.line(format!("@{ok} ld.global.f32 {v}, [{addr}];"));
+    k.line(format!("mad.wide.u32 {saddr}, {at}, 4, {sm};"));
+    k.line(format!("st.shared.f32 [{saddr}], {v};"));
+    k.line(format!("add.u32 {at}, {at}, {GRAPH_KERNEL_BLOCK};"));
+    k.line("bra LS;");
+    k.label("LSEND")?;
     k.line("bar.sync 0;");
     // this thread's output
     let (lx, ly, oh, ow, valid) = (
@@ -2646,31 +2698,42 @@ pub fn conv_depthwise3_f32(
         r32(&mut k),
         pred(&mut k),
     );
-    k.line(format!("and.b32 {lx}, {tid}, {};", DEPTHWISE_TILE_W - 1));
-    k.line(format!("shr.u32 {ly}, {tid}, 5;"));
-    k.line(format!("mad.lo.u32 {oh}, {ty}, {DEPTHWISE_TILE_H}, {ly};"));
-    k.line(format!("mad.lo.u32 {ow}, {tx}, {DEPTHWISE_TILE_W}, {lx};"));
+    k.line(format!("and.b32 {lx}, {tid}, {};", tile_w - 1));
+    k.line(format!("shr.u32 {ly}, {tid}, {lanes};"));
+    k.line(format!("mad.lo.u32 {oh}, {ty}, {tile_h}, {ly};"));
+    k.line(format!("mad.lo.u32 {ow}, {tx}, {tile_w}, {lx};"));
     k.line(format!("setp.lt.u32 {valid}, {oh}, {ho};"));
     k.line(format!("setp.lt.u32 {ok}, {ow}, {wo};"));
     k.line(format!("and.pred {valid}, {valid}, {ok};"));
     k.line(format!("@!{valid} ret;"));
-    // the window position of tap (0, 0)
-    let (first, wbase, wi) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    // the window address of tap (0, 0) and of each kernel row's first tap, then the taps unrolled
+    let (first, row_step) = (r32(&mut k), r32(&mut k));
     k.line(format!("mul.lo.u32 {first}, {ly}, {sh};"));
     k.line(format!("mul.lo.u32 {first}, {first}, {cols};"));
     k.line(format!("mad.lo.u32 {first}, {lx}, {sw}, {first};"));
-    k.line(format!("mul.lo.u32 {wbase}, {c}, 9;"));
-    let (acc, xv, wv, prod) = (f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k));
+    k.line(format!("mul.lo.u32 {row_step}, {dh}, {cols};"));
+    k.line(format!("mul.lo.u32 {row_step}, {row_step}, 4;"));
+    let column_step = r32(&mut k);
+    k.line(format!("mul.lo.u32 {column_step}, {dw}, 4;"));
+    let (row_at, at_tap) = (rd(&mut k), rd(&mut k));
+    let step_wide = rd(&mut k);
+    let column_wide = rd(&mut k);
+    k.line(format!("cvt.u64.u32 {step_wide}, {row_step};"));
+    k.line(format!("cvt.u64.u32 {column_wide}, {column_step};"));
+    k.line(format!("mad.wide.u32 {row_at}, {first}, 4, {sm};"));
+    let (acc, xv, prod) = (f32r(&mut k), f32r(&mut k), f32r(&mut k));
     k.line(format!("mov.f32 {acc}, 0f00000000;"));
-    for i in 0..3_u32 {
-        for j in 0..3_u32 {
-            k.line(format!("mad.lo.u32 {idx}, {i}, {cols}, {first};"));
-            k.line(format!("add.u32 {idx}, {idx}, {j};"));
-            k.line(format!("mad.wide.u32 {saddr}, {idx}, 4, {sm};"));
-            k.line(format!("ld.shared.f32 {xv}, [{saddr}];"));
-            k.line(format!("add.u32 {wi}, {wbase}, {};", i * 3 + j));
-            let wp = element_address(&mut k, w, wi);
-            k.line(format!("ld.global.f32 {wv}, [{wp}];"));
+    for i in 0..taps_h {
+        if i > 0 {
+            k.line(format!("add.u64 {row_at}, {row_at}, {step_wide};"));
+        }
+        k.line(format!("mov.u64 {at_tap}, {row_at};"));
+        for j in 0..taps_w {
+            if j > 0 {
+                k.line(format!("add.u64 {at_tap}, {at_tap}, {column_wide};"));
+            }
+            k.line(format!("ld.shared.f32 {xv}, [{at_tap}];"));
+            let wv = weights[(i * taps_w + j) as usize];
             k.line(format!("mul.rn.f32 {prod}, {xv}, {wv};"));
             k.line(format!("add.rn.f32 {acc}, {acc}, {prod};"));
         }
@@ -7428,21 +7491,48 @@ mod tests {
         assert!(slice_tables(&[4, 10], &[(1, 0, 5, 0)]).is_err());
     }
 
-    /// **The conv variant follows the shape**: a 1x1 stride-1 conv is pointwise, a 3x3 depthwise conv depthwise, a short
-    /// dense chain (YuNet's 3-channel stem) dense, a long one (96 channels of 3x3) direct3, any other long one the general kernel.
-    /// **Mutation caught:** the dense threshold removed (YOLOX-tiny's long chains run slower).
+    /// **The conv variant follows the shape**: a 1x1 stride-1 conv is pointwise, a depthwise conv of any kernel, stride and dilation whose window
+    /// fits depthwise, a short dense chain (YuNet's 3-channel stem) dense, a long one (96 channels of 3x3) direct3, any other long one the general
+    /// kernel; a depthwise conv of more than [`DEPTHWISE_MAX_TAPS`] taps or whose window passes [`DEPTHWISE_WINDOW`] runs the general kernel, and
+    /// so does a depthwise output of one row. **Mutation caught:** the dense threshold removed (YOLOX-tiny's long chains run slower), the window
+    /// sized without the dilation, or a one-row output given the tile.
     #[test]
     fn the_conv_variant_follows_the_shape() {
-        use ConvVariant::{Dense, Depthwise3, Direct3, General, Pointwise};
+        use ConvVariant::{Dense, Depthwise, Direct3, General, Pointwise};
         assert_eq!(conv_variant(1, [1, 1], [0; 4], [1, 1], 16, 64), Pointwise);
-        assert_eq!(conv_variant(64, [3, 3], [1; 4], [1, 1], 64, 64), Depthwise3);
+        assert_eq!(conv_variant(64, [3, 3], [1; 4], [1, 1], 64, 64), Depthwise);
         assert_eq!(conv_variant(1, [3, 3], [1; 4], [2, 2], 3, 16), Dense);
         assert_eq!(conv_variant(1, [3, 3], [1; 4], [1, 1], 96, 96), Direct3);
         assert_eq!(conv_variant(1, [5, 5], [2; 4], [1, 1], 96, 96), General);
-        assert_eq!(conv_variant(64, [3, 3], [1; 4], [2, 2], 64, 64), Depthwise3);
-        assert_eq!(conv_variant(64, [3, 3], [1; 4], [3, 3], 64, 64), Direct3);
+        assert_eq!(conv_variant(64, [3, 3], [1; 4], [2, 2], 64, 64), Depthwise);
+        assert_eq!(conv_variant(64, [3, 3], [1; 4], [3, 3], 64, 64), Depthwise);
+        assert_eq!(
+            conv_variant(192, [5, 5], [2; 4], [2, 2], 192, 192),
+            Depthwise
+        );
         assert_eq!(conv_variant(2, [3, 3], [1; 4], [1, 1], 8, 8), Direct3);
         assert_eq!(conv_variant(2, [2, 3], [0, 1, 2, 0], [1, 2], 4, 6), General);
+        // 7x7 is the most taps; 8x8 runs the general kernel
+        assert_eq!(conv_variant(8, [7, 7], [3; 4], [2, 2], 8, 8), Depthwise);
+        assert_eq!(conv_variant(8, [8, 8], [4; 4], [1, 1], 8, 8), General);
+        // the window: 3x3 at a dilation of 32 is (7 + 64 + 1) x (31 + 64 + 1) = 6,912 positions
+        assert_eq!(depthwise_window([3, 3], [1, 1], [32, 32]), 6912);
+        assert_eq!(
+            conv_variant_dilated(8, [3, 3], [1; 4], [1, 1], [32, 32], 8, 8),
+            General
+        );
+        assert_eq!(
+            conv_variant_dilated(8, [3, 3], [1; 4], [1, 1], [8, 8], 8, 8),
+            Depthwise
+        );
+        // the voice's one-row Convs fit, but a one-row output runs the general kernel
+        assert_eq!(
+            conv_variant_dilated(512, [1, 5], [0; 4], [1, 1], [1, 8], 512, 512),
+            Depthwise
+        );
+        assert!(!depthwise_runs(1));
+        assert!(depthwise_runs(2));
+        assert_eq!(conv_depthwise_threads(2, 9, 33), 2 * 2 * 2 * 256);
         assert_eq!(conv_threads(Dense, 1_638_400, 16), 1_638_400 / 16 * 2);
         assert!(conv_dense_f32(Target::Sm86, None).is_ok());
     }

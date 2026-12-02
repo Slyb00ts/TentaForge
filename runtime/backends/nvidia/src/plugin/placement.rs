@@ -328,6 +328,24 @@ pub(crate) fn vision_working_bytes(shape: &ModelShapeRepr) -> u64 {
     )
 }
 
+/// The device memory a post-norm encoder holds beyond its weights: the step buffers of a pass of its whole window
+/// ([`post_norm_step_allocations`]). It has no cache and no pool; its shape alone reads as a speech model's.
+pub(crate) fn post_norm_working_bytes(shape: &ModelShapeRepr, integrated: bool) -> u64 {
+    let narrow = |value: u64| usize::try_from(value).unwrap_or(usize::MAX / 8);
+    let post_norm = crate::post_norm::NvidiaPostNormShape {
+        hidden: narrow(shape.hidden),
+        heads: narrow(shape.query_heads),
+        feed_forward: narrow(shape.feed_forward),
+        layers: narrow(shape.layers),
+        positions: narrow(shape.context),
+        vocabulary: narrow(shape.vocabulary),
+        epsilon: f32::from_bits(shape.epsilon_bits),
+    };
+    post_norm_step_allocations(&post_norm, integrated)
+        .into_iter()
+        .sum()
+}
+
 /// The memory a speech model's engine holds beyond the dense engine's working set: the encoder's buffers for one 30 s
 /// window (the widest mel taken as 128 bins), the decoder's rows and the logits of every row, and the token embedding's
 /// second copy (row-major beside the tile-major head). Zero for any other model. The seats' cross regions and self
@@ -647,6 +665,18 @@ pub fn packed_pass_ceiling(card_total: Option<u64>, compute_capability: Option<(
     card.max(wide_pass_ceiling(compute_capability))
 }
 
+/// **The post-norm encoder's step buffers on the card** (`post_norm::NvidiaPostNormEngine::from_tensors`), each as the build
+/// lays it out: a pass of the shape's whole window.
+pub(crate) fn post_norm_step_allocations(
+    shape: &crate::post_norm::NvidiaPostNormShape,
+    integrated: bool,
+) -> Vec<u64> {
+    crate::engine::held_allocations(
+        crate::post_norm::step_buffer_sizes(shape.hidden, shape.feed_forward, shape.window()),
+        integrated,
+    )
+}
+
 /// **The card allocations a whole-input encoder's step buffers make** (the memory contract's C6): the encoder shape the
 /// seal builds from the resident `metadata` (`span::encoder_shape_of`, its longest input a seat's row over `window`
 /// positions) and the activations the `plan` and the `manifest` choose (`precision::encoder_activation` over
@@ -661,6 +691,10 @@ pub fn encoder_step_allocations(
     plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
     integrated: bool,
 ) -> Option<Vec<u64>> {
+    if super::post_norm_profile(profile) {
+        let shape = crate::post_norm::NvidiaPostNormShape::of(metadata.post_norm.as_ref()?).ok()?;
+        return Some(post_norm_step_allocations(&shape, integrated));
+    }
     if !super::encoder_profile(profile) {
         return None;
     }

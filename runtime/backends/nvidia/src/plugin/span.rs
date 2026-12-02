@@ -310,6 +310,8 @@ pub(crate) enum NvidiaResidentEngine {
     Dense(Box<crate::dense::LlamaEngine>),
     /// The whole-input encoder (`amd-qwen3-dense`): no cache, no state, `encode` only.
     Encoder(Box<crate::encoder::NvidiaEncoderEngine>),
+    /// The post-norm cross-encoder (`post-norm-encoder`, the Polish reranker): no cache, no state, `encode` only.
+    PostNorm(Box<crate::post_norm::NvidiaPostNormEngine>),
     /// The Whisper engine (`whisper-encoder-decoder`): an encoder into a seat's cross region and a cross-attention decoder.
     Whisper(Box<crate::whisper::NvidiaWhisperEngine>),
     /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
@@ -741,6 +743,26 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         .map(|engine| NvidiaResidentEngine::Vision(Box::new(engine)))
         .map_err(not_computed);
     }
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_POST_NORM_PROFILE {
+        if cards.is_some() {
+            return Err(NvidiaRefusal::NotComputed(
+                "the post-norm encoder runs on one card; a tensor group of it is not built"
+                    .to_owned(),
+            ));
+        }
+        let block = sealed.metadata.post_norm.as_ref().ok_or_else(|| {
+            NvidiaRefusal::NotComputed("a post-norm model carries the post-norm block".to_owned())
+        })?;
+        let shape = crate::post_norm::NvidiaPostNormShape::of(block).map_err(not_computed)?;
+        return crate::post_norm::NvidiaPostNormEngine::from_tensors(
+            card,
+            shape,
+            &mut weights,
+            shape.window(),
+        )
+        .map(|engine| NvidiaResidentEngine::PostNorm(Box::new(engine)))
+        .map_err(not_computed);
+    }
     if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&sealed.profile.name) {
         if cards.is_some() {
             return Err(NvidiaRefusal::NotComputed(
@@ -867,6 +889,7 @@ impl NvidiaResidentEngine {
             Self::Card(_)
             | Self::Dense(_)
             | Self::Encoder(_)
+            | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::Vision(_) => crate::plugin::composition::of_one_card(),
             Self::Group(group) => crate::plugin::composition::of_group(
@@ -891,6 +914,7 @@ impl NvidiaResidentEngine {
             Self::Card(_)
             | Self::Dense(_)
             | Self::Encoder(_)
+            | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::Vision(_) => &[],
             Self::Group(group) => &group.links,
@@ -1009,6 +1033,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Dense(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Encoder(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
+            Self::PostNorm(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Whisper(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Vision(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Group(group) => group.engine.set_table_row(slot, row),
@@ -1020,6 +1045,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Dense(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Encoder(engine) => StepEngine::reset_slot(&**engine, slot),
+            Self::PostNorm(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Whisper(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Vision(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Group(group) => group.engine.reset_slot(slot),
@@ -1031,6 +1057,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Dense(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Encoder(engine) => StepEngine::step(&mut **engine, rows, per_seat),
+            Self::PostNorm(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Whisper(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Vision(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Group(group) => group.told(|engine| engine.step(rows, per_seat)),
@@ -1085,15 +1112,28 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Dense(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Encoder(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
+            Self::PostNorm(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Whisper(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Vision(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Group(group) => group.told(|engine| engine.step_headless(rows, per_seat)),
         }
     }
 
+    fn encodes_first_position(&self) -> bool {
+        matches!(self, Self::PostNorm(_))
+    }
+
+    fn admit_encode(&self, inputs: &[(&[u32], u32, &[u32])]) -> Result<(), EngineError> {
+        match self {
+            Self::PostNorm(engine) => engine.admit_word(inputs),
+            _ => Ok(()),
+        }
+    }
+
     fn encode_window(&self) -> usize {
         match self {
             Self::Encoder(engine) => StepEngine::encode_window(&**engine),
+            Self::PostNorm(engine) => StepEngine::encode_window(&**engine),
             Self::Whisper(engine) => StepEngine::encode_window(&**engine),
             Self::Vision(engine) => StepEngine::encode_window(&**engine),
             _ => 0,
@@ -1108,6 +1148,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<Vec<f32>, EngineError> {
         match self {
             Self::Encoder(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
+            Self::PostNorm(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
             Self::Whisper(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
             Self::Vision(engine) => StepEngine::encode(&mut **engine, tokens, output, select),
             _ => Err(EngineError("encode is not built for this engine".into())),
@@ -1120,6 +1161,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> Result<Vec<Vec<f32>>, EngineError> {
         match self {
             Self::Encoder(engine) => StepEngine::encode_many(&mut **engine, inputs),
+            Self::PostNorm(engine) => StepEngine::encode_many(&mut **engine, inputs),
             Self::Whisper(engine) => StepEngine::encode_many(&mut **engine, inputs),
             Self::Vision(engine) => StepEngine::encode_many(&mut **engine, inputs),
             _ => Err(EngineError("encode is not built for this engine".into())),
@@ -1131,6 +1173,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::logits(&**engine, row),
             Self::Dense(engine) => StepEngine::logits(&**engine, row),
             Self::Encoder(engine) => StepEngine::logits(&**engine, row),
+            Self::PostNorm(engine) => StepEngine::logits(&**engine, row),
             Self::Whisper(engine) => StepEngine::logits(&**engine, row),
             Self::Vision(engine) => StepEngine::logits(&**engine, row),
             Self::Group(group) => group.engine.logits(row),
@@ -1181,6 +1224,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Group(group) => group.engine.logits_rows_into(wanted, into),
             Self::Dense(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Encoder(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
+            Self::PostNorm(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Whisper(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Vision(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
         }
@@ -1271,6 +1315,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Dense(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Encoder(engine) => StepEngine::logits_into(&mut **engine, into),
+            Self::PostNorm(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Whisper(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Vision(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Group(group) => group.engine.logits_into(into),
@@ -1282,6 +1327,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::Dense(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::Encoder(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
+            Self::PostNorm(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::Whisper(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             Self::Vision(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             // a rank records its own counts (`engine::group_warm_counts`), which reach past a card's
@@ -1294,6 +1340,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Dense(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Encoder(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
+            Self::PostNorm(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Whisper(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Vision(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             // a group keeps its cache in pieces on its cards and exports none of it
@@ -1328,6 +1375,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Dense(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Encoder(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
+            Self::PostNorm(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Whisper(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Vision(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Group(_) => Err(EngineError(
@@ -1487,6 +1535,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Dense(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Encoder(engine) => StepEngine::snapshot_page_bytes(&**engine),
+            Self::PostNorm(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Whisper(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Vision(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Group(group) => group.engine.snapshot_page_bytes(),
@@ -1607,6 +1656,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Dense(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Encoder(engine) => StepEngine::snapshot_slot(&**engine, slot),
+            Self::PostNorm(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Whisper(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Vision(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Group(group) => group.engine.snapshot_slot(slot),
@@ -1627,6 +1677,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Encoder(engine) => {
                 StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
             }
+            Self::PostNorm(engine) => {
+                StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
+            }
             Self::Whisper(engine) => {
                 StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
             }
@@ -1642,6 +1695,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Dense(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Encoder(engine) => StepEngine::restore_slot(&**engine, slot, page),
+            Self::PostNorm(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Whisper(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Vision(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Group(group) => group.engine.restore_slot(slot, page),
@@ -1668,6 +1722,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Dense(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Encoder(engine) => StepEngine::enable_verify(&mut **engine, lanes),
+            Self::PostNorm(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Whisper(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Vision(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Group(group) => group.told(|engine| engine.enable_verify(lanes)),
@@ -1679,6 +1734,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Dense(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Encoder(engine) => StepEngine::verify_step(&mut **engine, runs),
+            Self::PostNorm(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Whisper(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Vision(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Group(group) => group.told(|engine| engine.verify_step(runs)),
@@ -1690,6 +1746,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Dense(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Encoder(engine) => StepEngine::commit_verified(&mut **engine, commits),
+            Self::PostNorm(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Whisper(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Vision(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Group(group) => group.told(|engine| engine.commit_verified(commits)),
@@ -1701,6 +1758,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Dense(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Encoder(engine) => StepEngine::cancel_verify(&mut **engine, slot),
+            Self::PostNorm(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Whisper(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Vision(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Group(group) => group.engine.cancel_verify(slot),
@@ -1712,6 +1770,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Dense(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Encoder(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
+            Self::PostNorm(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Whisper(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Group(group) => group.engine.attach_dflash(shape, image),
@@ -1731,6 +1790,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Dense(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Encoder(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
+            Self::PostNorm(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Whisper(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Vision(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Group(group) => group.engine.dflash_can_draft(slot, positions),
@@ -1742,6 +1802,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::dflash_block(&**engine),
             Self::Dense(engine) => StepEngine::dflash_block(&**engine),
             Self::Encoder(engine) => StepEngine::dflash_block(&**engine),
+            Self::PostNorm(engine) => StepEngine::dflash_block(&**engine),
             Self::Whisper(engine) => StepEngine::dflash_block(&**engine),
             Self::Vision(engine) => StepEngine::dflash_block(&**engine),
             Self::Group(group) => group.engine.dflash_block(),
@@ -1848,6 +1909,9 @@ impl StepEngine for NvidiaResidentEngine {
                 StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
             }
             Self::Encoder(engine) => {
+                StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
+            }
+            Self::PostNorm(engine) => {
                 StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
             }
             Self::Whisper(engine) => {
@@ -2035,7 +2099,11 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::card_steps(&**engine),
             Self::Dense(engine) => StepEngine::card_steps(&**engine),
-            Self::Encoder(_) | Self::Whisper(_) | Self::Vision(_) | Self::Group(_) => None,
+            Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::Vision(_)
+            | Self::Group(_) => None,
         }
     }
 
@@ -2093,6 +2161,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => engine.card().reported_free().ok(),
             // the whole-input encoder maps no pool: its report names no cache
             Self::Encoder(engine) => engine.card().reported_free().ok(),
+            // the post-norm encoder maps no pool either
+            Self::PostNorm(engine) => engine.card().reported_free().ok(),
             _ => None,
         }
     }

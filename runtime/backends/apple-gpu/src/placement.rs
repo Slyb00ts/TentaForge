@@ -1274,9 +1274,11 @@ pub fn working_set(
 /// **The buffers of the post-norm encoder** (profile kind 15, `crate::post_norm`), in the order it allocates them: the
 /// sixteen bytes that stand in for the arena, the vectors it copies out of the constants (`(layers (9 hidden +
 /// feed_forward) + 2 hidden)` values: each layer's four attention biases, its two norms, its two feed-forward biases,
-/// and the embedding norm), and one pass's rows at `rows` rows rounded up to the product's tile of 64: the residual stream, the sum a norm reads, the query,
-/// key and value rows and the attention's context (`6 rows hidden` values), the feed-forward's wide rows (`rows
-/// feed_forward`), and the two row maps of two words a row. `None` past sixty-four bits.
+/// and the embedding norm), and one pass's rows: `rows` and the 32 a sequence's last attention tile reads past them
+/// (query, key and value rows the pass never writes, which the kernel leaves out of every live sum), rounded up to the
+/// product's tile of 64, for the residual stream, the sum a norm reads, the query, key and value rows and the
+/// attention's context (six of `hidden` values) and the feed-forward's wide rows (`feed_forward` values); the row map of
+/// two words a row; and the attention's tiles, at most one a row, of four words. `None` past sixty-four bits.
 #[must_use]
 pub fn post_norm_buffers(
     hidden: u64,
@@ -1288,13 +1290,13 @@ pub fn post_norm_buffers(
         .checked_mul(hidden.checked_mul(9)?.checked_add(feed_forward)?)?
         .checked_add(hidden.checked_mul(2)?)?
         .checked_mul(4)?;
-    // the product's tiles are 64 rows: the row buffers hold the rows rounded up to them
-    let tiled = rows.checked_next_multiple_of(64)?;
+    let tiled = rows.checked_add(32)?.checked_next_multiple_of(64)?;
     let narrow = tiled.checked_mul(hidden)?.checked_mul(4)?;
     let wide = tiled.checked_mul(feed_forward)?.checked_mul(4)?;
     let map = rows.checked_mul(8)?;
+    let tiles = rows.checked_mul(16)?;
     Some([
-        16, vectors, narrow, narrow, narrow, narrow, narrow, narrow, wide, map, map,
+        16, vectors, narrow, narrow, narrow, narrow, narrow, narrow, wide, map, tiles,
     ])
 }
 

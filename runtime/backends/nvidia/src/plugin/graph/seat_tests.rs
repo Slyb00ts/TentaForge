@@ -744,7 +744,7 @@ fn the_detectors_launches_are_the_loads_plan() {
                     | Which::ConvDirect3
                     | Which::ConvTile3(_)
                     | Which::ConvPointwise(_)
-                    | Which::ConvDepthwise3
+                    | Which::ConvDepthwise(..)
                     | Which::ConvMma(..)
             );
             tails += usize::from(conv && reads.len() > 3);
@@ -1349,11 +1349,11 @@ fn a_pad_read_as_its_convs_padding_answers_the_pads_bytes() {
                     [
                         Which::ConvDense,
                         Which::ConvTile3(kernels::Tile3 { stride: 1, .. }),
-                        Which::ConvDepthwise3,
+                        Which::ConvDepthwise([3, 3]),
                         Which::Conv,
                         Which::ConvDirect3,
                         Which::ConvTile3(kernels::Tile3 { stride: 2, .. }),
-                        Which::ConvDepthwise3,
+                        Which::ConvDepthwise([3, 3]),
                     ]
                 ),
                 "{without:?}"

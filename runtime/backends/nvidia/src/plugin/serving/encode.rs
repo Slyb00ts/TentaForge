@@ -21,9 +21,13 @@ pub(crate) struct NvidiaEncodeRequest {
 }
 
 impl<E: StepEngine> ServedModel<E> {
-    /// The longest input the engine encodes, zero for an engine that does not.
-    pub(crate) fn encode_window(&self) -> usize {
-        self.engine.encode_window()
+    /// The longest input the engine encodes (zero for an engine that does not), and whether it answers the first
+    /// position.
+    pub(crate) fn encode_window(&self) -> (usize, bool) {
+        (
+            self.engine.encode_window(),
+            self.engine.encodes_first_position(),
+        )
     }
 
     /// **`encode`**: answers one destination per input, in order; the count written.
@@ -75,6 +79,11 @@ impl<E: StepEngine> ServedModel<E> {
                 )
             })
             .collect();
+        if self.engine.admit_encode(&batch).is_err() {
+            return Err(NvidiaRefusal::InvalidCall(
+                "an encode input the model does not answer",
+            ));
+        }
         let answers = self
             .engine
             .encode_many(&batch)

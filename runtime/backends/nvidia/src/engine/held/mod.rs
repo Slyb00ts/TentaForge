@@ -122,6 +122,9 @@ pub fn weights_on_card_bytes(
     if crate::plugin::encoder_profile(profile) {
         return encoder_weights(tensors, integrated);
     }
+    if crate::plugin::post_norm_profile(profile) {
+        return crate::post_norm::weight_sizes(tensors).map(|sizes| held_bytes(sizes, integrated));
+    }
     if crate::plugin::dense_card_profile(profile) {
         return dense_weights(tensors, integrated);
     }

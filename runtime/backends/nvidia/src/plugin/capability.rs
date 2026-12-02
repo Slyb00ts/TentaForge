@@ -97,6 +97,9 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.model_encode = true;
     // ABI 19: the mean over every position of the normalised hidden states (Nemotron, EmbeddingGemma).
     capabilities.model_encode_mean = true;
+    // ABI 68: the first position's hidden row, laid out by the post-norm encoder alone (`crate::post_norm`); every other
+    // model answers the code UNSUPPORTED before any work.
+    capabilities.model_encode_first = true;
     capabilities.compute_precision = true;
     // ABI 31 group 32 (ADR-0060): the speech encoder's product kept in the seat (`crate::whisper`, `plugin::speech`); a model
     // with no cross-attention answers the region as none.

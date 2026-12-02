@@ -462,6 +462,7 @@ fn every_other_profile_is_refused() {
             "whisper-encoder-decoder",
             "qwen3vl-vision-tower",
             "piper-vits",
+            "post-norm-encoder",
         ]
         .contains(&profile.name)
         {

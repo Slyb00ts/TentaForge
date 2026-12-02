@@ -56,9 +56,11 @@ const COMPOSED_CONFIGURATION_DOMAIN: &str = "composed-configuration";
 /// loaded under a plan records it; version 12: the AMD tensor pair's exchange carries BF16 values by default; version 13: the
 /// AMD FP8 cache attention leaves each slice's record in half precision; version 14: the AMD FP8 cache attention cuts a
 /// stepping row into slices by its own length, doubling the slice past 128 on the pair's cards; version 15: past 256;
-/// version 16: an AMD hybrid tensor group of more than two cards exchanges BF16 values by default, summed by the rank tree),
+/// version 16: an AMD hybrid tensor group of more than two cards exchanges BF16 values by default, summed by the rank tree;
+/// version 17: the NVIDIA graph engine's matrix-unit Conv cuts a sum of 288 terms or more over few tiles of one image into shares and combines them
+/// in order, by the target's rows of `conv_mma_split_rule`, so a graph on `f16` operands sums in another order on sm_121a and sm_86),
 /// so a pin, a cache address or a persisted row from before the change never matches one after it.
-const COMPOSITION_VERSION: u32 = 16;
+const COMPOSITION_VERSION: u32 = 17;
 /// The domain a configuration pin recorded against an encoder's activation format is hashed under.
 const ACTIVATION_DOMAIN: &str = "encoder-activation";
 /// The domain a graph's configuration pin recorded against the format its convolutions multiply in is hashed under.

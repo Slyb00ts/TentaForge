@@ -111,3 +111,9 @@ pub(crate) fn dense_card_profile(profile: &str) -> bool {
 pub fn encoder_profile(profile: &str) -> bool {
     model_load::ENCODER_PROFILE_NAMES.contains(&profile)
 }
+
+/// **Whether a model of resident profile `profile` runs on the post-norm cross-encoder** (`post_norm::NvidiaPostNormEngine`).
+#[must_use]
+pub(crate) fn post_norm_profile(profile: &str) -> bool {
+    profile == model_load::NVIDIA_POST_NORM_PROFILE
+}

@@ -229,8 +229,33 @@ fn small_engine(
     crate::device::MetalBuffer,
     Vec<(String, Vec<f32>)>,
 ) {
+    small_engine_poisoned(device, window, None)
+}
+
+/// [`small_engine`], with the token table's row `poisoned` NaN where one is named: a sequence that holds that token has
+/// no number on any row.
+fn small_engine_poisoned(
+    device: &MetalDevice,
+    window: usize,
+    poisoned: Option<u32>,
+) -> (
+    PostNormEngine,
+    crate::device::MetalBuffer,
+    Vec<(String, Vec<f32>)>,
+) {
     let block = small();
-    let (spans, file, named) = seeded(&block);
+    let (spans, mut file, named) = seeded(&block);
+    if let Some(token) = poisoned {
+        let table = spans
+            .iter()
+            .find(|span| span.name == "token_embd.weight")
+            .expect("the token table");
+        let width = block.hidden as usize * 4;
+        let from = table.offset as usize + token as usize * width;
+        for word in file[from..from + width].as_chunks_mut::<4>().0 {
+            word.copy_from_slice(&f32::NAN.to_le_bytes());
+        }
+    }
     let (metadata, weights, constants) = image(block, &spans, &file);
     let mut arena = device.allocate(weights.len()).expect("the arena");
     arena.write(&weights).expect("the weights");
@@ -319,6 +344,58 @@ fn the_engine_answers_the_f64_definition_and_the_same_bits_in_any_pass() {
             assert_eq!(bits(answer), alone[index], "output {output} input {index}");
             assert_eq!(bits(&reversed[2 - index]), alone[index]);
         }
+    }
+}
+
+/// **A sequence with no number reaches no other sequence's rows**: a 45-token sequence (two steps of keys, its last
+/// simdgroup of queries past its end after five rows) answers the same bits alone, beside a sequence whose every row is NaN in the same call, and after a
+/// longer call of NaN rows has left them past the pass's end; the NaN sequence's own rows are NaN.
+///
+/// **Mutation caught.** A rescale applied to the queries past a sequence (a diagonal product over the whole fragment)
+/// lets `0 x NaN` reach the live rows.
+#[test]
+fn a_sequence_with_no_number_reaches_no_other_sequence() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let (mut engine, arena, _) = small_engine_poisoned(&device, 1100, Some(39));
+    let clean: Vec<u32> = (0..45).map(|i| (i * 5 + 1) % 39).collect();
+    let poisoned: Vec<u32> = (0..40).map(|i| if i == 3 { 39 } else { i % 39 }).collect();
+    for output in [
+        ENCODE_OUTPUT_FIRST_HIDDEN,
+        ENCODE_OUTPUT_HIDDEN,
+        ENCODE_OUTPUT_MEAN_HIDDEN,
+    ] {
+        let alone = engine
+            .encode(&device, &arena, 0, &[&clean], output)
+            .expect("alone")
+            .remove(0);
+        assert!(alone.iter().all(|value| value.is_finite()));
+        let beside = engine
+            .encode(&device, &arena, 0, &[&clean, &poisoned], output)
+            .expect("beside");
+        assert_eq!(
+            bits(&beside[0]),
+            bits(&alone),
+            "output {output} beside NaN rows"
+        );
+        assert!(beside[1].iter().all(|value| value.is_nan()));
+        let long: Vec<u32> = (0..600)
+            .map(|i| if i % 50 == 0 { 39 } else { i % 39 })
+            .collect();
+        engine
+            .encode(&device, &arena, 0, &[&long], output)
+            .expect("a long NaN pass");
+        let after = engine
+            .encode(&device, &arena, 0, &[&clean], output)
+            .expect("after")
+            .remove(0);
+        assert_eq!(
+            bits(&after),
+            bits(&alone),
+            "output {output} after stale NaN rows"
+        );
     }
 }
 
@@ -770,11 +847,11 @@ fn the_reranker_answers_the_reference_logits_through_group_20() {
     crate::executor::reset();
 }
 
-/// **Diagnostic: a batch of sixteen 512-token pairs through group 20** (ignored; a diagnostic of the word, not a gate
-/// and not an HTTP figure). Five calls after one warm call; each call's wall time and its rows a second.
+/// **Diagnostic: one and sixteen 512-token pairs through group 20** (ignored; a diagnostic of the word, not a gate and
+/// not an HTTP figure). For each, one warm call and five timed calls: each call's wall time and its rows a second.
 #[test]
 #[ignore = "reads the converted Polish reranker; a diagnostic rate"]
-fn diagnostic_a_batch_of_sixteen_512_token_pairs() {
+fn diagnostic_one_and_sixteen_512_token_pairs() {
     let _plugin = crate::executor::plugin_lock();
     let _device = DEVICE
         .lock()
@@ -789,17 +866,19 @@ fn diagnostic_a_batch_of_sixteen_512_token_pairs() {
             ids
         })
         .collect();
-    let slices: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
-    reranker.first_rows(&slices);
-    for call in 0..5 {
-        let started = std::time::Instant::now();
+    for pairs in [1_usize, 16] {
+        let slices: Vec<&[u32]> = inputs[..pairs].iter().map(Vec::as_slice).collect();
         reranker.first_rows(&slices);
-        let seconds = started.elapsed().as_secs_f64();
-        println!(
-            "post-norm-metal diagnostic call={call} pairs=16 tokens=512 seconds={seconds:.4} pairs_per_s={:.2} tokens_per_s={:.0}",
-            16.0 / seconds,
-            16.0 * 512.0 / seconds
-        );
+        for call in 0..5 {
+            let started = std::time::Instant::now();
+            reranker.first_rows(&slices);
+            let seconds = started.elapsed().as_secs_f64();
+            println!(
+                "post-norm-metal diagnostic call={call} pairs={pairs} tokens=512 seconds={seconds:.4} \
+                 tokens_per_s={:.0}",
+                pairs as f64 * 512.0 / seconds
+            );
+        }
     }
     drop(reranker);
     crate::executor::reset();

@@ -22,7 +22,7 @@ use tenta_backend_nvidia::emitter::kernels::graph_conv_mma::{
 };
 use tenta_backend_nvidia::emitter::kernels::graph_program::{
     CONVTRANSPOSE_PER_THREAD, ChainOp, ChainSrc, ChainStep, ConvVariant, GRAPH_KERNEL_BLOCK,
-    PointwiseTile, chain_f32, conv_dense_f32, conv_depthwise3_f32, conv_depthwise3_threads,
+    PointwiseTile, chain_f32, conv_dense_f32, conv_depthwise_f32, conv_depthwise_threads,
     conv_direct3_f32, conv_f32, conv_pointwise_f32, conv_threads, convtranspose_f32,
     convtranspose_threads, launch_config, sigmoid_f32,
 };
@@ -611,8 +611,8 @@ fn check_tail_kernel(
     Ok(())
 }
 
-/// **The depthwise Conv with a chain in its epilogue answers the plain depthwise Conv then the chain bit for bit**, over partial tiles, both strides and
-/// padding on any side.
+/// **The depthwise Conv with a chain in its epilogue answers the plain depthwise Conv then the chain bit for bit**, over partial tiles,
+/// kernels of 3x3, 5x5 and 1x7 dilated, both strides and padding on any side.
 ///
 /// **Mutation.** Read a per-filter input at the element index, drop the last tile column's guard, or stage a padding position as anything but `+0.0`:
 /// a comparison fails.
@@ -622,22 +622,41 @@ fn the_depthwise_tail_answers_the_conv_then_the_chain() {
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(card.info().compute_capability);
     let mut keep = Vec::new();
-    let plain = load(&card, conv_depthwise3_f32(target, None).unwrap(), &mut keep).unwrap();
-    // (n, c, h, w, stride, pads [top, left, bottom, right])
-    for (n, c, h, w, stride, pads) in [
-        (1_u64, 3_u64, 20_u64, 23_u64, 1_u64, [1_u64, 1, 1, 1]),
-        (2, 5, 37, 45, 1, [1, 1, 1, 1]),
-        (2, 4, 71, 133, 2, [0, 1, 1, 0]),
-        (1, 7, 9, 9, 2, [1, 1, 1, 1]),
-        (3, 2, 8, 33, 1, [0, 0, 0, 0]),
+    // (n, c, h, w, kernel, stride, dilation, pads [top, left, bottom, right])
+    for (n, c, h, w, kernel, stride, dilation, pads) in [
+        (
+            1_u64,
+            3_u64,
+            20_u64,
+            23_u64,
+            [3_u64, 3],
+            1_u64,
+            1_u64,
+            [1_u64, 1, 1, 1],
+        ),
+        (2, 5, 37, 45, [3, 3], 1, 1, [1, 1, 1, 1]),
+        (2, 4, 71, 133, [3, 3], 2, 1, [0, 1, 1, 0]),
+        (1, 7, 9, 9, [3, 3], 2, 1, [1, 1, 1, 1]),
+        (3, 2, 8, 33, [3, 3], 1, 1, [0, 0, 0, 0]),
+        (2, 6, 19, 30, [5, 5], 1, 1, [2, 2, 2, 2]),
+        (1, 3, 25, 41, [5, 5], 2, 1, [2, 2, 1, 1]),
+        (2, 5, 1, 300, [1, 7], 1, 4, [0, 12, 0, 12]),
     ] {
         let (ho, wo) = (
-            (h + pads[0] + pads[2] - 3) / stride + 1,
-            (w + pads[1] + pads[3] - 3) / stride + 1,
+            (h + pads[0] + pads[2] - (kernel[0] - 1) * dilation - 1) / stride + 1,
+            (w + pads[1] + pads[3] - (kernel[1] - 1) * dilation - 1) / stride + 1,
         );
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (c * 131 + h));
+        let taps = kernel[0] * kernel[1];
+        let kernel32 = [kernel[0] as u32, kernel[1] as u32];
+        let plain = load(
+            &card,
+            conv_depthwise_f32(target, kernel32, None).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (c * 131 + h + taps));
         let x: Vec<f32> = (0..n * c * h * w).map(|_| rng.unit() * 3.0).collect();
-        let wt: Vec<f32> = (0..c * 9).map(|_| rng.unit() * 0.5).collect();
+        let wt: Vec<f32> = (0..c * taps).map(|_| rng.unit() * 0.5).collect();
         let bias: Vec<f32> = (0..c).map(|_| rng.unit()).collect();
         let (xb, wb, bb) = (
             upload(&card, &x).unwrap(),
@@ -646,17 +665,20 @@ fn the_depthwise_tail_answers_the_conv_then_the_chain() {
         );
         let outputs = n * c * ho * wo;
         let words: Vec<u32> = [
-            c, h, w, c, 1, 1, 3, 3, ho, wo, pads[0], pads[1], stride, stride, 1, outputs, 1, 1,
+            c, h, w, c, 1, 1, kernel[0], kernel[1], ho, wo, pads[0], pads[1], stride, stride, 1,
+            outputs, dilation, dilation,
         ]
         .iter()
         .map(|v| *v as u32)
         .collect();
         check_tail_kernel(
             &card,
-            &format!("depthwise {n}x{c}x{h}x{w} stride {stride}"),
+            &format!(
+                "depthwise {n}x{c}x{h}x{w} kernel {kernel:?} stride {stride} dilation {dilation}"
+            ),
             &plain,
-            &|tail| conv_depthwise3_f32(target, Some(tail)).unwrap(),
-            (conv_depthwise3_threads(n * c, ho, wo), GRAPH_KERNEL_BLOCK),
+            &|tail| conv_depthwise_f32(target, kernel32, Some(tail)).unwrap(),
+            (conv_depthwise_threads(n * c, ho, wo), GRAPH_KERNEL_BLOCK),
             &[&xb, &wb, &bb],
             &words,
             outputs,
