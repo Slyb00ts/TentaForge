@@ -39,9 +39,13 @@ fn invalid(reason: impl Into<String>) -> CpuResidentError {
 /// The most workers one attention pass leases (its score buffers are charged for each).
 const ATTENTION_WORKERS: u64 = tenta_cpu_simd::pool::MAX_PARTICIPANTS as u64;
 
-/// Whether a profile kind is the dense decoder this module serves.
+/// Whether a profile kind is the dense decoder this module serves: Bielik's, and Gemma 4's text decoder (kind 16, the
+/// CPU oracle of the ADR-0016 amendment of 2026-12-02), whose program is the dense engine's with its own wave.
 pub(crate) const fn is_dense(kind: ResidentProfileKind) -> bool {
-    matches!(kind, ResidentProfileKind::DenseNative)
+    matches!(
+        kind,
+        ResidentProfileKind::DenseNative | ResidentProfileKind::Gemma4Text
+    )
 }
 
 /// The widths of a dense decoder's shape.
@@ -55,6 +59,10 @@ pub(crate) struct DenseWidths {
     pub head_dim: u64,
     pub kv_elements: u64,
     pub vocabulary: u64,
+    /// Every block of the model (the key/value pool's `layers` are its owning ones on a Gemma 4 model).
+    pub blocks: u64,
+    /// The per-layer input values a token carries through a step (Gemma 4's `layers × per_layer`, none on Bielik).
+    pub per_layer_inputs: u64,
 }
 
 impl DenseWidths {
@@ -68,18 +76,48 @@ impl DenseWidths {
     }
 }
 
-/// Whether a shape is one of the profile's closed shapes (the Bielik 7B or 11B).
+/// Whether a shape is one of the profiles' closed shapes (the Bielik 7B or 11B, Gemma 4 E2B).
 pub(crate) fn is_dense_shape(shape: &ModelShapeRepr) -> bool {
     dense_native_shapes()
         .iter()
         .any(|known| shape.is_exactly(known))
+        || gemma4_block(shape).is_some()
 }
 
-/// **The widths a snapshot's shape declares**, held to the profile's closed shapes.
+/// **The Gemma 4 block of a closed Gemma 4 shape** (`tenta_execution_artifact::gemma4_text_shapes`): the per-layer table
+/// the shape cannot carry (which layers own keys and values), `None` for every other shape.
+pub(crate) fn gemma4_block(
+    shape: &ModelShapeRepr,
+) -> Option<tenta_execution_artifact::Gemma4Metadata> {
+    tenta_execution_artifact::gemma4_text_shapes()
+        .ok()?
+        .into_iter()
+        .find(|(known, _)| shape.is_exactly(known))
+        .map(|(_, block)| block)
+}
+
+/// **The widths a snapshot's shape declares**, held to the profiles' closed shapes. A Gemma 4 shape's key/value pool is
+/// its owning layers alone (the shared layers read their producer's keys and values and hold no pool rows), each row the
+/// widest head's.
 pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuResidentError> {
+    if let Some(block) = gemma4_block(shape) {
+        return Ok(DenseWidths {
+            layers: u64::from(block.owning_layers()),
+            hidden: shape.hidden,
+            feed_forward: shape.feed_forward,
+            query_heads: shape.query_heads,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            kv_elements: shape.kv_elements,
+            vocabulary: shape.vocabulary,
+            blocks: shape.layers,
+            per_layer_inputs: shape.layers * u64::from(block.per_layer_input),
+        });
+    }
     if !is_dense_shape(shape) {
         return Err(invalid(
-            "the dense decoder serves the profile's closed shapes (Bielik 7B and 11B)",
+            "the dense decoder serves its profiles' closed shapes (Bielik 7B and 11B, Gemma 4 E2B); \
+             no other shape, Gemma 4 E4B among them, is admitted yet",
         ));
     }
     Ok(DenseWidths {
@@ -91,6 +129,8 @@ pub(crate) fn declared_shape(shape: &ModelShapeRepr) -> Result<DenseWidths, CpuR
         head_dim: shape.head_dim,
         kv_elements: shape.kv_elements,
         vocabulary: shape.vocabulary,
+        blocks: shape.layers,
+        per_layer_inputs: 0,
     })
 }
 
@@ -107,9 +147,9 @@ fn manifest_agrees(
         .find(|tensor| tensor.name == "token_embd.weight")
         .ok_or_else(|| invalid("the dense manifest has no token_embd.weight"))?;
     if embedding.dimensions != [widths.hidden, widths.vocabulary]
-        || has(&format!("blk.{}.attn_norm.weight", widths.layers))
+        || has(&format!("blk.{}.attn_norm.weight", widths.blocks))
         || !has("blk.0.attn_q.weight")
-        || !has(&format!("blk.{}.attn_q.weight", widths.layers - 1))
+        || !has(&format!("blk.{}.attn_q.weight", widths.blocks - 1))
     {
         return Err(invalid(
             "the dense manifest's tensors and the snapshot's shape disagree",
@@ -157,6 +197,17 @@ pub(crate) fn step_working_bytes(widths: &DenseWidths, positions: u64) -> Option
         widths.feed_forward.checked_mul(4)?,
         widths.kv_elements.checked_mul(2)?,
         widths.head_dim,
+        // a Gemma 4 row's per-layer inputs, its projection and its table row
+        widths.per_layer_inputs.checked_mul(3)?,
+        // and its query and attended rows (every query head of the widest head)
+        if widths.per_layer_inputs == 0 {
+            0
+        } else {
+            widths
+                .query_heads
+                .checked_mul(widths.head_dim)?
+                .checked_mul(2)?
+        },
     ]
     .into_iter()
     .try_fold(0_u64, u64::checked_add)?;
@@ -424,6 +475,15 @@ pub(crate) fn seal(
 ) -> Result<SealedDense, CpuResidentError> {
     let widths = declared_shape(&snapshot.shape)?;
     let mut program = DenseProgram::new(metadata, constants).map_err(|e| invalid(e.to_string()))?;
+    // the Gemma 4 oracle computes the dense decoder's one product, the integer one: its `Q4_0` planes have no exact
+    // `f32` product here
+    if program.gemma4.is_some() && compute == crate::encoder_int::Compute::Exact {
+        return Err(CpuResidentError::unsupported(
+            "the CPU Gemma 4 decoder computes the integer product alone (activations in Q8 blocks against the \
+             file's Q4_0 and Q6_K codes); a plan that asks the exact f32 product (`--prompt-precision exact`) is \
+             refused for it",
+        ));
+    }
     program.compute = compute;
     if program.layers() as u64 != widths.layers
         || program.hidden as u64 != widths.hidden

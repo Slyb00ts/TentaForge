@@ -1,0 +1,383 @@
+// =============================================================================
+// File: gemma4_engine_tests.rs
+// Description: The CPU Gemma 4 oracle's permanent controls: a seat's rows alone and inside a batch of three, the prefill skip's last rows, and every kernel set, over a small Gemma 4 image built through the profile's own metadata.
+// Example: cargo test -p tenta-backend-cpu gemma4_engine
+// =============================================================================
+
+use super::*;
+use crate::dense_engine::{DenseProgram, DenseRun};
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_execution_artifact::{
+    Gemma4Metadata, Gemma4SourceSpan, gemma4_destination, gemma4_embedding_scale_bits,
+    gemma4_layer_table, gemma4_resident_metadata, gemma4_source_names, gemma4_source_tensor,
+};
+
+/// A small Gemma 4: width 256, four query heads over one key/value head, heads of 64 sliding and 128 full, four layers
+/// (sliding, full, sliding, full) whose last two read layers 0 and 1, a window of 4 positions, per-layer inputs of 256.
+fn block() -> Gemma4Metadata {
+    Gemma4Metadata {
+        hidden: 256,
+        query_heads: 4,
+        kv_heads: 1,
+        vocabulary: 320,
+        context: 64,
+        sliding_window: 4,
+        per_layer_input: 256,
+        sliding_rope_base_bits: 10_000.0_f32.to_bits(),
+        full_rope_base_bits: 1_000_000.0_f32.to_bits(),
+        soft_cap_bits: 30.0_f32.to_bits(),
+        embedding_scale_bits: gemma4_embedding_scale_bits(256),
+        epsilon_bits: 1e-6_f32.to_bits(),
+        layers: gemma4_layer_table(
+            &[true, false, true, false],
+            2,
+            &[256, 256, 512, 512],
+            (64, 128),
+        )
+        .expect("the small table"),
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A value in `[-1, 1)`.
+    fn unit(&mut self) -> f32 {
+        (self.next() % 2001) as f32 / 1000.0 - 1.0
+    }
+}
+
+fn hash(name: &str, value: u8) -> ContentHash {
+    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+}
+
+fn half(value: f32) -> [u8; 2] {
+    tenta_quant::f32_to_fp16(value).to_le_bytes()
+}
+
+/// The bytes of a source of `length` bytes in `encoding`: `Q4_0` and `Q6_K` blocks of random codes under small scales,
+/// `F16` values of a small range, `F32` vectors near one (the rotary factors: a quarter ones, the rest 10^30).
+fn source_bytes(name: &str, encoding: u32, length: usize, rng: &mut Rng) -> Vec<u8> {
+    let mut bytes: Vec<u8> = (0..length).map(|_| (rng.next() >> 24) as u8).collect();
+    match encoding {
+        GEMMA4_Q6_K => {
+            for block in bytes.as_chunks_mut::<210>().0.iter_mut() {
+                block[208..210].copy_from_slice(&half(0.002));
+            }
+        }
+        GEMMA4_F16 => {
+            for value in bytes.as_chunks_mut::<2>().0.iter_mut() {
+                value.copy_from_slice(&half(rng.unit() * 0.1));
+            }
+        }
+        GEMMA4_F32 => {
+            let count = length / 4;
+            for (index, value) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let number = if name == "rope_freqs.weight" {
+                    if index < count / 4 { 1.0 } else { 1e30 }
+                } else if name.ends_with("layer_output_scale.weight") {
+                    0.75
+                } else {
+                    1.0 + rng.unit() * 0.25
+                };
+                value.copy_from_slice(&number.to_le_bytes());
+            }
+        }
+        _ => {
+            for block in bytes.as_chunks_mut::<18>().0.iter_mut() {
+                block[..2].copy_from_slice(&half(0.004 + (rng.next() % 8) as f32 * 0.001));
+            }
+        }
+    }
+    bytes
+}
+
+/// The small model's program, its weights arena and the per-source bytes it was built from.
+fn program() -> (DenseProgram, Vec<u8>) {
+    let block = block();
+    let mut rng = Rng(0x6e44_a4c0_ffee_0001);
+    let mut spans = Vec::new();
+    let mut at = 0_u64;
+    for name in gemma4_source_names(&block) {
+        let (dimensions, encoding) = gemma4_source_tensor(&block, &name).expect("a name");
+        let (.., length) = gemma4_destination(&name, &dimensions, encoding).expect("kept");
+        spans.push(Gemma4SourceSpan {
+            name,
+            offset: at,
+            length,
+            dimensions,
+            encoding,
+            content_hash: hash("tentaforge-model-source", 7),
+        });
+        at += length;
+    }
+    let metadata = gemma4_resident_metadata(
+        block,
+        hash("tentaforge-model-snapshot", 1),
+        &hash("tentaforge-model-source", 2),
+        &spans,
+    )
+    .expect("the small model's metadata");
+    let end = |span: u32| {
+        metadata
+            .sources
+            .iter()
+            .filter(|source| source.destination_span == span)
+            .map(|source| (source.destination_offset + source.destination_length) as usize)
+            .max()
+            .unwrap_or(0)
+    };
+    let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+    for source in &metadata.sources {
+        let bytes = source_bytes(
+            &source.name,
+            source.destination_encoding,
+            source.destination_length as usize,
+            &mut rng,
+        );
+        let into = if source.destination_span == 0 {
+            &mut weights
+        } else {
+            &mut constants
+        };
+        let start = source.destination_offset as usize;
+        into[start..start + bytes.len()].copy_from_slice(&bytes);
+    }
+    let program = DenseProgram::new(&metadata, &constants).expect("the small program");
+    program
+        .admit_arena(weights.len())
+        .expect("inside the arena");
+    (program, weights)
+}
+
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|value| value.to_bits()).collect()
+}
+
+const PROMPTS: [&[u32]; 3] = [
+    &[3, 17, 5, 201, 9, 44, 120],
+    &[250, 1, 1, 8, 63, 64, 65, 66, 300, 12, 7],
+    &[2, 105, 77],
+];
+const DECODES: [&[u32]; 3] = [&[44, 7, 120, 9], &[2, 99, 280, 3], &[11, 12, 13, 14]];
+
+/// Every logits row of each seat alone: its prompt, then its decode tokens one at a time.
+fn alone(program: &DenseProgram, weights: &[u8]) -> Vec<Vec<Vec<u32>>> {
+    let width = program.vocabulary;
+    PROMPTS
+        .iter()
+        .zip(DECODES)
+        .map(|(prompt, decode)| {
+            let mut seat = program.seat(32).expect("a seat");
+            let mut row = vec![0.0_f32; width];
+            program
+                .step(weights, &mut seat, prompt, 0, Some(&mut row))
+                .expect("a prompt");
+            let mut got = vec![bits(&row)];
+            for token in decode {
+                let at = seat.positions();
+                program
+                    .step(weights, &mut seat, &[*token], at, Some(&mut row))
+                    .expect("a decode token");
+                got.push(bits(&row));
+            }
+            got
+        })
+        .collect()
+}
+
+/// Every logits row of the three seats stepped together: the three prompts in one call, then each decode step's three
+/// tokens in one call.
+fn together(program: &DenseProgram, weights: &[u8]) -> Vec<Vec<Vec<u32>>> {
+    let width = program.vocabulary;
+    let mut seats = [
+        program.seat(32).expect("a seat"),
+        program.seat(32).expect("a seat"),
+        program.seat(32).expect("a seat"),
+    ];
+    let mut rows = [
+        vec![0.0_f32; width],
+        vec![0.0_f32; width],
+        vec![0.0_f32; width],
+    ];
+    let mut got = vec![Vec::new(), Vec::new(), Vec::new()];
+    for step in 0..=DECODES[0].len() {
+        let tokens: Vec<Vec<u32>> = (0..3)
+            .map(|seat| {
+                if step == 0 {
+                    PROMPTS[seat].to_vec()
+                } else {
+                    vec![DECODES[seat][step - 1]]
+                }
+            })
+            .collect();
+        let firsts: Vec<usize> = seats.iter().map(|seat| seat.positions()).collect();
+        let [a, b, c] = &mut seats;
+        let [ra, rb, rc] = &mut rows;
+        let mut runs = [
+            DenseRun {
+                seat: a,
+                tokens: &tokens[0],
+                first: firsts[0],
+                logits: Some(ra),
+            },
+            DenseRun {
+                seat: b,
+                tokens: &tokens[1],
+                first: firsts[1],
+                logits: Some(rb),
+            },
+            DenseRun {
+                seat: c,
+                tokens: &tokens[2],
+                first: firsts[2],
+                logits: Some(rc),
+            },
+        ];
+        program.admit_runs(&mut runs).expect("admitted");
+        program
+            .step_runs(weights, &mut runs)
+            .expect("a step of three");
+        for (seat, row) in rows.iter().enumerate() {
+            got[seat].push(bits(row));
+        }
+    }
+    got
+}
+
+fn body(program: &mut DenseProgram) -> &mut Gemma4Body {
+    program.gemma4.as_deref_mut().expect("a Gemma 4 program")
+}
+
+/// **A Gemma 4 seat's rows are the same bits alone and inside a batch of three** (the one-path rule, permanent): three
+/// seats of 7, 11 and 3 prompt tokens (past the window of 4, so the sliding layers cut every long row's view), each
+/// prefilled and decoded four tokens alone, then the three through shared calls; and a prompt cut into two chunks answers
+/// its last row's bits.
+///
+/// **Mutation caught:** a sliding row's view started at another row's window, a row's keys written to another seat's
+/// blocks or the producer's layer mistaken, a shared layer's rows gathered at another place, scratch shared across rows.
+#[test]
+fn a_gemma4_seats_rows_are_the_same_bits_alone_and_in_a_batch_of_three() {
+    let (program, weights) = program();
+    let solo = alone(&program, &weights);
+    assert!(solo[0][0].iter().any(|bits| *bits != 0), "a logits row");
+    assert_ne!(solo[0][0], solo[1][0], "two prompts answer two rows");
+    assert_eq!(
+        solo,
+        together(&program, &weights),
+        "alone against a batch of three"
+    );
+    let width = program.vocabulary;
+    let mut seat = program.seat(32).expect("a seat");
+    let mut row = vec![0.0_f32; width];
+    program
+        .step(&weights, &mut seat, &PROMPTS[1][..5], 0, None)
+        .expect("the first chunk");
+    program
+        .step(&weights, &mut seat, &PROMPTS[1][5..], 5, Some(&mut row))
+        .expect("the second chunk");
+    assert_eq!(bits(&row), solo[1][0], "a prompt in two chunks");
+}
+
+/// **The prefill skip keeps the last rows' bits** (decision 7 of the ADR-0016 amendment of 2026-12-02, permanent): with
+/// the skip on, a wave carries only the rows read through the shared layers; with it off, every row. Alone, in a batch
+/// of three and in a batch where one seat's prompt asks no logits (its rows end at the first shared layer), every row
+/// read is the same bits, and the seats' decode rows after it too (the skip writes the same keys and values).
+///
+/// **Mutation caught:** the skip's gather taking another row (the first of a run instead of its last), the skip placed
+/// before the last owning layer (a shared layer's producer left unwritten), a run that asks no logits stopping the wave
+/// for the others.
+#[test]
+fn the_prefill_skip_keeps_the_last_rows_bits() {
+    let (mut program, weights) = program();
+    let mut answers = Vec::new();
+    for skip in [true, false] {
+        body(&mut program).skip = skip;
+        let mut got = alone(&program, &weights);
+        got.extend(together(&program, &weights));
+        // a batch where the middle seat's prompt asks no logits, then all three decode
+        let width = program.vocabulary;
+        let mut seats = [
+            program.seat(32).expect("a seat"),
+            program.seat(32).expect("a seat"),
+            program.seat(32).expect("a seat"),
+        ];
+        let mut rows = [vec![0.0_f32; width], vec![0.0_f32; width]];
+        {
+            let [a, b, c] = &mut seats;
+            let [ra, rc] = &mut rows;
+            let mut runs = [
+                DenseRun {
+                    seat: a,
+                    tokens: PROMPTS[0],
+                    first: 0,
+                    logits: Some(ra),
+                },
+                DenseRun {
+                    seat: b,
+                    tokens: PROMPTS[1],
+                    first: 0,
+                    logits: None,
+                },
+                DenseRun {
+                    seat: c,
+                    tokens: PROMPTS[2],
+                    first: 0,
+                    logits: Some(rc),
+                },
+            ];
+            program.admit_runs(&mut runs).expect("admitted");
+            program
+                .step_runs(&weights, &mut runs)
+                .expect("a step of three");
+        }
+        let mut quiet = vec![bits(&rows[0]), bits(&rows[1])];
+        let mut row = vec![0.0_f32; width];
+        for (seat, decode) in seats.iter_mut().zip(DECODES) {
+            let at = seat.positions();
+            program
+                .step(&weights, seat, &decode[..1], at, Some(&mut row))
+                .expect("a decode token");
+            quiet.push(bits(&row));
+        }
+        got.push(quiet);
+        answers.push(got);
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the rows read with and without the skip"
+    );
+}
+
+/// **Every kernel set answers the same bits** (a CPU kernel set answers the scalar definition's at every SIMD level):
+/// the three seats alone and together at each kernel set of the machine, the integer products dispatched to it through
+/// `encoder_kernels::at_kernel_set` and the attention and the `F16` product through the program's ISA, against the first
+/// set (the scalar body).
+///
+/// **Mutation caught:** a kernel set's `Q4_0` unpack or its `Q8` quantiser reading another order, an attention body that
+/// sums a sliding view in another order at one level.
+#[test]
+fn a_gemma4_program_answers_one_set_of_bits_at_every_kernel_set() {
+    let (mut program, weights) = program();
+    let mut answers: Vec<(String, Vec<Vec<Vec<u32>>>)> = Vec::new();
+    for set in tenta_cpu_simd::Isa::configured().kernel_sets() {
+        program.isa = set;
+        let got = crate::encoder_kernels::at_kernel_set(set, || {
+            let mut got = alone(&program, &weights);
+            got.extend(together(&program, &weights));
+            got
+        });
+        answers.push((format!("{set:?}"), got));
+    }
+    let (first, definition) = &answers[0];
+    for (set, got) in &answers[1..] {
+        assert!(got == definition, "{set} against {first}");
+    }
+}

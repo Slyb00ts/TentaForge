@@ -1,0 +1,1038 @@
+// =============================================================================
+// File: gemma4_engine.rs
+// Description: The CPU oracle of Gemma 4's text decoder (profile kind 16, ADR-0016 amendment of 2026-12-02, slice 3): the dense decoder's seats, pool and words over a Gemma 4 program read from its resident image (Q4_0, Q6_K, F16 and F32 as the file stores them), its shared layers reading their producer's keys and values, the sliding window, and the prefill skip of decision 7.
+// Example: let program = DenseProgram::new(&metadata, &constants)?; // metadata carrying the Gemma 4 text block
+// =============================================================================
+
+//! **What this is.** The definition every GPU backend's Gemma 4 is held to (decision 9 of the amendment). It is a child
+//! of [`crate::dense_engine`]: a Gemma 4 load is a dense decoder's load (its seats, its key/value pool, its words and
+//! their claims are the dense decoder's), and only the program and its wave differ. The CPU does not serve Gemma 4 to
+//! users (the stage is GPU only); this engine is the oracle.
+//!
+//! **The model**, one token row at a time (every operation is the row's own; the products are the only operations that
+//! see several rows, and their reduction order does not depend on how many):
+//! - `h = E[tok] · s` with `E` the `Q6_K` word table and `s` the block's embedding scale (`√hidden` rounded to
+//!   `bfloat16`, 39.25 on E2B, as `transformers` computes it).
+//! - The per-layer inputs: `P[l] = (rms(W_ple·h · hidden^−½) · w_n + T[tok][l] · √per_layer) · 2^−½`, `W_ple` the `F16`
+//!   projection (its own exact product), `T` the `Q6_K` per-layer token table, `w_n` its norm.
+//! - Each layer: `x = rms(h)·w_attn`; `q = Q·x`, each head `rms(q)·w_q` then rotated; on a layer that owns keys and values
+//!   `k = K·x` (each head `rms(k)·w_k`, rotated) and `v = V·x` (each head `rms(v)`, no weight), written to the seat's
+//!   half-precision cache; attention over the producer layer's cache (a sliding layer sees its last `window`
+//!   positions, its own included), scale 1; `h += rms(O·a)·w_post_attn`; `h += rms(D·(gelu(G·x') ⊙ U·x'))·w_post_ffn`
+//!   with `x' = rms(h)·w_ffn`; `h += rms(Pr·(gelu(Gi·h) ⊙ P[l]))·w_post`; `h *= layer_output_scale`.
+//! - The logits of a row whose output is read: `E · rms(h)·w_out`, the tied head. The soft-cap `30·tanh(z/30)` is the
+//!   pick definition's (decision 8), not the engine's: the engine answers the raw head, and the greedy pick is the same.
+//!
+//! **The rotary** turns pairs `(i, i + half)` of each head (`rotate_half`). A sliding head turns every pair at
+//! `θ_s^(−2i/width)`; a full head at `θ_f^(−2i/width) / rope_freqs[i]`, whose factors leave 64 of E2B's 256 pairs turning
+//! and the rest at an angle of about `10^−30` (llama.cpp's reading of the same file). An angle is the position times the
+//! frequency in `f64`, its cosine and sine `tenta-cos` and `tenta-sin` v1, each rounded once
+//! ([`crate::hybrid_step::rotary_angles`]).
+//!
+//! **Products.** Every matrix is read in its file encoding: `Q4_0` and `Q6_K` by the integer product (each row's
+//! activations quantised to `Q8` blocks, 32 values for `Q4_0`, 256 for `Q6_K`; [`crate::encoder_int`]), the `F16`
+//! projection by the exact `f32` product. The dense decoder's rule is one product for a whole program, the integer one;
+//! a plan that asks the exact `f32` product for the `Q4_0` planes is refused by name at the seal.
+//!
+//! **The prefill skip (decision 7).** The layers past the last owning one write no state, so a wave carries through them
+//! only the rows whose output is read: the last row of a run that asks for its logits. A wave that reads none stops at
+//! the first shared layer. Every row's operations are its own, so the rows read answer the same bits with and without
+//! the skip (`gemma4_engine_tests::the_prefill_skip_keeps_the_last_rows_bits`).
+
+use super::{DenseProgram, DenseRun, PlaneRef, Segment, over_rows};
+use crate::dense_kernels::{Quant, dequantize_row, f16_bits, product, read_out, rms_norm, shared};
+use crate::encoder_int::{Activations, Compute, IntFormat, Job, PlaneGeometry, product_group};
+use crate::encoder_kernels::LeaseCapped as _;
+use crate::hybrid_step::{Attend, half_frequencies, rotary_angles};
+use crate::kv_arena::{KvRecord, KvRun, KvView, Reading, Side, Writing};
+use std::io;
+use std::ops::Range;
+use std::sync::atomic::Ordering;
+use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_cpu_simd::{Isa, WorkerPool};
+use tenta_execution_artifact::{
+    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, Gemma4Metadata, ResidentMetadata,
+};
+
+fn invalid(reason: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.into())
+}
+
+/// Bytes of one 256-column step of a `Q6_K` row.
+const Q6_K_STEP_BYTES: usize = 210;
+
+/// **A matrix of the weights arena**, as the integer product (or the `F16` product) reads it: row-major, its rows whole
+/// 256-column steps of its encoding.
+#[derive(Clone, Copy, Debug)]
+struct Plane {
+    geometry: PlaneGeometry,
+}
+
+impl Plane {
+    const fn rows(&self) -> usize {
+        self.geometry.rows
+    }
+
+    const fn columns(&self) -> usize {
+        self.geometry.columns
+    }
+
+    fn range(&self) -> io::Result<Range<usize>> {
+        let start = usize::try_from(self.geometry.offset)
+            .map_err(|_| invalid("a Gemma 4 plane lies past this host's addresses"))?;
+        let length = usize::try_from(self.geometry.length)
+            .map_err(|_| invalid("a Gemma 4 plane lies past this host's addresses"))?;
+        Ok(start..start + length)
+    }
+
+    fn bytes<'a>(&self, weights: &'a [u8]) -> io::Result<&'a [u8]> {
+        weights
+            .get(self.range()?)
+            .ok_or_else(|| invalid("a Gemma 4 plane lies outside the weights arena"))
+    }
+
+    /// The bytes of one row (a table row read by gather).
+    fn row<'a>(&self, weights: &'a [u8], row: usize) -> io::Result<&'a [u8]> {
+        let row_bytes = self.geometry.length as usize / self.rows().max(1);
+        let start = self.range()?.start + row * row_bytes;
+        weights
+            .get(start..start + row_bytes)
+            .ok_or_else(|| invalid("a Gemma 4 table row lies outside the weights arena"))
+    }
+
+    /// The activation blocks the integer product pairs with this plane.
+    fn format(&self) -> IntFormat {
+        if self.geometry.encoding == Q4_0_SOURCE {
+            IntFormat::Q8
+        } else {
+            IntFormat::Q6
+        }
+    }
+}
+
+/// One layer of the program.
+#[derive(Debug)]
+struct Layer {
+    sliding: bool,
+    /// The key/value layer it reads: itself where it owns them.
+    producer: usize,
+    /// The head width of its attention.
+    head: usize,
+    query: Plane,
+    /// An owning layer's key and value planes and its key norm.
+    key_value: Option<(Plane, Plane, Vec<f32>)>,
+    output: Plane,
+    gate: Plane,
+    up: Plane,
+    down: Plane,
+    input_gate: Plane,
+    projection: Plane,
+    attention_norm: Vec<f32>,
+    query_norm: Vec<f32>,
+    post_attention_norm: Vec<f32>,
+    feed_forward_norm: Vec<f32>,
+    post_feed_forward_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    output_scale: f32,
+}
+
+/// **What a Gemma 4 program holds beyond the dense decoder's figures.**
+#[derive(Debug)]
+pub(crate) struct Gemma4Body {
+    layers: Vec<Layer>,
+    /// The layers that own keys and values: the first ones, the key/value pool's layers.
+    owning: usize,
+    query_heads: usize,
+    kv_heads: usize,
+    window: usize,
+    per_layer: usize,
+    /// The `Q6_K` word table, also the tied head.
+    embedding: Plane,
+    /// The `Q6_K` per-layer token table, one row a token of every layer's per-layer input.
+    table: Plane,
+    /// The `F16` per-layer input projection.
+    projection: Plane,
+    projection_norm: Vec<f32>,
+    output_norm: Vec<f32>,
+    embedding_scale: f32,
+    epsilon: f32,
+    sliding_frequencies: Vec<f64>,
+    full_frequencies: Vec<f64>,
+    /// A head's worth of ones: the value norm, which has no weight.
+    ones: Vec<f32>,
+    copied: u64,
+    /// **Whether a wave carries only the rows read through the shared layers** (decision 7). Always on; a test turns it
+    /// off to hold the rows read to the bits of a wave that carries every row.
+    pub(crate) skip: bool,
+}
+
+/// Reads an image's sources by name, each held to its span, encoding and dimensions.
+struct Sources<'a> {
+    metadata: &'a ResidentMetadata,
+    constants: &'a [u8],
+    copied: u64,
+}
+
+impl Sources<'_> {
+    fn source(&self, name: &str) -> io::Result<&tenta_execution_artifact::ResidentMetadataSource> {
+        self.metadata
+            .sources
+            .iter()
+            .find(|source| source.name == name)
+            .ok_or_else(|| invalid(format!("the Gemma 4 image has no `{name}`")))
+    }
+
+    /// The matrix `name`: `rows` outputs of `columns` inputs in `encoding`, row-major in the weights span.
+    fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> io::Result<Plane> {
+        let source = self.source(name)?;
+        let step_bytes = match encoding {
+            Q4_0_SOURCE => crate::encoder_int::Q4_0_STEP_BYTES,
+            GEMMA4_Q6_K => Q6_K_STEP_BYTES,
+            GEMMA4_F16 => 2,
+            _ => {
+                return Err(invalid(
+                    "a Gemma 4 matrix encoding this engine does not read",
+                ));
+            }
+        };
+        let length = if encoding == GEMMA4_F16 {
+            rows * columns * 2
+        } else {
+            rows * (columns / 256) * step_bytes
+        };
+        // span 0: the image's weights
+        if source.destination_span != 0
+            || source.destination_encoding != encoding
+            || source.destination_rows as usize != rows
+            || source.destination_columns as usize != columns
+            || source.destination_row_padding != 0
+            || (encoding != GEMMA4_F16 && !columns.is_multiple_of(256))
+            || source.destination_length != length as u64
+        {
+            return Err(invalid(format!(
+                "`{name}` is not {rows} rows of {columns} columns in encoding {encoding}, row-major in whole steps"
+            )));
+        }
+        Ok(Plane {
+            geometry: PlaneGeometry {
+                encoding,
+                rows,
+                padding: 0,
+                columns,
+                block_bytes: step_bytes,
+                length: source.destination_length,
+                offset: source.destination_offset,
+            },
+        })
+    }
+
+    /// The `F32` vector `name` of `count` values, copied out of the constants span.
+    fn vector(&mut self, name: &str, count: usize) -> io::Result<Vec<f32>> {
+        let source = self.source(name)?;
+        let start = usize::try_from(source.destination_offset)
+            .map_err(|_| invalid(format!("`{name}` lies past this host's addresses")))?;
+        // span 1: the image's constants
+        if source.destination_span != 1
+            || source.destination_encoding != GEMMA4_F32
+            || source.destination_length != (count * 4) as u64
+        {
+            return Err(invalid(format!(
+                "`{name}` is not {count} F32 values in the constants span"
+            )));
+        }
+        let bytes = self
+            .constants
+            .get(start..start + count * 4)
+            .ok_or_else(|| invalid(format!("`{name}` lies past the constants span")))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error.to_string()))?;
+        out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word)),
+        );
+        self.copied += (count * 4) as u64;
+        Ok(out)
+    }
+}
+
+/// `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))`, the tanh GELU of the release (`gelu_pytorch_tanh`), in `f64` with
+/// `tenta-tanh` v1 and rounded once.
+fn gelu_tanh(value: f32) -> f32 {
+    const ROOT_TWO_OVER_PI: f64 = 0.797_884_560_802_865_4;
+    let x = f64::from(value);
+    (0.5 * x * (1.0 + tenta_numerics::tenta_tanh(ROOT_TWO_OVER_PI * (x + 0.044_715 * x * x * x))))
+        as f32
+}
+
+/// The rotary of every head of `row` (heads of `angles.len()` elements: the cosines then the sines of its pairs), pair
+/// `i` the elements `i` and `i + half`.
+fn rotate_halves(row: &mut [f32], angles: &[f32]) {
+    let half = angles.len() / 2;
+    let (cosines, sines) = angles.split_at(half);
+    for head in row.chunks_exact_mut(2 * half) {
+        let (low, high) = head.split_at_mut(half);
+        for (((a, b), cosine), sine) in low.iter_mut().zip(high.iter_mut()).zip(cosines).zip(sines)
+        {
+            let (x, y) = (*a, *b);
+            *a = x * cosine - y * sine;
+            *b = y * cosine + x * sine;
+        }
+    }
+}
+
+/// `body(row, values)` on every row of `out` (rows of `width`), cut over the pool for a wave of many rows.
+fn each_row(out: &mut [f32], width: usize, body: &(dyn Fn(usize, &mut [f32]) + Sync)) {
+    over_rows(out, width, &|first, piece| {
+        for (index, row) in piece.chunks_exact_mut(width).enumerate() {
+            body(first + index, row);
+        }
+    });
+}
+
+/// **The runs of a seat's layer seen from position `low` on**, renumbered from zero (a sliding row's window): a run
+/// that ends before `low` is left out, one that starts before it is cut at it (`row` elements a position).
+fn visible<'a>(runs: &[KvRun<'a>], low: usize, row: usize) -> Vec<KvRun<'a>> {
+    runs.iter()
+        .filter_map(|run| {
+            let end = run.first + run.cells.len() / row.max(1);
+            (end > low).then(|| {
+                let from = run.first.max(low);
+                KvRun {
+                    first: from - low,
+                    cells: &run.cells[(from - run.first) * row..],
+                }
+            })
+        })
+        .collect()
+}
+
+/// The rows of `from` (rows of `width`) at `keep`, in that order.
+fn gather(from: &[f32], width: usize, keep: &[usize]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(keep.len() * width);
+    for &row in keep {
+        out.extend_from_slice(&from[row * width..(row + 1) * width]);
+    }
+    out
+}
+
+impl DenseProgram {
+    /// **The program of a Gemma 4 text image**: every source the engine reads found by name and held to the block's
+    /// dimensions and the file's encodings; the matrices read in place from the weights arena, the vectors copied out of
+    /// the constants. The dense figures the seat words and the pricing read are the pool's: one layer an owning layer,
+    /// one key/value row of the widest head.
+    pub(crate) fn gemma4(metadata: &ResidentMetadata, constants: &[u8]) -> io::Result<Self> {
+        let block: &Gemma4Metadata = metadata
+            .gemma4
+            .as_ref()
+            .ok_or_else(|| invalid("a Gemma 4 image carries the Gemma 4 text block"))?;
+        block
+            .admit()
+            .map_err(|error| invalid(format!("the Gemma 4 block: {error}")))?;
+        let size = |value: u32| value as usize;
+        let (hidden, query_heads, kv_heads) = (
+            size(block.hidden),
+            size(block.query_heads),
+            size(block.kv_heads),
+        );
+        let (vocabulary, per_layer) = (size(block.vocabulary), size(block.per_layer_input));
+        let all = block.layers.len();
+        let owning = block.owning_layers() as usize;
+        let widest = block
+            .layers
+            .iter()
+            .map(|layer| size(layer.head_width))
+            .max()
+            .unwrap_or(0);
+        if !hidden.is_multiple_of(256) || !per_layer.is_multiple_of(256) || widest == 0 {
+            return Err(invalid(
+                "the CPU Gemma 4 engine runs widths of whole 256-column steps",
+            ));
+        }
+        let mut sources = Sources {
+            metadata,
+            constants,
+            copied: 0,
+        };
+        let mut layers = Vec::with_capacity(all);
+        let mut full_head = None;
+        let mut sliding_head = None;
+        for (index, row) in block.layers.iter().enumerate() {
+            let name = |suffix: &str| format!("blk.{index}.{suffix}");
+            let head = size(row.head_width);
+            let feed_forward = size(row.feed_forward);
+            let sliding = row.attention != GEMMA4_FULL_ATTENTION;
+            if sliding {
+                sliding_head = Some(head);
+            } else {
+                full_head = Some(head);
+            }
+            let producer = size(row.producer);
+            let owns = producer == index;
+            let queries = query_heads * head;
+            let keys = kv_heads * head;
+            let key_value = if owns {
+                Some((
+                    sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?,
+                    sources.vector(&name("attn_k_norm.weight"), head)?,
+                ))
+            } else {
+                None
+            };
+            let output_scale = sources.vector(&name("layer_output_scale.weight"), 1)?;
+            layers.push(Layer {
+                sliding,
+                producer,
+                head,
+                query: sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?,
+                key_value,
+                output: sources.matrix(
+                    &name("attn_output.weight"),
+                    Q4_0_SOURCE,
+                    hidden,
+                    queries,
+                )?,
+                gate: sources.matrix(
+                    &name("ffn_gate.weight"),
+                    Q4_0_SOURCE,
+                    feed_forward,
+                    hidden,
+                )?,
+                up: sources.matrix(&name("ffn_up.weight"), Q4_0_SOURCE, feed_forward, hidden)?,
+                down: sources.matrix(
+                    &name("ffn_down.weight"),
+                    Q4_0_SOURCE,
+                    hidden,
+                    feed_forward,
+                )?,
+                input_gate: sources.matrix(
+                    &name("inp_gate.weight"),
+                    Q4_0_SOURCE,
+                    per_layer,
+                    hidden,
+                )?,
+                projection: sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                attention_norm: sources.vector(&name("attn_norm.weight"), hidden)?,
+                query_norm: sources.vector(&name("attn_q_norm.weight"), head)?,
+                post_attention_norm: sources.vector(&name("post_attention_norm.weight"), hidden)?,
+                feed_forward_norm: sources.vector(&name("ffn_norm.weight"), hidden)?,
+                post_feed_forward_norm: sources.vector(&name("post_ffw_norm.weight"), hidden)?,
+                post_norm: sources.vector(&name("post_norm.weight"), hidden)?,
+                output_scale: output_scale[0],
+            });
+        }
+        if layers.iter().enumerate().any(|(index, layer)| {
+            if index < owning {
+                layer.producer != index
+            } else {
+                layer.producer >= owning
+            }
+        }) || layers
+            .iter()
+            .any(|layer| !(query_heads * layer.head).is_multiple_of(256))
+        {
+            return Err(invalid(
+                "a Gemma 4 layer's producer or head width is not one this engine reads",
+            ));
+        }
+        let embedding = sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?;
+        let table = sources.matrix(
+            tenta_execution_artifact::GEMMA4_TABLE_SOURCE,
+            GEMMA4_Q6_K,
+            vocabulary,
+            all * per_layer,
+        )?;
+        let projection = sources.matrix(
+            "per_layer_model_proj.weight",
+            GEMMA4_F16,
+            all * per_layer,
+            hidden,
+        )?;
+        let projection_norm = sources.vector("per_layer_proj_norm.weight", per_layer)?;
+        let output_norm = sources.vector("output_norm.weight", hidden)?;
+        let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
+            half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
+        });
+        let full_frequencies = match full_head {
+            Some(head) => {
+                let factors = sources.vector("rope_freqs.weight", head / 2)?;
+                half_frequencies(head, f32::from_bits(block.full_rope_base_bits))
+                    .into_iter()
+                    .zip(factors)
+                    .map(|(frequency, factor)| frequency / f64::from(factor))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let epsilon = f32::from_bits(block.epsilon_bits);
+        let body = Gemma4Body {
+            layers,
+            owning,
+            query_heads,
+            kv_heads,
+            window: size(block.sliding_window),
+            per_layer,
+            embedding,
+            table,
+            projection,
+            projection_norm,
+            output_norm: output_norm.clone(),
+            embedding_scale: f32::from_bits(block.embedding_scale_bits),
+            epsilon,
+            sliding_frequencies,
+            full_frequencies,
+            ones: vec![1.0; widest],
+            copied: sources.copied,
+            skip: true,
+        };
+        let embedding_offset = usize::try_from(embedding.geometry.offset)
+            .map_err(|_| invalid("the word table lies past this host's addresses"))?;
+        Ok(Self {
+            layers: Vec::new(),
+            kv_layers: owning,
+            head: PlaneRef {
+                quant: Quant::Q6K,
+                offset: embedding_offset,
+                rows: vocabulary,
+                columns: hidden,
+                geometry: embedding.geometry,
+            },
+            output_norm,
+            embedding_offset,
+            embedding_row_bytes: (hidden / 256) * Q6_K_STEP_BYTES,
+            vocabulary,
+            hidden,
+            feed_forward: block
+                .layers
+                .iter()
+                .map(|layer| size(layer.feed_forward))
+                .max()
+                .unwrap_or(0),
+            query_heads,
+            kv_heads,
+            head_dim: widest,
+            kv_elements: kv_heads * widest,
+            epsilon,
+            frequencies: Vec::new(),
+            isa: Isa::detect(),
+            // the dense decoder's one product: the integer one (the seal refuses a plan that asks the exact one)
+            compute: Compute::Int,
+            parts: std::sync::Mutex::new(Vec::new()),
+            parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
+            gemma4: Some(Box::new(body)),
+        })
+    }
+}
+
+impl Gemma4Body {
+    /// Every matrix lies inside a weights arena of `weights_len` bytes.
+    pub(crate) fn admit_arena(&self, weights_len: usize) -> io::Result<()> {
+        let mut planes = vec![self.embedding, self.table, self.projection];
+        for layer in &self.layers {
+            planes.extend([
+                layer.query,
+                layer.output,
+                layer.gate,
+                layer.up,
+                layer.down,
+                layer.input_gate,
+                layer.projection,
+            ]);
+            if let Some((key, value, _)) = &layer.key_value {
+                planes.extend([*key, *value]);
+            }
+        }
+        for plane in planes {
+            if plane.range()?.end > weights_len {
+                return Err(invalid("a Gemma 4 plane lies outside the weights arena"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes the program copied out of the constants span.
+    pub(crate) const fn copied_bytes(&self) -> u64 {
+        self.copied
+    }
+
+    /// **Several integer products of one input as one pool step**: the input quantised once for each activation class
+    /// the planes read (`Q8` blocks of 32 for `Q4_0`, of 256 for `Q6_K`), the answers token-major into `outs`.
+    fn products(
+        weights: &[u8],
+        planes: &[&Plane],
+        input: &[f32],
+        count: usize,
+        outs: &mut [&mut Vec<f32>],
+    ) -> io::Result<()> {
+        let columns = planes.first().map_or(0, |plane| plane.columns());
+        let mut quantised: Vec<(IntFormat, Activations)> = Vec::with_capacity(2);
+        for plane in planes {
+            let format = plane.format();
+            if !quantised.iter().any(|(held, _)| *held == format) {
+                quantised.push((
+                    format,
+                    Activations::quantise(input, count, columns, format)?,
+                ));
+            }
+        }
+        for (plane, out) in planes.iter().zip(outs.iter_mut()) {
+            out.clear();
+            out.resize(count * plane.rows(), 0.0);
+        }
+        let mut jobs = Vec::with_capacity(planes.len());
+        for (plane, out) in planes.iter().zip(outs.iter_mut()) {
+            let activations = quantised
+                .iter()
+                .find(|(held, _)| *held == plane.format())
+                .map(|(_, activations)| activations)
+                .ok_or_else(|| invalid("a plane's activations were not quantised"))?;
+            jobs.push(Job::over(
+                &plane.geometry,
+                weights,
+                0,
+                plane.rows(),
+                activations,
+                out.as_mut_slice(),
+                None,
+            )?);
+        }
+        product_group(&jobs)
+    }
+
+    /// `rms(row) · weight` of every row of `state` (rows of `weight.len()`) into a new buffer.
+    fn normed(&self, state: &[f32], weight: &[f32]) -> Vec<f32> {
+        let width = weight.len();
+        let mut out = vec![0.0_f32; state.len()];
+        each_row(&mut out, width, &|row, to| {
+            rms_norm(
+                &state[row * width..(row + 1) * width],
+                weight,
+                self.epsilon,
+                to,
+            );
+        });
+        out
+    }
+
+    /// `state += rms(update) · weight`, row by row.
+    fn add_normed(&self, state: &mut [f32], update: &[f32], weight: &[f32]) {
+        let width = weight.len();
+        each_row(state, width, &|row, to| {
+            let mut normed = vec![0.0_f32; width];
+            rms_norm(
+                &update[row * width..(row + 1) * width],
+                weight,
+                self.epsilon,
+                &mut normed,
+            );
+            for (value, add) in to.iter_mut().zip(&normed) {
+                *value += *add;
+            }
+        });
+    }
+
+    /// The per-layer inputs of the wave's rows: every layer's `per_layer` values a row (decision of the amendment's
+    /// context: `P = (rms(W·h·hidden^−½)·w + T[tok]·√per_layer)·2^−½`).
+    fn per_layer_inputs(
+        &self,
+        program: &DenseProgram,
+        weights: &[u8],
+        state: &[f32],
+        tokens: &[u32],
+    ) -> io::Result<Vec<f32>> {
+        let count = tokens.len();
+        let width = self.layers.len() * self.per_layer;
+        let cells = shared(count * width);
+        product(
+            program.isa,
+            Quant::F16,
+            self.projection.bytes(weights)?,
+            width,
+            program.hidden,
+            state,
+            count,
+            &cells,
+        );
+        let mut projected = vec![0.0_f32; count * width];
+        read_out(&cells, &mut projected);
+        let scale = (1.0 / (program.hidden as f64).sqrt()) as f32;
+        let token_scale = (self.per_layer as f64).sqrt() as f32;
+        let half = std::f64::consts::FRAC_1_SQRT_2 as f32;
+        let mut tables = vec![0.0_f32; count * width];
+        for (row, token) in tokens.iter().enumerate() {
+            dequantize_row(
+                Quant::Q6K,
+                self.table.row(weights, *token as usize)?,
+                &mut tables[row * width..(row + 1) * width],
+            );
+        }
+        let mut out = vec![0.0_f32; count * width];
+        let per_layer = self.per_layer;
+        each_row(&mut out, width, &|row, to| {
+            let mut scaled = vec![0.0_f32; per_layer];
+            let mut normed = vec![0.0_f32; per_layer];
+            for layer in 0..self.layers.len() {
+                let at = row * width + layer * per_layer;
+                for (to, from) in scaled.iter_mut().zip(&projected[at..at + per_layer]) {
+                    *to = *from * scale;
+                }
+                rms_norm(&scaled, &self.projection_norm, self.epsilon, &mut normed);
+                for ((to, normed), table) in to[layer * per_layer..(layer + 1) * per_layer]
+                    .iter_mut()
+                    .zip(&normed)
+                    .zip(&tables[at..at + per_layer])
+                {
+                    *to = (*normed + *table * token_scale) * half;
+                }
+            }
+        });
+        Ok(out)
+    }
+
+    /// **The attention of `rows`** (each its run's seat and its position) over key/value layer `layer`: every head of
+    /// `head` elements reads its key/value head, a sliding layer the last `window` positions of the row (its own
+    /// included), every other the whole context; the scores through the sixteen lanes and the fixed tree, scale 1, the
+    /// values summed in ascending position ([`Attend`], the dense decoder's). A sliding row's view starts at its first
+    /// visible position, so its scores and sums are the kernel's over exactly those positions.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        program: &DenseProgram,
+        query: &[f32],
+        records: &[&KvRecord],
+        rows: &[(usize, usize)],
+        layer: usize,
+        head: usize,
+        window: Option<usize>,
+    ) -> io::Result<Vec<f32>> {
+        let heads = self.query_heads;
+        let width = heads * head;
+        let row_elements = program.kv_elements;
+        let reading = Reading::of(records.iter().copied())?;
+        let blocks = records
+            .iter()
+            .map(|record| {
+                Ok((
+                    reading.runs(record, layer, Side::Keys)?,
+                    reading.runs(record, layer, Side::Values)?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let out = shared(rows.len() * width);
+        let group = heads / self.kv_heads;
+        let longest = rows
+            .iter()
+            .map(|row| window.map_or(row.1 + 1, |window| (row.1 + 1).min(window)))
+            .max()
+            .unwrap_or(1);
+        let mut lease = WorkerPool::global().lease_for_rows(
+            rows.len()
+                .saturating_mul(heads)
+                .saturating_mul(longest)
+                .saturating_mul(head)
+                .saturating_mul(2),
+            rows.len(),
+        );
+        lease.run(rows.len() * heads, &|task| {
+            let (row, index) = (task / heads, task % heads);
+            let (run, position) = rows[row];
+            let low = window.map_or(0, |window| (position + 1).saturating_sub(window));
+            let context = position + 1 - low;
+            let (keys, values) = (
+                visible(&blocks[run].0, low, row_elements),
+                visible(&blocks[run].1, low, row_elements),
+            );
+            let mut scores = vec![0.0_f32; context];
+            let mut result = vec![0.0_f32; head];
+            let at = row * width + index * head;
+            program.isa.dispatch(Attend {
+                query: &query[at..at + head],
+                gate: None,
+                keys: KvView {
+                    runs: &keys,
+                    row: row_elements,
+                },
+                values: KvView {
+                    runs: &values,
+                    row: row_elements,
+                },
+                offset: (index / group) * head,
+                context,
+                scale: 1.0,
+                scores: &mut scores,
+                accumulator: &mut result,
+            });
+            for (element, value) in result.iter().enumerate() {
+                out[at + element].store(value.to_bits(), Ordering::Relaxed);
+            }
+        });
+        let mut plain = vec![0.0_f32; rows.len() * width];
+        read_out(&out, &mut plain);
+        Ok(plain)
+    }
+
+    /// **One wave of a Gemma 4 program**: the segments' rows (at most [`super::MAX_STEP_TOKENS`]) through every layer,
+    /// the rows read through the shared layers alone (decision 7), and the logits of every run whose last token is in
+    /// this wave and which asks for them.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn wave(
+        &self,
+        program: &DenseProgram,
+        weights: &[u8],
+        runs: &mut [DenseRun<'_>],
+        wave: &[Segment],
+    ) -> io::Result<()> {
+        if runs.iter().any(|run| run.seat.kv.on_tier()) {
+            return Err(invalid(
+                "the CPU Gemma 4 oracle reads no key/value tier: a seat with blocks on the disk tier steps once they are filled back",
+            ));
+        }
+        let hidden = program.hidden;
+        let count: usize = wave.iter().map(|segment| segment.len).sum();
+        // each row: its run, its absolute position, its token
+        let mut rows = Vec::with_capacity(count);
+        let mut tokens = Vec::with_capacity(count);
+        for segment in wave {
+            let run = &runs[segment.run];
+            let first = run.first + segment.start;
+            for offset in 0..segment.len {
+                rows.push((segment.run, first + offset));
+            }
+            tokens.extend_from_slice(&run.tokens[segment.start..segment.start + segment.len]);
+        }
+        // the rows whose output is read: a segment that ends its run, of a run that asks for its logits
+        let mut deciding = Vec::new();
+        let mut end = 0;
+        for segment in wave {
+            end += segment.len;
+            let run = &runs[segment.run];
+            if segment.start + segment.len == run.tokens.len() && run.logits.is_some() {
+                deciding.push((segment.run, end - 1));
+            }
+        }
+        let mut state = vec![0.0_f32; count * hidden];
+        for (row, token) in tokens.iter().enumerate() {
+            let to = &mut state[row * hidden..(row + 1) * hidden];
+            dequantize_row(
+                Quant::Q6K,
+                self.embedding.row(weights, *token as usize)?,
+                to,
+            );
+            for value in to.iter_mut() {
+                *value *= self.embedding_scale;
+            }
+        }
+        let width = self.layers.len() * self.per_layer;
+        let mut inputs = self.per_layer_inputs(program, weights, &state, &tokens)?;
+        let angles_of = |frequencies: &[f64], rows: &[(usize, usize)]| {
+            let pairs = frequencies.len();
+            let mut angles = vec![0.0_f32; rows.len() * 2 * pairs];
+            for (row, (_, position)) in rows.iter().enumerate() {
+                rotary_angles(
+                    frequencies,
+                    *position,
+                    &mut angles[row * 2 * pairs..(row + 1) * 2 * pairs],
+                );
+            }
+            angles
+        };
+        // the global rows the state holds now (every row, until the skip keeps the rows read)
+        let mut current: Vec<usize> = (0..count).collect();
+        let mut held_rows = rows.clone();
+        let mut sliding_angles = angles_of(&self.sliding_frequencies, &held_rows);
+        let mut full_angles = angles_of(&self.full_frequencies, &held_rows);
+        let (mut query, mut key, mut value) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut projected, mut gate, mut up) = (Vec::new(), Vec::new(), Vec::new());
+        let mut stopped = false;
+        for (ordinal, layer) in self.layers.iter().enumerate() {
+            if ordinal == self.owning && self.skip {
+                // decision 7: past the last owning layer only the rows read go on
+                let keep: Vec<usize> = deciding.iter().map(|(_, row)| *row).collect();
+                if keep.is_empty() {
+                    stopped = true;
+                    break;
+                }
+                let places: Vec<usize> = keep
+                    .iter()
+                    .map(|row| current.iter().position(|held| held == row))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| invalid("a row read is not one the wave holds"))?;
+                state = gather(&state, hidden, &places);
+                inputs = gather(&inputs, width, &places);
+                sliding_angles =
+                    gather(&sliding_angles, self.sliding_frequencies.len() * 2, &places);
+                full_angles = gather(&full_angles, self.full_frequencies.len() * 2, &places);
+                held_rows = keep.iter().map(|row| rows[*row]).collect();
+                current = keep;
+            }
+            let n = current.len();
+            let head = layer.head;
+            let queries = self.query_heads * head;
+            let kv_width = self.kv_heads * head;
+            let angles = if layer.sliding {
+                &sliding_angles
+            } else {
+                &full_angles
+            };
+            let pairs2 = angles.len() / n.max(1);
+            let normed = self.normed(&state, &layer.attention_norm);
+            match &layer.key_value {
+                Some((key_plane, value_plane, _)) => Self::products(
+                    weights,
+                    &[&layer.query, key_plane, value_plane],
+                    &normed,
+                    n,
+                    &mut [&mut query, &mut key, &mut value],
+                )?,
+                None => Self::products(weights, &[&layer.query], &normed, n, &mut [&mut query])?,
+            }
+            each_row(&mut query, queries, &|row, to| {
+                let mut normed = vec![0.0_f32; head];
+                for one in to.chunks_exact_mut(head) {
+                    rms_norm(one, &layer.query_norm, self.epsilon, &mut normed);
+                    one.copy_from_slice(&normed);
+                }
+                rotate_halves(to, &angles[row * pairs2..(row + 1) * pairs2]);
+            });
+            if let Some((_, _, key_norm)) = &layer.key_value {
+                each_row(&mut key, kv_width, &|row, to| {
+                    let mut normed = vec![0.0_f32; head];
+                    for one in to.chunks_exact_mut(head) {
+                        rms_norm(one, key_norm, self.epsilon, &mut normed);
+                        one.copy_from_slice(&normed);
+                    }
+                    rotate_halves(to, &angles[row * pairs2..(row + 1) * pairs2]);
+                });
+                let ones = &self.ones[..head];
+                each_row(&mut value, kv_width, &|_, to| {
+                    let mut normed = vec![0.0_f32; head];
+                    for one in to.chunks_exact_mut(head) {
+                        rms_norm(one, ones, self.epsilon, &mut normed);
+                        one.copy_from_slice(&normed);
+                    }
+                });
+                // the keys and values of every row of the wave (an owning layer runs before any skip), rounded to half
+                // precision, at their positions of the producer's layer
+                let mut written: Vec<Range<usize>> = vec![0..0; runs.len()];
+                for segment in wave {
+                    let first = runs[segment.run].first + segment.start;
+                    written[segment.run] = first..first + segment.len;
+                }
+                let writes: Vec<(&KvRecord, Range<usize>)> = runs
+                    .iter()
+                    .zip(written)
+                    .map(|(run, positions)| (&run.seat.kv, positions))
+                    .collect();
+                let mut writing = Writing::of(&writes)?;
+                let mut blocks = writing.blocks_mut(&writes, layer.producer)?;
+                for (row, (run, position)) in held_rows.iter().enumerate() {
+                    let blocks = &mut blocks[*run];
+                    for (side, from) in [(Side::Keys, &key), (Side::Values, &value)] {
+                        let target = blocks
+                            .position(side, *position, program.kv_elements)
+                            .ok_or_else(|| invalid("a row past the blocks its wave writes"))?;
+                        for (target, from) in target[..kv_width]
+                            .iter_mut()
+                            .zip(&from[row * kv_width..(row + 1) * kv_width])
+                        {
+                            *target = f16_bits(*from);
+                        }
+                    }
+                }
+            }
+            let records: Vec<&KvRecord> = runs.iter().map(|run| &run.seat.kv).collect();
+            let attended = self.attend(
+                program,
+                &query,
+                &records,
+                &held_rows,
+                layer.producer,
+                head,
+                layer.sliding.then_some(self.window),
+            )?;
+            Self::products(
+                weights,
+                &[&layer.output],
+                &attended,
+                n,
+                &mut [&mut projected],
+            )?;
+            self.add_normed(&mut state, &projected, &layer.post_attention_norm);
+            let normed = self.normed(&state, &layer.feed_forward_norm);
+            Self::products(
+                weights,
+                &[&layer.gate, &layer.up],
+                &normed,
+                n,
+                &mut [&mut gate, &mut up],
+            )?;
+            let feed_forward = layer.gate.rows();
+            each_row(&mut gate, feed_forward, &|row, to| {
+                let up = &up[row * feed_forward..(row + 1) * feed_forward];
+                for (value, up) in to.iter_mut().zip(up) {
+                    *value = gelu_tanh(*value) * *up;
+                }
+            });
+            Self::products(weights, &[&layer.down], &gate, n, &mut [&mut projected])?;
+            self.add_normed(&mut state, &projected, &layer.post_feed_forward_norm);
+            // the per-layer input: gelu(Gi·h) ⊙ P[l], projected, normed and added
+            let mut gated = Vec::new();
+            Self::products(weights, &[&layer.input_gate], &state, n, &mut [&mut gated])?;
+            let per_layer = self.per_layer;
+            each_row(&mut gated, per_layer, &|row, to| {
+                let input = &inputs[row * width + ordinal * per_layer..][..per_layer];
+                for (value, input) in to.iter_mut().zip(input) {
+                    *value = gelu_tanh(*value) * *input;
+                }
+            });
+            Self::products(
+                weights,
+                &[&layer.projection],
+                &gated,
+                n,
+                &mut [&mut projected],
+            )?;
+            self.add_normed(&mut state, &projected, &layer.post_norm);
+            for value in &mut state {
+                *value *= layer.output_scale;
+            }
+        }
+        if !stopped && !deciding.is_empty() {
+            let places: Vec<usize> = deciding
+                .iter()
+                .map(|(_, row)| current.iter().position(|held| held == row))
+                .collect::<Option<_>>()
+                .ok_or_else(|| invalid("a row read is not one the wave holds"))?;
+            let finals = self.normed(&gather(&state, hidden, &places), &self.output_norm);
+            let mut all = Vec::new();
+            Self::products(
+                weights,
+                &[&self.embedding],
+                &finals,
+                deciding.len(),
+                &mut [&mut all],
+            )?;
+            for ((run, _), row) in deciding.iter().zip(all.chunks_exact(self.embedding.rows())) {
+                if row.iter().any(|value| !value.is_finite()) {
+                    return Err(invalid("a logits row is not finite"));
+                }
+                if let Some(target) = runs[*run].logits.as_deref_mut() {
+                    target.copy_from_slice(row);
+                }
+            }
+        }
+        for segment in wave {
+            let run = &mut runs[segment.run];
+            run.seat.held = run.first + segment.start + segment.len;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "gemma4_engine_tests.rs"]
+mod tests;

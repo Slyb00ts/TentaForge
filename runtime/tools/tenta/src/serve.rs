@@ -3210,6 +3210,9 @@ pub struct ServingPorts {
     /// that declares a response format on one of those is refused with that sentence rather than
     /// answered without the shape it asked for.
     vocabulary: Option<SharedVocabulary>,
+    /// **Whether the admitted model answers greedy requests only**: a Gemma 4 text model, whose soft-cap no sampled
+    /// pick definition carries yet (`tenta_serving::gemma4_artifact::gemma4_admits_draw`).
+    greedy_only: bool,
     /// What an encoder request is answered with. [`EncoderDeclaration::None`] unless the admitted
     /// model is an encoder (TF-P02-079).
     encoder: EncoderDeclaration,
@@ -3531,6 +3534,7 @@ impl ServingPorts {
                 SharedVocabulary::of_model(model)
                     .map_err(|cause| io::Error::other(cause.to_string()))?,
             ),
+            greedy_only: tenta_serving::gemma4_artifact::is_gemma4_text(model.profile()),
             encoder,
             embedding_projection: if encoder == EncoderDeclaration::ProjectedMeanPooling {
                 Some(
@@ -3663,6 +3667,7 @@ impl ServingPorts {
             // response format on this composition is refused, and that is the honest answer: there
             // is nothing here whose bytes a constraint could be a statement about.
             vocabulary: None,
+            greedy_only: false,
             encoder: EncoderDeclaration::None,
             embedding_projection: None,
             listwise_projector: None,
@@ -4189,10 +4194,14 @@ fn assemble_runtime(
     // The vocabulary a constrained request is compiled against, taken once here and shared by every
     // request the composition answers. `None` on a composition with no model file.
     let vocabulary = ports_bag.vocabulary.clone();
+    let greedy_only = ports_bag.greedy_only;
     let runtime = ExecutorFlowRuntime::over(
         executor,
         ports_bag.clock,
         Box::new(move |parameters| {
+            if greedy_only {
+                tenta_serving::gemma4_artifact::gemma4_admits_draw(parameters)?;
+            }
             let transforms = OrderedTransforms::for_request(
                 program,
                 parameters,
@@ -10403,6 +10412,69 @@ pub(crate) mod tests {
         )?
         .remove(0);
         Ok((served, executor))
+    }
+
+    /// **A greedy-only model (Gemma 4 text) refuses its file's sampled defaults by name through the binary's own wiring**
+    /// (decision 8 of the ADR-0016 amendment of 2026-12-02 not landed): over the same `serve_through_entry`, with the
+    /// file's declared `general.sampling.*` (temperature 1.0, top_k 64, top_p 0.95, Gemma 4 E2B's) merged under the
+    /// request, a request naming no sampling is refused with the sentence; one asking temperature 0 is served; and a
+    /// model that is not greedy-only, under the same declared defaults, is served (sampled).
+    ///
+    /// **Mutation caught:** the composition's check dropped (the plain request drawn from the raw head), the check run
+    /// before the declared defaults merge (the plain request served greedily).
+    #[test]
+    fn a_greedy_only_model_refuses_its_files_sampled_defaults_through_the_wiring() {
+        let declared = tenta_serving::DeclaredSampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(64),
+            ..tenta_serving::DeclaredSampling::default()
+        };
+        let run = |greedy_only: bool, sampling: RequestedSampling| {
+            let executor = Rc::new(RefCell::new(
+                ScriptedExecutor::over(SPELLINGS, END_OF_SEQUENCE, vec![0, 1, 2, 3, 4])
+                    .expect("a scripted executor"),
+            ));
+            let mut bag = ports();
+            bag.sampling = declared;
+            bag.greedy_only = greedy_only;
+            serve_through_entry(
+                &bag,
+                executor as tenta_serving::SharedExecutor,
+                versions(),
+                &PassRuntime::default(),
+                tenta_serving::concurrent::BackendRules::UNBATCHED,
+                &[0, 1, 2],
+                4,
+                Selection::Greedy,
+                DeclaredFraming::of_token_identifiers(),
+                None,
+                sampling,
+                MaxOutputTokens::default(),
+                1,
+            )
+            .map(|mut served| served.remove(0))
+        };
+        let refused =
+            run(true, RequestedSampling::none()).expect_err("the file's sampled defaults");
+        assert!(
+            refused
+                .to_string()
+                .contains(tenta_serving::gemma4_artifact::GEMMA4_SAMPLED_NOT_LANDED),
+            "{refused}"
+        );
+        let greedy = run(
+            true,
+            RequestedSampling {
+                temperature_milli: Some(0),
+                ..RequestedSampling::none()
+            },
+        )
+        .expect("a request with temperature 0 is served");
+        assert_eq!(greedy.sampling_program, "greedy");
+        let other =
+            run(false, RequestedSampling::none()).expect("another model's sampled defaults");
+        assert_ne!(other.sampling_program, "greedy");
     }
 
     /// **A character spelled across two committed tokens comes out of the binary's own wiring.**

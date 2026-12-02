@@ -393,6 +393,8 @@ impl Activations {
 /// [`unpack`] are compiled with the level's vector instructions. The integers are the scalar unpack's at every level.
 struct UnpackTile<'a> {
     format: IntFormat,
+    /// The plane's blocks are the file's `Q4_0` ([`unpack_q4_0`]), each 256-column step answered as a resident `Q8` step.
+    q4_0: bool,
     raw: bool,
     plane: &'a [u8],
     first_row: usize,
@@ -407,6 +409,9 @@ impl UnpackTile<'_> {
     /// Unpacks every block of the tile by the scalar definition ([`unpack`]).
     #[inline(always)]
     fn run(self) -> io::Result<()> {
+        if self.q4_0 {
+            return self.run_by(|_, block, codes, meta| unpack_q4_0(block, codes, meta));
+        }
         self.run_by(unpack)
     }
 
@@ -465,10 +470,13 @@ impl SimdKernel for UnpackTile<'_> {
         self.run()
     }
 
-    /// A resident `Q8` block by [`unpack_q8_neon`]; every other format by the scalar definition.
+    /// A resident `Q8` block by [`unpack_q8_neon`]; every other format (and a `Q4_0` plane) by the scalar definition.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn neon(self, token: tenta_cpu_simd::Neon) -> Self::Output {
+        if self.q4_0 {
+            return self.run();
+        }
         self.run_by(|format, block, codes, meta| match format {
             IntFormat::Q8 => unpack_q8_neon(token, block, codes, meta),
             _ => unpack(format, block, codes, meta),
@@ -670,6 +678,38 @@ fn unpack(format: IntFormat, block: &[u8], codes: &mut [i8], meta: &mut Meta) ->
     }
     Ok(())
 }
+
+/// **Eight of the file's `Q4_0` blocks (256 columns, 144 bytes) unpacked as one resident `Q8` step**: block `b`'s
+/// half-precision scale is the step's sub-block scale `b`, and its 32 codes are the low nibbles of its sixteen bytes, then
+/// the high nibbles, each less eight (`-8 ..= 7`), so the `Q8` dot computes `d · Σ (q − 8) · x` exactly as the file means it
+/// (ggml's `dequantize_row_q4_0`). Every later body (the dot, the tiles, the microkernels) is the resident `Q8`'s.
+#[inline(always)]
+fn unpack_q4_0(block: &[u8], codes: &mut [i8], meta: &mut Meta) -> io::Result<()> {
+    if block.len() != Q4_0_STEP_BYTES || codes.len() < 256 {
+        return Err(invalid("CPU Q4_0 block extent"));
+    }
+    for (sub, (stored, out)) in block
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(codes.as_chunks_mut::<32>().0)
+        .enumerate()
+    {
+        let scale = half(stored.as_slice(), 0);
+        if !scale.is_finite() {
+            return Err(invalid("CPU Q4_0 scale is nonfinite"));
+        }
+        meta.q8[sub] = scale;
+        for (lane, byte) in stored[2..18].iter().enumerate() {
+            out[lane] = (byte & 0x0f) as i8 - 8;
+            out[lane + 16] = (byte >> 4) as i8 - 8;
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of one 256-column step of a `Q4_0` plane: eight 18-byte blocks.
+pub(crate) const Q4_0_STEP_BYTES: usize = 144;
 
 /// Sum of `a[i] * b[i]` in `i32`.
 #[inline(always)]
@@ -1378,6 +1418,8 @@ const FEW_ROWS_TILE_WORK: usize = 1 << 17;
 /// **One product of a group** (`Q`, `K` and `V` read one input; so do gate and up): the plan of its tiles and where its answers go. A group's jobs run as the tasks of one pool step.
 pub(crate) struct Job<'a> {
     format: IntFormat,
+    /// The plane is the file's `Q4_0` blocks, computed as resident `Q8` steps ([`unpack_q4_0`]).
+    q4_0: bool,
     raw: bool,
     plane: &'a [u8],
     first_row: usize,
@@ -1472,7 +1514,10 @@ impl<'a> Job<'a> {
         outputs: &'a mut [f32],
         shape: Option<(usize, usize)>,
     ) -> io::Result<Self> {
-        let raw = matches!(source.encoding, 3 | 4);
+        let raw = matches!(
+            source.encoding,
+            3 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE
+        );
         if !raw && !source.rows.is_multiple_of(128) {
             return Err(invalid("CPU resident row geometry"));
         }
@@ -1492,11 +1537,16 @@ impl<'a> Job<'a> {
         outputs: &'a mut [f32],
         shape: Option<(usize, usize)>,
     ) -> io::Result<Self> {
+        // a `Q4_0` plane (the file's blocks, row-major) is read eight blocks a step as a resident `Q8` step
+        let q4_0 = source.encoding == tenta_core_types::encoding_code::Q4_0_SOURCE;
+        if q4_0 && !raw {
+            return Err(invalid("CPU Q4_0 planes are row-major"));
+        }
         let format = match source.encoding {
             3 | 7 => IntFormat::Q4,
             4 | 8 => IntFormat::Q6,
             tenta_core_types::encoding_code::Q5_K_RESIDENT => IntFormat::Q5,
-            6 => IntFormat::Q8,
+            6 | tenta_core_types::encoding_code::Q4_0_SOURCE => IntFormat::Q8,
             _ => {
                 return Err(invalid(
                     "CPU integer product does not compute this encoding",
@@ -1512,6 +1562,7 @@ impl<'a> Job<'a> {
             IntFormat::Q4 => KQuant::Q4.block_bytes(),
             IntFormat::Q5 => KQuant::Q5.block_bytes(),
             IntFormat::Q6 => KQuant::Q6.block_bytes(),
+            IntFormat::Q8 if q4_0 => Q4_0_STEP_BYTES,
             IntFormat::Q8 => 272,
         };
         let rows = x.rows;
@@ -1546,6 +1597,7 @@ impl<'a> Job<'a> {
         });
         Ok(Self {
             format,
+            q4_0,
             raw,
             plane,
             first_row,
@@ -1623,6 +1675,7 @@ impl<'a> Job<'a> {
     ) -> io::Result<()> {
         let Self {
             format,
+            q4_0,
             raw,
             plane,
             first_row,
@@ -1666,7 +1719,7 @@ impl<'a> Job<'a> {
         let key = (plane.as_ptr() as usize, first_row + first, count, steps);
         #[cfg(target_arch = "x86_64")]
         let cached = prepared
-            .filter(|_| format == IntFormat::Q8)
+            .filter(|_| format == IntFormat::Q8 && !q4_0)
             .and_then(|prepared| prepared.get(&key));
         #[cfg(not(target_arch = "x86_64"))]
         let cached: Option<()> = None;
@@ -1677,6 +1730,7 @@ impl<'a> Job<'a> {
             // one dispatched call unpacks the whole tile: the loops are compiled with the level's vector instructions
             isa.dispatch(UnpackTile {
                 format,
+                q4_0,
                 raw,
                 plane,
                 first_row: first_row + first,
@@ -1701,7 +1755,7 @@ impl<'a> Job<'a> {
             Some(tile) => Some(tile),
             None => isa.avx2().map(|_| {
                 let tile = crate::encoder_gemm::Packed::new(format, &codes, &metas, count, steps);
-                match prepared.filter(|_| format == IntFormat::Q8) {
+                match prepared.filter(|_| format == IntFormat::Q8 && !q4_0) {
                     Some(prepared) => prepared.keep(key, tile),
                     None => std::sync::Arc::new(tile),
                 }
@@ -1816,6 +1870,7 @@ fn group(jobs: &[Job<'_>], held: Option<&mut tenta_cpu_simd::pool::Lease<'_>>) -
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tests {
     use super::*;
+    use tenta_core_types::encoding_code::Q4_0_SOURCE;
 
     /// **The integer product's rate on one thread** (run by hand, release): Gemma's feed-forward plane shape (1,152 rows of 768 columns) and a 534-token pass in each K-quant format and the resident `Q8`, one participant,
     /// the multiply-adds a second and the share of the core's byte-multiply peak (two `VPMADDUBSW` of 32 multiply-adds a cycle at 3.9 GHz: 250 G/s).
@@ -2275,6 +2330,7 @@ mod tests {
                 Isa::configured()
                     .dispatch(UnpackTile {
                         format,
+                        q4_0: false,
                         raw: true,
                         plane: &plane,
                         first_row: 0,
@@ -2341,6 +2397,7 @@ mod tests {
             let mut metas = vec![EMPTY; count * steps];
             let tile = UnpackTile {
                 format: IntFormat::Q8,
+                q4_0: false,
                 raw,
                 plane,
                 first_row,
@@ -2689,12 +2746,18 @@ mod tests {
             (4, 210, IntFormat::Q6, 40),
             (7, 144, IntFormat::Q4, 128),
             (8, 210, IntFormat::Q6, 128),
+            // `Q4_0` as a GGUF stores it (Gemma 4's matrices), against `Q8` activation blocks of 32
+            (Q4_0_SOURCE, Q4_0_STEP_BYTES, IntFormat::Q8, 40),
         ] {
             let mut arena: Vec<u8> = Vec::new();
             for _ in 0..rows * columns / 256 {
                 let start = arena.len();
                 arena.extend((0..block_bytes).map(|_| (next() >> 24) as u8));
-                if format == IntFormat::Q4 {
+                if encoding == Q4_0_SOURCE {
+                    for sub in 0..8 {
+                        arena[start + sub * 18..start + sub * 18 + 2].copy_from_slice(&half(0.02));
+                    }
+                } else if format == IntFormat::Q4 {
                     arena[start..start + 2].copy_from_slice(&half(0.02));
                     arena[start + 2..start + 4].copy_from_slice(&half(0.01));
                 } else {
@@ -2944,6 +3007,77 @@ mod tests {
                     })
                     .fold(f64::INFINITY, f64::min);
                 eprintln!("ONE-ROW {format:?} {rows} x {columns}: {best:8.1} us");
+            }
+        }
+    }
+
+    /// **A `Q4_0` plane's integer product is the product of its codes as GGUF defines them** (`(nibble − 8) · d`, the low
+    /// nibbles the first 16 values of a block and the high nibbles the last 16): at every kernel set, each answer is within
+    /// the `Q8` activations' rounding of the `f64` product of the dequantized row and the unquantised input.
+    ///
+    /// **Mutation caught:** the nibbles' halves swapped (low and high), the offset of 8 left out, a sub-block's scale read
+    /// from the next sub-block.
+    #[test]
+    fn a_q4_0_product_reads_the_codes_as_gguf_defines_them() {
+        let mut state = 0x0bad_5eed_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (rows, columns, tokens) = (24_usize, 512_usize, 3_usize);
+        let mut arena = Vec::new();
+        let mut weights = vec![0.0_f64; rows * columns];
+        for row in 0..rows {
+            for block in 0..columns / 32 {
+                let scale = 0.01 + (next() % 100) as f32 / 5000.0;
+                let stored = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(scale));
+                arena.extend_from_slice(&tenta_quant::f32_to_fp16(scale).to_le_bytes());
+                for lane in 0..16 {
+                    let byte = (next() >> 32) as u8;
+                    arena.push(byte);
+                    let at = row * columns + block * 32;
+                    weights[at + lane] = f64::from((byte & 0x0f) as i8 - 8) * f64::from(stored);
+                    weights[at + lane + 16] = f64::from((byte >> 4) as i8 - 8) * f64::from(stored);
+                }
+            }
+        }
+        let geometry = PlaneGeometry {
+            encoding: Q4_0_SOURCE,
+            rows,
+            padding: 0,
+            columns,
+            block_bytes: Q4_0_STEP_BYTES,
+            length: arena.len() as u64,
+            offset: 0,
+        };
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let x = Activations::quantise(&input, tokens, columns, IntFormat::Q8).expect("q8");
+        for set in Isa::configured().kernel_sets() {
+            let mut out = vec![0.0_f32; tokens * rows];
+            {
+                let job = Job::over(&geometry, &arena, 0, rows, &x, &mut out, None).expect("job");
+                crate::encoder_kernels::at_kernel_set(set, || product_group(&[job]))
+                    .expect("product");
+            }
+            for token in 0..tokens {
+                for row in 0..rows {
+                    let exact: f64 = (0..columns)
+                        .map(|c| weights[row * columns + c] * f64::from(input[token * columns + c]))
+                        .sum();
+                    let bound: f64 = (0..columns)
+                        .map(|c| weights[row * columns + c].abs())
+                        .sum::<f64>()
+                        / 127.0;
+                    let got = f64::from(out[token * rows + row]);
+                    assert!(
+                        (got - exact).abs() <= bound,
+                        "row {row} token {token} at {set:?}: {got} against {exact} (bound {bound})"
+                    );
+                }
             }
         }
     }

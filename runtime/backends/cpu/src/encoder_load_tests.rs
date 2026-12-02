@@ -339,6 +339,7 @@ fn model_loading_capabilities_advertise_only_the_profile_computed_destinations()
                 | ResidentProfileKind::DenseNative
                 | ResidentProfileKind::PiperVits
                 | ResidentProfileKind::PostNormEncoder
+                | ResidentProfileKind::Gemma4Text
         ) {
             assert_eq!(
                 capability(&reference)
@@ -369,6 +370,20 @@ fn model_loading_capabilities_advertise_only_the_profile_computed_destinations()
             assert_eq!(row.supported_encodings, (1 << 0) | (1 << 3) | (1 << 4));
             assert_eq!(row.supported_registry_encodings, [0_u64; 8]);
             assert_eq!(row.supported_schedule_classes, 1 << 0);
+            continue;
+        }
+        // Gemma 4's text decoder (ADR-0016 amendment of 2026-12-02): its file's `F32`, `F16`, `Q6_K` and, in the registry's
+        // words, `Q4_0` (108), on the mixed schedule (class 1).
+        if kind == ResidentProfileKind::Gemma4Text {
+            assert_eq!(row.supported_encodings, (1 << 0) | (1 << 2) | (1 << 4));
+            assert_eq!(row.supported_schedule_classes, 1 << 1);
+            for code in 0..576 {
+                assert_eq!(
+                    row.advertises(code),
+                    matches!(code, 0 | 2 | 4 | 108),
+                    "destination {code}"
+                );
+            }
             continue;
         }
         // The vision tower (ADR-0065): BF16 row-major planes and F32 constants, same schedule.
@@ -1139,13 +1154,14 @@ fn the_routed_stream_profile_is_refused_by_name() {
     assert!(backend.residents().loads.is_empty());
 }
 
-/// **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02): its registered `gemma4-text`
-/// profile (kind 16) has a resident layout and no CPU engine until the oracle (slice 3) lands, so the load capability
-/// answers `UNSUPPORTED` with the one sentence every backend says.
+/// **Gemma 4's text decoder is admitted on the CPU, in its file's encodings** (ADR-0016 amendment of 2026-12-02, the
+/// oracle of slice 3): its registered `gemma4-text` profile (kind 16) answers a load capability of `F32`, `F16` and
+/// `Q6_K` codes and the registry's `Q4_0`, on the mixed schedule (class 1); nothing turned into another quantization.
 ///
-/// **Mutation caught:** the name test dropped (the query falls to the generic "computes only" refusal).
+/// **Mutation caught:** the kind left out of `computes` (the generic refusal), the `Q4_0` registry bit or the `F16` code
+/// dropped, the dense decoder's schedule class answered for it.
 #[test]
-fn the_gemma4_text_profile_is_refused_by_name() {
+fn the_gemma4_text_profile_is_admitted_in_its_files_encodings() {
     let profile = tenta_execution_artifact::resident_profiles()
         .expect("registry")
         .iter()
@@ -1158,12 +1174,14 @@ fn the_gemma4_text_profile_is_refused_by_name() {
         ContentHashRepr::of(&profile.schema_ref).expect("schema"),
     )
     .expect("a reference");
-    let refusal = capability(&reference).expect_err("no engine computes it");
-    assert_eq!(refusal.status(), Status::UNSUPPORTED);
-    assert_eq!(
-        refusal.reason,
-        tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED
-    );
+    let answer = capability(&reference).expect("the CPU oracle computes it");
+    assert_eq!(answer.supported_encodings, (1 << 0) | (1 << 2) | (1 << 4));
+    assert_eq!(answer.supported_schedule_classes, 1 << 1);
+    let (word, bit) = tenta_core_types::encoding_code::registry_capability_bit(
+        tenta_core_types::encoding_code::Q4_0_SOURCE,
+    )
+    .expect("a registry source");
+    assert_ne!(answer.supported_registry_encodings[word] & (1 << bit), 0);
 }
 
 /// Cycles per control: more than the 64-slot table, bounded.

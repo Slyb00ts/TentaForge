@@ -33,6 +33,11 @@ use tenta_schedule::plane::{Kind, Plane};
 /// The tokens a step takes through its layers at once; a longer prompt chunk is cut.
 pub(crate) const MAX_STEP_TOKENS: usize = 256;
 
+/// Gemma 4's text decoder (profile kind 16): a program of this engine with its own wave (ADR-0016 amendment of
+/// 2026-12-02, the CPU oracle).
+#[path = "gemma4_engine.rs"]
+pub(crate) mod gemma4;
+
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
@@ -121,6 +126,8 @@ struct Layer {
 #[derive(Debug)]
 pub(crate) struct DenseProgram {
     layers: Vec<Layer>,
+    /// The layers of the key/value pool: every layer of a Bielik-shaped model, the owning layers of a Gemma 4 one.
+    kv_layers: usize,
     head: PlaneRef,
     output_norm: Vec<f32>,
     embedding_offset: usize,
@@ -144,6 +151,8 @@ pub(crate) struct DenseProgram {
     /// The key bytes of a row's context from which a seat's rows read it in parts
     /// ([`crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES`]; a test sets it to compare the two roads' bits).
     pub(crate) parts_from: usize,
+    /// **A Gemma 4 program's layers and wave** ([`gemma4`]); `None` for a Bielik-shaped model.
+    pub(crate) gemma4: Option<Box<gemma4::Gemma4Body>>,
 }
 
 /// One seat's work in a call: `tokens` at positions `first ..` of `seat`, and the logits row of the last token when `logits` is named.
@@ -242,6 +251,9 @@ impl DenseSeat {
 impl DenseProgram {
     /// The program of a dense manifest.
     pub(crate) fn new(metadata: &ResidentMetadata, constants: &[u8]) -> io::Result<Self> {
+        if metadata.gemma4.is_some() {
+            return Self::gemma4(metadata, constants);
+        }
         let plan: DensePlan = dense_plan(metadata, constants, |kind| match kind {
             Kind::Q4 => 144,
             Kind::Q6 => 210,
@@ -306,6 +318,7 @@ impl DenseProgram {
             return Err(invalid("the head disagrees with the declared shape"));
         }
         Ok(Self {
+            kv_layers: layers.len(),
             layers,
             head,
             output_norm: plan.output_norm,
@@ -326,6 +339,7 @@ impl DenseProgram {
             compute: Compute::Exact,
             parts: std::sync::Mutex::new(Vec::new()),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
+            gemma4: None,
         })
     }
 
@@ -362,9 +376,9 @@ impl DenseProgram {
         Ok(())
     }
 
-    /// Layers of the model.
+    /// Layers of the key/value pool: every layer of a Bielik-shaped model, the owning layers of a Gemma 4 one.
     pub(crate) fn layers(&self) -> usize {
-        self.layers.len()
+        self.kv_layers
     }
 
     /// Key-and-value elements one position of one layer holds.
@@ -402,6 +416,9 @@ impl DenseProgram {
         ) {
             return Err(invalid("a plane lies outside the weights arena"));
         }
+        if let Some(body) = &self.gemma4 {
+            body.admit_arena(weights_len)?;
+        }
         Ok(())
     }
 
@@ -414,7 +431,7 @@ impl DenseProgram {
                 .iter()
                 .map(|layer| layer.attention_norm.len() + layer.feed_forward_norm.len())
                 .sum::<usize>();
-        (floats * 4) as u64
+        (floats * 4) as u64 + self.gemma4.as_ref().map_or(0, |body| body.copied_bytes())
     }
 
     /// A seat with room for `capacity` positions, its key/value pool its own (one record).
@@ -432,12 +449,12 @@ impl DenseProgram {
         capacity
             .checked_mul(self.kv_elements)
             .ok_or_else(|| invalid("a seat's window overflows"))?;
-        CpuKvArenas::new(self.layers.len(), self.kv_elements, capacity, ids)
+        CpuKvArenas::new(self.kv_layers, self.kv_elements, capacity, ids)
     }
 
     /// A seat whose caches are a record of `pool` (its whole window of blocks).
     pub(crate) fn seat_in(&self, pool: &std::sync::Arc<CpuKvArenas>) -> io::Result<DenseSeat> {
-        if pool.layers() != self.layers.len() || pool.row() != self.kv_elements {
+        if pool.layers() != self.kv_layers || pool.row() != self.kv_elements {
             return Err(invalid("a key/value pool of another program"));
         }
         self.seat_of(pool.record()?)
@@ -446,7 +463,7 @@ impl DenseProgram {
     /// **A seat over the key/value record `kv`** of a pool of this program, mapped through any of its window's
     /// positions (a seat grows block by block before the step that reaches past them, `seat_lifecycle::grow_claimed`).
     pub(crate) fn seat_of(&self, kv: KvRecord) -> io::Result<DenseSeat> {
-        if kv.pool().layers() != self.layers.len() || kv.pool().row() != self.kv_elements {
+        if kv.pool().layers() != self.kv_layers || kv.pool().row() != self.kv_elements {
             return Err(invalid(
                 "a seat's record is a key/value pool of this program",
             ));
@@ -660,6 +677,9 @@ impl DenseProgram {
     /// One wave: the segments' rows (at most [`MAX_STEP_TOKENS`] in all) through every layer.
     #[allow(clippy::too_many_lines)]
     fn wave(&self, weights: &[u8], runs: &mut [DenseRun<'_>], wave: &[Segment]) -> io::Result<()> {
+        if let Some(body) = &self.gemma4 {
+            return body.wave(self, weights, runs, wave);
+        }
         let hidden = self.hidden;
         let count: usize = wave.iter().map(|segment| segment.len).sum();
         // each row: its run, its absolute position
@@ -1386,6 +1406,7 @@ mod tests {
         block(Quant::Q4K, vocabulary, hidden, &mut arena);
         let head = block(Quant::Q6K, vocabulary, hidden, &mut arena);
         let program = DenseProgram {
+            kv_layers: layers.len(),
             layers,
             head,
             output_norm: vec![1.0; hidden],
@@ -1404,6 +1425,7 @@ mod tests {
             compute: Compute::Exact,
             parts: std::sync::Mutex::new(Vec::new()),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
+            gemma4: None,
         };
         program.admit_arena(arena.len()).expect("inside the arena");
         (program, arena)

@@ -204,6 +204,16 @@ fn the_gemma4_block_is_the_golden_the_python_packer_wrote() {
     assert_eq!(reader.pos, writer.bytes.len());
 }
 
+/// **The closed E2B block is the one the file's keys give** (the CPU's placement words read the per-layer table from it).
+#[test]
+fn the_closed_e2b_block_is_the_files() {
+    assert_eq!(gemma4_e2b_block().expect("E2B"), e2b());
+    let shapes = gemma4_text_shapes().expect("the closed shapes");
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].0, e2b().model_shape().expect("a shape"));
+    assert_eq!(shapes[0].1.owning_layers(), 15);
+}
+
 /// **E2B's per-layer table, derived from its keys, is the amendment's**: layers 0 to 14 own their keys and values;
 /// layers 15 to 34 read layer 13 where they are sliding and layer 14 where they are full, the last of each kind before
 /// layer 15; the full layers are 4, 9, ..., 34 with heads of 512, the sliding ones heads of 256; the feed-forward is

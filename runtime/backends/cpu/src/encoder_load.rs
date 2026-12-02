@@ -247,16 +247,9 @@ fn profile(reference: &ProfileRefRepr) -> Result<&'static ResidentProfile, CpuRe
         })
         .ok_or_else(|| CpuResidentError::invalid("CPU profile is not registered"))?;
     let kind = profile.decode_body().map_err(artifact)?.profile_kind;
-    // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until the CPU oracle (slice 3)
-    // lands
-    if kind == ResidentProfileKind::Gemma4Text {
-        return Err(CpuResidentError::unsupported(
-            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
-        ));
-    }
     if !computes(kind) {
         return Err(CpuResidentError::unsupported(format!(
-            "CPU resident consumer computes only kind0, kind3, kind4, kind5, kind6, kind8, kind9, kind10 and kind15, not the profile {}",
+            "CPU resident consumer computes only kind0, kind3, kind4, kind5, kind6, kind8, kind9, kind10, kind15 and kind16, not the profile {}",
             profile.name
         )));
     }
@@ -264,7 +257,8 @@ fn profile(reference: &ProfileRefRepr) -> Result<&'static ResidentProfile, CpuRe
 }
 
 /// **The profile kinds a CPU resident load computes**: the text encoders, Whisper, the vision tower, the hybrid and the
-/// dense decoder, the Piper voice and the post-norm cross-encoder.
+/// dense decoder, the Piper voice, the post-norm cross-encoder and Gemma 4's text decoder (the CPU oracle of the ADR-0016
+/// amendment of 2026-12-02, on the dense decoder's seats).
 const fn computes(kind: ResidentProfileKind) -> bool {
     matches!(
         kind,
@@ -277,6 +271,7 @@ const fn computes(kind: ResidentProfileKind) -> bool {
             | ResidentProfileKind::DenseNative
             | ResidentProfileKind::PiperVits
             | ResidentProfileKind::PostNormEncoder
+            | ResidentProfileKind::Gemma4Text
     )
 }
 
@@ -386,6 +381,17 @@ pub(crate) fn capability(
         supported_encodings = (1 << 0) | (1 << 3) | (1 << 4);
         registry = [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS];
     }
+    // Gemma 4's text decoder (kind 16) keeps every tensor in its file's encoding: `F32` (0), `F16` (2), `Q6_K` (4) and,
+    // in the registry's words, `Q4_0` (108); on the mixed schedule (class 1).
+    let gemma4 = kind == ResidentProfileKind::Gemma4Text;
+    if gemma4 {
+        supported_encodings = (1 << 0) | (1 << 2) | (1 << 4);
+        let (word, bit) = tenta_core_types::encoding_code::registry_capability_bit(
+            tenta_core_types::encoding_code::Q4_0_SOURCE,
+        )
+        .ok_or_else(|| CpuResidentError::invalid("CPU Q4_0 registry source"))?;
+        registry[word] |= 1 << bit;
+    }
     // A Piper voice's constants are F32 (0) alone, on the voice schedule (class 3, ADR-0016 amendment of 2026-11-01).
     let voice = kind == ResidentProfileKind::PiperVits;
     if voice {
@@ -405,7 +411,7 @@ pub(crate) fn capability(
         supported_encodings,
         supported_schedule_classes: if voice {
             1 << 3
-        } else if dense {
+        } else if dense && !gemma4 {
             1 << 0
         } else if whisper || vision {
             1 << 2
@@ -1071,6 +1077,8 @@ pub(crate) fn begin(
     let hybrid = crate::hybrid_resident::is_hybrid(kind) || dense;
     let voice = kind == ResidentProfileKind::PiperVits;
     let post_norm = crate::post_norm_resident::is_post_norm(kind);
+    // Gemma 4's text decoder: the dense decoder's seats over its file's encodings, on the mixed schedule
+    let gemma4 = kind == ResidentProfileKind::Gemma4Text;
     // A text encoder answers inputs of at most `ENCODER_WINDOW` positions whatever window the
     // served model declares (a 262,144-position embedding model is served over 8,192): the
     // window it is sized and loaded for is the smaller, as the Apple GPU backend's is.
@@ -1151,7 +1159,7 @@ pub(crate) fn begin(
             || manifest.schedule_class
                 != if voice {
                     3
-                } else if dense {
+                } else if dense && !gemma4 {
                     0
                 } else if speech || vision {
                     2
@@ -1167,6 +1175,11 @@ pub(crate) fn begin(
                     !matches!((tensor.span, tensor.encoding), (0, 1) | (1, 0))
                 } else if post_norm {
                     !matches!((tensor.span, tensor.encoding), (0 | 1, 0))
+                } else if gemma4 {
+                    !matches!(
+                        (tensor.span, tensor.encoding),
+                        (0, 2 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE) | (1, 0)
+                    )
                 } else if dense {
                     !matches!((tensor.span, tensor.encoding), (0, 3 | 4) | (1, 0))
                 } else if hybrid {

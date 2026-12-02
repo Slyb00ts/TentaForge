@@ -16,8 +16,8 @@
 use crate::bpe;
 use crate::contract::{GEMMA4_MODEL, TokenizerContract, TokenizerKind, UNIGRAM_MODEL, UNIGRAM_PRE};
 use crate::decode::{
-    DecodeOptions, DecodeStream, PieceRole, SpecialTokenRendering, token_bytes, token_piece,
-    unescape_run,
+    DecodeOptions, DecodeStream, PieceRole, SpecialTokenRendering, piece_text, token_bytes,
+    token_piece, unescape_run,
 };
 use crate::error::TokenizerError;
 use crate::gemma4;
@@ -142,9 +142,9 @@ impl TokenizerAlgorithm {
     /// The model whose decoding this crate refuses, for an algorithm it only encodes.
     const fn refused_decode(self) -> Option<&'static str> {
         match self {
-            Self::Gemma4 => Some(GEMMA4_MODEL),
             Self::Unigram => Some(UNIGRAM_MODEL),
             Self::LlamaSentencePiece
+            | Self::Gemma4
             | Self::QwenByteLevel
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
@@ -157,6 +157,14 @@ impl TokenizerAlgorithm {
             Some(model) => Err(TokenizerError::UnsupportedDecode { model }),
             None => Ok(self.kind()),
         }
+    }
+
+    /// **Whether the space escape is undone in each text piece the vocabulary spells**, a byte token's byte copied as it
+    /// is: `gemma4`'s decoding, as llama.cpp's (an SPM-style BPE vocabulary: a normal token's `▁` read as a space, a
+    /// byte token's byte raw) and `transformers`' (`Replace`, then `ByteFallback`) both read it, so a U+2581 spelled by
+    /// three byte tokens reads back as `▁`. Every other SentencePiece algorithm undoes the escape over a whole run.
+    pub(crate) const fn spaces_per_piece(self) -> bool {
+        matches!(self, Self::Gemma4)
     }
 
     const fn kind(self) -> TokenizerKind {
@@ -1136,6 +1144,7 @@ impl Tokenizer {
         options: DecodeOptions,
     ) -> Result<Vec<u8>, TokenizerError> {
         let kind = self.algorithm.decodable()?;
+        let per_piece = self.algorithm.spaces_per_piece();
         let mut bytes = Vec::new();
         // The SentencePiece space escape is undone over a whole run of text, because that is the
         // domain `encode` applied it over. A marker ends the run: the encoder split markers out of
@@ -1145,6 +1154,9 @@ impl Tokenizer {
             let (piece, role) =
                 token_piece(&self.vocabulary, kind, *token, options.special_tokens)?;
             match role {
+                PieceRole::Text if per_piece => {
+                    bytes.extend_from_slice(&piece_text(&self.vocabulary, kind, *token, piece)?);
+                }
                 PieceRole::Text => run.extend_from_slice(&piece),
                 PieceRole::Marker => {
                     bytes.extend_from_slice(&unescape_run(kind, &run));
@@ -1170,7 +1182,10 @@ impl Tokenizer {
     /// name ([`TokenizerError::UnsupportedDecode`]).
     #[must_use]
     pub fn stream(&self, options: DecodeOptions) -> DecodeStream<'_> {
-        let stream = DecodeStream::new(&self.vocabulary, self.algorithm.kind(), options);
+        let mut stream = DecodeStream::new(&self.vocabulary, self.algorithm.kind(), options);
+        if self.algorithm.spaces_per_piece() {
+            stream = stream.spaces_per_piece();
+        }
         match self.algorithm.refused_decode() {
             Some(model) => stream.refusing(model),
             None => stream,

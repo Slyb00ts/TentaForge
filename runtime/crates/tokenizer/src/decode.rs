@@ -134,6 +134,22 @@ pub(crate) fn unescape_run(kind: TokenizerKind, run: &[u8]) -> Vec<u8> {
     }
 }
 
+/// **A text piece read on its own** (`gemma4`'s rule): a normal token's spelling with its escaped spaces undone, a byte
+/// token's one byte as it is. A U+2581 spelled by three byte tokens therefore reads back as `▁`, as llama.cpp and
+/// `transformers` read it.
+pub(crate) fn piece_text(
+    vocabulary: &Vocabulary,
+    kind: TokenizerKind,
+    token: u32,
+    piece: Vec<u8>,
+) -> Result<Vec<u8>, TokenizerError> {
+    Ok(if vocabulary.kind(token)? == TokenKind::Byte {
+        piece
+    } else {
+        unescape_run(kind, &piece)
+    })
+}
+
 /// The bytes one token spells on its own, as a caller asking about a single id sees them.
 ///
 /// This is the **per-token** view and it is not the sequence view: a byte-fallback token that
@@ -212,6 +228,9 @@ pub struct DecodeStream<'a> {
     at_start: bool,
     /// The model whose decoding is refused, for an algorithm that encodes but does not decode.
     refused: Option<&'static str>,
+    /// Whether each text piece is unescaped on its own and a byte token copied raw (`gemma4`'s rule,
+    /// `TokenizerAlgorithm::spaces_per_piece`); `pending` then holds text, not the escaped form.
+    per_piece: bool,
 }
 
 impl<'a> DecodeStream<'a> {
@@ -228,7 +247,15 @@ impl<'a> DecodeStream<'a> {
             verbatim_from: None,
             at_start: true,
             refused: None,
+            per_piece: false,
         }
+    }
+
+    /// A stream that undoes the space escape in each text piece and copies a byte token's byte raw (see
+    /// [`piece_text`]).
+    pub(crate) const fn spaces_per_piece(mut self) -> Self {
+        self.per_piece = true;
+        self
     }
 
     /// A stream that refuses every token, by the model's name: see
@@ -246,12 +273,15 @@ impl<'a> DecodeStream<'a> {
         if let Some(model) = self.refused {
             return Err(TokenizerError::UnsupportedDecode { model });
         }
-        let (piece, role) = token_piece(
+        let (mut piece, role) = token_piece(
             self.vocabulary,
             self.kind,
             token,
             self.options.special_tokens,
         )?;
+        if self.per_piece && role == PieceRole::Text {
+            piece = piece_text(self.vocabulary, self.kind, token, piece)?;
+        }
         match role {
             // A marker was never escaped on the way in. Everything from here on in the buffer is
             // copied out as the vocabulary spells it. The buffer is empty at this point unless the
@@ -303,7 +333,11 @@ impl<'a> DecodeStream<'a> {
         // The escape is undone over the released run, never over one piece; anything past the
         // marker barrier is copied out as the vocabulary spells it.
         let barrier = self.verbatim_from.unwrap_or(complete).min(complete);
-        let mut released = unescape_run(self.kind, &self.pending[..barrier]);
+        let mut released = if self.per_piece {
+            self.pending[..barrier].to_vec()
+        } else {
+            unescape_run(self.kind, &self.pending[..barrier])
+        };
         released.extend_from_slice(&self.pending[barrier..complete]);
         let text = String::from_utf8(released).map_err(|error| TokenizerError::InvalidUtf8 {
             offset: error.utf8_error().valid_up_to(),

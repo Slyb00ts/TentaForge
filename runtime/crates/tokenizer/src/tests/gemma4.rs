@@ -238,21 +238,40 @@ fn gemma4_refuses_bytes_that_are_not_utf8_at_their_offset() {
     );
 }
 
-/// **Mutation caught (`tokenizer.rs`): `refused_decode` answering `None` for `gemma4`.** The first
-/// assertion's decode answered `Ok(b"ab")` and the assertion failed.
+/// **`gemma4` decodes each text piece on its own, as llama.cpp and `transformers` do**: a normal token's `▁` reads as a
+/// space, a byte token's byte is copied raw, so a U+2581 spelled by three byte tokens reads back as `▁` (llama.cpp's
+/// `token_to_piece` for an SPM-style BPE vocabulary; `transformers`' `Replace` before `ByteFallback`). The whole decode
+/// and the stream answer the same bytes.
+///
+/// **Mutation caught (`tokenizer.rs`): `spaces_per_piece` answering `false` for `gemma4`** (the run's unescape turns
+/// the byte-spelled `▁` into a space).
 #[test]
-fn gemma4_decoding_is_refused_by_name() {
+fn gemma4_decodes_each_piece_as_llama_cpp_does() {
     let original = vocabulary().build();
     let tokenizer = original.tokenizer().expect("a gemma4 vocabulary");
-    let refusal = TokenizerError::UnsupportedDecode { model: "gemma4" };
+    let tokens = [
+        SPACE_A,
+        B,
+        BYTES + 0xe2,
+        BYTES + 0x96,
+        BYTES + 0x81,
+        C,
+        TWO_SPACES,
+        A,
+    ];
+    let expected = " ab\u{2581}c  a".as_bytes();
     assert_eq!(
-        tokenizer.decode(&[AB], DecodeOptions::verbatim()),
-        Err(refusal.clone())
+        tokenizer.decode(&tokens, DecodeOptions::verbatim()),
+        Ok(expected.to_vec())
     );
-    assert_eq!(tokenizer.token_bytes(BOS), Err(refusal.clone()));
     let mut stream = tokenizer.stream(DecodeOptions::verbatim());
-    assert_eq!(stream.push(AB), Err(refusal));
+    let mut streamed = String::new();
+    for token in tokens {
+        streamed.push_str(&stream.push(token).expect("a piece"));
+    }
     assert!(stream.finish().is_empty());
+    assert_eq!(streamed.as_bytes(), expected);
+    assert_eq!(tokenizer.token_bytes(BOS), Ok(b"<bos>".to_vec()));
 }
 
 /// The algorithm, the file's own keys and the profile's rule have to agree.

@@ -97,11 +97,8 @@ pub enum TokenizerError {
 
     /// The model's algorithm turns text into ids here, but ids back into text are refused.
     ///
-    /// `gemma4` (EmbeddingGemma 2, TF-P02-089) is the case: its serving path is an embedding
-    /// model's, which never decodes, and the one decoding rule that would fall out of its
-    /// SentencePiece spelling disagrees with the model's own decoder on byte tokens that spell
-    /// U+2581 (the model reads them back as `▁`, a sequence-level unescape as a space). A decoder
-    /// nobody has compared is not offered.
+    /// `unigram` is the case. (`gemma4` was until 2026-12-02: it decodes each text piece on its
+    /// own now, a byte token's byte raw, as llama.cpp and `transformers` read it.)
     UnsupportedDecode {
         /// `tokenizer.ggml.model` of the algorithm whose decoding is refused.
         model: &'static str,

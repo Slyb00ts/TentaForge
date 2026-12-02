@@ -184,6 +184,48 @@ pub fn gemma4_layer_table(
     Ok(layers)
 }
 
+/// **Gemma 4 E2B's block**, the one file the profile admits today (Google's QAT `Q4_0` GGUF, the amendment's first file):
+/// 35 layers of width 1,536, four sliding layers then one full, seven times, the last 20 reading the keys and values of
+/// layers 13 and 14; heads of 256 sliding and 512 full; feed-forward 6,144 on the owning layers and 12,288 on the shared
+/// ones; the file's constants. `gemma4_artifact::gemma4_block` reads the same block from the file's keys.
+///
+/// # Errors
+///
+/// None for these figures; the table's own refusals otherwise.
+pub fn gemma4_e2b_block() -> ExecutionArtifactResult<Gemma4Metadata> {
+    let sliding: Vec<bool> = (0..35).map(|layer| layer % 5 != 4).collect();
+    let feed_forward: Vec<u32> = (0..35)
+        .map(|layer| if layer < 15 { 6144 } else { 12_288 })
+        .collect();
+    Ok(Gemma4Metadata {
+        hidden: 1536,
+        query_heads: 8,
+        kv_heads: 1,
+        vocabulary: 262_144,
+        context: 131_072,
+        sliding_window: 512,
+        per_layer_input: 256,
+        sliding_rope_base_bits: 10_000.0_f32.to_bits(),
+        full_rope_base_bits: 1_000_000.0_f32.to_bits(),
+        soft_cap_bits: 30.0_f32.to_bits(),
+        embedding_scale_bits: gemma4_embedding_scale_bits(1536),
+        epsilon_bits: 1e-6_f32.to_bits(),
+        layers: gemma4_layer_table(&sliding, 20, &feed_forward, (256, 512))?,
+    })
+}
+
+/// **The closed shapes of the profile's files, each with its block**: a backend that is handed only a shape (the
+/// placement words, asked before any load) finds the per-layer table there, which [`Gemma4Metadata::model_shape`] cannot
+/// carry. One row a file the profile admits: E2B's today.
+///
+/// # Errors
+///
+/// None for the admitted files' figures.
+pub fn gemma4_text_shapes() -> ExecutionArtifactResult<Vec<(ModelShape, Gemma4Metadata)>> {
+    let e2b = gemma4_e2b_block()?;
+    Ok(vec![(e2b.model_shape()?, e2b)])
+}
+
 impl Gemma4Metadata {
     /// How many layers own their keys and values: the table's owning prefix.
     #[must_use]
