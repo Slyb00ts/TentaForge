@@ -90,6 +90,15 @@ impl EncoderFamily {
         )
     }
 
+    /// **Whether an input longer than one pass runs as several passes over its seat's cache**: the Qwen3 rerankers
+    /// and embeddings, whose attention is causal and whose answer is the last row's. A pass holds
+    /// `MAX_ENCODER_POSITIONS` rows (the window where it is shorter); the passes after the first read the keys the
+    /// earlier ones wrote, so the caches hold the whole window. A family that attends both ways or answers the mean
+    /// of every row needs every row in one pass and is bounded by it.
+    pub(crate) const fn passes_long_inputs(self) -> bool {
+        matches!(self, Self::Qwen3Small | Self::Qwen3Large)
+    }
+
     pub(crate) const fn kv_elements(self) -> u64 {
         if self.is_qwen3() { 1024 } else { 512 }
     }
@@ -178,17 +187,22 @@ pub(crate) fn encoder_buffers(
         shape.layers,
         seats,
         positions,
-        pass_pool_blocks(positions),
+        pass_pool_blocks(family, positions),
     )
 }
 
-/// **The blocks an encoder's pool holds: one pass's** (the memory plan's S1a, no seat term): an
+/// **The blocks an encoder's pool holds: one input's** (the memory plan's S1a, no seat term): an
 /// encode maps its seat through its inputs, runs and gives the seat back before the next encode, so
 /// the caches hold the widest pass (`MAX_ENCODER_POSITIONS`, or the window where it is shorter)
-/// whatever the seat count.
-pub(crate) fn pass_pool_blocks(window: u64) -> u64 {
-    window
-        .min(MAX_ENCODER_POSITIONS as u64)
+/// whatever the seat count, and the whole window for a family whose long inputs run as several passes
+/// ([`EncoderFamily::passes_long_inputs`]).
+pub(crate) fn pass_pool_blocks(family: EncoderFamily, window: u64) -> u64 {
+    let positions = if family.passes_long_inputs() {
+        window
+    } else {
+        window.min(MAX_ENCODER_POSITIONS as u64)
+    };
+    positions
         .div_ceil(crate::placement::METAL_BLOCK_POSITIONS)
         .max(1)
 }

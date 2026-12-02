@@ -37,8 +37,11 @@ struct EncoderAttentionParams {
 // where its input starts (`row_base`, in rows of the query and output; `block_base`, in blocks of
 // the seat's table), how long the input is (`tokens`, the keys it attends over) and which of its
 // query rows this tile owns (`first`, `rows`). The input's rows are independent of the others'.
+// `row_base` is the pass row of the input's position 0: a pass that continues a long input over its
+// seat's cache holds its positions from `first` on, so there it is the pass's first row less that
+// position, below zero; every row the tile reads or writes is a row of the pass.
 struct EncoderTile {
-    uint row_base;
+    int row_base;
     uint tokens;
     uint block_base;
     uint first;
@@ -73,8 +76,8 @@ kernel void encoder_attention_paged_f16(device const float *shared_query [[buffe
         return;
     }
     const EncoderAttentionParams params = encoder_tile_params(shared_params, tile);
-    device const float *query = shared_query + ulong(tile.row_base) * params.query_heads * params.width;
-    device float *output = shared_output + ulong(tile.row_base) * params.query_heads * params.width;
+    device const float *query = shared_query + long(tile.row_base) * long(params.query_heads * params.width);
+    device float *output = shared_output + long(tile.row_base) * long(params.query_heads * params.width);
     device const uint *table = shared_table + tile.block_base;
     threadgroup float staged_keys[4 * 512];
     threadgroup float staged_values[4 * 512];

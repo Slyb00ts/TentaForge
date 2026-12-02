@@ -1055,12 +1055,11 @@ mod imp {
             }
         }
 
+        /// The longest input the engine takes: an encoder's window where its long inputs run as several passes
+        /// (`EncoderFamily::passes_long_inputs`), its pass elsewhere; a post-norm encoder's window.
         pub(crate) fn encode_window(&self) -> usize {
             match self {
-                Self::Encoder(engine) => engine
-                    .seat_pool()
-                    .window()
-                    .min(crate::encoder_layout::MAX_ENCODER_POSITIONS),
+                Self::Encoder(engine) => engine.longest_input(),
                 Self::PostNorm(engine) => engine.window(),
                 _ => 0,
             }
@@ -1139,11 +1138,12 @@ mod imp {
         }
 
         /// The positions the inputs of one packed call may hold together on an engine whose load's window is
-        /// `window`: an encoder's encode window within it, a post-norm encoder's pass (more than its window).
+        /// `window`: an encoder's pass within it, a post-norm encoder's pass (more than its window).
         pub(crate) fn pack_rows(&self, window: usize) -> usize {
             match self {
                 Self::PostNorm(engine) => engine.pass_rows(),
-                _ => self.encode_window().min(window),
+                Self::Encoder(engine) => engine.pass_rows().min(window),
+                _ => 0,
             }
         }
 

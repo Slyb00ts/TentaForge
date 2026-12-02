@@ -756,7 +756,7 @@ pub(crate) fn shape_repr(shape: &tenta_core_types::ModelShape) -> ModelShapeRepr
 ///   at most the whole;
 /// - `one budget` (ABI 50): the whole as an address range, under one budget of `pool_value` bytes
 ///   ([`SeatPlan::budget`]) that the dense and hybrid engines cut their caches within and draw every
-///   record from. An encoder cuts its one pass from the range (its caches are in its working set);
+///   record from. An encoder cuts its one input from the range (`encoder_layout::pass_pool_blocks`);
 ///   the speech, vision and voice engines keep their own seats' buffers as under every other kind.
 ///
 /// `free` is the device's free figure read after the arena was placed; `None` refuses a fitted
@@ -789,17 +789,25 @@ pub(crate) fn seat_plan(
         .and_then(|bytes| bytes.checked_mul(blocks.cache_layers))
         .ok_or(unanswered("a pool block past sixty-four bits"))?;
     let fitted = |budget: u64| -> AppleResult<u64> {
-        if crate::encoder_layout::EncoderFamily::of(shape).is_some() {
-            // **An encoder's caches hold one pass whatever the seats** (`pass_pool_blocks`): the
+        if let Some(family) = crate::encoder_layout::EncoderFamily::of(shape) {
+            // **An encoder's caches hold one input whatever the seats** (`pass_pool_blocks`): the
             // budget holds its whole list, caches included, or no pool fits.
-            let engine = engine_buffers(shape, seats, window, policy.prefill_chunk_tokens)?
-                .into_iter()
-                .try_fold(0_u64, |total, bytes| {
-                    total.checked_add(charged(bytes, page))
-                })
-                .ok_or(unanswered("encoder working size overflow"))?;
-            return Ok(if budget.saturating_sub(headroom) >= engine {
-                crate::encoder_layout::pass_pool_blocks(window).min(whole)
+            // The whole window where long inputs run as several passes, else (or where the window does not fit)
+            // one pass.
+            let held = |positions: u64| -> AppleResult<bool> {
+                let engine = engine_buffers(shape, seats, positions, policy.prefill_chunk_tokens)?
+                    .into_iter()
+                    .try_fold(0_u64, |total, bytes| {
+                        total.checked_add(charged(bytes, page))
+                    })
+                    .ok_or(unanswered("encoder working size overflow"))?;
+                Ok(budget.saturating_sub(headroom) >= engine)
+            };
+            let one_pass = window.min(crate::encoder_layout::MAX_ENCODER_POSITIONS as u64);
+            return Ok(if held(window)? {
+                crate::encoder_layout::pass_pool_blocks(family, window).min(whole)
+            } else if held(one_pass)? {
+                crate::encoder_layout::pass_pool_blocks(family, one_pass).min(whole)
             } else {
                 0
             });

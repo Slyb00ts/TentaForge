@@ -363,6 +363,94 @@ fn the_qwen3_reranker_answers_its_vocabulary_logits() {
     executor::reset();
 }
 
+/// **A long input answers the bits of one pass when it runs as several** (the Qwen3 rerankers and embeddings,
+/// `EncoderFamily::passes_long_inputs`): a pass holds 8,192 rows, and a longer input runs as passes of the engine's
+/// rows over the keys the earlier passes wrote to its seat's cache. A 3,000-token input in one pass, then in passes
+/// of 1,024 and of 64 rows, answers the same bits; a 9,000-token input, past one pass, answers finite logits and the
+/// same bits in passes of 8,192 and of 4,096 rows. Runs on `Qwen3-Reranker-0.6B-Q8_0.gguf` of `tf-encoders-20261008`
+/// of the test models' directory; a missing file is reported SKIPPED.
+#[test]
+fn a_long_input_answers_the_bits_of_one_pass_in_several() {
+    struct PassRows;
+    impl PassRows {
+        fn set(rows: usize) {
+            crate::encoder::PASS_ROWS_FOR_TEST.store(rows, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    impl Drop for PassRows {
+        fn drop(&mut self) {
+            Self::set(0);
+        }
+    }
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE.lock().unwrap_or_else(|p| p.into_inner());
+    executor::reset();
+    let path = PathBuf::from(tenta_test_models::path(""))
+        .join("tf-encoders-20261008/Qwen3-Reranker-0.6B-Q8_0.gguf");
+    if !path.is_file() {
+        eprintln!("SKIPPED: the Qwen3 reranker is not at {}", path.display());
+        return;
+    }
+    let loaded = Stepping::open_seated(
+        &path,
+        Seating::Windowed {
+            seats: 2,
+            pool_positions: 16_384,
+            window: 12_288,
+        },
+    );
+    let seat = loaded.seat(1);
+    let _restore = PassRows;
+    let run = |tokens: &[u32], rows: usize| -> Vec<u32> {
+        PassRows::set(rows);
+        let request = crate::executor::encode_words::MetalEncodeRequest {
+            tokens: tokens.to_vec(),
+            selected: vec![9693, 2152],
+            output: 2,
+        };
+        let mut answer = [vec![13.25_f32; 2]];
+        let mut into: Vec<&mut [f32]> = answer.iter_mut().map(|a| &mut a[..]).collect();
+        assert_eq!(
+            executor::backend().encode(
+                loaded.executable,
+                &seat,
+                std::slice::from_ref(&request),
+                &mut into
+            ),
+            Ok(1)
+        );
+        PassRows::set(0);
+        answer[0].iter().map(|v| v.to_bits()).collect()
+    };
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 150_000 + 500) as u32
+    };
+    let medium: Vec<u32> = (0..3_000).map(|_| next()).collect();
+    let one = run(&medium, 0);
+    assert!(one.iter().all(|bits| f32::from_bits(*bits).is_finite()));
+    assert_eq!(
+        run(&medium, 1_024),
+        one,
+        "3,000 tokens in passes of 1,024 rows"
+    );
+    assert_eq!(run(&medium, 64), one, "3,000 tokens in passes of 64 rows");
+    let long: Vec<u32> = (0..9_000).map(|_| next()).collect();
+    let past = run(&long, 0);
+    assert!(past.iter().all(|bits| f32::from_bits(*bits).is_finite()));
+    assert_ne!(past[0], past[1], "the two ids answer differently");
+    assert_eq!(
+        run(&long, 4_096),
+        past,
+        "9,000 tokens in passes of 4,096 rows"
+    );
+    eprintln!("encoder long input: one pass = several passes, bit for bit");
+    executor::reset();
+}
+
 /// **An encoder input answers the same bits alone and in any pack** (the encoders put inputs of
 /// up to 1,023 tokens in one pass): inputs of 60 to 1,000 tokens, each alone, then two, five and
 /// twenty of them in one call, then the twenty reversed; every answer is the bytes the input gives

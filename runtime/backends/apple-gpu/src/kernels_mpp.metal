@@ -2083,8 +2083,8 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
     // The grid is (head, tile): the tile is up to 64 query rows of one input of the pass.
     const constant EncoderTile &tile = tiles[group.y];
     const EncoderAttentionParams params = encoder_tile_params(shared_params, tile);
-    device const float *query = shared_query + ulong(tile.row_base) * params.query_heads * D;
-    device float *output = shared_output + ulong(tile.row_base) * params.query_heads * D;
+    device const float *query = shared_query + long(tile.row_base) * long(params.query_heads * D);
+    device float *output = shared_output + long(tile.row_base) * long(params.query_heads * D);
     device const uint *table = shared_table + tile.block_base;
     const uint head = group.x;
     const uint local_first = simd_group * 16;
@@ -2361,8 +2361,8 @@ kernel void encoder_attention_nax_wide_f16(device const float *shared_query [[bu
     threadgroup float shared_scores[NAX_SIMD_GROUPS * 32 * 16];
     const constant EncoderTile &tile = tiles[group.y];
     const EncoderAttentionParams params = encoder_tile_params(shared_params, tile);
-    device const float *query = shared_query + ulong(tile.row_base) * params.query_heads * D;
-    device float *output = shared_output + ulong(tile.row_base) * params.query_heads * D;
+    device const float *query = shared_query + long(tile.row_base) * long(params.query_heads * D);
+    device float *output = shared_output + long(tile.row_base) * long(params.query_heads * D);
     device const uint *table = shared_table + tile.block_base;
     const uint head = group.x;
     const uint part = simd_group;

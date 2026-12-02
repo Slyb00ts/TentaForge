@@ -80,6 +80,12 @@ pub(crate) struct EncoderEngine {
     embedding_group_shift: u32,
 }
 
+/// A test's pass rows in place of the engine's own (0: the engine's), so a test holds an input run as several
+/// passes to the bits of the same input in one.
+#[cfg(test)]
+pub(crate) static PASS_ROWS_FOR_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn malformed(reason: impl Into<String>) -> AppleRefusal {
     AppleRefusal::ModelManifest(reason.into())
 }
@@ -256,9 +262,10 @@ impl EncoderEngine {
                 "the encoder vector census differs from its placement sizing",
             ));
         }
-        // the caches hold one pass, not a window a seat (`encoder_layout::pass_pool_blocks`), and
-        // never more than the plan's pool, which is what the host charged
-        let pool_blocks = crate::encoder_layout::pass_pool_blocks(seats.window as u64)
+        // the caches hold one input, not a window a seat (`encoder_layout::pass_pool_blocks`: one pass, or the
+        // window where long inputs run as several), and never more than the plan's pool, which is what the host
+        // charged (a fitted pool that could not hold the window holds one pass)
+        let pool_blocks = crate::encoder_layout::pass_pool_blocks(family, seats.window as u64)
             .min(seats.pool_blocks.max(1) as u64);
         let sizes = crate::encoder_layout::allocation_bytes(
             family,
@@ -373,12 +380,7 @@ impl EncoderEngine {
             return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
         }
         if tokens.is_empty()
-            || tokens.len()
-                > self
-                    .pool
-                    .window()
-                    .min(MAX_ENCODER_POSITIONS)
-                    .min(self.plan.shape.context)
+            || tokens.len() > self.input_bound(output)
             || tokens.iter().any(|t| *t as usize >= self.vocabulary())
             || !matches!(output, 1..=3)
             || (output == 2 && selected.is_empty())
@@ -417,28 +419,86 @@ impl EncoderEngine {
     ) -> AppleResult<Vec<f32>> {
         self.admit_encode(seat, tokens, output, selected)?;
         self.pool.map_through(seat, tokens.len())?;
-        let result = self.forward(
-            device,
-            arena,
-            seat,
-            tokens,
-            &[tokens.len()],
-            output,
-            &[selected],
-        );
+        // **An input longer than a pass runs as passes of the pass's rows, in order**, each over the keys the
+        // passes before it wrote to the seat's cache; the last one answers. The grid is the engine's own (a whole
+        // number of attention tiles from position 0), never the batch's, so a position's tile, its key steps and
+        // so its bits are those of the input in one pass.
+        let rows = self.pass_rows();
+        let result = (|| {
+            let mut origin = 0;
+            loop {
+                let end = tokens.len().min(origin + rows);
+                let mut answers = self.forward(
+                    device,
+                    arena,
+                    seat,
+                    &tokens[origin..end],
+                    &[end - origin],
+                    origin,
+                    output,
+                    &[selected],
+                )?;
+                if end == tokens.len() {
+                    return answers
+                        .pop()
+                        .ok_or_else(|| malformed("an encode pass answered nothing"));
+                }
+                origin = end;
+            }
+        })();
         let release = self.pool.release(seat);
         match result {
-            Ok(mut answers) => {
+            Ok(answer) => {
                 release?;
-                answers
-                    .pop()
-                    .ok_or_else(|| malformed("an encode pass answered nothing"))
+                Ok(answer)
             }
             Err(error) => {
                 release?;
                 Err(error)
             }
         }
+    }
+
+    /// **The longest input this engine takes**: its window where an input past a pass runs as several (an output
+    /// of the last row, [`Self::passes`]), its pass elsewhere. The mean of a long input is still refused by
+    /// [`Self::check_encode`].
+    pub(crate) fn longest_input(&self) -> usize {
+        self.input_bound(1)
+    }
+
+    /// The longest input for `output`: the positions the pool holds within the window and the model's context
+    /// where an input past a pass runs as several, one pass within them elsewhere.
+    fn input_bound(&self, output: u32) -> usize {
+        let held = self.pool.pool_blocks() * self.pool.paging().block_positions() as usize;
+        let reach = self.pool.window().min(held).min(self.plan.shape.context);
+        if self.passes(output) {
+            reach
+        } else {
+            reach.min(MAX_ENCODER_POSITIONS)
+        }
+    }
+
+    /// Whether an input past one pass runs as several on this engine for this output
+    /// ([`EncoderFamily::passes_long_inputs`]): causal attention, an answer of the last row, and every plane on the
+    /// decode product, so a last pass of a single row is served as every other ([`Self::can_pack`]).
+    fn passes(&self, output: u32) -> bool {
+        self.family.passes_long_inputs()
+            && !self.plan.bidirectional
+            && output != 3
+            && self.can_pack()
+    }
+
+    /// The rows of one pass: `MAX_ENCODER_POSITIONS`, or the window where it is shorter (an input past it runs
+    /// as several passes only where [`Self::passes`] says so; elsewhere it is refused).
+    pub(crate) fn pass_rows(&self) -> usize {
+        #[cfg(test)]
+        {
+            let rows = PASS_ROWS_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed);
+            if rows != 0 {
+                return rows;
+            }
+        }
+        self.pool.window().min(MAX_ENCODER_POSITIONS)
     }
 
     /// Whether every product of this engine runs on the decode product for a short input, so a
@@ -526,7 +586,7 @@ impl EncoderEngine {
             .flat_map(|input| input.iter().copied())
             .collect();
         let lengths: Vec<usize> = inputs.iter().map(|input| input.len()).collect();
-        let result = self.forward(device, arena, seat, &tokens, &lengths, output, selected);
+        let result = self.forward(device, arena, seat, &tokens, &lengths, 0, output, selected);
         let release = self.pool.release(seat);
         match result {
             Ok(answers) => {
@@ -548,9 +608,21 @@ impl EncoderEngine {
         seat: usize,
         tokens: &[u32],
         lengths: &[usize],
+        origin: usize,
         output: u32,
         selected: &[&[u32]],
     ) -> AppleResult<Vec<Vec<f32>>> {
+        // `origin`: the position of the pass's first row in its input, past 0 only for the passes after the first of
+        // a long input (one input, whose earlier keys are in the seat's cache).
+        if origin != 0
+            && (lengths.len() != 1
+                || !self.passes(output)
+                || !origin.is_multiple_of(ENCODER_TILE_ROWS as usize))
+        {
+            return Err(malformed(
+                "a pass that continues an input it cannot continue",
+            ));
+        }
         let base = 2 * self.plan.layers.len();
         let mut set = std::mem::take(&mut self.buffers);
         let result = (|| {
@@ -582,19 +654,33 @@ impl EncoderEngine {
             let row_bytes = tokens.len() * 4;
             let mut words: Vec<u32> = Vec::new();
             for &length in lengths {
-                words.extend((0..length).map(|position| position as u32));
+                words.extend(
+                    (0..length)
+                        .map(|position| narrow(origin + position, "encoder position"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
             }
             for (&(_, first_block), &length) in starts.iter().zip(lengths) {
-                words.extend((0..length).map(|position| (first_block * block + position) as u32));
+                words.extend(
+                    (0..length)
+                        .map(|position| {
+                            narrow(first_block * block + origin + position, "encoder cache row")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
             }
             let mut tile_count = 0_u32;
             for (&(first_row, first_block), &length) in starts.iter().zip(lengths) {
+                // the pass row of the input's position 0, below zero for a pass past the first (the kernel's
+                // `row_base` is signed)
+                let row_base = i32::try_from(first_row as i64 - origin as i64)
+                    .map_err(|_| malformed("an encoder row past thirty-two bits"))?;
                 for first in (0..length).step_by(ENCODER_TILE_ROWS as usize) {
                     words.extend([
-                        narrow(first_row, "encoder row")?,
-                        narrow(length, "encoder input length")?,
+                        row_base.cast_unsigned(),
+                        narrow(origin + length, "encoder input length")?,
                         narrow(first_block, "encoder block")?,
-                        narrow(first, "encoder tile")?,
+                        narrow(origin + first, "encoder tile")?,
                         narrow(length - first, "encoder tile rows")?.min(ENCODER_TILE_ROWS),
                     ]);
                     tile_count += 1;
@@ -604,7 +690,7 @@ impl EncoderEngine {
                 starts
                     .iter()
                     .zip(lengths)
-                    .map(|(&(_, first_block), &length)| first_block * block + length)
+                    .map(|(&(_, first_block), &length)| first_block * block + origin + length)
                     .max()
                     .unwrap_or(0),
                 "encoder reach",
