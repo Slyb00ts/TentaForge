@@ -867,9 +867,6 @@ impl DenseProgram {
                 &head_scratch,
             )?;
             for ((run, _), row) in deciding.iter().zip(all.chunks_exact(self.head.rows)) {
-                if row.iter().any(|value| !value.is_finite()) {
-                    return Err(invalid("a logits row is not finite"));
-                }
                 if let Some(target) = runs[*run].logits.as_deref_mut() {
                     target.copy_from_slice(row);
                 }

@@ -1,66 +1,334 @@
 // =============================================================================
 // File: gemma4_oracle.rs
-// Description: The Gemma 4 oracle's integer product opened to the other backends' tests: the activation quantiser to Q8 blocks of 32 and the Q4_0 product, the very functions the CPU Gemma 4 engine computes with (ADR-0016 amendment of 2026-12-02, decision 9).
-// Example: let answers = tenta_backend_cpu::gemma4_oracle::q4_0_product(&plane, rows, columns, &inputs, count)?;
+// Description: The CPU oracle's Gemma 4 products as functions of plain slices (ADR-0016 amendment of 2026-12-02, decision 9): the Q8 activation quantizer, the Q4_0 and Q6_K integer products and the exact F16 product, exactly as the Gemma 4 engine runs them, for the GPU backends' card checks.
+// Example: let out = tenta_backend_cpu::gemma4_oracle::q4_0_product(&plane, rows, columns, &values, tokens)?;
 // =============================================================================
 
-//! A GPU backend's `Q4_0` product is held to these bits on its card. Nothing here is a second definition: each function
-//! calls the engine's own quantiser ([`crate::encoder_int::Activations::quantise`]) and its own product
-//! ([`crate::encoder_int::product_group`]) over a plane of the file's blocks.
+//! **What this is.** The definitions a GPU backend's Gemma 4 products are held to, bit for bit: each function runs
+//! the code `dense_engine::gemma4` runs (the quantizer and the integer product of `encoder_int`, the exact
+//! product of `dense_kernels`), over a plane of row-major blocks and token-major activation rows; the norm and
+//! the GELU-tanh are the engine's own, which a GPU's kernels are held to within a tolerance. Nothing here is a second
+//! implementation.
 
+use crate::dense_kernels::{Quant, product, read_out, shared};
 use crate::encoder_int::{
     Activations, IntFormat, Job, PlaneGeometry, Q4_0_STEP_BYTES, product_group,
 };
 use std::io;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 
+/// Bytes of one 256-column step of a `Q6_K` row.
+const Q6_K_STEP_BYTES: usize = 210;
+/// The `Q6_K` destination encoding of a Gemma 4 image.
+const Q6_K_ENCODING: u32 = tenta_execution_artifact::GEMMA4_Q6_K;
+
 fn invalid(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason)
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-/// **The activation blocks a `Q4_0` product reads**: `rows` rows of `columns` values (a multiple of 32) quantised in
-/// blocks of 32, the codes row-major and one scale a block (the largest magnitude over 127; a code is the value times
-/// 127 over that magnitude, rounded to nearest even).
+/// **The activation quantizer**: `tokens` rows of `columns` values in `Q8` blocks of `block` (32 for a `Q4_0` plane,
+/// 256 for a `Q6_K` one); answers the codes (row-major), one scale a block, and the sum of every sixteen codes.
 ///
 /// # Errors
-/// A geometry that is not whole blocks, or a block whose largest magnitude is not finite.
-pub fn q8_blocks(inputs: &[f32], rows: usize, columns: usize) -> io::Result<(Vec<i8>, Vec<f32>)> {
-    let activations = Activations::quantise(inputs, rows, columns, IntFormat::Q8)?;
-    Ok((activations.q, activations.scale))
+///
+/// A block that is neither or a row that is not whole blocks. A block holding a NaN or an infinity is no error: it takes a
+/// NaN scale and no code, so its products are NaN.
+pub fn q8_blocks(
+    values: &[f32],
+    tokens: usize,
+    columns: usize,
+    block: usize,
+) -> io::Result<(Vec<i8>, Vec<f32>, Vec<i32>)> {
+    let format = match block {
+        32 => IntFormat::Q8,
+        256 => IntFormat::Q6,
+        _ => return Err(invalid("a Gemma 4 activation block is 32 or 256 values")),
+    };
+    let activations = Activations::quantise(values, tokens, columns, format)?;
+    Ok((activations.q, activations.scale, activations.sums))
 }
 
-/// **The `Q4_0` product of the Gemma 4 engine**: `plane` is `rows` rows of `columns` columns (a multiple of 256) in the
-/// file's 18-byte blocks, row-major; the answers are token-major, `count` rows of `rows` values.
+/// The integer product of a plane of `rows` rows of `columns` columns in `encoding` against `tokens` rows of
+/// `values`, token-major (`out[t · rows + o]`), as the engine's `products` runs it.
+#[allow(clippy::too_many_arguments)]
+fn integer_product(
+    plane: &[u8],
+    encoding: u32,
+    step_bytes: usize,
+    format: IntFormat,
+    rows: usize,
+    columns: usize,
+    values: &[f32],
+    tokens: usize,
+) -> io::Result<Vec<f32>> {
+    if rows == 0 || tokens == 0 || !columns.is_multiple_of(256) {
+        return Err(invalid(
+            "a Gemma 4 product of no row or token, or of a row not whole steps",
+        ));
+    }
+    let length = rows * (columns / 256) * step_bytes;
+    if plane.len() < length {
+        return Err(invalid("a Gemma 4 plane shorter than its rows"));
+    }
+    let geometry = PlaneGeometry {
+        encoding,
+        rows,
+        padding: 0,
+        columns,
+        block_bytes: step_bytes,
+        length: length as u64,
+        offset: 0,
+    };
+    let activations = Activations::quantise(values, tokens, columns, format)?;
+    let mut out = vec![0.0_f32; tokens * rows];
+    let job = Job::over(&geometry, plane, 0, rows, &activations, &mut out, None)?;
+    product_group(&[job])?;
+    Ok(out)
+}
+
+/// **The `Q4_0` product**: the file's row-major `Q4_0` blocks against the activations in `Q8` blocks of 32.
 ///
 /// # Errors
-/// A plane or input of another size, a block scale that is not finite, or an activation block that is not finite.
+///
+/// A shape [`q8_blocks`] or the product refuses.
 pub fn q4_0_product(
     plane: &[u8],
     rows: usize,
     columns: usize,
-    inputs: &[f32],
-    count: usize,
+    values: &[f32],
+    tokens: usize,
 ) -> io::Result<Vec<f32>> {
-    if columns == 0
-        || !columns.is_multiple_of(256)
-        || plane.len() != rows * columns / 256 * Q4_0_STEP_BYTES
-    {
-        return Err(invalid(
-            "a Q4_0 plane is whole 256-column steps of its rows",
-        ));
-    }
-    let geometry = PlaneGeometry {
-        encoding: Q4_0_SOURCE,
+    integer_product(
+        plane,
+        Q4_0_SOURCE,
+        Q4_0_STEP_BYTES,
+        IntFormat::Q8,
         rows,
-        padding: 0,
         columns,
-        block_bytes: Q4_0_STEP_BYTES,
-        length: plane.len() as u64,
-        offset: 0,
-    };
-    let activations = Activations::quantise(inputs, count, columns, IntFormat::Q8)?;
-    let mut out = vec![0.0_f32; count * rows];
-    let job = Job::over(&geometry, plane, 0, rows, &activations, &mut out, None)?;
-    product_group(&[job])?;
+        values,
+        tokens,
+    )
+}
+
+/// **The `Q6_K` product**: the file's row-major `Q6_K` blocks against the activations in `Q8` blocks of 256.
+///
+/// # Errors
+///
+/// A shape [`q8_blocks`] or the product refuses.
+pub fn q6_k_product(
+    plane: &[u8],
+    rows: usize,
+    columns: usize,
+    values: &[f32],
+    tokens: usize,
+) -> io::Result<Vec<f32>> {
+    integer_product(
+        plane,
+        Q6_K_ENCODING,
+        Q6_K_STEP_BYTES,
+        IntFormat::Q6,
+        rows,
+        columns,
+        values,
+        tokens,
+    )
+}
+
+/// **The exact `F16` product**: row-major half-precision rows against binary32 rows, the dense decoder's sixteen
+/// lanes and fixed tree.
+///
+/// # Errors
+///
+/// A plane shorter than its rows or activations shorter than their tokens.
+pub fn f16_product(
+    plane: &[u8],
+    rows: usize,
+    columns: usize,
+    values: &[f32],
+    tokens: usize,
+) -> io::Result<Vec<f32>> {
+    if plane.len() < rows * columns * 2 || values.len() < tokens * columns {
+        return Err(invalid("a Gemma 4 F16 product's operands are short"));
+    }
+    let cells = shared(tokens * rows);
+    product(
+        crate::encoder_kernels::kernel_isa(),
+        Quant::F16,
+        &plane[..rows * columns * 2],
+        rows,
+        columns,
+        &values[..tokens * columns],
+        tokens,
+        &cells,
+    );
+    let mut out = vec![0.0_f32; tokens * rows];
+    read_out(&cells, &mut out);
     Ok(out)
+}
+
+/// **The engine's root-mean-square norm of one row**: `x · (1 / sqrt(Σx² / n + ε)) · w`, the squares added in
+/// ascending order.
+///
+/// # Errors
+///
+/// A weight or output of another length than the row.
+pub fn rms_norm(row: &[f32], weight: &[f32], epsilon: f32) -> io::Result<Vec<f32>> {
+    if weight.len() != row.len() {
+        return Err(invalid("a Gemma 4 norm's weight is not its row's length"));
+    }
+    let mut out = vec![0.0_f32; row.len()];
+    crate::dense_kernels::rms_norm(row, weight, epsilon, &mut out);
+    Ok(out)
+}
+
+/// **The engine's GELU-tanh**: `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))` in `f64`, rounded once.
+#[must_use]
+pub fn gelu_tanh(value: f32) -> f32 {
+    crate::dense_engine::gemma4::gelu_tanh(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The quantizer as it was defined before a non-finite block took a NaN scale: every finite block keeps these bits.
+    fn finite_definition(values: &[f32], block: usize) -> (Vec<i8>, Vec<f32>) {
+        let mut codes = vec![0_i8; values.len()];
+        let mut scales = vec![0.0_f32; values.len() / block];
+        for (index, (x, codes)) in values
+            .chunks_exact(block)
+            .zip(codes.chunks_exact_mut(block))
+            .enumerate()
+        {
+            let largest = x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            if largest > 0.0 {
+                let inverse = 127.0 / largest;
+                for (code, &value) in codes.iter_mut().zip(x) {
+                    *code = (value * inverse).round_ties_even().clamp(-127.0, 127.0) as i8;
+                }
+                scales[index] = largest / 127.0;
+            }
+        }
+        (codes, scales)
+    }
+
+    /// Deterministic values over many magnitudes, a tiny block holding an exact zero, a subnormal block and a zero block.
+    fn finite_values(count: usize) -> Vec<f32> {
+        let mut state = 0x2545_f491_u32;
+        let mut values: Vec<f32> = (0..count)
+            .map(|index| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let unit = (state >> 8) as f32 / (1 << 24) as f32 - 0.5;
+                unit * 2.0_f32.powi((index / 32 % 24) as i32 - 12)
+            })
+            .collect();
+        for (index, value) in values[32..64].iter_mut().enumerate() {
+            *value = (index as f32 - 16.0) * 1.0e-38;
+        }
+        values[40] = 0.0;
+        values[41] = -0.0;
+        for (index, value) in values[64..96].iter_mut().enumerate() {
+            let sign = if index % 3 == 0 { -1.0 } else { 1.0 };
+            *value = sign * f32::from_bits(0x0000_1000 + 0x37 * index as u32);
+        }
+        values[70] = 0.0;
+        values[96..128].fill(0.0);
+        values
+    }
+
+    #[test]
+    fn every_finite_block_keeps_its_bits_and_the_tiny_zero_its_code() {
+        for block in [32, 256] {
+            let values = finite_values(4 * 512);
+            let (codes, scales, _) = q8_blocks(&values, 4, 512, block).expect("quantised");
+            let (want_codes, want_scales) = finite_definition(&values, block);
+            assert_eq!(codes, want_codes, "block {block}");
+            let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&scales), bits(&want_scales), "block {block}");
+            assert_eq!(codes[40], 0, "the tiny block's zero");
+            assert_eq!(codes[70], 0, "the subnormal block's zero");
+        }
+    }
+
+    fn q4_0_plane(rows: usize, columns: usize) -> Vec<u8> {
+        let mut plane = Vec::new();
+        for block in 0..rows * columns / 32 {
+            plane.extend_from_slice(&0x2c00_u16.to_le_bytes());
+            plane.extend((0..16).map(|byte| ((block * 7 + byte * 13) % 256) as u8));
+        }
+        plane
+    }
+
+    fn q6_k_plane(rows: usize, columns: usize) -> Vec<u8> {
+        let mut plane = Vec::new();
+        for step in 0..rows * columns / 256 {
+            plane.extend((0..208).map(|byte| ((step * 11 + byte * 29) % 256) as u8));
+            plane.extend_from_slice(&0x1c00_u16.to_le_bytes());
+        }
+        plane
+    }
+
+    fn f16_plane(rows: usize, columns: usize) -> Vec<u8> {
+        (0..rows * columns)
+            .flat_map(|index| (0x3000_u16 + (index % 997) as u16).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_block_with_a_nan_or_an_infinity_answers_nan_and_leaves_the_other_tokens_alone() {
+        let (rows, columns) = (8, 512);
+        let finite = finite_values(columns);
+        let mut values = finite.clone();
+        let mut with_nan = finite.clone();
+        with_nan[300] = f32::NAN;
+        let mut with_infinity = finite.clone();
+        with_infinity[5] = f32::NEG_INFINITY;
+        values.extend_from_slice(&with_nan);
+        values.extend_from_slice(&with_infinity);
+        for block in [32, 256] {
+            let (codes, scales, sums) = q8_blocks(&values, 3, columns, block).expect("quantised");
+            for (token, at) in [(1, 300), (2, 5)] {
+                let first = token * columns + at / block * block;
+                assert!(scales[first / block].is_nan(), "block {block}");
+                assert!(codes[first..first + block].iter().all(|&c| c == 0));
+                assert!(
+                    sums[first / 16..(first + block) / 16]
+                        .iter()
+                        .all(|&s| s == 0)
+                );
+            }
+        }
+        type Product = fn(&[u8], usize, usize, &[f32], usize) -> io::Result<Vec<f32>>;
+        let products: [(&str, Vec<u8>, Product); 3] = [
+            ("Q4_0", q4_0_plane(rows, columns), q4_0_product),
+            ("Q6_K", q6_k_plane(rows, columns), q6_k_product),
+            ("F16", f16_plane(rows, columns), f16_product),
+        ];
+        for (name, plane, product) in products {
+            let alone = product(&plane, rows, columns, &finite, 1).expect("alone");
+            assert!(alone.iter().all(|v| v.is_finite()), "{name}");
+            let out = product(&plane, rows, columns, &values, 3).expect("batch");
+            let bits = |s: &[f32]| s.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&out[..rows]), bits(&alone), "{name}: the finite token");
+            // the integer products' blocks take a NaN scale; the exact product carries the values as IEEE does
+            let carried = |v: &f32| {
+                if name == "F16" {
+                    !v.is_finite()
+                } else {
+                    v.is_nan()
+                }
+            };
+            assert!(
+                out[rows..].iter().all(carried),
+                "{name}: {:?}",
+                &out[rows..]
+            );
+            assert!(
+                out[rows..2 * rows].iter().all(|v| v.is_nan()),
+                "{name}: the NaN token"
+            );
+        }
+    }
 }

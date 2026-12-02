@@ -3480,9 +3480,6 @@ impl Run<'_> {
                     if !integer_head {
                         read_out(&cells[row * vocabulary..(row + 1) * vocabulary], out);
                     }
-                    if out.iter().any(|value| !value.is_finite()) {
-                        return Err(invalid("a logits row is not finite"));
-                    }
                 }
                 PassClock::stop(&mut stages, profile::Phase::Head, read_started);
             }

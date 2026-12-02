@@ -121,6 +121,13 @@ mod fp8_probe;
 mod fp8_quantize_half;
 mod gated_silu_q8;
 mod gelu_tanh_half;
+mod gemma4_gelu_gate;
+mod gemma4_norm;
+mod gemma4_product_f16;
+mod gemma4_product_q4_0;
+mod gemma4_product_q6_k;
+pub(crate) mod gemma4_program;
+mod gemma4_quantize;
 mod graph_add;
 mod graph_batchnorm;
 mod graph_chain;
@@ -658,6 +665,13 @@ pub enum Instruction {
     WhisperFlashProgram,
     WhisperFlashD80Program,
     WhisperRotaryTableProgram,
+    // Gemma 4's products (ADR-0016 amendment of 2026-12-02, slice 5).
+    Gemma4QuantizeProgram,
+    Gemma4ProductQ4_0Program,
+    Gemma4ProductQ6KProgram,
+    Gemma4ProductF16Program,
+    Gemma4NormProgram,
+    Gemma4GeluGateProgram,
     PostNormLinearNarrowProgram,
     PostNormAttentionProgram,
     PostNormLayerNormProgram,
@@ -7370,6 +7384,30 @@ impl Emitter {
                 output.extend_from_slice(&whisper_rotary_table::program());
                 return Ok(());
             }
+            Instruction::Gemma4QuantizeProgram => {
+                output.extend_from_slice(&gemma4_quantize::program());
+                return Ok(());
+            }
+            Instruction::Gemma4ProductQ4_0Program => {
+                output.extend_from_slice(&gemma4_product_q4_0::program());
+                return Ok(());
+            }
+            Instruction::Gemma4ProductQ6KProgram => {
+                output.extend_from_slice(&gemma4_product_q6_k::program());
+                return Ok(());
+            }
+            Instruction::Gemma4ProductF16Program => {
+                output.extend_from_slice(&gemma4_product_f16::program());
+                return Ok(());
+            }
+            Instruction::Gemma4NormProgram => {
+                output.extend_from_slice(&gemma4_norm::program());
+                return Ok(());
+            }
+            Instruction::Gemma4GeluGateProgram => {
+                output.extend_from_slice(&gemma4_gelu_gate::program());
+                return Ok(());
+            }
             Instruction::PostNormLinearNarrowProgram => {
                 output.extend_from_slice(&post_norm_linear_narrow::program());
                 return Ok(());
@@ -8765,6 +8803,36 @@ impl Emitter {
         object::build_whisper(self, whisper_program::WhisperKernel::RotaryTable)
     }
 
+    /// **Gemma 4: the Q8 activation quantizer** (ADR-0016 amendment of 2026-12-02, slice 5).
+    pub fn emit_gemma4_quantize(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Quantize)
+    }
+
+    /// **Gemma 4: the `Q4_0` product against the Q8 blocks of 32.**
+    pub fn emit_gemma4_product_q4_0(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ProductQ4_0)
+    }
+
+    /// **Gemma 4: the `Q6_K` product against the Q8 blocks of 256.**
+    pub fn emit_gemma4_product_q6_k(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ProductQ6K)
+    }
+
+    /// **Gemma 4: the exact `F16` product.**
+    pub fn emit_gemma4_product_f16(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::ProductF16)
+    }
+
+    /// **Gemma 4: the root-mean-square norm of segments, in the card's own reduction order.**
+    pub fn emit_gemma4_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Norm)
+    }
+
+    /// **Gemma 4: the GELU-tanh gate in binary32.**
+    pub fn emit_gemma4_gelu_gate(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::GeluGate)
+    }
+
     pub fn emit_post_norm_linear_narrow(self) -> Result<NativeModule, EmitterError> {
         object::build_post_norm(self, post_norm_program::PostNormKernel::LinearNarrow)
     }
@@ -10061,6 +10129,30 @@ fn whisper_flash_d80_program() -> [Instruction; 1] {
 
 fn whisper_rotary_table_program() -> [Instruction; 1] {
     [Instruction::WhisperRotaryTableProgram]
+}
+
+fn gemma4_quantize_program() -> [Instruction; 1] {
+    [Instruction::Gemma4QuantizeProgram]
+}
+
+fn gemma4_product_q4_0_program() -> [Instruction; 1] {
+    [Instruction::Gemma4ProductQ4_0Program]
+}
+
+fn gemma4_product_q6_k_program() -> [Instruction; 1] {
+    [Instruction::Gemma4ProductQ6KProgram]
+}
+
+fn gemma4_product_f16_program() -> [Instruction; 1] {
+    [Instruction::Gemma4ProductF16Program]
+}
+
+fn gemma4_norm_program() -> [Instruction; 1] {
+    [Instruction::Gemma4NormProgram]
+}
+
+fn gemma4_gelu_gate_program() -> [Instruction; 1] {
+    [Instruction::Gemma4GeluGateProgram]
 }
 
 fn post_norm_linear_narrow_program() -> [Instruction; 1] {

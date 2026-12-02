@@ -55,6 +55,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod executor;
 mod ffi;
+/// The CPU oracle's Gemma 4 products, for the GPU backends' card checks (ADR-0016 amendment of 2026-12-02).
 pub mod gemma4_oracle;
 pub mod graph;
 pub mod graph_kernels;

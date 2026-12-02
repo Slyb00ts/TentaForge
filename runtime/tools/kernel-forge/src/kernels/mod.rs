@@ -38,6 +38,7 @@ pub mod gemm_nvfp4;
 pub mod gemm_q4;
 pub mod gemm_q6;
 pub mod gemm_q8;
+pub mod gemma4;
 pub mod gemv;
 pub mod graph_common;
 pub mod graph_conv;

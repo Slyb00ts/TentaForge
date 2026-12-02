@@ -129,8 +129,8 @@ fn assert_blocks(
     rows: usize,
     columns: usize,
 ) {
-    let (want_codes, want_scales) =
-        gemma4_oracle::q8_blocks(expected, rows, columns).expect("oracle blocks");
+    let (want_codes, want_scales, _) =
+        gemma4_oracle::q8_blocks(expected, rows, columns, 32).expect("oracle blocks");
     let got_codes = read_bytes(codes, rows * columns);
     let differing = got_codes
         .iter()

@@ -2022,7 +2022,11 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
         row_major(0, 1, 4),
         row_major(2, 1, 2),
         row_major(4, 256, 210),
-        row_major(tenta_core_types::encoding_code::Q4_0_SOURCE, 32, 18),
+        row_major(
+            tenta_core_types::encoding_code::Q4_0_SOURCE,
+            32,
+            tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES as u32,
+        ),
     ]
 }
 

@@ -104,7 +104,7 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
             *value = sign * f32::from_bits(0x0000_1000 + 0x37 * index as u32);
         }
         inputs[70] = 0.0;
-        let (codes, scales) = gemma4_oracle::q8_blocks(&inputs, m, k).expect("oracle codes");
+        let (codes, scales, _) = gemma4_oracle::q8_blocks(&inputs, m, k, 32).expect("oracle codes");
         let expected =
             gemma4_oracle::q4_0_product(&plane, n, k, &inputs, m).expect("oracle product");
         let (nibbles, wscales) = q4_0_split(&plane, n, k).expect("split");

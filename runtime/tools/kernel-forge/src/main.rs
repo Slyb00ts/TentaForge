@@ -528,6 +528,26 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::stream::attention(),
             "stream_attention_gfx1201_v1.s",
         ),
+        // **Gemma 4's products** (ADR-0016 amendment of 2026-12-02, slice 5): the CPU oracle's Q8
+        // activations and its integer and exact products, bit for bit.
+        "gemma4-quantize" => (kernels::gemma4::quantize(), "gemma4_quantize_gfx1201_v1.s"),
+        "gemma4-product-q4-0" => (
+            kernels::gemma4::product_q4_0(),
+            "gemma4_product_q4_0_gfx1201_v1.s",
+        ),
+        "gemma4-product-q6-k" => (
+            kernels::gemma4::product_q6_k(),
+            "gemma4_product_q6_k_gfx1201_v1.s",
+        ),
+        "gemma4-product-f16" => (
+            kernels::gemma4::product_f16(),
+            "gemma4_product_f16_gfx1201_v1.s",
+        ),
+        "gemma4-norm" => (kernels::gemma4::norm(), "gemma4_norm_gfx1201_v1.s"),
+        "gemma4-gelu-gate" => (
+            kernels::gemma4::gelu_gate(),
+            "gemma4_gelu_gate_gfx1201_v1.s",
+        ),
         "w4a8-quantize" => (kernels::w4a8::quantize(), "w4a8_quantize_gfx1201_v1.s"),
         "w4a8-gate-up" => (kernels::w4a8::gate_up(), "w4a8_gate_up_gfx1201_v1.s"),
         "w4a8-down" => (kernels::w4a8::down(), "w4a8_down_gfx1201_v1.s"),
@@ -1306,6 +1326,12 @@ const EVERY: &[(&str, &str)] = &[
     ("stream-ple-gate", "stream_ple_gate"),
     ("stream-ple-conv", "stream_ple_conv"),
     ("stream-attention", "stream_attention"),
+    ("gemma4-quantize", "gemma4_quantize"),
+    ("gemma4-product-q4-0", "gemma4_product_q4_0"),
+    ("gemma4-product-q6-k", "gemma4_product_q6_k"),
+    ("gemma4-product-f16", "gemma4_product_f16"),
+    ("gemma4-norm", "gemma4_norm"),
+    ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     ("w4a8-quantize", "w4a8_quantize"),
     ("w4a8-gate-up", "w4a8_gate_up"),
     ("w4a8-down", "w4a8_down"),
@@ -2709,6 +2735,38 @@ struct HostConstant {
 
 fn host_constants() -> Vec<HostConstant> {
     vec![
+        // **Gemma 4's programs' geometry** (ADR-0016 amendment of 2026-12-02, slice 5): what the backend's
+        // `emitter::gemma4_program` dispatches and cuts its grids by.
+        HostConstant {
+            generated: u64::from(kernels::gemma4::QUANTIZE_THREADS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_QUANTIZE_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::PRODUCT_THREADS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_PRODUCT_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::PRODUCT_TOKENS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_PRODUCT_TOKENS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::NORM_THREADS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_NORM_THREADS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::NORM_WIDEST),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_NORM_WIDEST",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::GELU_THREADS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_GELU_THREADS",
+        },
         // **The FP8 W8A8 programs' geometry** (TF-P02-139): what the backend's `kernels::fp8_channel`
         // declares its dispatches and group segments by.
         HostConstant {

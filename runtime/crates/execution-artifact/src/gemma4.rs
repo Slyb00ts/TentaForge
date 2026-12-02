@@ -675,7 +675,7 @@ const fn encoding_block(encoding: u32) -> Option<(u64, u64)> {
         GEMMA4_F32 => Some((1, 4)),
         GEMMA4_F16 => Some((1, 2)),
         GEMMA4_Q6_K => Some((256, 210)),
-        GEMMA4_Q4_0 => Some((32, 18)),
+        GEMMA4_Q4_0 => Some((32, tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES as u64)),
         _ => None,
     }
 }

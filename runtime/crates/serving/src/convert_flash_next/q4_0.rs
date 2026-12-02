@@ -111,7 +111,9 @@ pub fn f16_to_f64(bits: u16) -> f64 {
 /// # Errors
 ///
 /// [`Q4_0Refusal`].
-pub fn quantize_block(values: &[f32; Q4_0_BLOCK]) -> Result<([u8; 18], Option<u32>), Q4_0Refusal> {
+pub fn quantize_block(
+    values: &[f32; Q4_0_BLOCK],
+) -> Result<([u8; Q4_0_BLOCK_BYTES], Option<u32>), Q4_0Refusal> {
     let mut largest = 0.0_f64;
     for (element, value) in values.iter().enumerate() {
         if !value.is_finite() {

@@ -4,6 +4,7 @@
 // Example: Emitter::gfx1201().emit_f32_add()
 // =============================================================================
 
+use super::gemma4_program::Gemma4Kernel;
 use super::graph_program::GraphKernel;
 use super::hash::sha256;
 use super::post_norm_program::PostNormKernel;
@@ -185,6 +186,10 @@ use super::{
     AttentionFlashGemmaFullKernelIr, AttentionFlashGemmaSlidingKernelIr, GeluTanhHalfKernelIr,
     attention_flash_gemma_full_program, attention_flash_gemma_sliding_program,
     gelu_tanh_half_program,
+};
+use super::{
+    gemma4_gelu_gate_program, gemma4_norm_program, gemma4_product_f16_program,
+    gemma4_product_q4_0_program, gemma4_product_q6_k_program, gemma4_quantize_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1248,6 +1253,98 @@ pub(super) fn build_graph_conv_pointwise_tile(
     emitter: Emitter,
 ) -> Result<NativeModule, EmitterError> {
     build(emitter, graph_conv_pointwise_tile_spec())
+}
+
+/// One of Gemma 4's programs' code object (ADR-0016 amendment of 2026-12-02, slice 5).
+pub(super) fn build_gemma4(
+    emitter: Emitter,
+    kernel: Gemma4Kernel,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, gemma4_spec(kernel))
+}
+
+/// The spec of one of Gemma 4's programs.
+fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
+    match kernel {
+        Gemma4Kernel::Quantize => gemma4_quantize_spec(),
+        Gemma4Kernel::ProductQ4_0 => gemma4_product_q4_0_spec(),
+        Gemma4Kernel::ProductQ6K => gemma4_product_q6_k_spec(),
+        Gemma4Kernel::ProductF16 => gemma4_product_f16_spec(),
+        Gemma4Kernel::Norm => gemma4_norm_spec(),
+        Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
+    }
+}
+
+/// The quantizer: `v0` to `v61`, eight granules.
+fn gemma4_quantize_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-quantize-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::Quantize.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0007,
+        source_bytes: Gemma4Kernel::Quantize.source_ir(),
+        program: gemma4_quantize_program().to_vec(),
+    }
+}
+
+/// The `Q4_0` product: `v0` to `v121`, sixteen granules.
+fn gemma4_product_q4_0_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-product-q4-0-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::ProductQ4_0.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_000f,
+        source_bytes: Gemma4Kernel::ProductQ4_0.source_ir(),
+        program: gemma4_product_q4_0_program().to_vec(),
+    }
+}
+
+/// The `Q6_K` product: `v0` to `v155`, twenty granules.
+fn gemma4_product_q6_k_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-product-q6-k-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::ProductQ6K.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0013,
+        source_bytes: Gemma4Kernel::ProductQ6K.source_ir(),
+        program: gemma4_product_q6_k_program().to_vec(),
+    }
+}
+
+/// The exact `F16` product: `v0` to `v99`, thirteen granules.
+fn gemma4_product_f16_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-product-f16-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::ProductF16.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_000c,
+        source_bytes: Gemma4Kernel::ProductF16.source_ir(),
+        program: gemma4_product_f16_program().to_vec(),
+    }
+}
+
+/// The norm: `v0` to `v44`, six granules.
+fn gemma4_norm_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-norm-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::Norm.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0005,
+        source_bytes: Gemma4Kernel::Norm.source_ir(),
+        program: gemma4_norm_program().to_vec(),
+    }
+}
+
+/// The GELU gate: `v0` to `v15`, two granules.
+fn gemma4_gelu_gate_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-gelu-gate-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::GeluGate.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_0001,
+        source_bytes: Gemma4Kernel::GeluGate.source_ir(),
+        program: gemma4_gelu_gate_program().to_vec(),
+    }
 }
 
 /// One of the post-norm encoder's own programs' code object (the AMD levers of 2026-12-02).
@@ -6159,6 +6256,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-whisper-flash-v1" => Ok(whisper_flash_spec()),
         "gfx1201-whisper-flash-d80-v1" => Ok(whisper_flash_d80_spec()),
         "gfx1201-whisper-rotary-table-v1" => Ok(whisper_rotary_table_spec()),
+        "gfx1201-gemma4-quantize-v1" => Ok(gemma4_quantize_spec()),
+        "gfx1201-gemma4-product-q4-0-v1" => Ok(gemma4_product_q4_0_spec()),
+        "gfx1201-gemma4-product-q6-k-v1" => Ok(gemma4_product_q6_k_spec()),
+        "gfx1201-gemma4-product-f16-v1" => Ok(gemma4_product_f16_spec()),
+        "gfx1201-gemma4-norm-v1" => Ok(gemma4_norm_spec()),
+        "gfx1201-gemma4-gelu-gate-v1" => Ok(gemma4_gelu_gate_spec()),
         "gfx1201-post-norm-linear-narrow-v1" => Ok(post_norm_linear_narrow_spec()),
         "gfx1201-post-norm-attention-v1" => Ok(post_norm_attention_spec()),
         "gfx1201-post-norm-layer-norm-v1" => Ok(post_norm_layer_norm_spec()),

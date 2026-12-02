@@ -23,6 +23,8 @@ pub mod fp8_channel;
 #[cfg(test)]
 mod fp8_channel_device_tests;
 pub mod gemm;
+#[cfg(test)]
+mod gemma4_device_tests;
 pub mod group;
 pub mod int4_attention;
 pub mod kv_ring;

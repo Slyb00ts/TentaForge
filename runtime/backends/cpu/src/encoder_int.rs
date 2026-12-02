@@ -23,6 +23,7 @@ use crate::encoder_kernels::LeaseCapped as _;
 use std::io;
 use std::sync::{Mutex, PoisonError};
 
+use tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES;
 use tenta_cpu_simd::{Isa, SimdKernel, WorkerPool};
 use tenta_execution_artifact::{INTERLEAVE_ROWS, ResidentMetadataSource};
 
@@ -226,11 +227,16 @@ fn quantise_rows(
         .zip(codes.chunks_exact_mut(block))
         .enumerate()
     {
-        let largest = x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-        if !largest.is_finite() {
-            return Err(invalid("CPU activation is nonfinite"));
-        }
-        if largest > 0.0 {
+        // the largest magnitude's pattern: above every finite one when the block holds a NaN or an infinity, whose
+        // block takes a NaN scale and no code, so its products are NaN and the NaN reaches the no-token pick
+        let pattern = x
+            .iter()
+            .fold(0_u32, |m, v| m.max(v.to_bits() & 0x7fff_ffff));
+        let largest = f32::from_bits(pattern);
+        if pattern >= f32::INFINITY.to_bits() {
+            codes.fill(0);
+            scales[index] = f32::NAN;
+        } else if largest > 0.0 {
             let inverse = 127.0 / largest;
             for (code, &value) in codes.iter_mut().zip(x) {
                 *code = (value * inverse).round_ties_even().clamp(-127.0, 127.0) as i8;
@@ -285,7 +291,8 @@ impl SimdKernel for QuantiseRows<'_> {
 
 impl Activations {
     /// Quantises `rows` rows of `columns` values in blocks of `block` (256 or 32): the scale of a block is its largest magnitude over 127 and a code is the
-    /// value over the scale rounded to nearest even, so the largest value of a block is code ±127 and an all-zero block has scale 0.
+    /// value over the scale rounded to nearest even, so the largest value of a block is code ±127 and an all-zero block has scale 0; a block holding a NaN or an infinity
+    /// has a NaN scale and no code, so every product it enters is NaN and the NaN reaches the no-token pick.
     pub(crate) fn quantise(
         inputs: &[f32],
         rows: usize,
@@ -689,7 +696,7 @@ fn unpack_q4_0(block: &[u8], codes: &mut [i8], meta: &mut Meta) -> io::Result<()
         return Err(invalid("CPU Q4_0 block extent"));
     }
     for (sub, (stored, out)) in block
-        .as_chunks::<18>()
+        .as_chunks::<Q4_0_BLOCK_BYTES>()
         .0
         .iter()
         .zip(codes.as_chunks_mut::<32>().0)
@@ -700,7 +707,7 @@ fn unpack_q4_0(block: &[u8], codes: &mut [i8], meta: &mut Meta) -> io::Result<()
             return Err(invalid("CPU Q4_0 scale is nonfinite"));
         }
         meta.q8[sub] = scale;
-        for (lane, byte) in stored[2..18].iter().enumerate() {
+        for (lane, byte) in stored[2..Q4_0_BLOCK_BYTES].iter().enumerate() {
             out[lane] = (byte & 0x0f) as i8 - 8;
             out[lane + 16] = (byte >> 4) as i8 - 8;
         }
@@ -1645,9 +1652,6 @@ impl<'a> Job<'a> {
                 x: self.x,
                 answers: into,
             })?;
-            if into.iter().any(|v| !v.is_finite()) {
-                return Err(invalid("CPU integer product is nonfinite"));
-            }
             return Ok(());
         }
         self.compute(index, isa, &mut |row, values| {
@@ -1706,9 +1710,6 @@ impl<'a> Job<'a> {
                 x,
                 answers: &mut answers,
             })?;
-            if answers.iter().any(|v| !v.is_finite()) {
-                return Err(invalid("CPU integer product is nonfinite"));
-            }
             for row in 0..rows {
                 publish(row, &answers[row * count..(row + 1) * count])?;
             }
@@ -1781,13 +1782,6 @@ impl<'a> Job<'a> {
                 #[cfg(target_arch = "aarch64")]
                 lanes: lanes.as_ref(),
             });
-            // the answers are checked finite here, by the task that has them in cache, not by the caller over every output after the step
-            if answers[..(row1 - row0) * count]
-                .iter()
-                .any(|v| !v.is_finite())
-            {
-                return Err(invalid("CPU integer product is nonfinite"));
-            }
             for row in row0..row1 {
                 let from = (row - row0) * count;
                 publish(row, &answers[from..from + count])?;

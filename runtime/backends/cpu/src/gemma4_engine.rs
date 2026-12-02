@@ -268,7 +268,7 @@ impl Sources<'_> {
 
 /// `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))`, the tanh GELU of the release (`gelu_pytorch_tanh`), in `f64` with
 /// `tenta-tanh` v1 and rounded once.
-fn gelu_tanh(value: f32) -> f32 {
+pub(crate) fn gelu_tanh(value: f32) -> f32 {
     const ROOT_TWO_OVER_PI: f64 = 0.797_884_560_802_865_4;
     let x = f64::from(value);
     (0.5 * x * (1.0 + tenta_numerics::tenta_tanh(ROOT_TWO_OVER_PI * (x + 0.044_715 * x * x * x))))
@@ -1048,9 +1048,6 @@ impl Gemma4Body {
                 &mut [&mut all],
             )?;
             for ((run, _), row) in deciding.iter().zip(all.chunks_exact(self.embedding.rows())) {
-                if row.iter().any(|value| !value.is_finite()) {
-                    return Err(invalid("a logits row is not finite"));
-                }
                 if let Some(target) = runs[*run].logits.as_deref_mut() {
                     target.copy_from_slice(row);
                 }
