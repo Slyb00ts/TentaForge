@@ -1300,9 +1300,33 @@ pub fn post_norm_buffers(
     ])
 }
 
-/// **The working set of the post-norm encoder at a window of `rows`, for `seats` seats**: [`post_norm_buffers`], the
-/// vectors and the seats' table (a seat holds no position: [`block_table_bytes`] at one) as code, the rest as the
-/// pass's kept scratch, each buffer charged in whole pages; the same under either accounting.
+/// **The rows a pass of the post-norm encoder holds at most past its window**: a whole `/v1/rerank` request of sixteen
+/// pairs of up to 1,024 tokens, in one pass. A row costs about 41 KB of scratch on the Polish reranker (six rows of the
+/// width and one of the feed-forward, f32, and the row maps): at a window of 8,192 the working set is 675 MB where a pass
+/// of the window held 337 MB.
+pub const POST_NORM_PASS_ROWS: u64 = 16_384;
+
+/// **The sequences of a window's length one pass of the post-norm encoder holds**, up to [`POST_NORM_PASS_ROWS`] rows.
+pub const POST_NORM_PASS_SEQUENCES: u64 = 16;
+
+/// **The rows one pass of the post-norm encoder holds at a window of `window` tokens**: sixteen sequences of the window,
+/// at most [`POST_NORM_PASS_ROWS`], and never under the window (a sequence is never longer than it): 16,384 at a window
+/// of 8,192, 8,192 at a window of 512. The engine's cut and the working-set word both read it.
+#[must_use]
+pub const fn post_norm_pass_rows(window: u64) -> u64 {
+    let sequences = window.saturating_mul(POST_NORM_PASS_SEQUENCES);
+    let pass = if sequences < POST_NORM_PASS_ROWS {
+        sequences
+    } else {
+        POST_NORM_PASS_ROWS
+    };
+    if window > pass { window } else { pass }
+}
+
+/// **The working set of the post-norm encoder at a window of `window` tokens, for `seats` seats**:
+/// [`post_norm_buffers`] at [`post_norm_pass_rows`], the vectors and the seats' table (a seat holds no position:
+/// [`block_table_bytes`] at one) as code, the rest as the pass's kept scratch, each buffer charged in whole pages; the
+/// same under either accounting.
 ///
 /// # Errors
 ///
@@ -1310,10 +1334,11 @@ pub fn post_norm_buffers(
 pub fn post_norm_working_set(
     shape: &ModelShapeRepr,
     seats: u64,
-    rows: u64,
+    window: u64,
     page: u64,
 ) -> AppleResult<WorkingSetRepr> {
     let past = || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
+    let rows = post_norm_pass_rows(window);
     let buffers =
         post_norm_buffers(shape.hidden, shape.feed_forward, shape.layers, rows).ok_or_else(past)?;
     let table = block_table_bytes(seats, 1).ok_or_else(past)?.max(4);

@@ -133,9 +133,10 @@ impl AppleBackend {
             if packable[first] {
                 // Every input's keys start at a whole cache block, so the reach counts blocks.
                 let block = crate::placement::METAL_BLOCK_POSITIONS as usize;
-                let room = self.engines.get(&model).map_or(0, |engine| {
-                    engine.engine.encode_window().min(engine.window as usize)
-                });
+                let room = self
+                    .engines
+                    .get(&model)
+                    .map_or(0, |engine| engine.engine.pack_rows(engine.window as usize));
                 let blocked =
                     |input: &MetalEncodeRequest| input.tokens.len().div_ceil(block) * block;
                 let mut reach = blocked(&inputs[first]);

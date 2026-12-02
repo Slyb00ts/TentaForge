@@ -63,6 +63,10 @@ const YUNET_SCRATCH_PER_PARTICIPANT: u64 = 72_576;
 /// The seat's staging scratch: one slot per participant a run can be granted, eight (TF-P02-092
 /// CG2, the pool's `MAX_PARTICIPANTS`, owner decision 2026-10-12).
 const YUNET_SCRATCH: u64 = 8 * YUNET_SCRATCH_PER_PARTICIPANT;
+/// The output storage one YuNet run answers in and the load keeps a seat of for its next runs: 8,400 anchors (strides 8, 16 and
+/// 32 over 640 by 640) of 16 binary32 values (score, objectness, four box and ten landmark values) over its twelve ports, and each
+/// port's 8 bytes of alignment. A load keeps its seats of these, charged as host memory.
+const YUNET_OUTPUT_STORAGE: u64 = 8_400 * 16 * 4 + 12 * 8;
 
 /// What the CPU backend answers as its seat workspace for an `.onnx` file: the shared plan's arena
 /// (the goldens' `arena`) and the packed weights beside it.
@@ -405,6 +409,8 @@ fn c5_every_case_runs_bit_exact_in_both_modes() {
             let graph = session
                 .load_head(&source, &head, &weight_refs, 1, 1)
                 .unwrap_or_else(|f| panic!("{mode} {name}: {:?}", f.cause));
+            // a graph without a detection profile: no output half gives its storage back, so it keeps none and is charged none
+            assert_eq!(graph.kept_output_bytes(), 0, "{mode} {name}");
             let inputs: Vec<HostTensor> = decoded
                 .inputs
                 .iter()
@@ -422,6 +428,7 @@ fn c5_every_case_runs_bit_exact_in_both_modes() {
                 let expected = fixture(&format!("cases/{name}.out{k}"));
                 assert_eq!(canonical(output), expected, "{mode} {name} output {k}");
             }
+            assert_eq!(graph.kept_outputs(), 0, "{mode} {name}");
             session
                 .release(&source, graph)
                 .map_err(|(_, r)| r)
@@ -1352,11 +1359,12 @@ fn c13_a_two_seat_yunet_load_is_charged_to_the_byte_in_both_modes() {
         // eight participants' staging scratch (CG2) beside it:
         // charged at the load, refunded at the release, to the byte.
         let seat = YUNET_PLAN_ARENA + YUNET_SCRATCH;
-        let charged = 213_952_u64.div_ceil(page) * page + 2 * seat.div_ceil(page) * page;
+        let kept = 2 * YUNET_OUTPUT_STORAGE;
+        let charged = 213_952_u64.div_ceil(page) * page + 2 * seat.div_ceil(page) * page + kept;
         if page == 4096 {
             assert_eq!(
                 charged,
-                26_431_488 + 2 * 581_632,
+                26_431_488 + 2 * 581_632 + 2 * 537_696,
                 "the packet's figure at a 4 KiB page, and two seats' staging scratch (the packed weights are \
                  one region a span since 2026-11-03, not part of a seat's arena)"
             );
@@ -1366,14 +1374,20 @@ fn c13_a_two_seat_yunet_load_is_charged_to_the_byte_in_both_modes() {
         let before = hosted.device_free();
         // What the plugin holds: the host's charge with the full span given back and the one packed region taken
         // instead. Every YuNet weight is a vector convolution's weight or bias, so the seal compacts the span to
-        // nothing and the region (page-charged) stands in its place.
-        let held = charged - 213_952_u64.div_ceil(page) * page + YUNET_PACKED.div_ceil(page) * page;
+        // nothing and the region (page-charged) stands in its place. The kept output storage is the host's, never the plugin's.
+        let held =
+            charged - kept - 213_952_u64.div_ceil(page) * page + YUNET_PACKED.div_ceil(page) * page;
         let charges = Arc::new(GraphCharges::new(AMPLE));
         for round in 0..2 {
             let mut session = hosted.session(Arc::clone(&charges));
             let graph = session
                 .load_onnx(&source, &bytes, Vec::new(), 2, 1)
                 .expect("loaded");
+            assert_eq!(
+                graph.kept_output_bytes(),
+                kept,
+                "{mode}: two seats of output storage kept, priced"
+            );
             assert_eq!(graph.charged(), charged, "{mode}: the host's charge");
             assert_eq!(charges.charged(), charged, "{mode}: the account");
             drop(session);
@@ -2198,6 +2212,8 @@ fn shared_weights_a_second_load_is_charged_its_arenas_only_and_the_span_once_in_
             let seat = YUNET_PLAN_ARENA + YUNET_SCRATCH;
             let arenas = 2 * seat.div_ceil(page) * page;
             let span = 213_952_u64.div_ceil(page) * page;
+            // each load keeps its own output storage, host memory beside its arenas
+            let kept = 2 * YUNET_OUTPUT_STORAGE;
             let before = hosted.device_free();
             let charges = Arc::new(GraphCharges::new(AMPLE));
             let mut session = hosted.session(Arc::clone(&charges));
@@ -2205,15 +2221,23 @@ fn shared_weights_a_second_load_is_charged_its_arenas_only_and_the_span_once_in_
                 .load_onnx(&source, &bytes, Vec::new(), 2, 1)
                 .expect("loaded");
             assert!(!first.shares_weights(), "{mode}: nothing to share with yet");
-            assert_eq!(first.charged(), span + arenas, "{mode}");
+            assert_eq!(first.charged(), span + arenas + kept, "{mode}");
             assert!(first.span_root().is_some(), "{mode}: the root is read");
             let second = session
                 .load_onnx_beside(&source, &bytes, Vec::new(), 2, 1, &[&first])
                 .expect("loaded beside the first");
             assert!(second.shares_weights(), "{mode}: the span is shared");
             assert_eq!(second.span_root(), first.span_root(), "{mode}");
-            assert_eq!(second.charged(), arenas, "{mode}: the arenas only");
-            assert_eq!(charges.charged(), span + 2 * arenas, "{mode}: span once");
+            assert_eq!(
+                second.charged(),
+                arenas + kept,
+                "{mode}: the arenas and its kept storage only"
+            );
+            assert_eq!(
+                charges.charged(),
+                span + 2 * (arenas + kept),
+                "{mode}: span once"
+            );
             assert_eq!(
                 before - hosted.device_free(),
                 span + 2 * arenas - span + YUNET_PACKED.div_ceil(page) * page,
@@ -2237,7 +2261,7 @@ fn shared_weights_a_second_load_is_charged_its_arenas_only_and_the_span_once_in_
                 .expect("released");
             assert_eq!(
                 charges.charged(),
-                span + arenas,
+                span + arenas + kept,
                 "{mode} owner first = {owner_goes_first}: the span stays charged while a holder lives"
             );
             // The remaining holder still runs on the span.

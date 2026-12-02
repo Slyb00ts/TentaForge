@@ -1216,6 +1216,27 @@ pub struct GraphRun {
     /// run's staging was dropped. It travels with the outputs and is given back when the answer
     /// that owns them is dropped.
     pub funding: crate::graph_charges::TransientCharge,
+    /// The graph's list the outputs' storage goes back to once the host's own output half has read it
+    /// ([`crate::entry::TensorGraphAnswer::complete`]); `None` for an answer that leaves with its client ([`Self::trimmed`]).
+    pub(crate) kept: Option<Arc<crate::graph::KeptOutputs>>,
+}
+
+impl GraphRun {
+    /// **This run as an answer that leaves with its client** (`/v1/tensors`, whose bytes are never given back): each output's
+    /// allocation trimmed to the bytes it answers where it held more, the funding shrunk to the answer's own bytes
+    /// ([`crate::graph::answer_transient_bytes`]), and no list to go back to.
+    #[must_use]
+    pub(crate) fn trimmed(mut self) -> Self {
+        for output in &mut self.outputs {
+            if output.bytes.capacity() > output.bytes.len() + 8 {
+                output.bytes.shrink_to_fit();
+            }
+        }
+        self.funding
+            .shrink_to(crate::graph::answer_transient_bytes(&self.outputs));
+        self.kept = None;
+        self
+    }
 }
 
 /// **The graph port behind the entry** (ADR-0047 §3, S4c2c D1): one loaded, sealed graph over the

@@ -265,7 +265,7 @@ fn small_engine_poisoned(
         &metadata,
         (0, weights.len()),
         &constants,
-        (2, window),
+        (2, window, window),
         (0, 0),
     )
     .expect("the engine");
@@ -400,6 +400,66 @@ fn a_sequence_with_no_number_reaches_no_other_sequence() {
     }
 }
 
+/// **A pass holds more rows than the window**: an engine of a 16-token window and 64-token passes runs four 16-token
+/// sequences in one pass with the bits each answers alone, still refuses a 17-token sequence, and a pass under its
+/// window is refused at the cut.
+#[test]
+fn a_pass_past_the_window_holds_several_sequences_with_their_own_bits() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let block = small();
+    let (spans, file, _) = seeded(&block);
+    let (metadata, weights, constants) = image(block, &spans, &file);
+    let mut arena = device.allocate(weights.len()).expect("the arena");
+    arena.write(&weights).expect("the weights");
+    let cut = |pass_rows| {
+        PostNormEngine::from_resident(
+            &device,
+            &metadata,
+            (0, weights.len()),
+            &constants,
+            (2, 16, pass_rows),
+            (0, 0),
+        )
+    };
+    assert!(matches!(cut(15), Err(AppleRefusal::ModelManifest(_))));
+    let mut engine = cut(64).expect("the engine");
+    assert_eq!(engine.window(), 16);
+    assert!(
+        engine
+            .check_encode(0, &[1; 17], ENCODE_OUTPUT_FIRST_HIDDEN, &[])
+            .is_err()
+    );
+    let inputs: Vec<Vec<u32>> = (0..4_u32)
+        .map(|s| (0..16).map(|i| (i * 7 + s * 5 + 1) % 40).collect())
+        .collect();
+    let slices: Vec<&[u32]> = inputs.iter().map(Vec::as_slice).collect();
+    let together = engine
+        .encode(&device, &arena, 0, &slices, ENCODE_OUTPUT_MEAN_HIDDEN)
+        .expect("one pass");
+    for (input, row) in slices.iter().zip(&together) {
+        let alone = engine
+            .encode(&device, &arena, 0, &[input], ENCODE_OUTPUT_MEAN_HIDDEN)
+            .expect("alone")
+            .remove(0);
+        assert_eq!(bits(row), bits(&alone));
+    }
+}
+
+/// **A pass holds sixteen sequences of the window, at most 16,384 rows, never under the window.**
+#[test]
+fn a_pass_holds_sixteen_windows_up_to_its_bound() {
+    use crate::placement::post_norm_pass_rows;
+    assert_eq!(post_norm_pass_rows(8192), 16_384);
+    assert_eq!(post_norm_pass_rows(1024), 16_384);
+    assert_eq!(post_norm_pass_rows(512), 8192);
+    assert_eq!(post_norm_pass_rows(1), 16);
+    assert_eq!(post_norm_pass_rows(20_000), 20_000);
+    assert_eq!(post_norm_pass_rows(u64::MAX), u64::MAX);
+}
+
 /// **The products' two tiles answer the same bits**: sequences of 7 and 1,030 tokens alone run their products on the
 /// narrow tile, and beside a sequence of `GEMM_WIDE_ROWS` tokens in one pass on the wide one; every output is the same
 /// bits.
@@ -515,7 +575,7 @@ fn the_engine_refuses_what_it_cannot_encode() {
             metadata,
             (0, weights.len()),
             &constants,
-            (2, 16),
+            (2, 16, 16),
             (0, 0),
         )
         .err()

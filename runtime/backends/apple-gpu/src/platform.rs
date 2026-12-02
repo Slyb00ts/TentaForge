@@ -839,12 +839,15 @@ mod imp {
             seats_window: (usize, usize),
             account: (u64, u64),
         ) -> crate::refusal::AppleResult<Self> {
+            let (seats, window) = seats_window;
+            let pass_rows = usize::try_from(crate::placement::post_norm_pass_rows(window as u64))
+                .map_err(|_| crate::refusal::AppleRefusal::OutOfRange)?;
             crate::post_norm::PostNormEngine::from_resident(
                 device.metal(),
                 metadata,
                 weights,
                 constants,
-                seats_window,
+                (seats, window, pass_rows),
                 account,
             )
             .map(|engine| Self::PostNorm(Box::new(engine)))
@@ -1133,6 +1136,15 @@ mod imp {
         /// Whether this engine answers the first position's hidden row (ABI 68): the post-norm encoder alone.
         pub(crate) const fn lays_out_first(&self) -> bool {
             matches!(self, Self::PostNorm(_))
+        }
+
+        /// The positions the inputs of one packed call may hold together on an engine whose load's window is
+        /// `window`: an encoder's encode window within it, a post-norm encoder's pass (more than its window).
+        pub(crate) fn pack_rows(&self, window: usize) -> usize {
+            match self {
+                Self::PostNorm(engine) => engine.pass_rows(),
+                _ => self.encode_window().min(window),
+            }
         }
 
         /// Whether an input of `length` tokens may share a packed pass on this engine.
@@ -3579,6 +3591,10 @@ mod imp {
         }
 
         pub(crate) const fn lays_out_first(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn pack_rows(&self, _window: usize) -> usize {
             match *self {}
         }
 

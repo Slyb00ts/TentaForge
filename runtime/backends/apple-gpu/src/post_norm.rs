@@ -27,7 +27,8 @@
 //!
 //! **One pass.** Several sequences share one pass: their rows lie one after another, every product
 //! and norm runs over all of them, and each row's attention reads its own sequence's keys (the
-//! tiles in `ATTENTION_TILES`). The pass holds at most the window's rows; the engine cuts a longer call into passes
+//! tiles in `ATTENTION_TILES`). A pass holds `pass_rows` rows (`placement::post_norm_pass_rows`: sixteen sequences of the
+//! window, at most 16,384 rows, never under the window), a sequence at most the window's; the engine cuts a longer call into passes
 //! in input order. Each pass is one command buffer.
 
 use crate::device::{MetalBuffer, MetalDevice, MetalPipeline};
@@ -324,7 +325,9 @@ pub(crate) struct PostNormEngine {
     layers: Vec<Layer>,
     /// The pass's buffers, by slot ([`SLOTS`]); the vectors at [`VECTORS`].
     set: Vec<MetalBuffer>,
-    /// The rows one pass holds: the load's window.
+    /// The longest sequence: the load's window.
+    window: usize,
+    /// The rows one pass holds, the window or more.
     capacity: usize,
     /// The seats' bookkeeping: a seat holds nothing between calls.
     pool: crate::seats::SeatPool,
@@ -333,19 +336,21 @@ pub(crate) struct PostNormEngine {
 impl PostNormEngine {
     /// **Cuts the engine from the sealed image**: the planes found by name in the weights span (read in
     /// place from the arena at `weights_base`), the vectors copied out of `constants`, one pass's
-    /// buffers at `window` rows, admitted against the device's room first, and `seats` seats that hold
+    /// buffers at `pass_rows` rows (sequences of up to `window` tokens share a pass), admitted against the device's room
+    /// first, and `seats` seats that hold
     /// nothing between calls (ids alone: no record is charged to a pool's budget).
     ///
     /// # Errors
     ///
     /// An image without the post-norm block or with a source missing or of another shape, a head width
-    /// the attention does not compute, a window past the position table, or the device's refusal.
+    /// the attention does not compute, a window past the position table, a pass shorter than the window, or the
+    /// device's refusal.
     pub(crate) fn from_resident(
         device: &MetalDevice,
         metadata: &ResidentMetadata,
         (weights_base, weights_length): (usize, usize),
         constants: &[u8],
-        (seats, window): (usize, usize),
+        (seats, window, pass_rows): (usize, usize, usize),
         (account_cap, owner): (u64, u64),
     ) -> AppleResult<Self> {
         let block = metadata
@@ -408,7 +413,12 @@ impl PostNormEngine {
         let token_table = sources.plane("token_embd.weight", shape.vocabulary, h)?;
         let position_table = sources.plane("position_embd.weight", shape.positions, h)?;
         let embedding_norm = sources.norm("token_embd_norm", h)?;
-        let capacity = window;
+        if pass_rows < window {
+            return Err(malformed(format!(
+                "a post-norm pass of {pass_rows} rows under its window of {window}"
+            )));
+        }
+        let capacity = pass_rows;
         // the buffers the working-set word prices, in its order: the arena's stand-in, the vectors, one pass's rows
         let sizes = crate::placement::post_norm_buffers(
             h as u64,
@@ -472,6 +482,7 @@ impl PostNormEngine {
             embedding_norm,
             layers,
             set,
+            window,
             capacity,
             pool,
         })
@@ -483,6 +494,11 @@ impl PostNormEngine {
 
     /// The longest sequence one encode takes: the load's window.
     pub(crate) const fn window(&self) -> usize {
+        self.window
+    }
+
+    /// The rows one pass holds (`placement::post_norm_pass_rows`), the window or more.
+    pub(crate) const fn pass_rows(&self) -> usize {
         self.capacity
     }
 
@@ -531,7 +547,7 @@ impl PostNormEngine {
         }
         self.pool.admit(seat)?;
         if tokens.is_empty()
-            || tokens.len() > self.capacity
+            || tokens.len() > self.window
             || tokens
                 .iter()
                 .any(|token| *token as usize >= self.shape.vocabulary)
@@ -546,7 +562,7 @@ impl PostNormEngine {
 
     /// **Encodes `inputs` on `seat` and answers each one's row** by `output`: the first row, the last
     /// row, or the mean of every row (each column summed in `f64` in ascending position order and
-    /// rounded once). The inputs share passes of at most the window's rows, in order; an input's answer
+    /// rounded once). The inputs share passes of at most `pass_rows` rows, in order; an input's answer
     /// is the same bits whatever shares its pass.
     ///
     /// # Errors
@@ -578,7 +594,7 @@ impl PostNormEngine {
         Ok(answers)
     }
 
-    /// One pass over `inputs`, whose rows together fit the window.
+    /// One pass over `inputs`, whose rows together fit the pass.
     fn pass(
         &mut self,
         device: &MetalDevice,

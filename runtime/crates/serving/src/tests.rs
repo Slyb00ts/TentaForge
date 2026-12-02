@@ -19308,6 +19308,7 @@ impl crate::ports::GraphModel for ScriptedGraph {
             alignment_copies: 0,
             run_wall: Duration::ZERO,
             funding: account.reserve_transient(0).expect("an empty reservation"),
+            kept: None,
         })
     }
 }

@@ -457,9 +457,26 @@ pub struct LoadedGraph {
     /// What the backend answered to the plan the load requested: one entry per request, what will run (empty when
     /// no plan was requested or the device does not declare the group).
     precision: Vec<tenta_device::plugin::repr::PrecisionRoleRepr>,
+    /// The output storage the host's output half gave back, for the next run ([`KeptOutputs`]).
+    kept: Arc<KeptOutputs>,
+    /// The most bytes `kept` holds, priced in the load's host charge.
+    kept_bytes: u64,
 }
 
 impl LoadedGraph {
+    /// **The bytes of output storage this graph keeps at most for its next runs**: its seats times the sum of its output ports'
+    /// storage (each port's largest answer and 8 bytes of alignment), charged with the load as host memory.
+    #[must_use]
+    pub const fn kept_output_bytes(&self) -> u64 {
+        self.kept_bytes
+    }
+
+    /// How many output storage buffers the graph keeps now for its next runs.
+    #[must_use]
+    pub fn kept_outputs(&self) -> usize {
+        self.kept.kept()
+    }
+
     /// The backend's answers to the compute-precision plan this load requested (ABI 22).
     #[must_use]
     pub fn precision(&self) -> &[tenta_device::plugin::repr::PrecisionRoleRepr] {
@@ -663,6 +680,26 @@ const fn round_up(bytes: u64, page: u64) -> Option<u64> {
     }
 }
 
+/// **An output port's storage capacity**: its type's width times its largest extents, the bytes a run's storage for it holds
+/// (beside 8 bytes of alignment). The refusal names the dtype without a width or the capacity past the host's `usize`.
+fn output_capacity(port: &GraphPortRepr) -> Result<u64, &'static str> {
+    let width = onnx_graph_dtype_width(port.dtype).ok_or("output dtype")?;
+    port.max
+        .iter()
+        .take(port.rank as usize)
+        .try_fold(width, |bytes, extent| bytes.checked_mul(*extent))
+        .filter(|bytes| usize::try_from(*bytes).is_ok())
+        .ok_or("output capacity")
+}
+
+/// Every output port's [`output_capacity`], or `None` where one has none.
+fn output_capacities(outputs: &[GraphPortRepr]) -> Option<Vec<u64>> {
+    outputs
+        .iter()
+        .map(|port| output_capacity(port).ok())
+        .collect()
+}
+
 /// A byte buffer whose start is aligned to 8, so every tensor dtype's element width divides its
 /// address (ADR-0045: every pointer is aligned to the element width). Safe: the aligned window is
 /// found with `align_offset`.
@@ -674,7 +711,18 @@ struct Aligned {
 
 impl Aligned {
     fn zeroed(len: usize) -> Self {
-        let storage = vec![0_u8; len + 8];
+        Self::over(vec![0_u8; len + 8], len)
+    }
+
+    /// **A kept output storage for a window of `len`**, its stale bytes cleared to zero first: the run sees the zeroed window a
+    /// fresh allocation gives it. `storage` holds `len + 8` bytes of capacity, so nothing is allocated.
+    fn cleared(mut storage: Vec<u8>, len: usize) -> Self {
+        storage.fill(0);
+        storage.resize(len + 8, 0);
+        Self::over(storage, len)
+    }
+
+    fn over(storage: Vec<u8>, len: usize) -> Self {
         let offset = storage.as_ptr().align_offset(8).min(8);
         Self {
             storage,
@@ -702,7 +750,7 @@ impl Aligned {
     }
 
     /// The first `written` bytes as an owned vector; the allocation itself when the window starts at its beginning (an allocator
-    /// aligns a buffer this large to 16), else a copy.
+    /// aligns a buffer this large to 16), trimmed to them where it held more, else a copy.
     fn into_bytes(mut self, written: usize) -> Vec<u8> {
         if self.offset == 0 {
             self.storage.truncate(written);
@@ -713,6 +761,128 @@ impl Aligned {
         } else {
             self.bytes().get(..written).unwrap_or_default().to_vec()
         }
+    }
+
+    /// **The first `written` bytes, kept at the storage's whole capacity where they fill at least half of the window** (and the
+    /// window starts the allocation), so the storage can go back to its graph's [`KeptOutputs`]: `true` then. A smaller answer
+    /// is [`Self::into_bytes`]'s, trimmed and never kept, so an answer holds at most twice the bytes it answers.
+    fn into_kept_bytes(mut self, written: usize) -> (Vec<u8>, bool) {
+        if self.offset == 0 && written.saturating_mul(2) >= self.len {
+            self.storage.truncate(written);
+            (self.storage, true)
+        } else {
+            (self.into_bytes(written), false)
+        }
+    }
+}
+
+/// **A graph's kept output storage** (the GB10's PP-OCR det collapse of 2026-12-02): the storage a run's outputs were answered in,
+/// given back by the host's own output half once it has read them ([`crate::entry::TensorGraphAnswer::complete`]), and taken by
+/// the next run of the graph instead of fresh memory. Fresh multi-megabyte memory is untouched kernel pages a device's copy faults
+/// on page by page; kept storage has been written before.
+///
+/// One shelf per output capacity (the storage's `capacity + 8` bytes), holding at most the load's seats times the ports of that
+/// capacity: the load's seats of output sets, priced once at the load as a host part of its charge
+/// ([`LoadedGraph::kept_output_bytes`]). A buffer is counted in one place at a time: on its shelf by the load's charge, lent to a
+/// run by that run's funding. Taken from by the one loop, given back to on whichever thread runs the output half.
+pub(crate) struct KeptOutputs {
+    shelves: std::sync::Mutex<Vec<Shelf>>,
+}
+
+/// The kept storage of one capacity: at most `limit` buffers of exactly `capacity` bytes of capacity.
+struct Shelf {
+    capacity: usize,
+    limit: usize,
+    kept: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for KeptOutputs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KeptOutputs")
+            .field("kept", &self.kept())
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeptOutputs {
+    /// The shelves of a graph whose output ports answer `capacities` bytes at most, `sets` sets of them, and the bytes they keep
+    /// at most. `None` when the bytes overflow.
+    fn for_ports(capacities: &[u64], sets: u32) -> Option<(Self, u64)> {
+        let mut shelves: Vec<Shelf> = Vec::new();
+        let mut bytes = 0_u64;
+        for capacity in capacities {
+            let storage = usize::try_from(capacity.checked_add(8)?).ok()?;
+            bytes = bytes.checked_add(capacity.checked_add(8)?.checked_mul(u64::from(sets))?)?;
+            match shelves.iter_mut().find(|shelf| shelf.capacity == storage) {
+                Some(shelf) => shelf.limit += sets as usize,
+                None => shelves.push(Shelf {
+                    capacity: storage,
+                    limit: sets as usize,
+                    kept: Vec::new(),
+                }),
+            }
+        }
+        Some((
+            Self {
+                shelves: std::sync::Mutex::new(shelves),
+            },
+            bytes,
+        ))
+    }
+
+    fn shelves(&self) -> std::sync::MutexGuard<'_, Vec<Shelf>> {
+        // every write under the lock is one push or one pop: a poisoned list is still a consistent one
+        self.shelves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether any shelf has room: a load bound to no detection keeps nothing, and its answers are trimmed as they always were.
+    fn keeps(&self) -> bool {
+        self.shelves().iter().any(|shelf| shelf.limit > 0)
+    }
+
+    /// A kept storage of exactly `capacity` bytes of capacity, or `None` (the run allocates).
+    fn take(&self, capacity: usize) -> Option<Vec<u8>> {
+        self.shelves()
+            .iter_mut()
+            .find(|shelf| shelf.capacity == capacity)
+            .and_then(|shelf| shelf.kept.pop())
+    }
+
+    /// **Gives an answer's bytes back to their shelf**, where their capacity is one of the graph's output capacities and the
+    /// shelf is not full; any other buffer is dropped.
+    pub(crate) fn give_back(&self, bytes: Vec<u8>) {
+        let mut shelves = self.shelves();
+        if let Some(shelf) = shelves
+            .iter_mut()
+            .find(|shelf| shelf.capacity == bytes.capacity())
+            && shelf.kept.len() < shelf.limit
+        {
+            shelf.kept.push(bytes);
+            return;
+        }
+        drop(shelves);
+        drop(bytes);
+    }
+
+    /// The buffers kept now.
+    fn kept(&self) -> usize {
+        self.shelves().iter().map(|shelf| shelf.kept.len()).sum()
+    }
+
+    /// Empties every shelf and keeps nothing from now on: the load's charge that priced them is refunded.
+    fn close(&self) {
+        let emptied: Vec<Vec<Vec<u8>>> = self
+            .shelves()
+            .iter_mut()
+            .map(|shelf| {
+                shelf.limit = 0;
+                std::mem::take(&mut shelf.kept)
+            })
+            .collect();
+        drop(emptied);
     }
 }
 
@@ -2013,6 +2183,37 @@ impl<'t> GraphSession<'t> {
         // figure by the same function — and reserves it here, before `begin_graph_load`; the
         // recheck converts the reservation into the load's held host charge. Admission refuses an
         // integer value or weight here, before `begin_graph_load` (decision S6-5).
+        // begin_graph_load with the head's port rows, byte for byte.
+        let inputs: Vec<GraphPortRepr> = head.inputs.iter().map(port_repr).collect();
+        let outputs: Vec<GraphPortRepr> =
+            head.outputs.iter().map(|(row, _)| port_repr(row)).collect();
+        if inputs
+            .iter()
+            .chain(&outputs)
+            .any(|port| onnx_graph_dtype_width(port.dtype).is_none())
+        {
+            return Err(Box::new((
+                GraphSessionRefusal::Request("a port dtype without a width"),
+                None,
+            )));
+        }
+        // **The output storage the graph keeps for its next runs** ([`KeptOutputs`]): its seats of output sets at most, host
+        // memory held as long as the load, so priced once here with the load's host part. Only a graph whose outputs the host's
+        // own output half reads and gives back keeps any: one with a detection profile. Any other keeps none and is charged
+        // nothing for it.
+        let kept_sets = if self.loading_profile.is_some() {
+            seats
+        } else {
+            0
+        };
+        let (kept, kept_bytes) = output_capacities(&outputs)
+            .and_then(|capacities| KeptOutputs::for_ports(&capacities, kept_sets))
+            .ok_or_else(|| {
+                Box::new((
+                    GraphSessionRefusal::Request("kept output storage overflows"),
+                    None,
+                ))
+            })?;
         let mut pinned_staging = if self.charges.is_two_tier() {
             let version = head_profile_version(head);
             let program = tenta_schedule::graph::admit(
@@ -2029,13 +2230,21 @@ impl<'t> GraphSession<'t> {
             // The GPUs run the fused dispatch list (packet §3); the kernarg page counts it. The
             // geometry blocks the backend builds on the host for its gather dispatches before they
             // reach the device (decision (4) of S6-AMD-2) are this side's too, held with the load.
-            let pinned =
-                two_tier_host_bytes(&program, seats, self.backend.as_str()).ok_or_else(|| {
+            let pinned = two_tier_host_bytes(&program, seats, self.backend.as_str())
+                .ok_or_else(|| {
+                    Box::new((
+                        GraphSessionRefusal::Request("pinned staging overflows"),
+                        None,
+                    ))
+                })?
+                .checked_add(kept_bytes)
+                .ok_or_else(|| {
                     Box::new((
                         GraphSessionRefusal::Request("pinned staging overflows"),
                         None,
                     ))
                 })?;
+            // the kept output storage is host memory too: it joins the pinned staging's reservation and becomes its host part
             Some(
                 self.charges
                     .reserve_transient(pinned)
@@ -2060,20 +2269,6 @@ impl<'t> GraphSession<'t> {
             .check_tiers(0, span_asked)
             .map_err(|refusal| Box::new((GraphSessionRefusal::account(refusal), None)))?;
         steps.push(GraphStep::HostTier);
-        // begin_graph_load with the head's port rows, byte for byte.
-        let inputs: Vec<GraphPortRepr> = head.inputs.iter().map(port_repr).collect();
-        let outputs: Vec<GraphPortRepr> =
-            head.outputs.iter().map(|(row, _)| port_repr(row)).collect();
-        if inputs
-            .iter()
-            .chain(&outputs)
-            .any(|port| onnx_graph_dtype_width(port.dtype).is_none())
-        {
-            return Err(Box::new((
-                GraphSessionRefusal::Request("a port dtype without a width"),
-                None,
-            )));
-        }
         // A profiled graph also keeps its worst task request free: the encoded image, its decode,
         // the profile's input and output halves (S4d step 4). And a receiving server takes a
         // second large body while the first is decoded or run (S4d2, PM decision R2), so one more
@@ -2181,9 +2376,14 @@ impl<'t> GraphSession<'t> {
                 Some(pinned) => pinned
                     .into_held(held, worst_run)
                     .map_err(|(refusal, _pinned)| GraphSessionRefusal::account(refusal))?,
+                // one room: the kept output storage beside the arenas and the span
                 None => self
                     .charges
-                    .check_and_charge(held, worst_run)
+                    .check_and_charge(
+                        held.checked_add(kept_bytes)
+                            .ok_or(GraphSessionRefusal::Request("demand overflows"))?,
+                        worst_run,
+                    )
                     .map_err(GraphSessionRefusal::account)?,
             };
             if let Some((key, queue_bytes)) = shared_queue {
@@ -2273,6 +2473,8 @@ impl<'t> GraphSession<'t> {
                     span_root,
                     shares_weights: shared,
                     precision,
+                    kept: Arc::new(kept),
+                    kept_bytes,
                 })
             })
         })();
@@ -2674,16 +2876,7 @@ impl<'t> GraphSession<'t> {
         let capacities: Vec<u64> = graph
             .outputs
             .iter()
-            .map(|port| {
-                let width = onnx_graph_dtype_width(port.dtype)
-                    .ok_or(GraphSessionRefusal::Request("output dtype"))?;
-                port.max
-                    .iter()
-                    .take(port.rank as usize)
-                    .try_fold(width, |bytes, extent| bytes.checked_mul(*extent))
-                    .filter(|bytes| usize::try_from(*bytes).is_ok())
-                    .ok_or(GraphSessionRefusal::Request("output capacity"))
-            })
+            .map(|port| output_capacity(port).map_err(GraphSessionRefusal::Request))
             .collect::<Result<_, _>>()?;
         let sizes = RunGraphSizes {
             inputs: inputs
@@ -2712,9 +2905,11 @@ impl<'t> GraphSession<'t> {
     /// run reserves [`run_transient_bytes`] from the device's account — the aligned copies, the
     /// output storage at the ports' maxima, the answer's copies at those maxima and the per-tensor
     /// bookkeeping — before it allocates any of them or begins the call. After the plugin settles,
-    /// the staging is dropped and the reservation shrinks to the answer's own bytes
-    /// ([`answer_transient_bytes`]); the [`GraphRun`] carries it, and it is given back when the
-    /// answer is dropped. A run that does not fit is `HostTier`, before any effect.
+    /// the staging is dropped and the reservation shrinks to the answer's own storage
+    /// ([`answer_transient_bytes`], and the whole of an output's storage kept for the graph's [`KeptOutputs`] where the answer
+    /// fills at least half of it; a raw answer is trimmed to its bytes, [`GraphRun::trimmed`]); the [`GraphRun`] carries it, and it is given back when the
+    /// answer is dropped. The outputs' storage is taken from the graph's [`KeptOutputs`] where it keeps one, cleared to zero,
+    /// and freshly allocated otherwise. A run that does not fit is `HostTier`, before any effect.
     ///
     /// # Errors
     /// A request that does not match the ports, a reservation that does not fit, or the plugin's
@@ -2767,7 +2962,7 @@ impl<'t> GraphSession<'t> {
         batch: &[(&[FrameTensor<'_>], Option<&TransientCharge>)],
     ) -> Result<Vec<GraphRun>, GraphSessionRefusal> {
         let run = self.call_many_on(source, graph, slot, batch, None)?;
-        self.answers_of(run)
+        Self::answers_of(&graph.kept, run)
     }
 
     /// **Several requests of one graph enqueued under `ticket`** (ABI 67, group 47): admitted and funded as
@@ -2857,7 +3052,7 @@ impl<'t> GraphSession<'t> {
         answered.map_err(CollectRefusal::collected)?;
         call.rows = written_rows(&outputs).map_err(CollectRefusal::collected)?;
         drop(outputs);
-        self.answers_of(call).map_err(CollectRefusal::collected)
+        Self::answers_of(&graph.kept, call).map_err(CollectRefusal::collected)
     }
 
     /// **Whether a call in flight has finished on the device** (ABI 67): done or failed, with no wait. A call no longer in
@@ -2981,7 +3176,14 @@ impl<'t> GraphSession<'t> {
                 sizes
                     .capacities
                     .iter()
-                    .map(|capacity| Aligned::zeroed(*capacity as usize))
+                    .map(|capacity| {
+                        // the storage an earlier answer gave back, cleared, where the graph keeps one; fresh memory otherwise
+                        let len = *capacity as usize;
+                        match graph.kept.take(len + 8) {
+                            Some(kept) => Aligned::cleared(kept, len),
+                            None => Aligned::zeroed(len),
+                        }
+                    })
                     .collect()
             })
             .collect();
@@ -3044,12 +3246,18 @@ impl<'t> GraphSession<'t> {
         })
     }
 
-    /// **A call's answers**, each cut to the extents and bytes its own `OK` wrote and its funding shrunk to them.
-    fn answers_of(&self, call: GraphCallInFlight) -> Result<Vec<GraphRun>, GraphSessionRefusal> {
+    /// **A call's answers**, each cut to the extents and bytes its own `OK` wrote, an output's storage kept whole for the graph's
+    /// list ([`KeptOutputs`]) where the answer fills at least half of it and trimmed otherwise ([`Aligned::into_kept_bytes`]), and
+    /// its funding shrunk to what the answer holds: its bytes, and the rest of each storage kept whole.
+    fn answers_of(
+        kept: &Arc<KeptOutputs>,
+        call: GraphCallInFlight,
+    ) -> Result<Vec<GraphRun>, GraphSessionRefusal> {
         if call.ticket.is_some() || call.rows.len() != call.output_storage.len() {
             return Err(GraphSessionRefusal::Request("answered count"));
         }
         let wall = call.started.elapsed();
+        let keeps = kept.keeps();
         Ok(call
             .rows
             .into_iter()
@@ -3057,21 +3265,29 @@ impl<'t> GraphSession<'t> {
             .zip(call.alignment_copies)
             .zip(call.fundings)
             .map(|(((rows, storage), alignment_copies), mut funding)| {
+                let mut whole = 0_u64;
                 let answers: Vec<HostTensor> = rows
                     .into_iter()
                     .zip(storage)
-                    .map(|((dtype, dims, written), storage)| HostTensor {
-                        dtype,
-                        dims,
-                        bytes: storage.into_bytes(written),
+                    .map(|((dtype, dims, written), storage)| {
+                        let (bytes, kept) = if keeps {
+                            storage.into_kept_bytes(written)
+                        } else {
+                            (storage.into_bytes(written), false)
+                        };
+                        if kept {
+                            whole = whole.saturating_add((bytes.capacity() - bytes.len()) as u64);
+                        }
+                        HostTensor { dtype, dims, bytes }
                     })
                     .collect();
-                funding.shrink_to(answer_transient_bytes(&answers));
+                funding.shrink_to(answer_transient_bytes(&answers).saturating_add(whole));
                 GraphRun {
                     outputs: answers,
                     alignment_copies,
                     run_wall: wall,
                     funding,
+                    kept: Some(Arc::clone(kept)),
                 }
             })
             .collect())
@@ -3123,6 +3339,8 @@ impl<'t> GraphSession<'t> {
             prepared.check_authenticated_owner().map_err(failed)?;
             prepared.dispatch().settle_with(|answer| {
                 answer.map_err(failed)?;
+                // the kept output storage goes before the charge that priced it; an answer still out drops its storage
+                graph.kept.close();
                 if let Some(charge) = graph.charge.take() {
                     self.charges
                         .refund(charge)
@@ -3678,16 +3896,25 @@ mod tests {
     /// **An output's storage becomes its answer without a copy when the window starts the allocation, and by a copy when it does not; either way
     /// the answer is the first `written` bytes of the window and no more.**
     ///
-    /// **Mutation.** Return the whole window, return the allocation past the window's start, or lose the shrink: a case below differs.
+    /// An answer that fills at least half of its storage keeps the whole of it, so it can go back to its graph's list; a smaller
+    /// one is trimmed and never kept; an answer that leaves with its client is trimmed to its bytes
+    /// ([`crate::ports::GraphRun::trimmed`]) and funded for them alone.
+    ///
+    /// **Mutation.** Return the whole window, return the allocation past the window's start, lose the shrink, keep a small
+    /// answer's storage, trim a kept one, or lose the raw answer's trim: a case below differs.
     #[test]
     #[cfg(unix)]
     fn an_outputs_storage_becomes_its_answer_bytes() {
-        let mut storage = Aligned::zeroed(64);
-        for (at, byte) in storage.bytes_mut().iter_mut().enumerate() {
-            *byte = at as u8 + 1;
-        }
-        let from = storage.storage.as_ptr();
+        let filled = || {
+            let mut storage = Aligned::zeroed(64);
+            for (at, byte) in storage.bytes_mut().iter_mut().enumerate() {
+                *byte = at as u8 + 1;
+            }
+            storage
+        };
         let want: Vec<u8> = (1..=40).collect();
+        let storage = filled();
+        let from = storage.storage.as_ptr();
         let aligned = storage.storage.as_ptr().align_offset(8) == 0;
         let answer = storage.into_bytes(40);
         assert_eq!(answer, want);
@@ -3701,6 +3928,44 @@ mod tests {
                 from,
                 "no copy when the window starts the allocation"
             );
+            // the keep road: at least half of the window answered keeps the whole storage, less than half is trimmed
+            let storage = filled();
+            let from = storage.storage.as_ptr();
+            let (answer, kept) = storage.into_kept_bytes(32);
+            assert!(kept, "half of the window");
+            assert_eq!(
+                (answer.as_ptr(), answer.capacity()),
+                (from, 72),
+                "the whole storage"
+            );
+            assert_eq!(answer, want[..32]);
+            let (small, kept) = filled().into_kept_bytes(31);
+            assert!(!kept, "less than half");
+            assert_eq!(small, want[..31]);
+            assert!(small.capacity() <= 39, "trimmed to the answer");
+            let account = std::sync::Arc::new(crate::graph_charges::GraphCharges::new(1 << 20));
+            let run = crate::ports::GraphRun {
+                outputs: vec![super::HostTensor {
+                    dtype: 1,
+                    dims: vec![8],
+                    bytes: answer,
+                }],
+                alignment_copies: 0,
+                run_wall: std::time::Duration::ZERO,
+                funding: account.reserve_transient(4096).expect("a reservation"),
+                kept: None,
+            };
+            let run = run.trimmed();
+            assert_eq!(run.outputs[0].bytes, want[..32]);
+            assert!(
+                run.outputs[0].bytes.capacity() <= 40,
+                "a raw answer is trimmed to its bytes"
+            );
+            assert_eq!(
+                run.funding.bytes(),
+                super::answer_transient_bytes(&run.outputs),
+                "and funded for them"
+            );
         }
         let shifted = Aligned {
             storage: (0..72).collect(),
@@ -3710,6 +3975,175 @@ mod tests {
         let answer = shifted.into_bytes(10);
         assert_eq!(answer, (3..13).collect::<Vec<u8>>());
         assert_eq!(Aligned::zeroed(16).into_bytes(0), Vec::<u8>::new());
+    }
+
+    /// **A graph keeps its output storage for its next runs, to its bound and no further**: the priced bytes are the seats times
+    /// every port's storage; a buffer given back is the one the next take of its capacity answers, cleared of its stale bytes; a
+    /// shelf never holds more than its seats times its ports; a buffer of any other capacity is dropped, not kept; a closed list
+    /// keeps nothing.
+    ///
+    /// **Mutations.** Let `take` ignore the shelves, drop the bound on a shelf, keep a buffer by its length rather than its
+    /// capacity, skip the clear, or let `close` keep the shelves: a case below differs.
+    #[test]
+    fn a_graph_keeps_its_output_storage_to_its_bound() {
+        use super::KeptOutputs;
+        // two ports of 16 bytes share a shelf, one of 40 has its own; three seats
+        let (kept, bytes) = KeptOutputs::for_ports(&[16, 40, 16], 3).expect("the shelves");
+        assert_eq!(
+            bytes,
+            3 * ((16 + 8) + (40 + 8) + (16 + 8)),
+            "the bound, priced"
+        );
+        assert_eq!(kept.kept(), 0, "nothing is kept before a run");
+        assert!(kept.take(24).is_none(), "an empty list: the run allocates");
+
+        // a given-back buffer is the next take's, and its stale bytes are cleared
+        let mut first = Aligned::zeroed(16);
+        first.bytes_mut().fill(0xA5);
+        let (answer, kept_whole) = first.into_kept_bytes(12);
+        assert!(kept_whole);
+        let pointer = answer.as_ptr();
+        kept.give_back(answer);
+        assert_eq!(kept.kept(), 1);
+        let again = Aligned::cleared(kept.take(24).expect("the kept storage"), 16);
+        assert_eq!(
+            again.storage.as_ptr(),
+            pointer,
+            "the same storage, no allocation"
+        );
+        assert_eq!(again.bytes(), &[0_u8; 16], "no stale byte is visible");
+        assert_eq!(
+            again.storage.len(),
+            24,
+            "the whole window and its alignment"
+        );
+        assert_eq!(kept.kept(), 0);
+
+        // the bound: three seats of two 16-byte ports, three of the 40-byte one
+        for _ in 0..10 {
+            kept.give_back(Aligned::zeroed(16).into_bytes(16));
+            kept.give_back(Aligned::zeroed(40).into_kept_bytes(20).0);
+        }
+        assert_eq!(kept.kept(), 6 + 3, "never past the seats of each port");
+
+        // another capacity is never kept, nor is a trimmed answer
+        let before = kept.kept();
+        for _ in 0..4 {
+            kept.take(24);
+        }
+        let after_takes = kept.kept();
+        assert_eq!(after_takes, before - 4);
+        kept.give_back(Aligned::zeroed(17).into_bytes(17));
+        kept.give_back(vec![0_u8; 24 - 1]);
+        let (small, kept_whole) = Aligned::zeroed(16).into_kept_bytes(7);
+        assert!(!kept_whole, "less than half of its port");
+        kept.give_back(small);
+        assert_eq!(kept.kept(), after_takes, "a capacity of no port is dropped");
+
+        // a graph without a detection profile: no sets, nothing priced, nothing kept
+        let (none, priced) = KeptOutputs::for_ports(&[16, 40], 0).expect("the shelves");
+        assert_eq!(priced, 0);
+        none.give_back(Aligned::zeroed(16).into_bytes(16));
+        assert_eq!(none.kept(), 0, "a graph with no sets keeps nothing");
+        assert!(none.take(24).is_none());
+
+        // closed with the load's charge: nothing kept, nothing kept again
+        kept.close();
+        assert_eq!(kept.kept(), 0);
+        kept.give_back(Aligned::zeroed(16).into_bytes(16));
+        assert_eq!(kept.kept(), 0, "a closed list keeps nothing");
+    }
+
+    /// **A small answer from a large port is funded at its written bytes and never kept; a full one keeps its whole storage**
+    /// (a dynamic-shape detector's small image): the call's answers cut an output that fills less than half of its storage to its
+    /// bytes, funded for them alone, and that storage never reaches the list; an output that fills it is funded for the whole
+    /// storage until its output half gives it back, and is kept.
+    ///
+    /// **Mutations.** Keep every answer's storage whole, fund the kept one at its bytes alone, or give a trimmed buffer back by its
+    /// length: a figure below differs.
+    #[test]
+    fn a_small_answer_is_funded_at_its_bytes_and_never_kept() {
+        use super::{GraphCallInFlight, GraphSession, KeptOutputs, answer_transient_bytes};
+        let (kept, _) = KeptOutputs::for_ports(&[4096, 64], 1).expect("the shelves");
+        let kept = std::sync::Arc::new(kept);
+        let account = std::sync::Arc::new(crate::graph_charges::GraphCharges::new(1 << 30));
+        let call = GraphCallInFlight {
+            slot: 0,
+            ticket: None,
+            // a 4,096-byte port answered 100 bytes, a 64-byte port answered whole
+            rows: vec![vec![(1, vec![25], 100), (1, vec![16], 64)]],
+            output_storage: vec![vec![Aligned::zeroed(4096), Aligned::zeroed(64)]],
+            alignment_copies: vec![0],
+            fundings: vec![account.reserve_transient(1 << 20).expect("a reservation")],
+            started: std::time::Instant::now(),
+        };
+        let mut runs = GraphSession::answers_of(&kept, call).expect("the answers");
+        let run = runs.pop().expect("one run");
+        let (small, full) = (&run.outputs[0], &run.outputs[1]);
+        assert_eq!((small.bytes.len(), full.bytes.len()), (100, 64));
+        assert!(small.bytes.capacity() <= 108, "the small answer is trimmed");
+        let full_whole = full.bytes.capacity() as u64;
+        assert_eq!(
+            run.funding.bytes(),
+            answer_transient_bytes(&run.outputs) + (full_whole - 64),
+            "the small answer's bytes, the full one's whole storage"
+        );
+        assert_eq!(account.transient(), run.funding.bytes());
+        let crate::ports::GraphRun {
+            outputs, funding, ..
+        } = run;
+        for output in outputs {
+            kept.give_back(output.bytes);
+        }
+        drop(funding);
+        assert_eq!(kept.kept(), 1, "only the full answer's storage is kept");
+        assert!(
+            kept.take(4096 + 8).is_none(),
+            "the small answer's storage is not"
+        );
+        assert!(kept.take(64 + 8).is_some());
+        assert_eq!(account.transient(), 0);
+    }
+
+    /// **A graph that keeps nothing answers as it always did**: a load bound to no detection (the OCR recognizer, a speech graph,
+    /// a `/v1/tensors` graph) has shelves of no room, so even a full answer is trimmed and funded at its own bytes.
+    ///
+    /// **Mutation.** Take the keep road whatever the shelves' room: the full answer keeps its storage's whole capacity and its
+    /// funding counts it, and the assertions below fail.
+    #[test]
+    fn a_graph_that_keeps_nothing_funds_its_answers_at_their_bytes() {
+        use super::{GraphCallInFlight, GraphSession, KeptOutputs, answer_transient_bytes};
+        let (kept, priced) = KeptOutputs::for_ports(&[4096], 0).expect("the shelves");
+        assert_eq!(priced, 0);
+        let kept = std::sync::Arc::new(kept);
+        let account = std::sync::Arc::new(crate::graph_charges::GraphCharges::new(1 << 30));
+        let call = GraphCallInFlight {
+            slot: 0,
+            ticket: None,
+            // a 4,096-byte port answered 4,000 bytes: past half, so a keeping graph would keep it whole
+            rows: vec![vec![(1, vec![1000], 4000)]],
+            output_storage: vec![vec![Aligned::zeroed(4096)]],
+            alignment_copies: vec![0],
+            fundings: vec![account.reserve_transient(1 << 20).expect("a reservation")],
+            started: std::time::Instant::now(),
+        };
+        let mut runs = GraphSession::answers_of(&kept, call).expect("the answers");
+        let run = runs.pop().expect("one run");
+        assert_eq!(run.outputs[0].bytes.len(), 4000);
+        assert!(
+            run.outputs[0].bytes.capacity() <= 4000 + 8,
+            "the answer is trimmed"
+        );
+        assert_eq!(run.funding.bytes(), answer_transient_bytes(&run.outputs));
+        let crate::ports::GraphRun {
+            outputs, funding, ..
+        } = run;
+        for output in outputs {
+            kept.give_back(output.bytes);
+        }
+        drop(funding);
+        assert_eq!(kept.kept(), 0);
+        assert_eq!(account.transient(), 0);
     }
 
     /// **A graph file is known by its SHA-256**: every fingerprint a detection profile lists names that profile, and a digest none

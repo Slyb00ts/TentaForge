@@ -467,6 +467,8 @@ pub struct TensorGraphAnswer {
     pending: Option<Box<PendingDetection>>,
     /// The raw run's reservation while the outputs are held for the output half.
     raw_funding: Option<TransientCharge>,
+    /// The graph's list the raw outputs' storage goes back to once the output half has read them ([`Self::complete`]).
+    kept: Option<std::sync::Arc<crate::graph::KeptOutputs>>,
     /// The run's reservation for the output bytes (S4d), declared last so it is given back after
     /// the outputs are dropped. For a detection, the output half's reservation, which funds the
     /// detections.
@@ -554,7 +556,8 @@ impl Detected {
 
 impl TensorGraphAnswer {
     /// **Runs a detection's output half** (the profile's decode, threshold and NMS over the raw
-    /// outputs) on the calling thread, drops the raw outputs and their reservation, and leaves the
+    /// outputs) on the calling thread, gives the raw outputs' storage back to its graph's list for the next run
+    /// ([`crate::graph::KeptOutputs`]), then their reservation, and leaves the
     /// answer a task route writes. The request was settled when it was run, so a refusal here
     /// leaves it counted, as any refusal after the run does. An answer that is not a pending
     /// detection is returned as it is.
@@ -573,13 +576,20 @@ impl TensorGraphAnswer {
             .collect();
         let answer = pending
             .profile
-            .answer(&outputs, &pending.geometry, pending.thresholds)
-            .map_err(|refusal| ServingRefusal::Processor {
-                rule: refusal.rule(),
-            })?;
+            .answer(&outputs, &pending.geometry, pending.thresholds);
         drop(outputs);
-        self.outputs = Vec::new();
+        // the raw outputs are read: their storage goes back to the graph's list for its next run, before their reservation
+        let raw = std::mem::take(&mut self.outputs);
+        match self.kept.take() {
+            Some(kept) => raw
+                .into_iter()
+                .for_each(|tensor| kept.give_back(tensor.bytes)),
+            None => drop(raw),
+        }
         self.raw_funding = None;
+        let answer = answer.map_err(|refusal| ServingRefusal::Processor {
+            rule: refusal.rule(),
+        })?;
         self.detection = Some(Box::new(Detected {
             profile: pending.profile,
             format: pending.format,
@@ -1233,6 +1243,8 @@ impl ServingEntry {
             }
             trace.entered(FlowStep::ReleaseResources);
             trace.entered(FlowStep::Finalize);
+            // a raw answer leaves with its client: its storage is trimmed to its bytes and never given back
+            let run = run.trimmed();
             outcomes.push(Ok(ServingOutcome::Graph(Box::new(TensorGraphAnswer {
                 request: identifier,
                 outputs: run.outputs,
@@ -1245,6 +1257,7 @@ impl ServingEntry {
                 detection: None,
                 pending: None,
                 raw_funding: None,
+                kept: None,
                 funding: run.funding,
             }))));
         }
@@ -1675,6 +1688,7 @@ impl ServingEntry {
                 preprocess_wall,
             })),
             raw_funding: Some(run.funding),
+            kept: run.kept,
             // The output half's reservation funds the detections once the raw outputs and their
             // reservation are dropped.
             funding: answer_charge,

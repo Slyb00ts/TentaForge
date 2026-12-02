@@ -1587,6 +1587,189 @@ fn a_group_of_different_requests_answers_each_what_it_answers_alone() {
     });
 }
 
+/// **A detection's output storage goes back to its graph and the next run answers in it** (the GB10's PP-OCR det collapse of
+/// 2026-12-02): a run's twelve outputs are answered in the storage the previous detection's output half gave back, pointer for
+/// pointer, and its detections are the ones fresh memory gives (a different photograph in between leaves no stale byte behind);
+/// a raw `/v1/tensors` answer takes kept storage but never gives it back; the list holds no more than the load's seats of output
+/// sets however many answers come back; the account holds the load's charge alone afterwards. Both hosting modes.
+///
+/// **Mutations.** Let the run ignore the list, give a raw answer back, drop the bound, or skip the give-back in the output half:
+/// a pointer or a count below differs.
+#[test]
+fn a_detections_output_storage_is_the_next_runs() {
+    let bytes = yunet();
+    let catalog = GraphCatalog(vec![("yunet".to_owned(), catalog_pins(&bytes))]);
+    let tolstoy = image("tolstoy.jpg");
+    let antietam = image("antietam.jpg");
+    both_modes(|hosted, mode| {
+        let loan = hosted.source();
+        let account = Arc::new(GraphCharges::new(AMPLE));
+        // two seats: the list keeps two sets of the twelve outputs at most
+        let mut yunet = served_wide(
+            hosted,
+            &loan,
+            &account,
+            &bytes,
+            "yunet",
+            processors(),
+            tenant(),
+            2,
+        );
+        let held = account.charged();
+        assert_eq!(
+            yunet.graph().kept_outputs(),
+            0,
+            "{mode}: nothing before a run"
+        );
+        let mut front = Front::new();
+        let prepare = |front: &mut Front, yunet: &ServedGraph<'_, '_, ()>, photo: &[u8]| {
+            let ports = InstalledPorts {
+                verifier: Some(&front.verifier),
+                template: None,
+                encoder: None,
+                catalog: Some(&catalog),
+            };
+            front
+                .entry
+                .admit_detection(
+                    detection_of(&account, photo),
+                    &ports,
+                    Some(yunet as &dyn GraphModel),
+                    &clock(),
+                    &mut front.audit,
+                    tenta_serving::request::ServingTrace::new(),
+                )
+                .expect("phase 1 admits")
+                .prepare()
+                .expect("decoded and framed")
+        };
+        let pointers = |outputs: &[tenta_serving::graph::HostTensor]| {
+            let mut pointers: Vec<usize> = outputs
+                .iter()
+                .map(|tensor| tensor.bytes.as_ptr() as usize)
+                .collect();
+            pointers.sort_unstable();
+            pointers
+        };
+        // one detection, its output half run where the answer is written: the raw outputs go back to the list
+        let detect = |front: &mut Front, yunet: &mut ServedGraph<'_, '_, ()>, photo: &[u8]| {
+            let prepared = prepare(front, yunet, photo);
+            let answer = front
+                .entry
+                .run_detections(vec![prepared], yunet, &clock(), &mut front.audit)
+                .pop()
+                .expect("an answer")
+                .unwrap_or_else(|r| panic!("{mode}: {r:?}"));
+            let ran_in = pointers(answer.outputs());
+            let answer = answer
+                .complete()
+                .unwrap_or_else(|r| panic!("{mode}: {r:?}"));
+            let detected = format!("{:?}", answer.detection().expect("a detection").answer());
+            (ran_in, detected)
+        };
+        let (fresh, first) = detect(&mut front, &mut yunet, &tolstoy);
+        assert_eq!(fresh.len(), 12, "{mode}");
+        assert_eq!(
+            yunet.graph().kept_outputs(),
+            12,
+            "{mode}: the outputs came back"
+        );
+        let (reused, other) = detect(&mut front, &mut yunet, &antietam);
+        assert_eq!(
+            reused, fresh,
+            "{mode}: the second run answered in the first run's storage"
+        );
+        assert_ne!(other, first, "{mode}: another photograph, other faces");
+        let (again, repeated) = detect(&mut front, &mut yunet, &tolstoy);
+        assert_eq!(again, fresh, "{mode}");
+        assert_eq!(
+            repeated, first,
+            "{mode}: the kept storage answers what fresh memory answered, nothing of the photograph between"
+        );
+        assert_eq!(yunet.graph().kept_outputs(), 12, "{mode}");
+
+        // a raw answer takes the kept storage and leaves with its client: never given back
+        let frame = yunet_frame_of(97);
+        let funding = account
+            .reserve_transient(frame.capacity() as u64)
+            .expect("a reservation");
+        let request = tenta_serving::request::ServingRequest::received_tensor_graph(
+            tenta_serving::auth::PresentedCredential::presented(SECRET),
+            frame,
+            funding,
+        )
+        .expect("a tensor request");
+        let ports = InstalledPorts {
+            verifier: Some(&front.verifier),
+            template: None,
+            encoder: None,
+            catalog: Some(&catalog),
+        };
+        let outcome = front
+            .entry
+            .serve_tensors(
+                &[&request],
+                &ports,
+                Some(&mut yunet as &mut dyn GraphModel),
+                &clock(),
+                &mut front.audit,
+            )
+            .pop()
+            .expect("an outcome")
+            .unwrap_or_else(|r| panic!("{mode}: {r:?}"));
+        let ServingOutcome::Graph(answer) = outcome else {
+            panic!("{mode}: a graph answer");
+        };
+        assert_eq!(
+            yunet.graph().kept_outputs(),
+            0,
+            "{mode}: the raw run took the kept storage"
+        );
+        drop(answer);
+        drop(request);
+        assert_eq!(
+            yunet.graph().kept_outputs(),
+            0,
+            "{mode}: a raw answer is never given back"
+        );
+
+        // the bound: three answers held at once come back, the list keeps two sets of twelve
+        let prepared: Vec<_> = [&tolstoy, &antietam, &tolstoy]
+            .iter()
+            .map(|photo| prepare(&mut front, &yunet, photo))
+            .collect();
+        let answers = front
+            .entry
+            .run_detections(prepared, &mut yunet, &clock(), &mut front.audit);
+        assert_eq!(answers.len(), 3, "{mode}");
+        for answer in answers {
+            let answer = answer
+                .unwrap_or_else(|r| panic!("{mode}: {r:?}"))
+                .complete()
+                .unwrap_or_else(|r| panic!("{mode}: {r:?}"));
+            assert!(answer.detection().is_some(), "{mode}");
+        }
+        assert_eq!(
+            yunet.graph().kept_outputs(),
+            2 * 12,
+            "{mode}: never past the load's seats of output sets"
+        );
+        assert_eq!(
+            account.transient(),
+            0,
+            "{mode}: every answer gave its funding back"
+        );
+        assert_eq!(
+            account.charged(),
+            held,
+            "{mode}: the kept storage is the load's charge, priced once"
+        );
+        release(yunet, &loan);
+        assert_eq!(account.charged(), 0, "{mode}");
+        assert!(loan.settle().is_ok(), "the original loan settles");
+    });
+}
+
 // ---- independent review, round 2 ----------------------------------------------------------------
 
 /// The process's thread count, from `/proc/self/status` (on macOS, from `ps -M`, which lists one

@@ -42,9 +42,14 @@ const YUNET_PINNED: u64 = 5_472_256;
 /// device (S6-AMD-2 decision (4)): twelve port writes of 256 bytes, and the two F2 Adds with their
 /// Resize maps, 256 + 320 and 256 + 640 bytes.
 const YUNET_GEOMETRY: u64 = 12 * 256 + (256 + 320) + (256 + 640);
-/// What a two-tier YuNet load holds on the account's host side: the pinned staging and the
-/// geometry blocks.
-const YUNET_HOST_PART: u64 = YUNET_PINNED + YUNET_GEOMETRY;
+/// The output storage a YuNet load keeps a seat of for its next runs: 8,400 anchors of 16 binary32 values over twelve ports, and
+/// each port's 8 bytes of alignment. Host memory on either account.
+const YUNET_KEPT: u64 = 8_400 * 16 * 4 + 12 * 8;
+/// What a two-tier YuNet load holds on the account's host side: the pinned staging, the
+/// geometry blocks and the kept output storage.
+const YUNET_HOST_PART: u64 = YUNET_STAGING + YUNET_KEPT;
+/// The pinned staging and the geometry blocks alone: a load that keeps no output storage (no detection profile) holds these.
+const YUNET_STAGING: u64 = YUNET_PINNED + YUNET_GEOMETRY;
 
 fn read(path: PathBuf) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -142,8 +147,8 @@ fn c1_the_gpu_ids_refuse_an_unregistered_operation_before_any_plugin_call() {
 
 /// **A two-tier load, end to end on the host** (packet §8 rules 1–3): YuNet's arenas and span go
 /// to the device limit, the pinned staging and geometry blocks the host computed (5,476,800 bytes
-/// at one seat) to the host limit, as one held charge; nothing stays transient; the release
-/// refunds both parts. On a one-tier account the same load holds its arenas and span in the one
+/// at one seat) and its kept output storage (537,696 bytes) to the host limit, as one held charge; nothing stays transient; the
+/// release refunds both parts. On a one-tier account the same load holds its arenas, span and kept output storage in the one
 /// room and no pinned staging.
 ///
 /// **Mutation.** Charge the arenas to the host limit, drop the pinned reservation or count it
@@ -195,7 +200,7 @@ fn a_two_tier_load_charges_its_device_and_host_parts_and_releases_both() {
                 graph.charged_device(),
                 one.device_charged()
             ),
-            (device_part, 0, 0),
+            (device_part + YUNET_KEPT, 0, 0),
             "{mode}"
         );
         session
@@ -434,7 +439,8 @@ fn a_two_tier_load_of_a_port_of_bytes_that_does_not_fold_is_refused_before_the_b
 
 /// **The pinned reservation is refused by the host tier, before the begin** (packet §8 rule 3): a
 /// two-tier account whose host limit is one byte below YuNet's host part refuses the reservation
-/// by the host tier, naming the 5,476,800-byte demand (pinned staging and geometry) and the
+/// by the host tier, naming the 5,476,800-byte demand (pinned staging and geometry; a head loaded without its file binds no
+/// detection profile, so it keeps no output storage) and the
 /// limit; no `begin_graph_load` is made, nothing stays charged or reserved, and the device's free figure is
 /// unchanged. The head is loaded without its weights: the refusal comes before any write.
 ///
@@ -448,7 +454,7 @@ fn the_pinned_staging_reservation_is_refused_by_the_host_tier_before_the_begin()
         let source = loan.current().expect("the original operation");
         let before = device_free(hosted);
         let charges = Arc::new(GraphCharges::of_limits(GraphAccountLimits {
-            host: YUNET_HOST_PART - 1,
+            host: YUNET_STAGING - 1,
             device: Some(AMPLE),
         }));
         let mut session = hosted.session(Arc::clone(&charges));
@@ -460,7 +466,7 @@ fn the_pinned_staging_reservation_is_refused_by_the_host_tier_before_the_begin()
         };
         assert_eq!(
             (refusal.tier, refusal.demand, refusal.limit),
-            (GraphTier::Host, YUNET_HOST_PART, YUNET_HOST_PART - 1),
+            (GraphTier::Host, YUNET_STAGING, YUNET_STAGING - 1),
             "{mode}"
         );
         assert!(refusal.exceeds_room(), "{mode}: never a wait");
@@ -501,7 +507,8 @@ fn conv01(corrupt: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
 /// has turned the pinned reservation into the host part of the load's held charge and charged the
 /// device part, a stop before the seal must give both back. A host-step panic right after the
 /// recheck keeps the load with both parts held (12,288 host bytes for this head at one seat: one
-/// input page, one output page and the kernarg page; the device part its arena and span), and the
+/// input page, one output page and the kernarg page: a graph without a detection profile keeps no output storage and is charged
+/// none; the device part its arena and span), and the
 /// retried abort refunds both; a write the plugin refuses (a corrupted weight) aborts at once and
 /// leaves the account empty. Both hosting modes; the device's free figure comes back.
 ///
