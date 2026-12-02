@@ -230,7 +230,7 @@ fn small_engine(
     crate::device::MetalBuffer,
     Vec<(String, Vec<f32>)>,
 ) {
-    small_engine_poisoned(device, window, None)
+    small_engine_poisoned(device, window, None, 1.0)
 }
 
 /// [`small_engine`], with the token table's row `poisoned` NaN where one is named: a sequence that holds that token has
@@ -239,13 +239,31 @@ fn small_engine_poisoned(
     device: &MetalDevice,
     window: usize,
     poisoned: Option<u32>,
+    sharpen: f32,
 ) -> (
     PostNormEngine,
     crate::device::MetalBuffer,
     Vec<(String, Vec<f32>)>,
 ) {
     let block = small();
-    let (spans, mut file, named) = seeded(&block);
+    let (spans, mut file, mut named) = seeded(&block);
+    // the query and key weights times `sharpen`, in the file and in the values the definition reads
+    if sharpen != 1.0 {
+        for (name, values) in &mut named {
+            if !(name.ends_with("attn_q.weight") || name.ends_with("attn_k.weight")) {
+                continue;
+            }
+            let span = spans
+                .iter()
+                .find(|span| span.name == *name)
+                .expect("the span");
+            for (index, value) in values.iter_mut().enumerate() {
+                *value *= sharpen;
+                let at = span.offset as usize + index * 4;
+                file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
     if let Some(token) = poisoned {
         let table = spans
             .iter()
@@ -348,6 +366,69 @@ fn the_engine_answers_the_f64_definition_and_the_same_bits_in_any_pass() {
     }
 }
 
+/// **A row whose maximum moves past the rescale's slack keeps the definition and its bits** (`PN_RESCALE_SLACK`): the
+/// query and key weights six times sharper, so a row's scores spread over tens of units and a later step of keys passes
+/// its running maximum by more than eight. A sequence of 1,030 tokens, one of 7 and one of 1 answer the f64 definition,
+/// and the same bits alone, together and in reverse order.
+///
+/// **Mutation caught.** Taking a step's rescale only where the simdgroup's maxima moved, but deciding it after the
+/// running maximum is updated (so no row ever rescales), leaves a moved row's earlier sums unscaled: the long sequence
+/// misses the definition.
+#[test]
+fn a_row_past_the_rescale_slack_answers_the_definition_in_any_pass() {
+    let _turn = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = MetalDevice::open_default().expect("a Metal device");
+    let (mut engine, arena, named) = small_engine_poisoned(&device, 1100, None, 6.0);
+    let block = small();
+    let h = block.hidden as usize;
+    let short = [0_u32, 7, 39, 3, 3, 21, 2];
+    let long: Vec<u32> = (0..1030).map(|i| (i * 7 + 3) % 40).collect();
+    let one = [11_u32];
+    let inputs = [&short[..], &long, &one];
+    for tokens in inputs {
+        let want = definition(&block, &named, tokens);
+        let n = tokens.len();
+        let got = engine
+            .encode(&device, &arena, 0, &[tokens], ENCODE_OUTPUT_HIDDEN)
+            .expect("encode")
+            .remove(0);
+        for (index, (got, want)) in got.iter().zip(&want[(n - 1) * h..]).enumerate() {
+            assert!(
+                (f64::from(*got) - want).abs() < 2e-4,
+                "{n} tokens, value {index}: {got} against {want}"
+            );
+        }
+    }
+    let alone: Vec<Vec<u32>> = inputs
+        .iter()
+        .map(|tokens| {
+            bits(
+                &engine
+                    .encode(&device, &arena, 0, &[tokens], ENCODE_OUTPUT_MEAN_HIDDEN)
+                    .expect("alone")[0],
+            )
+        })
+        .collect();
+    let together = engine
+        .encode(&device, &arena, 1, &inputs, ENCODE_OUTPUT_MEAN_HIDDEN)
+        .expect("together");
+    let reversed = engine
+        .encode(
+            &device,
+            &arena,
+            0,
+            &[&one, &long, &short],
+            ENCODE_OUTPUT_MEAN_HIDDEN,
+        )
+        .expect("reversed");
+    for (index, answer) in together.iter().enumerate() {
+        assert_eq!(bits(answer), alone[index], "input {index}");
+        assert_eq!(bits(&reversed[2 - index]), alone[index]);
+    }
+}
+
 /// **A sequence with no number reaches no other sequence's rows**: a 45-token sequence (two steps of keys, its last
 /// simdgroup of queries past its end after five rows) answers the same bits alone, beside a sequence whose every row is NaN in the same call, and after a
 /// longer call of NaN rows has left them past the pass's end; the NaN sequence's own rows are NaN.
@@ -360,7 +441,7 @@ fn a_sequence_with_no_number_reaches_no_other_sequence() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = MetalDevice::open_default().expect("a Metal device");
-    let (mut engine, arena, _) = small_engine_poisoned(&device, 1100, Some(39));
+    let (mut engine, arena, _) = small_engine_poisoned(&device, 1100, Some(39), 1.0);
     let clean: Vec<u32> = (0..45).map(|i| (i * 5 + 1) % 39).collect();
     let poisoned: Vec<u32> = (0..40).map(|i| if i == 3 { 39 } else { i % 39 }).collect();
     for output in [

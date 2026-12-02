@@ -22,6 +22,9 @@ kernel void pn_embed(device const float *tokens [[buffer(0)]], device const floa
 constant uint PN_KEY_STEP = 32;
 constant uint PN_V_STRIDE = 68;
 constant uint PN_P_STRIDE = 36;
+// How far a step's maximum must pass a row's running maximum before the row rescales (a lazy rescale, as
+// FlashAttention-3 takes it); the scores are natural-log units.
+constant float PN_RESCALE_SLACK = 8.0f;
 
 // Bidirectional attention, head width 64, on the simdgroup matrix unit. A threadgroup of four simdgroups takes one tile
 // of 32 queries of one sequence and one head, `tiles[4 t]` the sequence's first row, `tiles[4 t + 1]` its length and
@@ -31,11 +34,12 @@ constant uint PN_P_STRIDE = 36;
 // ascending steps of eight; the keys are the left operand, read row by row as they lie, and Q^T is held from the start;
 // S^T is stored transposed, so the weight tile is Q K^T's: the same products in the same order as Q K^T, which reads
 // no key fragment transposed), scaled; a key past the sequence is minus infinity; the row's running maximum and
-// sum (online softmax, the four lanes of a row combined in one fixed order); the output rescaled by
-// exp(old maximum - new) as a diagonal product; then the weights times the step's values, staged in threadgroup
-// memory with zeros past the sequence. A query past its sequence in the tile keeps weights of zero and a rescale of one, so its fragment rows stay
-// exactly zero: neither another row's value nor another row's query (the next sequence's, or a stale row past the pass,
-// even a non-finite one) reaches a live row's sum. Every sum's order is a function of the row's own sequence, so a row
+// sum (online softmax, the four lanes of a row combined in one fixed order; the maximum moves lazily, only past
+// `PN_RESCALE_SLACK`); the output rescaled by exp(old maximum - new) as a diagonal product where a row of the simdgroup
+// moved; then the weights times the step's values, staged in threadgroup memory with zeros past the sequence. A query
+// past its sequence in the tile keeps weights of zero and a rescale of one, so its fragment rows stay exactly zero:
+// neither another row's value nor another row's query (the next sequence's, or a stale row past the pass, even a
+// non-finite one) reaches a live row's sum. Every sum's order is a function of the row's own sequence, so a row
 // is the same bits whatever else the pass holds. The row buffers hold 32 rows past the pass, which a tile's last step
 // reads and leaves unused.
 // p = {rows, heads, scale bits}; grid x tiles, y heads; 128 threads.
@@ -104,7 +108,9 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
         }
         step_best = max(step_best, simd_shuffle_xor(step_best, 1));
         step_best = max(step_best, simd_shuffle_xor(step_best, 2));
-        const float next = max(best, step_best);
+        // the running maximum moves only where the step's passes it by more than `PN_RESCALE_SLACK`: a weight is then
+        // at most e^8 and a row's sum stays far inside f32, and most steps rescale nothing
+        const float next = step_best > best + PN_RESCALE_SLACK ? step_best : best;
 #if defined(PN_PROBE_NO_EXP)
         const float rescale = live ? best - next : 1.0f;
 #else
@@ -123,6 +129,8 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
         step_total += simd_shuffle_xor(step_total, 1);
         step_total += simd_shuffle_xor(step_total, 2);
         total = total * rescale + step_total;
+        // only the sequence's own rows decide (a row past it may hold another sequence's query)
+        const bool moved = simd_any(live && next != best);
         best = next;
         // the rescale as a diagonal matrix: row i's factor is lane 4 i's
         const float upper = simd_shuffle(rescale, (lane / 8) * 4);
@@ -132,10 +140,14 @@ kernel void pn_attention(device const float *q [[buffer(0)]], device const float
         simdgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #if !defined(PN_PROBE_NO_RESCALE)
-        simdgroup_float8x8 dm;
-        simdgroup_load(dm, diagonal, 8);
-        for (uint j = 0; j < 8; ++j) {
-            simdgroup_multiply(of[j], dm, of[j]);
+        // a simdgroup none of whose rows moved its maximum skips the product (every factor is exactly one); where one
+        // row moved, a row that did not is multiplied by one: the same bits either way
+        if (moved) {
+            simdgroup_float8x8 dm;
+            simdgroup_load(dm, diagonal, 8);
+            for (uint j = 0; j < 8; ++j) {
+                simdgroup_multiply(of[j], dm, of[j]);
+            }
         }
 #endif
         for (uint kb = 0; kb < 4; ++kb) {
