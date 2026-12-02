@@ -445,6 +445,27 @@ fn the_activations_a_plan_can_choose_follow_the_manifests_tensors() {
     );
 }
 
+/// **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02): `computed_profile`, which both the
+/// capability row and a load's begin ask, answers the one sentence every backend says for profile `gemma4-text`.
+///
+/// **Mutation caught:** the name test dropped (the refusal falls to the generic "not run by the NVIDIA engine").
+#[test]
+fn the_gemma4_text_profile_is_refused_by_name() {
+    let reference = reference(tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME);
+    for outcome in [
+        computed_profile(&reference).map(|_| ()),
+        capability_row(&reference).map(|_| ()),
+    ] {
+        match outcome {
+            Err(NvidiaRefusal::NotComputed(reason)) => assert_eq!(
+                reason,
+                tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// **Every other registered profile is refused by name**, and so is a reference to no profile.
 #[test]
 fn every_other_profile_is_refused() {

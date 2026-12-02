@@ -334,6 +334,7 @@ fn kquant_literal() -> (ResidentMetadata, Vec<u8>, Vec<u8>) {
         audio: None,
         routed_stream: None,
         post_norm: None,
+        gemma4: None,
         moe: None,
         sources,
         layers: vec![ResidentLayerMetadata {

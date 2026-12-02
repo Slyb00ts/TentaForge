@@ -1249,6 +1249,7 @@ pub(crate) mod tests {
             audio: None,
             routed_stream: None,
             post_norm: None,
+            gemma4: None,
             moe: None,
             sources,
             layers: vec![ResidentLayerMetadata {

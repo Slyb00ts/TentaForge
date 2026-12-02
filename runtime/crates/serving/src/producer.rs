@@ -622,6 +622,59 @@ impl ManifestProducer {
         })
     }
 
+    /// **The Gemma 4 text manifest of an admitted file** (kind 16, ADR-0016 amendment of 2026-12-02):
+    /// [`crate::gemma4_artifact::gemma4_resident`]'s metadata of the admitted document under `binding_schema`
+    /// (`decode-v1`), every source copied as the file stores it (`Q4_0`, `Q6_K`, `F16`, `F32`), cut into leaves through
+    /// the same pass every other manifest's leaves come from, then the manifest
+    /// [`tenta_execution_artifact::gemma4_manifest`] finalizes over them.
+    ///
+    /// # Errors
+    ///
+    /// A document that is not a Gemma 4 text file the profile admits, or a tensor whose bytes are not the ones admission
+    /// hashed.
+    pub fn produce_gemma4(
+        model: &AdmittedModel,
+        binding_schema: &BindingSchema,
+    ) -> ServingResult<ProducedManifest> {
+        let expected = BindingSchemaExpectation {
+            id: binding_schema.id().as_str().to_owned(),
+            version: binding_schema.version().get(),
+            hash: binding_schema.canonical_hash().clone(),
+        };
+        let resident = crate::gemma4_artifact::gemma4_resident_of(model, &expected)?;
+        let sources = resident.metadata.sources.clone();
+        let leaves = leaves_of(model, &sources, None)?;
+        let profile = crate::gemma4_artifact::gemma4_profile()?;
+        let manifest = tenta_execution_artifact::gemma4_manifest(
+            &resident.metadata,
+            &resident.metadata_bytes,
+            profile,
+            &expected,
+            leaves,
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let decoded = ResidentMetadata::decode(
+            &resident.metadata_bytes,
+            &ResidentMetadataContext {
+                profile,
+                manifest: Some(&manifest),
+                admitted_source: &resident.admitted,
+                expected_model_snapshot: &resident.metadata.model_snapshot_hash,
+                expected_binding_schema: &expected,
+            },
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let content_address = manifest
+            .content_address()
+            .map_err(|error| refusal(error.to_string()))?;
+        Ok(ProducedManifest {
+            manifest,
+            metadata: resident.metadata_bytes,
+            resident: decoded,
+            content_address,
+        })
+    }
+
     /// **The binding schema a routed-stream manifest is produced against**: `decode-routed-stream`,
     /// version 1, with no fields (ADR-0068 §13.4, the ADR-0016 amendment of 2026-11-12: schedule
     /// class 5 has a binding schema of its own). `tenta-execution-artifact` pins its canonical hash
@@ -739,6 +792,11 @@ impl ManifestProducer {
         if crate::post_norm_artifact::is_post_norm(model.profile()) {
             return Self::produce_post_norm(model, binding_schema);
         }
+        // Gemma 4's text decoder places its tensors by its own table (ADR-0016 amendment of 2026-12-02); it has no
+        // overlapped pass and no weight bridge (every tensor is kept in the encoding the file stores it in)
+        if crate::gemma4_artifact::is_gemma4_text(model.profile()) {
+            return Self::produce_gemma4(model, binding_schema);
+        }
         let snapshot = model.snapshot()?;
         let descriptors = sorted_descriptors(model);
         let profile_kind = profile_kind(snapshot.profile())?;
@@ -783,6 +841,7 @@ impl ManifestProducer {
             audio: None,
             routed_stream: None,
             post_norm: None,
+            gemma4: None,
             moe: None,
             model_snapshot_hash: snapshot.hash().clone(),
             architecture_name: architecture_name(profile_kind).to_owned(),
@@ -913,6 +972,9 @@ pub enum SequentialCause {
     /// A post-norm encoder (ADR-0043 amendment of 2026-12-01): its producer places the file's tensors by its own
     /// table after admission, so no overlapped pass runs (by design, not a fallback).
     PostNormEncoder,
+    /// Gemma 4's text decoder (ADR-0016 amendment of 2026-12-02): its producer places the file's tensors by its own
+    /// table after admission, so no overlapped pass runs (by design, not a fallback).
+    Gemma4Text,
 }
 
 /// The one early-pass shape [`overlap_admission`] runs: [`early_pass`] in production.
@@ -1059,6 +1121,10 @@ fn overlap_admission<M, E>(
                 }
                 if crate::post_norm_artifact::is_post_norm(directory.profile) {
                     cause = SequentialCause::PostNormEncoder;
+                    return;
+                }
+                if crate::gemma4_artifact::is_gemma4_text(directory.profile) {
+                    cause = SequentialCause::Gemma4Text;
                     return;
                 }
                 // A Windows duplicate shares the file cursor (`seek_read` moves it), so the
@@ -4446,6 +4512,173 @@ mod tests {
         }
     }
 
+    /// **Gemma 4 E2B's QAT file is admitted by its frozen identity and produced through the Gemma 4 text road**
+    /// (ignored: it reads the 3.3 GB file twice). The admitted file's general snapshot is refused by name (one snapshot
+    /// a model); the manifest decodes back to itself with the file's 541 tensors, each kept in its own encoding and
+    /// length, its snapshot is the load snapshot, and its metadata's per-layer table is the amendment's: layers 15 to 34
+    /// read layer 13 (sliding) and 14 (full), as the file's layer pattern and shared count say.
+    ///
+    /// **Byte for byte:** every tensor's destination leaves are the leaves of its bytes read straight from the file,
+    /// checked for one tensor of each encoding and a spread sample (every one is also held to its admission SHA-256 by
+    /// the producer's copy).
+    #[test]
+    #[ignore = "reads Gemma 4 E2B's 3.3 GB QAT file without a device"]
+    fn producer_emits_and_decodes_the_gemma4_manifest_of_e2b_byte_for_byte() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tenta_execution_artifact::{
+            GEMMA4_FULL_ATTENTION, GEMMA4_SLIDING_ATTENTION, GEMMA4_TABLE_PART,
+            GEMMA4_TABLE_SOURCE, GEMMA4_WEIGHTS_PART, chunk_leaves, gemma4_weight_parts,
+        };
+        let path = tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf");
+        if !Path::new(path).is_file() {
+            eprintln!("skipped: Gemma 4 E2B's GGUF is not present at {path}");
+            return;
+        }
+        let mut original = crate::model::ModelAdmissionBody::prepare();
+        assert!(
+            crate::model::AdmittedModel::admit(&mut original, Path::new(path)),
+            "admitted: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = original.model().expect("admitted Gemma 4");
+        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E2bQatQ4_0);
+        assert!(
+            model
+                .snapshot()
+                .expect_err("one snapshot a model")
+                .to_string()
+                .contains("gemma4_load_snapshot")
+        );
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        let produced = ManifestProducer::produce(model, &schema).expect("produced manifest");
+        let manifest = produced.manifest();
+        let decoded = ExecutionManifest::decode(&manifest.encode().expect("encoded"))
+            .expect("decoded manifest");
+        assert_eq!(&decoded, manifest);
+        assert_eq!(manifest.tensors.len(), 541);
+        assert_eq!(manifest.schedule_class, 1);
+        assert_eq!(manifest.regions.len(), 2);
+        let resident = produced.resident_metadata();
+        assert_eq!(resident.metadata_version, 10);
+        let load = crate::gemma4_artifact::gemma4_load_snapshot(model).expect("load snapshot");
+        assert_eq!(
+            load.snapshot_hash,
+            tenta_device::plugin::repr::ContentHashRepr::of(&manifest.model_snapshot_hash)
+                .expect("a hash")
+        );
+        // the block against the amendment, the per-layer table derived here from the file's own keys
+        let block = resident.gemma4.as_ref().expect("the block");
+        let document = model.source().document();
+        let Some(tenta_model_formats::MetadataArray::Bool(pattern)) =
+            document.array("gemma4.attention.sliding_window_pattern")
+        else {
+            panic!("the file's layer pattern");
+        };
+        assert_eq!(pattern.len(), 35);
+        assert_eq!(block.layers.len(), 35);
+        for (index, (layer, sliding)) in block.layers.iter().zip(pattern).enumerate() {
+            assert_eq!(*sliding, index % 5 != 4, "the file's pattern at {index}");
+            let expected = match (index, sliding) {
+                (0..=14, _) => index as u32,
+                (_, true) => 13,
+                (_, false) => 14,
+            };
+            assert_eq!(layer.producer, expected, "{index}");
+            assert_eq!(
+                layer.attention,
+                if *sliding {
+                    GEMMA4_SLIDING_ATTENTION
+                } else {
+                    GEMMA4_FULL_ATTENTION
+                }
+            );
+            assert_eq!(layer.head_width, if *sliding { 256 } else { 512 });
+            assert_eq!(layer.feed_forward, if index < 15 { 6144 } else { 12_288 });
+        }
+        assert_eq!(
+            (
+                block.hidden,
+                block.query_heads,
+                block.kv_heads,
+                block.vocabulary
+            ),
+            (1536, 8, 1, 262_144)
+        );
+        assert_eq!(
+            (block.context, block.sliding_window, block.per_layer_input),
+            (131_072, 512, 256)
+        );
+        assert_eq!(f32::from_bits(block.sliding_rope_base_bits), 1e4);
+        assert_eq!(f32::from_bits(block.full_rope_base_bits), 1e6);
+        assert_eq!(f32::from_bits(block.soft_cap_bits), 30.0);
+        assert_eq!(f32::from_bits(block.embedding_scale_bits), 39.25);
+        assert_eq!(f32::from_bits(block.epsilon_bits), 1e-6);
+        // the two weights parts: the per-layer token table alone in the arena's tail, on a page
+        let [rest, table] = gemma4_weight_parts(resident).expect("parts");
+        assert_eq!(
+            (rest.name, table.name),
+            (GEMMA4_WEIGHTS_PART, GEMMA4_TABLE_PART)
+        );
+        assert_eq!(table.offset % 4096, 0);
+        assert_eq!(table.offset + table.length, manifest.spans[0].length);
+        assert!(table.length >= 8960 / 256 * 210 * 262_144);
+        // every tensor in its own encoding, its length the file's, its leaves those of the file's bytes
+        let descriptors = model.tensor_descriptors();
+        let data_offset = model.source_data_offset();
+        let mut file = std::fs::File::open(path).expect("the file");
+        let mut kinds = std::collections::BTreeMap::new();
+        for (index, tensor) in manifest.tensors.iter().enumerate() {
+            let descriptor = descriptors
+                .iter()
+                .find(|descriptor| descriptor.name == tensor.name)
+                .expect("a file tensor");
+            let encoding = match descriptor.quantization {
+                tenta_model_formats::QuantizationType::F32 => 0,
+                tenta_model_formats::QuantizationType::F16 => 2,
+                tenta_model_formats::QuantizationType::Q6K => 4,
+                tenta_model_formats::QuantizationType::Q4_0 => {
+                    tenta_core_types::encoding_code::Q4_0_SOURCE
+                }
+                other => panic!("{} is {other:?}", tensor.name),
+            };
+            assert_eq!(tensor.encoding, encoding, "{}", tensor.name);
+            assert_eq!(tensor.length, descriptor.byte_len, "{}", tensor.name);
+            assert_eq!(tensor.dimensions, descriptor.dimensions, "{}", tensor.name);
+            assert_eq!(
+                tensor.span,
+                u32::from(descriptor.dimensions.len() == 1),
+                "{}",
+                tensor.name
+            );
+            let first_of_its_kind = kinds.insert(encoding, ()).is_none();
+            if first_of_its_kind || index % 37 == 0 || tensor.name == GEMMA4_TABLE_SOURCE {
+                let mut bytes = vec![0_u8; usize::try_from(descriptor.byte_len).expect("a length")];
+                file.seek(SeekFrom::Start(data_offset + descriptor.relative_offset))
+                    .expect("seek");
+                file.read_exact(&mut bytes).expect("the tensor's bytes");
+                assert_eq!(chunk_leaves(&bytes), tensor.chunks, "{}", tensor.name);
+            }
+        }
+        assert_eq!(kinds.len(), 4, "every encoding the profile keeps");
+        // the full layers' proportional rotary: 64 of the 256 pairs turn, the other 192 carry a factor that stops them
+        let freqs = descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == "rope_freqs.weight")
+            .expect("rope_freqs");
+        let mut bytes = vec![0_u8; 1024];
+        file.seek(SeekFrom::Start(data_offset + freqs.relative_offset))
+            .expect("seek");
+        file.read_exact(&mut bytes).expect("rope_freqs");
+        let factors: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        assert!(factors[..64].iter().all(|factor| *factor == 1.0));
+        assert!(factors[64..].iter().all(|factor| *factor >= 1e30));
+    }
+
     #[test]
     #[ignore = "reads the canonical 290 MiB Gemma text model without a device"]
     fn producer_emits_and_decodes_a_gemma_manifest_from_the_retained_file() {
@@ -4818,6 +5051,7 @@ mod tests {
             audio: None,
             routed_stream: None,
             post_norm: None,
+            gemma4: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 3),
             architecture_name: architecture_name(profile).to_owned(),

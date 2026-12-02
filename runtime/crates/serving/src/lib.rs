@@ -148,6 +148,7 @@ pub mod entry;
 pub mod error;
 pub mod execute;
 pub mod gather;
+pub mod gemma4_artifact;
 pub(crate) mod grant_queue;
 pub mod graph;
 pub mod graph_charges;

@@ -99,6 +99,11 @@ pub use vision::*;
 mod post_norm;
 pub use post_norm::*;
 
+/// Gemma 4's text decoder's metadata version 10 (ADR-0016 amendment of 2026-12-02).
+#[path = "gemma4.rs"]
+mod gemma4;
+pub use gemma4::*;
+
 /// The Qwen3-ASR profile's metadata version 7 (ADR-0016 amendment of 2026-11-05, TF-P02-104).
 #[path = "asr.rs"]
 mod asr;
@@ -250,6 +255,8 @@ pub struct ResidentMetadata {
     pub routed_stream: Option<StreamMetadata>,
     /// Metadata version 9's post-norm block: present exactly under `post-norm-encoder`.
     pub post_norm: Option<PostNormMetadata>,
+    /// Metadata version 10's Gemma 4 text block: present exactly under `gemma4-text`.
+    pub gemma4: Option<Gemma4Metadata>,
     pub sources: Vec<ResidentMetadataSource>,
     pub layers: Vec<ResidentLayerMetadata>,
     pub head_source_index: u32,
@@ -273,6 +280,7 @@ impl ResidentMetadata {
         let encoded_len = encoded_metadata_len(self)?;
         let mut writer = Writer::with_capacity(encoded_len)?;
         writer.bytes(match self.metadata_version {
+            10 => GEMMA4_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
             4 => VOICE_METADATA_DOMAIN,
@@ -356,6 +364,12 @@ impl ResidentMetadata {
             self.post_norm
                 .as_ref()
                 .ok_or_else(|| refusal("metadata version 9 carries the post-norm block"))?
+                .encode(&mut writer);
+        }
+        if self.metadata_version == 10 {
+            self.gemma4
+                .as_ref()
+                .ok_or_else(|| refusal("metadata version 10 carries the Gemma 4 text block"))?
                 .encode(&mut writer);
         }
         writer.u32(self.sources.len() as u32);
@@ -458,6 +472,15 @@ impl ResidentMetadata {
         }
         let mut reader = Reader { bytes, pos: 0 };
         let domain_version = match reader.take(RESIDENT_METADATA_DOMAIN.len())? {
+            // version 10's domain is version 1's and one more digit: the byte after version 1's domain is its version
+            // word's low byte (1), never the digit `0`
+            domain
+                if domain == RESIDENT_METADATA_DOMAIN
+                    && reader.bytes.get(reader.pos) == GEMMA4_METADATA_DOMAIN.last() =>
+            {
+                reader.take(1)?;
+                10
+            }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
             domain if domain == SPEECH_METADATA_DOMAIN => 3,
@@ -554,6 +577,11 @@ impl ResidentMetadata {
         } else {
             None
         };
+        let gemma4 = if metadata_version == 10 {
+            Some(Gemma4Metadata::decode(&mut reader)?)
+        } else {
+            None
+        };
         let source_count = bounded_count(&mut reader, MAX_SOURCES, 152, "source")?;
         let mut sources = try_vec_with_capacity(source_count, "source allocation failed")?;
         for _ in 0..source_count {
@@ -626,6 +654,7 @@ impl ResidentMetadata {
             moe,
             routed_stream,
             post_norm,
+            gemma4,
             sources,
             layers,
             head_source_index: reader.u32()?,
@@ -682,6 +711,16 @@ impl ResidentMetadata {
         if self.post_norm.is_some() {
             return Err(refusal(
                 "the post-norm block is not admitted under this profile",
+            ));
+        }
+        // **Gemma 4's text decoder is held to its own table** (ADR-0016 amendment of 2026-12-02): its block decides its
+        // sources, its regions and its layout; it has no layer records. Its block belongs to it alone.
+        if profile_kind == ResidentProfileKind::Gemma4Text {
+            return gemma4::validate_structure(self, context, formats);
+        }
+        if self.gemma4.is_some() {
+            return Err(refusal(
+                "the Gemma 4 text block is not admitted under this profile",
             ));
         }
         // **Whisper is held to its own table** (ADR-0016 amendment of 2026-10-27): the speech block
@@ -1147,6 +1186,7 @@ fn validate_shape(
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
+        | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own shape rule"));
         }
@@ -1577,6 +1617,7 @@ fn expected_source(
             | ResidentProfileKind::RoutedExperts
             | ResidentProfileKind::RoutedStream
             | ResidentProfileKind::PostNormEncoder
+            | ResidentProfileKind::Gemma4Text
             | ResidentProfileKind::Qwen3Asr => false,
         } {
         4
@@ -1691,6 +1732,7 @@ fn expected_source(
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
+        | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own source rule"));
         }
@@ -2195,6 +2237,7 @@ fn expected_destination_encoding(
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
+        | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::Qwen3Asr => {
             Err(refusal("source encoding is invalid for the profile"))
         }
@@ -2302,6 +2345,7 @@ fn expected_layer_kind(profile: ResidentProfileKind, ordinal: u32) -> u32 {
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
+        | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::Qwen3Asr => u32::MAX,
     }
 }
@@ -2531,6 +2575,7 @@ fn validate_regions(
         | ResidentProfileKind::RoutedExperts
         | ResidentProfileKind::RoutedStream
         | ResidentProfileKind::PostNormEncoder
+        | ResidentProfileKind::Gemma4Text
         | ResidentProfileKind::Qwen3Asr => {
             return Err(refusal("the speech profile has its own region rule"));
         }
@@ -2955,6 +3000,7 @@ fn expected_roles(profile: ResidentProfileKind, kind: u32) -> (&'static [u32], &
             | ResidentProfileKind::RoutedExperts
             | ResidentProfileKind::RoutedStream
             | ResidentProfileKind::PostNormEncoder
+            | ResidentProfileKind::Gemma4Text
             | ResidentProfileKind::Qwen3Asr,
             _,
         ) => (&[], &[]),
@@ -3092,6 +3138,14 @@ fn encoded_metadata_len(metadata: &ResidentMetadata) -> ExecutionArtifactResult<
     }
     if metadata.post_norm.is_some() && metadata.metadata_version == 9 {
         checked_add(&mut length, PostNormMetadata::encoded_len())?;
+    }
+    if let Some(block) = metadata
+        .gemma4
+        .as_ref()
+        .filter(|_| metadata.metadata_version == 10)
+    {
+        // version 10's domain is one byte longer than the others
+        checked_add(&mut length, 1 + block.encoded_len())?;
     }
     if metadata.audio.is_some() && metadata.metadata_version == 7 {
         checked_add(&mut length, AsrMetadata::encoded_len())?;
@@ -3707,6 +3761,9 @@ mod tests {
             ResidentProfileKind::PostNormEncoder => {
                 panic!("the post-norm encoder has its own fixture (post_norm_tests)")
             }
+            ResidentProfileKind::Gemma4Text => {
+                panic!("Gemma 4 text has its own fixture (gemma4_tests)")
+            }
         };
         let converted = converted_qwen3.is_some();
         let form = if converted {
@@ -3829,6 +3886,7 @@ mod tests {
             audio: None,
             routed_stream: None,
             post_norm: None,
+            gemma4: None,
             moe: None,
             model_snapshot_hash: model_snapshot_hash.clone(),
             architecture_name,
@@ -4198,6 +4256,7 @@ mod tests {
             audio: None,
             routed_stream: None,
             post_norm: None,
+            gemma4: None,
             moe: None,
             model_snapshot_hash: hash("model-snapshot", 43),
             architecture_name: String::new(),

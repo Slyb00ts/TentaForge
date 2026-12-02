@@ -1,0 +1,1079 @@
+// =============================================================================
+// File: gemma4.rs
+// Description: Gemma 4's text decoder's resident profile metadata (ADR-0016 amendment of 2026-12-02): the Gemma 4 text block of metadata version 10 (the model's constants and the per-layer table), the closed source table of Google's QAT file, every tensor kept in its file's encoding, the two weights parts, the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
+// Example: let metadata = gemma4_resident_metadata(block, snapshot, &identity, &spans)?;
+// =============================================================================
+
+//! **What this module is.** `gemma4-text` (profile kind 16, schedule class 1, no recurrence): Gemma 4's causal text
+//! decoder. Every tensor of the file is a source under its own name, kept in the encoding the file stores it in, byte
+//! for byte (decision 2): `Q4_0` for every matrix of every layer, `Q6_K` for the word table (which is also the head)
+//! and the per-layer token table, `F16` for the per-layer input projection, `F32` for the norms, the layer scalars and
+//! the full layers' rotary factors (`rope_freqs`, kept as a weight). A matrix (two dimensions) lies row-major in the
+//! weights span on a 256-byte boundary; a vector lies in the constants span.
+//!
+//! **The block** carries what the tensors cannot say alone (decision 3): per layer, its attention (sliding or full),
+//! the layer whose keys and values it reads (itself where it owns them) and its feed-forward and head widths; and the
+//! model's constants: both rotary bases, the sliding window, the soft-cap, the embedding scale, the per-layer input
+//! width, the heads and the RMS epsilon. A layer that reads another layer's keys and values carries no `attn_k`,
+//! `attn_v` or `attn_k_norm`.
+//!
+//! **Two weights parts** (decision 5): the per-layer token table is read by gather, one row a token, so it lies last in
+//! the weights span, on a 4 KiB page, and [`gemma4_weight_parts`] names it apart from the rest. Here the part is only
+//! named, a byte range: no planner reads it yet, and placing it in host memory is slice 4's.
+//!
+//! There are no layer records: the sources are found by name and the block's table, as the post-norm encoder's are. Two
+//! regions (prefill and decode) cover every layer with the key/value cache's state role.
+
+use super::{
+    CONSTANTS_SPAN_KIND, ConstructorLayout, MAX_SOURCES, ResidentMetadata, ResidentMetadataContext,
+    ResidentMetadataSource, ResidentRegionMetadata, WEIGHTS_SPAN_KIND, align_up, is_zero,
+};
+use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
+use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_core_types::{ContentHash, ModelShape};
+
+/// The domain of metadata version 10, which only this profile carries: one byte longer than the domains of versions 1
+/// to 9.
+pub const GEMMA4_METADATA_DOMAIN: &[u8; 28] = b"tentaforge-model-metadata/10";
+/// The architecture name a Gemma 4 text manifest declares (the file's `general.architecture`).
+pub const GEMMA4_ARCHITECTURE: &str = "gemma4";
+/// Gemma 4's causal decoder runs on the mixed engine's schedule, with no recurrent layer.
+pub const GEMMA4_SCHEDULE_CLASS: u32 = 1;
+/// A layer's attention in the block's table: causal, over the last [`Gemma4Metadata::sliding_window`] positions.
+pub const GEMMA4_SLIDING_ATTENTION: u32 = 0;
+/// A layer's attention in the block's table: causal, over every earlier position, the proportional rotary.
+pub const GEMMA4_FULL_ATTENTION: u32 = 1;
+/// The per-layer token table's source: the one tensor of the [`GEMMA4_TABLE_PART`].
+pub const GEMMA4_TABLE_SOURCE: &str = "per_layer_token_embd.weight";
+/// **The weights part of every matrix but the per-layer token table**: the arena's head.
+pub const GEMMA4_WEIGHTS_PART: &str = "weights";
+/// **The weights part of the per-layer token table** (decision 5): the arena's tail, read one row a token.
+pub const GEMMA4_TABLE_PART: &str = "per-layer-token-table";
+/// The encodings the profile keeps, each as the file stores it: `F32`, `F16`, `Q6_K` and `Q4_0` row-major.
+pub const GEMMA4_F32: u32 = 0;
+pub const GEMMA4_F16: u32 = 2;
+pub const GEMMA4_Q6_K: u32 = 4;
+pub const GEMMA4_Q4_0: u32 = Q4_0_SOURCE;
+/// The state role of the two regions: the key/value cache (the dense decoders').
+const KV_STATE_ROLE: u32 = 1;
+/// The weights span's matrices start on this boundary.
+const WEIGHT_ALIGNMENT: u64 = 256;
+/// The per-layer token table starts on a page, so the part boundary is a page boundary.
+const TABLE_ALIGNMENT: u64 = 4096;
+/// The constants cursor's metadata alignment.
+const METADATA_ALIGNMENT: u64 = 8;
+/// The widest width the block admits.
+const MAX_WIDTH: u32 = 1 << 16;
+/// The most layers the block admits.
+const MAX_LAYERS: u32 = 256;
+/// The longest context the block admits.
+const MAX_CONTEXT: u32 = 1 << 24;
+/// The largest vocabulary the block admits.
+const MAX_VOCABULARY: u32 = 1 << 20;
+/// The words of the block's header.
+const HEADER_WORDS: usize = 13;
+/// The words of one layer's row.
+const LAYER_WORDS: usize = 4;
+
+/// **One layer's row of the block's table.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gemma4Layer {
+    /// [`GEMMA4_SLIDING_ATTENTION`] or [`GEMMA4_FULL_ATTENTION`].
+    pub attention: u32,
+    /// The layer whose keys and values this layer reads: itself where it owns them, else the last owning layer of its
+    /// own attention.
+    pub producer: u32,
+    /// The feed-forward width (`gemma4.feed_forward_length`'s entry).
+    pub feed_forward: u32,
+    /// The head width of the layer's attention (`key_length_swa` sliding, `key_length` full).
+    pub head_width: u32,
+}
+
+/// **The Gemma 4 text block of metadata version 10.**
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gemma4Metadata {
+    /// `gemma4.embedding_length` (1,536).
+    pub hidden: u32,
+    /// `gemma4.attention.head_count` (8).
+    pub query_heads: u32,
+    /// `gemma4.attention.head_count_kv` (1).
+    pub kv_heads: u32,
+    /// The rows of the word table (262,144).
+    pub vocabulary: u32,
+    /// `gemma4.context_length` (131,072).
+    pub context: u32,
+    /// `gemma4.attention.sliding_window` (512): a sliding layer's query sees the last this many positions, its own
+    /// included.
+    pub sliding_window: u32,
+    /// `gemma4.embedding_length_per_layer_input` (256): the per-layer input a layer reads.
+    pub per_layer_input: u32,
+    /// `gemma4.rope.freq_base_swa` (1e4) as `f32` bits: the sliding layers rotate their whole head.
+    pub sliding_rope_base_bits: u32,
+    /// `gemma4.rope.freq_base` (1e6) as `f32` bits: the full layers' rotary, its pairs' factors in `rope_freqs`.
+    pub full_rope_base_bits: u32,
+    /// `gemma4.final_logit_softcapping` (30) as `f32` bits: the head answers `cap * tanh(z / cap)`.
+    pub soft_cap_bits: u32,
+    /// The word embedding's scale, `sqrt(hidden)` rounded to `bfloat16` (39.25), as `f32` bits.
+    pub embedding_scale_bits: u32,
+    /// `gemma4.attention.layer_norm_rms_epsilon` (1e-6) as `f32` bits.
+    pub epsilon_bits: u32,
+    /// One row a layer, in layer order.
+    pub layers: Vec<Gemma4Layer>,
+}
+
+/// **`sqrt(hidden)` rounded to `bfloat16`, ties to even**, as `f32` bits: the scale the release multiplies the word
+/// embedding by (39.25 at a width of 1,536).
+#[must_use]
+pub fn gemma4_embedding_scale_bits(hidden: u32) -> u32 {
+    let bits = (hidden as f32).sqrt().to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+    rounded & 0xffff_0000
+}
+
+/// **The per-layer table a file's keys determine** (decision 3): a layer is sliding where
+/// `gemma4.attention.sliding_window_pattern` says so and full elsewhere; the first `layers - shared_kv_layers` layers own
+/// their keys and values, and every later layer reads the last owning layer of its own attention. Its feed-forward width
+/// is its entry of `feed_forward`, its head width its attention's.
+///
+/// # Errors
+///
+/// A table whose lengths disagree, more shared layers than layers, or a shared layer whose attention no owning layer has.
+pub fn gemma4_layer_table(
+    sliding: &[bool],
+    shared_kv_layers: u32,
+    feed_forward: &[u32],
+    (sliding_width, full_width): (u32, u32),
+) -> ExecutionArtifactResult<Vec<Gemma4Layer>> {
+    if sliding.len() != feed_forward.len() || sliding.is_empty() {
+        return Err(refusal(
+            "the Gemma 4 layer pattern and feed-forward widths are not one per layer",
+        ));
+    }
+    let owning = sliding
+        .len()
+        .checked_sub(shared_kv_layers as usize)
+        .filter(|owning| *owning > 0)
+        .ok_or_else(|| refusal("the Gemma 4 shared key/value layers leave no owning layer"))?;
+    let mut layers = Vec::with_capacity(sliding.len());
+    for (index, (&is_sliding, &width)) in sliding.iter().zip(feed_forward).enumerate() {
+        let producer = if index < owning {
+            index
+        } else {
+            (0..owning)
+                .rev()
+                .find(|earlier| sliding.get(*earlier) == Some(&is_sliding))
+                .ok_or_else(|| {
+                    refusal("a shared Gemma 4 layer's attention has no owning layer before it")
+                })?
+        };
+        layers.push(Gemma4Layer {
+            attention: if is_sliding {
+                GEMMA4_SLIDING_ATTENTION
+            } else {
+                GEMMA4_FULL_ATTENTION
+            },
+            producer: u32::try_from(producer).map_err(|_| refusal("Gemma 4 layer count"))?,
+            feed_forward: width,
+            head_width: if is_sliding {
+                sliding_width
+            } else {
+                full_width
+            },
+        });
+    }
+    Ok(layers)
+}
+
+impl Gemma4Metadata {
+    /// How many layers own their keys and values: the table's owning prefix.
+    #[must_use]
+    pub fn owning_layers(&self) -> u32 {
+        self.layers
+            .iter()
+            .enumerate()
+            .take_while(|(index, layer)| layer.producer as usize == *index)
+            .count() as u32
+    }
+
+    /// Whether any layer is full (it reads `rope_freqs`).
+    fn has_full_layer(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.attention == GEMMA4_FULL_ATTENTION)
+    }
+
+    /// The full layers' head width, where there is one.
+    fn full_head_width(&self) -> Option<u32> {
+        self.layers
+            .iter()
+            .find(|layer| layer.attention == GEMMA4_FULL_ATTENTION)
+            .map(|layer| layer.head_width)
+    }
+
+    /// **Admits a block the amendment describes**: every count positive and bounded, the query heads a multiple of the
+    /// key/value heads, the window inside the context, each float finite and positive, the embedding scale
+    /// `sqrt(hidden)` rounded to `bfloat16`, and a per-layer table whose owning layers come first, each owning layer its
+    /// own producer, each shared layer reading the last owning layer of its own attention, one head width per attention.
+    pub fn admit(&self) -> ExecutionArtifactResult<()> {
+        let layers = u32::try_from(self.layers.len()).unwrap_or(u32::MAX);
+        if self.hidden == 0
+            || self.hidden > MAX_WIDTH
+            || layers == 0
+            || layers > MAX_LAYERS
+            || self.query_heads == 0
+            || self.kv_heads == 0
+            || !self.query_heads.is_multiple_of(self.kv_heads)
+            || self.vocabulary == 0
+            || self.vocabulary > MAX_VOCABULARY
+            || self.context == 0
+            || self.context > MAX_CONTEXT
+            || self.sliding_window == 0
+            || self.sliding_window > self.context
+            || self.per_layer_input == 0
+            || self.per_layer_input > MAX_WIDTH
+        {
+            return Err(refusal("the Gemma 4 text block is not a Gemma 4 geometry"));
+        }
+        for bits in [
+            self.sliding_rope_base_bits,
+            self.full_rope_base_bits,
+            self.soft_cap_bits,
+            self.epsilon_bits,
+        ] {
+            let value = f32::from_bits(bits);
+            if !(value.is_finite() && value > 0.0) {
+                return Err(refusal(
+                    "a Gemma 4 text block constant is not finite and positive",
+                ));
+            }
+        }
+        if self.embedding_scale_bits != gemma4_embedding_scale_bits(self.hidden) {
+            return Err(refusal(
+                "the Gemma 4 embedding scale is not sqrt(hidden) rounded to bfloat16",
+            ));
+        }
+        let owning = self.owning_layers() as usize;
+        let mut widths = [None::<u32>; 2];
+        for (index, layer) in self.layers.iter().enumerate() {
+            let kind = match layer.attention {
+                GEMMA4_SLIDING_ATTENTION => 0,
+                GEMMA4_FULL_ATTENTION => 1,
+                _ => return Err(refusal("a Gemma 4 layer's attention is unknown")),
+            };
+            if layer.feed_forward == 0
+                || layer.feed_forward > MAX_WIDTH
+                || layer.head_width == 0
+                || layer.head_width > MAX_WIDTH
+                || !layer.head_width.is_multiple_of(2)
+            {
+                return Err(refusal("a Gemma 4 layer's widths are not admitted"));
+            }
+            match widths.get_mut(kind) {
+                Some(slot @ None) => *slot = Some(layer.head_width),
+                Some(Some(width)) if *width == layer.head_width => {}
+                _ => {
+                    return Err(refusal("a Gemma 4 attention has more than one head width"));
+                }
+            }
+            let expected = if index < owning {
+                index
+            } else {
+                (0..owning)
+                    .rev()
+                    .find(|earlier| {
+                        self.layers
+                            .get(*earlier)
+                            .is_some_and(|it| it.attention == layer.attention)
+                    })
+                    .ok_or_else(|| {
+                        refusal("a shared Gemma 4 layer's attention has no owning layer")
+                    })?
+            };
+            if layer.producer as usize != expected {
+                return Err(refusal(
+                    "a Gemma 4 layer does not read the last owning layer of its attention",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// **The model shape the block determines** — the widest of each per-layer figure: the widest feed-forward and head,
+    /// every head's elements rotated, the full layers' rotary base (the sliding layers' where there is no full layer), no
+    /// recurrence.
+    ///
+    /// **Not a price.** `ModelShape` has one key/value width and one rotary width for every layer, so it cannot say
+    /// what this model holds, and these figures over-state it: E2B's shape counts 35 layers of 512 key/value elements a
+    /// position (17,920), where 15 layers own keys and values, 12 sliding at 256 and 3 full at 512 (4,608, 3.9 times
+    /// less, and past the 512-position window only the 3 full layers' 1,536 grow); and it rotates 512 elements of a full
+    /// head where `rope_freqs` turns 64 of its 256 pairs. The shape must be replaced by one that carries the per-layer
+    /// table before any pricing reads it (the amendment's slice 4); until then every backend refuses the profile at its
+    /// load, so no pool is cut from these figures.
+    pub fn model_shape(&self) -> ExecutionArtifactResult<ModelShape> {
+        self.admit()?;
+        let head_dim = self
+            .layers
+            .iter()
+            .map(|layer| layer.head_width)
+            .max()
+            .unwrap_or(0) as usize;
+        let rope_base = if self.has_full_layer() {
+            self.full_rope_base_bits
+        } else {
+            self.sliding_rope_base_bits
+        };
+        Ok(ModelShape {
+            moe: None,
+            stream: None,
+            layers: self.layers.len(),
+            hidden: self.hidden as usize,
+            feed_forward: self
+                .layers
+                .iter()
+                .map(|layer| layer.feed_forward)
+                .max()
+                .unwrap_or(0) as usize,
+            query_heads: self.query_heads as usize,
+            kv_heads: self.kv_heads as usize,
+            head_dim,
+            kv_elements: self.kv_heads as usize * head_dim,
+            rotary_dim: head_dim,
+            rope_base: f32::from_bits(rope_base),
+            epsilon: f32::from_bits(self.epsilon_bits),
+            context: self.context as usize,
+            vocabulary: self.vocabulary as usize,
+            recurrence: None,
+        })
+    }
+
+    fn header(&self) -> [u32; HEADER_WORDS] {
+        [
+            self.hidden,
+            u32::try_from(self.layers.len()).unwrap_or(u32::MAX),
+            self.query_heads,
+            self.kv_heads,
+            self.vocabulary,
+            self.context,
+            self.sliding_window,
+            self.per_layer_input,
+            self.sliding_rope_base_bits,
+            self.full_rope_base_bits,
+            self.soft_cap_bits,
+            self.embedding_scale_bits,
+            self.epsilon_bits,
+        ]
+    }
+
+    fn words(&self) -> impl Iterator<Item = u32> + '_ {
+        self.header()
+            .into_iter()
+            .chain(self.layers.iter().flat_map(|layer| {
+                [
+                    layer.attention,
+                    layer.producer,
+                    layer.feed_forward,
+                    layer.head_width,
+                ]
+            }))
+    }
+
+    /// The block's words as little-endian bytes, in wire order (a snapshot hash covers them).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.words().flat_map(u32::to_le_bytes).collect()
+    }
+
+    pub(super) fn encode(&self, writer: &mut Writer) {
+        for word in self.words() {
+            writer.u32(word);
+        }
+    }
+
+    pub(super) fn decode(reader: &mut Reader<'_>) -> ExecutionArtifactResult<Self> {
+        let mut header = [0_u32; HEADER_WORDS];
+        for word in &mut header {
+            *word = reader.u32()?;
+        }
+        let [
+            hidden,
+            layer_count,
+            query_heads,
+            kv_heads,
+            vocabulary,
+            context,
+            sliding_window,
+            per_layer_input,
+            sliding_rope_base_bits,
+            full_rope_base_bits,
+            soft_cap_bits,
+            embedding_scale_bits,
+            epsilon_bits,
+        ] = header;
+        if layer_count == 0 || layer_count > MAX_LAYERS {
+            return Err(refusal("the Gemma 4 text block's layer count is invalid"));
+        }
+        let mut layers = Vec::with_capacity(layer_count as usize);
+        for _ in 0..layer_count {
+            layers.push(Gemma4Layer {
+                attention: reader.u32()?,
+                producer: reader.u32()?,
+                feed_forward: reader.u32()?,
+                head_width: reader.u32()?,
+            });
+        }
+        Ok(Self {
+            hidden,
+            query_heads,
+            kv_heads,
+            vocabulary,
+            context,
+            sliding_window,
+            per_layer_input,
+            sliding_rope_base_bits,
+            full_rope_base_bits,
+            soft_cap_bits,
+            embedding_scale_bits,
+            epsilon_bits,
+            layers,
+        })
+    }
+
+    /// The block's encoded length: the header's words and four words a layer.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        (HEADER_WORDS + LAYER_WORDS * self.layers.len()) * 4
+    }
+}
+
+/// The suffixes of every layer's tensors.
+const LAYER_SUFFIXES: [&str; 14] = [
+    "attn_norm.weight",
+    "attn_output.weight",
+    "attn_q.weight",
+    "attn_q_norm.weight",
+    "ffn_down.weight",
+    "ffn_gate.weight",
+    "ffn_norm.weight",
+    "ffn_up.weight",
+    "inp_gate.weight",
+    "layer_output_scale.weight",
+    "post_attention_norm.weight",
+    "post_ffw_norm.weight",
+    "post_norm.weight",
+    "proj.weight",
+];
+
+/// The suffixes of an owning layer's key and value tensors, which a shared layer does not carry.
+const OWNING_SUFFIXES: [&str; 3] = ["attn_k.weight", "attn_k_norm.weight", "attn_v.weight"];
+
+/// The tensors outside the layers, `rope_freqs` among them where a layer is full.
+const MODEL_TENSORS: [&str; 5] = [
+    "output_norm.weight",
+    "per_layer_model_proj.weight",
+    "per_layer_proj_norm.weight",
+    GEMMA4_TABLE_SOURCE,
+    "token_embd.weight",
+];
+
+/// The full layers' rotary factors, one `F32` a frequency pair of a full head.
+const ROTARY_FACTORS: &str = "rope_freqs.weight";
+
+/// **Every source name the block determines**, in byte order (the order the metadata holds them): fourteen a layer,
+/// three more an owning layer, and the model's own.
+#[must_use]
+pub fn gemma4_source_names(block: &Gemma4Metadata) -> Vec<String> {
+    let owning = block.owning_layers();
+    let mut names = Vec::with_capacity(
+        block.layers.len() * LAYER_SUFFIXES.len() + owning as usize * 3 + MODEL_TENSORS.len() + 1,
+    );
+    for layer in 0..block.layers.len() as u32 {
+        for suffix in LAYER_SUFFIXES {
+            names.push(format!("blk.{layer}.{suffix}"));
+        }
+        if layer < owning {
+            for suffix in OWNING_SUFFIXES {
+                names.push(format!("blk.{layer}.{suffix}"));
+            }
+        }
+    }
+    names.extend(MODEL_TENSORS.iter().map(|name| (*name).to_owned()));
+    if block.has_full_layer() {
+        names.push(ROTARY_FACTORS.to_owned());
+    }
+    names.sort_unstable();
+    names
+}
+
+/// **A source's dimensions (GGUF order, innermost first) and its encoding**, as the block determines them: a matrix
+/// `[inputs, outputs]` and a table `[width, rows]`, every layer matrix `Q4_0`, the two token tables `Q6_K`, the
+/// per-layer input projection `F16`, every vector `F32`.
+///
+/// # Errors
+///
+/// A name the block does not determine.
+pub fn gemma4_source_tensor(
+    block: &Gemma4Metadata,
+    name: &str,
+) -> ExecutionArtifactResult<(Vec<u64>, u32)> {
+    let hidden = u64::from(block.hidden);
+    let per_layer = u64::from(block.per_layer_input);
+    let layers = block.layers.len() as u64;
+    let not_canonical = || refusal("a Gemma 4 source name is not canonical");
+    Ok(match name {
+        "token_embd.weight" => (vec![hidden, u64::from(block.vocabulary)], GEMMA4_Q6_K),
+        GEMMA4_TABLE_SOURCE => (
+            vec![layers * per_layer, u64::from(block.vocabulary)],
+            GEMMA4_Q6_K,
+        ),
+        "per_layer_model_proj.weight" => (vec![hidden, layers * per_layer], GEMMA4_F16),
+        "per_layer_proj_norm.weight" => (vec![per_layer], GEMMA4_F32),
+        "output_norm.weight" => (vec![hidden], GEMMA4_F32),
+        ROTARY_FACTORS => (
+            vec![u64::from(
+                block.full_head_width().ok_or_else(not_canonical)? / 2,
+            )],
+            GEMMA4_F32,
+        ),
+        _ => {
+            let (index, suffix) = name
+                .strip_prefix("blk.")
+                .and_then(|rest| rest.split_once('.'))
+                .and_then(|(text, suffix)| {
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|index| index.to_string() == text)
+                        .map(|index| (index, suffix))
+                })
+                .ok_or_else(not_canonical)?;
+            let layer = block.layers.get(index as usize).ok_or_else(not_canonical)?;
+            let owns = layer.producer == index;
+            let head = u64::from(layer.head_width);
+            let queries = u64::from(block.query_heads) * head;
+            let keys = u64::from(block.kv_heads) * head;
+            let feed_forward = u64::from(layer.feed_forward);
+            match suffix {
+                "attn_q.weight" => (vec![hidden, queries], GEMMA4_Q4_0),
+                "attn_k.weight" | "attn_v.weight" if owns => (vec![hidden, keys], GEMMA4_Q4_0),
+                "attn_output.weight" => (vec![queries, hidden], GEMMA4_Q4_0),
+                "ffn_gate.weight" | "ffn_up.weight" => (vec![hidden, feed_forward], GEMMA4_Q4_0),
+                "ffn_down.weight" => (vec![feed_forward, hidden], GEMMA4_Q4_0),
+                "inp_gate.weight" => (vec![hidden, per_layer], GEMMA4_Q4_0),
+                "proj.weight" => (vec![per_layer, hidden], GEMMA4_Q4_0),
+                "attn_q_norm.weight" => (vec![head], GEMMA4_F32),
+                "attn_k_norm.weight" if owns => (vec![head], GEMMA4_F32),
+                "layer_output_scale.weight" => (vec![1], GEMMA4_F32),
+                "attn_norm.weight"
+                | "post_attention_norm.weight"
+                | "ffn_norm.weight"
+                | "post_ffw_norm.weight"
+                | "post_norm.weight" => (vec![hidden], GEMMA4_F32),
+                _ => return Err(not_canonical()),
+            }
+        }
+    })
+}
+
+/// **An encoding's block**: `(values, bytes)` of one block of a row.
+const fn encoding_block(encoding: u32) -> Option<(u64, u64)> {
+    match encoding {
+        GEMMA4_F32 => Some((1, 4)),
+        GEMMA4_F16 => Some((1, 2)),
+        GEMMA4_Q6_K => Some((256, 210)),
+        GEMMA4_Q4_0 => Some((32, 18)),
+        _ => None,
+    }
+}
+
+/// **Where a source lands**, kept as stored: `(span, rows, columns, block bytes, alignment, length)`. A matrix (two
+/// dimensions) is its last dimension's rows of its first, row-major in the weights span on a 256-byte boundary (the
+/// per-layer token table on a 4 KiB page), its rows whole blocks of its encoding; a vector is an `F32` constant of
+/// `count` rows of one.
+///
+/// # Errors
+///
+/// An encoding the profile does not keep, a row that is not whole blocks, a vector that is not `F32`, or a tensor of
+/// another rank.
+pub fn gemma4_destination(
+    name: &str,
+    dimensions: &[u64],
+    encoding: u32,
+) -> ExecutionArtifactResult<(u32, u64, u64, u32, u64, u64)> {
+    let (values, bytes) =
+        encoding_block(encoding).ok_or_else(|| refusal("a Gemma 4 encoding is not kept"))?;
+    match dimensions {
+        [count] if encoding == GEMMA4_F32 && *count > 0 => Ok((
+            CONSTANTS_SPAN_KIND,
+            *count,
+            1,
+            4,
+            4,
+            count
+                .checked_mul(4)
+                .ok_or_else(|| refusal("a Gemma 4 tensor's length overflows"))?,
+        )),
+        [columns, rows]
+            if encoding != GEMMA4_F32
+                && *columns > 0
+                && *rows > 0
+                && columns.is_multiple_of(values) =>
+        {
+            let length = (columns / values)
+                .checked_mul(bytes)
+                .and_then(|row| row.checked_mul(*rows))
+                .ok_or_else(|| refusal("a Gemma 4 tensor's length overflows"))?;
+            let alignment = if name == GEMMA4_TABLE_SOURCE {
+                TABLE_ALIGNMENT
+            } else {
+                WEIGHT_ALIGNMENT
+            };
+            Ok((
+                WEIGHTS_SPAN_KIND,
+                *rows,
+                *columns,
+                bytes as u32,
+                alignment,
+                length,
+            ))
+        }
+        _ => Err(refusal(
+            "a Gemma 4 tensor is not a vector or matrix its encoding keeps",
+        )),
+    }
+}
+
+/// **The constructor layout of `sources` in name order**: every matrix but the per-layer token table at the weights
+/// cursor, each rounded up to 256 bytes after; then the table on the next 4 KiB page, the weights span's last tensor;
+/// every constant at the constants cursor, back to back. Answers each source's expected destination offset and the
+/// layout.
+fn constructor_offsets(
+    sources: &[ResidentMetadataSource],
+) -> ExecutionArtifactResult<(Vec<u64>, ConstructorLayout)> {
+    let mut offsets = vec![0_u64; sources.len()];
+    let (mut weights, mut constants) = (0_u64, 0_u64);
+    let mut table = None;
+    for (source, offset) in sources.iter().zip(&mut offsets) {
+        if source.destination_span == WEIGHTS_SPAN_KIND {
+            if source.name == GEMMA4_TABLE_SOURCE {
+                table = Some((offset, source.destination_length));
+                continue;
+            }
+            *offset = weights;
+            weights = align_up(
+                weights
+                    .checked_add(source.destination_length)
+                    .ok_or_else(|| refusal("weight cursor overflow"))?,
+                WEIGHT_ALIGNMENT,
+            )?;
+        } else {
+            *offset = constants;
+            constants = constants
+                .checked_add(source.destination_length)
+                .ok_or_else(|| refusal("constants offset overflow"))?;
+        }
+    }
+    if let Some((offset, length)) = table {
+        *offset = align_up(weights, TABLE_ALIGNMENT)?;
+        weights = align_up(
+            offset
+                .checked_add(length)
+                .ok_or_else(|| refusal("weight cursor overflow"))?,
+            WEIGHT_ALIGNMENT,
+        )?;
+    }
+    Ok((
+        offsets,
+        ConstructorLayout {
+            weight_length: weights,
+            metadata_offset: align_up(constants, METADATA_ALIGNMENT)?,
+        },
+    ))
+}
+
+/// **One weights part of a Gemma 4 arena** (decision 5): its name and the bytes of the weights span it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gemma4WeightPart {
+    /// [`GEMMA4_WEIGHTS_PART`] or [`GEMMA4_TABLE_PART`].
+    pub name: &'static str,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// **The two weights parts of laid-out Gemma 4 metadata**, in arena order: every matrix but the per-layer token table,
+/// then the table, the span's tail from its page to the span's end. This only names the two ranges (decision 5): no
+/// planner reads them yet, and placing the tail in host memory is slice 4's.
+///
+/// # Errors
+///
+/// Metadata with no per-layer token table in the weights span.
+pub fn gemma4_weight_parts(
+    metadata: &ResidentMetadata,
+) -> ExecutionArtifactResult<[Gemma4WeightPart; 2]> {
+    let (offsets, layout) = constructor_offsets(&metadata.sources)?;
+    let table = metadata
+        .sources
+        .iter()
+        .zip(&offsets)
+        .find(|(source, _)| {
+            source.name == GEMMA4_TABLE_SOURCE && source.destination_span == WEIGHTS_SPAN_KIND
+        })
+        .map(|(_, offset)| *offset)
+        .ok_or_else(|| refusal("the Gemma 4 metadata holds no per-layer token table"))?;
+    Ok([
+        Gemma4WeightPart {
+            name: GEMMA4_WEIGHTS_PART,
+            offset: 0,
+            length: table,
+        },
+        Gemma4WeightPart {
+            name: GEMMA4_TABLE_PART,
+            offset: table,
+            length: layout.weight_length - table,
+        },
+    ])
+}
+
+/// The two regions of a decoder: prefill and decode, each over every layer with the key/value cache's state role.
+fn regions(block: &Gemma4Metadata) -> Vec<ResidentRegionMetadata> {
+    (0..2)
+        .map(|ordinal| ResidentRegionMetadata {
+            region_ordinal: ordinal,
+            region_kind: ordinal,
+            state_role: KV_STATE_ROLE,
+            layer_start: 0,
+            layer_count: block.layers.len() as u32,
+        })
+        .collect()
+}
+
+/// The index of the source named `name` in name-ordered `sources`.
+fn index_of(sources: &[ResidentMetadataSource], name: &str) -> ExecutionArtifactResult<u32> {
+    sources
+        .iter()
+        .position(|source| source.name == name)
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or_else(|| refusal("a Gemma 4 model tensor is missing"))
+}
+
+/// **Holds Gemma 4 text metadata to the amendment** and answers the constructor layout.
+pub(super) fn validate_structure(
+    metadata: &ResidentMetadata,
+    context: &ResidentMetadataContext<'_>,
+    formats: &[ResidentFormatRecipe],
+) -> ExecutionArtifactResult<ConstructorLayout> {
+    let block = metadata
+        .gemma4
+        .as_ref()
+        .ok_or_else(|| refusal("a Gemma 4 text manifest carries the Gemma 4 text block"))?;
+    let kept = |encoding: u32| {
+        formats.iter().any(|format| {
+            format.source_encoding == encoding && format.destination_encoding == encoding
+        })
+    };
+    if metadata.metadata_version != 10
+        || metadata.speech.is_some()
+        || metadata.voice.is_some()
+        || metadata.vision.is_some()
+        || metadata.audio.is_some()
+        || metadata.moe.is_some()
+        || metadata.routed_stream.is_some()
+        || metadata.post_norm.is_some()
+        || !metadata.attention_kinds.is_empty()
+        || metadata.embedding_scale_bits != 1.0_f32.to_bits()
+        || metadata.per_layer_input != 0
+        || metadata.architecture_name != GEMMA4_ARCHITECTURE
+        || metadata.schedule_class != GEMMA4_SCHEDULE_CLASS
+        || metadata.shape != block.model_shape()?
+        || formats.len() != 4
+        || ![GEMMA4_F32, GEMMA4_F16, GEMMA4_Q6_K, GEMMA4_Q4_0]
+            .into_iter()
+            .all(kept)
+        || !metadata.layers.is_empty()
+        || metadata.regions != regions(block)
+    {
+        return Err(refusal("the Gemma 4 text metadata header is not canonical"));
+    }
+    if metadata.model_snapshot_hash != *context.expected_model_snapshot
+        || context.manifest.is_some_and(|manifest| {
+            manifest.profile != context.profile.descriptor()
+                || metadata.schedule_class != manifest.schedule_class
+        })
+    {
+        return Err(refusal("resident metadata identity is inconsistent"));
+    }
+    let names = gemma4_source_names(block);
+    if metadata.sources.len() != names.len() || metadata.sources.len() > MAX_SOURCES {
+        return Err(refusal("the Gemma 4 source count does not match its block"));
+    }
+    if metadata.head_source_index != index_of(&metadata.sources, "token_embd.weight")?
+        || metadata.embedding_source_index != metadata.head_source_index
+        || metadata.output_norm_source_index != index_of(&metadata.sources, "output_norm.weight")?
+    {
+        return Err(refusal(
+            "the Gemma 4 head, embedding or output norm index is not canonical",
+        ));
+    }
+    let (offsets, layout) = constructor_offsets(&metadata.sources)?;
+    let mut ranges = Vec::with_capacity(names.len());
+    for ((source, name), offset) in metadata.sources.iter().zip(&names).zip(offsets) {
+        if &source.name != name {
+            return Err(refusal("the Gemma 4 source name set is not canonical"));
+        }
+        let end = source
+            .source_byte_offset
+            .checked_add(source.source_byte_length)
+            .filter(|end| *end <= context.admitted_source.length)
+            .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
+        if source.source_artifact_hash != context.admitted_source.identity
+            || source.source_content_hash.domain().name() != "tentaforge-model-source"
+            || source.source_content_hash.domain().version() != 1
+            || is_zero(source.source_content_hash.digest())
+        {
+            return Err(refusal("source identity or bounds are invalid"));
+        }
+        let (dimensions, encoding) = gemma4_source_tensor(block, name)?;
+        let (span, rows, columns, block_bytes, alignment, length) =
+            gemma4_destination(name, &dimensions, encoding)?;
+        if source.source_dimensions != dimensions
+            || source.source_encoding != encoding
+            || source.destination_encoding != encoding
+            || source.destination_span != span
+            || u64::from(source.destination_rows) != rows
+            || u64::from(source.destination_columns) != columns
+            || source.destination_groups != 0
+            || source.destination_group_shift != 0
+            || source.destination_row_padding != 0
+            || source.destination_block_bytes != block_bytes
+            || source.destination_alignment != alignment
+            || source.destination_length != length
+            || source.source_byte_length != length
+            || source.destination_offset != offset
+        {
+            return Err(refusal("the Gemma 4 source encoding or layout is invalid"));
+        }
+        ranges.push((source.source_byte_offset, end));
+    }
+    ranges.sort_unstable_by_key(|(offset, _)| *offset);
+    if ranges
+        .windows(2)
+        .any(|pair| matches!(pair, [left, right] if left.1 > right.0))
+    {
+        return Err(refusal("source ranges overlap"));
+    }
+    Ok(layout)
+}
+
+/// **One tensor as the file holds it**: its name, where its payload is, its dimensions (GGUF order), its encoding (the
+/// profile's code of the file's type) and the `tentaforge-model-source`/1 hash of its payload bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gemma4SourceSpan {
+    pub name: String,
+    pub offset: u64,
+    pub length: u64,
+    pub dimensions: Vec<u64>,
+    pub encoding: u32,
+    pub content_hash: ContentHash,
+}
+
+/// **The resident metadata of a Gemma 4 text file**: every source of `spans` held to the block's names, dimensions and
+/// encodings, then placed in name order. The result still passes through [`ResidentMetadata::encode`], which checks
+/// every rule again.
+///
+/// # Errors
+///
+/// A block the amendment does not admit, or a file whose tensors are not the block's set, dimensions or encodings.
+pub fn gemma4_resident_metadata(
+    block: Gemma4Metadata,
+    model_snapshot_hash: ContentHash,
+    source_artifact_hash: &ContentHash,
+    spans: &[Gemma4SourceSpan],
+) -> ExecutionArtifactResult<ResidentMetadata> {
+    block.admit()?;
+    let names = gemma4_source_names(&block);
+    if spans.len() != names.len() {
+        return Err(refusal(
+            "the file's tensors are not the set the Gemma 4 text block names",
+        ));
+    }
+    let mut sources = Vec::with_capacity(names.len());
+    for name in &names {
+        let span = spans
+            .iter()
+            .find(|span| &span.name == name)
+            .ok_or_else(|| refusal("the file lacks a tensor the Gemma 4 text block names"))?;
+        let (dimensions, encoding) = gemma4_source_tensor(&block, name)?;
+        if span.dimensions != dimensions || span.encoding != encoding {
+            return Err(refusal(
+                "a Gemma 4 tensor is not the block's dimensions or encoding",
+            ));
+        }
+        let (span_kind, rows, columns, block_bytes, alignment, length) =
+            gemma4_destination(name, &dimensions, encoding)?;
+        if span.length != length {
+            return Err(refusal("a Gemma 4 tensor's payload is not its dimensions"));
+        }
+        sources.push(ResidentMetadataSource {
+            name: name.clone(),
+            source_artifact_hash: source_artifact_hash.clone(),
+            source_byte_offset: span.offset,
+            source_byte_length: span.length,
+            source_dimensions: dimensions,
+            source_encoding: encoding,
+            source_content_hash: span.content_hash.clone(),
+            destination_span: span_kind,
+            destination_offset: 0,
+            destination_length: length,
+            destination_rows: u32::try_from(rows).map_err(|_| refusal("rows exceed limit"))?,
+            destination_columns: u32::try_from(columns)
+                .map_err(|_| refusal("columns exceed limit"))?,
+            destination_groups: 0,
+            destination_encoding: encoding,
+            destination_group_shift: 0,
+            destination_row_padding: 0,
+            destination_block_bytes: block_bytes,
+            destination_alignment: alignment,
+        });
+    }
+    let (offsets, _) = constructor_offsets(&sources)?;
+    for (source, offset) in sources.iter_mut().zip(offsets) {
+        source.destination_offset = offset;
+    }
+    let head = index_of(&sources, "token_embd.weight")?;
+    let output_norm = index_of(&sources, "output_norm.weight")?;
+    Ok(ResidentMetadata {
+        metadata_version: 10,
+        model_snapshot_hash,
+        architecture_name: GEMMA4_ARCHITECTURE.to_owned(),
+        shape: block.model_shape()?,
+        attention_kinds: Vec::new(),
+        embedding_scale_bits: 1.0_f32.to_bits(),
+        per_layer_input: 0,
+        speech: None,
+        voice: None,
+        vision: None,
+        audio: None,
+        routed_stream: None,
+        moe: None,
+        post_norm: None,
+        regions: regions(&block),
+        gemma4: Some(block),
+        sources,
+        layers: Vec::new(),
+        head_source_index: head,
+        output_norm_source_index: output_norm,
+        embedding_source_index: head,
+        schedule_class: GEMMA4_SCHEDULE_CLASS,
+    })
+}
+
+/// **The weights arena's length and where the metadata section starts** in the constants span, for metadata
+/// [`gemma4_resident_metadata`] laid out.
+pub fn gemma4_layout(metadata: &ResidentMetadata) -> ExecutionArtifactResult<(u64, u64)> {
+    let (_, layout) = constructor_offsets(&metadata.sources)?;
+    Ok((layout.weight_length, layout.metadata_offset))
+}
+
+/// **The finalized manifest of Gemma 4 text metadata**: the two spans, one tensor a source (`leaves` in source order,
+/// each the `TREE_CHUNK_BYTES` leaves of the source's bytes, which are its destination's: the profile keeps every
+/// encoding as stored), the metadata section, and the two regions.
+pub fn gemma4_manifest(
+    metadata: &ResidentMetadata,
+    metadata_bytes: &[u8],
+    profile: &crate::ResidentProfile,
+    binding: &super::BindingSchemaExpectation,
+    leaves: Vec<Vec<crate::ChunkDigest>>,
+) -> ExecutionArtifactResult<crate::ExecutionManifest> {
+    use crate::{ManifestTensorDescriptor, RegionDescriptor, SectionDescriptor, SpanDescriptor};
+    use sha2::{Digest, Sha256};
+    use tenta_core_types::SchemaId;
+    let derived = |name: &str, version: u32| -> ExecutionArtifactResult<ContentHash> {
+        Ok(ContentHash::new(
+            SchemaId::new(name, version).map_err(|_| refusal("a manifest schema is invalid"))?,
+            [0; 32],
+        ))
+    };
+    let (weight_length, metadata_offset) = gemma4_layout(metadata)?;
+    if leaves.len() != metadata.sources.len() {
+        return Err(refusal("a source has no destination leaves"));
+    }
+    let metadata_length =
+        u64::try_from(metadata_bytes.len()).map_err(|_| refusal("metadata length"))?;
+    let spans = vec![
+        SpanDescriptor {
+            ordinal: 0,
+            kind: WEIGHTS_SPAN_KIND,
+            arena_offset: 0,
+            length: weight_length,
+            alignment: WEIGHT_ALIGNMENT,
+            hash: derived("tentaforge-model-span", 2)?,
+        },
+        SpanDescriptor {
+            ordinal: 1,
+            kind: CONSTANTS_SPAN_KIND,
+            arena_offset: align_up(weight_length, WEIGHT_ALIGNMENT)?,
+            length: metadata_offset
+                .checked_add(metadata_length)
+                .ok_or_else(|| refusal("constants span overflow"))?,
+            alignment: WEIGHT_ALIGNMENT,
+            hash: derived("tentaforge-model-span", 2)?,
+        },
+    ];
+    let mut tensors = Vec::with_capacity(metadata.sources.len());
+    for (source, chunks) in metadata.sources.iter().zip(leaves) {
+        tensors.push(ManifestTensorDescriptor {
+            // the manifest's role is the generic rule's: an `F32` source is role 1
+            role: u32::from(source.source_encoding == GEMMA4_F32),
+            name: source.name.clone(),
+            dimensions: source.source_dimensions.clone(),
+            encoding: source.destination_encoding,
+            span: source.destination_span,
+            offset: source.destination_offset,
+            length: source.destination_length,
+            alignment: source.destination_alignment,
+            chunks,
+            hash: derived("tentaforge-model-tensor", 2)?,
+            provenance: "gguf".to_owned(),
+        });
+    }
+    let metadata_hash = ContentHash::new(
+        SchemaId::new("tentaforge-model-section", 1)
+            .map_err(|_| refusal("metadata section schema is invalid"))?,
+        Sha256::digest(metadata_bytes).into(),
+    );
+    let regions = metadata
+        .regions
+        .iter()
+        .map(|region| RegionDescriptor {
+            ordinal: region.region_ordinal,
+            kind: region.region_kind,
+            section_start: 0,
+            section_count: 1,
+            state_role: region.state_role,
+            hash: metadata.model_snapshot_hash.clone(),
+        })
+        .collect();
+    crate::ExecutionManifest {
+        profile: profile.descriptor(),
+        model_snapshot_hash: metadata.model_snapshot_hash.clone(),
+        binding_schema_id: binding.id.clone(),
+        binding_schema_version: binding.version,
+        binding_schema_hash: binding.hash.clone(),
+        schedule_class: GEMMA4_SCHEDULE_CLASS,
+        schedule_hash: metadata_hash.clone(),
+        spans,
+        tensors,
+        sections: vec![SectionDescriptor {
+            kind: super::METADATA_SECTION_KIND,
+            span: 1,
+            offset: metadata_offset,
+            length: metadata_length,
+            alignment: 8,
+            hash: metadata_hash,
+        }],
+        regions,
+    }
+    .with_derived_hashes()
+}
+
+#[cfg(test)]
+#[path = "gemma4_tests.rs"]
+mod tests;

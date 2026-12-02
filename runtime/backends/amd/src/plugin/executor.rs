@@ -2586,6 +2586,12 @@ impl AmdBackend {
                 crate::plugin::placement::stream_refusal(),
             ));
         }
+        // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands
+        crate::plugin::placement::refuse_gemma4_text(
+            profile
+                .name()
+                .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?,
+        )?;
         Ok(ModelArtifactLoadCapabilityRepr {
             struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
             profile: *profile,

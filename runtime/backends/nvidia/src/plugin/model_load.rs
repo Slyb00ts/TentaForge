@@ -283,6 +283,12 @@ pub(crate) fn computed_profile(
                 "the profile reference names no registered profile".to_owned(),
             )
         })?;
+    // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands here
+    if profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
+        return Err(NvidiaRefusal::NotComputed(
+            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
+        ));
+    }
     if !PROFILE_NAMES.contains(&profile.name) {
         return Err(NvidiaRefusal::NotComputed(format!(
             "profile {} is not run by the NVIDIA engine, which runs {} only",

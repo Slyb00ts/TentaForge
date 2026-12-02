@@ -311,6 +311,19 @@ pub(crate) fn stream_refusal() -> String {
     )
 }
 
+/// **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands: its
+/// profile `gemma4-text` (kind 16) declares schedule class 1 and a shape with no recurrence, which `admit_shape` would
+/// hand to the mixed engine, so every door that knows the profile or the metadata asks this first. `admit_shape` itself
+/// sees only the class and the shape, which carry nothing of Gemma 4's.
+pub(crate) fn refuse_gemma4_text(profile_name: &str) -> AmdPluginResult<()> {
+    if profile_name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
+        return Err(AmdPluginRefusal::ModelManifest(
+            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Why no span answers for a routed shape (ADR-0066 §7).
 pub(crate) const ROUTED_SPAN_REFUSAL: &str = "a mixture-of-experts model is served whole on one card: no expert- or tensor-parallel span \
      answers for it until a span ADR exists (ADR-0066 section 7)";
@@ -2643,6 +2656,57 @@ mod tests {
             assert_eq!(answer.bytes, attention_only.bytes + ledger, "{seats} seats");
             assert_eq!(answer.budgeted, attention_only.budgeted + budget);
         }
+    }
+
+    /// **Gemma 4's text decoder is refused by name at every AMD door** (ADR-0016 amendment of 2026-12-02): the load
+    /// capability word, `PendingLoad::begin` (the profile the load declares, before anything is reserved) and the
+    /// metadata's read (a Gemma 4 text block, whatever name the load carried) each ask `refuse_gemma4_text`, which
+    /// answers the one sentence every backend says as a manifest refusal (`INVALID`) and lets every other registered
+    /// profile through.
+    ///
+    /// **Mutation caught:** any of the three calls dropped (a class-1 shape with no recurrence then reaches the mixed
+    /// engine), or the helper's name test inverted.
+    #[test]
+    fn the_gemma4_text_profile_is_refused_by_name_at_every_door() {
+        match refuse_gemma4_text(tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME) {
+            Err(refusal @ AmdPluginRefusal::ModelManifest(_)) => {
+                assert_eq!(refusal.status(), tenta_device::plugin::Status::INVALID);
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains(tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED),
+                    "{refusal}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        for profile in tenta_execution_artifact::resident_profiles().expect("the registry") {
+            if profile.name != tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
+                refuse_gemma4_text(profile.name).expect("another profile passes");
+            }
+        }
+        let flat = |text: &str| text.split_whitespace().collect::<String>();
+        let executor = flat(include_str!("executor.rs"));
+        let resident = flat(include_str!("resident.rs"));
+        let call = "crate::plugin::placement::refuse_gemma4_text(";
+        let body = |text: &str, signature: &str| {
+            let (start, end) = crate::memory::retention::tests::body_after(text, signature, 0);
+            text[start..end].to_owned()
+        };
+        assert!(
+            body(&executor, "pubfnget_model_load_capability(").contains(call),
+            "the capability word"
+        );
+        let begin = body(&resident, "pubfnbegin(");
+        assert!(
+            begin.contains(&format!("{call}declared_profile)?")),
+            "PendingLoad::begin"
+        );
+        let plan = body(&resident, "fnplan_now(&mutself)");
+        assert!(
+            plan.contains(&format!("ifmetadata.gemma4.is_some(){{{call}")),
+            "the metadata's read"
+        );
     }
 
     /// **A routed shape loads under schedule class 4 alone, and a span or a shape the routed engine

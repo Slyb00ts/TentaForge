@@ -984,6 +984,14 @@ grow without somebody saying so.
   today, because `InProcessAdapter::new` and `::registered` still take a raw `PluginTables` and
   admit it themselves. The count falls again when an out-of-crate host names it.
 
+- **2026-12-02, ADR-0016 amendment of 2026-12-02, Gemma 4 text slice 2 (the resident layout).**
+  `tenta-execution-artifact` 14 -> **16**: `Gemma4Layer` (one row of the per-layer table) and `Gemma4WeightPart` (a named
+  part of the weights span, the per-layer token table's or the rest's) are what `Gemma4Metadata::layers` and
+  `gemma4_weight_parts` answer; the serving producer reaches both through those values without naming them, and the
+  engine slices that read them are not landed. `tenta-serving` 151 -> **152**: `Gemma4Resident` is what
+  `gemma4_artifact::gemma4_resident` answers; `ManifestProducer::produce_gemma4` and the binary's load snapshot use it
+  without naming it. Each count falls when a backend's engine names the type.
+
 ## Counts
 
 - **2026-09-22, `TF-P02-029`, ADR-0034 Stage 3 S3 (the binary loads through the ABI).** `tenta`
@@ -1170,7 +1178,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-cpu-simd` — 9
 - `tenta-device` — 184
 - `tenta-distributed` — 53
-- `tenta-execution-artifact` — 14
+- `tenta-execution-artifact` — 16
 - `tenta-executor` — 75
 - `tenta-fetch` — 6
 - `tenta-graph` — 1
@@ -1191,7 +1199,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-schedule` — 5
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
-- `tenta-serving` — 151
+- `tenta-serving` — 152
 - `tenta-speculative` — 42
 - `tenta-state` — 106
 - `tenta-structured-output` — 18

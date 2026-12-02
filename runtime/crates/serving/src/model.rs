@@ -114,7 +114,7 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     // identity and tokenizer; its resident layout is kind 15's, which no backend loads yet.
     FrozenModelProfile::PolishRerankerRobertaV3F32,
     // Gemma 4 E2B's QAT `Q4_0` file (ADR-0016 amendment of 2026-12-02): admitted by identity and tokenizer; its
-    // resident kind 16 (`gemma4-text`) is slice 2's, and `resident_profile` refuses a load by name until then.
+    // resident layout is kind 16's (`gemma4-text`), which every backend refuses at its load until its engine lands.
     FrozenModelProfile::Gemma4E2bQatQ4_0,
 ];
 
@@ -869,10 +869,15 @@ impl AdmittedModel {
     /// two engines that each assembled their own struct out of them. This assembles it once, and a
     /// model with no recurrence is a schedule of full attention rather than a separate kind.
     pub fn declared_shape(&self) -> ServingResult<tenta_core_types::ModelShape> {
-        // Gemma 4's per-layer shape is its resident layout's (slice 2 of the ADR-0016 amendment of
-        // 2026-12-02): until then every road that reads the shape stops on the one named refusal.
-        if resident_profile_kind(self.profile).is_none() {
-            return Err(model_identity_refusal(GEMMA4_TEXT_NOT_LANDED.to_owned()));
+        // Gemma 4's per-layer widths are its Gemma 4 text block's (ADR-0016 amendment of 2026-12-02): the shape is the
+        // block's, the widest of each figure
+        if crate::gemma4_artifact::is_gemma4_text(self.profile) {
+            return crate::gemma4_artifact::gemma4_block(self.source().document())?
+                .model_shape()
+                .map_err(|error| ServingRefusal::ModelAdmissionRefused {
+                    subject: "the model shape",
+                    reason: error.to_string(),
+                });
         }
         self.source()
             .shape()
@@ -989,6 +994,15 @@ impl AdmittedModel {
 
     /// Creates the immutable identity used by a production manifest.
     pub fn snapshot(&self) -> ServingResult<AdmittedModelSnapshot> {
+        if crate::gemma4_artifact::is_gemma4_text(self.profile) {
+            // one snapshot a model: a Gemma 4 text file's is its resident metadata's
+            return Err(ServingRefusal::ModelAdmissionRefused {
+                subject: "model snapshot",
+                reason: "a Gemma 4 text model's load snapshot is its resident metadata's \
+                         (gemma4_artifact::gemma4_load_snapshot)"
+                    .to_owned(),
+            });
+        }
         if crate::post_norm_artifact::is_post_norm(self.profile) {
             // one snapshot a model: a post-norm file's is its resident metadata's
             return Err(ServingRefusal::ModelAdmissionRefused {
@@ -1162,9 +1176,7 @@ impl AdmittedModelSnapshot {
 }
 
 pub(crate) fn resident_profile(profile: FrozenModelProfile) -> ServingResult<ProfileDescriptor> {
-    let Some(kind) = resident_profile_kind(profile) else {
-        return Err(model_identity_refusal(GEMMA4_TEXT_NOT_LANDED.to_owned()));
-    };
+    let kind = resident_profile_kind(profile);
     let profiles = tenta_execution_artifact::resident_profiles()
         .map_err(|error| model_identity_refusal(error.to_string()))?;
     let profile = profiles
@@ -1180,18 +1192,12 @@ pub(crate) fn resident_profile(profile: FrozenModelProfile) -> ServingResult<Pro
         .map_err(|error| model_identity_refusal(error.to_string()))
 }
 
-/// **Why a Gemma 4 text file is admitted and not loaded** (ADR-0016 amendment of 2026-12-02): its resident kind 16
-/// and the engines that run it are slices 2 to 7 of that amendment.
-pub const GEMMA4_TEXT_NOT_LANDED: &str = "the Gemma 4 text engine is not landed yet: the file is admitted by identity \
-     and tokenizer, and its resident profile kind 16 (`gemma4-text`) has no layout (ADR-0016 amendment of 2026-12-02)";
-
 /// **The resident profile kind a frozen file loads under** (ADR-0016): the one table
 /// [`resident_profile`] reads, so a start-up decision taken before admission (which drafter a
-/// backend can attach to the file, TF-P02-104) reads the same kind the load will. `None` for an
-/// admitted file no resident kind names yet (Gemma 4, [`GEMMA4_TEXT_NOT_LANDED`]).
+/// backend can attach to the file, TF-P02-104) reads the same kind the load will.
 #[must_use]
-pub const fn resident_profile_kind(profile: FrozenModelProfile) -> Option<ResidentProfileKind> {
-    Some(match profile {
+pub const fn resident_profile_kind(profile: FrozenModelProfile) -> ResidentProfileKind {
+    match profile {
         FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
             ResidentProfileKind::DenseNative
         }
@@ -1244,8 +1250,10 @@ pub const fn resident_profile_kind(profile: FrozenModelProfile) -> Option<Reside
         FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
         // The Polish reranker's post-norm block (ADR-0043 amendment of 2026-12-01): kind 15.
         FrozenModelProfile::PolishRerankerRobertaV3F32 => ResidentProfileKind::PostNormEncoder,
-        FrozenModelProfile::Gemma4E2bQatQ4_0 => return None,
-    })
+        // Gemma 4 E2B's QAT file (ADR-0016 amendment of 2026-12-02): kind 16. Its manifest and load snapshot are
+        // `gemma4_artifact`'s; every backend refuses the profile at its load until its engine lands.
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => ResidentProfileKind::Gemma4Text,
+    }
 }
 
 fn model_identity_refusal(reason: String) -> ServingRefusal {
@@ -2549,37 +2557,32 @@ pub(crate) mod tests {
         assert!(checked > 0, "no frozen file was found to check");
     }
 
-    /// **No resident kind names Gemma 4 yet** (ADR-0016 amendment of 2026-12-02, slice 1): its resident
-    /// profile is refused by name, so a load stops there and says why.
+    /// **Gemma 4 text loads under kind 16** (ADR-0016 amendment of 2026-12-02, slice 2): its resident profile is
+    /// `gemma4-text`, and no other frozen file names that kind.
     #[test]
-    fn gemma4_text_has_no_resident_kind_and_its_load_is_refused_by_name() {
+    fn gemma4_text_loads_under_kind_sixteen() {
         let gemma = FrozenModelProfile::Gemma4E2bQatQ4_0;
         assert!(ADMITTED_PROFILES.contains(&gemma));
-        assert_eq!(resident_profile_kind(gemma), None);
-        let Err(refusal) = resident_profile(gemma) else {
-            panic!("the Gemma 4 text profile must be refused");
-        };
-        assert!(
-            refusal
-                .to_string()
-                .contains("the Gemma 4 text engine is not landed yet"),
-            "{refusal}"
+        assert_eq!(
+            resident_profile(gemma).expect("the profile").name,
+            tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME
         );
         for profile in FrozenModelProfile::ALL {
             assert_eq!(
-                resident_profile_kind(profile).is_none(),
+                resident_profile_kind(profile) == ResidentProfileKind::Gemma4Text,
                 profile == gemma,
                 "{profile:?}"
             );
         }
     }
 
-    /// **Gemma 4 E2B's QAT file is admitted** — its identity, every tensor's name and encoding, its tokenizer —
-    /// **and its load refused by name.** The stops are the file's `<eos>` and the profile's `<turn|>` and
-    /// `<|tool_response>`, each spelled so in the vocabulary.
+    /// **Gemma 4 E2B's QAT file is admitted** — its identity, every tensor's name and encoding, its tokenizer. The
+    /// stops are the file's `<eos>` and the profile's `<turn|>` and `<|tool_response>`, each spelled so in the
+    /// vocabulary. Its one snapshot is its resident metadata's, so the general snapshot is refused by name, and its
+    /// shape is the Gemma 4 text block's.
     #[test]
     #[ignore = "reads Gemma 4 E2B's 3.3 GB file from <test models>"]
-    fn gemma4_e2b_is_admitted_with_its_stops_and_its_load_is_refused() {
+    fn gemma4_e2b_is_admitted_with_its_stops_and_its_block_shape() {
         let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
         if !path.is_file() {
             eprintln!(
@@ -2601,12 +2604,21 @@ pub(crate) mod tests {
         let refusal = model
             .snapshot()
             .map(|_| ())
-            .expect_err("no resident profile");
+            .expect_err("one snapshot a model");
         assert!(
-            refusal
-                .to_string()
-                .contains("the Gemma 4 text engine is not landed yet"),
+            refusal.to_string().contains("gemma4_load_snapshot"),
             "{refusal}"
         );
+        let shape = model.declared_shape().expect("the block's shape");
+        assert_eq!(
+            (
+                shape.layers,
+                shape.hidden,
+                shape.feed_forward,
+                shape.head_dim
+            ),
+            (35, 1536, 12_288, 512)
+        );
+        assert!(model.seats_rewind());
     }
 }

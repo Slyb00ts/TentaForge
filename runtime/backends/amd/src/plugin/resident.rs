@@ -8405,6 +8405,10 @@ impl PendingLoad {
                 "the manifest and the load declare different resident profiles".to_owned(),
             ));
         }
+        // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) before anything is
+        // reserved: its class-1 shape with no recurrence would otherwise reach the mixed engine, which reads no
+        // per-layer table, no shared key/value layers and no sliding window
+        crate::plugin::placement::refuse_gemma4_text(declared_profile)?;
         if manifest.model_snapshot_hash
             != snapshot
                 .snapshot_hash
@@ -9315,6 +9319,13 @@ impl PendingLoad {
             )));
         }
         let metadata = self.decode_metadata()?;
+        // the same refusal where the metadata is read, whatever profile name the load carried: a Gemma 4 text block
+        // has no engine here (ADR-0016 amendment of 2026-12-02)
+        if metadata.gemma4.is_some() {
+            crate::plugin::placement::refuse_gemma4_text(
+                tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME,
+            )?;
+        }
         let constants_end = metadata
             .sources
             .iter()

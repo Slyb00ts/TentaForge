@@ -2292,8 +2292,11 @@ pub(crate) fn drafts_for_target(
     use tenta_serving::dflash::DrafterKind;
     runs_drafter_kind(backend, kind)
         && match (backend, kind) {
-            (Backend::Amd, DrafterKind::DSpine) => tenta_serving::resident_profile_kind(target)
-                .is_some_and(tenta_backend_amd::plugin::capability::dspine_drafts_over),
+            (Backend::Amd, DrafterKind::DSpine) => {
+                tenta_backend_amd::plugin::capability::dspine_drafts_over(
+                    tenta_serving::resident_profile_kind(target),
+                )
+            }
             _ => true,
         }
 }

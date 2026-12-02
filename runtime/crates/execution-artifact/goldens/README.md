@@ -25,6 +25,8 @@ generator kept beside it, not by the codec under test:
 | `olmoe-routed-v6.bin` | `profile-bodies.json` (`routed_moe_v6`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 6's routed block for OLMoE-1B-7B |
 | `qwen4-exp-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-11-12 (Qwen3.8-Flash-Next, kind 14, schedule class 5: BF16 as stored, the expert unit and ggml `MXFP4` re-laid into `mxfp4-unit-r16`), ADR-0068 |
 | `qwen4-exp-stream-v8.bin` | `profile-bodies.json` (`qwen4_exp_stream_v8`), packed by `pack_profile_bodies.py` | the same amendment: the fixed part of metadata version 8's stream block (router, stream shape, unit layout, the n-gram table's constants derived by the packer) |
+| `gemma4-text-v1.bin` | `profile-bodies.json`, packed by `pack_profile_bodies.py` | ADR-0016 amendment of 2026-12-02 (Gemma 4's text decoder, kind 16, schedule class 1: `F32`, `F16`, `Q6_K` and `Q4_0` kept row-major as stored) |
+| `gemma4-text-v10.bin` | `profile-bodies.json` (`gemma4_text_v10`), packed by `pack_profile_bodies.py` | the same amendment: metadata version 10's Gemma 4 text block for E2B, its per-layer table derived by the packer from the layer pattern and the shared count |
 
 They live here, not under `evidence/**/raw/`, because raw captures are not versioned and a fresh
 clone must build its own tests.

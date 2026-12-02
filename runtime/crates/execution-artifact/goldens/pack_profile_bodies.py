@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # =============================================================================
 # File: pack_profile_bodies.py
-# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block and the post-norm encoder block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
+# Description: Packs the fixed ADR-0016 resident profile bodies, the Gemma attention extension, the Whisper speech block, the Piper voice block, the vision tower block, the routed block, the Qwen3-ASR audio block, the qwen4-exp stream block, the post-norm encoder block and the Gemma 4 text block from profile-bodies.json, independently of the Rust codec, and checks or writes the golden files.
 # Example: python3 pack_profile_bodies.py --write
 # =============================================================================
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import struct
 from pathlib import Path
 
@@ -38,6 +39,7 @@ PROFILE_KINDS = {
     "qwen3-asr": 12,
     "qwen4-exp": 14,
     "post-norm-encoder": 15,
+    "gemma4-text": 16,
 }
 
 MASK64 = (1 << 64) - 1
@@ -99,6 +101,58 @@ def stream_block(stream: dict) -> bytes:
     block += struct.pack(f"<{len(sizes)}Q", *sizes)
     block += struct.pack(f"<{len(offsets)}Q", *offsets)
     block += struct.pack(f"<{len(multipliers)}Q", *multipliers)
+    return block
+
+
+def f32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def bf16_rounded(value: float) -> float:
+    """The float32 value nearest `value` rounded to bfloat16, ties to even."""
+    bits = f32_bits(value)
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def gemma4_block(gemma: dict) -> bytes:
+    """Metadata version 10's Gemma 4 text block, the per-layer table derived from the file's keys.
+
+    A layer is sliding where the pattern says so, else full; the first `layers - shared` layers own their keys and
+    values, and each later layer reads the last owning layer of its own attention kind.
+    """
+    hidden, layers = gemma["hidden"], len(gemma["sliding_pattern"])
+    owning = layers - gemma["shared_kv_layers"]
+    scale = bf16_rounded(math.sqrt(hidden))
+    assert scale == gemma["embedding_scale"]
+    block = struct.pack(
+        "<8I",
+        hidden,
+        layers,
+        gemma["query_heads"],
+        gemma["kv_heads"],
+        gemma["vocabulary"],
+        gemma["context"],
+        gemma["sliding_window"],
+        gemma["per_layer_input"],
+    )
+    block += struct.pack(
+        "<5f",
+        gemma["sliding_rope_base"],
+        gemma["full_rope_base"],
+        gemma["soft_cap"],
+        scale,
+        gemma["epsilon"],
+    )
+    for layer, sliding in enumerate(gemma["sliding_pattern"]):
+        if layer < owning:
+            producer = layer
+        else:
+            producer = max(
+                earlier for earlier in range(owning) if gemma["sliding_pattern"][earlier] == sliding
+            )
+        width = gemma["head_width_sliding"] if sliding else gemma["head_width_full"]
+        block += struct.pack("<4I", 0 if sliding else 1, producer, gemma["feed_forward"][layer], width)
     return block
 
 
@@ -297,6 +351,22 @@ def main() -> None:
     elif golden.read_bytes() != block:
         raise SystemExit("post-norm-v9.bin differs from the packed block")
     print(f"post-norm-v9 bytes={len(block)} sha256={digest}")
+    gemma = data["gemma4_text_v10"]
+    block = gemma4_block(gemma)
+    digest = hashlib.sha256(block).hexdigest()
+    if "body_sha256" not in gemma:
+        if not arguments.write:
+            raise SystemExit("the Gemma 4 text block has no recorded digest; run with --write")
+        gemma["body_bytes"] = len(block)
+        gemma["body_sha256"] = digest
+    if len(block) != gemma["body_bytes"] or digest != gemma["body_sha256"]:
+        raise SystemExit("the Gemma 4 text block differs from the recorded one")
+    golden = here / "gemma4-text-v10.bin"
+    if arguments.write:
+        golden.write_bytes(block)
+    elif golden.read_bytes() != block:
+        raise SystemExit("gemma4-text-v10.bin differs from the packed block")
+    print(f"gemma4-text-v10 bytes={len(block)} sha256={digest}")
     if arguments.write:
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 

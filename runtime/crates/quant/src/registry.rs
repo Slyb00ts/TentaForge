@@ -1383,7 +1383,7 @@ mod encoding_code_tests {
     use super::{STANDARD_FORMAT_ALIASES, standard_encoding_code};
     use tenta_core_types::encoding_code::{
         BF16_RESIDENT, EncodingLayout, MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE, MXFP4_RESIDENT,
-        MXFP4_SOURCE, Q5_K_RESIDENT, Q5_K_SOURCE, REGISTRY_ENCODING_CAPACITY,
+        MXFP4_SOURCE, Q4_0_SOURCE, Q5_K_RESIDENT, Q5_K_SOURCE, REGISTRY_ENCODING_CAPACITY,
         is_weight_encoding_code, registry_encoding_of,
     };
 
@@ -1426,6 +1426,12 @@ mod encoding_code_tests {
         for code in [MXFP4_SOURCE, MXFP4_RESIDENT, BF16_RESIDENT] {
             assert!(is_weight_encoding_code(code), "{code}");
         }
+        // Gemma 4's QAT matrices kept as stored (ADR-0016 amendment of 2026-12-02): `gguf-q4-0` row-major.
+        assert_eq!(
+            standard_encoding_code("gguf-q4-0", EncodingLayout::RowMajor),
+            Some(Q4_0_SOURCE)
+        );
+        assert!(is_weight_encoding_code(Q4_0_SOURCE));
         assert!(STANDARD_FORMAT_ALIASES.len() as u32 <= REGISTRY_ENCODING_CAPACITY);
         for (position, alias) in STANDARD_FORMAT_ALIASES.iter().enumerate() {
             for layout in [EncodingLayout::RowMajor, EncodingLayout::ResidentInterleaved] {

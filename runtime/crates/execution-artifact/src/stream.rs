@@ -1491,6 +1491,7 @@ pub fn stream_resident_metadata(
         moe: None,
         routed_stream: Some(block),
         post_norm: None,
+        gemma4: None,
         head_source_index: index_of(&sources, "lm_head.weight")?,
         output_norm_source_index: index_of(&sources, "hyper_connection_mixer.hc_norm.weight")?,
         embedding_source_index: index_of(&sources, "embed_tokens.weight")?,

@@ -1023,6 +1023,7 @@ pub fn moe_resident_metadata(
         audio: None,
         routed_stream: None,
         post_norm: None,
+        gemma4: None,
         head_source_index: index("output.weight")?,
         output_norm_source_index: index("output_norm.weight")?,
         embedding_source_index: index("token_embd.weight")?,

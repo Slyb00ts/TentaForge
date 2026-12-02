@@ -326,6 +326,12 @@ pub(crate) fn computed_profile(
                 "the profile reference names no registered profile".to_owned(),
             )
         })?;
+    // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until its engine lands here
+    if profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
+        return Err(AppleRefusal::NotComputed(
+            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED.to_owned(),
+        ));
+    }
     let body = profile
         .decode_body()
         .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;

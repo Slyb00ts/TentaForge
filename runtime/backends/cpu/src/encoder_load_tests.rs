@@ -1139,6 +1139,33 @@ fn the_routed_stream_profile_is_refused_by_name() {
     assert!(backend.residents().loads.is_empty());
 }
 
+/// **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02): its registered `gemma4-text`
+/// profile (kind 16) has a resident layout and no CPU engine until the oracle (slice 3) lands, so the load capability
+/// answers `UNSUPPORTED` with the one sentence every backend says.
+///
+/// **Mutation caught:** the name test dropped (the query falls to the generic "computes only" refusal).
+#[test]
+fn the_gemma4_text_profile_is_refused_by_name() {
+    let profile = tenta_execution_artifact::resident_profiles()
+        .expect("registry")
+        .iter()
+        .find(|profile| profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME)
+        .expect("the gemma4-text profile");
+    let reference = ProfileRefRepr::new(
+        profile.name,
+        profile.version,
+        ContentHashRepr::of(&profile.body_hash).expect("body"),
+        ContentHashRepr::of(&profile.schema_ref).expect("schema"),
+    )
+    .expect("a reference");
+    let refusal = capability(&reference).expect_err("no engine computes it");
+    assert_eq!(refusal.status(), Status::UNSUPPORTED);
+    assert_eq!(
+        refusal.reason,
+        tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED
+    );
+}
+
 /// Cycles per control: more than the 64-slot table, bounded.
 const CYCLES: usize = 150;
 

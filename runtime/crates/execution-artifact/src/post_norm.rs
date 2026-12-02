@@ -532,6 +532,7 @@ pub fn post_norm_resident_metadata(
         routed_stream: None,
         moe: None,
         post_norm: Some(block),
+        gemma4: None,
         sources,
         layers: Vec::new(),
         head_source_index: 0,

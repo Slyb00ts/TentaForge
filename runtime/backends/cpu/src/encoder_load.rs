@@ -247,6 +247,13 @@ fn profile(reference: &ProfileRefRepr) -> Result<&'static ResidentProfile, CpuRe
         })
         .ok_or_else(|| CpuResidentError::invalid("CPU profile is not registered"))?;
     let kind = profile.decode_body().map_err(artifact)?.profile_kind;
+    // **Gemma 4's text decoder is refused by name** (ADR-0016 amendment of 2026-12-02) until the CPU oracle (slice 3)
+    // lands
+    if kind == ResidentProfileKind::Gemma4Text {
+        return Err(CpuResidentError::unsupported(
+            tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
+        ));
+    }
     if !computes(kind) {
         return Err(CpuResidentError::unsupported(format!(
             "CPU resident consumer computes only kind0, kind3, kind4, kind5, kind6, kind8, kind9, kind10 and kind15, not the profile {}",

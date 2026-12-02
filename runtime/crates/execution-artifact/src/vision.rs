@@ -785,6 +785,7 @@ pub fn vision_resident_metadata(
         audio: None,
         routed_stream: None,
         post_norm: None,
+        gemma4: None,
         moe: None,
         sources,
         layers: Vec::new(),

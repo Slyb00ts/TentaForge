@@ -71,6 +71,12 @@ pub const fn registry_capability_bit(code: u32) -> Option<(usize, u32)> {
     Some(((offset / 64) as usize, offset % 64))
 }
 
+/// **`Q4_0` as stored in GGUF**, ordinal 22 of `STANDARD_FORMAT_ALIASES` (`gguf-q4-0`): ggml's 18-byte
+/// block, one `F16` scale then sixteen bytes of 4-bit codes for 32 values, rows row-major. The destination
+/// of profile `gemma4-text`'s matrices, kept byte for byte as Google's QAT file stores them (ADR-0016
+/// amendment of 2026-12-02). Pinned against the registry by `tenta-quant`.
+pub const Q4_0_SOURCE: u32 = 108;
+
 /// `Q5_K` as stored in GGUF, ordinal 28 of `STANDARD_FORMAT_ALIASES`: the first registry code a
 /// manifest carries (TF-P02-079). Pinned against the registry by `tenta-quant`.
 pub const Q5_K_SOURCE: u32 = 120;

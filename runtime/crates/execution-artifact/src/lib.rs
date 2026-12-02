@@ -992,6 +992,14 @@ const QWEN3_ASR_PROFILE_NAME: &str = "qwen3-asr";
 pub const ROUTED_STREAM_PROFILE_NAME: &str = "qwen4-exp";
 /// The post-norm cross-encoder's profile (ADR-0043 amendment of 2026-12-01): kind 15, every tensor `F32` as released.
 pub const POST_NORM_PROFILE_NAME: &str = "post-norm-encoder";
+/// Gemma 4's text decoder's profile (ADR-0016 amendment of 2026-12-02): kind 16, every tensor in its file's encoding.
+pub const GEMMA4_TEXT_PROFILE_NAME: &str = "gemma4-text";
+/// **Why a Gemma 4 text file is produced and not served** (ADR-0016 amendment of 2026-12-02): its resident layout is kind
+/// 16's, and no backend has its engine until slices 3 to 7 of that amendment land. Every backend refuses the profile at
+/// its load with these words, and the host's serving roads name them.
+pub const GEMMA4_TEXT_ENGINE_NOT_LANDED: &str = "the Gemma 4 text engine is not landed yet: profile `gemma4-text` \
+     (resident profile kind 16, schedule class 1) has its resident layout and no engine in this backend (ADR-0016 \
+     amendment of 2026-12-02)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentProfileKind {
@@ -1065,6 +1073,13 @@ pub enum ResidentProfileKind {
     /// tensor `F32` as released (the Polish reranker). Its answer is the first position's final hidden state; the
     /// classifier stays on the host. Kind 15.
     PostNormEncoder,
+    /// **Gemma 4's text decoder** (ADR-0016 amendment of 2026-12-02): causal attention over sliding layers of 512
+    /// positions and full layers with a proportional rotary, the last layers reading an earlier layer's keys and values,
+    /// per-layer embeddings, a gated GELU feed-forward whose width is the layer's, and a head tied to the word table
+    /// under a soft-cap; every tensor kept in its file's encoding as stored (`Q4_0`, `Q6_K`, `F16`, `F32`). Metadata
+    /// version 10 carries the per-layer table and the model's constants. The mixed engine's schedule (class 1) with no
+    /// recurrence. Kind 16.
+    Gemma4Text,
 }
 
 impl ResidentProfileKind {
@@ -1085,6 +1100,7 @@ impl ResidentProfileKind {
             Self::Qwen3Asr => 12,
             Self::RoutedStream => 14,
             Self::PostNormEncoder => 15,
+            Self::Gemma4Text => 16,
         }
     }
 
@@ -1105,6 +1121,7 @@ impl ResidentProfileKind {
             12 => Ok(Self::Qwen3Asr),
             14 => Ok(Self::RoutedStream),
             15 => Ok(Self::PostNormEncoder),
+            16 => Ok(Self::Gemma4Text),
             _ => Err(refusal("resident profile kind is unknown")),
         }
     }
@@ -1124,7 +1141,8 @@ impl ResidentProfileKind {
             | Self::RoutedExperts
             | Self::Qwen3Asr
             | Self::RoutedStream
-            | Self::PostNormEncoder => false,
+            | Self::PostNormEncoder
+            | Self::Gemma4Text => false,
             Self::Qwen38Mixed | Self::Qwen36Nvfp4Mixed | Self::Qwen35Hybrid | Self::Qwen38Mxfp4 => {
                 true
             }
@@ -1145,6 +1163,7 @@ impl ResidentProfileKind {
                 | Self::QwenVisionTower
                 | Self::RoutedStream
                 | Self::PostNormEncoder
+                | Self::Gemma4Text
         )
     }
 
@@ -1162,7 +1181,9 @@ impl ResidentProfileKind {
             | Self::GemmaEmbedding2
             | Self::Qwen38Mxfp4
             // the text encoders' schedule: one bidirectional pass an input, answered by the encode word
-            | Self::PostNormEncoder => 1,
+            | Self::PostNormEncoder
+            // Gemma 4's causal decoder: the mixed engine with no recurrent layer
+            | Self::Gemma4Text => 1,
             // The encoder-decoder speech schedule (ADR-0060), which the vision tower shares
             // (ADR-0065 §1).
             Self::WhisperEncoderDecoder | Self::QwenVisionTower | Self::Qwen3Asr => 2,
@@ -1396,8 +1417,8 @@ impl ResidentProfile {
     }
 }
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 16]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 16]>> =
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 17]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 17]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1418,6 +1439,7 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
             let asr_body = fixed_profile_body(ResidentProfileKind::Qwen3Asr)?;
             let stream_body = fixed_profile_body(ResidentProfileKind::RoutedStream)?;
             let post_norm_body = fixed_profile_body(ResidentProfileKind::PostNormEncoder)?;
+            let gemma4_body = fixed_profile_body(ResidentProfileKind::Gemma4Text)?;
             Ok([
                 ResidentProfile {
                     name: DENSE_PROFILE_NAME,
@@ -1588,6 +1610,16 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
+                // ADR-0016 amendment of 2026-12-02: Gemma 4's text decoder, four rows kept as stored.
+                ResidentProfile {
+                    name: GEMMA4_TEXT_PROFILE_NAME,
+                    version: 1,
+                    body: gemma4_body,
+                    body_hash: profile_hash(
+                        "711116b45600a3b4631ea519a71ff16173f130014af794816191be554fd40660",
+                    )?,
+                    schema_ref: profile_schema_ref()?,
+                },
             ])
         })
         .as_ref()
@@ -1612,6 +1644,7 @@ fn profile_recipe(profile_kind: ResidentProfileKind) -> (u32, Vec<ResidentFormat
         ResidentProfileKind::Qwen3Asr => (12, asr_format_recipes()),
         ResidentProfileKind::RoutedStream => (14, stream_format_recipes()),
         ResidentProfileKind::PostNormEncoder => (15, post_norm_format_recipes()),
+        ResidentProfileKind::Gemma4Text => (16, gemma4_format_recipes()),
     }
 }
 
@@ -1965,6 +1998,32 @@ fn piper_format_recipes() -> Vec<ResidentFormatRecipe> {
 /// release stores it, one element a block.
 fn post_norm_format_recipes() -> Vec<ResidentFormatRecipe> {
     piper_format_recipes()
+}
+
+/// **Gemma 4's four rows** (ADR-0016 amendment of 2026-12-02, decision 2), each an encoding of the QAT file kept row-major
+/// as the file stores it, byte for byte: `F32` (the norms, the layer scalars and the full layers' rotary factors), `F16`
+/// (the per-layer input projection), `Q6_K` (the word table, which is also the head, and the per-layer token table, 210
+/// bytes a 256-value block) and `Q4_0` (every matrix of every layer, ggml's 18-byte block of 32 values: an `F16` scale,
+/// then sixteen bytes of 4-bit codes).
+fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
+    let row_major = |code: u32, elements: u32, bytes: u32| ResidentFormatRecipe {
+        source_encoding: code,
+        destination_encoding: code,
+        block_elements: elements,
+        block_bytes: bytes,
+        interleave_rows: 1,
+        row_padding_multiple: 1,
+        scale_prefix_bytes: 0,
+        value_bytes: bytes,
+        padding_byte: 0,
+        group_shift: 0,
+    };
+    vec![
+        row_major(0, 1, 4),
+        row_major(2, 1, 2),
+        row_major(4, 256, 210),
+        row_major(tenta_core_types::encoding_code::Q4_0_SOURCE, 32, 18),
+    ]
 }
 
 /// **The vision tower's one row** (ADR-0016 amendment of 2026-11-01): a `BF16` matrix kept
@@ -2522,7 +2581,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 16);
+        assert_eq!(profiles.len(), 17);
         let expected = [
             (
                 "amd-dense-native",
@@ -2604,9 +2663,14 @@ mod tests {
                 include_bytes!("../goldens/post-norm-encoder-v1.bin").as_slice(),
                 "a9c5c42bfe92383d5781c28aa6f194731076bc5c2b219fc1137a5631570658b1",
             ),
+            (
+                "gemma4-text",
+                include_bytes!("../goldens/gemma4-text-v1.bin").as_slice(),
+                "711116b45600a3b4631ea519a71ff16173f130014af794816191be554fd40660",
+            ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2; the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {
