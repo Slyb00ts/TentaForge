@@ -22,7 +22,7 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 use super::paged_flash::{
     AttentionAccumulate, E4m3Stage, E4m3TileStage, PAGED_FLASH_ROWS, emit_half_rescale,
-    emit_half_to_f32, emit_half_zero, emit_mma_half, emit_piece_split, key_tile,
+    emit_half_to_f32, emit_half_widen, emit_half_zero, emit_mma_half, emit_piece_split, key_tile,
     paged_flash_supports,
 };
 use super::paged_flash_decode::flash_split_rule;
@@ -330,7 +330,29 @@ pub fn paged_flash_prompt_split_f16(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_split(target, head_dim, false, accumulate)
+    paged_flash_split(target, head_dim, false, accumulate, false)
+}
+
+/// Builds `paged_flash_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_prompt_split_f16`] over a sliding window. Its
+/// parameters are that kernel's and a last `window` (`u32`): a row of length `len` sees the positions
+/// `max(0, len - window) .. len` (`tenta_schedule::shared_kv::first_visible` of its position), every position at
+/// `window` 0. The tiles and splits stay absolute: a position below a row's first visible one scores `-inf`, a position
+/// below the block's first row's is never read (its copy is zero-filled; a seat's rows hold consecutive positions, so
+/// that row's is the least), and a block whose split lies wholly below it returns at once. A visible score that is not
+/// finite makes the head's outputs NaN, as in the decode kernel. A tile wholly below a row's
+/// window leaves its state as it was, so a row's bits are those of [`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`]
+/// at its length, whatever rows share its block, while the values its tiles hold are finite: a tile's weights of zero
+/// still multiply the values of positions the row does not see (from the block's first row's window to its own, and
+/// past its length, as in the kernels without a window), so a non-finite value there reaches the row.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
+pub fn paged_flash_prompt_split_windowed_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split(target, head_dim, false, accumulate, true)
 }
 
 /// Builds `paged_flash_split_e4m3_d{head_dim}`: [`paged_flash_prompt_split_f16`] over an E4M3 pool (a pool row is `head_dim` code
@@ -343,7 +365,7 @@ pub fn paged_flash_prompt_split_e4m3(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_split(target, head_dim, true, accumulate)
+    paged_flash_split(target, head_dim, true, accumulate, false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -352,7 +374,13 @@ fn paged_flash_split(
     head_dim: u32,
     e4m3: bool,
     accumulate: AttentionAccumulate,
+    windowed: bool,
 ) -> Result<PtxKernel, EmitError> {
+    if e4m3 && windowed {
+        return Err(EmitError::BadOperand(
+            "a sliding window over an E4M3 pool is not built",
+        ));
+    }
     if !paged_flash_supports(head_dim) {
         return Err(EmitError::BadOperand(
             "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
@@ -372,9 +400,10 @@ fn paged_flash_split(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_split_{}_d{d}{}",
+            "paged_flash_split_{}_d{d}{}{}",
             if e4m3 { "e4m3" } else { "f16" },
-            accumulate.suffix()
+            accumulate.suffix(),
+            if windowed { "_win" } else { "" }
         ),
     )?;
     k.exact_block([128, 1, 1])?;
@@ -404,6 +433,9 @@ fn paged_flash_split(
     k.param("head_first", ArgKind::U32)?;
     k.param("heads", ArgKind::U32)?;
     k.param("first_split", ArgKind::U32)?;
+    if windowed {
+        k.param("window", ArgKind::U32)?;
+    }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
         k.ld_param("k_pool")?,
@@ -509,6 +541,28 @@ fn paged_flash_split(
     k.line(format!("@{idle} ret;"));
     k.line(format!("add.u32 {end}, {start}, {split};"));
     k.line(format!("min.u32 {end}, {end}, {kmax};"));
+    // under a window: each of this lane's rows' first visible position (`len - window` where the window is shorter
+    // than the row, else 0) and the block's least, its first row's; a split that ends at or below the least has nothing
+    // to add
+    let lows = if windowed {
+        let window = k.ld_param("window")?;
+        let (low0, low1, lowest, short) = (r(&mut k), r(&mut k), r(&mut k), p(&mut k));
+        k.line(format!("mad.wide.u32 {la}, {base_row}, 4, {lens};"));
+        k.line(format!("ld.global.u32 {lowest}, [{la}];"));
+        for (low, len) in [(low0, len0), (low1, len1), (lowest, lowest)] {
+            k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
+            k.line(format!(
+                "setp.gt.and.u32 {short}, {len}, {window}, {short};"
+            ));
+            k.line(format!("sub.u32 {tmp}, {len}, {window};"));
+            k.line(format!("selp.b32 {low}, {tmp}, 0, {short};"));
+        }
+        k.line(format!("setp.le.u32 {idle}, {end}, {lowest};"));
+        k.line(format!("@{idle} ret;"));
+        Some((low0, low1, lowest))
+    } else {
+        None
+    };
 
     // Q fragments: the f32 rows rounded to half
     let afr: Vec<[Reg; 4]> = (0..ksteps)
@@ -583,6 +637,11 @@ fn paged_flash_split(
     let (bits, other_bits, other) = (r(&mut k), r(&mut k), fr(&mut k));
     let ts = r(&mut k);
     k.line(format!("mov.u32 {ts}, {start};"));
+    if let Some((_, _, lowest)) = lows {
+        // the first tile holding a position the block's rows see
+        k.line(format!("and.b32 {tmp}, {lowest}, {};", !(key_tile - 1)));
+        k.line(format!("max.u32 {ts}, {ts}, {tmp};"));
+    }
 
     // the staging registers
     let (piece, key, part, pos, blk, dst, size) = (
@@ -607,11 +666,20 @@ fn paged_flash_split(
     let last_blk = r(&mut k);
     k.line(format!("sub.u32 {last_blk}, {kmax}, 1;"));
     k.line(format!("shr.u32 {last_blk}, {last_blk}, 4;"));
+    // under a window, the block of the block's least visible position: a block below it is never named
+    let first_blk = lows.map(|(_, _, lowest)| {
+        let first_blk = r(&mut k);
+        k.line(format!("shr.u32 {first_blk}, {lowest}, 4;"));
+        first_blk
+    });
     let load_blocks = |k: &mut KernelBuilder, tile: Reg, into: &[Reg]| {
         for (bi, reg) in into.iter().enumerate() {
             k.line(format!("shr.u32 {tmp}, {tile}, 4;"));
             k.line(format!("add.u32 {tmp}, {tmp}, {bi};"));
             k.line(format!("min.u32 {tmp}, {tmp}, {last_blk};"));
+            if let Some(first_blk) = first_blk {
+                k.line(format!("max.u32 {tmp}, {tmp}, {first_blk};"));
+            }
             k.line(format!("mad.wide.u32 {ta}, {tmp}, 4, {tbase};"));
             k.line(format!("ld.global.nc.u32 {reg}, [{ta}];"));
         }
@@ -625,6 +693,11 @@ fn paged_flash_split(
             emit_piece_split(k, key, part, piece, parts);
             k.line(format!("add.u32 {pos}, {tile}, {key};"));
             k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            if let Some((_, _, lowest)) = lows {
+                k.line(format!(
+                    "setp.ge.and.u32 {inside}, {pos}, {lowest}, {inside};"
+                ));
+            }
             k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
             if hoisted {
                 k.line(format!(
@@ -638,6 +711,9 @@ fn paged_flash_split(
             } else {
                 k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
                 k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+                if let Some((_, _, lowest)) = lows {
+                    k.line(format!("max.u32 {pos}, {pos}, {lowest};"));
+                }
                 k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
                 k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
                 k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
@@ -802,7 +878,11 @@ fn paged_flash_split(
         }
     }
     for (c, h) in s.iter().zip(&s16) {
-        emit_half_to_f32(&mut k, *h, *c);
+        if windowed {
+            emit_half_widen(&mut k, *h, *c);
+        } else {
+            emit_half_to_f32(&mut k, *h, *c);
+        }
     }
     for c in &s {
         for reg in c {
@@ -823,13 +903,32 @@ fn paged_flash_split(
             k.line(format!("sub.s32 {rem}, {len}, {key};"));
             k.line(format!("max.s32 {rem}, {rem}, 0;"));
         }
+        // under a window, the keys before each row's first visible position (negative where there are none)
+        let before = lows.map(|(low0, low1, _)| {
+            let (before0, before1) = (r(&mut k), r(&mut k));
+            k.line(format!("sub.s32 {before0}, {low0}, {key};"));
+            k.line(format!("sub.s32 {before1}, {low1}, {key};"));
+            (before0, before1)
+        });
         for (nt, c) in s.iter().enumerate() {
             for (i, reg) in c.iter().enumerate() {
+                // under a window a visible -inf score is NaN first: a non-finite input reaches the output, a masked
+                // key is excluded
+                if windowed {
+                    k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
+                    k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
+                }
+                let offset = nt as u32 * 8 + (i as u32 & 1);
                 k.line(format!(
-                    "setp.ge.u32 {bad}, {}, {};",
-                    nt as u32 * 8 + (i as u32 & 1),
+                    "setp.ge.u32 {bad}, {offset}, {};",
                     if i < 2 { rem0 } else { rem1 }
                 ));
+                if let Some((before0, before1)) = before {
+                    k.line(format!(
+                        "setp.gt.or.s32 {bad}, {}, {offset}, {bad};",
+                        if i < 2 { before0 } else { before1 }
+                    ));
+                }
                 k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
             }
         }
@@ -996,7 +1095,11 @@ fn paged_flash_split(
         }
     }
     for (c, h) in o.iter().zip(&o16) {
-        emit_half_to_f32(&mut k, *h, *c);
+        if windowed {
+            emit_half_widen(&mut k, *h, *c);
+        } else {
+            emit_half_to_f32(&mut k, *h, *c);
+        }
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
     {
@@ -1041,7 +1144,22 @@ fn paged_flash_split(
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
 pub fn paged_flash_combine_f32(target: Target, head_dim: u32) -> Result<PtxKernel, EmitError> {
-    combine_kernel(target, head_dim, CombineOutput::Plain)
+    combine_kernel(target, head_dim, CombineOutput::Plain, false)
+}
+
+/// Builds `paged_flash_combine_f32_d{head_dim}_win`: [`paged_flash_combine_f32`] of the records a windowed split kernel
+/// writes ([`paged_flash_prompt_split_windowed_f16`],
+/// [`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`]). Its parameters are that kernel's and a last
+/// `window` (`u32`): a row folds its records from the split holding its first visible position (`max(0, len - window)`,
+/// 0 at `window` 0), in ascending order.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the flash attention does not serve, or a builder error.
+pub fn paged_flash_combine_windowed_f32(
+    target: Target,
+    head_dim: u32,
+) -> Result<PtxKernel, EmitError> {
+    combine_kernel(target, head_dim, CombineOutput::Plain, true)
 }
 
 /// Builds `paged_flash_combine_quantize_f32_d{head_dim}`: [`paged_flash_combine_f32`] whose output row is not stored but
@@ -1058,7 +1176,7 @@ pub fn paged_flash_combine_quantize_f32(
     target: Target,
     head_dim: u32,
 ) -> Result<PtxKernel, EmitError> {
-    combine_kernel(target, head_dim, CombineOutput::Quantised)
+    combine_kernel(target, head_dim, CombineOutput::Quantised, false)
 }
 
 /// Builds `paged_flash_combine_gated_f32_d{head_dim}`: [`paged_flash_combine_f32`] followed by `sigmoid_mul_f32` of its
@@ -1071,7 +1189,7 @@ pub fn paged_flash_combine_gated_f32(
     target: Target,
     head_dim: u32,
 ) -> Result<PtxKernel, EmitError> {
-    combine_kernel(target, head_dim, CombineOutput::Gated)
+    combine_kernel(target, head_dim, CombineOutput::Gated, false)
 }
 
 /// What a combine kernel does with the row it combined.
@@ -1086,6 +1204,7 @@ fn combine_kernel(
     target: Target,
     head_dim: u32,
     output: CombineOutput,
+    windowed: bool,
 ) -> Result<PtxKernel, EmitError> {
     let gated = output == CombineOutput::Gated;
     let quantised = output == CombineOutput::Quantised;
@@ -1103,7 +1222,10 @@ fn combine_kernel(
     let name = match output {
         CombineOutput::Gated => format!("paged_flash_combine_gated_f32_d{d}"),
         CombineOutput::Quantised => format!("paged_flash_combine_quantize_f32_d{d}"),
-        CombineOutput::Plain => format!("paged_flash_combine_f32_d{d}"),
+        CombineOutput::Plain => format!(
+            "paged_flash_combine_f32_d{d}{}",
+            if windowed { "_win" } else { "" }
+        ),
     };
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([d, 1, 1])?;
@@ -1130,6 +1252,9 @@ fn combine_kernel(
         "heads",
     ] {
         k.param(name, ArgKind::U32)?;
+    }
+    if windowed {
+        k.param("window", ArgKind::U32)?;
     }
     let (partial, lens) = (k.ld_param("partial")?, k.ld_param("lens")?);
     let out = if quantised {
@@ -1191,16 +1316,42 @@ fn combine_kernel(
     k.line(format!("sub.u32 {n}, {n}, 1;"));
     k.line(format!("div.u32 {n}, {n}, {split};"));
     k.line(format!("min.u32 {n}, {n}, {splits};"));
+    // under a window, the split holding the row's first visible position: the splits below it wrote no record
+    let first = if windowed {
+        let (window, first, short) = (k.ld_param("window")?, r(&mut k), p(&mut k));
+        k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
+        k.line(format!(
+            "setp.gt.and.u32 {short}, {len}, {window}, {short};"
+        ));
+        k.line(format!("sub.u32 {first}, {len}, {window};"));
+        k.line(format!("selp.b32 {first}, {first}, 0, {short};"));
+        k.line(format!("div.u32 {first}, {first}, {split};"));
+        Some(first)
+    } else {
+        None
+    };
+    // the first split folded and the end of its whole groups of four
+    let start_of = |k: &mut KernelBuilder, z: Reg, whole: Reg| match first {
+        Some(first) => {
+            k.line(format!("mov.u32 {z}, {first};"));
+            k.line(format!("sub.u32 {whole}, {n}, {first};"));
+            k.line(format!("and.b32 {whole}, {whole}, 0xFFFFFFFC;"));
+            k.line(format!("add.u32 {whole}, {whole}, {first};"));
+        }
+        None => {
+            k.line(format!("mov.u32 {z}, 0;"));
+            k.line(format!("and.b32 {whole}, {n}, 0xFFFFFFFC;"));
+        }
+    };
     k.line(format!("add.u32 {base}, {row}, {row_base};"));
     k.line(format!("mad.lo.u32 {base}, {base}, {heads}, {head};"));
     k.line(format!("mul.lo.u32 {base}, {base}, {splits};"));
     k.line(format!("add.u32 {head}, {head}, {head_first};"));
     // the largest maximum
     k.line(format!("mov.b32 {big}, 0fFF800000;"));
-    k.line(format!("mov.u32 {z}, 0;"));
     // the maximum is exact in any order: four splits' loads at a time, then the rest one by one
     let (mq, nq) = ((0..4).map(|_| fr(&mut k)).collect::<Vec<_>>(), r(&mut k));
-    k.line(format!("and.b32 {nq}, {n}, 0xFFFFFFFC;"));
+    start_of(&mut k, z, nq);
     k.label("MAXIMUM4")?;
     k.line(format!("setp.ge.u32 {done}, {z}, {nq};"));
     k.line(format!("@{done} bra MAXIMUM;"));
@@ -1230,13 +1381,12 @@ fn combine_kernel(
     k.label("WEIGHTS")?;
     k.line(format!("mov.b32 {den}, 0f80000000;"));
     k.line(format!("mov.b32 {num}, 0f80000000;"));
-    k.line(format!("mov.u32 {z}, 0;"));
     // four splits at a time: their loads are issued together, their updates keep the split order
     let quad: Vec<(Reg, Reg, Reg)> = (0..4)
         .map(|_| (fr(&mut k), fr(&mut k), fr(&mut k)))
         .collect();
     let (n4, recs) = (r(&mut k), (0..4).map(|_| rd(&mut k)).collect::<Vec<_>>());
-    k.line(format!("and.b32 {n4}, {n}, 0xFFFFFFFC;"));
+    start_of(&mut k, z, n4);
     k.label("SUM4")?;
     k.line(format!("setp.ge.u32 {done}, {z}, {n4};"));
     k.line(format!("@{done} bra SUM;"));
@@ -1471,7 +1621,7 @@ mod flash_order {
     use crate::driver::{Arg, Driver};
     use crate::emitter::kernels::paged_flash_decode::{
         paged_flash_decode_launch_config, paged_flash_decode_split_e4m3,
-        paged_flash_decode_split_f16,
+        paged_flash_decode_split_f16, paged_flash_decode_split_windowed_f16,
     };
     use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, flash_decode_plan, load_kernel};
 
@@ -2628,5 +2778,443 @@ mod flash_order {
     fn the_half_precision_accumulation_has_one_order_over_four_key_heads() {
         every_width(4, false, Some(AttentionAccumulate::F16));
         every_width(4, true, Some(AttentionAccumulate::F16));
+    }
+
+    /// The outputs of the windowed fixture and what the reference needs of it.
+    struct Windowed {
+        batch: Vec<f32>,
+        solo: Vec<f32>,
+        tile: Vec<f32>,
+        /// Rows of the prompt pass that ran through the tile kernel.
+        tiled: u32,
+        lens: Vec<u32>,
+        q: Vec<f32>,
+        keys: Vec<u16>,
+        values: Vec<u16>,
+        max_blocks: usize,
+    }
+
+    /// The half's value.
+    fn widen(h: u16) -> f64 {
+        let (sign, exp, man) = (h >> 15, (h >> 10) & 0x1f, f64::from(h & 0x3ff));
+        let magnitude = match exp {
+            0 => man * 2f64.powi(-24),
+            31 => f64::INFINITY,
+            _ => (1.0 + man / 1024.0) * 2f64.powi(i32::from(exp) - 15),
+        };
+        if sign == 1 { -magnitude } else { magnitude }
+    }
+
+    /// Three seats of 128 prompt rows (positions from 0, 300 and 2,000) through the split attention: the decode kernel in
+    /// batches and every row alone, and the prompt pass as the engine cuts it. `window` `None` runs the kernels without a
+    /// window; `Some(w)` the windowed kernels at `w`, the pool blocks wholly below each seat's first row's first visible
+    /// position filled with NaN keys and values (a read of one would reach an output). `infinite_key` puts an infinity in
+    /// element 3 of key head 0 at the third seat's position 2,010.
+    #[allow(clippy::too_many_lines)]
+    fn windowed(
+        head_dim: u32,
+        q_heads: u32,
+        kv_heads: u32,
+        window: Option<u32>,
+        accumulate: Option<AttentionAccumulate>,
+        infinite_key: bool,
+    ) -> Windowed {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        let bp = CUDA_POOL_BLOCK_POSITIONS;
+        let per_seat = 128u32;
+        let firsts = [0u32, 300, 2000];
+        let seats = firsts.len() as u32;
+        let m = seats * per_seat;
+        let longest = firsts[2] + per_seat;
+        let max_blocks = longest.div_ceil(bp) as usize;
+        let limits = EngineLimits {
+            seats: seats as usize,
+            pool_blocks: seats as usize * max_blocks,
+            max_blocks,
+            max_rows: m as usize,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: accumulate,
+        };
+        let plan = flash_decode_plan(t, head_dim, q_heads, kv_heads, &limits).expect("a plan");
+        let mut keep = Vec::new();
+        let mut load = |k: Result<PtxKernel, EmitError>| {
+            load_kernel(&card, k.expect("builds"), &mut keep).expect("loads")
+        };
+        let (decode, tiles, combine) = if window.is_some() {
+            (
+                load(paged_flash_decode_split_windowed_f16(
+                    t,
+                    head_dim,
+                    plan.accumulate,
+                )),
+                load(paged_flash_prompt_split_windowed_f16(
+                    t,
+                    head_dim,
+                    plan.accumulate,
+                )),
+                load(paged_flash_combine_windowed_f32(t, head_dim)),
+            )
+        } else {
+            (
+                load(paged_flash_decode_split_f16(t, head_dim, plan.accumulate)),
+                load(paged_flash_prompt_split_f16(t, head_dim, plan.accumulate)),
+                load(paged_flash_combine_f32(t, head_dim)),
+            )
+        };
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(head_dim) << 8 ^ u64::from(kv_heads));
+        let block_elems = (kv_heads * bp * head_dim) as usize;
+        let pool_elems = seats as usize * max_blocks * block_elems;
+        let mut keys: Vec<u16> = (0..pool_elems).map(|_| half(rng.unit() * 2.0)).collect();
+        let mut values: Vec<u16> = (0..pool_elems).map(|_| half(rng.unit())).collect();
+        if let Some(w) = window {
+            for (seat, &first) in firsts.iter().enumerate() {
+                let least = tenta_schedule::shared_kv::first_visible(
+                    first as usize,
+                    (w != 0).then_some(w as usize),
+                );
+                for block in 0..least / bp as usize {
+                    let at = (seat * max_blocks + block) * block_elems;
+                    keys[at..at + block_elems].fill(0x7e00);
+                    values[at..at + block_elems].fill(0x7e00);
+                }
+            }
+        }
+        if infinite_key {
+            let (seat, at) = (2, 2010);
+            keys[((seat * max_blocks + at / bp as usize) * kv_heads as usize * bp as usize
+                + at % bp as usize)
+                * head_dim as usize
+                + 3] = 0x7c00;
+        }
+        let bytes =
+            |halves: &[u16]| -> Vec<u8> { halves.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        let (k_pool, v_pool) = (up(&bytes(&keys)), up(&bytes(&values)));
+        let width = (q_heads * head_dim) as usize;
+        let q: Vec<f32> = (0..m as usize * width).map(|_| rng.unit() * 3.0).collect();
+        let q_buffer = up(&q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let table = up(&(0..m)
+            .flat_map(|r| {
+                let seat = r / per_seat;
+                (0..max_blocks as u32)
+                    .flat_map(move |b| (seat * max_blocks as u32 + b).to_le_bytes())
+            })
+            .collect::<Vec<u8>>());
+        let lens: Vec<u32> = (0..m)
+            .map(|r| firsts[(r / per_seat) as usize] + r % per_seat + 1)
+            .collect();
+        let lens_buffer = up(&lens
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>());
+        let work_floats =
+            split_workspace_floats(plan.rows as usize, q_heads, head_dim, plan.splits).max(
+                prompt_workspace_floats(head_dim, prompt_tile_splits(head_dim, plan.splits)),
+            );
+        let work = card.alloc(work_floats * 4).expect("workspace");
+        let outs: Vec<crate::driver::DeviceBuffer> = (0..3)
+            .map(|_| card.alloc(m as usize * width * 4).expect("out"))
+            .collect();
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        // the window argument a windowed kernel takes last
+        let tail: Vec<Arg<'_>> = window.map(Arg::U32).into_iter().collect();
+        let decode_rows = |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
+            let mut first = from;
+            while first < to {
+                let count = (to - first).min(chunk);
+                let (r, n) = (first as usize, count as usize);
+                let v_q = q_buffer.view(r * width * 4, n * width * 4).unwrap();
+                let v_table = table.view(r * max_blocks * 4, n * max_blocks * 4).unwrap();
+                let v_len = lens_buffer.view(r * 4, n * 4).unwrap();
+                let v_out = out.view(r * width * 4, n * width * 4).unwrap();
+                let fc = paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
+                let mut args = vec![
+                    Arg::View(&v_q),
+                    Arg::Ptr(&k_pool),
+                    Arg::Ptr(&v_pool),
+                    Arg::View(&v_table),
+                    Arg::View(&v_len),
+                    Arg::Ptr(&work),
+                    Arg::U32(q_heads),
+                    Arg::U32(kv_heads),
+                    Arg::U32(max_blocks as u32),
+                    Arg::U32(1),
+                    Arg::U32(plan.splits),
+                    Arg::U32(plan.split),
+                    Arg::U32(0),
+                    Arg::U32(scale.to_bits()),
+                    Arg::U64(0),
+                    Arg::U64(0),
+                    Arg::U32(u32::MAX),
+                ];
+                args.extend(tail.iter().cloned());
+                decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
+                let cc = paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
+                let mut args = vec![
+                    Arg::Ptr(&work),
+                    Arg::View(&v_len),
+                    Arg::View(&v_out),
+                    Arg::U32(q_heads),
+                    Arg::U32(plan.splits),
+                    Arg::U32(plan.split),
+                    Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(q_heads),
+                ];
+                args.extend(tail.iter().cloned());
+                combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
+                card.synchronize().unwrap();
+                first += count;
+            }
+        };
+        decode_rows(&outs[0], 0, m, plan.rows);
+        decode_rows(&outs[1], 0, m, 1);
+        let mut tiled = 0;
+        for run in prompt_runs(t, per_seat, &firsts, kv_heads, head_dim, work_floats) {
+            match run {
+                PromptAttentionRun::Rows { first_row, rows } => {
+                    decode_rows(&outs[2], first_row, first_row + rows, plan.rows);
+                }
+                PromptAttentionRun::Tiles {
+                    first_tile,
+                    tiles: count,
+                    first_row,
+                    rows,
+                    splits,
+                    split,
+                } => {
+                    tiled += rows;
+                    let mut fc =
+                        paged_flash_split_launch_config(m, per_seat, q_heads, splits).unwrap();
+                    fc.grid[1] = count;
+                    let group = prompt_head_group(rows, splits, q_heads, head_dim, work_floats);
+                    for head_first in (0..q_heads).step_by(group as usize) {
+                        let heads = group.min(q_heads - head_first);
+                        fc.grid[0] = heads;
+                        let mut args = vec![
+                            Arg::Ptr(&q_buffer),
+                            Arg::Ptr(&k_pool),
+                            Arg::Ptr(&v_pool),
+                            Arg::Ptr(&table),
+                            Arg::Ptr(&lens_buffer),
+                            Arg::Ptr(&work),
+                            Arg::U32(q_heads),
+                            Arg::U32(kv_heads),
+                            Arg::U32(max_blocks as u32),
+                            Arg::U32(per_seat),
+                            Arg::U32(splits),
+                            Arg::U32(split),
+                            Arg::U32(0u32.wrapping_sub(first_row)),
+                            Arg::U32(scale.to_bits()),
+                            Arg::U32(first_tile),
+                            Arg::U32(head_first),
+                            Arg::U32(heads),
+                            Arg::U32(0),
+                        ];
+                        args.extend(tail.iter().cloned());
+                        tiles
+                            .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
+                            .unwrap();
+                        let v_len = lens_buffer
+                            .view(first_row as usize * 4, rows as usize * 4)
+                            .unwrap();
+                        let v_out = outs[2]
+                            .view(first_row as usize * width * 4, rows as usize * width * 4)
+                            .unwrap();
+                        let cc = paged_flash_combine_launch_config(rows, heads, head_dim).unwrap();
+                        let mut args = vec![
+                            Arg::Ptr(&work),
+                            Arg::View(&v_len),
+                            Arg::View(&v_out),
+                            Arg::U32(q_heads),
+                            Arg::U32(splits),
+                            Arg::U32(split),
+                            Arg::U32(0),
+                            Arg::U32(head_first),
+                            Arg::U32(heads),
+                        ];
+                        args.extend(tail.iter().cloned());
+                        combine.launch(cc.grid, cc.block, 0, &args, None).unwrap();
+                    }
+                    card.synchronize().unwrap();
+                }
+            }
+        }
+        let read = |b: &crate::driver::DeviceBuffer| {
+            let mut bytes = vec![0u8; m as usize * width * 4];
+            b.read(&mut bytes).unwrap();
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| f32::from_le_bytes(*w))
+                .collect::<Vec<f32>>()
+        };
+        Windowed {
+            batch: read(&outs[0]),
+            solo: read(&outs[1]),
+            tile: read(&outs[2]),
+            tiled,
+            lens,
+            q,
+            keys,
+            values,
+            max_blocks,
+        }
+    }
+
+    /// Bits equal, or NaN on both sides, element for element; the first that differs is named.
+    fn same_bits(a: &[f32], b: &[f32], what: &str) {
+        let at = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x.to_bits() != y.to_bits() && !(x.is_nan() && y.is_nan()));
+        assert_eq!(at, None, "{what}: element {at:?} differs");
+    }
+
+    /// The window's checks at one head width and group: one order (a decode row alone and in a batch, a prompt-tile row
+    /// and the decode row of its length, bit for bit), no NaN of the pool blocks below the window in any output, and
+    /// every output within `tolerance` of the `f64` attention over the positions `first_visible` names (the queries
+    /// rounded to half as the kernels round them). An infinite key is in the pool: a head whose row sees it scores it
+    /// non-finite and is NaN, as the CPU oracle's attention is; a head whose row's window excludes it stays finite.
+    fn check_window(
+        head_dim: u32,
+        q_heads: u32,
+        kv_heads: u32,
+        window: u32,
+        accumulate: Option<AttentionAccumulate>,
+        tolerance: f64,
+    ) {
+        let what = format!("d{head_dim} q{q_heads} kv{kv_heads} window {window} {accumulate:?}");
+        let run = windowed(head_dim, q_heads, kv_heads, Some(window), accumulate, true);
+        assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
+        same_bits(
+            &run.batch,
+            &run.solo,
+            &format!("{what}: a decode row against itself alone"),
+        );
+        same_bits(
+            &run.tile,
+            &run.batch,
+            &format!("{what}: a prompt-tile row against the decode row"),
+        );
+        let d = head_dim as usize;
+        let (width, group) = (q_heads as usize * d, (q_heads / kv_heads) as usize);
+        let bp = CUDA_POOL_BLOCK_POSITIONS as usize;
+        let scale = f64::from(1.0 / (head_dim as f32).sqrt());
+        let mut worst = 0.0_f64;
+        let (mut poisoned, mut spared) = (0, 0);
+        for (row, &len) in run.lens.iter().enumerate() {
+            let seat = row / 128;
+            let position = len as usize - 1;
+            let low = tenta_schedule::shared_kv::first_visible(position, Some(window as usize));
+            for head in 0..q_heads as usize {
+                let kvh = head / group;
+                let element = |pool: &[u16], at: usize, i: usize| {
+                    let block = seat * run.max_blocks + at / bp;
+                    widen(pool[((block * kv_heads as usize + kvh) * bp + at % bp) * d + i])
+                };
+                let query: Vec<f64> = (0..d)
+                    .map(|i| widen(half(run.q[row * width + head * d + i])))
+                    .collect();
+                let scores: Vec<f64> = (low..len as usize)
+                    .map(|at| {
+                        (0..d)
+                            .map(|i| query[i] * element(&run.keys, at, i))
+                            .sum::<f64>()
+                            * scale
+                    })
+                    .collect();
+                let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                // the CPU oracle's rule: a visible score that is not finite makes the head's outputs NaN
+                if scores.iter().any(|s| !s.is_finite()) {
+                    poisoned += 1;
+                    for i in 0..d {
+                        let got = run.batch[row * width + head * d + i];
+                        assert!(
+                            got.is_nan(),
+                            "{what}: row {row} head {head} element {i} sees the infinite key and is {got}"
+                        );
+                    }
+                    continue;
+                }
+                if seat == 2 && kvh == 0 && len > 2010 {
+                    spared += 1;
+                }
+                for i in 0..d {
+                    let want = (low..len as usize)
+                        .zip(&weights)
+                        .map(|(at, w)| w * element(&run.values, at, i))
+                        .sum::<f64>()
+                        / total;
+                    let got = f64::from(run.batch[row * width + head * d + i]);
+                    assert!(
+                        got.is_finite(),
+                        "{what}: row {row} head {head} element {i} is {got}"
+                    );
+                    worst = worst.max((got - want).abs());
+                }
+            }
+        }
+        assert!(poisoned > 0, "{what}: no head saw the infinite key");
+        if window < 128 {
+            assert!(
+                spared > 0,
+                "{what}: no head past the infinite key had it outside its window"
+            );
+        }
+        eprintln!(
+            "WINDOW {what}: largest difference from the f64 attention {worst:.3e}; {poisoned} heads NaN by the infinite key, {spared} past it finite"
+        );
+        assert!(
+            worst <= tolerance,
+            "{what}: {worst:e} past the tolerance {tolerance:e}"
+        );
+    }
+
+    /// **A windowed row sees the positions `first_visible` names, in one order** (ignored: a card): Gemma 4's sliding
+    /// width (256 over one key head of eight query heads) and two others, windows of 100 (no whole tile) and 512 (Gemma
+    /// 4's), the architecture's accumulation and single precision. The `f64` reference's tolerance is 5e-4 with
+    /// single-precision accumulators and 1e-2 with half ones (the scores of a half accumulator carry its rounding).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_windowed_row_sees_what_first_visible_names_in_one_order() {
+        for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2), (64, 8, 1)] {
+            for window in [100, 512] {
+                check_window(
+                    head_dim,
+                    q_heads,
+                    kv_heads,
+                    window,
+                    Some(AttentionAccumulate::F32),
+                    5e-4,
+                );
+                check_window(head_dim, q_heads, kv_heads, window, None, 1e-2);
+            }
+        }
+    }
+
+    /// **A window that reaches every row's start answers the kernels without one, bit for bit** (ignored: a card):
+    /// window 0 and a window past the longest row, against the unwindowed split kernels on the same fixture.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_window_past_every_row_answers_the_kernels_without_one() {
+        for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
+            let plain = windowed(head_dim, q_heads, kv_heads, None, None, false);
+            for window in [0, 1 << 20] {
+                let run = windowed(head_dim, q_heads, kv_heads, Some(window), None, false);
+                let what = format!("d{head_dim} kv{kv_heads} window {window}");
+                same_bits(&run.batch, &plain.batch, &format!("{what}: decode"));
+                same_bits(&run.tile, &plain.tile, &format!("{what}: prompt"));
+            }
+        }
     }
 }

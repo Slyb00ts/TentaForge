@@ -31,8 +31,8 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 use super::paged_flash::{
-    AttentionAccumulate, emit_half_rescale, emit_half_to_f32, emit_half_zero, emit_mma_half,
-    emit_piece_split, key_tile, paged_flash_supports,
+    AttentionAccumulate, emit_half_rescale, emit_half_to_f32, emit_half_widen, emit_half_zero,
+    emit_mma_half, emit_piece_split, key_tile, paged_flash_supports,
 };
 
 /// Positions a split covers (a multiple of every key tile) for a rank of many key heads. Part of the numerics of a row.
@@ -239,7 +239,7 @@ pub fn paged_flash_decode_split_f16(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_decode_split(target, head_dim, false, accumulate)
+    paged_flash_decode_split(target, head_dim, false, accumulate, false)
 }
 
 /// Builds `paged_flash_decode_split_e4m3_d{head_dim}`: the same kernel over an E4M3 pool. A pool row is `head_dim`
@@ -255,7 +255,28 @@ pub fn paged_flash_decode_split_e4m3(
     head_dim: u32,
     accumulate: AttentionAccumulate,
 ) -> Result<PtxKernel, EmitError> {
-    paged_flash_decode_split(target, head_dim, true, accumulate)
+    paged_flash_decode_split(target, head_dim, true, accumulate, false)
+}
+
+/// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_decode_split_f16`] over a sliding window.
+/// Its parameters are that kernel's and a last `window` (`u32`): a row of length `len` sees the positions
+/// `max(0, len - window) .. len`, its own included (`tenta_schedule::shared_kv::first_visible` of its position), and
+/// every position at `window` 0. The tiles and splits stay absolute: a position below the row's first visible one
+/// scores `-inf` and is never read (its copy is zero-filled), and a split wholly below it returns at once, its record
+/// unwritten ([`super::paged_flash_split::paged_flash_combine_windowed_f32`] starts past it). A visible score that is not
+/// finite makes the head's outputs NaN, as the CPU oracle's Gemma 4 attention does: a visible `-inf` is NaN before the
+/// mask, and the scores and outputs of half accumulators are widened exactly, never saturated (so a half score past the
+/// half range is NaN as well). A window that reaches the row's start answers the bits of the kernel without one while
+/// every score and output lies inside the half range.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
+pub fn paged_flash_decode_split_windowed_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_decode_split(target, head_dim, false, accumulate, true)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -278,7 +299,13 @@ fn paged_flash_decode_split(
     head_dim: u32,
     e4m3: bool,
     accumulate: AttentionAccumulate,
+    windowed: bool,
 ) -> Result<PtxKernel, EmitError> {
+    if e4m3 && windowed {
+        return Err(EmitError::BadOperand(
+            "a sliding window over an E4M3 pool is not built",
+        ));
+    }
     if !paged_flash_supports(head_dim) {
         return Err(EmitError::BadOperand(
             "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144",
@@ -301,9 +328,10 @@ fn paged_flash_decode_split(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_decode_split_{}_d{d}{}",
+            "paged_flash_decode_split_{}_d{d}{}{}",
             if e4m3 { "e4m3" } else { "f16" },
-            accumulate.suffix()
+            accumulate.suffix(),
+            if windowed { "_win" } else { "" }
         ),
     )?;
     k.exact_block([128, 1, 1])?;
@@ -330,6 +358,9 @@ fn paged_flash_decode_split(
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("tier_from", ArgKind::U32)?;
+    if windowed {
+        k.param("window", ArgKind::U32)?;
+    }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
         k.ld_param("k_pool")?,
@@ -404,6 +435,20 @@ fn paged_flash_decode_split(
     k.line(format!("@{idle} ret;"));
     k.line(format!("add.u32 {end}, {start}, {split};"));
     k.line(format!("min.u32 {end}, {end}, {kmax};"));
+    // the row's first visible position: `len - window` where the window is shorter than the row, else 0; a split that
+    // ends at or below it has nothing to add
+    let low = if windowed { Some(r(&mut k)) } else { None };
+    if let Some(low) = low {
+        let (window, short) = (k.ld_param("window")?, p(&mut k));
+        k.line(format!("sub.u32 {low}, {len}, {window};"));
+        k.line(format!("setp.ne.u32 {short}, {window}, 0;"));
+        k.line(format!(
+            "setp.gt.and.u32 {short}, {len}, {window}, {short};"
+        ));
+        k.line(format!("selp.b32 {low}, {low}, 0, {short};"));
+        k.line(format!("setp.le.u32 {idle}, {end}, {low};"));
+        k.line(format!("@{idle} ret;"));
+    }
 
     // Q fragments: the f32 rows rounded to half
     let afr: Vec<[Reg; 4]> = (0..ksteps)
@@ -478,6 +523,11 @@ fn paged_flash_decode_split(
     let (bits, other_bits, other) = (r(&mut k), r(&mut k), fr(&mut k));
     let ts = r(&mut k);
     k.line(format!("mov.u32 {ts}, {start};"));
+    if let Some(low) = low {
+        // the first tile holding a visible position
+        k.line(format!("and.b32 {tmp}, {low}, {};", !(key_tile - 1)));
+        k.line(format!("max.u32 {ts}, {ts}, {tmp};"));
+    }
 
     // the staging registers
     let (piece, key, part, pos, blk, dst, size) = (
@@ -514,9 +564,15 @@ fn paged_flash_decode_split(
             emit_piece_split(k, key, part, piece, parts);
             k.line(format!("add.u32 {pos}, {tile}, {key};"));
             k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
+            if let Some(low) = low {
+                k.line(format!("setp.ge.and.u32 {inside}, {pos}, {low}, {inside};"));
+            }
             k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
             k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
             k.line(format!("min.u32 {pos}, {pos}, {tmp};"));
+            if let Some(low) = low {
+                k.line(format!("max.u32 {pos}, {pos}, {low};"));
+            }
             k.line(format!("shr.u32 {tmp2}, {pos}, 4;"));
             k.line(format!("mad.wide.u32 {ta}, {tmp2}, 4, {tbase};"));
             k.line(format!("ld.global.nc.u32 {blk}, [{ta}];"));
@@ -737,7 +793,11 @@ fn paged_flash_decode_split(
         }
     }
     for (c, h) in s.iter().zip(&s16) {
-        emit_half_to_f32(&mut k, *h, *c);
+        if windowed {
+            emit_half_widen(&mut k, *h, *c);
+        } else {
+            emit_half_to_f32(&mut k, *h, *c);
+        }
     }
     for c in &s {
         for reg in c {
@@ -750,11 +810,16 @@ fn paged_flash_decode_split(
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
         copy_f16(&mut k, next_ts, false);
     }
-    // ---- the mask: a key at or past the row's length scores -inf ----
+    // ---- the mask: a key at or past the row's length, or below its first visible position, scores -inf; under a
+    // window a visible -inf score is NaN first, so a non-finite input reaches the output and a masked key is excluded ----
     {
         let (key, bad) = (r(&mut k), p(&mut k));
         for (nt, c) in s.iter().enumerate() {
             for (i, reg) in c.iter().enumerate() {
+                if windowed {
+                    k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
+                    k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
+                }
                 k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
                 k.line(format!(
                     "add.u32 {key}, {key}, {};",
@@ -764,6 +829,9 @@ fn paged_flash_decode_split(
                     "setp.ge.u32 {bad}, {key}, {};",
                     if i < 2 { len0 } else { len1 }
                 ));
+                if let Some(low) = low {
+                    k.line(format!("setp.lt.or.u32 {bad}, {key}, {low}, {bad};"));
+                }
                 k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
             }
         }
@@ -935,7 +1003,11 @@ fn paged_flash_decode_split(
         }
     }
     for (c, h) in o.iter().zip(&o16) {
-        emit_half_to_f32(&mut k, *h, *c);
+        if windowed {
+            emit_half_widen(&mut k, *h, *c);
+        } else {
+            emit_half_to_f32(&mut k, *h, *c);
+        }
     }
     // the record of (row, head, split): [m, l, -, -, o ...]; the quad's first lane stores m and l, each lane its columns
     {

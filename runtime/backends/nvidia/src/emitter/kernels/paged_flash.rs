@@ -86,6 +86,17 @@ pub(super) fn emit_half_to_f32(k: &mut KernelBuilder, acc: [Reg; 2], out: [Reg; 
     }
 }
 
+/// Widens a pair of half accumulators to the four `f32` values of the fragment exactly (the same element order): an
+/// infinity or a NaN stays one, so a non-finite input reaches the output.
+pub(super) fn emit_half_widen(k: &mut KernelBuilder, acc: [Reg; 2], out: [Reg; 4]) {
+    let (lo, hi) = (k.reg(RegClass::B16), k.reg(RegClass::B16));
+    for (pair, values) in [(acc[0], [out[0], out[1]]), (acc[1], [out[2], out[3]])] {
+        k.line(format!("mov.b32 {{{lo}, {hi}}}, {pair};"));
+        k.line(format!("cvt.f32.f16 {}, {lo};", values[0]));
+        k.line(format!("cvt.f32.f16 {}, {hi};", values[1]));
+    }
+}
+
 /// Rescales half accumulators by the online softmax's correction of the fragment's two rows (`alpha0`, `alpha1`, `f32`),
 /// rounded to half once.
 pub(super) fn emit_half_rescale(k: &mut KernelBuilder, acc: &[[Reg; 2]], alpha0: Reg, alpha1: Reg) {
