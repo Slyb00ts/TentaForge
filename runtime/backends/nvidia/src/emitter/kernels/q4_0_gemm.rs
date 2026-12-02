@@ -83,6 +83,62 @@ fn regs(k: &mut KernelBuilder, class: RegClass, count: usize) -> Vec<Reg> {
     (0..count).map(|_| k.reg(class)).collect()
 }
 
+/// Emits the quantiser of one activation block whose 32 values a warp holds one a lane (`value`, clobbered), the
+/// definition at the top of this file: each lane's code to `[code_at]`, and lane 0's record of the block (its scale
+/// and its codes' sum) to `[record_at]`. Every lane of the warp runs it.
+pub(super) fn emit_q8_block(
+    k: &mut KernelBuilder,
+    value: Reg,
+    lane: Reg,
+    code_at: Reg,
+    record_at: Reg,
+) {
+    let r = regs(k, RegClass::B32, 5);
+    let (bits, field, q, sum, other) = (r[0], r[1], r[2], r[3], r[4]);
+    let p = regs(k, RegClass::Pred, 3);
+    let (nonfinite, zero, first) = (p[0], p[1], p[2]);
+    let f = regs(k, RegClass::F32, 4);
+    let (amax, peer, inverse, scale) = (f[0], f[1], f[2], f[3]);
+    k.line(format!("abs.f32 {amax}, {value};"));
+    for offset in [16, 8, 4, 2, 1] {
+        k.line(format!(
+            "shfl.sync.bfly.b32 {peer}, {amax}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("max.NaN.f32 {amax}, {amax}, {peer};"));
+    }
+    k.line(format!("mov.b32 {bits}, {amax};"));
+    k.line(format!("shr.u32 {field}, {bits}, 23;"));
+    k.line(format!("and.b32 {field}, {field}, 255;"));
+    k.line(format!("setp.eq.u32 {nonfinite}, {field}, 255;"));
+    k.line(format!("setp.eq.f32 {zero}, {amax}, 0f00000000;"));
+    // the CPU's order: the inverse 127 / amax, the code x * inverse, the scale amax / 127
+    k.line(format!("div.rn.f32 {inverse}, 0f42FE0000, {amax};"));
+    k.line(format!("mul.rn.f32 {value}, {value}, {inverse};"));
+    k.line(format!("cvt.rni.s32.f32 {q}, {value};"));
+    k.line(format!("max.s32 {q}, {q}, -127;"));
+    k.line(format!("min.s32 {q}, {q}, 127;"));
+    k.line(format!("@{zero} mov.u32 {q}, 0;"));
+    k.line(format!("@{nonfinite} mov.u32 {q}, 0;"));
+    k.line(format!("div.rn.f32 {scale}, {amax}, 0f42FE0000;"));
+    k.line(format!("@{zero} mov.b32 {scale}, 0f00000000;"));
+    k.line(format!("@{nonfinite} mov.b32 {scale}, 0f7FC00000;"));
+    k.line(format!("mov.u32 {sum}, {q};"));
+    for offset in [16, 8, 4, 2, 1] {
+        k.line(format!(
+            "shfl.sync.bfly.b32 {other}, {sum}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("add.s32 {sum}, {sum}, {other};"));
+    }
+    let h = k.reg(RegClass::B16);
+    k.line(format!("cvt.u16.u32 {h}, {q};"));
+    k.line(format!("st.global.u8 [{code_at}], {h};"));
+    k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
+    k.line(format!("mov.b32 {bits}, {scale};"));
+    k.line(format!(
+        "@{first} st.global.v2.u32 [{record_at}], {{{bits}, {sum}}};"
+    ));
+}
+
 /// Builds `q4_0_quantize_f32(x, x_codes, x_blocks, k, m)`: `m` rows of `k` `f32` values (`k` a multiple of 32) to `s8`
 /// codes and block records, the definition at the top of this file. One warp a block; block `(128, 1, 1)`, grid
 /// [`quantize_launch_config`]. The codes' sum is exact in any order.
@@ -104,14 +160,12 @@ pub fn q4_0_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
         k.ld_param("x_blocks")?,
     );
     let (kk, m) = (k.ld_param("k")?, k.ld_param("m")?);
-    let r = regs(&mut k, RegClass::B32, 10);
-    let (tid, lane, w, total, idx, bits, field, q, sum, other) =
-        (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
-    let p = regs(&mut k, RegClass::Pred, 4);
-    let (done, nonfinite, zero, first) = (p[0], p[1], p[2], p[3]);
-    let f = regs(&mut k, RegClass::F32, 5);
-    let (v, amax, peer, inverse, scale) = (f[0], f[1], f[2], f[3], f[4]);
-    let d = regs(&mut k, RegClass::B64, 1)[0];
+    let r = regs(&mut k, RegClass::B32, 5);
+    let (tid, lane, w, total, idx) = (r[0], r[1], r[2], r[3], r[4]);
+    let done = k.reg(RegClass::Pred);
+    let v = k.reg(RegClass::F32);
+    let d = regs(&mut k, RegClass::B64, 3);
+    let (at, code_at, record_at) = (d[0], d[1], d[2]);
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("shr.u32 {w}, {tid}, 5;"));
@@ -123,51 +177,14 @@ pub fn q4_0_quantize_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("@{done} ret;"));
     // a block of 32 never straddles a row: element `32 w + lane`
     k.line(format!("mad.lo.u32 {idx}, {w}, 32, {lane};"));
-    k.line(format!("mad.wide.u32 {d}, {idx}, 4, {x};"));
-    k.line(format!("ld.global.f32 {v}, [{d}];"));
-    k.line(format!("abs.f32 {amax}, {v};"));
-    for offset in [16, 8, 4, 2, 1] {
-        k.line(format!(
-            "shfl.sync.bfly.b32 {peer}, {amax}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        k.line(format!("max.NaN.f32 {amax}, {amax}, {peer};"));
-    }
-    k.line(format!("mov.b32 {bits}, {amax};"));
-    k.line(format!("shr.u32 {field}, {bits}, 23;"));
-    k.line(format!("and.b32 {field}, {field}, 255;"));
-    k.line(format!("setp.eq.u32 {nonfinite}, {field}, 255;"));
-    k.line(format!("setp.eq.f32 {zero}, {amax}, 0f00000000;"));
-    // the CPU's order: the inverse 127 / amax, the code x * inverse, the scale amax / 127
-    k.line(format!("div.rn.f32 {inverse}, 0f42FE0000, {amax};"));
-    k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
-    k.line(format!("cvt.rni.s32.f32 {q}, {v};"));
-    k.line(format!("max.s32 {q}, {q}, -127;"));
-    k.line(format!("min.s32 {q}, {q}, 127;"));
-    k.line(format!("@{zero} mov.u32 {q}, 0;"));
-    k.line(format!("@{nonfinite} mov.u32 {q}, 0;"));
-    k.line(format!("div.rn.f32 {scale}, {amax}, 0f42FE0000;"));
-    k.line(format!("@{zero} mov.b32 {scale}, 0f00000000;"));
-    k.line(format!("@{nonfinite} mov.b32 {scale}, 0f7FC00000;"));
-    k.line(format!("mov.u32 {sum}, {q};"));
-    for offset in [16, 8, 4, 2, 1] {
-        k.line(format!(
-            "shfl.sync.bfly.b32 {other}, {sum}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        k.line(format!("add.s32 {sum}, {sum}, {other};"));
-    }
-    let h = k.reg(RegClass::B16);
-    k.line(format!("cvt.u16.u32 {h}, {q};"));
-    k.line(format!("cvt.u64.u32 {d}, {idx};"));
-    k.line(format!("add.u64 {d}, {d}, {x_codes};"));
-    k.line(format!("st.global.u8 [{d}], {h};"));
-    k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
+    k.line(format!("mad.wide.u32 {at}, {idx}, 4, {x};"));
+    k.line(format!("ld.global.f32 {v}, [{at}];"));
+    k.line(format!("cvt.u64.u32 {code_at}, {idx};"));
+    k.line(format!("add.u64 {code_at}, {code_at}, {x_codes};"));
     k.line(format!(
-        "mad.wide.u32 {d}, {w}, {BLOCK_RECORD_BYTES}, {x_blocks};"
+        "mad.wide.u32 {record_at}, {w}, {BLOCK_RECORD_BYTES}, {x_blocks};"
     ));
-    k.line(format!("mov.b32 {bits}, {scale};"));
-    k.line(format!(
-        "@{first} st.global.v2.u32 [{d}], {{{bits}, {sum}}};"
-    ));
+    emit_q8_block(&mut k, v, lane, code_at, record_at);
     k.line("ret;");
     k.finish()
 }

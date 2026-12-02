@@ -1,0 +1,906 @@
+// =============================================================================
+// File: gemma4_kernels.rs
+// Description: The Gemma 4 block's kernels between its products: the norms that feed a Q4_0 product, the sandwich norms
+//              and the layer's output scale, the tanh GeGLU, the head norms and the rotary, and the per-layer inputs.
+//              Each repeats a host reference of this file operation for operation.
+// Example: gemma4_norm_q8_f32(Target::Sm86)?
+// =============================================================================
+
+//! **NVIDIA's definition** (ADR-0016 amendment of 2026-12-02, slice 6; bits are equal within an architecture, not
+//! across):
+//! - A norm is `rms_norm_f32`'s: the tree order of [`super::rms_norm::rms_norm_reference`] (thread `t` of 256 sums the
+//!   squares of elements `t, t + 256, ...` from `+0`, the warps fold by the butterfly, the eight warp sums are added in
+//!   order), then `(x * inverse) * gain`. A value head's norm has no gain: `x * inverse`.
+//! - A product's activations are the `Q4_0` product's own quantiser ([`super::q4_0_gemm`]), on the normed `f32` row.
+//! - The sandwich adds `rms(update) * gain` to the state, then multiplies the state by the layer's output scale where
+//!   the layer ends: `x = (x + ((u * inverse) * gain)) * scale`.
+//! - The GELU is the tanh form in `f32` ([`gelu_tanh_reference`]), written as the logistic it equals,
+//!   `0.5 x (1 + tanh u) = x / (1 + exp(-2 u))`, which subtracts nothing, over the crate's fixed `exp`
+//!   ([`super::elementwise::exp_reference`]).
+//! - The rotary turns pair `i` of a head of `H`, elements `i` and `i + H / 2`, by the host's angle row (the cosines,
+//!   then the sines): `(lo, hi) -> (lo * c - hi * s, hi * c + lo * s)`, each product rounded.
+//! - The token embedding and the per-layer table are `kquant_q6k_gather_f32`'s rows (`(d * scale) * code`, the CPU's);
+//!   the embedding's scale is the first norm's entry ([`gemma4_norm_q8_f32`] `entry`).
+//!
+//! Every operation is `.rn` and none is fused, but the `exp`'s own `fma.rn`.
+//!
+//! **A thread's elements.** A row kernel runs 256 threads; thread `t` holds the elements `t + 256 j`, so lanes
+//! `0..32` of warp `w` hold the 32 elements of activation block `8 j + w` at turn `j` and quantise it together.
+
+use super::elementwise::emit_exp;
+use super::q4_0_gemm::{BLOCK_RECORD_BYTES, emit_q8_block};
+use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
+use crate::kernel::{ArgKind, LaunchConfig, Target};
+
+/// Threads of a row kernel; the norms' order depends on it.
+const ROW_THREADS: u32 = 256;
+
+/// Elements of a per-layer input slice: one a thread.
+pub const PER_LAYER_WIDTH: u32 = 256;
+
+/// `sqrt(2 / pi)` in `f32`.
+const ROOT_TWO_OVER_PI: u32 = 0x3F4C_422A;
+/// `0.044715` in `f32`.
+const CUBIC: u32 = 0x3D37_2713;
+
+fn regs(k: &mut KernelBuilder, class: RegClass, count: usize) -> Vec<Reg> {
+    (0..count).map(|_| k.reg(class)).collect()
+}
+
+/// `tanh`-form GELU in `f32`: `x / (1 + exp(-2 u))`, `u = sqrt(2 / pi) (x + 0.044715 x^3)`, which is
+/// `0.5 x (1 + tanh u)`.
+#[must_use]
+pub fn gelu_tanh_reference(x: f32) -> f32 {
+    let cube = (x * x) * x;
+    let inner = x + cube * f32::from_bits(CUBIC);
+    let u = inner * f32::from_bits(ROOT_TWO_OVER_PI);
+    let e = super::elementwise::exp_reference(-(u + u));
+    x / (e + 1.0)
+}
+
+/// Emits [`gelu_tanh_reference`] of `x`, returning the result register.
+fn emit_gelu(k: &mut KernelBuilder, x: Reg) -> Reg {
+    let f = regs(k, RegClass::F32, 3);
+    let (cube, u, out) = (f[0], f[1], f[2]);
+    k.line(format!("mul.rn.f32 {cube}, {x}, {x};"));
+    k.line(format!("mul.rn.f32 {cube}, {cube}, {x};"));
+    k.line(format!("mul.rn.f32 {cube}, {cube}, 0f{CUBIC:08X};"));
+    k.line(format!("add.rn.f32 {u}, {x}, {cube};"));
+    k.line(format!("mul.rn.f32 {u}, {u}, 0f{ROOT_TWO_OVER_PI:08X};"));
+    k.line(format!("add.rn.f32 {u}, {u}, {u};"));
+    k.line(format!("neg.f32 {u}, {u};"));
+    let e = emit_exp(k, u);
+    k.line(format!("add.rn.f32 {e}, {e}, 0f3F800000;"));
+    k.line(format!("div.rn.f32 {out}, {x}, {e};"));
+    out
+}
+
+/// A row's inverse root by `rms_norm_f32`'s order from each thread's partial sum of squares `partial`: the butterfly,
+/// the warp sums to the 32 shared bytes at `slot`, the eight added in order from `+0`, then `1 / sqrt(total / count +
+/// eps)`. Every thread of the block runs it and gets the inverse.
+fn emit_inverse(
+    k: &mut KernelBuilder,
+    partial: Reg,
+    lane: Reg,
+    wid: Reg,
+    count: Reg,
+    eps: Reg,
+    slot: u32,
+) -> Reg {
+    let f = regs(k, RegClass::F32, 4);
+    let (peer, total, value, inverse) = (f[0], f[1], f[2], f[3]);
+    let r = regs(k, RegClass::B32, 1);
+    let at = r[0];
+    let leader = k.reg(RegClass::Pred);
+    for offset in [16, 8, 4, 2, 1] {
+        k.line(format!(
+            "shfl.sync.bfly.b32 {peer}, {partial}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("add.rn.f32 {partial}, {partial}, {peer};"));
+    }
+    k.line(format!("setp.eq.u32 {leader}, {lane}, 0;"));
+    k.line(format!("mov.u32 {at}, smem;"));
+    k.line(format!("add.u32 {at}, {at}, {slot};"));
+    k.line(format!("mad.lo.u32 {at}, {wid}, 4, {at};"));
+    k.line(format!("@{leader} st.shared.f32 [{at}], {partial};"));
+    k.line("bar.sync 0;");
+    k.line(format!("mov.u32 {at}, smem;"));
+    k.line(format!("mov.b32 {total}, 0f00000000;"));
+    for word in 0..8 {
+        k.line(format!(
+            "ld.shared.f32 {value}, [{at}+{}];",
+            slot + 4 * word
+        ));
+        k.line(format!("add.rn.f32 {total}, {total}, {value};"));
+    }
+    k.line(format!("cvt.rn.f32.u32 {value}, {count};"));
+    k.line(format!("div.rn.f32 {total}, {total}, {value};"));
+    k.line(format!("add.rn.f32 {total}, {total}, {eps};"));
+    k.line(format!("sqrt.rn.f32 {total}, {total};"));
+    k.line(format!("div.rn.f32 {inverse}, 0f3F800000, {total};"));
+    inverse
+}
+
+/// The thread, lane and warp of a row kernel.
+fn emit_thread(k: &mut KernelBuilder) -> (Reg, Reg, Reg) {
+    let r = regs(k, RegClass::B32, 3);
+    let (tid, lane, wid) = (r[0], r[1], r[2]);
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    (tid, lane, wid)
+}
+
+/// The code and record addresses of element `element` of row `row` (`w` wide) and of its block.
+fn emit_q8_addresses(
+    k: &mut KernelBuilder,
+    codes: Reg,
+    records: Reg,
+    row: Reg,
+    w: Reg,
+    element: Reg,
+) -> (Reg, Reg) {
+    let (code_at, record_at) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let index = k.reg(RegClass::B32);
+    k.line(format!("mad.lo.u32 {index}, {row}, {w}, {element};"));
+    k.line(format!("cvt.u64.u32 {code_at}, {index};"));
+    k.line(format!("add.u64 {code_at}, {code_at}, {codes};"));
+    k.line(format!("shr.u32 {index}, {index}, 5;"));
+    k.line(format!(
+        "mad.wide.u32 {record_at}, {index}, {BLOCK_RECORD_BYTES}, {records};"
+    ));
+    (code_at, record_at)
+}
+
+/// Builds `gemma4_norm_q8_f32(x, gain, x_codes, x_blocks, w, eps)`, or, `entry`, `gemma4_entry_norm_q8_f32(x, gain,
+/// x_codes, x_blocks, w, eps, scale)`: each row of `x` (`w` values, a multiple of 256) normed with `gain` and quantised
+/// to the `Q4_0` product's activation blocks; the normed row is not stored. The entry first multiplies the row by
+/// `scale` (the embedding's) and writes it back. Block `(256, 1, 1)`, grid [`row_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn gemma4_norm_q8_f32(target: Target, entry: bool) -> Result<PtxKernel, EmitError> {
+    let name = if entry {
+        "gemma4_entry_norm_q8_f32"
+    } else {
+        "gemma4_norm_q8_f32"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
+    k.exact_block([ROW_THREADS, 1, 1])?;
+    k.shared(32, 0);
+    for name in ["x", "gain", "x_codes", "x_blocks"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("w", ArgKind::U32)?;
+    k.param("eps", ArgKind::F32)?;
+    if entry {
+        k.param("scale", ArgKind::F32)?;
+    }
+    let (x, gain, codes, records) = (
+        k.ld_param("x")?,
+        k.ld_param("gain")?,
+        k.ld_param("x_codes")?,
+        k.ld_param("x_blocks")?,
+    );
+    let (w, eps) = (k.ld_param("w")?, k.ld_param("eps")?);
+    let scale = if entry {
+        Some(k.ld_param("scale")?)
+    } else {
+        None
+    };
+    let (tid, lane, wid) = emit_thread(&mut k);
+    let r = regs(&mut k, RegClass::B32, 2);
+    let (row, i) = (r[0], r[1]);
+    let (base, at) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let f = regs(&mut k, RegClass::F32, 4);
+    let (partial, v, g, square) = (f[0], f[1], f[2], f[3]);
+    let more = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mul.wide.u32 {base}, {row}, {w};"));
+    k.line(format!("shl.b64 {base}, {base}, 2;"));
+    k.line(format!("add.u64 {base}, {base}, {x};"));
+    k.line(format!("mov.b32 {partial}, 0f00000000;"));
+    k.line(format!("mov.u32 {i}, {tid};"));
+    k.label("SUM")?;
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {base};"));
+    k.line(format!("ld.global.f32 {v}, [{at}];"));
+    if let Some(scale) = scale {
+        k.line(format!("mul.rn.f32 {v}, {v}, {scale};"));
+        k.line(format!("st.global.f32 [{at}], {v};"));
+    }
+    k.line(format!("mul.rn.f32 {square}, {v}, {v};"));
+    k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
+    k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@{more} bra SUM;"));
+    let inverse = emit_inverse(&mut k, partial, lane, wid, w, eps, 0);
+    k.line(format!("mov.u32 {i}, {tid};"));
+    k.label("QUANTISE")?;
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {base};"));
+    k.line(format!("ld.global.f32 {v}, [{at}];"));
+    k.line(format!("mad.wide.u32 {at}, {i}, 4, {gain};"));
+    k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
+    k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
+    k.line(format!("mul.rn.f32 {v}, {v}, {g};"));
+    let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, i);
+    emit_q8_block(&mut k, v, lane, code_at, record_at);
+    k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@{more} bra QUANTISE;"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// What [`gemma4_sandwich_f32`] quantises after it updates the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandwichThen {
+    /// The next norm of the state, with `next_gain`: the attention's output feeding the feed-forward, or a layer's
+    /// end feeding the next layer's attention.
+    Norm,
+    /// The state itself: the feed-forward's output feeding the per-layer input gate.
+    Plain,
+}
+
+/// Builds `gemma4_sandwich_{norm,plain}[_scaled]_f32(x, u, post_gain, next_gain, x_codes, x_blocks, w, eps, scale)`:
+/// each row `x += rms(u) * post_gain` (`u` an update of the same width, `w` a multiple of 256), then, `scaled`, `x *=
+/// scale` (the layer's output scale), written back; then the activation blocks of `rms(x) * next_gain` ([`SandwichThen::Norm`])
+/// or of `x` ([`SandwichThen::Plain`], `next_gain` unread). Block `(256, 1, 1)`, grid [`row_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn gemma4_sandwich_f32(
+    target: Target,
+    then: SandwichThen,
+    scaled: bool,
+) -> Result<PtxKernel, EmitError> {
+    let name = format!(
+        "gemma4_sandwich_{}{}_f32",
+        if then == SandwichThen::Norm {
+            "norm"
+        } else {
+            "plain"
+        },
+        if scaled { "_scaled" } else { "" }
+    );
+    let mut k = KernelBuilder::new(target, &name)?;
+    k.exact_block([ROW_THREADS, 1, 1])?;
+    k.shared(64, 0);
+    for name in ["x", "u", "post_gain", "next_gain", "x_codes", "x_blocks"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("w", ArgKind::U32)?;
+    k.param("eps", ArgKind::F32)?;
+    k.param("scale", ArgKind::F32)?;
+    let (x, u, post_gain, next_gain) = (
+        k.ld_param("x")?,
+        k.ld_param("u")?,
+        k.ld_param("post_gain")?,
+        k.ld_param("next_gain")?,
+    );
+    let (codes, records) = (k.ld_param("x_codes")?, k.ld_param("x_blocks")?);
+    let (w, eps, scale) = (k.ld_param("w")?, k.ld_param("eps")?, k.ld_param("scale")?);
+    let (tid, lane, wid) = emit_thread(&mut k);
+    let r = regs(&mut k, RegClass::B32, 2);
+    let (row, i) = (r[0], r[1]);
+    let d = regs(&mut k, RegClass::B64, 4);
+    let (offset, at, x_at, u_at) = (d[0], d[1], d[2], d[3]);
+    let f = regs(&mut k, RegClass::F32, 5);
+    let (partial, v, g, xv, square) = (f[0], f[1], f[2], f[3], f[4]);
+    let more = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mul.wide.u32 {offset}, {row}, {w};"));
+    k.line(format!("shl.b64 {offset}, {offset}, 2;"));
+    k.line(format!("mov.b32 {partial}, 0f00000000;"));
+    k.line(format!("mov.u32 {i}, {tid};"));
+    k.label("SUM_UPDATE")?;
+    k.line(format!("mul.wide.u32 {u_at}, {i}, 4;"));
+    k.line(format!("add.u64 {u_at}, {u_at}, {offset};"));
+    k.line(format!("add.u64 {u_at}, {u_at}, {u};"));
+    k.line(format!("ld.global.f32 {v}, [{u_at}];"));
+    k.line(format!("mul.rn.f32 {v}, {v}, {v};"));
+    k.line(format!("add.rn.f32 {partial}, {partial}, {v};"));
+    k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@{more} bra SUM_UPDATE;"));
+    let inverse = emit_inverse(&mut k, partial, lane, wid, w, eps, 0);
+    // the state's update, written back, and the squares of the new state in each thread's order
+    let state_partial = k.reg(RegClass::F32);
+    k.line(format!("mov.b32 {state_partial}, 0f00000000;"));
+    k.line(format!("mov.u32 {i}, {tid};"));
+    k.label("UPDATE")?;
+    k.line(format!("mul.wide.u32 {u_at}, {i}, 4;"));
+    k.line(format!("add.u64 {x_at}, {u_at}, {offset};"));
+    k.line(format!("add.u64 {at}, {x_at}, {u};"));
+    k.line(format!("ld.global.f32 {v}, [{at}];"));
+    k.line(format!("add.u64 {at}, {u_at}, {post_gain};"));
+    k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
+    k.line(format!("add.u64 {x_at}, {x_at}, {x};"));
+    k.line(format!("ld.global.f32 {xv}, [{x_at}];"));
+    k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
+    k.line(format!("mul.rn.f32 {v}, {v}, {g};"));
+    k.line(format!("add.rn.f32 {xv}, {xv}, {v};"));
+    if scaled {
+        k.line(format!("mul.rn.f32 {xv}, {xv}, {scale};"));
+    }
+    k.line(format!("st.global.f32 [{x_at}], {xv};"));
+    match then {
+        SandwichThen::Norm => {
+            k.line(format!("mul.rn.f32 {square}, {xv}, {xv};"));
+            k.line(format!(
+                "add.rn.f32 {state_partial}, {state_partial}, {square};"
+            ));
+        }
+        SandwichThen::Plain => {
+            let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, i);
+            emit_q8_block(&mut k, xv, lane, code_at, record_at);
+        }
+    }
+    k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
+    k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+    k.line(format!("@{more} bra UPDATE;"));
+    if then == SandwichThen::Norm {
+        let inverse = emit_inverse(&mut k, state_partial, lane, wid, w, eps, 32);
+        k.line(format!("mov.u32 {i}, {tid};"));
+        k.label("QUANTISE")?;
+        k.line(format!("mul.wide.u32 {u_at}, {i}, 4;"));
+        k.line(format!("add.u64 {x_at}, {u_at}, {offset};"));
+        k.line(format!("add.u64 {x_at}, {x_at}, {x};"));
+        k.line(format!("ld.global.f32 {xv}, [{x_at}];"));
+        k.line(format!("add.u64 {at}, {u_at}, {next_gain};"));
+        k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
+        k.line(format!("mul.rn.f32 {xv}, {xv}, {inverse};"));
+        k.line(format!("mul.rn.f32 {xv}, {xv}, {g};"));
+        let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, i);
+        emit_q8_block(&mut k, xv, lane, code_at, record_at);
+        k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
+        k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
+        k.line(format!("@{more} bra QUANTISE;"));
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The host reference of [`gemma4_sandwich_f32`]'s state: `(x + rms(u) * post_gain) * scale`, `scale` where the layer
+/// ends.
+#[must_use]
+pub fn sandwich_reference(
+    x: &[f32],
+    u: &[f32],
+    post_gain: &[f32],
+    scale: Option<f32>,
+    epsilon: f32,
+) -> Vec<f32> {
+    let normed = super::rms_norm::rms_norm_reference(u, post_gain, epsilon);
+    x.iter()
+        .zip(&normed)
+        .map(|(x, n)| {
+            let sum = x + n;
+            scale.map_or(sum, |scale| sum * scale)
+        })
+        .collect()
+}
+
+/// Builds `gemma4_geglu_q8_f32(a, b, x_codes, x_blocks, w, a_row, b_row, m)`: for each of `m` rows the activation blocks
+/// of `gelu_tanh(a) * b` over `w` columns (a multiple of 32), `a`'s rows `a_row` values apart and `b`'s `b_row` (the
+/// feed-forward's gate and up, or the per-layer gate and its slice of the per-layer inputs). One warp a block; block
+/// `(128, 1, 1)`, grid [`geglu_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn gemma4_geglu_q8_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "gemma4_geglu_q8_f32")?;
+    k.exact_block([128, 1, 1])?;
+    for name in ["a", "b", "x_codes", "x_blocks"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["w", "a_row", "b_row", "m"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (a, b, codes, records) = (
+        k.ld_param("a")?,
+        k.ld_param("b")?,
+        k.ld_param("x_codes")?,
+        k.ld_param("x_blocks")?,
+    );
+    let (w, a_row, b_row, m) = (
+        k.ld_param("w")?,
+        k.ld_param("a_row")?,
+        k.ld_param("b_row")?,
+        k.ld_param("m")?,
+    );
+    let r = regs(&mut k, RegClass::B32, 7);
+    let (tid, lane, block, blocks, row, column, index) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+    let done = k.reg(RegClass::Pred);
+    let at = k.reg(RegClass::B64);
+    let f = regs(&mut k, RegClass::F32, 2);
+    let (x, up) = (f[0], f[1]);
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {block}, {tid}, 5;"));
+    k.line(format!("mov.u32 {index}, %ctaid.x;"));
+    k.line(format!("mad.lo.u32 {block}, {index}, 4, {block};"));
+    k.line(format!("shr.u32 {blocks}, {w}, 5;"));
+    k.line(format!("mul.lo.u32 {index}, {blocks}, {m};"));
+    k.line(format!("setp.ge.u32 {done}, {block}, {index};"));
+    k.line(format!("@{done} ret;"));
+    k.line(format!("div.u32 {row}, {block}, {blocks};"));
+    k.line(format!("rem.u32 {column}, {block}, {blocks};"));
+    k.line(format!("mad.lo.u32 {column}, {column}, 32, {lane};"));
+    k.line(format!("mad.lo.u32 {index}, {row}, {a_row}, {column};"));
+    k.line(format!("mad.wide.u32 {at}, {index}, 4, {a};"));
+    k.line(format!("ld.global.f32 {x}, [{at}];"));
+    k.line(format!("mad.lo.u32 {index}, {row}, {b_row}, {column};"));
+    k.line(format!("mad.wide.u32 {at}, {index}, 4, {b};"));
+    k.line(format!("ld.global.f32 {up}, [{at}];"));
+    let gelu = emit_gelu(&mut k, x);
+    k.line(format!("mul.rn.f32 {gelu}, {gelu}, {up};"));
+    let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, column);
+    emit_q8_block(&mut k, gelu, lane, code_at, record_at);
+    k.line("ret;");
+    k.finish()
+}
+
+/// Builds `gemma4_head_prep_h{head}_f32` (an owning layer's) or `gemma4_head_prep_h{head}_shared_f32` (a shared
+/// layer's), parameters `q, k, v, q_gain, k_gain, angles, q_out, k_out, v_out, q_heads, kv_heads, eps`, for heads of
+/// `head` (256 or 512) values: every query head normed with `q_gain` and turned, written `f32` to `q_out`
+/// (which may be `q`); where `owning`, every key head normed with `k_gain` and turned, and every value head normed
+/// without a gain, both rounded to `f16` into `k_out` and `v_out`. Row `r`'s angles are `angles[r * head ..]`: the
+/// `head / 2` cosines, then the sines. Block `(256, 1, 1)`, a head a block: grid [`head_prep_launch_config`].
+///
+/// # Errors
+/// A head other than 256 or 512 values, or a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn gemma4_head_prep_f32(
+    target: Target,
+    head: u32,
+    owning: bool,
+) -> Result<PtxKernel, EmitError> {
+    if head != 256 && head != 512 {
+        return Err(EmitError::BadOperand("a Gemma 4 head of 256 or 512 values"));
+    }
+    let name = format!(
+        "gemma4_head_prep_h{head}{}_f32",
+        if owning { "" } else { "_shared" }
+    );
+    let mut k = KernelBuilder::new(target, &name)?;
+    k.exact_block([ROW_THREADS, 1, 1])?;
+    // the warp sums, then the normed head where a 256-wide head's pairs cross threads
+    k.shared(32 + 4 * 256, 0);
+    for name in [
+        "q", "k", "v", "q_gain", "k_gain", "angles", "q_out", "k_out", "v_out",
+    ] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["q_heads", "kv_heads"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    k.param("eps", ArgKind::F32)?;
+    let (q, kk, v) = (k.ld_param("q")?, k.ld_param("k")?, k.ld_param("v")?);
+    let (q_gain, k_gain, angles) = (
+        k.ld_param("q_gain")?,
+        k.ld_param("k_gain")?,
+        k.ld_param("angles")?,
+    );
+    let (q_out, k_out, v_out) = (
+        k.ld_param("q_out")?,
+        k.ld_param("k_out")?,
+        k.ld_param("v_out")?,
+    );
+    let (q_heads, kv_heads, eps) = (
+        k.ld_param("q_heads")?,
+        k.ld_param("kv_heads")?,
+        k.ld_param("eps")?,
+    );
+    let (tid, lane, wid) = emit_thread(&mut k);
+    let r = regs(&mut k, RegClass::B32, 6);
+    let (all, row, index, heads, element, count) = (r[0], r[1], r[2], r[3], r[4], r[5]);
+    let p = regs(&mut k, RegClass::Pred, 4);
+    let (is_query, is_key, turns, is_value) = (p[0], p[1], p[2], p[3]);
+    let d = regs(&mut k, RegClass::B64, 4);
+    let (src, gain, out, at) = (d[0], d[1], d[2], d[3]);
+    let per_thread = (head / ROW_THREADS) as usize;
+    let values = regs(&mut k, RegClass::F32, per_thread);
+    let f = regs(&mut k, RegClass::F32, 4);
+    let (partial, square, g, unit) = (f[0], f[1], f[2], f[3]);
+    // block `b`: row `b / all`, head `b % all` of the query heads, then (owning) the key heads, then the value heads
+    k.line(format!("mov.u32 {all}, {q_heads};"));
+    if owning {
+        k.line(format!("mad.lo.u32 {all}, {kv_heads}, 2, {all};"));
+    }
+    k.line(format!("mov.u32 {index}, %ctaid.x;"));
+    k.line(format!("div.u32 {row}, {index}, {all};"));
+    k.line(format!("rem.u32 {index}, {index}, {all};"));
+    k.line(format!("setp.lt.u32 {is_query}, {index}, {q_heads};"));
+    k.line(format!("sub.u32 {element}, {index}, {q_heads};"));
+    k.line(format!("setp.lt.u32 {is_key}, {element}, {kv_heads};"));
+    k.line(format!("not.pred {is_value}, {is_query};"));
+    k.line(format!("and.pred {is_key}, {is_key}, {is_value};"));
+    k.line(format!("or.pred {turns}, {is_query}, {is_key};"));
+    k.line(format!("not.pred {is_value}, {turns};"));
+    // the head's place among its kind's heads of the row: `row * heads + index`
+    k.line(format!("mov.u32 {heads}, {kv_heads};"));
+    k.line(format!("@{is_query} mov.u32 {heads}, {q_heads};"));
+    k.line(format!("@!{is_query} mov.u32 {index}, {element};"));
+    k.line(format!("@{is_value} sub.u32 {index}, {index}, {kv_heads};"));
+    k.line(format!("mad.lo.u32 {index}, {row}, {heads}, {index};"));
+    k.line(format!("mul.lo.u32 {index}, {index}, {head};"));
+    k.line(format!("mov.u64 {src}, {v};"));
+    k.line(format!("@{is_key} mov.u64 {src}, {kk};"));
+    k.line(format!("@{is_query} mov.u64 {src}, {q};"));
+    k.line(format!("mov.u64 {gain}, {k_gain};"));
+    k.line(format!("@{is_query} mov.u64 {gain}, {q_gain};"));
+    k.line(format!("mov.b32 {partial}, 0f00000000;"));
+    for (j, value) in values.iter().enumerate() {
+        k.line(format!("add.u32 {element}, {tid}, {};", 256 * j));
+        k.line(format!("add.u32 {count}, {index}, {element};"));
+        k.line(format!("mad.wide.u32 {at}, {count}, 4, {src};"));
+        k.line(format!("ld.global.f32 {value}, [{at}];"));
+        k.line(format!("mul.rn.f32 {square}, {value}, {value};"));
+        k.line(format!("add.rn.f32 {partial}, {partial}, {square};"));
+    }
+    k.line(format!("mov.u32 {count}, {head};"));
+    let inverse = emit_inverse(&mut k, partial, lane, wid, count, eps, 0);
+    for (j, value) in values.iter().enumerate() {
+        k.line(format!("mul.rn.f32 {value}, {value}, {inverse};"));
+        k.line(format!("add.u32 {element}, {tid}, {};", 256 * j));
+        k.line(format!("mad.wide.u32 {at}, {element}, 4, {gain};"));
+        k.line(format!("@{turns} ld.global.nc.f32 {g}, [{at}];"));
+        k.line(format!("@{turns} mul.rn.f32 {value}, {value}, {g};"));
+    }
+    // the rotary of the query and key heads: pair `i`, elements `i` and `i + head / 2`
+    let c = regs(&mut k, RegClass::F32, 4);
+    let (cosine, sine, lo, hi) = (c[0], c[1], c[2], c[3]);
+    let pair = k.reg(RegClass::B32);
+    let (low_half, turn_low, turn_high) = (
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    k.line(format!("mul.lo.u32 {count}, {row}, {head};"));
+    k.line(format!("mad.wide.u32 {at}, {count}, 4, {angles};"));
+    if head == 512 {
+        // thread `t` holds both elements of pair `t`
+        k.line(format!("@{turns} mad.wide.u32 {at}, {tid}, 4, {at};"));
+        k.line(format!("@{turns} ld.global.nc.f32 {cosine}, [{at}];"));
+        k.line(format!("@{turns} ld.global.nc.f32 {sine}, [{at}+1024];"));
+        k.line(format!(
+            "@{turns} mul.rn.f32 {lo}, {}, {cosine};",
+            values[0]
+        ));
+        k.line(format!("@{turns} mul.rn.f32 {hi}, {}, {sine};", values[1]));
+        k.line(format!("@{turns} sub.rn.f32 {lo}, {lo}, {hi};"));
+        k.line(format!(
+            "@{turns} mul.rn.f32 {hi}, {}, {cosine};",
+            values[1]
+        ));
+        k.line(format!(
+            "@{turns} mul.rn.f32 {unit}, {}, {sine};",
+            values[0]
+        ));
+        k.line(format!("@{turns} add.rn.f32 {hi}, {hi}, {unit};"));
+        k.line(format!("@{turns} mov.b32 {}, {lo};", values[0]));
+        k.line(format!("@{turns} mov.b32 {}, {hi};", values[1]));
+    } else {
+        // the pair's other element is in thread `t ^ 128`, through shared memory
+        let (mine, other) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+        k.line(format!("mov.u32 {mine}, smem;"));
+        k.line(format!("add.u32 {mine}, {mine}, 32;"));
+        k.line(format!("xor.b32 {other}, {tid}, 128;"));
+        k.line(format!("mad.lo.u32 {other}, {other}, 4, {mine};"));
+        k.line(format!("mad.lo.u32 {mine}, {tid}, 4, {mine};"));
+        k.line(format!("st.shared.f32 [{mine}], {};", values[0]));
+        k.line("bar.sync 0;");
+        k.line(format!("ld.shared.f32 {unit}, [{other}];"));
+        k.line(format!("and.b32 {pair}, {tid}, 127;"));
+        k.line(format!("setp.lt.u32 {low_half}, {tid}, 128;"));
+        k.line(format!("and.pred {turn_low}, {turns}, {low_half};"));
+        k.line(format!("not.pred {low_half}, {low_half};"));
+        k.line(format!("and.pred {turn_high}, {turns}, {low_half};"));
+        k.line(format!("@{turns} mad.wide.u32 {at}, {pair}, 4, {at};"));
+        k.line(format!("@{turns} ld.global.nc.f32 {cosine}, [{at}];"));
+        k.line(format!("@{turns} ld.global.nc.f32 {sine}, [{at}+512];"));
+        // the low element: lo c - hi s; the high one: hi c + lo s
+        k.line(format!(
+            "@{turns} mul.rn.f32 {lo}, {}, {cosine};",
+            values[0]
+        ));
+        k.line(format!("@{turns} mul.rn.f32 {hi}, {unit}, {sine};"));
+        k.line(format!("@{turn_low} sub.rn.f32 {lo}, {lo}, {hi};"));
+        k.line(format!("@{turn_high} add.rn.f32 {lo}, {lo}, {hi};"));
+        k.line(format!("@{turns} mov.b32 {}, {lo};", values[0]));
+    }
+    // the outputs: a query head `f32`, a key or value head rounded to `f16`
+    let half = k.reg(RegClass::B16);
+    k.line(format!("mov.u64 {out}, {v_out};"));
+    k.line(format!("@{is_key} mov.u64 {out}, {k_out};"));
+    for (j, value) in values.iter().enumerate() {
+        k.line(format!("add.u32 {element}, {tid}, {};", 256 * j));
+        k.line(format!("add.u32 {count}, {index}, {element};"));
+        k.line(format!("mad.wide.u32 {at}, {count}, 4, {q_out};"));
+        k.line(format!("@{is_query} st.global.f32 [{at}], {value};"));
+        k.line(format!("mad.wide.u32 {at}, {count}, 2, {out};"));
+        k.line(format!("cvt.rn.f16.f32 {half}, {value};"));
+        k.line(format!("@!{is_query} st.global.b16 [{at}], {half};"));
+    }
+    k.line("ret;");
+    k.finish()
+}
+
+/// The host reference of one head through [`gemma4_head_prep_f32`]: normed (`gain` `None` for a value head) and,
+/// where `angles` is given (the head's cosines, then its sines), turned.
+#[must_use]
+pub fn head_reference(
+    head: &[f32],
+    gain: Option<&[f32]>,
+    angles: Option<&[f32]>,
+    epsilon: f32,
+) -> Vec<f32> {
+    let ones = vec![1.0_f32; head.len()];
+    let mut normed = super::rms_norm::rms_norm_reference(head, gain.unwrap_or(&ones), epsilon);
+    if let Some(angles) = angles {
+        let half = head.len() / 2;
+        let (cosines, sines) = angles.split_at(half);
+        for i in 0..half {
+            let (lo, hi) = (normed[i], normed[i + half]);
+            normed[i] = lo * cosines[i] - hi * sines[i];
+            normed[i + half] = hi * cosines[i] + lo * sines[i];
+        }
+    }
+    normed
+}
+
+/// The constants of the per-layer inputs, as the CPU forms them: the projection's scale `hidden^-1/2`, the table's
+/// `sqrt(per_layer)` and the sum's `2^-1/2`, each in `f64` rounded once.
+#[must_use]
+pub fn per_layer_constants(hidden: usize, per_layer: usize) -> [f32; 3] {
+    [
+        (1.0 / (hidden as f64).sqrt()) as f32,
+        (per_layer as f64).sqrt() as f32,
+        std::f64::consts::FRAC_1_SQRT_2 as f32,
+    ]
+}
+
+/// Builds `gemma4_per_layer_inputs_f32(projected, table, gain, out, eps, scale, token_scale, half)`: for each slice of
+/// [`PER_LAYER_WIDTH`] values (a row's layers one after another), `out = (rms(projected * scale) * gain + T *
+/// token_scale) * half`, `projected` the per-layer projection's output and `T` the row's table row as
+/// `kquant_q6k_gather_f32` gathers it, both laid out as `out`. Block `(256, 1, 1)` a slice, grid
+/// [`per_layer_launch_config`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn gemma4_per_layer_inputs_f32(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "gemma4_per_layer_inputs_f32")?;
+    k.exact_block([ROW_THREADS, 1, 1])?;
+    k.shared(32, 0);
+    for name in ["projected", "table", "gain", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["eps", "scale", "token_scale", "half"] {
+        k.param(name, ArgKind::F32)?;
+    }
+    let (projected, table, gain, out) = (
+        k.ld_param("projected")?,
+        k.ld_param("table")?,
+        k.ld_param("gain")?,
+        k.ld_param("out")?,
+    );
+    let (eps, scale, token_scale, half) = (
+        k.ld_param("eps")?,
+        k.ld_param("scale")?,
+        k.ld_param("token_scale")?,
+        k.ld_param("half")?,
+    );
+    let (tid, lane, wid) = emit_thread(&mut k);
+    let r = regs(&mut k, RegClass::B32, 2);
+    let (slice, index) = (r[0], r[1]);
+    let at = k.reg(RegClass::B64);
+    let f = regs(&mut k, RegClass::F32, 4);
+    let (value, partial, g, entry) = (f[0], f[1], f[2], f[3]);
+    let count = k.reg(RegClass::B32);
+    // slice `b`'s values at `256 b`
+    k.line(format!("mov.u32 {slice}, %ctaid.x;"));
+    k.line(format!(
+        "mad.lo.u32 {index}, {slice}, {PER_LAYER_WIDTH}, {tid};"
+    ));
+    k.line(format!("mad.wide.u32 {at}, {index}, 4, {projected};"));
+    k.line(format!("ld.global.f32 {value}, [{at}];"));
+    k.line(format!("mul.rn.f32 {value}, {value}, {scale};"));
+    k.line(format!("mul.rn.f32 {partial}, {value}, {value};"));
+    k.line(format!("mov.u32 {count}, {PER_LAYER_WIDTH};"));
+    let inverse = emit_inverse(&mut k, partial, lane, wid, count, eps, 0);
+    k.line(format!("mad.wide.u32 {at}, {tid}, 4, {gain};"));
+    k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
+    k.line(format!("mul.rn.f32 {value}, {value}, {inverse};"));
+    k.line(format!("mul.rn.f32 {value}, {value}, {g};"));
+    k.line(format!("mad.wide.u32 {at}, {index}, 4, {table};"));
+    k.line(format!("ld.global.f32 {entry}, [{at}];"));
+    k.line(format!("mul.rn.f32 {entry}, {entry}, {token_scale};"));
+    k.line(format!("add.rn.f32 {value}, {value}, {entry};"));
+    k.line(format!("mul.rn.f32 {value}, {value}, {half};"));
+    k.line(format!("mad.wide.u32 {at}, {index}, 4, {out};"));
+    k.line(format!("st.global.f32 [{at}], {value};"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// The host reference of [`gemma4_per_layer_inputs_f32`] for one slice: `projected` and `table` its 256 values each,
+/// `constants` [`per_layer_constants`].
+#[must_use]
+pub fn per_layer_reference(
+    projected: &[f32],
+    table: &[f32],
+    gain: &[f32],
+    epsilon: f32,
+    constants: [f32; 3],
+) -> Vec<f32> {
+    let [scale, token_scale, half] = constants;
+    let scaled: Vec<f32> = projected.iter().map(|value| value * scale).collect();
+    let normed = super::rms_norm::rms_norm_reference(&scaled, gain, epsilon);
+    normed
+        .iter()
+        .zip(table)
+        .map(|(normed, table)| (normed + table * token_scale) * half)
+        .collect()
+}
+
+/// The launch of a row kernel ([`gemma4_norm_q8_f32`], [`gemma4_sandwich_f32`]) for `m` rows of `w` values.
+#[must_use]
+pub fn row_launch_config(w: u32, m: u32) -> Option<LaunchConfig> {
+    (w > 0
+        && w.is_multiple_of(ROW_THREADS)
+        && m > 0
+        && u64::from(w) * u64::from(m) <= u64::from(u32::MAX) / 4)
+        .then_some(LaunchConfig {
+            grid: [m, 1, 1],
+            block: [ROW_THREADS, 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
+/// The launch of [`gemma4_geglu_q8_f32`] for `m` rows of `w` columns whose inputs are `a_row` and `b_row` apart.
+#[must_use]
+pub fn geglu_launch_config(w: u32, m: u32, a_row: u32, b_row: u32) -> Option<LaunchConfig> {
+    let blocks = u64::from(w / 32) * u64::from(m);
+    let reach = u64::from(m) * u64::from(a_row.max(b_row).max(w));
+    (w > 0
+        && w.is_multiple_of(32)
+        && m > 0
+        && a_row >= w
+        && b_row >= w
+        && reach <= u64::from(u32::MAX) / 4)
+        .then(|| LaunchConfig {
+            grid: [blocks.div_ceil(4) as u32, 1, 1],
+            block: [128, 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
+/// The launch of [`gemma4_head_prep_f32`] for `m` rows of `q_heads` query heads and, `owning`, `kv_heads` key and value
+/// heads of `head` values.
+#[must_use]
+pub fn head_prep_launch_config(
+    m: u32,
+    q_heads: u32,
+    kv_heads: u32,
+    owning: bool,
+    head: u32,
+) -> Option<LaunchConfig> {
+    let heads = u64::from(q_heads) + if owning { 2 * u64::from(kv_heads) } else { 0 };
+    let blocks = u64::from(m) * heads;
+    let values = u64::from(m) * u64::from(q_heads.max(kv_heads)) * u64::from(head);
+    ((head == 256 || head == 512)
+        && m > 0
+        && q_heads > 0
+        && (!owning || kv_heads > 0)
+        && blocks <= u64::from(u32::MAX)
+        && values <= u64::from(u32::MAX) / 4)
+        .then_some(LaunchConfig {
+            grid: [blocks as u32, 1, 1],
+            block: [ROW_THREADS, 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
+/// The launch of [`gemma4_per_layer_inputs_f32`] for `m` rows of `layers` slices of `per_layer` values; `None` unless
+/// a slice is [`PER_LAYER_WIDTH`] values, one a thread.
+#[must_use]
+pub fn per_layer_launch_config(m: u32, layers: u32, per_layer: u32) -> Option<LaunchConfig> {
+    let slices = u64::from(m) * u64::from(layers);
+    (per_layer == PER_LAYER_WIDTH
+        && slices > 0
+        && slices * u64::from(PER_LAYER_WIDTH) <= u64::from(u32::MAX) / 4)
+        .then_some(LaunchConfig {
+            grid: [slices as u32, 1, 1],
+            block: [ROW_THREADS, 1, 1],
+            dynamic_shared_bytes: 0,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gelu_holds_the_tanh_form_within_its_rounding() {
+        // the `f32` definition against the `f64` formula over a sweep of magnitudes and signs
+        let mut worst = 0.0_f64;
+        for step in -40_000..=40_000 {
+            let x = step as f32 * 2.5e-4;
+            let exact = {
+                let x = f64::from(x);
+                0.5 * x * (1.0 + (0.797_884_560_802_865_4 * (x + 0.044_715 * x * x * x)).tanh())
+            };
+            let got = f64::from(gelu_tanh_reference(x));
+            worst = worst.max((got - exact).abs() / exact.abs().max(1e-3));
+        }
+        println!(
+            "the f32 GELU against the f64 tanh formula over [-10, 10] by 2.5e-4: worst |error| / max(|exact|, 1e-3) {worst:e}"
+        );
+        assert!(worst < 2e-6, "worst relative error {worst}");
+        assert!(gelu_tanh_reference(f32::NAN).is_nan());
+        assert_eq!(gelu_tanh_reference(100.0), 100.0);
+        assert!(gelu_tanh_reference(-100.0).abs() < 1e-30);
+    }
+
+    #[test]
+    fn the_kernels_build_without_a_fused_step_but_the_exp() {
+        for kernel in [
+            gemma4_norm_q8_f32(Target::Sm86, false),
+            gemma4_norm_q8_f32(Target::Sm86, true),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false),
+            gemma4_head_prep_f32(Target::Sm86, 256, true),
+            gemma4_head_prep_f32(Target::Sm86, 512, false),
+            gemma4_per_layer_inputs_f32(Target::Sm86),
+        ] {
+            let kernel = kernel.expect("kernel");
+            assert!(
+                !kernel.image.text().contains("fma"),
+                "{}",
+                kernel.descriptor.name
+            );
+        }
+        let geglu = gemma4_geglu_q8_f32(Target::Sm86).expect("geglu");
+        // the exp's nine `fma.rn` and nothing else fused
+        assert_eq!(geglu.image.text().matches("fma.rn.f32").count(), 9);
+        assert!(gemma4_head_prep_f32(Target::Sm86, 128, true).is_err());
+    }
+
+    #[test]
+    fn the_launches_hold_the_shapes() {
+        assert_eq!(row_launch_config(1536, 7).expect("rows").grid, [7, 1, 1]);
+        assert!(row_launch_config(1000, 7).is_none());
+        assert_eq!(
+            geglu_launch_config(6144, 3, 6144, 6144)
+                .expect("geglu")
+                .grid,
+            [144, 1, 1]
+        );
+        assert_eq!(
+            geglu_launch_config(256, 2, 256, 35 * 256)
+                .expect("per-layer gate")
+                .grid,
+            [4, 1, 1]
+        );
+        assert!(geglu_launch_config(256, 2, 128, 256).is_none());
+        assert_eq!(
+            head_prep_launch_config(3, 8, 1, true, 256)
+                .expect("heads")
+                .grid,
+            [30, 1, 1]
+        );
+        assert_eq!(
+            head_prep_launch_config(3, 8, 1, false, 512)
+                .expect("shared")
+                .grid,
+            [24, 1, 1]
+        );
+        assert_eq!(
+            per_layer_launch_config(2, 35, 256).expect("slices").grid,
+            [70, 1, 1]
+        );
+        assert!(per_layer_launch_config(2, 35, 128).is_none());
+    }
+}

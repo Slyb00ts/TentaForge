@@ -1,0 +1,501 @@
+// =============================================================================
+// File: sm86_gemma4_block.rs
+// Description: The Gemma 4 block's kernels on a card answer their host references bit for bit: the norms that feed a
+//              Q4_0 product (their activation blocks the CPU oracle's quantiser's), the sandwich norms and the output
+//              scale, the tanh GeGLU, the head norms and the rotary, and the per-layer inputs.
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test sm86_gemma4_block -- --ignored --test-threads=1
+// =============================================================================
+
+#![cfg(any(target_os = "linux", windows))]
+
+use std::sync::Arc;
+use tenta_backend_cpu::gemma4_oracle;
+use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
+use tenta_backend_nvidia::emitter::PtxKernel;
+use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::{
+    PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference, gemma4_geglu_q8_f32,
+    gemma4_head_prep_f32, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32, gemma4_sandwich_f32,
+    head_prep_launch_config, head_reference, per_layer_constants, per_layer_launch_config,
+    per_layer_reference, row_launch_config, sandwich_reference,
+};
+use tenta_backend_nvidia::emitter::kernels::rms_norm::rms_norm_reference;
+use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
+
+/// Gemma 4's norm epsilon.
+const EPS: f32 = 1e-6;
+
+struct Draw(u32);
+
+impl Draw {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+
+    /// A value of either sign between 2^-6 and 4.
+    fn value(&mut self) -> f32 {
+        let bits = self.next();
+        let magnitude =
+            (1.0 + (bits & 0xffff) as f32 / 65_536.0) * 2f32.powi((bits >> 16) as i32 % 8 - 6);
+        if bits >> 31 == 1 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+
+    /// A gain near one.
+    fn gain(&mut self) -> f32 {
+        0.5 + (self.next() & 0xffff) as f32 / 65_536.0
+    }
+
+    fn values(&mut self, count: usize) -> Vec<f32> {
+        (0..count).map(|_| self.value()).collect()
+    }
+
+    fn gains(&mut self, count: usize) -> Vec<f32> {
+        (0..count).map(|_| self.gain()).collect()
+    }
+}
+
+struct Bench {
+    card: Arc<Card>,
+    target: Target,
+}
+
+impl Bench {
+    fn load(&self, ptx: PtxKernel) -> (Arc<LoadedModule>, Function) {
+        let module = self.card.load_ptx(ptx.image.text()).expect("module");
+        let function = module.function(&ptx.descriptor.name).expect("function");
+        (module, function)
+    }
+
+    fn upload(&self, data: &[u8]) -> DeviceBuffer {
+        let buffer = self.card.alloc(data.len().max(4)).expect("alloc");
+        buffer.write(data).expect("write");
+        buffer
+    }
+
+    fn floats(&self, values: &[f32]) -> DeviceBuffer {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.upload(&bytes)
+    }
+
+    fn zeros(&self, bytes: usize) -> DeviceBuffer {
+        self.upload(&vec![0_u8; bytes])
+    }
+
+    fn run(&self, function: &Function, config: LaunchConfig, args: &[Arg<'_>]) {
+        function
+            .launch(
+                config.grid,
+                config.block,
+                config.dynamic_shared_bytes,
+                args,
+                None,
+            )
+            .expect("launch");
+        self.card.synchronize().expect("sync");
+    }
+}
+
+fn read_bytes(buffer: &DeviceBuffer, count: usize) -> Vec<u8> {
+    let mut out = vec![0_u8; count];
+    buffer.read(&mut out).expect("read");
+    out
+}
+
+fn read_floats(buffer: &DeviceBuffer, count: usize) -> Vec<f32> {
+    read_bytes(buffer, count * 4)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+fn bits(value: f32) -> Arg<'static> {
+    Arg::U32(value.to_bits())
+}
+
+/// The card's activation blocks of `rows` rows of `columns` against the CPU oracle's quantiser of `expected`.
+fn assert_blocks(
+    what: &str,
+    codes: &DeviceBuffer,
+    records: &DeviceBuffer,
+    expected: &[f32],
+    rows: usize,
+    columns: usize,
+) {
+    let (want_codes, want_scales) =
+        gemma4_oracle::q8_blocks(expected, rows, columns).expect("oracle blocks");
+    let got_codes = read_bytes(codes, rows * columns);
+    let differing = got_codes
+        .iter()
+        .zip(&want_codes)
+        .filter(|(a, b)| **a != **b as u8)
+        .count();
+    assert_eq!(differing, 0, "{what}: {differing} codes differ");
+    let got_records = read_bytes(records, rows * columns / 32 * 8);
+    for (block, record) in got_records.as_chunks::<8>().0.iter().enumerate() {
+        let scale = f32::from_le_bytes(record[..4].try_into().expect("four"));
+        let sum = i32::from_le_bytes(record[4..].try_into().expect("four"));
+        assert_eq!(
+            scale.to_bits(),
+            want_scales[block].to_bits(),
+            "{what}: block {block}'s scale"
+        );
+        let own: i32 = want_codes[block * 32..block * 32 + 32]
+            .iter()
+            .map(|&c| i32::from(c))
+            .sum();
+        assert_eq!(sum, own, "{what}: block {block}'s code sum");
+    }
+}
+
+fn assert_floats(what: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    let differing: Vec<usize> = got
+        .iter()
+        .zip(want)
+        .enumerate()
+        .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        differing.is_empty(),
+        "{what}: {} values differ, the first at {} ({} against {})",
+        differing.len(),
+        differing[0],
+        got[differing[0]],
+        want[differing[0]]
+    );
+}
+
+fn bench() -> Bench {
+    let card = Driver::load().expect("driver").open(0).expect("card");
+    let target = Target::of_capability(card.info().compute_capability).expect("a known card");
+    Bench { card, target }
+}
+
+/// **The norms that feed a product answer the reference's rows and the oracle's quantiser** (ignored: a card): the
+/// plain norm and the entry's (the embedding scale first, written back), and the sandwich's three junctions (after the
+/// attention, after the feed-forward, at a layer's end with its output scale).
+#[test]
+#[ignore = "a card"]
+fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
+    let bench = bench();
+    let mut draw = Draw(0x9e37_79b9);
+    for (w, m) in [(1536_usize, 1_usize), (1536, 7), (2560, 3)] {
+        let x = draw.values(w * m);
+        let u = draw.values(w * m);
+        let (gain, next_gain) = (draw.gains(w), draw.gains(w));
+        let config = row_launch_config(w as u32, m as u32).expect("rows");
+        for entry in [false, true] {
+            let (_module, function) =
+                bench.load(gemma4_norm_q8_f32(bench.target, entry).expect("norm"));
+            let (xb, gb) = (bench.floats(&x), bench.floats(&gain));
+            let (codes, records) = (bench.zeros(w * m), bench.zeros(w * m / 32 * 8));
+            let scale = 39.191_835_f32;
+            let mut args = vec![
+                Arg::Ptr(&xb),
+                Arg::Ptr(&gb),
+                Arg::Ptr(&codes),
+                Arg::Ptr(&records),
+                Arg::U32(w as u32),
+                bits(EPS),
+            ];
+            if entry {
+                args.push(bits(scale));
+            }
+            bench.run(&function, config, &args);
+            let state: Vec<f32> = if entry {
+                x.iter().map(|v| v * scale).collect()
+            } else {
+                x.clone()
+            };
+            let normed: Vec<f32> = state
+                .chunks_exact(w)
+                .flat_map(|row| rms_norm_reference(row, &gain, EPS))
+                .collect();
+            let what = format!("norm {w}x{m} entry {entry}");
+            assert_floats(&what, &read_floats(&xb, w * m), &state);
+            assert_blocks(&what, &codes, &records, &normed, m, w);
+        }
+        for (then, scaled) in [
+            (SandwichThen::Norm, false),
+            (SandwichThen::Norm, true),
+            (SandwichThen::Plain, false),
+        ] {
+            let (_module, function) =
+                bench.load(gemma4_sandwich_f32(bench.target, then, scaled).expect("sandwich"));
+            let (xb, ub, pb, nb) = (
+                bench.floats(&x),
+                bench.floats(&u),
+                bench.floats(&gain),
+                bench.floats(&next_gain),
+            );
+            let (codes, records) = (bench.zeros(w * m), bench.zeros(w * m / 32 * 8));
+            let scale = 0.712_5_f32;
+            bench.run(
+                &function,
+                config,
+                &[
+                    Arg::Ptr(&xb),
+                    Arg::Ptr(&ub),
+                    Arg::Ptr(&pb),
+                    Arg::Ptr(&nb),
+                    Arg::Ptr(&codes),
+                    Arg::Ptr(&records),
+                    Arg::U32(w as u32),
+                    bits(EPS),
+                    bits(scale),
+                ],
+            );
+            let state: Vec<f32> = x
+                .chunks_exact(w)
+                .zip(u.chunks_exact(w))
+                .flat_map(|(x, u)| sandwich_reference(x, u, &gain, scaled.then_some(scale), EPS))
+                .collect();
+            let fed: Vec<f32> = match then {
+                SandwichThen::Norm => state
+                    .chunks_exact(w)
+                    .flat_map(|row| rms_norm_reference(row, &next_gain, EPS))
+                    .collect(),
+                SandwichThen::Plain => state.clone(),
+            };
+            let what = format!("sandwich {then:?} scaled {scaled} {w}x{m}");
+            assert_floats(&what, &read_floats(&xb, w * m), &state);
+            assert_blocks(&what, &codes, &records, &fed, m, w);
+        }
+        println!("{w} by {m}: the norms and the sandwiches answer their references");
+    }
+}
+
+/// **The tanh GeGLU answers its reference** (ignored: a card): the feed-forward's gate and up, and the per-layer gate
+/// against its slice of the per-layer inputs (rows 35 slices apart), quantised for the next product.
+#[test]
+#[ignore = "a card"]
+fn the_geglu_answers_its_reference_bit_for_bit() {
+    let bench = bench();
+    let (_module, function) = bench.load(gemma4_geglu_q8_f32(bench.target).expect("geglu"));
+    let mut draw = Draw(0x2545_f491);
+    let layers = 35_usize;
+    // `(w, m, a_row, b_row, layer)`: the feed-forward, and the per-layer gate inside a wider row of its own
+    for (w, m, a_row, b_row, layer) in [
+        (6144_usize, 1_usize, 6144_usize, 6144_usize, 0_usize),
+        (12288, 5, 12288, 12288, 0),
+        (256, 3, 384, layers * 256, 17),
+    ] {
+        let a = draw.values(a_row * m);
+        let b = draw.values(b_row * m);
+        let (ab, bb) = (bench.floats(&a), bench.floats(&b));
+        let b_at = bb
+            .view(layer * 256 * 4, (b_row * m - layer * 256) * 4)
+            .expect("view");
+        let (codes, records) = (bench.zeros(w * m), bench.zeros(w * m / 32 * 8));
+        let config = geglu_launch_config(w as u32, m as u32, a_row as u32, b_row as u32)
+            .expect("geglu launch");
+        bench.run(
+            &function,
+            config,
+            &[
+                Arg::Ptr(&ab),
+                Arg::View(&b_at),
+                Arg::Ptr(&codes),
+                Arg::Ptr(&records),
+                Arg::U32(w as u32),
+                Arg::U32(a_row as u32),
+                Arg::U32(b_row as u32),
+                Arg::U32(m as u32),
+            ],
+        );
+        let product: Vec<f32> = (0..m)
+            .flat_map(|row| {
+                let (a, b) = (&a, &b);
+                (0..w).map(move |column| {
+                    gelu_tanh_reference(a[row * a_row + column])
+                        * b[row * b_row + layer * 256 + column]
+                })
+            })
+            .collect();
+        assert_blocks(&format!("geglu {w}x{m}"), &codes, &records, &product, m, w);
+        println!("geglu {w} by {m}: the reference's blocks");
+    }
+}
+
+/// **The head norms and the rotary answer their reference** (ignored: a card): a sliding layer's 256-wide heads and a
+/// full layer's 512-wide ones, an owning layer's queries, keys and values and a shared layer's queries alone; keys and
+/// values rounded to `f16`.
+#[test]
+#[ignore = "a card"]
+fn the_head_preparation_answers_its_reference_bit_for_bit() {
+    let bench = bench();
+    let mut draw = Draw(0x1234_5678);
+    let m = 3_usize;
+    // E2B's eight query heads and one key/value head, and a layout of two key/value heads
+    for (head, owning, q_heads, kv_heads) in [
+        (256_usize, true, 8_usize, 1_usize),
+        (256, false, 8, 1),
+        (512, true, 8, 1),
+        (512, false, 8, 1),
+        (256, true, 4, 2),
+        (512, true, 4, 2),
+    ] {
+        let (_module, function) =
+            bench.load(gemma4_head_prep_f32(bench.target, head as u32, owning).expect("head prep"));
+        let q = draw.values(m * q_heads * head);
+        let k = draw.values(m * kv_heads * head);
+        let v = draw.values(m * kv_heads * head);
+        let (q_gain, k_gain) = (draw.gains(head), draw.gains(head));
+        // a row's angles: cosines then sines of a position's pairs
+        let angles: Vec<f32> = (0..m)
+            .flat_map(|row| {
+                let half = head / 2;
+                let turn = move |pair: usize| {
+                    (row * 7 + 3) as f64 * 10_000_f64.powf(-2.0 * pair as f64 / head as f64)
+                };
+                (0..half)
+                    .map(move |pair| turn(pair).cos() as f32)
+                    .chain((0..half).map(move |pair| turn(pair).sin() as f32))
+            })
+            .collect();
+        let (qb, kb, vb) = (bench.floats(&q), bench.floats(&k), bench.floats(&v));
+        let (qg, kg, ab) = (
+            bench.floats(&q_gain),
+            bench.floats(&k_gain),
+            bench.floats(&angles),
+        );
+        let q_out = bench.zeros(q.len() * 4);
+        let (k_out, v_out) = (bench.zeros(k.len() * 2), bench.zeros(v.len() * 2));
+        let config = head_prep_launch_config(
+            m as u32,
+            q_heads as u32,
+            kv_heads as u32,
+            owning,
+            head as u32,
+        )
+        .expect("head launch");
+        bench.run(
+            &function,
+            config,
+            &[
+                Arg::Ptr(&qb),
+                Arg::Ptr(&kb),
+                Arg::Ptr(&vb),
+                Arg::Ptr(&qg),
+                Arg::Ptr(&kg),
+                Arg::Ptr(&ab),
+                Arg::Ptr(&q_out),
+                Arg::Ptr(&k_out),
+                Arg::Ptr(&v_out),
+                Arg::U32(q_heads as u32),
+                Arg::U32(kv_heads as u32),
+                bits(EPS),
+            ],
+        );
+        let row_angles = |row: usize| &angles[row * head..(row + 1) * head];
+        let want_q: Vec<f32> = q
+            .chunks_exact(head)
+            .enumerate()
+            .flat_map(|(index, one)| {
+                head_reference(one, Some(&q_gain), Some(row_angles(index / q_heads)), EPS)
+            })
+            .collect();
+        let what = format!("head {head} owning {owning} heads {q_heads}/{kv_heads}");
+        assert_floats(
+            &format!("{what} queries"),
+            &read_floats(&q_out, q.len()),
+            &want_q,
+        );
+        if owning {
+            for (name, values, gain, turned, out) in [
+                ("keys", &k, Some(&k_gain[..]), true, &k_out),
+                ("values", &v, None, false, &v_out),
+            ] {
+                let want: Vec<u16> = values
+                    .chunks_exact(head)
+                    .enumerate()
+                    .flat_map(|(index, one)| {
+                        head_reference(one, gain, turned.then(|| row_angles(index / kv_heads)), EPS)
+                    })
+                    .map(tenta_quant::f32_to_fp16)
+                    .collect();
+                let got: Vec<u16> = read_bytes(out, values.len() * 2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|half| u16::from_le_bytes(*half))
+                    .collect();
+                let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "{what} {name}: {differing} halves differ");
+            }
+        } else {
+            // a shared layer writes no key or value
+            assert!(
+                read_bytes(&k_out, k.len() * 2).iter().all(|&b| b == 0),
+                "{what}: keys written"
+            );
+            assert!(
+                read_bytes(&v_out, v.len() * 2).iter().all(|&b| b == 0),
+                "{what}: values written"
+            );
+        }
+        println!("{what}: the reference's heads");
+    }
+}
+
+/// **The per-layer inputs answer their reference** (ignored: a card): E2B's 35 slices a row, the projection scaled
+/// and normed, the gathered table row scaled, summed and halved by the CPU's constants.
+#[test]
+#[ignore = "a card"]
+fn the_per_layer_inputs_answer_their_reference_bit_for_bit() {
+    let bench = bench();
+    let (_module, function) =
+        bench.load(gemma4_per_layer_inputs_f32(bench.target).expect("per-layer"));
+    let mut draw = Draw(0x0bad_cafe);
+    let (layers, width) = (35_usize, PER_LAYER_WIDTH as usize);
+    let constants = per_layer_constants(1536, width);
+    for m in [1_usize, 4] {
+        let projected = draw.values(m * layers * width);
+        let table = draw.values(m * layers * width);
+        let gain = draw.gains(width);
+        let (pb, tb, gb) = (
+            bench.floats(&projected),
+            bench.floats(&table),
+            bench.floats(&gain),
+        );
+        let out = bench.zeros(projected.len() * 4);
+        let config = per_layer_launch_config(m as u32, layers as u32, width as u32)
+            .expect("per-layer launch");
+        bench.run(
+            &function,
+            config,
+            &[
+                Arg::Ptr(&pb),
+                Arg::Ptr(&tb),
+                Arg::Ptr(&gb),
+                Arg::Ptr(&out),
+                bits(EPS),
+                bits(constants[0]),
+                bits(constants[1]),
+                bits(constants[2]),
+            ],
+        );
+        let want: Vec<f32> = projected
+            .chunks_exact(width)
+            .zip(table.chunks_exact(width))
+            .flat_map(|(projected, table)| {
+                per_layer_reference(projected, table, &gain, EPS, constants)
+            })
+            .collect();
+        assert_floats(
+            &format!("per-layer {m}"),
+            &read_floats(&out, projected.len()),
+            &want,
+        );
+        println!("{m} rows of {layers} slices: the reference's per-layer inputs");
+    }
+}
