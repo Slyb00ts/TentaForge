@@ -5307,6 +5307,9 @@ fn is_qwen(
         | tenta_serving::FrozenModelProfile::EmbeddingGemma2Mlx8Bit => true,
         // The post-norm encoder (kind 15) holds no prefix store, as the other encoders hold none.
         tenta_serving::FrozenModelProfile::PolishRerankerRobertaV3F32 => true,
+        // Gemma 4's text block is the mixed engine's, schedule class 1 with no recurrence (ADR-0016
+        // amendment of 2026-12-02); its resident profile refuses the load until that engine lands.
+        tenta_serving::FrozenModelProfile::Gemma4E2bQatQ4_0 => true,
     })
 }
 
@@ -7961,6 +7964,7 @@ fn measurement_label(profile: FrozenModelProfile) -> io::Result<EnvironmentLabel
         FrozenModelProfile::EmbeddingGemma2Mlx6Bit => "embeddinggemma-2-mlx-6bit",
         FrozenModelProfile::EmbeddingGemma2Mlx8Bit => "embeddinggemma-2-mlx-8bit",
         FrozenModelProfile::PolishRerankerRobertaV3F32 => "polish-reranker-roberta-v3",
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => "gemma-4-e2b-qat-q4-0",
     };
     EnvironmentLabel::new(name).map_err(|error| {
         io::Error::other(format!("{name} is not a label a record can carry: {error}"))

@@ -678,8 +678,8 @@ pub(crate) fn post_norm_step_allocations(
 }
 
 /// **The card allocations a whole-input encoder's step buffers make** (the memory contract's C6): the encoder shape the
-/// seal builds from the resident `metadata` (`span::encoder_shape_of`, its longest input a seat's row over `window`
-/// positions) and the activations the `plan` and the `manifest` choose (`precision::encoder_activation` over
+/// seal builds from the resident `metadata` (`span::encoder_shape_of` under the attention the `plan` chooses, its longest
+/// input a seat's row over `window` positions) and the activations the `plan` and the `manifest` choose (`precision::encoder_activation` over
 /// `activations_of`), each buffer as the build lays it out (`engine::held`). `None` for a profile the encoder does not
 /// run. The pricing word answers it beside the resident metadata it is asked with (ABI 58).
 #[must_use]
@@ -702,7 +702,6 @@ pub fn encoder_step_allocations(
     let max_blocks =
         usize::try_from(window.div_ceil(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS)) + 1)
             .ok()?;
-    let encoder = super::span::encoder_shape_of(profile, &shape, metadata, max_blocks).ok()?;
     let resident = tenta_execution_artifact::resident_profiles()
         .ok()?
         .iter()
@@ -713,6 +712,16 @@ pub fn encoder_step_allocations(
     };
     let (_, answers) = super::precision::resolve(plan, false, choice).ok()?;
     let activation = super::precision::encoder_activation(plan, &answers, integer);
+    // the attention the load builds (the plan's f32 attention, else half): it decides whether long inputs run in passes
+    let attention = if super::precision::prompt_attention(plan, &answers)
+        == super::precision::PromptAttention::F32
+    {
+        crate::encoder::EncoderAttention::F32
+    } else {
+        crate::encoder::EncoderAttention::Half
+    };
+    let encoder =
+        super::span::encoder_shape_of(profile, &shape, metadata, max_blocks, attention).ok()?;
     Some(crate::engine::held_allocations(
         encoder.step_buffer_sizes(activation),
         integrated,

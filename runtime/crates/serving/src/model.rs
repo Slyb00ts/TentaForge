@@ -109,6 +109,9 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     // The Polish reranker converted with its weights as released (ADR-0043 amendment of 2026-12-01): admitted by
     // identity and tokenizer; its resident layout is kind 15's, which no backend loads yet.
     FrozenModelProfile::PolishRerankerRobertaV3F32,
+    // Gemma 4 E2B's QAT `Q4_0` file (ADR-0016 amendment of 2026-12-02): admitted by identity and tokenizer; its
+    // resident kind 16 (`gemma4-text`) is slice 2's, and `resident_profile` refuses a load by name until then.
+    FrozenModelProfile::Gemma4E2bQatQ4_0,
 ];
 
 /// The first original admission phase that refused; it carries no financial authority.
@@ -362,7 +365,8 @@ impl AdmittedModel {
 
     /// The end-of-generation tokens the file declares **besides** its end-of-sequence token:
     /// `tokenizer.ggml.eot_token_id` and `tokenizer.ggml.eom_token_id`, when present and inside the
-    /// vocabulary. The end-of-sequence token ends a run on its own.
+    /// vocabulary, then the profile's turn stops (`FrozenModelProfile::turn_stop_tokens`) where the
+    /// vocabulary spells each as the profile says. The end-of-sequence token ends a run on its own.
     #[must_use]
     pub fn declared_stop_tokens(&self) -> Vec<u32> {
         use tenta_model_formats::MetadataValue;
@@ -374,6 +378,17 @@ impl AdmittedModel {
                 && !tokens.contains(&id)
                 && self.token_spelling(id).is_ok()
             {
+                tokens.push(id);
+            }
+        }
+        for &(id, spelling) in self.profile.turn_stop_tokens() {
+            let spelled = self.tokenizer().is_ok_and(|tokenizer| {
+                tokenizer
+                    .vocabulary()
+                    .token_spelling(id)
+                    .is_ok_and(|bytes| bytes == spelling.as_bytes())
+            });
+            if spelled && id != self.eos_token && !tokens.contains(&id) {
                 tokens.push(id);
             }
         }
@@ -850,6 +865,11 @@ impl AdmittedModel {
     /// two engines that each assembled their own struct out of them. This assembles it once, and a
     /// model with no recurrence is a schedule of full attention rather than a separate kind.
     pub fn declared_shape(&self) -> ServingResult<tenta_core_types::ModelShape> {
+        // Gemma 4's per-layer shape is its resident layout's (slice 2 of the ADR-0016 amendment of
+        // 2026-12-02): until then every road that reads the shape stops on the one named refusal.
+        if resident_profile_kind(self.profile).is_none() {
+            return Err(model_identity_refusal(GEMMA4_TEXT_NOT_LANDED.to_owned()));
+        }
         self.source()
             .shape()
             .map_err(|error| ServingRefusal::ModelAdmissionRefused {
@@ -1138,7 +1158,9 @@ impl AdmittedModelSnapshot {
 }
 
 pub(crate) fn resident_profile(profile: FrozenModelProfile) -> ServingResult<ProfileDescriptor> {
-    let kind = resident_profile_kind(profile);
+    let Some(kind) = resident_profile_kind(profile) else {
+        return Err(model_identity_refusal(GEMMA4_TEXT_NOT_LANDED.to_owned()));
+    };
     let profiles = tenta_execution_artifact::resident_profiles()
         .map_err(|error| model_identity_refusal(error.to_string()))?;
     let profile = profiles
@@ -1154,12 +1176,18 @@ pub(crate) fn resident_profile(profile: FrozenModelProfile) -> ServingResult<Pro
         .map_err(|error| model_identity_refusal(error.to_string()))
 }
 
+/// **Why a Gemma 4 text file is admitted and not loaded** (ADR-0016 amendment of 2026-12-02): its resident kind 16
+/// and the engines that run it are slices 2 to 7 of that amendment.
+pub const GEMMA4_TEXT_NOT_LANDED: &str = "the Gemma 4 text engine is not landed yet: the file is admitted by identity \
+     and tokenizer, and its resident profile kind 16 (`gemma4-text`) has no layout (ADR-0016 amendment of 2026-12-02)";
+
 /// **The resident profile kind a frozen file loads under** (ADR-0016): the one table
 /// [`resident_profile`] reads, so a start-up decision taken before admission (which drafter a
-/// backend can attach to the file, TF-P02-104) reads the same kind the load will.
+/// backend can attach to the file, TF-P02-104) reads the same kind the load will. `None` for an
+/// admitted file no resident kind names yet (Gemma 4, [`GEMMA4_TEXT_NOT_LANDED`]).
 #[must_use]
-pub const fn resident_profile_kind(profile: FrozenModelProfile) -> ResidentProfileKind {
-    match profile {
+pub const fn resident_profile_kind(profile: FrozenModelProfile) -> Option<ResidentProfileKind> {
+    Some(match profile {
         FrozenModelProfile::BielikQ4Km | FrozenModelProfile::Bielik7BQ4Km => {
             ResidentProfileKind::DenseNative
         }
@@ -1211,7 +1239,8 @@ pub const fn resident_profile_kind(profile: FrozenModelProfile) -> ResidentProfi
         FrozenModelProfile::Olmoe1b7bQ4Km => ResidentProfileKind::RoutedExperts,
         // The Polish reranker's post-norm block (ADR-0043 amendment of 2026-12-01): kind 15.
         FrozenModelProfile::PolishRerankerRobertaV3F32 => ResidentProfileKind::PostNormEncoder,
-    }
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => return None,
+    })
 }
 
 fn model_identity_refusal(reason: String) -> ServingRefusal {
@@ -1792,6 +1821,7 @@ const fn profile_code(profile: FrozenModelProfile) -> u8 {
         FrozenModelProfile::Olmoe1b7bQ4Km => 31,
         FrozenModelProfile::Qwen3827BNvfp4 => 32,
         FrozenModelProfile::PolishRerankerRobertaV3F32 => 33,
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => 34,
     }
 }
 
@@ -2511,5 +2541,66 @@ pub(crate) mod tests {
         }
         println!("{}", lines.join("\n"));
         assert!(checked > 0, "no frozen file was found to check");
+    }
+
+    /// **No resident kind names Gemma 4 yet** (ADR-0016 amendment of 2026-12-02, slice 1): its resident
+    /// profile is refused by name, so a load stops there and says why.
+    #[test]
+    fn gemma4_text_has_no_resident_kind_and_its_load_is_refused_by_name() {
+        let gemma = FrozenModelProfile::Gemma4E2bQatQ4_0;
+        assert!(ADMITTED_PROFILES.contains(&gemma));
+        assert_eq!(resident_profile_kind(gemma), None);
+        let Err(refusal) = resident_profile(gemma) else {
+            panic!("the Gemma 4 text profile must be refused");
+        };
+        assert!(
+            refusal
+                .to_string()
+                .contains("the Gemma 4 text engine is not landed yet"),
+            "{refusal}"
+        );
+        for profile in FrozenModelProfile::ALL {
+            assert_eq!(
+                resident_profile_kind(profile).is_none(),
+                profile == gemma,
+                "{profile:?}"
+            );
+        }
+    }
+
+    /// **Gemma 4 E2B's QAT file is admitted** — its identity, every tensor's name and encoding, its tokenizer —
+    /// **and its load refused by name.** The stops are the file's `<eos>` and the profile's `<turn|>` and
+    /// `<|tool_response>`, each spelled so in the vocabulary.
+    #[test]
+    #[ignore = "reads Gemma 4 E2B's 3.3 GB file from <test models>"]
+    fn gemma4_e2b_is_admitted_with_its_stops_and_its_load_is_refused() {
+        let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
+        if !path.is_file() {
+            eprintln!(
+                "skipped: Gemma 4 E2B's GGUF is not present at {}",
+                path.display()
+            );
+            return;
+        }
+        let mut body = ModelAdmissionBody::prepare();
+        assert!(
+            AdmittedModel::admit(&mut body, path),
+            "admitted: {:?}",
+            body.refusal().map(|cause| cause.to_string())
+        );
+        let model = body.model().expect("the admitted file");
+        assert_eq!(model.profile(), FrozenModelProfile::Gemma4E2bQatQ4_0);
+        assert_eq!(model.end_of_sequence_token(), 1);
+        assert_eq!(model.declared_stop_tokens(), vec![106, 50]);
+        let refusal = model
+            .snapshot()
+            .map(|_| ())
+            .expect_err("no resident profile");
+        assert!(
+            refusal
+                .to_string()
+                .contains("the Gemma 4 text engine is not landed yet"),
+            "{refusal}"
+        );
     }
 }

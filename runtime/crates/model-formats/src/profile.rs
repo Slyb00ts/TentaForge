@@ -137,6 +137,9 @@ pub fn validate_frozen_profile(
             FrozenModelProfile::Olmoe1b7bQ4Km => {
                 olmoe_tensor(&tensor.name, tensor.quantization, tensor.dimensions.len())
             }
+            FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+                gemma4_e2b_qat_tensor(&tensor.name, tensor.quantization, tensor.dimensions.len())
+            }
             FrozenModelProfile::JinaV5SmallQ5Km | FrozenModelProfile::Qwen3Reranker06BQ5Km => {
                 qwen3_dense_tensor(&tensor.name, tensor.quantization)
             }
@@ -640,6 +643,53 @@ fn olmoe_tensor(name: &str, quantization: QuantizationType, rank: usize) -> bool
     }
 }
 
+/// **Gemma 4 E2B's QAT `Q4_0` file, as published** (ADR-0016 amendment of 2026-12-02): 35 layers, of which the
+/// first 15 own keys and values (`attn_k`, `attn_v`, `attn_k_norm`) and the last 20 read an earlier layer's and carry
+/// none. Every matrix of every layer `Q4_0`, the per-layer gate `inp_gate` and projection `proj` among them; the word
+/// table and the per-layer token table `Q6_K`; the per-layer input projection `F16`; the norms, `layer_output_scale`
+/// and the full layers' `rope_freqs` `F32`. A tensor of any other name, layer, rank or encoding is refused.
+fn gemma4_e2b_qat_tensor(name: &str, quantization: QuantizationType, rank: usize) -> bool {
+    const LAYERS: usize = 35;
+    const LAYERS_OWNING_KEYS: usize = 15;
+    use QuantizationType::{F16, F32, Q4_0, Q6K};
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return match name {
+            "token_embd.weight" | "per_layer_token_embd.weight" => rank == 2 && quantization == Q6K,
+            "per_layer_model_proj.weight" => rank == 2 && quantization == F16,
+            "output_norm.weight" | "per_layer_proj_norm.weight" | "rope_freqs.weight" => {
+                rank == 1 && quantization == F32
+            }
+            _ => false,
+        };
+    };
+    let Some((ordinal, suffix)) = rest.split_once('.') else {
+        return false;
+    };
+    let Ok(layer) = ordinal.parse::<usize>() else {
+        return false;
+    };
+    if layer >= LAYERS || layer.to_string() != ordinal {
+        return false;
+    }
+    let owns_keys = layer < LAYERS_OWNING_KEYS;
+    match suffix {
+        "attn_norm.weight"
+        | "attn_q_norm.weight"
+        | "post_attention_norm.weight"
+        | "ffn_norm.weight"
+        | "post_ffw_norm.weight"
+        | "post_norm.weight"
+        | "layer_output_scale.weight" => rank == 1 && quantization == F32,
+        "attn_k_norm.weight" => owns_keys && rank == 1 && quantization == F32,
+        "attn_q.weight" | "attn_output.weight" | "ffn_gate.weight" | "ffn_up.weight"
+        | "ffn_down.weight" | "inp_gate.weight" | "proj.weight" => {
+            rank == 2 && quantization == Q4_0
+        }
+        "attn_k.weight" | "attn_v.weight" => owns_keys && rank == 2 && quantization == Q4_0,
+        _ => false,
+    }
+}
+
 /// The dense `qwen3` block of the two encoder identities (TF-P02-079): per-head query and key
 /// norms, no separate head — the file carries no `output.weight`, so the head is the embedding — and
 /// the `Q5_K_M` mix, in which `attn_v`, `ffn_down` and some `attn_output` blocks are promoted to
@@ -869,6 +919,47 @@ impl std::error::Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Gemma 4 E2B's QAT file, tensor by tensor** (ADR-0016 amendment of 2026-12-02): the first 15 layers own
+    /// keys and values and the last 20 carry none; every layer matrix is `Q4_0`, the two token tables `Q6_K`, the
+    /// per-layer projection `F16`, the norms and scalars `F32`, each at its rank.
+    #[test]
+    fn gemma4_e2b_admits_the_published_mix_and_no_keys_past_layer_fifteen() {
+        use QuantizationType::{F16, F32, Q4_0, Q4K, Q6K, Q8_0};
+        for (name, quantization, rank) in [
+            ("token_embd.weight", Q6K, 2),
+            ("per_layer_token_embd.weight", Q6K, 2),
+            ("per_layer_model_proj.weight", F16, 2),
+            ("per_layer_proj_norm.weight", F32, 1),
+            ("rope_freqs.weight", F32, 1),
+            ("output_norm.weight", F32, 1),
+            ("blk.0.attn_k.weight", Q4_0, 2),
+            ("blk.14.attn_v.weight", Q4_0, 2),
+            ("blk.14.attn_k_norm.weight", F32, 1),
+            ("blk.34.attn_q.weight", Q4_0, 2),
+            ("blk.34.inp_gate.weight", Q4_0, 2),
+            ("blk.34.proj.weight", Q4_0, 2),
+            ("blk.34.layer_output_scale.weight", F32, 1),
+        ] {
+            assert!(gemma4_e2b_qat_tensor(name, quantization, rank), "{name}");
+        }
+        for (name, quantization, rank) in [
+            // the shared layers write no keys or values
+            ("blk.15.attn_k.weight", Q4_0, 2),
+            ("blk.34.attn_v.weight", Q4_0, 2),
+            ("blk.20.attn_k_norm.weight", F32, 1),
+            // past the last layer, a padded ordinal, another encoding or rank, an untied head
+            ("blk.35.attn_q.weight", Q4_0, 2),
+            ("blk.01.attn_q.weight", Q4_0, 2),
+            ("blk.3.ffn_up.weight", Q4K, 2),
+            ("blk.3.proj.weight", Q8_0, 2),
+            ("token_embd.weight", Q4_0, 2),
+            ("blk.3.attn_norm.weight", F32, 2),
+            ("output.weight", Q6K, 2),
+        ] {
+            assert!(!gemma4_e2b_qat_tensor(name, quantization, rank), "{name}");
+        }
+    }
 
     /// **The `UD-Q4_K_XL` mix is exactly the published one**: `Q4_K` for the embedding and every
     /// attention and feed-forward matrix, `Q5_K` for the per-layer input projection, `Q6_K` for the

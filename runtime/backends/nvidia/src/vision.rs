@@ -1195,6 +1195,7 @@ impl NvidiaVisionEngine {
                     Arg::U32(0),
                     Arg::U32(NO_RADIUS),
                     f(1.0 / (head_dim as f32).sqrt()),
+                    Arg::U32(0),
                 ],
                 Some(&self.stream),
             )?;

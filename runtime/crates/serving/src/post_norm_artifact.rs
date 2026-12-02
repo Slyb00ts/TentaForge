@@ -281,7 +281,7 @@ mod tests {
             assert_eq!(
                 is_post_norm(profile),
                 crate::model::resident_profile_kind(profile)
-                    == tenta_execution_artifact::ResidentProfileKind::PostNormEncoder
+                    == Some(tenta_execution_artifact::ResidentProfileKind::PostNormEncoder)
             );
         }
     }

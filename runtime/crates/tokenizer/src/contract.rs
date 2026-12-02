@@ -66,7 +66,7 @@ pub(crate) const UNIGRAM_PRE: &str = "nfkc-metaspace";
 ///
 /// The profile chooses the rule; the file's own `tokenizer.ggml.model` and `tokenizer.ggml.pre`
 /// then choose the algorithm, and `TokenizerAlgorithm::from_metadata` refuses a pair that does not
-/// fit the rule. [`Self::Gemma4`] is selected by the frozen EmbeddingGemma 2 identity.
+/// fit the rule. [`Self::Gemma4`] is selected by the frozen EmbeddingGemma 2 and Gemma 4 identities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContractRule {
     /// Scores for every token, no merges, BOS and EOS framing declared (Bielik; the Polish reranker's Unigram).
@@ -90,7 +90,8 @@ impl ContractRule {
             | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => Self::Gemma4,
+            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
+            | FrozenModelProfile::Gemma4E2bQatQ4_0 => Self::Gemma4,
             FrozenModelProfile::BielikQ4Km
             | FrozenModelProfile::Bielik7BQ4Km
             | FrozenModelProfile::PolishRerankerRobertaV3F32 => Self::ScoredPieces,
@@ -341,7 +342,9 @@ impl TokenizerContract {
                 // **Both arrays.** The merges are the algorithm; the scores are carried by the
                 // file (every one is -1000 in EmbeddingGemma 2's) and never read, so they are
                 // admitted when their count is right and their absence changes nothing. The
-                // framing is declared, because this model's own pipeline adds BOS and EOS.
+                // beginning is declared. The end is declared by EmbeddingGemma 2's file, whose
+                // pipeline adds an EOS; Gemma 4's chat file states no `add_eos_token`, and an absent
+                // key adds none, as llama.cpp and the release's own tokenizer both read it.
                 ContractRule::Gemma4 => {
                     let merges =
                         required_array(metadata, "tokenizer.ggml.merges", ValueType::String)?;
@@ -358,7 +361,7 @@ impl TokenizerContract {
                         scores,
                         Some(merges),
                         required_bool(metadata, "tokenizer.ggml.add_bos_token")?,
-                        required_bool(metadata, "tokenizer.ggml.add_eos_token")?,
+                        optional_bool(metadata, "tokenizer.ggml.add_eos_token")?.unwrap_or(false),
                     )
                 }
             };
@@ -576,7 +579,8 @@ mod tests {
             | FrozenModelProfile::EmbeddingGemma2Mlx4Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx5Bit
             | FrozenModelProfile::EmbeddingGemma2Mlx6Bit
-            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit => {
+            | FrozenModelProfile::EmbeddingGemma2Mlx8Bit
+            | FrozenModelProfile::Gemma4E2bQatQ4_0 => {
                 return gemma4_metadata();
             }
             FrozenModelProfile::BielikQ4Km
@@ -903,18 +907,18 @@ mod tests {
         );
     }
 
-    /// The merges are the algorithm and the framing is the model's own: neither may be absent.
+    /// The merges are the algorithm and the beginning is the model's own: neither may be absent. The end
+    /// may be: Gemma 4's chat file (ADR-0016 amendment of 2026-12-02) states no `add_eos_token`, and the
+    /// contract reads an absent key as no end, as llama.cpp and the release's own tokenizer do; the
+    /// tokenizer still holds it undeclared (`AddedTokenDeclaration::Undeclared`), so a caller that asks for
+    /// the model's own framing is refused rather than handed a guess.
     ///
-    /// **Mutation caught (`contract.rs`): the `gemma4` rule reading `add_eos_token` with
-    /// `optional_bool(..).unwrap_or(false)`, as the byte-level rule does.** The second refusal
-    /// below became a contract that adds no EOS, and the assertion failed.
+    /// **Mutation caught (`contract.rs`): the `gemma4` rule reading `add_bos_token` with
+    /// `optional_bool(..).unwrap_or(false)`.** The second refusal below became a contract that adds no BOS,
+    /// and the assertion failed.
     #[test]
-    fn a_gemma4_file_must_declare_its_merges_and_its_framing() {
-        for key in [
-            "tokenizer.ggml.merges",
-            "tokenizer.ggml.add_eos_token",
-            "tokenizer.ggml.add_bos_token",
-        ] {
+    fn a_gemma4_file_must_declare_its_merges_and_its_beginning() {
+        for key in ["tokenizer.ggml.merges", "tokenizer.ggml.add_bos_token"] {
             let mut metadata = gemma4_metadata();
             metadata.retain(|entry| entry.key != key);
             assert_eq!(
@@ -923,6 +927,12 @@ mod tests {
                 "{key}"
             );
         }
+        let mut metadata = gemma4_metadata();
+        metadata.retain(|entry| entry.key != "tokenizer.ggml.add_eos_token");
+        let contract = gemma4_contract(&metadata);
+        assert_eq!(contract.refusal, None);
+        let contract = contract.completed.expect("a contract with no stated end");
+        assert!(contract.add_bos && !contract.add_eos);
     }
 
     #[test]

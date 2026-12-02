@@ -774,6 +774,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             &sealed.shape,
             &sealed.metadata,
             limits.max_blocks,
+            attention,
         )?;
         return crate::encoder::NvidiaEncoderEngine::from_source(
             card,
@@ -1126,7 +1127,14 @@ impl StepEngine for NvidiaResidentEngine {
     fn admit_encode(&self, inputs: &[(&[u32], u32, &[u32])]) -> Result<(), EngineError> {
         match self {
             Self::PostNorm(engine) => engine.admit_word(inputs),
+            Self::Encoder(engine) => StepEngine::admit_encode(&**engine, inputs),
             _ => Ok(()),
+        }
+    }
+
+    fn bound_encode_by_pool(&mut self, bytes: u64) {
+        if let Self::Encoder(engine) = self {
+            engine.bound_by_pool(bytes);
         }
     }
 
@@ -2142,6 +2150,8 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
+            // the whole-input encoder's pool is its key/value region, mapped as long inputs reach it
+            Self::Encoder(engine) => engine.region_mapped_bytes(),
             _ => u64::try_from(self.pool_mapped_blocks())
                 .unwrap_or(u64::MAX)
                 .saturating_mul(block_bytes),
@@ -2159,7 +2169,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::card_free_now(&**engine),
             Self::Dense(engine) => engine.card().reported_free().ok(),
-            // the whole-input encoder maps no pool: its report names no cache
+            // the whole-input encoder's report names its key/value region's maps
             Self::Encoder(engine) => engine.card().reported_free().ok(),
             // the post-norm encoder maps no pool either
             Self::PostNorm(engine) => engine.card().reported_free().ok(),
@@ -2203,6 +2213,26 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::join_device_ledger(&mut **engine, p),
             Self::Dense(engine) => {
                 let granule = engine.growable_granule_bytes();
+                if granule == 0 {
+                    return Ok(None);
+                }
+                let account = std::sync::Arc::new(
+                    engine
+                        .card()
+                        .ledger()
+                        .account(p, granule)
+                        .map_err(|mismatch| NvidiaRefusal::NotComputed(mismatch.to_string()))?,
+                );
+                engine
+                    .attach_ledger(&account)
+                    .map_err(crate::plugin::serving::engine_failed(
+                        "engine-attach-ledger",
+                    ))?;
+                Ok(Some(account))
+            }
+            // the whole-input encoder's key/value region, where it runs long inputs in passes
+            Self::Encoder(engine) => {
+                let granule = engine.region_granule_bytes();
                 if granule == 0 {
                     return Ok(None);
                 }
@@ -2702,8 +2732,10 @@ pub(crate) fn tensor_span_table() -> TensorSpanApi {
 }
 
 /// **The encoder shape a model of resident profile `profile` is sealed with**: its layers' attention (a Gemma model's two
-/// kinds, by its layers' records), its rotary tables, its additions, and its longest input, a seat's row of `max_blocks`
-/// blocks at most `ENCODER_MAX_KEYS` (the one shape the seal builds the encoder of and the host prices it by).
+/// kinds, by its layers' records), its rotary tables, its additions, its pass of a seat's row of `max_blocks` blocks at
+/// most `ENCODER_MAX_KEYS`, and its longest input: the whole row where the shape runs long inputs in passes under the
+/// half-precision `attention` ([`crate::encoder::EncoderShape::passes_long_inputs`]), else the pass (the one shape the seal
+/// builds the encoder of and the host prices it by).
 ///
 /// # Errors
 /// A shape the encoder cannot read.
@@ -2712,6 +2744,7 @@ pub(crate) fn encoder_shape_of(
     shape: &crate::engine::EngineShape,
     metadata: &tenta_execution_artifact::ResidentMetadata,
     max_blocks: usize,
+    attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<crate::encoder::EncoderShape> {
     if metadata.attention_kinds.is_empty() && shape.rotary_dim != shape.head_dim as usize {
         return Err(NvidiaRefusal::NotComputed(
@@ -2777,15 +2810,16 @@ pub(crate) fn encoder_shape_of(
             }),
         )
     };
-    Ok(crate::encoder::EncoderShape {
+    let row = (max_blocks as u32).saturating_mul(crate::engine::CUDA_POOL_BLOCK_POSITIONS);
+    let pass = row.min(crate::emitter::kernels::encoder_attention::ENCODER_MAX_KEYS);
+    let mut encoder = crate::encoder::EncoderShape {
         layers: shape.layers,
         hidden: shape.hidden,
         feed_forward: shape.feed_forward,
         eps: shape.eps,
         vocabulary: shape.vocabulary,
-        max_rows: (max_blocks as u32)
-            .saturating_mul(crate::engine::CUDA_POOL_BLOCK_POSITIONS)
-            .min(crate::emitter::kernels::encoder_attention::ENCODER_MAX_KEYS),
+        max_rows: pass,
+        max_positions: pass,
         bidirectional: llama || gemma.is_some(),
         head_norms: !llama,
         adjacent_rotary: llama,
@@ -2797,7 +2831,14 @@ pub(crate) fn encoder_shape_of(
         geometry,
         ropes,
         gemma,
-    })
+    };
+    if row > pass
+        && attention == crate::encoder::EncoderAttention::Half
+        && encoder.passes_long_inputs()
+    {
+        encoder.max_positions = row;
+    }
+    Ok(encoder)
 }
 
 #[cfg(test)]

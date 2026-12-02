@@ -689,6 +689,9 @@ fn validate_built(
 /// OLMoE (ADR-0066) is served through the execution path; it has no P01 generation contract.
 const OLMOE_HAS_NO_P01_CONTRACT: &str =
     "the OLMoE profile has no P01 generation contract (ADR-0066)";
+/// Gemma 4 (ADR-0016 amendment of 2026-12-02) is served through its resident profile `gemma4-text` alone.
+const GEMMA4_HAS_NO_P01_CONTRACT: &str =
+    "the Gemma 4 text profile has no P01 generation contract (ADR-0016 amendment of 2026-12-02)";
 const QWEN35_SMALL_HAS_NO_P01_CONTRACT: &str =
     "the small Qwen3.5 hybrids are served through their resident profile and carry no P01 contract";
 
@@ -805,6 +808,9 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
+        }
     };
     metadata.auxiliary_nextn_layers = Some(auxiliary_nextn_layers);
     let main_layers = total_layers
@@ -863,6 +869,9 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
+        }
     };
     metadata.vocabulary_size = Some(vocabulary_size);
     let position_encoding = match profile {
@@ -920,6 +929,9 @@ fn read_architecture(
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
         }
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
+        }
     };
     metadata.position_encoding = Some(position_encoding);
     let full_attention_interval = match profile {
@@ -965,6 +977,9 @@ fn read_architecture(
         }
         FrozenModelProfile::Olmoe1b7bQ4Km => {
             return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
+        }
+        FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+            return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
         }
     };
     metadata.full_attention_interval = Some(full_attention_interval);
@@ -1152,6 +1167,9 @@ fn read_architecture(
             }
             FrozenModelProfile::Olmoe1b7bQ4Km => {
                 return Err(ArchitectureError::InvalidConfig(OLMOE_HAS_NO_P01_CONTRACT).into());
+            }
+            FrozenModelProfile::Gemma4E2bQatQ4_0 => {
+                return Err(ArchitectureError::InvalidConfig(GEMMA4_HAS_NO_P01_CONTRACT).into());
             }
         },
         source_sha256: document.sha256(),

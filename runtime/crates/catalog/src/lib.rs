@@ -462,6 +462,20 @@ const PIN_QWEN3_5_0_8B_Q4KM: Repository = Repository {
     }],
 };
 
+/// `gemma-4-E2B_q4_0-it.gguf` of `google/gemma-4-E2B-it-qat-q4_0-gguf` (ADR-0016 amendment of 2026-12-02): Apache-2.0 and not
+/// gated; its length and SHA-256 equal the profile's pin.
+const PIN_GEMMA_4_E2B_QAT_Q4_0: Repository = Repository {
+    name: "google/gemma-4-E2B-it-qat-q4_0-gguf",
+    revision: "675cff42a74c774d6cb76f76d8eacb49b48c9b93",
+    host: SourceHost::Hub,
+    extract: &[],
+    files: &[DirectFile {
+        path: "gemma-4-E2B_q4_0-it.gguf",
+        bytes: 3_349_516_256,
+        sha256: "fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634",
+    }],
+};
+
 /// `Qwen3.5-4B-Q4_K_M.gguf` of `unsloth/Qwen3.5-4B-GGUF` at the commit the hub listed it at on 2026-11-02; the hub's LFS length and SHA-256 equal the profile's pin.
 const PIN_QWEN3_5_4B_Q4KM: Repository = Repository {
     name: "unsloth/Qwen3.5-4B-GGUF",
@@ -952,6 +966,15 @@ pub const CATALOGUE: &[ModelEntry] = &[
     // OLMoE-1B-7B (ADR-0066): admitted by exact identity; no hub source is pinned yet, so it says so.
     // It is listed but refused by name at the resident profile until its engines land.
     direct("olmoe-1b-7b-q4km", Chat, "olmoe", P::Olmoe1b7bQ4Km),
+    // Gemma 4 E2B's QAT file (ADR-0016 amendment of 2026-12-02): admitted by identity; refused by name at the
+    // resident profile until the Gemma 4 text engine lands.
+    direct_from(
+        "gemma-4-e2b-it-qat-q4_0",
+        Chat,
+        "gemma4",
+        P::Gemma4E2bQatQ4_0,
+        PIN_GEMMA_4_E2B_QAT_Q4_0,
+    ),
     // embeddings
     direct_from(
         "jina-v5-small-q5km",

@@ -790,6 +790,9 @@ pub(crate) trait StepEngine {
     fn encode_window(&self) -> usize {
         0
     }
+    /// **Cuts the longest input to what `bytes` of the model's pool hold** (the one budget's `p`, under the model's cap):
+    /// an encoder that runs long inputs in passes over a region of its pool; nothing for any other engine.
+    fn bound_encode_by_pool(&mut self, _bytes: u64) {}
     /// Whether [`Self::encode`] answers the first position's hidden row (`ENCODE_OUTPUT_FIRST_HIDDEN`, ABI 68): the
     /// post-norm encoder alone lays one out.
     fn encodes_first_position(&self) -> bool {
@@ -2441,9 +2444,10 @@ impl<E: StepEngine> ServedModel<E> {
         self.seats.back_in_extents(extents, &geometry, cap)
     }
 
-    /// **Puts a pool with no pool device under `p` once** (an encoder: allocated whole at load, no account, no state page
-    /// and no ring of `P`): its blocks past what `p` (or the cap) holds are kept out of every seat's reach, and nothing
-    /// is backed or given back after.
+    /// **Puts a pool with no pool device under `p` once** (an encoder: no state page and no ring of `P`): its blocks past
+    /// what `p` (or the cap) holds are kept out of every seat's reach. An encoder that runs long inputs in passes joins the
+    /// card's ledger for its key/value region, so the region's maps are grants of `p` (the cap capping the account); any
+    /// other holds no account, and nothing is backed or given back after.
     ///
     /// # Errors
     /// [`NvidiaRefusal::OutOfDeviceMemory`] for a limit a held block or a promise forbids.
@@ -2453,11 +2457,16 @@ impl<E: StepEngine> ServedModel<E> {
         cap: Option<u64>,
         block_bytes: u64,
     ) -> NvidiaResult<()> {
+        let account = self.engine.join_device_ledger(p)?;
+        if let (Some(cap), Some(account)) = (cap, account.as_ref()) {
+            account.cap(cap);
+        }
         let budget = NvidiaPoolBudget {
             p: cap.map_or(p, |cap| p.min(cap)),
             block_bytes,
-            account: None,
+            account,
         };
+        self.engine.bound_encode_by_pool(budget.p);
         let limit = budget
             .block_limit(
                 self.engine.one_budget_state_mapped(),

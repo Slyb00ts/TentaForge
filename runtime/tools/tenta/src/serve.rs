@@ -1562,7 +1562,8 @@ impl EncoderDeclaration {
             | Profile::Qwen36Nvfp4
             | Profile::Qwen35_08BQ4Km
             | Profile::Qwen35_4BQ4Km
-            | Profile::Olmoe1b7bQ4Km => Ok(Self::None),
+            | Profile::Olmoe1b7bQ4Km
+            | Profile::Gemma4E2bQatQ4_0 => Ok(Self::None),
             Profile::JinaV5SmallQ5Km
             | Profile::JinaV5SmallRetrievalQ8
             | Profile::JinaV5SmallRetrievalMlx4Bit

@@ -1,8 +1,9 @@
 // =============================================================================
 // File: encoder.rs
 // Description: The whole-input encoder on NVIDIA (ADR-0043): a Qwen3-, Llama- or Gemma-style transformer that reads one
-//              input of up to `max_rows` tokens in one pass, holds no key/value cache and no state, and answers the last
-//              position's normalised hidden state, the mean of every position's, or the logits at named ids. Q8_0
+//              input of up to `max_rows` tokens in one pass (a longer causal one in passes over a key/value region of
+//              the model's pool), holds no state between inputs, and answers the last position's normalised hidden
+//              state, the mean of every position's, or the logits at named ids. Q8_0
 //              products on the integer matrix unit (Q8 activation blocks) or the half-precision one, the attention on the half-precision
 //              matrix unit (the f32 kernels are the opt-out), f32 everywhere else.
 // Example: let mut engine = NvidiaEncoderEngine::from_source(&card, &shape, &mut weights, Activation::Q8Blocks, EncoderAttention::Half)?; let hidden = engine.last_hidden(&tokens)?;
@@ -15,6 +16,14 @@
 //! per-layer input block (`h += rms(W_proj (gelu(W_gate h) * P[l])) * norm`, then `h *= scalar`), whose `P` is one
 //! projection of the scaled embedding computed before the layers. Every input is its own pass, so an input's answer
 //! depends on its tokens alone, whatever else a call carries (packed-input invariance).
+//!
+//! **A long input in passes.** A causal model whose every layer runs the flash attention (Qwen3: the rerankers and
+//! embeddings) takes an input past one pass, up to `max_positions`, as passes of `max_rows` rows in order: each pass
+//! writes its keys and values, in half precision, at its positions of the key/value region (a reservation a layer, its
+//! granules mapped from the model's pool as an input reaches them: records of the one budget), and attends over every
+//! position before its end ([`encoder_flash`]'s `first`). `max_rows` is a multiple of the attention's 64-row block, so
+//! a row's block, tiles and masks are those of one pass of the whole input: the rows answer one pass's bits
+//! (`tests/encoder_long_input.rs`). Only the last row is answered; a mean needs every row in one pass.
 
 use std::sync::Arc;
 
@@ -88,8 +97,11 @@ pub struct EncoderShape {
     pub feed_forward: u32,
     pub eps: f32,
     pub vocabulary: u32,
-    /// The longest input.
+    /// The rows of one pass: the longest input that runs in one pass, and the most rows packed inputs share.
     pub max_rows: u32,
+    /// **The longest input**: `max_rows`, or past it for a shape that runs long inputs in passes
+    /// ([`Self::passes_long_inputs`]); the rotary tables cover it.
+    pub max_positions: u32,
     /// Whether every query sees every key (Nemotron, Gemma) or only the keys before it (Qwen3).
     pub bidirectional: bool,
     /// Whether each query and key head is normalised before the rotary (Qwen3, Gemma).
@@ -118,6 +130,12 @@ impl EncoderShape {
             && fits(self.feed_forward)
             && self.max_rows > 0
             && self.max_rows <= encoder_attention::ENCODER_MAX_KEYS
+            && self.max_positions >= self.max_rows
+            && (self.max_positions == self.max_rows
+                || (self.passes_long_inputs()
+                    && self
+                        .max_rows
+                        .is_multiple_of(encoder_flash::FLASH_BLOCK_ROWS)))
             && !self.ropes.is_empty()
             && self.geometry.iter().all(|g| {
                 g.q_heads > 0
@@ -141,6 +159,19 @@ impl EncoderShape {
         }
     }
 
+    /// **Whether an input past one pass runs in passes**: every query sees only the keys before it (no Gemma, no
+    /// sliding radius) and every layer's head width has the flash attention, so a pass reads the earlier passes' keys and
+    /// values from the region and answers the bits of one pass.
+    #[must_use]
+    pub fn passes_long_inputs(&self) -> bool {
+        !self.bidirectional
+            && self.gemma.is_none()
+            && self.geometry.iter().all(|g| {
+                g.radius == encoder_attention::NO_RADIUS
+                    && encoder_flash::flash_supports(g.head_dim)
+            })
+    }
+
     fn widest_query(&self) -> u32 {
         self.geometry
             .iter()
@@ -162,7 +193,8 @@ impl EncoderShape {
     }
 
     /// **The bytes of every step buffer the encoder's build allocates** under `activation`, as it asks them
-    /// (`engine::held` prices them as the build lays them out): its rotary tables over the longest input, the step's
+    /// (`engine::held` prices them as the build lays them out): its rotary tables over the longest input (the key/value
+    /// region of a long input is the pool's, not a step buffer), the step's
     /// ids and positions, its `f32` rows (residual, attention, feed-forward and the packed inputs' last rows), the
     /// half-precision attention rows, the half-precision activations, a Gemma model's per-layer inputs, and the integer
     /// product's codes and scales where it reads them.
@@ -179,7 +211,8 @@ impl EncoderShape {
                 .iter()
                 .find(|g| g.rope == index)
                 .map_or(0, |g| g.head_dim) as u64;
-            sizes.extend([floats(rows * (dim / 2)), floats(rows * (dim / 2))]);
+            let positions = u64::from(self.max_positions);
+            sizes.extend([floats(positions * (dim / 2)), floats(positions * (dim / 2))]);
         }
         let widest = widest_q.max(hidden).max(feed_forward);
         let half = activation == Activation::Half;
@@ -401,6 +434,115 @@ struct Scratch {
     pair: DeviceBuffer,
 }
 
+/// **The most positions, up to `most`, whose key/value maps `pool_bytes` pay for**: a key and a value reservation a layer
+/// of `row_bytes` a position each, every map charged in whole `granule`s as the budget grants it.
+fn region_positions_paid(row_bytes: &[usize], granule: u64, pool_bytes: u64, most: u32) -> u32 {
+    let charged = |positions: u64| -> u64 {
+        row_bytes
+            .iter()
+            .map(|row| 2 * (positions * *row as u64).div_ceil(granule) * granule)
+            .sum()
+    };
+    let (mut held, mut past) = (0_u64, u64::from(most) + 1);
+    while held + 1 < past {
+        let middle = held + (past - held) / 2;
+        if charged(middle) <= pool_bytes {
+            held = middle;
+        } else {
+            past = middle;
+        }
+    }
+    u32::try_from(held).unwrap_or(most)
+}
+
+/// **The key/value region of an input run in passes**: a reservation a layer for its keys and one for its values, each
+/// `max_positions` rows of `kv_heads * head_dim` half values, position-major, so a pass reads its layer's keys `0..n` as
+/// one input's. Granules are mapped (zeroed, and charged to the model's account of the card's ledger once it has one) as an
+/// input reaches them, and stay mapped: the region is records of the model's pool.
+struct KvRegion {
+    keys: Vec<crate::driver::GrowableBuffer>,
+    values: Vec<crate::driver::GrowableBuffer>,
+    /// The kernels' views of each reservation, keys then values a layer.
+    views: Vec<(DeviceBuffer, DeviceBuffer)>,
+    /// The bytes of one position's keys (or values) a layer.
+    row_bytes: Vec<usize>,
+    /// The positions every reservation holds mapped.
+    mapped: u32,
+}
+
+impl KvRegion {
+    /// **Reserves the region of `shape`'s layers** for `positions`, nothing mapped.
+    fn reserve(card: &Arc<Card>, shape: &EncoderShape, positions: u32) -> R<Self> {
+        let block_positions = crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+        let (mut keys, mut values, mut views, mut row_bytes) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for g in &shape.geometry {
+            let row = (g.kv_heads * g.head_dim) as usize * 2;
+            let bytes = positions as usize * row;
+            let k = crate::engine::reserve_pool(card, bytes, block_positions * row)?;
+            let v = crate::engine::reserve_pool(card, bytes, block_positions * row)?;
+            views.push((k.buffer(), v.buffer()));
+            keys.push(k);
+            values.push(v);
+            row_bytes.push(row);
+        }
+        Ok(Self {
+            keys,
+            values,
+            views,
+            row_bytes,
+            mapped: 0,
+        })
+    }
+
+    /// **Maps every layer's keys and values for positions `0..positions`**, all or none: a granule the card or the
+    /// model's budget cannot supply leaves the region as it was and refuses as the pool being dry
+    /// ([`crate::engine::POOL_FULL`]).
+    fn map_to(&mut self, card: &Card, positions: u32) -> R<()> {
+        if positions <= self.mapped {
+            return Ok(());
+        }
+        let free = card.free_memory().map_err(fail)?;
+        let mut done: Vec<&mut crate::driver::GrowableBuffer> = Vec::new();
+        for (index, buffer) in self
+            .keys
+            .iter_mut()
+            .zip(self.values.iter_mut())
+            .flat_map(|(k, v)| [k, v])
+            .enumerate()
+        {
+            let row = self.row_bytes[index / 2];
+            let len = positions as usize * row;
+            // a refused map leaves its own reservation as it was; the earlier ones of this call are undone
+            if let Err(error) = buffer.map_beside(0, len, free) {
+                for earlier in &mut done {
+                    if let Err(refused) = earlier.undo_last_map() {
+                        eprintln!(
+                            "tenta-backend-nvidia encoder_region_rollback=refused kept=mapped-and-charged refusal={refused:?}"
+                        );
+                    }
+                }
+                return Err(EngineError(format!(
+                    "{}: the key/value region of {positions} positions: {error:?}",
+                    crate::engine::POOL_FULL
+                )));
+            }
+            done.push(buffer);
+        }
+        self.mapped = positions;
+        Ok(())
+    }
+
+    /// The bytes every reservation holds mapped.
+    fn mapped_bytes(&self) -> u64 {
+        self.keys
+            .iter()
+            .chain(&self.values)
+            .map(|buffer| buffer.mapped_bytes() as u64)
+            .sum()
+    }
+}
+
 /// The whole-input encoder of one model on one card.
 pub struct NvidiaEncoderEngine {
     card: Arc<Card>,
@@ -426,6 +568,11 @@ pub struct NvidiaEncoderEngine {
     /// The cosine and sine of each rotary table.
     ropes: Vec<(DeviceBuffer, DeviceBuffer)>,
     scratch: Scratch,
+    /// The key/value region of an input past one pass, where the shape runs long inputs in passes.
+    region: Option<KvRegion>,
+    /// **The longest input**: the shape's `max_positions`, cut to what the model's pool holds once it joins the one
+    /// budget ([`Self::bound_by_pool`]).
+    longest: u32,
     /// The integer path, or `None` for a model computed in half precision.
     integer: Option<Integer>,
     /// The weights and the step buffers as accounts of the card's ledger (ADR-0069 step 2a), given back with the engine
@@ -606,6 +753,12 @@ impl NvidiaEncoderEngine {
         attention: EncoderAttention,
     ) -> R<Self> {
         shape.check()?;
+        if shape.max_positions > shape.max_rows && attention != EncoderAttention::Half {
+            return Err(EngineError(format!(
+                "an input of {} positions runs in passes of the half-precision attention; the f32 one takes {} rows",
+                shape.max_positions, shape.max_rows
+            )));
+        }
         let t: Target = crate::engine::target_of(card)?;
         // every weight and step buffer the build uploads is counted at what its allocation takes (the memory contract's C6)
         let weights_held =
@@ -918,9 +1071,9 @@ impl NvidiaEncoderEngine {
                             dim / 2
                         )));
                     }
-                    rotary_table_divided(kind.base, dim, shape.max_rows as usize, divisors)
+                    rotary_table_divided(kind.base, dim, shape.max_positions as usize, divisors)
                 }
-                None => rotary::rotary_table(kind.base, dim, shape.max_rows as usize),
+                None => rotary::rotary_table(kind.base, dim, shape.max_positions as usize),
             };
             ropes.push((floats(&cos)?, floats(&sin)?));
         }
@@ -1055,6 +1208,22 @@ impl NvidiaEncoderEngine {
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = crate::engine::held::class_accounts(card, weights_held, steps_held);
+        // reserved after the step buffers' count closes: the region is the pool's, mapped as inputs reach it, as many
+        // positions as one encode request reserves on every device (a causal encoder: its whole window, in blocks)
+        let region = if shape.max_positions > shape.max_rows {
+            let positions = tenta_cache::kv_extents::encode_request_positions(
+                crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+                shape.bidirectional,
+                false,
+                shape.max_rows as usize,
+                shape.max_positions as usize,
+            )
+            .and_then(|positions| u32::try_from(positions).ok())
+            .ok_or("an encode request's positions")?;
+            Some(KvRegion::reserve(card, shape, positions)?)
+        } else {
+            None
+        };
         Ok(Self {
             card: card.clone(),
             shape: shape.clone(),
@@ -1074,6 +1243,8 @@ impl NvidiaEncoderEngine {
             per_layer,
             ropes,
             scratch,
+            region,
+            longest: shape.max_positions,
             integer,
         })
     }
@@ -1090,10 +1261,66 @@ impl NvidiaEncoderEngine {
         self.weights_held
     }
 
-    /// The longest input, in tokens.
+    /// **The longest input**, in tokens: one pass, or the region's positions where long inputs run in passes.
     #[must_use]
     pub const fn window(&self) -> u32 {
+        self.longest
+    }
+
+    /// **Cuts the longest input to the positions `pool_bytes` of key/value region hold** (the model's `P` under its cap),
+    /// each reservation's map counted in whole granules as the budget charges it, never below one pass. A longer input is
+    /// refused before anything runs; one inside the bound that still finds no room (another model on the card holds part
+    /// of `P`) is refused as memory ([`crate::engine::POOL_FULL`]), never part way.
+    pub fn bound_by_pool(&mut self, pool_bytes: u64) {
+        let Some(region) = &self.region else {
+            return;
+        };
+        let granule = region
+            .keys
+            .first()
+            .map_or(1, |buffer| buffer.granule().max(1)) as u64;
+        self.longest = region_positions_paid(
+            &region.row_bytes,
+            granule,
+            pool_bytes,
+            self.shape.max_positions,
+        )
+        .max(self.shape.max_rows);
+    }
+
+    /// **The rows of one pass**: the longest input that runs in one pass and the most rows packed inputs share.
+    #[must_use]
+    pub const fn pass_rows(&self) -> u32 {
         self.shape.max_rows
+    }
+
+    /// **The bytes of one map granule of the key/value region**, zero for an engine without one.
+    #[must_use]
+    pub fn region_granule_bytes(&self) -> u64 {
+        self.region
+            .as_ref()
+            .and_then(|region| region.keys.first())
+            .map_or(0, |buffer| buffer.granule() as u64)
+    }
+
+    /// **The bytes the key/value region holds mapped**: records of the model's pool.
+    #[must_use]
+    pub fn region_mapped_bytes(&self) -> u64 {
+        self.region.as_ref().map_or(0, KvRegion::mapped_bytes)
+    }
+
+    /// **Charges every map of the key/value region to `account`** (the model's account of the card's ledger): the bytes
+    /// mapped now are registered and every later map is a grant of the device's one byte budget.
+    ///
+    /// # Errors
+    /// The budget has no room for the bytes the region holds mapped already.
+    pub fn attach_ledger(&mut self, account: &Arc<tenta_cache::device_ledger::Account>) -> R<()> {
+        if let Some(region) = &mut self.region {
+            for buffer in region.keys.iter_mut().chain(region.values.iter_mut()) {
+                buffer.attach_account(Arc::clone(account)).map_err(fail)?;
+            }
+        }
+        Ok(())
     }
 
     /// The precision every layer's attention computes in: [`EncoderAttention::Half`] only if the flash kernel serves the head
@@ -1403,13 +1630,57 @@ impl NvidiaEncoderEngine {
     /// **The pass**: the embedding of `tokens` through every layer; `mean` the output norm of every row and their
     /// mean, else the output norm of the last row, into `normed_last`.
     fn forward(&mut self, tokens: &[u32], mean: bool) -> R<()> {
-        self.forward_batch(&[tokens], mean)
+        if tokens.len() > self.shape.max_rows as usize {
+            return self.forward_passes(tokens, mean);
+        }
+        self.forward_batch(&[tokens], mean, None)
+    }
+
+    /// **An input past one pass, in passes of `max_rows` rows** over the key/value region (the module's "A long input in
+    /// passes"): the region is mapped for the whole input first, so a pass never fails half way for room; the last pass
+    /// leaves the input's last row, normalised, where one pass leaves it.
+    fn forward_passes(&mut self, tokens: &[u32], mean: bool) -> R<()> {
+        let length =
+            u32::try_from(tokens.len()).map_err(|_| EngineError("too many tokens".into()))?;
+        if mean {
+            return Err(EngineError(format!(
+                "the mean of an input of {length} tokens needs every row in one pass of at most {}",
+                self.shape.max_rows
+            )));
+        }
+        if length > self.longest {
+            return Err(EngineError(format!(
+                "an input of {length} tokens against a window of {}",
+                self.longest
+            )));
+        }
+        let card = Arc::clone(&self.card);
+        self.region
+            .as_mut()
+            .ok_or("no key/value region")?
+            .map_to(&card, length)?;
+        let pass = self.shape.max_rows;
+        let mut first = 0;
+        while first < length {
+            let rows = pass.min(length - first);
+            let end = first + rows;
+            self.forward_batch(
+                &[&tokens[first as usize..end as usize]],
+                false,
+                Some((first, end == length)),
+            )?;
+            first = end;
+        }
+        Ok(())
     }
 
     /// One pass over every input of `inputs` laid end to end: the row-wise stages run over all their rows at once,
     /// the attention and the pooling per input over its own rows, so each input's answer is the bits it has alone.
+    /// `at` is `Some((first, last))` for one pass of a longer input: its one input is that input's positions from
+    /// `first`, its keys and values are written to the region and its attention reads every position before its end, and
+    /// only the `last` pass leaves an answer.
     #[allow(clippy::too_many_lines)]
-    fn forward_batch(&mut self, inputs: &[&[u32]], mean: bool) -> R<()> {
+    fn forward_batch(&mut self, inputs: &[&[u32]], mean: bool, at: Option<(u32, bool)>) -> R<()> {
         let timing = crate::diagnostics::encoder_timing_on();
         let started = std::time::Instant::now();
         let batch = inputs.len();
@@ -1445,8 +1716,22 @@ impl NvidiaEncoderEngine {
         if let Some(bad) = tokens.iter().find(|t| **t >= self.shape.vocabulary) {
             return Err(EngineError(format!("token {bad} is past the vocabulary")));
         }
+        if at.is_some() && (batch != 1 || mean || self.region.is_none()) {
+            return Err(EngineError(
+                "a pass of a long input carries that input alone, into the region".into(),
+            ));
+        }
         let s = &self.scratch;
-        let positions = if batch == 1 {
+        let positions = if let Some((first, _)) = at {
+            s.positions_packed
+                .write(
+                    &(first..first + spans[0].1)
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(fail)?;
+            &s.positions_packed
+        } else if batch == 1 {
             &s.positions
         } else {
             s.positions_packed
@@ -1578,12 +1863,70 @@ impl NvidiaEncoderEngine {
                     None,
                 )?;
             }
-            if let Some((_, flash)) = self
+            let flash = self
                 .kernels
                 .flash
                 .iter()
                 .find(|(width, _)| *width == head_dim)
-            {
+                .map(|(_, flash)| flash);
+            if let (Some(flash), Some((first, _)), Some(region)) = (flash, at, &self.region) {
+                // one pass of a long input: its keys and values into the region at its positions, its queries over
+                // every position before its end
+                let (keys, values) = &region.views[index];
+                let row = region.row_bytes[index];
+                let length = spans[0].1;
+                let (written, read) = (
+                    (first as usize * row, length as usize * row),
+                    (first + length) as usize * row,
+                );
+                let queries = rows * q_heads * head_dim;
+                let c = encoder_flash::convert_launch_config(queries).ok_or("convert launch")?;
+                self.kernels.to_half.launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[Arg::Ptr(&s.q), Arg::Ptr(&s.q_half), Arg::U32(queries)],
+                    None,
+                )?;
+                let count = rows * kv_heads * head_dim;
+                for (source, region) in [(&s.k, keys), (&s.v, values)] {
+                    let into = region.view(written.0, written.1).map_err(fail)?;
+                    let c = encoder_flash::convert_launch_config(count).ok_or("convert launch")?;
+                    self.kernels.to_half.launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[Arg::Ptr(source), Arg::View(&into), Arg::U32(count)],
+                        None,
+                    )?;
+                }
+                let (k_seen, v_seen) = (
+                    keys.view(0, read).map_err(fail)?,
+                    values.view(0, read).map_err(fail)?,
+                );
+                let mut a =
+                    encoder_flash::flash_launch_config(length, q_heads).ok_or("flash launch")?;
+                a.grid[2] = encoder_flash::flash_slices(head_dim);
+                flash.launch(
+                    a.grid,
+                    a.block,
+                    0,
+                    &[
+                        Arg::Ptr(&s.q_half),
+                        Arg::View(&k_seen),
+                        Arg::View(&v_seen),
+                        Arg::Ptr(&s.attended),
+                        Arg::U32(first + length),
+                        Arg::U32(q_heads),
+                        Arg::U32(kv_heads),
+                        Arg::U32(1),
+                        Arg::U32(geometry.radius),
+                        f(geometry.scale),
+                        Arg::U32(first),
+                    ],
+                    None,
+                )?;
+            } else if let Some(flash) = flash {
                 for (source, half, count) in [
                     (&s.q, &s.q_half, rows * q_heads * head_dim),
                     (&s.k, &s.k_half, rows * kv_heads * head_dim),
@@ -1631,6 +1974,7 @@ impl NvidiaEncoderEngine {
                             Arg::U32(u32::from(!self.shape.bidirectional)),
                             Arg::U32(geometry.radius),
                             f(geometry.scale),
+                            Arg::U32(0),
                         ],
                         None,
                     )?;
@@ -1770,6 +2114,11 @@ impl NvidiaEncoderEngine {
                 self.scale(&s.x, rows * hidden, gemma.scalar)?;
             }
         }
+        // a pass before a long input's last leaves no answer; it is waited for, since the next pass writes its ids and
+        // positions over this one's
+        if matches!(at, Some((_, false))) {
+            return self.card.synchronize().map_err(fail);
+        }
         let row_bytes = hidden as usize * 4;
         if mean {
             // every row normalised, then each input's mean
@@ -1880,7 +2229,7 @@ impl NvidiaEncoderEngine {
     /// # Errors
     /// As [`Self::last_hidden`].
     pub fn last_hidden_many(&mut self, inputs: &[&[u32]]) -> R<Vec<Vec<f32>>> {
-        self.forward_batch(inputs, false)?;
+        self.forward_batch(inputs, false, None)?;
         self.read_last(inputs.len())
     }
 
@@ -1896,7 +2245,7 @@ impl NvidiaEncoderEngine {
             }
         }
         let tokens: Vec<&[u32]> = inputs.iter().map(|input| input.0).collect();
-        self.forward_batch(&tokens, false)?;
+        self.forward_batch(&tokens, false, None)?;
         let hidden = self.read_last(inputs.len())?;
         inputs
             .iter()
@@ -1917,7 +2266,7 @@ impl NvidiaEncoderEngine {
     /// # Errors
     /// As [`Self::last_hidden`].
     pub fn mean_hidden_many(&mut self, inputs: &[&[u32]]) -> R<Vec<Vec<f32>>> {
-        self.forward_batch(inputs, true)?;
+        self.forward_batch(inputs, true, None)?;
         self.read_last(inputs.len())
     }
 
@@ -2028,7 +2377,40 @@ fn rotary_table_divided(
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, product_slab_rows, product_slabs};
+    use super::{Target, product_slab_rows, product_slabs, region_positions_paid};
+
+    /// **The region's bound counts every map in whole granules**: the positions it names are paid for by the bytes, one
+    /// more is not, and it never passes `most`.
+    ///
+    /// **Mutations.** Divide the bytes by a position's raw size (the Qwen3-Reranker 4B's 36 layers at 3 GB name 20,345
+    /// positions whose maps charge about 171 MB past them); drop the cap at `most`.
+    #[test]
+    fn the_regions_bound_is_what_its_granules_cost() {
+        const MIB: u64 = 1 << 20;
+        let charged = |rows: &[usize], positions: u64| -> u64 {
+            rows.iter()
+                .map(|row| 2 * (positions * *row as u64).div_ceil(2 * MIB) * 2 * MIB)
+                .sum()
+        };
+        // the 4B's 36 layers of 8 key/value heads of 128 half values, and an uneven pair
+        for rows in [vec![2048usize; 36], vec![1024, 3072]] {
+            for bytes in [3_000_000_000u64, 7_280_000_000, 64 * MIB, 1] {
+                let held = region_positions_paid(&rows, 2 * MIB, bytes, 40_960);
+                assert!(held <= 40_960);
+                assert!(
+                    charged(&rows, u64::from(held)) <= bytes,
+                    "{held} positions are paid for"
+                );
+                assert!(
+                    held == 40_960 || charged(&rows, u64::from(held) + 1) > bytes,
+                    "{} positions are not",
+                    held + 1
+                );
+            }
+        }
+        let held = region_positions_paid(&[2048; 36], 2 * MIB, 3_000_000_000, 40_960);
+        assert!(held < 20_345, "granules cost more than raw rows: {held}");
+    }
 
     /// **A product's slabs cover every row once, in order, each a whole number of tiles but the last, none past the
     /// limit rounded up to a tile, and as few as the limit allows**; with no limit, or rows within it, one launch of

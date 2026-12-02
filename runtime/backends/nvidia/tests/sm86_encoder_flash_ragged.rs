@@ -102,6 +102,7 @@ fn a_nearly_empty_last_tile_costs_no_more_than_a_full_one() -> R<()> {
                         Arg::U32(0),
                         Arg::U32(u32::MAX),
                         Arg::U32(0.125_f32.to_bits()),
+                        Arg::U32(0),
                     ],
                     None,
                 )?;

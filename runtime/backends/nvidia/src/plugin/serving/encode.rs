@@ -84,10 +84,15 @@ impl<E: StepEngine> ServedModel<E> {
                 "an encode input the model does not answer",
             ));
         }
-        let answers = self
-            .engine
-            .encode_many(&batch)
-            .map_err(super::engine_failed("engine-encode"))?;
+        let answers = self.engine.encode_many(&batch).map_err(|error| {
+            if error.0.starts_with(crate::engine::POOL_FULL) {
+                // a long input's key/value region the budget cannot map (another model holds part of `P`): memory,
+                // refused before any pass ran, which room cures
+                NvidiaRefusal::OutOfDeviceMemory
+            } else {
+                super::engine_failed("engine-encode")(error)
+            }
+        })?;
         if answers.len() != inputs.len() {
             return Err(NvidiaRefusal::InvalidCall(
                 "an encode answered another number of rows than it has inputs",

@@ -1,9 +1,9 @@
 // =============================================================================
 // File: encoder_step.rs
 // Description: The serving step logic's engine calls (`plugin::StepEngine`) on the whole-input encoder
-//              (`encoder::NvidiaEncoderEngine`): it holds no seat state, no key/value pool and no drafter, so a seat word is
-//              a bounds-free no-op, a step, a logits read, an export and a verification are refused by name, and
-//              `encode` is its one job.
+//              (`encoder::NvidiaEncoderEngine`): it holds no seat state and no drafter (its key/value region serves one
+//              long input at a time and keeps nothing between inputs), so a seat word is a bounds-free no-op, a step, a
+//              logits read, an export and a verification are refused by name, and `encode` is its one job.
 // Example: let served = ServedModel::new(NvidiaResidentEngine::Encoder(Box::new(engine)), &shape, &limits)?;
 // =============================================================================
 
@@ -68,6 +68,15 @@ impl StepEngine for NvidiaEncoderEngine {
         self.window() as usize
     }
 
+    /// A mean over more than one pass is refused before any work (the passes keep no running sum): the word answers the
+    /// caller's own fault `INVALID`.
+    fn admit_encode(&self, inputs: &[(&[u32], u32, &[u32])]) -> Result<(), EngineError> {
+        if mean_past_a_pass(inputs, self.pass_rows()) {
+            return Err(encoder_refuses("the mean of an input longer than one pass"));
+        }
+        Ok(())
+    }
+
     fn encode(
         &mut self,
         tokens: &[u32],
@@ -86,8 +95,9 @@ impl StepEngine for NvidiaEncoderEngine {
         &mut self,
         inputs: &[(&[u32], u32, &[u32])],
     ) -> Result<Vec<Vec<f32>>, EngineError> {
-        let window = self.window() as usize;
-        // inputs that end in their last position's state (outputs 1 and 2) share a pass, the mean (3) has its own
+        let window = self.pass_rows() as usize;
+        // inputs that end in their last position's state (outputs 1 and 2) share a pass, the mean (3) has its own; an
+        // input past a pass runs alone, in passes
         let pooled = |output: u32, select: &[u32]| match output {
             1 => select.is_empty(),
             2 => !select.is_empty(),
@@ -189,5 +199,34 @@ impl StepEngine for NvidiaEncoderEngine {
         _held: &[usize],
     ) -> Result<Vec<u32>, EngineError> {
         Err(encoder_refuses("the DFlash drafter"))
+    }
+}
+/// Whether a word asks the mean (output 3) of an input longer than one pass of `pass_rows`.
+fn mean_past_a_pass(inputs: &[(&[u32], u32, &[u32])], pass_rows: u32) -> bool {
+    inputs
+        .iter()
+        .any(|(tokens, output, _)| *output == 3 && tokens.len() > pass_rows as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mean_past_a_pass;
+
+    /// **Only a mean past one pass is refused at admission**: a mean of a pass's length, and a last state or logits of
+    /// any length (those run in passes), are admitted.
+    ///
+    /// **Mutations.** Compare with `>=` (a mean of exactly one pass is refused); drop the output test (a long input's
+    /// logits are refused).
+    #[test]
+    fn only_a_mean_past_one_pass_is_refused() {
+        let (pass, long) = (vec![1u32; 512], vec![1u32; 513]);
+        let select = [9693u32];
+        assert!(!mean_past_a_pass(&[(&pass, 3, &[])], 512));
+        assert!(mean_past_a_pass(&[(&long, 3, &[])], 512));
+        assert!(!mean_past_a_pass(
+            &[(&long, 1, &[]), (&long, 2, &select)],
+            512
+        ));
+        assert!(mean_past_a_pass(&[(&pass, 1, &[]), (&long, 3, &[])], 512));
     }
 }

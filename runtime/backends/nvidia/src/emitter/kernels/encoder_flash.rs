@@ -97,7 +97,12 @@ pub const fn flash_slices(head_dim: u32) -> u32 {
 }
 
 /// Builds `encoder_flash_attention_f16` for heads of `head_dim` (64, 80, 128, 256 or 512). Parameters `q, k, v` (`f16`), `out`
-/// (`f32`), `n`, `q_heads`, `kv_heads`, `causal`, `radius` (`u32::MAX` for none), `scale` (`f32`).
+/// (`f32`), `n`, `q_heads`, `kv_heads`, `causal`, `radius` (`u32::MAX` for none), `scale` (`f32`), `first`.
+///
+/// **A pass of a longer input.** The call's query rows are the input's positions `first..n` (`q` and `out` hold `n - first`
+/// rows), its keys and values the positions `0..n`. A block covers the positions `first + 64 x` on, so with `first` a
+/// multiple of [`FLASH_BLOCK_ROWS`] a row's block, its key tiles and its masks are those of the same position in one pass
+/// of the whole input, and its bits are that pass's (`first` 0 is one pass).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for another head width, or a builder error.
@@ -152,6 +157,7 @@ fn encoder_flash_attention(
         k.param(name, ArgKind::U32)?;
     }
     k.param("scale", ArgKind::F32)?;
+    k.param("first", ArgKind::U32)?;
     let (q, kp, vp, out) = (
         k.ld_param("q")?,
         k.ld_param("k")?,
@@ -166,6 +172,7 @@ fn encoder_flash_attention(
         k.ld_param("radius")?,
     );
     let scale = k.ld_param("scale")?;
+    let first = k.ld_param("first")?;
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
     let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -191,7 +198,9 @@ fn encoder_flash_attention(
         r(&mut k),
     );
     k.line(format!("sub.u32 {n_less}, {n}, 1;"));
-    k.line(format!("mul.lo.u32 {row_base}, {qblk}, {KEY_TILE};"));
+    k.line(format!(
+        "mad.lo.u32 {row_base}, {qblk}, {KEY_TILE}, {first};"
+    ));
     k.line(format!("mad.lo.u32 {row_base}, {wid}, 16, {row_base};"));
     k.line(format!("add.u32 {row0}, {row_base}, {g};"));
     k.line(format!("add.u32 {row1}, {row0}, 8;"));
@@ -209,6 +218,8 @@ fn encoder_flash_attention(
         k.line(format!("min.u32 {c0}, {row0}, {n_less};"));
         k.line(format!("min.u32 {c1}, {row1}, {n_less};"));
         for (c, a) in [(c0, a0), (c1, a1)] {
+            // the call's own row of the position
+            k.line(format!("sub.u32 {c}, {c}, {first};"));
             k.line(format!("mad.lo.u32 {tmp}, {c}, {q_heads}, {head};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
@@ -230,7 +241,7 @@ fn encoder_flash_attention(
     // the keys this block's rows see: [key_lo, key_hi)
     let (blk_lo, blk_hi, key_lo, key_hi) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     let (windowed, is_causal, behind) = (p(&mut k), p(&mut k), p(&mut k));
-    k.line(format!("mul.lo.u32 {blk_lo}, {qblk}, {KEY_TILE};"));
+    k.line(format!("mad.lo.u32 {blk_lo}, {qblk}, {KEY_TILE}, {first};"));
     k.line(format!("add.u32 {blk_hi}, {blk_lo}, {};", KEY_TILE - 1));
     k.line(format!("min.u32 {blk_hi}, {blk_hi}, {n_less};"));
     k.line(format!("mov.u32 {key_lo}, 0;"));
@@ -569,7 +580,8 @@ fn encoder_flash_attention(
         k.line(format!("setp.lt.u32 {ok0}, {row0}, {n};"));
         k.line(format!("setp.lt.u32 {ok1}, {row1}, {n};"));
         for (row, a) in [(row0, a0), (row1, a1)] {
-            k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {head};"));
+            k.line(format!("sub.u32 {tmp}, {row}, {first};"));
+            k.line(format!("mad.lo.u32 {tmp}, {tmp}, {q_heads}, {head};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
             if nch > 1 {

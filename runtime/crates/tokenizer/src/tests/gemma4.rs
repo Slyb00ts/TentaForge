@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4.rs
-// Description: The gemma4 tokenizer (TF-P02-089): hand-built vocabularies and the differential corpus.
+// Description: The gemma4 tokenizer (TF-P02-089): hand-built vocabularies, the differential corpus and Gemma 4 E2B's chat corpus.
 // Example: cargo test -p tenta-tokenizer gemma4
 // =============================================================================
 
@@ -8,7 +8,9 @@
 //! out on paper, and each one carries the mutation it was seen to catch. The last two tests read
 //! EmbeddingGemma 2's own GGUF and check every string of the committed differential corpus against
 //! both oracles' ids — the model's `tokenizer.json` through `tokenizers`, and llama.cpp's reading of
-//! the same GGUF — and are skipped, with a note, on a machine that does not hold the file.
+//! the same GGUF — and are skipped, with a note, on a machine that does not hold the file. The last
+//! two read Gemma 4 E2B's chat GGUF through its frozen profile and hold the same corpus and a chat
+//! corpus rendered by the file's own template to llama.cpp's ids on that file, skipped the same way.
 
 use super::{Builder, CONTROL, USER_DEFINED};
 use crate::contract::{ContractConstruction, ContractRule, TokenizerContract};
@@ -16,9 +18,10 @@ use crate::decode::DecodeOptions;
 use crate::error::TokenizerError;
 use crate::source::{RawVocabularyConstruction, VocabularyLimits, read_vocabulary};
 use crate::tokenizer::{
-    AddedTokens, EncodeOptions, SpecialTokenParsing, Tokenizer, TokenizerAlgorithm,
+    AddedTokens, EncodeOptions, PromptText, SpecialTokenParsing, Tokenizer, TokenizerAlgorithm,
     TokenizerConstruction, TokenizerConstructionPurpose,
 };
+use crate::vocabulary::TokenKind;
 use sha2::{Digest, Sha256};
 use tenta_model_formats::{
     FrozenModelProfile, GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput,
@@ -549,4 +552,282 @@ fn gemma4_without_framing_is_the_framed_sequence_minus_bos_and_eos() {
             case.name
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gemma 4 E2B's own file (ADR-0016 amendment of 2026-12-02, slice 1)
+// ---------------------------------------------------------------------------------------------
+
+/// Google's QAT `Q4_0` GGUF of Gemma 4 E2B, pinned by its frozen profile.
+fn gemma4_e2b_file() -> &'static str {
+    tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")
+}
+const CHAT_CORPUS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/gemma4-e2b-chat-corpus-v1.tsv"
+);
+
+/// The tokenizer Gemma 4 E2B's file declares, read through its frozen profile as serving admits it.
+fn gemma4_e2b() -> Option<Tokenizer> {
+    use crate::tokenizer::{TokenizerConstructionOutcome, TokenizerOpenInput};
+    let path = gemma4_e2b_file();
+    if !std::path::Path::new(path).exists() {
+        eprintln!("skipped: Gemma 4 E2B's GGUF is not present at {path}");
+        return None;
+    }
+    let profile = FrozenModelProfile::Gemma4E2bQatQ4_0;
+    assert_eq!(
+        std::fs::metadata(path).expect("the file's length").len(),
+        profile.file_len(),
+        "the pinned length of {path}"
+    );
+    let mut body = TokenizerConstruction::prepare(
+        TokenizerOpenInput::prepare(path.into(), GgufLimits::default()),
+        profile,
+        TokenizerConstructionPurpose::Tokenizer {
+            vocabulary_limits: VocabularyLimits::default(),
+        },
+    );
+    assert!(
+        Tokenizer::open_frozen(&mut body),
+        "the Gemma 4 E2B tokenizer: {:?}",
+        body.refusal()
+    );
+    let TokenizerConstructionOutcome::TokenizerReady(ready) = body.into_ready() else {
+        panic!("the Gemma 4 E2B tokenizer did not become ready");
+    };
+    let tokenizer = ready.tokenizer().expect("the ready tokenizer").clone();
+    let contract = tokenizer.contract();
+    assert_eq!(tokenizer.algorithm(), TokenizerAlgorithm::Gemma4);
+    assert_eq!(contract.source_model_sha256, profile.sha256());
+    assert_eq!(
+        (contract.model.as_str(), contract.pre_tokenizer.as_str()),
+        ("gemma4", "")
+    );
+    assert_eq!(
+        (
+            contract.vocabulary_size,
+            contract.score_count,
+            contract.merge_count
+        ),
+        (262_144, Some(262_144), Some(514_906))
+    );
+    assert_eq!(
+        (contract.special_tokens.bos, contract.special_tokens.eos),
+        (Some(2), 1)
+    );
+    // The chat file states `add_bos_token` and no `add_eos_token`: a beginning and no end.
+    assert!(contract.add_bos && !contract.add_eos);
+    // The stops: the end-of-sequence token and the profile's two turn stops, spelled and kinded as the
+    // file has them (`<|tool_response>` is a piece the model's tooling added, the other two are markers).
+    let vocabulary = tokenizer.vocabulary();
+    let stops = [(EOS, "<eos>")]
+        .into_iter()
+        .chain(profile.turn_stop_tokens().iter().copied());
+    for (id, spelling) in stops {
+        assert_eq!(
+            vocabulary.token_spelling(id),
+            Ok(spelling.as_bytes()),
+            "stop {id}"
+        );
+    }
+    assert_eq!(vocabulary.kind(EOS), Ok(TokenKind::Control));
+    assert_eq!(vocabulary.kind(106), Ok(TokenKind::Control));
+    assert_eq!(vocabulary.kind(50), Ok(TokenKind::UserDefined));
+    Some(tokenizer)
+}
+
+/// One prompt of the chat corpus: the template's text with each client's run marked.
+struct ChatCase {
+    name: String,
+    prompt: PromptText,
+    llama_cpp: Vec<u32>,
+    tokenizers: Vec<u32>,
+}
+
+/// Reads a prompt column: the v1 escapes, and `\[` … `\]` around each run a client wrote.
+fn prompt_text(column: &str) -> PromptText {
+    let mut prompt = PromptText::new();
+    let mut part = Vec::new();
+    let mut client = false;
+    let flush = |part: &mut Vec<u8>, client: bool, prompt: &mut PromptText| {
+        let text = String::from_utf8(std::mem::take(part)).expect("a UTF-8 part");
+        if client {
+            prompt.push_content(&text);
+        } else {
+            prompt.push_markup(&text);
+        }
+    };
+    let bytes = column.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && matches!(bytes.get(index + 1), Some(b'[' | b']')) {
+            flush(&mut part, client, &mut prompt);
+            client = bytes[index + 1] == b'[';
+            index += 2;
+            continue;
+        }
+        if bytes[index] != b'\\' {
+            part.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        let end = index + if bytes[index + 1] == b'x' { 4 } else { 2 };
+        part.extend(unescape(&column[index..end]));
+        index = end;
+    }
+    assert!(!client, "an unclosed client run: {column}");
+    flush(&mut part, client, &mut prompt);
+    prompt
+}
+
+/// The chat corpus's rows and its recorded digest of llama.cpp's ids for the v1 corpus on this file.
+fn chat_corpus() -> (Vec<ChatCase>, String) {
+    let body = std::fs::read_to_string(CHAT_CORPUS).expect("the committed chat corpus");
+    let mut digest = None;
+    let mut cases = Vec::new();
+    for line in body.split('\n').filter(|line| !line.is_empty()) {
+        if let Some(value) = line.strip_prefix("#! v1-llama-cpp-sha256 ") {
+            digest = Some(value.to_owned());
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let columns: Vec<&str> = line.split('\t').collect();
+        assert_eq!(columns.len(), 4, "four columns: {line}");
+        let llama_cpp = id_list(columns[2]);
+        let tokenizers = if columns[3] == "=" {
+            llama_cpp.clone()
+        } else {
+            id_list(columns[3])
+        };
+        cases.push(ChatCase {
+            name: columns[0].to_owned(),
+            prompt: prompt_text(columns[1]),
+            llama_cpp,
+            tokenizers,
+        });
+    }
+    (cases, digest.expect("the v1 digest line"))
+}
+
+/// **The chat corpus on Gemma 4 E2B's file**: every prompt the file's own template renders (system, user
+/// and model turns, thinking off and on, Polish and English, code, emoji, tool declarations and calls, and
+/// client text that spells the markers), encoded as serving encodes a prompt — the template's markers as
+/// markup, the client's text never parsed for them (ADR-0051), no framing added (the template writes
+/// `<bos>`) — against llama.cpp's ids for the same file. Zero tolerance.
+///
+/// The stops are checked where the template writes them: a closed model turn ends `<turn|>` (106) and its
+/// newline, and a pending tool call ends `<tool_call|>` then `<|tool_response>` (50).
+///
+/// **Mutation caught (`gemma4-e2b-chat-corpus-v1.tsv`): one recorded id of `chat/en-user-only` changed
+/// (`3689`, `What`, to `3690`).** The assertion below failed on that one row.
+#[test]
+fn gemma4_e2b_reproduces_llama_cpp_on_the_chat_corpus() {
+    let Some(tokenizer) = gemma4_e2b() else {
+        return;
+    };
+    let (cases, _) = chat_corpus();
+    assert!(cases.len() >= 25, "{} cases", cases.len());
+    let mut agree_tokenizers = 0usize;
+    let mut failures = Vec::new();
+    for case in &cases {
+        let encoded = tokenizer
+            .encode_prompt(&case.prompt, AddedTokens::None)
+            .unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        agree_tokenizers += usize::from(encoded == case.tokenizers);
+        if encoded != case.llama_cpp {
+            failures.push(case.name.as_str());
+        }
+    }
+    println!(
+        "gemma4 E2B chat corpus: {} prompts; llama.cpp {}/{0}; tokenizers {agree_tokenizers}/{0}",
+        cases.len(),
+        cases.len() - failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} prompts differ: {failures:?}",
+        failures.len()
+    );
+
+    let ids = |name: &str| {
+        &cases
+            .iter()
+            .find(|case| case.name == name)
+            .unwrap_or_else(|| panic!("the case {name}"))
+            .llama_cpp
+    };
+    for name in ["chat/en-closed-assistant", "chat/pl-closed-assistant"] {
+        assert!(ids(name).ends_with(&[106, 107]), "{name} closes on <turn|>");
+    }
+    assert!(ids("tool/pending-call").ends_with(&[49, 50]));
+    // Thinking on writes `<|think|>` (98) into the system turn; off writes none.
+    assert!(ids("think/en-on-system").contains(&98));
+    assert!(!ids("think/en-off-explicit").contains(&98));
+    // A client's marker spelling is text: no turn opens inside the client's run.
+    let opens = |name: &str| ids(name).iter().filter(|&&id| id == 105).count();
+    assert_eq!(
+        opens("marker-text/user-turns"),
+        2,
+        "the user and model turns only"
+    );
+}
+
+/// **The committed differential corpus on Gemma 4 E2B's file.** The vocabulary is EmbeddingGemma 2's (tokens,
+/// scores, types and merges equal); the chat file declares `add_bos_token` and no `add_eos_token`, and an
+/// undeclared end is the caller's to resolve: resolved to none, as llama.cpp and the release's `tokenizer.json`
+/// read it, every string is the v1 llama.cpp ids without their final `<eos>`. llama.cpp's own answers on this
+/// file are pinned by the chat corpus's `v1-llama-cpp-sha256` line.
+#[test]
+fn gemma4_e2b_reproduces_llama_cpp_on_the_differential_corpus() {
+    let Some(tokenizer) = gemma4_e2b() else {
+        return;
+    };
+    let (_, recorded) = chat_corpus();
+    let cases = corpus();
+    // The file's own beginning; its undeclared end resolved to none.
+    let framed = EncodeOptions {
+        special_tokens: SpecialTokenParsing::AsMarkers,
+        added: AddedTokens::ResolvingUndeclared {
+            beginning: true,
+            end: false,
+        },
+    };
+    assert_eq!(
+        tokenizer.encode(b"", EncodeOptions::as_model_declares()),
+        Err(TokenizerError::UndeclaredAddedToken { which: "EOS" }),
+        "an undeclared end is never taken as false by the tokenizer itself"
+    );
+    let mut digest = Sha256::new();
+    let mut failures = Vec::new();
+    for case in &cases {
+        let encoded = tokenizer
+            .encode(&case.text, framed)
+            .unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        let ids: Vec<String> = encoded.iter().map(u32::to_string).collect();
+        digest.update(format!("{}\t{}\n", case.name, ids.join(",")).as_bytes());
+        let (last, framed) = case.llama_cpp.split_last().expect("framed ids");
+        assert_eq!(*last, EOS, "{}: v1 ends on <eos>", case.name);
+        if encoded != framed {
+            failures.push(case.name.as_str());
+        }
+    }
+    println!(
+        "gemma4 E2B on the v1 corpus: {} strings; equal {}",
+        cases.len(),
+        cases.len() - failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} strings differ, first {:?}",
+        failures.len(),
+        &failures[..failures.len().min(10)]
+    );
+    assert_eq!(
+        hex(&digest.finalize()),
+        recorded,
+        "llama.cpp's recorded ids"
+    );
 }

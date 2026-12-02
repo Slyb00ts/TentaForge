@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eps: file.float(&format!("{prefix}.attention.layer_norm_rms_epsilon"))?,
         vocabulary: u32::try_from(file.tensors["token_embd.weight"].dims[1])?,
         max_rows: 8192,
+        max_positions: 8192,
         bidirectional: family == "llama",
         head_norms: family != "llama",
         adjacent_rotary: family == "llama",
