@@ -1904,6 +1904,7 @@ fn placed_of(program: &GraphProgram, step: &CardStep) -> PlacedStep {
                 concat_part_run(program, step).map(|(operand, at)| PlacedCopy::Part { operand, at })
             })
             .unwrap_or(PlacedCopy::None),
+        stored_width: None,
     }
 }
 

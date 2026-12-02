@@ -688,6 +688,16 @@ pub enum GraphRefusal {
         port: usize,
     },
     PlanCap,
+    /// A stored width the planner cannot place (the ADR-0045 amendment of 2026-12-02, stored width),
+    /// at the first dispatch of the stated list that states it: a width other than 2 or 4, a width
+    /// for a dispatch that writes no `f32` value of the arena (an integer value, an input or output
+    /// port, a weight, or no value), or a width other than the one an earlier dispatch stated for the
+    /// same bytes. It refuses the load: a backend's wrong statement is its defect, and no other plan
+    /// stands in for it.
+    StoredWidth {
+        step: usize,
+        width: u8,
+    },
 }
 
 impl GraphRefusal {
@@ -706,6 +716,7 @@ impl GraphRefusal {
                 | Self::WeightEncoding { .. }
                 | Self::PortDtype { .. }
                 | Self::PlanCap
+                | Self::StoredWidth { .. }
         )
     }
 
@@ -729,6 +740,7 @@ impl GraphRefusal {
             Self::WeightEncoding { .. } => "WeightEncoding",
             Self::PortDtype { .. } => "PortDtype",
             Self::PlanCap => "PlanCap",
+            Self::StoredWidth { .. } => "StoredWidth",
         }
     }
 }
@@ -3905,7 +3917,9 @@ pub fn fuse_views(program: &GraphProgram) -> Result<FusedProgram, GraphRefusal> 
     })
 }
 
-/// What a dispatch of a backend's own list is to [`place_copies`].
+/// What a dispatch of a backend's own list is to [`place_copies`]. An offset `at` is counted at the
+/// dtype's width of the value it is an offset into, as [`slice_run`] and [`concat_part_run`] count
+/// it; the planner counts it at the width that value is stored in ([`PlacedStep::stored_width`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacedCopy {
     /// Any dispatch that computes.
@@ -3927,6 +3941,12 @@ pub struct PlacedStep {
     /// copy, or memory outside the plan).
     pub write: Option<u32>,
     pub copy: PlacedCopy,
+    /// The stored width in bytes of the `f32` value it writes (the ADR-0045 amendment of 2026-12-02,
+    /// stored width): `4` (`f32`) or `2` (binary16). `None` states nothing: the value keeps its
+    /// dtype's width. A backend states it from the precision plan of its load, never from the batch
+    /// or the call; every step that writes a value states the same width, and a view is its owner's
+    /// bytes, so it holds its owner's width.
+    pub stored_width: Option<u8>,
 }
 
 /// What [`place_copies`] decided.
@@ -3958,7 +3978,13 @@ pub struct CopyPlacement {
 ///   slot to the end writes nothing of a neighbour;
 /// - a Slice's result has that one writer;
 /// - a Concat's operand is the whole of the value that owns its bytes (or consecutive parts are
-///   consecutive windows of one such value, covering it), and that value is in no other result yet.
+///   consecutive windows of one such value, covering it), and that value is in no other result yet;
+/// - the window or the part, the value it lies in and the bytes that own them are stored at one
+///   width (the ADR-0045 amendment of 2026-12-02, stored width): a copy between two widths is the
+///   dispatch that converts, and stays.
+///
+/// Every value is sized, and every offset counted, at the width it is stored in
+/// ([`PlacedStep::stored_width`]); a list that states no width is planned as before, byte for byte.
 ///
 /// The plan is the plan v1 rule over the values that own bytes: such a value is placed at the first
 /// dispatch that writes any value inside it and released after the last dispatch that reads or
@@ -3967,13 +3993,16 @@ pub struct CopyPlacement {
 /// `None`, as a list with nothing to elide does, and the caller keeps its plan.
 ///
 /// # Errors
-/// [`GraphRefusal::PlanCap`] past [`GRAPH_PLAN_CAP`] steps or on an overflowing size.
+/// [`GraphRefusal::PlanCap`] past [`GRAPH_PLAN_CAP`] steps or on an overflowing size;
+/// [`GraphRefusal::StoredWidth`] on a stored width it cannot place, before anything is planned.
 pub fn place_copies(
     program: &GraphProgram,
     before: &ArenaPlan,
     views: &BTreeMap<u32, u32>,
     steps: &[PlacedStep],
 ) -> Result<Option<CopyPlacement>, GraphRefusal> {
+    let widths = StoredWidths::of(program, before, views, steps)?;
+    let width_of = |value: u32| widths.width(value);
     let in_arena = |value: u32| {
         matches!(
             before.locations.get(value as usize),
@@ -3986,7 +4015,7 @@ pub fn place_copies(
             .get(value as usize)
             .is_some_and(|dims| dims.iter().all(|dim| matches!(dim, Dim::Static(_))))
     };
-    let bytes = |value: u32| program.bytes_with(value, &program.symbol_bounds);
+    let bytes = |value: u32| widths.bytes(value);
     let whole = |length: u64| length.is_multiple_of(GRAPH_ARENA_ALIGN);
     let mut parent: BTreeMap<u32, (u32, u64)> =
         views.iter().map(|(view, of)| (*view, (*of, 0))).collect();
@@ -4018,8 +4047,13 @@ pub fn place_copies(
                 let placed = (|| {
                     let length = bytes(result)?;
                     let (owner, inside) = resolve(&parent, source)?;
+                    // one width: the window, its source and the bytes it lies in
+                    let width = width_of(result)?;
+                    let at = widths.offset(source, at)?;
                     let fits = at.checked_add(length)? <= bytes(source)?;
-                    (in_arena(result)
+                    (width_of(source) == Some(width)
+                        && width_of(owner) == Some(width)
+                        && in_arena(result)
                         && in_arena(owner)
                         && owner != result
                         && fixed(result)
@@ -4030,9 +4064,9 @@ pub fn place_copies(
                         && whole(at)
                         && whole(inside)
                         && fits)
-                        .then_some(())
+                        .then_some(at)
                 })();
-                if placed.is_some() {
+                if let Some(at) = placed {
                     parent.insert(result, (source, at));
                     elided.insert(index);
                 }
@@ -4045,7 +4079,11 @@ pub fn place_copies(
                     // (an operand that starts inside its owner begins no run: the walk below refuses it)
                     let (owner, _) = resolve(&parent, operand)?;
                     let (result_owner, _) = resolve(&parent, result)?;
+                    // one width: the part, the bytes that own it and the result it lies in
+                    let width = width_of(result)?;
+                    let at = widths.offset(result, at)?;
                     if !in_arena(result)
+                        || width_of(owner) != Some(width)
                         || !in_arena(owner)
                         || owner == result_owner
                         || !fixed(result)
@@ -4067,18 +4105,19 @@ pub fn place_copies(
                         };
                         if into != result
                             || !fixed(operand)
+                            || width_of(operand) != Some(width)
                             || resolve(&parent, operand)? != (owner, covered)
-                            || lands != at.checked_add(covered)?
+                            || widths.offset(result, lands)? != at.checked_add(covered)?
                         {
                             return None;
                         }
                         covered = covered.checked_add(bytes(operand)?)?;
                         length += 1;
                     }
-                    (covered == bytes(owner)?).then_some((owner, length))
+                    (covered == bytes(owner)?).then_some((owner, at, length))
                 })();
                 match run {
-                    Some((owner, length)) => {
+                    Some((owner, at, length)) => {
                         parent.insert(owner, (result, at));
                         elided.extend(index..index + length);
                         index += length;
@@ -4106,7 +4145,7 @@ pub fn place_copies(
         .map(|(_, step)| step)
         .collect();
     Ok(
-        plan_owned_either(program, before, &inside, &kept)?.map(|arena| CopyPlacement {
+        plan_owned_either(&widths, before, &inside, &kept)?.map(|arena| CopyPlacement {
             elided: elided.into_iter().collect(),
             arena,
             inside,
@@ -4120,23 +4159,27 @@ pub fn place_copies(
 /// what both read and writes what the second writes). `steps` are the dispatches in order, `before`
 /// says which values are arena values and `views` which values are another's bytes at offset zero.
 /// `None` where the list cannot be planned (a value read before anything wrote its bytes, a dispatch
-/// whose write would meet one of its reads): the caller keeps the plan it had.
+/// whose write would meet one of its reads): the caller keeps the plan it had. Every value is sized
+/// at the width it is stored in ([`PlacedStep::stored_width`]).
 ///
 /// # Errors
-/// [`GraphRefusal::PlanCap`] past [`GRAPH_PLAN_CAP`] steps or on an overflowing size.
+/// [`GraphRefusal::PlanCap`] past [`GRAPH_PLAN_CAP`] steps or on an overflowing size;
+/// [`GraphRefusal::StoredWidth`] on a stored width it cannot place, before anything is planned. That
+/// refusal refuses the load: the caller keeps no plan in its place.
 pub fn plan_stated_steps(
     program: &GraphProgram,
     before: &ArenaPlan,
     views: &BTreeMap<u32, u32>,
     steps: &[PlacedStep],
 ) -> Result<Option<ArenaPlan>, GraphRefusal> {
+    let widths = StoredWidths::of(program, before, views, steps)?;
     // each view resolved to the value that owns its bytes (a chain of views ends at one; a cycle
     // plans nothing)
     let Some(inside) = owners_of_views(views) else {
         return Ok(None);
     };
     let kept: Vec<&PlacedStep> = steps.iter().collect();
-    plan_owned_either(program, before, &inside, &kept)
+    plan_owned_either(&widths, before, &inside, &kept)
 }
 
 /// **The plan of a list by both placements, the smaller arena of the two** (first fit on a tie): by
@@ -4147,13 +4190,13 @@ pub fn plan_stated_steps(
 /// value under [`place_copies`] after [`group_steps`] had kept the plan). The places of the plan
 /// before are a plan that is known to fit.
 fn plan_owned_either(
-    program: &GraphProgram,
+    widths: &StoredWidths,
     before: &ArenaPlan,
     inside: &BTreeMap<u32, (u32, u64)>,
     kept: &[&PlacedStep],
 ) -> Result<Option<ArenaPlan>, GraphRefusal> {
-    let first = plan_owned(program, before, inside, kept, Fit::First)?;
-    let had = plan_owned(program, before, inside, kept, Fit::Before)?;
+    let first = plan_owned(widths, before, inside, kept, Fit::First)?;
+    let had = plan_owned(widths, before, inside, kept, Fit::Before)?;
     Ok(match (first, had) {
         (Some(first), Some(had)) if had.arena_bytes_per_seat < first.arena_bytes_per_seat => {
             Some(had)
@@ -4179,6 +4222,111 @@ fn owners_of_views(views: &BTreeMap<u32, u32>) -> Option<BTreeMap<u32, (u32, u64
         inside.insert(*view, (owner, 0));
     }
     Some(inside)
+}
+
+/// **The stored width of each value a list states one for** (the ADR-0045 amendment of 2026-12-02,
+/// stored width), keyed by the value that owns its bytes through `views`. A value no dispatch states
+/// a width for keeps its dtype's width, and its bytes are [`GraphProgram::bytes_with`]'s at the
+/// symbols' bounds: a list that states no width is planned byte for byte as before.
+struct StoredWidths<'a> {
+    program: &'a GraphProgram,
+    views: &'a BTreeMap<u32, u32>,
+    stated: BTreeMap<u32, u64>,
+}
+
+impl<'a> StoredWidths<'a> {
+    /// The widths `steps` state, each checked (decision 7): 2 or 4, on a dispatch that writes an
+    /// `f32` value of the arena (`before` says which), one width for one value's bytes.
+    fn of<'s>(
+        program: &'a GraphProgram,
+        before: &ArenaPlan,
+        views: &'a BTreeMap<u32, u32>,
+        steps: impl IntoIterator<Item = &'s PlacedStep>,
+    ) -> Result<Self, GraphRefusal> {
+        let mut widths = Self {
+            program,
+            views,
+            stated: BTreeMap::new(),
+        };
+        for (step, placed) in steps.into_iter().enumerate() {
+            let Some(width) = placed.stored_width else {
+                continue;
+            };
+            let refused = GraphRefusal::StoredWidth { step, width };
+            let Some(value) = placed.write else {
+                return Err(refused);
+            };
+            let root = widths.root(value);
+            // 66 is the `f32` tensor dtype code, the one float the arena holds
+            let float = [value, root]
+                .iter()
+                .all(|at| program.dtypes.get(*at as usize) == Some(&66));
+            let outside = [value, root].iter().any(|at| {
+                matches!(
+                    before.locations.get(*at as usize),
+                    None | Some(
+                        ValueLocation::Input(_)
+                            | ValueLocation::Weight(_)
+                            | ValueLocation::Output(_)
+                    )
+                )
+            });
+            if !matches!(width, 2 | 4) || !float || outside {
+                return Err(refused);
+            }
+            match widths.stated.insert(root, u64::from(width)) {
+                Some(had) if had != u64::from(width) => return Err(refused),
+                _ => {}
+            }
+        }
+        Ok(widths)
+    }
+
+    /// The value that owns `value`'s bytes through the views (itself on a cycle's cut).
+    fn root(&self, value: u32) -> u32 {
+        let mut owner = value;
+        for _ in 0..self.views.len() {
+            match self.views.get(&owner) {
+                Some(of) => owner = *of,
+                None => break,
+            }
+        }
+        owner
+    }
+
+    /// The width `value` is stored in: the stated one, else its dtype's.
+    fn width(&self, value: u32) -> Option<u64> {
+        match self.stated.get(&self.root(value)) {
+            Some(width) => Some(*width),
+            None => onnx_graph_dtype_width(*self.program.dtypes.get(value as usize)?),
+        }
+    }
+
+    /// `value`'s bytes at the symbols' bounds: its elements times the width it is stored in.
+    fn bytes(&self, value: u32) -> Option<u64> {
+        let program = self.program;
+        match self.stated.get(&self.root(value)) {
+            Some(width) => program
+                .max_dims(value)?
+                .iter()
+                .try_fold(*width, |bytes, dim| bytes.checked_mul(*dim)),
+            None => program.bytes_with(value, &program.symbol_bounds),
+        }
+    }
+
+    /// A byte offset into `value` counted at its dtype's width (as [`slice_run`] and
+    /// [`concat_part_run`] count it), counted at the width it is stored in; `None` where it is no
+    /// whole element.
+    fn offset(&self, value: u32, at: u64) -> Option<u64> {
+        let own = onnx_graph_dtype_width(*self.program.dtypes.get(value as usize)?)?;
+        let stored = self.width(value)?;
+        if stored == own {
+            return Some(at);
+        }
+        at.is_multiple_of(own)
+            .then(|| (at / own).checked_mul(stored))
+            .flatten()
+    }
 }
 
 /// Where [`plan_owned`] first looks for a value's bytes.
@@ -4289,7 +4437,7 @@ pub struct StepGrouping {
 /// kept only where the plan stays within `before`; with no group the plan is `before` itself.
 ///
 /// # Errors
-/// [`GraphRefusal::PlanCap`] as [`plan_stated_steps`].
+/// [`GraphRefusal::PlanCap`] and [`GraphRefusal::StoredWidth`] as [`plan_stated_steps`].
 pub fn group_steps<F>(
     program: &GraphProgram,
     before: &ArenaPlan,
@@ -4301,6 +4449,7 @@ pub fn group_steps<F>(
 where
     F: Fn(&[GroupMember]) -> bool,
 {
+    let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
     let root_of = |value: u32| {
         let mut owner = value;
         let mut hops = 0;
@@ -4467,6 +4616,7 @@ where
                     reads: reads_of(members),
                     write: step.step.write,
                     copy: PlacedCopy::None,
+                    stored_width: step.step.stored_width,
                 })
             })
             .collect()
@@ -4478,11 +4628,11 @@ where
         groups.get(index).map_or(0, |members| {
             reads_of(members)
                 .iter()
-                .filter_map(|value| program.bytes_with(root_of(*value), &program.symbol_bounds))
+                .filter_map(|value| widths.bytes(root_of(*value)))
                 .fold(0_u64, u64::saturating_add)
         })
     };
-    let (chosen, arena) = rewrites_within(program, before, views, groups.len(), &stated, &held)?;
+    let (chosen, arena) = rewrites_within(&widths, before, views, groups.len(), &stated, &held)?;
     let groups = groups
         .into_iter()
         .zip(chosen)
@@ -4559,7 +4709,7 @@ pub struct PadFolding {
 /// stays within `before`, as [`group_steps`] keeps its groups; with no fold the plan is `before`.
 ///
 /// # Errors
-/// [`GraphRefusal::PlanCap`] as [`plan_stated_steps`].
+/// [`GraphRefusal::PlanCap`] and [`GraphRefusal::StoredWidth`] as [`plan_stated_steps`].
 pub fn fold_pads<F>(
     program: &GraphProgram,
     before: &ArenaPlan,
@@ -4570,6 +4720,7 @@ pub fn fold_pads<F>(
 where
     F: Fn(&PadFold) -> bool,
 {
+    let widths = StoredWidths::of(program, before, views, steps.iter().map(|step| &step.step))?;
     let root_of = |value: u32| {
         let mut owner = value;
         let mut hops = 0;
@@ -4709,10 +4860,10 @@ where
     let held = |index: usize| -> u64 {
         folds
             .get(index)
-            .and_then(|fold| program.bytes_with(root_of(fold.source), &program.symbol_bounds))
+            .and_then(|fold| widths.bytes(root_of(fold.source)))
             .unwrap_or(0)
     };
-    let (chosen, arena) = rewrites_within(program, before, views, folds.len(), &stated, &held)?;
+    let (chosen, arena) = rewrites_within(&widths, before, views, folds.len(), &stated, &held)?;
     let folds = folds
         .into_iter()
         .zip(chosen)
@@ -4730,7 +4881,7 @@ where
 /// from the one whose `held` bytes are fewest up, each kept only where the plan stays within
 /// `before`. The plan is `None` with no rewrite kept.
 fn rewrites_within(
-    program: &GraphProgram,
+    widths: &StoredWidths,
     before: &ArenaPlan,
     views: &BTreeMap<u32, u32>,
     count: usize,
@@ -4745,7 +4896,7 @@ fn rewrites_within(
         let list = stated(chosen);
         let kept: Vec<&PlacedStep> = list.iter().collect();
         for fit in [Fit::First, Fit::Before] {
-            let plan = plan_owned(program, before, inside, &kept, fit)?
+            let plan = plan_owned(widths, before, inside, &kept, fit)?
                 .filter(|plan| plan.arena_bytes_per_seat <= before.arena_bytes_per_seat);
             if plan.is_some() {
                 return Ok(plan);
@@ -4781,7 +4932,7 @@ fn rewrites_within(
 /// `fit` says where a value's bytes are looked for first; liveness, the refusals and the check are
 /// the same either way.
 fn plan_owned(
-    program: &GraphProgram,
+    widths: &StoredWidths,
     before: &ArenaPlan,
     inside: &BTreeMap<u32, (u32, u64)>,
     kept: &[&PlacedStep],
@@ -4793,7 +4944,7 @@ fn plan_owned(
             Some(ValueLocation::Arena(_))
         )
     };
-    let bytes = |value: u32| program.bytes_with(value, &program.symbol_bounds);
+    let bytes = |value: u32| widths.bytes(value);
     let owner_of = |value: u32| inside.get(&value).map_or(value, |(owner, _)| *owner);
     // the last dispatch that reads or writes a value inside each owner
     let mut last: BTreeMap<u32, usize> = BTreeMap::new();
@@ -4912,10 +5063,14 @@ fn plan_owned(
         };
         let (start, end, reads): (u64, u64, &[u32]) = match &step.copy {
             PlacedCopy::Part { operand, at } => {
-                let Some(length) = bytes(*operand) else {
+                // the run the converting dispatch writes: the operand's elements at the result's width
+                let length = bytes(*operand).and_then(|stored| {
+                    (stored / widths.width(*operand)?).checked_mul(widths.width(write)?)
+                });
+                let (Some(length), Some(at)) = (length, widths.offset(write, *at)) else {
                     return Ok(None);
                 };
-                let from = start.saturating_add(*at);
+                let from = start.saturating_add(at);
                 (
                     from,
                     from.saturating_add(length).min(end),
@@ -4954,7 +5109,9 @@ fn static_dims(program: &GraphProgram, value: u32) -> Option<Vec<u64>> {
 /// extent one and every axis after it is whole, all over static dimensions, and the selection gives
 /// `result`'s dimensions; `None` otherwise (the Slice stays a copy). The clamps are the
 /// specification's ([`slice_extent`]). Tensors are row-major on every backend, so this is the
-/// planner's to say, not a backend's.
+/// planner's to say, not a backend's. The offset is counted at the source's dtype width;
+/// [`place_copies`] counts it at the width the source is stored in, and places the window only where
+/// the result shares that width.
 #[must_use]
 pub fn slice_run(
     program: &GraphProgram,
@@ -5010,7 +5167,9 @@ pub fn slice_run(
 /// **The run of the result's bytes operand `operand` of a Concat lands on**, as its byte offset in
 /// `result`: what a backend states as a [`PlacedCopy::Part`]. A run where the result's axes before
 /// the Concat's all have extent one, over static dimensions of the result, the operand and every
-/// operand before it; `None` otherwise (the part stays a copy).
+/// operand before it; `None` otherwise (the part stays a copy). The offset is counted at the
+/// result's dtype width; [`place_copies`] counts it at the width the result is stored in, and places
+/// the part only where the operand shares that width.
 #[must_use]
 pub fn concat_part_run(
     program: &GraphProgram,

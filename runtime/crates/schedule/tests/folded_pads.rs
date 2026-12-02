@@ -107,6 +107,7 @@ fn list_of(program: &GraphProgram) -> Vec<PadStep> {
                 reads: node.operands.clone(),
                 write: (index + 1 < program.nodes.len()).then_some(node.result),
                 copy: PlacedCopy::None,
+                stored_width: None,
             },
             node: Some(index),
         })

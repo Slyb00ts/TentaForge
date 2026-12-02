@@ -149,6 +149,7 @@ fn outcome(refusal: GraphRefusal) -> String {
         GraphRefusal::WeightEncoding { weight } => format!("weight {weight}"),
         GraphRefusal::PortDtype { port } => format!("port {port}"),
         GraphRefusal::PlanCap => "plan".into(),
+        GraphRefusal::StoredWidth { step, .. } => format!("step {step}"),
     };
     format!("{status} {} at {at}", refusal.rule())
 }

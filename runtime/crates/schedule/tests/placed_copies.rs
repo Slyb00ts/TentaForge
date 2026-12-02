@@ -65,6 +65,7 @@ fn compute(reads: &[u32], write: u32) -> PlacedStep {
         reads: reads.to_vec(),
         write: Some(write),
         copy: PlacedCopy::None,
+        stored_width: None,
     }
 }
 
@@ -73,6 +74,7 @@ fn window(source: u32, at: u64, write: u32) -> PlacedStep {
         reads: vec![source],
         write: Some(write),
         copy: PlacedCopy::Window { source, at },
+        stored_width: None,
     }
 }
 
@@ -84,6 +86,7 @@ fn part(operands: &[u32], position: usize, at: u64, write: u32) -> PlacedStep {
             operand: operands[position],
             at,
         },
+        stored_width: None,
     }
 }
 

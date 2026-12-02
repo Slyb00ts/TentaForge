@@ -824,6 +824,7 @@ fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<(Option<usi
                     reads: vec![*value],
                     write: None,
                     copy: PlacedCopy::None,
+                    stored_width: None,
                 },
             )),
             FusedStep::Node {
@@ -843,6 +844,7 @@ fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<(Option<usi
                                         at,
                                     },
                                 ),
+                                stored_width: None,
                             },
                         ));
                     }
@@ -880,6 +882,7 @@ fn stated_steps(program: &GraphProgram, fused: &FusedProgram) -> Vec<(Option<usi
                             reads: reads.clone(),
                             write: Some(*write),
                             copy: window.unwrap_or(PlacedCopy::None),
+                            stored_width: None,
                         },
                     ));
                 }

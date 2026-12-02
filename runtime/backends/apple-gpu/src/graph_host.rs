@@ -1073,6 +1073,7 @@ pub(crate) fn plan_graph_list(
                                             operand: *operand,
                                             at,
                                         }),
+                                    stored_width: None,
                                 });
                                 names.push((index, part));
                             }
@@ -1086,6 +1087,7 @@ pub(crate) fn plan_graph_list(
                                 PlacedCopy::None,
                                 |(source, at)| PlacedCopy::Window { source, at },
                             ),
+                            stored_width: None,
                         });
                         names.push((index, 0));
                     }
@@ -1094,6 +1096,7 @@ pub(crate) fn plan_graph_list(
                             reads: vec![*value],
                             write: None,
                             copy: PlacedCopy::None,
+                            stored_width: None,
                         });
                         names.push((index, 0));
                     }
