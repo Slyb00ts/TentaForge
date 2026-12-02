@@ -282,7 +282,10 @@ pub(crate) fn resolve_graph_plan(
             entry.role,
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
         );
-        let one_term = entry.encoding == FP16 && entry.parameters[0] == u64::from(ONE_OPERAND_TERM);
+        // one term with the arena stored as `f32`: the storage word's binary16 (ADR-0050 amendment of 2026-12-02) is not computed here
+        let one_term = entry.encoding == FP16
+            && entry.parameters[0] == u64::from(ONE_OPERAND_TERM)
+            && entry.parameters[1] == 0;
         let as_it_is = matches!(entry.encoding, Role::NATIVE | STATE_F32);
         let computed = if activation {
             as_it_is || (one_term && one_term_computes)

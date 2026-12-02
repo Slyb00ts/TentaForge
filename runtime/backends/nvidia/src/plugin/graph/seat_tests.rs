@@ -95,6 +95,7 @@ fn load_file_planned(
             offsets.clone(),
             rules,
             card_target(card).expect("a known card"),
+            kernels::Stored::F32,
         )
         .expect("a plan"),
     );
@@ -174,6 +175,7 @@ impl Loaded {
                 prepared: None,
                 held: Vec::new(),
                 retired: Vec::new(),
+                stored_kernels: BTreeMap::new(),
             }),
             in_flight: false,
         }
@@ -676,8 +678,8 @@ fn the_fused_detector_answers_the_same_bits_at_any_seat_count_and_placement() {
     }
 }
 
-/// The bytes a launch reads and the bytes it writes.
-type Accesses = (Vec<(Place, u64)>, (Place, u64));
+/// The bytes a launch reads and the bytes it writes, each with its stored width.
+type Accesses = (Vec<Operand>, Operand);
 
 /// The launches a claim of `model` runs for `inputs[0]`, on the matrix unit with `half`.
 fn launches_of(
@@ -713,7 +715,7 @@ fn the_detectors_launches_are_the_loads_plan() {
     let mut rng = Rng(7);
     let (_, elements) = model.input_tensor(0);
     let inputs = vec![frame(elements, &mut rng)];
-    let meets = |a: (Place, u64), b: (Place, u64)| match (a.0, b.0) {
+    let meets = |a: Operand, b: Operand| match (a.0, b.0) {
         (Place::Seat(x), Place::Seat(y)) => x < y + b.1 && y < x + a.1,
         _ => false,
     };
@@ -1270,6 +1272,7 @@ fn padded_convs(card: &Arc<Card>, rules: Rules) -> Loaded {
             offsets,
             rules,
             card_target(card).expect("a known card"),
+            kernels::Stored::F32,
         )
         .expect("a plan"),
     );
@@ -1722,6 +1725,7 @@ fn a_linear_resize_runs_through_the_executor_and_answers_the_definition() {
             Vec::new(),
             Rules::ALL,
             card_target(&card).expect("a known card"),
+            kernels::Stored::F32,
         )
         .expect("a plan"),
     );
@@ -1895,6 +1899,7 @@ fn a_batch_normalization_runs_as_a_chain_and_answers_the_oracle() {
             Vec::new(),
             Rules::ALL,
             card_target(&card).expect("a known card"),
+            kernels::Stored::F32,
         )
         .expect("a plan"),
     );

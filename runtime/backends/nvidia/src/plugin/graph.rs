@@ -42,6 +42,7 @@ use crate::emitter::kernels::graph_conv_mma as conv_mma;
 use crate::emitter::kernels::graph_program as kernels;
 use crate::kernel::Target;
 use crate::plugin::executor::ModelDevice;
+use std::collections::BTreeSet;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_device::plugin::graph::{
     GRAPH_MAX_REQUESTS, GRAPH_MAX_SEATS, graph_signature_hash, graph_snapshot_hash,
@@ -63,11 +64,11 @@ use tenta_schedule::byte_input::{
     BYTE_PORT_DTYPE, BYTE_VALUES, BytePort, byte_table, fold_byte_ports,
 };
 use tenta_schedule::graph::{
-    CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal, GroupMember,
-    GroupRole, GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, PadFold, PadFolding, PadStep,
-    PlacedCopy, PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations,
-    concat_part_run, fold_pads, fuse_views, group_steps, place_copies, resize_linear_axis,
-    slice_run,
+    ArenaPlan, CopyPlacement, FusedProgram, FusedStep, GraphOp, GraphProgram, GraphRefusal,
+    GroupMember, GroupRole, GroupSource, GroupStep, NVIDIA_GRAPH_BACKEND_ID, PadFold, PadFolding,
+    PadStep, PlacedCopy, PlacedStep, StagingLayout, ValueLocation, admit, backend_realizations,
+    concat_part_run, fold_pads, fuse_views, group_steps, place_copies, plan_stated_steps,
+    resize_linear_axis, slice_run,
 };
 
 /// The tag every graph handle's raw value carries, so it never meets a handle of `models()`.
@@ -252,6 +253,22 @@ struct Plan {
     /// `(offset, bytes)`: the largest any Conv of the load can split into at its largest dimensions, after the ports; `(0, 0)` where none
     /// splits ([`with_split_region`]).
     split_region: (u64, u64),
+    /// The values the arena stores as binary16 (the ADR-0050 amendment of 2026-12-02, the storage word `1`; [`half_values`]): every float
+    /// value between two steps but one a kernel reads as a weight, a view or a placed window holding its owner's width. Empty under
+    /// storage `0`, where every value keeps its dtype's width.
+    half: BTreeSet<u32>,
+}
+
+impl Plan {
+    /// The width `value` is stored in under this plan: binary16 for a value of [`Plan::half`], else `f32` (a port, a weight, an integer
+    /// value and every value of a load stored as `f32`).
+    fn stored(&self, value: u32) -> kernels::Stored {
+        if self.half.contains(&value) {
+            kernels::Stored::F16
+        } else {
+            kernels::Stored::F32
+        }
+    }
 }
 
 /// **A load's plan with the part of the seat a split Conv writes its parts to**, on `target`: every pointwise Conv of the list at its
@@ -390,15 +407,16 @@ const fn round_up(bytes: u64, unit: u64) -> Option<u64> {
 /// are staged.
 ///
 ///
-/// The list the load runs and its arena are the shared planner's ([`plan_graph_list`]), under `rules` (every rule outside a test): the seat
-/// is sized from that plan, with the part a split pointwise Conv of `target` writes its parts to ([`with_split_region`]), and every binding
-/// runs it.
+/// The list the load runs and its arena are the shared planner's ([`plan_graph_list`]), under `rules` (every rule outside a test) and with
+/// the arena's float values stored as `storage` says (the ADR-0050 amendment of 2026-12-02): the seat is sized from that plan, with the part
+/// a split pointwise Conv of `target` writes its parts to ([`with_split_region`]), and every binding runs it.
 fn plan_of(
     program: &GraphProgram,
     byte_ports: &[BytePort],
     weight_offsets: Vec<u64>,
     rules: Rules,
     target: Target,
+    storage: kernels::Stored,
 ) -> Result<Plan, NvidiaGraphError> {
     // a table's values live in the seat's copy of the inputs, which no output is read from
     if byte_ports
@@ -448,7 +466,8 @@ fn plan_of(
         elided,
         unstored,
         pads,
-    } = plan_graph_list(program, &mut fused, rules)?;
+        half,
+    } = plan_graph_list(program, &mut fused, rules, storage)?;
     let size = |bytes: Option<u64>| bytes.ok_or(NvidiaGraphError::Unsupported("seat size"));
     let input_at = size(round_up(fused.arena.arena_bytes_per_seat, 256))?;
     let output_at = size(round_up(input_at.saturating_add(layout.input_bytes), 256))?;
@@ -481,6 +500,7 @@ fn plan_of(
             unstored,
             pads,
             split_region: (0, 0),
+            half,
         },
         program,
         target,
@@ -493,6 +513,7 @@ struct ListPlan {
     elided: std::collections::BTreeSet<usize>,
     unstored: std::collections::BTreeSet<u32>,
     pads: BTreeMap<usize, [u64; 4]>,
+    half: BTreeSet<u32>,
 }
 
 /// **The list a load runs: which Pads are a Conv's padding, which dispatches run as one, and which copies go** (the ADR-0045 amendments of
@@ -507,6 +528,12 @@ struct ListPlan {
 /// What a chain runs of a dispatch is judged at the largest and at the smallest extents the load admits, and a group is taken only where
 /// both give the same chain: the decision is the load's, for every binding.
 ///
+/// **The stored width** (the ADR-0045 amendment of 2026-12-02, stored width): under `storage` [`kernels::Stored::F16`] every dispatch of each
+/// list handed to the planner that writes a value of [`half_values`] still in the arena states `stored_width: Some(2)` ([`state_widths`]),
+/// and no other states anything; under `f32` no dispatch states a width and the plan is the one before the word, byte for byte. A half list
+/// that the planner placed nothing of is planned once more by `plan_stated_steps`, so its arena follows the widths. The answer's `half` is
+/// every value the arena then holds as binary16, a view with its owner.
+///
 /// # Errors
 /// The planner's [`GraphRefusal::StoredWidth`]: a stored width this backend stated that the planner cannot place refuses the load by name
 /// (the ADR-0045 amendment of 2026-12-02, stored width), since the statement is this backend's defect and no other plan stands in for it. A
@@ -515,8 +542,16 @@ fn plan_graph_list(
     program: &GraphProgram,
     fused: &mut FusedProgram,
     rules: Rules,
+    storage: kernels::Stored,
 ) -> Result<ListPlan, NvidiaGraphError> {
     let views = views_of(program, fused);
+    let half_roots = if storage == kernels::Stored::F16 {
+        half_values(program, &fused.arena, &views)
+    } else {
+        BTreeSet::new()
+    };
+    // whether the arena was planned from a list that states the widths (a half list the planner changed nothing of is planned once more)
+    let mut sized = half_roots.is_empty();
     let largest = &program.symbol_bounds;
     let smallest: Symbols = largest
         .iter()
@@ -524,7 +559,12 @@ fn plan_graph_list(
         .collect();
     let mut pads: BTreeMap<usize, [u64; 4]> = BTreeMap::new();
     if rules.folding {
-        let stated = stated_steps(program, fused);
+        let mut stated = stated_steps(program, fused);
+        state_widths(
+            stated.iter_mut().map(|(_, step)| step),
+            &half_roots,
+            &fused.arena,
+        );
         let pad_steps: Vec<PadStep> = stated
             .iter()
             .map(|(node, step)| PadStep {
@@ -597,10 +637,16 @@ fn plan_graph_list(
                     !named.iter().any(|(pad, ..)| *pad == at - 1)
                 });
                 fused.arena = arena;
+                sized = true;
             }
         }
     }
     let mut stated = stated_steps(program, fused);
+    state_widths(
+        stated.iter_mut().map(|(_, step)| step),
+        &half_roots,
+        &fused.arena,
+    );
     if !rules.placing {
         for (_, step) in &mut stated {
             step.copy = PlacedCopy::None;
@@ -727,6 +773,7 @@ fn plan_graph_list(
             && !grouping.groups.is_empty()
         {
             fused.arena = grouping.arena;
+            sized = true;
             for members in grouping.groups {
                 let Some((last, before)) = members.split_last() else {
                     continue;
@@ -770,7 +817,8 @@ fn plan_graph_list(
     unstored.extend(views_of_unstored);
     // the copies of the list as it runs now: the members a group took in are no dispatches
     let kept: Vec<usize> = (0..list.len()).filter(|at| !gone[*at]).collect();
-    let running: Vec<PlacedStep> = kept.iter().map(|at| list[*at].clone()).collect();
+    let mut running: Vec<PlacedStep> = kept.iter().map(|at| list[*at].clone()).collect();
+    state_widths(running.iter_mut(), &half_roots, &fused.arena);
     let mut elided = std::collections::BTreeSet::new();
     let placed = place_copies(program, &fused.arena, &views, &running);
     refuse_stored_width(&placed)?;
@@ -781,17 +829,105 @@ fn plan_graph_list(
     })) = placed
     {
         fused.arena = arena;
+        sized = true;
         elided = placed_out
             .into_iter()
             .filter_map(|at| kept.get(at).copied())
             .collect();
     }
+    if !sized {
+        let planned = plan_stated_steps(program, &fused.arena, &views, &running);
+        refuse_stored_width(&planned)?;
+        if let Ok(Some(arena)) = planned {
+            fused.arena = arena;
+        }
+    }
+    // the values the arena holds as binary16: each of the roots, and every view of one, where the plan placed it in the arena
+    let half = (0..u32::try_from(program.dims.len()).unwrap_or(u32::MAX))
+        .filter(|value| {
+            half_roots.contains(&root_of(&views, *value))
+                && matches!(
+                    fused.arena.locations.get(*value as usize),
+                    Some(ValueLocation::Arena(_))
+                )
+        })
+        .collect();
     Ok(ListPlan {
         groups,
         elided,
         unstored,
         pads,
+        half,
     })
+}
+
+/// The value that owns `value`'s bytes through the elided views ([`views_of`]): itself where it is no view.
+fn root_of(views: &BTreeMap<u32, u32>, value: u32) -> u32 {
+    let mut owner = value;
+    for _ in 0..=views.len() {
+        match views.get(&owner) {
+            Some(of) => owner = *of,
+            None => break,
+        }
+    }
+    owner
+}
+
+/// **The values a half-stored load holds as binary16** (the ADR-0050 amendment of 2026-12-02, the storage word `1`): every value that owns
+/// its bytes (no view), is `f32` (dtype 66) and lies in the arena of `arena` (between two steps: no port, no weight), but one that a kernel
+/// reads where it reads a weight. The Conv and ConvTranspose kernels read their filters and bias, the batch normalization and the layer
+/// normalization their per-channel operands and the embedding its table as `f32` whatever the plan, so such an operand, and the value that owns
+/// its bytes, keeps `f32`. A view holds its owner's width.
+fn half_values(
+    program: &GraphProgram,
+    arena: &ArenaPlan,
+    views: &BTreeMap<u32, u32>,
+) -> BTreeSet<u32> {
+    let mut weights = BTreeSet::new();
+    for node in &program.nodes {
+        let read_as_weights: &[u32] = match node.op {
+            GraphOp::Conv { .. }
+            | GraphOp::ConvTranspose { .. }
+            | GraphOp::BatchNormalization { .. }
+            | GraphOp::LayerNorm { .. } => node.operands.get(1..).unwrap_or(&[]),
+            GraphOp::Embedding => node.operands.get(..1).unwrap_or(&[]),
+            _ => &[],
+        };
+        weights.extend(read_as_weights.iter().map(|value| root_of(views, *value)));
+    }
+    (0..u32::try_from(program.dims.len()).unwrap_or(u32::MAX))
+        .filter(|value| {
+            !views.contains_key(value)
+                && !weights.contains(value)
+                && program.dtypes.get(*value as usize) == Some(&66)
+                && matches!(
+                    arena.locations.get(*value as usize),
+                    Some(ValueLocation::Arena(_))
+                )
+        })
+        .collect()
+}
+
+/// **The stored width each dispatch of a list states to the shared planner** (`PlacedStep::stored_width`): `2` on a dispatch that writes a
+/// value of `half` the arena of `arena` still holds, nothing on any other (a port, an integer value, a weight, a value a kernel reads as a
+/// weight). Every dispatch that writes one value states one width, in every list of one load. An empty `half` (storage `0`) states nothing.
+fn state_widths<'a>(
+    steps: impl IntoIterator<Item = &'a mut PlacedStep>,
+    half: &BTreeSet<u32>,
+    arena: &ArenaPlan,
+) {
+    for step in steps {
+        step.stored_width = step
+            .write
+            .filter(|value| {
+                half.contains(value)
+                    && matches!(
+                        arena.locations.get(*value as usize),
+                        Some(ValueLocation::Arena(_))
+                    )
+            })
+            .map(|_| 2);
+    }
 }
 
 /// **A stored width the shared planner refused refuses the load by name** (the ADR-0045 amendment of 2026-12-02, stored width): the
@@ -965,14 +1101,18 @@ fn place(plan: &Plan, value: u32) -> Result<Place, NvidiaGraphError> {
     })
 }
 
+/// One operand of a launch: where it lies, the bytes its view is checked against, and the width its elements are stored in (the plan's
+/// [`Plan::stored`]: a port, a weight, a table and an integer value `f32`, an arena value its stored width).
+type Operand = (Place, u64, kernels::Stored);
+
 /// One dispatch, prepared for a binding: the kernel, its words and the tables it reads.
 struct Launch {
     kernel: Which,
     /// The words after the pointers, in the kernel's order.
     words: Vec<u32>,
-    /// The value read, in operand order, and the value written (with the byte length each is checked against).
-    reads: Vec<(Place, u64)>,
-    write: (Place, u64),
+    /// The value read, in operand order, and the value written (with the byte length each is checked against and its stored width).
+    reads: Vec<Operand>,
+    write: Operand,
     /// The index tables of a gather (one set) or an Add (two sets), already on the card.
     tables: Vec<DeviceBuffer>,
     total: u64,
@@ -987,6 +1127,9 @@ struct Launch {
     function: Option<Arc<Function>>,
     /// Where a split Conv (`Which::ConvPointwiseSplit`, `Which::ConvMmaSplit`) writes its parts, and their bytes.
     scratch: Option<(Place, u64)>,
+    /// The kernel that writes a split Conv's parts where its input is stored as binary16 (built once for the load); `None` runs the load's
+    /// own `f32` one.
+    parts: Option<Arc<Function>>,
 }
 
 /// An elementwise dispatch a chain can absorb: the steps it is, in order, and the three words of each of the node's operands
@@ -1446,6 +1589,9 @@ struct Run {
     held: Vec<bool>,
     /// Bindings replaced while a call was in flight: kept, with the graphs and tables that call replays, until no seat is held.
     retired: Vec<Prepared>,
+    /// The kernels built for operands stored as binary16 ([`stored_kernel`], [`parts_kernel`]), by their keys (which name the kernel and
+    /// its widths, never a binding's extents): built once for the load, a new binding reusing every one built before.
+    stored_kernels: BTreeMap<String, Arc<Function>>,
 }
 
 /// The dispatches of one binding, and (a seat a graph) the captured replay of them: a request launches one CUDA graph
@@ -1806,133 +1952,338 @@ fn group_chain(
     })
 }
 
-/// The kernel of a chain of `inputs` inputs running `steps`, built once a distinct chain of a binding.
+/// The part of a kernel's cache key that names its stored widths: nothing for the `f32` kernel (`widths` empty), so the keys and the
+/// kernels of a load stored as `f32` are the ones before the word; else the widths, so two width variants never share a function.
+fn width_key(widths: &[kernels::Stored]) -> String {
+    if widths.is_empty() {
+        String::new()
+    } else {
+        format!(":stored{widths:?}")
+    }
+}
+
+/// **The function of `signature` in a binding's cache**, emitted by `emit` and loaded on `card` the first time it is asked.
+fn cached_kernel(
+    card: &Arc<Card>,
+    built: &mut BTreeMap<String, Arc<Function>>,
+    signature: String,
+    emit: impl FnOnce(usize) -> Result<crate::emitter::PtxKernel, crate::emitter::EmitError>,
+) -> Result<Arc<Function>, NvidiaGraphError> {
+    if let Some(function) = built.get(&signature) {
+        return Ok(Arc::clone(function));
+    }
+    let kernel =
+        emit(built.len()).map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
+    let module = card
+        .load_ptx(kernel.image.text())
+        .map_err(|error| NvidiaGraphError::device(&error))?;
+    let function = Arc::new(
+        module
+            .function(&kernel.descriptor.name)
+            .map_err(|error| NvidiaGraphError::device(&error))?,
+    );
+    built.insert(signature, Arc::clone(&function));
+    Ok(function)
+}
+
+/// The kernel of a chain of `inputs` inputs running `steps`, its operands stored at `widths` (empty: `f32`), built once a distinct chain of
+/// a binding.
 fn chain_kernel(
     card: &Arc<Card>,
     target: Target,
     built: &mut BTreeMap<String, Arc<Function>>,
     inputs: usize,
     steps: &[kernels::ChainStep],
+    widths: &[kernels::Stored],
 ) -> Result<Arc<Function>, NvidiaGraphError> {
-    let signature = format!("chain:{inputs}:{steps:?}");
-    if let Some(function) = built.get(&signature) {
-        return Ok(Arc::clone(function));
-    }
-    let name = format!("graph_chain_{}", built.len());
-    let kernel = kernels::chain_f32(target, &name, inputs, steps, &[])
-        .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
-    let module = card
-        .load_ptx(kernel.image.text())
-        .map_err(|error| NvidiaGraphError::device(&error))?;
-    let function = Arc::new(
-        module
-            .function(&kernel.descriptor.name)
-            .map_err(|error| NvidiaGraphError::device(&error))?,
-    );
-    built.insert(signature, Arc::clone(&function));
-    Ok(function)
+    let signature = format!("chain:{inputs}:{steps:?}{}", width_key(widths));
+    cached_kernel(card, built, signature, |count| {
+        kernels::chain_f32(
+            target,
+            &format!("graph_chain_{count}"),
+            inputs,
+            steps,
+            widths,
+        )
+    })
 }
 
-/// The depthwise Conv of `kernel` with no tail, built once a distinct kernel of a binding.
+/// The depthwise Conv of `kernel` with no tail, its operands stored at `widths` (empty: `f32`), built once a distinct kernel of a binding.
 fn depthwise_kernel(
     card: &Arc<Card>,
     target: Target,
     built: &mut BTreeMap<String, Arc<Function>>,
     kernel: [u32; 2],
+    widths: &[kernels::Stored],
 ) -> Result<Arc<Function>, NvidiaGraphError> {
-    let signature = format!("depthwise:{kernel:?}");
-    if let Some(function) = built.get(&signature) {
-        return Ok(Arc::clone(function));
-    }
-    let ptx = kernels::conv_depthwise_f32(target, kernel, None, &[])
-        .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
-    let module = card
-        .load_ptx(ptx.image.text())
-        .map_err(|error| NvidiaGraphError::device(&error))?;
-    let function = Arc::new(
-        module
-            .function(&ptx.descriptor.name)
-            .map_err(|error| NvidiaGraphError::device(&error))?,
-    );
-    built.insert(signature, Arc::clone(&function));
-    Ok(function)
+    let signature = format!("depthwise:{kernel:?}{}", width_key(widths));
+    cached_kernel(card, built, signature, |_| {
+        kernels::conv_depthwise_f32(target, kernel, None, widths)
+    })
 }
 
-/// The kernel of the Conv `which` with `tail` in its epilogue, built once a distinct pair of a binding.
+/// The kernel of the Conv `which` with `tail` in its epilogue, its operands stored at `widths` (empty: `f32`; a split Conv's are its
+/// combine's), built once a distinct pair of a binding.
 fn tail_kernel(
     card: &Arc<Card>,
     target: Target,
     built: &mut BTreeMap<String, Arc<Function>>,
     which: Which,
     mut tail: conv_mma::ConvTail,
+    widths: &[kernels::Stored],
 ) -> Result<Arc<Function>, NvidiaGraphError> {
     let kind = match which {
         Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => "ConvSplitCombine".to_owned(),
         _ => format!("{which:?}"),
     };
-    let signature = format!("tail:{kind}:{:?}:{:?}", tail.inputs, tail.steps);
-    if let Some(function) = built.get(&signature) {
-        return Ok(Arc::clone(function));
-    }
-    let kernel = match which {
+    let signature = format!(
+        "tail:{kind}:{:?}:{:?}{}",
+        tail.inputs,
+        tail.steps,
+        width_key(widths)
+    );
+    cached_kernel(card, built, signature, |count| match which {
         Which::ConvDepthwise(kernel) => {
-            tail.name = format!("graph_conv_depthwise_f32_tail_{}", built.len());
-            kernels::conv_depthwise_f32(target, kernel, Some(&tail), &[])
+            tail.name = format!("graph_conv_depthwise_f32_tail_{count}");
+            kernels::conv_depthwise_f32(target, kernel, Some(&tail), widths)
         }
         Which::ConvTranspose(per_thread) => {
-            tail.name = format!("graph_convtranspose_{per_thread}_f32_tail_{}", built.len());
-            kernels::convtranspose_f32(target, per_thread, Some(&tail), &[])
+            tail.name = format!("graph_convtranspose_{per_thread}_f32_tail_{count}");
+            kernels::convtranspose_f32(target, per_thread, Some(&tail), widths)
         }
         Which::Conv => {
-            tail.name = format!("graph_conv_f32_tail_{}", built.len());
-            kernels::conv_f32(target, Some(&tail), &[])
+            tail.name = format!("graph_conv_f32_tail_{count}");
+            kernels::conv_f32(target, Some(&tail), widths)
         }
         Which::ConvDense => {
-            tail.name = format!("graph_conv_dense_f32_tail_{}", built.len());
-            kernels::conv_dense_f32(target, Some(&tail), &[])
+            tail.name = format!("graph_conv_dense_f32_tail_{count}");
+            kernels::conv_dense_f32(target, Some(&tail), widths)
         }
         Which::ConvDirect3 => {
-            tail.name = format!("graph_conv_direct3_f32_tail_{}", built.len());
-            kernels::conv_direct3_f32(target, Some(&tail), &[])
+            tail.name = format!("graph_conv_direct3_f32_tail_{count}");
+            kernels::conv_direct3_f32(target, Some(&tail), widths)
         }
         Which::ConvTile3(tile) => {
-            tail.name = format!("graph_conv_tile3_f32_tail_{}", built.len());
-            kernels::conv_tile3_f32(target, tile, Some(&tail), &[])
+            tail.name = format!("graph_conv_tile3_f32_tail_{count}");
+            kernels::conv_tile3_f32(target, tile, Some(&tail), widths)
         }
         Which::ConvPointwise(tile) => {
-            tail.name = format!(
-                "graph_conv_pointwise_{}_f32_tail_{}",
-                tile.label(),
-                built.len()
-            );
-            kernels::conv_pointwise_f32(target, tile, Some(&tail), &[])
+            tail.name = format!("graph_conv_pointwise_{}_f32_tail_{count}", tile.label());
+            kernels::conv_pointwise_f32(target, tile, Some(&tail), widths)
         }
         // a split Conv's epilogue runs in its combine, which does not depend on the parts, the tile or the operands
         Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => {
-            tail.name = format!("graph_conv_split_combine_f32_tail_{}", built.len());
-            kernels::conv_split_combine_f32(target, Some(&tail), &[])
+            tail.name = format!("graph_conv_split_combine_f32_tail_{count}");
+            kernels::conv_split_combine_f32(target, Some(&tail), widths)
         }
         Which::ConvMma(operands, tile) => {
-            tail.name = format!(
-                "{}_tail_{}",
-                conv_mma::conv_mma_name(operands, tile),
-                built.len()
-            );
-            conv_mma::conv_mma(target, operands, tile, Some(&tail), &[])
+            tail.name = format!("{}_tail_{count}", conv_mma::conv_mma_name(operands, tile));
+            conv_mma::conv_mma(target, operands, tile, Some(&tail), widths)
         }
-        _ => return Err(NvidiaGraphError::Invalid("a Conv kernel with no epilogue")),
+        _ => Err(crate::emitter::EmitError::BadOperand(
+            "a Conv kernel with no epilogue",
+        )),
+    })
+}
+
+/// **The widths of a launch's activation operands in its kernel's order** (the order each emitter of `graph_program` and `graph_conv_mma`
+/// documents), from where each operand lies ([`Operand`]): a Conv's input, its result and its tail's inputs (its filters and bias are no
+/// activation); a split Conv's combine's result and tail inputs (its parts are `f32` sums); a tiled MatMul's right operand first; a Cast's
+/// float sides; a table-driven kernel's float operands and result. Empty where every width is `f32`: the launch then runs the load's own
+/// `f32` kernel, as before the word.
+fn stored_widths(launch: &Launch) -> Vec<kernels::Stored> {
+    let read = |at: usize| {
+        launch
+            .reads
+            .get(at)
+            .map_or(kernels::Stored::F32, |operand| operand.2)
+    };
+    let out = launch.write.2;
+    let tails = launch.reads.iter().skip(3).map(|operand| operand.2);
+    let widths: Vec<kernels::Stored> = match launch.kernel {
+        Which::Conv
+        | Which::ConvDense
+        | Which::ConvDirect3
+        | Which::ConvTile3(_)
+        | Which::ConvMma(..)
+        | Which::ConvPointwise(_)
+        | Which::ConvRow
+        | Which::ConvDepthwise(_)
+        | Which::ConvTranspose(_) => [read(0), out].into_iter().chain(tails).collect(),
+        Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => {
+            std::iter::once(out).chain(tails).collect()
+        }
+        Which::Pool
+        | Which::Relu
+        | Which::Sigmoid
+        | Which::ConcatCopy
+        | Which::HardSigmoid
+        | Which::GlobalAvgPool
+        | Which::Sqrt
+        | Which::Square
+        | Which::ReduceMean
+        | Which::ReduceMax
+        | Which::ReduceSum
+        | Which::Softmax
+        | Which::SoftmaxRows
+        | Which::SoftmaxThread
+        | Which::TransposeSwap
+        | Which::AveragePool
+        | Which::Erf
+        | Which::Tanh
+        | Which::Sin
+        | Which::Cos
+        | Which::Exp
+        | Which::Reciprocal
+        | Which::Softplus
+        | Which::Clip
+        | Which::CastFF
+        | Which::BatchNorm
+        | Which::LayerNorm
+        | Which::LayerNormRows
+        | Which::Gather
+        | Which::Pad
+        | Which::ResizeLinear => vec![read(0), out],
+        Which::ArgMax | Which::CastFU => vec![read(0)],
+        Which::CastUF | Which::Fill | Which::ConstList | Which::Embedding | Which::ByteTable => {
+            vec![out]
+        }
+        Which::CastUU => Vec::new(),
+        Which::Equal => vec![read(0), read(1)],
+        Which::Where => vec![read(1), read(2), out],
+        Which::MatMulTiled | Which::MatMulMma => vec![read(1), read(0), out],
+        Which::MatMul
+        | Which::Add
+        | Which::Mul
+        | Which::Sub
+        | Which::Div
+        | Which::PRelu
+        | Which::AddPeriodic
+        | Which::MulPeriodic
+        | Which::SubPeriodic
+        | Which::DivPeriodic => vec![read(0), read(1), out],
+        Which::Chain => launch
+            .reads
+            .iter()
+            .map(|operand| operand.2)
+            .chain(std::iter::once(out))
+            .collect(),
+    };
+    if widths.iter().all(|width| *width == kernels::Stored::F32) {
+        Vec::new()
+    } else {
+        widths
     }
-    .map_err(|error| NvidiaGraphError::Device(format!("{error:?}")))?;
-    let module = card
-        .load_ptx(kernel.image.text())
-        .map_err(|error| NvidiaGraphError::device(&error))?;
-    let function = Arc::new(
-        module
-            .function(&kernel.descriptor.name)
-            .map_err(|error| NvidiaGraphError::device(&error))?,
-    );
-    built.insert(signature, Arc::clone(&function));
-    Ok(function)
+}
+
+/// **The kernel a launch of `which` with no epilogue runs where an operand is stored as binary16** (`widths` not empty, in the kernel's
+/// order: [`stored_widths`]), built once a distinct kernel and widths of the load; the `f32` launches run the load's own table
+/// ([`Kernels`]). A split Conv's is its combine; a matrix-unit MatMul's operands are the one `f16` term the load runs it under. A chain and a
+/// depthwise Conv are built by their own ([`chain_kernel`], [`depthwise_kernel`]).
+fn stored_kernel(
+    card: &Arc<Card>,
+    target: Target,
+    built: &mut BTreeMap<String, Arc<Function>>,
+    which: Which,
+    widths: &[kernels::Stored],
+) -> Result<Arc<Function>, NvidiaGraphError> {
+    let signature = format!("stored:{which:?}{}", width_key(widths));
+    cached_kernel(card, built, signature, |_| match which {
+        Which::Mul => kernels::mul_f32(target, widths),
+        Which::ConcatCopy => kernels::concat_copy_f32(target, widths),
+        Which::Conv => kernels::conv_f32(target, None, widths),
+        Which::ConvDense => kernels::conv_dense_f32(target, None, widths),
+        Which::ConvDirect3 => kernels::conv_direct3_f32(target, None, widths),
+        Which::ConvTile3(tile) => kernels::conv_tile3_f32(target, tile, None, widths),
+        Which::ConvMma(operands, tile) => conv_mma::conv_mma(target, operands, tile, None, widths),
+        Which::ConvPointwise(tile) => kernels::conv_pointwise_f32(target, tile, None, widths),
+        Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..) => {
+            kernels::conv_split_combine_f32(target, None, widths)
+        }
+        Which::ConvRow => kernels::conv_row_f32(target, widths),
+        Which::ConvTranspose(per_thread) => {
+            kernels::convtranspose_f32(target, per_thread, None, widths)
+        }
+        Which::Pool => kernels::maxpool_f32(target, widths),
+        Which::Relu => kernels::relu_f32(target, widths),
+        Which::Sigmoid => kernels::sigmoid_f32(target, widths),
+        Which::Gather => kernels::gather_f32(target, widths),
+        Which::ResizeLinear => kernels::resize_linear_f32(target, widths),
+        Which::Add => kernels::add_f32(target, widths),
+        Which::HardSigmoid => kernels::hardsigmoid_f32(target, widths),
+        Which::BatchNorm => kernels::batchnorm_f32(target, widths),
+        Which::GlobalAvgPool => kernels::globalavgpool_f32(target, widths),
+        Which::Sub => kernels::sub_f32(target, widths),
+        Which::Div => kernels::div_f32(target, widths),
+        Which::Sqrt => kernels::sqrt_f32(target, widths),
+        Which::Square => kernels::square_f32(target, widths),
+        Which::ReduceMean => kernels::reducemean_f32(target, widths),
+        Which::ArgMax => kernels::argmax_f32(target, widths),
+        Which::ReduceMax => kernels::reducemax_f32(target, widths),
+        Which::Softmax => kernels::softmax_f32(target, widths),
+        Which::MatMul => kernels::matmul_f32(target, widths),
+        Which::MatMulTiled => kernels::matmul_tiled_f32(target, widths),
+        Which::MatMulMma => conv_mma::matmul_mma(target, conv_mma::ConvMmaOperands::Half, widths),
+        Which::AveragePool => kernels::averagepool_f32(target, widths),
+        Which::Erf => kernels::erf_f32(target, widths),
+        Which::Tanh => kernels::tanh_f32(target, widths),
+        Which::Sin => kernels::sin_f32(target, widths),
+        Which::Cos => kernels::cos_f32(target, widths),
+        Which::Exp => kernels::exp_f32(target, widths),
+        Which::Reciprocal => kernels::reciprocal_f32(target, widths),
+        Which::Softplus => kernels::softplus_f32(target, widths),
+        Which::Clip => kernels::clip_f32(target, widths),
+        Which::PRelu => kernels::prelu_f32(target, widths),
+        Which::Equal => kernels::equal_f32(target, widths),
+        Which::Where => kernels::where_f32(target, widths),
+        Which::CastFF => kernels::cast_f32(target, 66, 66, widths),
+        Which::CastFU => kernels::cast_f32(target, 66, 100, widths),
+        Which::CastUF => kernels::cast_f32(target, 100, 66, widths),
+        Which::CastUU => kernels::cast_f32(target, 100, 100, widths),
+        Which::ByteTable => kernels::byte_table_f32(target, widths),
+        Which::Pad => kernels::pad_f32(target, widths),
+        Which::Fill => kernels::fill_f32(target, widths),
+        Which::ConstList => kernels::constlist_f32(target, widths),
+        Which::AddPeriodic => kernels::add_periodic_f32(target, widths),
+        Which::MulPeriodic => kernels::mul_periodic_f32(target, widths),
+        Which::SubPeriodic => kernels::sub_periodic_f32(target, widths),
+        Which::DivPeriodic => kernels::div_periodic_f32(target, widths),
+        Which::Embedding => kernels::embedding_f32(target, widths),
+        Which::ReduceSum => kernels::reducesum_f32(target, widths),
+        Which::LayerNorm => kernels::layernorm_f32(target, widths),
+        Which::LayerNormRows => kernels::layernorm_rows_f32(target, widths),
+        Which::SoftmaxRows => kernels::softmax_rows_f32(target, widths),
+        Which::SoftmaxThread => kernels::softmax_thread_f32(target, widths),
+        Which::TransposeSwap => kernels::transpose_swap_f32(target, widths),
+        Which::ConvDepthwise(..) | Which::Chain => Err(crate::emitter::EmitError::BadOperand(
+            "a kernel built by its own builder",
+        )),
+    })
+}
+
+/// **The kernel that writes a split Conv's parts from an input stored as binary16** (the parts are `f32` sums: the input's width is the
+/// kernel's one), built once a distinct split of the load: the tile's pointwise split, or the matrix unit's of the load's `operands`.
+fn parts_kernel(
+    card: &Arc<Card>,
+    target: Target,
+    built: &mut BTreeMap<String, Arc<Function>>,
+    which: Which,
+    operands: Option<conv_mma::ConvMmaOperands>,
+    input: kernels::Stored,
+) -> Result<Arc<Function>, NvidiaGraphError> {
+    let widths = [input];
+    let signature = format!("parts:{which:?}:{operands:?}{}", width_key(&widths));
+    cached_kernel(card, built, signature, |_| match (which, operands) {
+        (Which::ConvPointwiseSplit(tile, _), _) => {
+            kernels::conv_pointwise_split_f32(target, tile, &widths)
+        }
+        (Which::ConvMmaSplit(..), Some(operands)) => {
+            conv_mma::conv_mma_split(target, operands, &widths)
+        }
+        _ => Err(crate::emitter::EmitError::BadOperand(
+            "a split's parts with no kernel",
+        )),
+    })
 }
 
 /// **The launches a binding runs, from the dispatches [`prepare`] wrote** (one an entry of the load's stated list, in its order): each group
@@ -1940,15 +2291,24 @@ fn tail_kernel(
 /// the head Conv's kernel with the chain in its epilogue, reading every input where the member's dispatch read it and writing the last
 /// member's result); a copy the plan placed is no launch; a table-driven Add, Mul, Sub or Div that is in no group runs as a chain of one step
 /// (two index-table reads an element become a few integer operations). Every place is the load's plan's.
+///
+/// **The stored widths** (the ADR-0050 amendment of 2026-12-02): every kernel is built for the widths its operands are stored in
+/// ([`stored_widths`]); a launch with an operand stored as binary16 runs a kernel built for them, cached under a key that names its widths:
+/// a chain, a tail or a depthwise Conv in this binding's own cache, as before the word; a fixed kernel ([`stored_kernel`]) or a split
+/// Conv's parts ([`parts_kernel`], of the load's `operands` on the matrix unit) in `stored_kernels`, the load's, so a new binding builds
+/// none of those again. A launch whose operands are all `f32` runs the kernel it ran before the word, under the same key.
+#[allow(clippy::too_many_lines)]
 fn grouped_launches(
     card: &Arc<Card>,
-    target: Target,
     program: &GraphProgram,
     plan: &Plan,
     symbols: &Symbols,
     launches: Vec<Launch>,
+    operands: Option<conv_mma::ConvMmaOperands>,
+    stored_kernels: &mut BTreeMap<String, Arc<Function>>,
 ) -> Result<Vec<Launch>, NvidiaGraphError> {
     let refused = || NvidiaGraphError::Invalid("a group the load took");
+    let target = card_target(card)?;
     let mut slots: Vec<Option<Launch>> = launches.into_iter().map(Some).collect();
     let mut built: BTreeMap<String, Arc<Function>> = BTreeMap::new();
     for group in &plan.groups {
@@ -1969,7 +2329,7 @@ fn grouped_launches(
             .ok_or_else(refused)?;
         let total = out.iter().product::<u64>();
         // every input in memory, where its member's own dispatch read it (the head's result is a register)
-        let reads: Vec<(Place, u64)> = chain
+        let reads: Vec<Operand> = chain
             .inputs
             .iter()
             .filter_map(|(input, _)| match input {
@@ -1997,6 +2357,8 @@ fn grouped_launches(
             if conv.reads.len() != 3 {
                 return Err(refused());
             }
+            conv.reads.extend(reads);
+            conv.write = write;
             conv.function = Some(tail_kernel(
                 card,
                 target,
@@ -2007,14 +2369,13 @@ fn grouped_launches(
                     inputs: classes,
                     steps: chain.steps,
                 },
+                &stored_widths(&conv),
             )?);
-            conv.reads.extend(reads);
-            conv.write = write;
             conv
         } else {
             let mut words: Vec<u32> = chain.inputs.iter().flat_map(|(_, words)| *words).collect();
             words.push(word(total)?);
-            Launch {
+            let mut launch = Launch {
                 kernel: Which::Chain,
                 words,
                 reads,
@@ -2024,15 +2385,19 @@ fn grouped_launches(
                 shared: 0,
                 ew: None,
                 block: 0,
-                function: Some(chain_kernel(
-                    card,
-                    target,
-                    &mut built,
-                    chain.inputs.len(),
-                    &chain.steps,
-                )?),
+                function: None,
                 scratch: None,
-            }
+                parts: None,
+            };
+            launch.function = Some(chain_kernel(
+                card,
+                target,
+                &mut built,
+                chain.inputs.len(),
+                &chain.steps,
+                &stored_widths(&launch),
+            )?);
+            launch
         };
         *slots.get_mut(last_at).ok_or_else(refused)? = Some(launch);
     }
@@ -2045,7 +2410,13 @@ fn grouped_launches(
         if let Which::ConvDepthwise(kernel) = launch.kernel
             && launch.function.is_none()
         {
-            launch.function = Some(depthwise_kernel(card, target, &mut built, kernel)?);
+            launch.function = Some(depthwise_kernel(
+                card,
+                target,
+                &mut built,
+                kernel,
+                &stored_widths(&launch),
+            )?);
         }
         if matches!(
             launch.kernel,
@@ -2072,9 +2443,43 @@ fn grouped_launches(
                 kernel: Which::Chain,
                 words,
                 tables: Vec::new(),
-                function: Some(chain_kernel(card, target, &mut built, inputs, &steps)?),
+                function: None,
                 ..launch
             };
+            launch.function = Some(chain_kernel(
+                card,
+                target,
+                &mut built,
+                inputs,
+                &steps,
+                &stored_widths(&launch),
+            )?);
+        }
+        // an operand stored as binary16: the kernel of its widths (a Conv with a tail, a chain and a depthwise Conv have theirs)
+        let widths = stored_widths(&launch);
+        if launch.function.is_none() && !widths.is_empty() {
+            launch.function = Some(stored_kernel(
+                card,
+                target,
+                stored_kernels,
+                launch.kernel,
+                &widths,
+            )?);
+        }
+        if matches!(
+            launch.kernel,
+            Which::ConvPointwiseSplit(..) | Which::ConvMmaSplit(..)
+        ) && let Some((_, _, input)) = launch.reads.first()
+            && *input == kernels::Stored::F16
+        {
+            launch.parts = Some(parts_kernel(
+                card,
+                target,
+                stored_kernels,
+                launch.kernel,
+                operands,
+                *input,
+            )?);
         }
         out.push(launch);
     }
@@ -2114,9 +2519,9 @@ fn launch_all(
         let reads: Vec<_> = launch
             .reads
             .iter()
-            .map(|r| view_of(*r))
+            .map(|(place, length, _)| view_of((*place, *length)))
             .collect::<Result<_, _>>()?;
-        let write = view_of(launch.write)?;
+        let write = view_of((launch.write.0, launch.write.1))?;
         if let Which::ConvPointwiseSplit(tile, parts) = launch.kernel {
             split_pointwise(
                 kernels,
@@ -2340,14 +2745,17 @@ fn split_pointwise<'a>(
     view_of: impl Fn((Place, u64)) -> Result<crate::driver::DeviceView<'a>, NvidiaGraphError>,
     stream: Option<&Stream>,
 ) -> Result<(), NvidiaGraphError> {
-    let function = kernels
-        .conv_pointwise_split
-        .iter()
-        .find(|(row, _)| *row == tile)
-        .map(|(_, function)| function)
-        .ok_or(NvidiaGraphError::Invalid(
-            "a split tile the load did not build",
-        ))?;
+    let function = match launch.parts.as_deref() {
+        Some(parts) => parts,
+        None => kernels
+            .conv_pointwise_split
+            .iter()
+            .find(|(row, _)| *row == tile)
+            .map(|(_, function)| function)
+            .ok_or(NvidiaGraphError::Invalid(
+                "a split tile the load did not build",
+            ))?,
+    };
     let scratch = view_of(
         launch
             .scratch
@@ -2416,10 +2824,13 @@ fn split_mma<'a>(
     view_of: impl Fn((Place, u64)) -> Result<crate::driver::DeviceView<'a>, NvidiaGraphError>,
     stream: Option<&Stream>,
 ) -> Result<(), NvidiaGraphError> {
-    let function = kernels
-        .conv_mma_split
-        .as_ref()
-        .ok_or(NvidiaGraphError::Invalid("the matrix-unit split kernel"))?;
+    let function = match launch.parts.as_deref() {
+        Some(parts) => parts,
+        None => kernels
+            .conv_mma_split
+            .as_ref()
+            .ok_or(NvidiaGraphError::Invalid("the matrix-unit split kernel"))?,
+    };
     let scratch = view_of(
         launch
             .scratch
@@ -2482,6 +2893,9 @@ struct Load {
     /// The operands the matrix unit multiplies (a one-group Conv's, and a MatMul's under one term), `None` for the exact `f32`
     /// kernels (the plan's activation role, set between the begin and the first chunk).
     conv_operands: Option<conv_mma::ConvMmaOperands>,
+    /// How the plan stores the arena's float values (the activation roles' storage word, ADR-0050 amendment of 2026-12-02): `f32` from
+    /// the begin, binary16 where the precision plan asks for it, and then the load's plan is the half one ([`set_precision_plan`]).
+    storage: kernels::Stored,
     /// The device bytes charged to the card's graph account for this load's own seats' buffers; the weights span is
     /// charged once, in [`Span`], to the load that allocated it.
     charge: u64,
@@ -2572,6 +2986,33 @@ fn load_demand(
         .ok_or(NvidiaGraphError::Unsupported(
             "the card's memory can never hold this load",
         ))
+}
+
+/// **A load's seats charged anew** (a precision plan's storage word plans them again): the `held` bytes `account` maps for them become
+/// `wanted`, the difference asked of the account first where the new plan is the larger, given back where it is the smaller. Answers the
+/// charge now held: `wanted`, or more where the account rounded the difference it granted up to its granule (what the release gives
+/// back is what was mapped). A refused request changes nothing.
+///
+/// # Errors
+/// `BUSY` when the account cannot grant the difference.
+fn recharge(
+    account: &tenta_cache::device_ledger::Account,
+    held: u64,
+    wanted: u64,
+) -> Result<u64, NvidiaGraphError> {
+    if wanted > held {
+        let grant = account
+            .request(wanted - held)
+            .map_err(|_| NvidiaGraphError::Busy("the graph class is held by other loads"))?;
+        let granted = grant.bytes();
+        account.mapped(grant);
+        Ok(held.saturating_add(granted))
+    } else {
+        if held > wanted {
+            account.unmapped(held - wanted);
+        }
+        Ok(wanted)
+    }
 }
 
 /// Gives `charge` bytes of the card's graph class account back.
@@ -2738,12 +3179,14 @@ pub(crate) fn begin(
         .find(|span| span.ordinal == 0)
         .map(|span| span.hash.clone());
     let offsets = weight_offsets(&head, &manifest)?;
+    // the arena's values stored as `f32` until a precision plan names the storage word
     let plan = plan_of(
         &program,
         &fold.ports,
         offsets,
         Rules::ALL,
         card_target(&dev.card)?,
+        kernels::Stored::F32,
     )?;
     // memory, charged before it is taken: the span and one buffer a seat, each at the card's granule
     let span = ledger.span_length();
@@ -2788,6 +3231,9 @@ pub(crate) fn begin(
             }
         }
     };
+    // the seats are charged what the account mapped less the span's charge (the grant is rounded up to the account's granule), so
+    // the span's refund and the seats' together give back the whole grant
+    let seats_charge = grant.bytes().saturating_sub(span_charge);
     account.mapped(grant);
     let raw = state.raw();
     let workspace = state.raw();
@@ -2820,7 +3266,8 @@ pub(crate) fn begin(
             seats: load.seats,
             max_requests: load.max_requests,
             conv_operands: DEFAULT_CONV_OPERANDS,
-            charge: demand - span_charge,
+            storage: kernels::Stored::F32,
+            charge: seats_charge,
             ledger,
             span: span_id,
             root,
@@ -2956,11 +3403,22 @@ pub(crate) fn write_chunk(
 }
 
 /// `set_precision_plan` for a graph load (ABI 22, group 24): the activation roles name the format a one-group Conv multiplies
-/// its operands in (`f16` on the matrix unit, or `f32` for the exact kernels), as a whole-input encoder's name its products' format.
-/// Between the begin and the first chunk. `Ok(Err(why))` is a required entry not computed, with nothing changed.
+/// its operands in (`f16` on the matrix unit, or `f32` for the exact kernels), as a whole-input encoder's name its products' format,
+/// and the width the arena's float values are stored in (the storage word, ADR-0050 amendment of 2026-12-02). A storage other than the
+/// load's plans the load again ([`plan_of`]) with every float arena value stored as binary16 or as `f32`; its seats are allocated at the
+/// seal from that plan, and the load's charge on the card's graph account becomes that plan's seats ([`recharge`]: a larger plan asks
+/// the account for the rest first, a smaller one gives its surplus back), so the release refunds exactly what was charged. Between the
+/// begin and the first chunk. `Ok(Err(why))` is a required entry not computed, with nothing changed.
+///
+/// **The admission comes first** (the ABI's order: the begin, then the plan): the begin admits and charges the `f32` arena, which is the
+/// larger, before the plan can name the half storage. A half load that would fit the card but whose `f32` demand does not is refused at
+/// the begin (`BUSY` or `UNSUPPORTED`), and the begin's answered `arena_bytes_per_seat` is the `f32` arena the host charges its own
+/// account by: the host holds the `f32` figure for a half load (the card's account holds the half one), as no word answers the
+/// arena again after the plan.
 ///
 /// # Errors
-/// A foreign handle or context; a load that has written, or is sealed.
+/// A foreign handle or context; a load that has written, or is sealed; a stored width the planner refuses
+/// ([`GraphRefusal::StoredWidth`], [`plan_graph_list`]); a plan past the charge the account cannot grant (`BUSY`).
 pub(crate) fn set_precision_plan(
     load: ModelLoadHandle,
     context: &ModelLoadContextRepr,
@@ -2979,13 +3437,36 @@ pub(crate) fn set_precision_plan(
     if record.sealed || record.written {
         return Err(NvidiaGraphError::Invalid("precision plan after write"));
     }
-    match super::precision::resolve_graph(plan) {
-        Ok((operands, answers)) => {
-            record.conv_operands = operands;
-            Ok(Ok(answers))
-        }
-        Err(why) => Ok(Err(why)),
+    let (operands, storage, answers) = match super::precision::resolve_graph(plan) {
+        Ok(resolved) => resolved,
+        Err(why) => return Ok(Err(why)),
+    };
+    if storage != record.storage {
+        let planned = plan_of(
+            &record.program,
+            &record
+                .plan
+                .bytes
+                .iter()
+                .map(|byte| byte.fold.clone())
+                .collect::<Vec<_>>(),
+            record.plan.weight_offsets.clone(),
+            Rules::ALL,
+            card_target(&record.dev.card)?,
+            storage,
+        )?;
+        // the seats were charged at the begin: the charge becomes the new plan's seats, the rest asked of the card's account
+        // first or the surplus given back
+        let seat_charge = round_up(planned.seat_bytes, GRANULE).unwrap_or(u64::MAX);
+        let charge = seat_charge
+            .checked_mul(u64::from(record.seats))
+            .ok_or(NvidiaGraphError::Unsupported("seat size"))?;
+        record.charge = recharge(class_account(&record.dev.card)?, record.charge, charge)?;
+        record.plan = Arc::new(planned);
+        record.storage = storage;
     }
+    record.conv_operands = operands;
+    Ok(Ok(answers))
 }
 
 /// `share_graph_weights` (ABI 39): the load, which has written nothing, takes a reference on the weights span of a
@@ -3135,6 +3616,7 @@ pub(crate) fn seal(
         prepared: None,
         held: Vec::new(),
         retired: Vec::new(),
+        stored_kernels: BTreeMap::new(),
     };
     let mut state = graphs();
     let model = state.raw();
@@ -3279,14 +3761,9 @@ pub(crate) fn release_workspace(
     } else {
         record.run = None;
     }
-    let refund = if record.fenced {
-        0
-    } else {
-        round_up(record.plan.seat_bytes, GRANULE)
-            .unwrap_or(0)
-            .saturating_mul(u64::from(record.seats))
-    };
-    record.charge -= refund.min(record.charge);
+    // the seats' charge is the load's plan's (the begin's, or the precision plan's when it planned the load again)
+    let refund = if record.fenced { 0 } else { record.charge };
+    record.charge -= refund;
     let card = Arc::clone(&record.dev.card);
     self::refund(&card, refund);
     retire(&mut state, raw);
@@ -3627,9 +4104,14 @@ fn prepare(
         let kept: Vec<u64> = d.iter().copied().filter(|x| *x != 1).collect();
         if kept.is_empty() { vec![1] } else { kept }
     };
+    // a value's bytes at the width it is stored in: half its dtype's where the plan stores it as binary16 (an `f32` value)
     let bytes = |value: u32| {
         program
             .bytes_with(value, symbols)
+            .map(|bytes| match plan.stored(value) {
+                kernels::Stored::F32 => bytes,
+                kernels::Stored::F16 => bytes / 2,
+            })
             .ok_or(NvidiaGraphError::Invalid("a size cannot be evaluated"))
     };
     let upload = |table: &[u32]| -> Result<DeviceBuffer, NvidiaGraphError> {
@@ -3646,11 +4128,11 @@ fn prepare(
         tables.iter().map(|t| upload(t)).collect()
     };
     // a result no dispatch stores has no place: the dispatch that names it is a member of a group and is never launched as itself
-    let at = |value: u32| -> Result<(Place, u64), NvidiaGraphError> {
+    let at = |value: u32| -> Result<Operand, NvidiaGraphError> {
         if plan.unstored.contains(&value) {
-            return Ok((UNSTORED, bytes(value)?));
+            return Ok((UNSTORED, bytes(value)?, plan.stored(value)));
         }
-        Ok((place(plan, value)?, bytes(value)?))
+        Ok((place(plan, value)?, bytes(value)?, plan.stored(value)))
     };
     let mut launches = Vec::with_capacity(plan.fused.steps.len());
     for step in &plan.fused.steps {
@@ -3675,6 +4157,7 @@ fn prepare(
                     block: 0,
                     function: None,
                     scratch: None,
+                    parts: None,
                 });
             }
             FusedStep::Node {
@@ -3719,6 +4202,7 @@ fn prepare(
                             block: 0,
                             function: None,
                             scratch: None,
+                            parts: None,
                         });
                         before += operand[axis];
                     }
@@ -3751,6 +4235,7 @@ fn prepare(
                     block: 0,
                     function: None,
                     scratch: None,
+                    parts: None,
                 };
                 match &node.op {
                     GraphOp::Conv {
@@ -4723,11 +5208,16 @@ fn byte_lookups(
         let total = dims.iter().product::<u64>();
         // the bytes a channel of one image: everything past axis 1
         let plane = dims.iter().skip(2).product::<u64>().max(1);
+        let stored = plan.stored(byte.fold.port);
         launches.push(Launch {
             kernel: Which::ByteTable,
             words: vec![word(plane)?, word(byte.fold.channels)?, word(total)?],
-            reads: vec![(Place::Seat(byte.staged_at), total)],
-            write: (place(plan, byte.fold.port)?, total * 4),
+            reads: vec![(Place::Seat(byte.staged_at), total, kernels::Stored::F32)],
+            write: (
+                place(plan, byte.fold.port)?,
+                total * u64::from(stored.bytes()),
+                stored,
+            ),
             tables: vec![table],
             total,
             shared: 0,
@@ -4735,6 +5225,7 @@ fn byte_lookups(
             block: 0,
             function: None,
             scratch: None,
+            parts: None,
         });
     }
     Ok(launches)
@@ -4766,12 +5257,17 @@ fn ensure_prepared(
                 .card(),
         );
         let written = prepare(&card, &program, &plan, symbols, conv_operands)?;
-        let target = card_target(&card)?;
         let mut launches = byte_lookups(&program, &plan, symbols, &run.byte_tables)?;
         launches.extend(grouped_launches(
-            &card, target, &program, &plan, symbols, written,
+            &card,
+            &program,
+            &plan,
+            symbols,
+            written,
+            conv_operands,
+            &mut run.stored_kernels,
         )?);
-        // a matrix-unit Conv with no tail, and a matrix-unit MatMul, run the load's kernels
+        // a matrix-unit Conv with no tail, and a matrix-unit MatMul, of operands stored as `f32` run the load's kernels
         for launch in &mut launches {
             if let Which::ConvMma(_, tile) = launch.kernel
                 && launch.function.is_none()
@@ -4785,7 +5281,7 @@ fn ensure_prepared(
                         .ok_or(NvidiaGraphError::Invalid("the matrix-unit Conv kernel"))?,
                 ));
             }
-            if matches!(launch.kernel, Which::MatMulMma) {
+            if matches!(launch.kernel, Which::MatMulMma) && launch.function.is_none() {
                 launch.function =
                     Some(Arc::clone(run.kernels.matmul_mma.as_ref().ok_or(
                         NvidiaGraphError::Invalid("the matrix-unit MatMul kernel"),
@@ -5554,7 +6050,15 @@ mod tests {
                 at: 16384
             }
         );
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         // the group ahead of the copies is one dispatch of the list the planner places: the elided are named by the stated list's own indices
         assert_eq!(plan.groups.len(), 1);
         assert_eq!(
@@ -5578,6 +6082,7 @@ mod tests {
                 ..Rules::ALL
             },
             Target::Sm86,
+            kernels::Stored::F32,
         )
         .expect("a plan");
         assert!(unplaced.elided.is_empty());
@@ -5601,10 +6106,324 @@ mod tests {
             ],
         );
         assert!(
-            plan_of(&strided, &[], Vec::new(), Rules::ALL, Target::Sm86)
-                .expect("a plan")
-                .elided
-                .is_empty()
+            plan_of(
+                &strided,
+                &[],
+                Vec::new(),
+                Rules::ALL,
+                Target::Sm86,
+                kernels::Stored::F32
+            )
+            .expect("a plan")
+            .elided
+            .is_empty()
+        );
+    }
+
+    /// **The placements of a half arena** (the ADR-0045 amendment of 2026-12-02 on the placed copies): under storage `1` a split block's
+    /// value, its two Slice windows, the computed part and the Concat's result are one binary16 region, every window and part at its
+    /// offset in half-width bytes (a channel run of 32 x 8 x 8 values at 4,096 bytes where `f32` holds it at 8,192); the computed part, a
+    /// view of the half root, is read as binary16 by the step after it; the output port stays `f32`. A Concat into an output port places
+    /// none of its parts there: its windows stay views of a half root, and its three parts stay dispatches, each a copy from binary16
+    /// into the `f32` port.
+    ///
+    /// **Mutation.** Offset a window or a part by its `f32` bytes in a half region, store a view at another width than its root, place a
+    /// Concat's parts into an output port, or store a port as binary16: an assertion fails.
+    #[test]
+    fn a_half_arena_places_windows_and_parts_at_half_width() {
+        let whole: &[u64] = &[1, 64, 8, 8];
+        let half: &[u64] = &[1, 32, 8, 8];
+        let joined: &[u64] = &[1, 96, 8, 8];
+        let program = written_program(
+            &[whole, whole, whole, half, half, half, joined, joined],
+            0,
+            vec![
+                (GraphOp::Relu, vec![0]),
+                (GraphOp::Sigmoid, vec![1]),
+                (channels(0, 32), vec![2]),
+                (channels(32, 64), vec![2]),
+                (GraphOp::Sigmoid, vec![4]),
+                (GraphOp::Concat { axis: 1 }, vec![3, 4, 5]),
+                (GraphOp::Relu, vec![6]),
+            ],
+        );
+        let plan_at = |program: &GraphProgram, storage| {
+            plan_of(program, &[], Vec::new(), Rules::ALL, Target::Sm86, storage).expect("a plan")
+        };
+        let (exact, halved) = (
+            plan_at(&program, kernels::Stored::F32),
+            plan_at(&program, kernels::Stored::F16),
+        );
+        // the same placement, at half the width
+        assert_eq!(exact.elided, halved.elided);
+        assert_eq!(
+            halved.half.iter().copied().collect::<Vec<_>>(),
+            [2, 3, 4, 5, 6]
+        );
+        let result = arena_at(&halved, 6);
+        assert_eq!(
+            [2, 3, 4, 5].map(|value| arena_at(&halved, value)),
+            [result, result, result + 4096, result + 8192]
+        );
+        let exact_result = arena_at(&exact, 6);
+        assert_eq!(
+            [4, 5].map(|value| arena_at(&exact, value)),
+            [exact_result + 8192, exact_result + 16384]
+        );
+        // a window and a part are stored as their root is, and read so by the step after them
+        for value in [3, 4, 5] {
+            assert_eq!(halved.stored(value), halved.stored(6), "value {value}");
+        }
+        assert_eq!(halved.stored(4), kernels::Stored::F16);
+        // the ports stay f32
+        assert_eq!(halved.stored(0), kernels::Stored::F32);
+        assert_eq!(halved.stored(7), kernels::Stored::F32);
+        assert!(halved.seat_bytes < exact.seat_bytes);
+        // a Concat into the output port
+        let to_port = written_program(
+            &[whole, whole, half, half, half, joined],
+            0,
+            vec![
+                (GraphOp::Relu, vec![0]),
+                (channels(0, 32), vec![1]),
+                (channels(32, 64), vec![1]),
+                (GraphOp::Sigmoid, vec![3]),
+                (GraphOp::Concat { axis: 1 }, vec![2, 3, 4]),
+            ],
+        );
+        let (exact, halved) = (
+            plan_at(&to_port, kernels::Stored::F32),
+            plan_at(&to_port, kernels::Stored::F16),
+        );
+        assert_eq!(exact.elided, halved.elided);
+        // the windows go, the three parts stay dispatches: binary16 in, the f32 port out
+        assert_eq!(halved.elided.iter().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(
+            halved.half.iter().copied().collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        let root = arena_at(&halved, 1);
+        assert_eq!(
+            [2, 3, 4].map(|value| arena_at(&halved, value)),
+            [root, root + 4096, root + 8192]
+        );
+        assert_eq!(halved.stored(5), kernels::Stored::F32);
+        assert!(!halved.half.contains(&5));
+    }
+
+    /// **A half load's charge is its half seats, and its release leaves the account empty**: the begin's grant on the card's graph
+    /// account (the `f32` seats and the span, rounded up to the account's granule), the storage word's [`recharge`] to the half plan's
+    /// seats, then the release's two refunds (the span's and the seats'), on a real account of the graph class; a plan past the charge
+    /// the same way, its difference granted at the granule.
+    ///
+    /// **Mutation.** Keep the begin's charge where the half plan is smaller (the charge is not the half seats), give no surplus back
+    /// while answering the half charge (the account holds `(f32 - half) x seats` after the release), or grant a larger plan's
+    /// difference without answering it in the charge: an assertion fails.
+    #[test]
+    fn a_half_loads_charge_is_its_half_seats_and_its_release_gives_all_back() {
+        use tenta_cache::device_ledger::{AccountClass, DeviceLedger, OwnerKey};
+        const ACCOUNT_GRANULE: u64 = 2 << 20;
+        let ledger = DeviceLedger::new();
+        let account = ledger
+            .open(
+                OwnerKey::UNNAMED,
+                AccountClass::Graph { cap: 1 << 40 },
+                ACCOUNT_GRANULE,
+            )
+            .expect("a graph account");
+        // two images of 4 MiB in `f32` held in the arena (unfused): seats of several of the card's granules
+        let program = computed_filters_of(256);
+        let rules = Rules {
+            grouping: false,
+            ..Rules::ALL
+        };
+        let seat = |storage| {
+            let plan =
+                plan_of(&program, &[], Vec::new(), rules, Target::Sm86, storage).expect("a plan");
+            round_up(plan.seat_bytes, GRANULE).expect("a seat")
+        };
+        let (exact, half) = (seat(kernels::Stored::F32), seat(kernels::Stored::F16));
+        assert!(
+            half < exact,
+            "the half seat is the smaller: {half} against {exact}"
+        );
+        let seats = 7_u64;
+        let span = 3 * GRANULE;
+        for (from, to) in [(exact, half), (half, exact)] {
+            // the begin, as `begin` charges it
+            let grant = account.request(from * seats + span).expect("granted");
+            let mut charge = grant.bytes() - span;
+            account.mapped(grant);
+            // the precision plan's storage word
+            charge = recharge(&account, charge, to * seats).expect("recharged");
+            if to < from {
+                assert_eq!(charge, to * seats, "the charge is the half seats");
+            }
+            assert!(charge >= to * seats);
+            assert_eq!(
+                account.own_mapped(),
+                span + charge,
+                "the account maps the span and the charge"
+            );
+            // the release: the span's refund and the seats'
+            account.unmapped(span);
+            account.unmapped(charge);
+            assert_eq!(
+                account.own_mapped(),
+                0,
+                "the release gives everything back ({from} -> {to})"
+            );
+        }
+    }
+
+    /// A Conv whose filters are computed (a Relu of the weight), then a Sigmoid and a Relu into the output port: the computed filters are
+    /// an arena value a kernel reads as a weight.
+    fn computed_filters() -> GraphProgram {
+        computed_filters_of(8)
+    }
+
+    /// [`computed_filters`] with an image of `side` by `side` pixels.
+    fn computed_filters_of(side: u64) -> GraphProgram {
+        let image: &[u64] = &[1, 16, side, side];
+        written_program(
+            &[
+                &[1, 8, side + 2, side + 2],
+                &[16, 8, 3, 3],
+                &[16],
+                &[16, 8, 3, 3],
+                image,
+                image,
+                image,
+            ],
+            2,
+            vec![
+                (GraphOp::Relu, vec![1]),
+                (
+                    GraphOp::Conv {
+                        group: 1,
+                        kernel: [3, 3],
+                        pads: [0; 4],
+                        strides: [1, 1],
+                        dilations: [1, 1],
+                    },
+                    vec![0, 3, 2],
+                ),
+                (GraphOp::Sigmoid, vec![4]),
+                (GraphOp::Relu, vec![5]),
+            ],
+        )
+    }
+
+    /// **The storage word states a width exactly on the dispatches that write a float arena value** (the ADR-0050 amendment of 2026-12-02,
+    /// on this backend's lists): under storage `1` the Conv and the Sigmoid, whose results lie between two steps, state `2`; the Relu of the
+    /// weight states nothing (its result is the Conv's filters, which the kernel reads as `f32`), nor does the dispatch that writes the output
+    /// port, nor one that writes an integer value. The half plan holds those two values as binary16 and no other, and its arena is smaller.
+    /// Under storage `0` no dispatch states a width and the plan is the one before the word: the same places, groups and seat.
+    ///
+    /// **Mutation.** State a width on the port's or the weight's writer, read an integer value as half, state one under storage `0`, or
+    /// leave the arena at its `f32` size: an assertion fails.
+    #[test]
+    fn the_storage_word_states_a_width_on_the_float_arena_writers_alone() {
+        let program = computed_filters();
+        let fused = fuse_views(&program).expect("a list");
+        let views = views_of(&program, &fused);
+        let half = half_values(&program, &fused.arena, &views);
+        assert_eq!(half.iter().copied().collect::<Vec<_>>(), [4, 5]);
+        let mut stated = stated_steps(&program, &fused);
+        state_widths(stated.iter_mut().map(|(_, step)| step), &half, &fused.arena);
+        assert_eq!(
+            stated
+                .iter()
+                .map(|(_, step)| (step.write, step.stored_width))
+                .collect::<Vec<_>>(),
+            [
+                (Some(3), None),
+                (Some(4), Some(2)),
+                (Some(5), Some(2)),
+                (Some(6), None)
+            ]
+        );
+        // storage 0 states nothing
+        let mut exact = stated_steps(&program, &fused);
+        state_widths(
+            exact.iter_mut().map(|(_, step)| step),
+            &BTreeSet::new(),
+            &fused.arena,
+        );
+        assert!(exact.iter().all(|(_, step)| step.stored_width.is_none()));
+        // an integer value between two steps is no float: no width
+        let mut integer = program.clone();
+        integer.dtypes[5] = 98;
+        let fused_integer = fuse_views(&integer).expect("a list");
+        let half_integer = half_values(&integer, &fused_integer.arena, &views);
+        assert_eq!(half_integer.iter().copied().collect::<Vec<_>>(), [4]);
+        // the plans: storage 0 is the plan before the word; storage 1 holds the two values as binary16 in a smaller arena
+        let rules = Rules {
+            grouping: false,
+            ..Rules::ALL
+        };
+        let f32_plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            rules,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
+        let half_plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            rules,
+            Target::Sm86,
+            kernels::Stored::F16,
+        )
+        .expect("a plan");
+        assert!(f32_plan.half.is_empty());
+        assert_eq!(half_plan.half.iter().copied().collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(
+            (0..7)
+                .map(|value| half_plan.stored(value))
+                .collect::<Vec<_>>(),
+            [
+                kernels::Stored::F32,
+                kernels::Stored::F32,
+                kernels::Stored::F32,
+                kernels::Stored::F32,
+                kernels::Stored::F16,
+                kernels::Stored::F16,
+                kernels::Stored::F32
+            ]
+        );
+        assert!(
+            half_plan.fused.arena.arena_bytes_per_seat < f32_plan.fused.arena.arena_bytes_per_seat,
+            "half {} against f32 {}",
+            half_plan.fused.arena.arena_bytes_per_seat,
+            f32_plan.fused.arena.arena_bytes_per_seat
+        );
+        // the whole planner under storage 0: the same plan as a plan made before the word (every rule)
+        let before = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
+        let grouped = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F16,
+        )
+        .expect("a plan");
+        assert!(before.half.is_empty() && !grouped.half.contains(&3));
+        assert!(
+            grouped.fused.arena.arena_bytes_per_seat <= before.fused.arena.arena_bytes_per_seat
         );
     }
 
@@ -5667,7 +6486,15 @@ mod tests {
         };
         let (acc, input) = (kernels::ChainSrc::Acc, kernels::ChainSrc::In);
         let program = conv_and_swish(GraphOp::Relu);
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         let [group] = plan.groups.as_slice() else {
             panic!("{} groups", plan.groups.len());
         };
@@ -5749,7 +6576,15 @@ mod tests {
         );
         // an erf is a step of an epilogue as any other (the GELU after a pointwise Conv): the group takes it
         let erf = conv_and_swish(GraphOp::Erf);
-        let plan = plan_of(&erf, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plan = plan_of(
+            &erf,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         assert_eq!(plan.groups.len(), 1);
         assert_eq!(plan.groups[0].members.len(), 5);
         assert_eq!(
@@ -5766,11 +6601,20 @@ mod tests {
                 ..Rules::ALL
             },
             Target::Sm86,
+            kernels::Stored::F32,
         )
         .expect("a plan");
         assert!(ungrouped.groups.is_empty() && ungrouped.unstored.is_empty());
         assert!(place(&ungrouped, 5).is_ok());
-        let grouped = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let grouped = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         assert!(grouped.input_at <= ungrouped.input_at);
     }
 
@@ -5809,7 +6653,15 @@ mod tests {
                 (GraphOp::Sigmoid, vec![5]),
             ],
         );
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         let [group] = plan.groups.as_slice() else {
             panic!("{} groups", plan.groups.len());
         };
@@ -5882,7 +6734,15 @@ mod tests {
                 (GraphOp::Mul, vec![13, 6]),
             ],
         );
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         let [group] = plan.groups.as_slice() else {
             panic!("{} groups", plan.groups.len());
         };
@@ -5972,7 +6832,15 @@ mod tests {
             )
         };
         let program = padded(false, [3, 3], &[1, 16, 12, 14]);
-        let plan = plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plan = plan_of(
+            &program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         assert_eq!(
             plan.pads.iter().collect::<Vec<_>>(),
             [(&1, &[1, 2, 3, 4])],
@@ -6000,16 +6868,24 @@ mod tests {
                 ..Rules::ALL
             },
             Target::Sm86,
+            kernels::Stored::F32,
         )
         .expect("a plan");
         assert!(unfolded.pads.is_empty());
         assert_eq!(unfolded.fused.steps.len(), 3);
         // the Pads that stay
         let pads_of = |program: &GraphProgram| {
-            plan_of(program, &[], Vec::new(), Rules::ALL, Target::Sm86)
-                .expect("a plan")
-                .pads
-                .len()
+            plan_of(
+                program,
+                &[],
+                Vec::new(),
+                Rules::ALL,
+                Target::Sm86,
+                kernels::Stored::F32,
+            )
+            .expect("a plan")
+            .pads
+            .len()
         };
         assert_eq!(
             pads_of(&padded(true, [3, 3], &[1, 16, 12, 14])),
@@ -6371,7 +7247,8 @@ mod tests {
                 &[],
                 Vec::new(),
                 Rules::ALL,
-                Target::Sm86
+                Target::Sm86,
+                kernels::Stored::F32
             )
             .is_ok()
         );
@@ -6381,7 +7258,8 @@ mod tests {
                 &[],
                 Vec::new(),
                 Rules::ALL,
-                Target::Sm86
+                Target::Sm86,
+                kernels::Stored::F32
             ),
             Err(NvidiaGraphError::Unsupported(
                 "a port that does not start at a multiple of its element width"
@@ -6445,6 +7323,7 @@ mod tests {
             Vec::new(),
             Rules::ALL,
             Target::Sm86,
+            kernels::Stored::F32,
         )
         .expect("a plan");
         let [byte] = &plan.bytes[..] else {
@@ -6508,7 +7387,8 @@ mod tests {
                         &fold.ports,
                         Vec::new(),
                         Rules::ALL,
-                        Target::Sm86
+                        Target::Sm86,
+                        kernels::Stored::F32
                     ),
                     Err(NvidiaGraphError::Unsupported(
                         "an output port that is a port of bytes' table"
@@ -6520,8 +7400,15 @@ mod tests {
         );
         // the same program with no port of bytes plans no part for them: the seat ends where the bytes began
         let folded = fold_byte_ports(&admitted(vec![2])).expect("the port folds");
-        let plain =
-            plan_of(&folded.program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan");
+        let plain = plan_of(
+            &folded.program,
+            &[],
+            Vec::new(),
+            Rules::ALL,
+            Target::Sm86,
+            kernels::Stored::F32,
+        )
+        .expect("a plan");
         assert!(plain.bytes.is_empty());
         assert_eq!(plain.seat_bytes, byte.staged_at);
     }
@@ -6568,7 +7455,15 @@ mod tests {
                 work_per_request: 0,
             });
             let plan = Arc::new(
-                plan_of(&program, &[], Vec::new(), Rules::ALL, Target::Sm86).expect("a plan"),
+                plan_of(
+                    &program,
+                    &[],
+                    Vec::new(),
+                    Rules::ALL,
+                    Target::Sm86,
+                    kernels::Stored::F32,
+                )
+                .expect("a plan"),
             );
             let mut claim = NvidiaGraphClaim {
                 load: 0,
@@ -6590,6 +7485,7 @@ mod tests {
                     prepared: None,
                     held: Vec::new(),
                     retired: Vec::new(),
+                    stored_kernels: BTreeMap::new(),
                 }),
                 in_flight: false,
             };
@@ -6745,6 +7641,7 @@ mod tests {
                 weight_offsets(&head, &manifest).expect("offsets"),
                 Rules::ALL,
                 Target::Sm86,
+                kernels::Stored::F32,
             )
             .expect("a plan"),
         );
@@ -6794,6 +7691,7 @@ mod tests {
                     prepared: None,
                     held: Vec::new(),
                     retired: Vec::new(),
+                    stored_kernels: BTreeMap::new(),
                 }),
                 in_flight: false,
             }

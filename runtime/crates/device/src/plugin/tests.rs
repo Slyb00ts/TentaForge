@@ -33653,6 +33653,86 @@ fn a_unit_plan_for_another_profile_and_unasked_unit_tiers_fence_in_both_modes() 
     fixture::configure(Behaviour::conforming());
 }
 
+/// **An activation role carries two words** (ADR-0050 amendments of 2026-12-01 and 2026-12-02): `parameters[0]` the operand terms
+/// and `parameters[1]` a graph's activation storage cross in a plan and in an honoured answer. The storage is `0` or `1`, and `1`
+/// only beside `FP16`: a storage of `2`, a storage of `1` beside `f32` and a third word are refused, in a plan and in an answer.
+///
+/// **Mutation.** Keep one meaningful parameter for the activation roles (the storage word is refused before it reaches a backend),
+/// admit a third, admit a storage past `1`, or admit storage `1` beside another encoding: this fails.
+#[test]
+fn an_activation_role_carries_its_terms_and_its_storage() {
+    use crate::plugin::repr::{
+        PrecisionRoleRepr, admit_precision_answer, admit_precision_plan, precision_role,
+    };
+    let function = GroupFunction::SetPrecisionPlan;
+    for role in [
+        precision_role::PROMPT_ACTIVATION,
+        precision_role::DECODE_ACTIVATION,
+    ] {
+        assert_eq!(precision_role::meaningful_parameters(role), Some(2));
+    }
+    let plan = |parameters| {
+        [
+            precision_role::PROMPT_ACTIVATION,
+            precision_role::DECODE_ACTIVATION,
+        ]
+        .map(|role| {
+            PrecisionRoleRepr::request(
+                role,
+                PrecisionRoleRepr::REQUIRED,
+                tenta_core_types::encoding_code::PLAN_FP16,
+                parameters,
+            )
+        })
+    };
+    let stored = plan([0, 1, 0, 0]);
+    assert!(admit_precision_plan(&stored, function).is_ok());
+    let answered = stored.map(|asked| {
+        PrecisionRoleRepr::answer(
+            &asked,
+            asked.encoding,
+            asked.parameters,
+            PrecisionRoleRepr::REASON_HONOURED,
+        )
+    });
+    assert!(admit_precision_answer(&stored, &answered, function).is_ok());
+    // an honoured answer that drops the storage word is not the request
+    let dropped = stored.map(|asked| {
+        PrecisionRoleRepr::answer(
+            &asked,
+            asked.encoding,
+            [0; 4],
+            PrecisionRoleRepr::REASON_HONOURED,
+        )
+    });
+    assert!(admit_precision_answer(&stored, &dropped, function).is_err());
+    assert!(admit_precision_plan(&plan([0, 1, 1, 0]), function).is_err());
+    // the storage word's values: 0 and 1 only, and 1 only beside FP16
+    assert!(admit_precision_plan(&plan([0, 0, 0, 0]), function).is_ok());
+    assert!(admit_precision_plan(&plan([1, 1, 0, 0]), function).is_ok());
+    assert!(admit_precision_plan(&plan([0, 2, 0, 0]), function).is_err());
+    let in_f32 = stored.map(|asked| PrecisionRoleRepr {
+        encoding: 0,
+        ..asked
+    });
+    assert!(admit_precision_plan(&in_f32, function).is_err());
+    let f32_plan = in_f32.map(|asked| PrecisionRoleRepr {
+        parameters: [0; 4],
+        ..asked
+    });
+    assert!(admit_precision_plan(&f32_plan, function).is_ok());
+    // an answer that names a storage its encoding cannot carry is refused too
+    let stray = f32_plan.map(|asked| {
+        PrecisionRoleRepr::answer(
+            &asked,
+            asked.encoding,
+            [0, 1, 0, 0],
+            PrecisionRoleRepr::REASON_HONOURED,
+        )
+    });
+    assert!(admit_precision_answer(&f32_plan, &stray, function).is_err());
+}
+
 /// **`kv-host-store` is role 19, spelled one way** (ABI 50, ADR-0050 amendment of 2026-11-14): `NATIVE` with a non-zero byte
 /// count in `parameters[0]`; a zero, another encoding or a stray second parameter is refused on both sides, and the role is
 /// named and listed.

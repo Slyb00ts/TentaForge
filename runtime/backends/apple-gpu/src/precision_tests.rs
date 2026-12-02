@@ -551,8 +551,8 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
 /// **A graph load computes one binary16 term an operand, `f32`, or nothing else** (ADR-0050 amendment of 2026-12-01): the
 /// speech plans the host sends resolve to their terms; the operand pairs (`FP16` with `parameters[0]` = 0) and any other
 /// format are not computed (a required one refused, a preferred one answered `f32`, not computed, which the host admits and
-/// pins as `--precision exact`), a role a graph has no part for is honoured only as `NATIVE`, and the two activation roles
-/// name one format.
+/// pins as `--precision exact`), a binary16 arena (the storage word) is not computed either, a role a graph has no part for is
+/// honoured only as `NATIVE`, and the two activation roles name one format.
 #[test]
 fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
     use crate::precision::{ONE_OPERAND_TERM, resolve_graph_plan};
@@ -733,6 +733,17 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
     assert!(resolve_graph_plan(&both(Role::REQUIRED, PLAN_FP16, 1), false).is_err());
     let (terms, answers) =
         resolve_graph_plan(&both(Role::PREFERRED, PLAN_FP16, 1), false).expect("preferred");
+    assert_eq!(terms, 0);
+    assert!(answers.iter().all(|a| (a.encoding, a.parameters, a.reason)
+        == (0, [0; 4], Role::REASON_NOT_COMPUTED)));
+    // The storage word (ADR-0050 amendment of 2026-12-02): a binary16 arena is not computed here, so it is never echoed as honoured:
+    // refused where required, `f32` not computed where preferred.
+    let stored = |requirement: u32| {
+        [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+            .map(|which| Role::request(which, requirement, PLAN_FP16, [1, 1, 0, 0]))
+    };
+    assert!(resolve_graph_plan_on(&stored(Role::REQUIRED)).is_err());
+    let (terms, answers) = resolve_graph_plan_on(&stored(Role::PREFERRED)).expect("preferred");
     assert_eq!(terms, 0);
     assert!(answers.iter().all(|a| (a.encoding, a.parameters, a.reason)
         == (0, [0; 4], Role::REASON_NOT_COMPUTED)));

@@ -27,6 +27,7 @@
 //! what will run.
 
 use crate::emitter::kernels::graph_conv_mma::ConvMmaOperands;
+use crate::emitter::kernels::graph_program::Stored;
 use crate::emitter::kernels::recurrence::StateFormat;
 use crate::encoder::Activation;
 use crate::engine::VERIFY_LANES;
@@ -276,11 +277,19 @@ pub(crate) const fn state_encoding(format: StateFormat) -> u32 {
 /// pins follow it); the prompt and the decode share one format and one term count, since a graph has one pass. Every other role
 /// is honoured only as `NATIVE`: a graph has no such part. A required entry not computed is the `Err`.
 ///
+/// **The storage** (ADR-0050 amendment of 2026-12-02): `FP16`'s `parameters[1]` beside either term count, `0` every activation
+/// stored as `f32` and `1` every float value between two of the graph's steps stored as binary16 ([`Stored::F16`]); any other value
+/// is not a word and is not computed. The prompt and the decode share one storage as they share the format, and the answer says the
+/// storage as given. `f32` and `NATIVE` store as `f32`.
+///
 /// # Errors
 /// The first required entry that is not computed.
-pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(Option<ConvMmaOperands>, Vec<Role>), String> {
+pub(crate) fn resolve_graph(
+    plan: &[Role],
+) -> Result<(Option<ConvMmaOperands>, Stored, Vec<Role>), String> {
     let mut operands = crate::plugin::graph::DEFAULT_CONV_OPERANDS;
-    let mut chosen: Option<(u32, u64)> = None;
+    let mut storage = Stored::F32;
+    let mut chosen: Option<(u32, u64, u64)> = None;
     let mut answers = Vec::with_capacity(plan.len());
     for entry in plan {
         let refuse = |why: &str| {
@@ -308,10 +317,11 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(Option<ConvMmaOperands>, V
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION
         );
         // `FP16` is the pair road (`parameters[0]` zero) or one binary16 term an operand (`1`, a speech graph's word, ADR-0050
-        // amendment of 2026-12-01); no other term count is computed
+        // amendment of 2026-12-01), its activations stored as `f32` (`parameters[1]` zero) or binary16 (`1`, the amendment of
+        // 2026-12-02); no other term count or storage is computed
         let computed = if activation {
             matches!(entry.encoding, Role::NATIVE | PLAN_F32)
-                || (entry.encoding == FP16 && entry.parameters[0] <= 1)
+                || (entry.encoding == FP16 && entry.parameters[0] <= 1 && entry.parameters[1] <= 1)
         } else {
             entry.encoding == Role::NATIVE
         };
@@ -332,15 +342,12 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(Option<ConvMmaOperands>, V
             continue;
         }
         if activation && entry.encoding != Role::NATIVE {
-            // the term count is `FP16`'s word alone; another format ignores its parameters
-            let format = (
-                entry.encoding,
-                if entry.encoding == FP16 {
-                    entry.parameters[0]
-                } else {
-                    0
-                },
-            );
+            // the term count and the storage are `FP16`'s words alone; another format ignores its parameters
+            let format = if entry.encoding == FP16 {
+                (entry.encoding, entry.parameters[0], entry.parameters[1])
+            } else {
+                (entry.encoding, 0, 0)
+            };
             if chosen.is_some_and(|before| before != format) {
                 if entry.requirement == Role::REQUIRED {
                     return refuse("computes in one format for the prompt and the decode");
@@ -359,24 +366,20 @@ pub(crate) fn resolve_graph(plan: &[Role]) -> Result<(Option<ConvMmaOperands>, V
             } else {
                 ConvMmaOperands::HalfPair
             });
-        }
-        // `FP16`'s storage word (`parameters[1]`, ADR-0050 amendment of 2026-12-02) is not read yet: every activation is stored
-        // as `f32`, so the answer says storage `0`, and a required half storage is refused by name
-        let mut parameters = entry.parameters;
-        if activation && entry.encoding == FP16 && parameters[1] != 0 {
-            if entry.requirement == Role::REQUIRED {
-                return refuse("does not store activations in half");
-            }
-            parameters[1] = 0;
+            storage = if entry.encoding == FP16 && entry.parameters[1] == 1 {
+                Stored::F16
+            } else {
+                Stored::F32
+            };
         }
         answers.push(Role::answer(
             entry,
             entry.encoding,
-            parameters,
+            entry.parameters,
             Role::REASON_HONOURED,
         ));
     }
-    Ok((operands, answers))
+    Ok((operands, storage, answers))
 }
 
 /// **A requested plan resolved**: the recurrent state's storage the load will use and the answer to each entry. A
@@ -451,8 +454,10 @@ pub(crate) fn resolve(
                     && (entry.parameters[0] == 0 || runs_prompt_pass(entry.parameters[0]))
             }
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION => {
-                let computed =
-                    entry.encoding == Role::NATIVE || activations.computes(entry.encoding);
+                // a decoder stores no graph arena: the storage word's binary16 (ADR-0050 amendment of 2026-12-02) is not computed
+                let computed = (entry.encoding == Role::NATIVE
+                    || activations.computes(entry.encoding))
+                    && entry.parameters[1] == 0;
                 if computed && entry.encoding != Role::NATIVE {
                     if activation_encoding != Role::NATIVE && activation_encoding != entry.encoding
                     {
@@ -1186,7 +1191,7 @@ mod tests {
 
     /// **The activation roles of an encoder**: `NATIVE` is the integer path where every matrix is a plain Q8_0 one and half
     /// precision where one is not; a written format is honoured when the model computes it; a required Q8 entry on a model
-    /// the integer product does not read is refused, a preferred one answered `NOT_COMPUTED`.
+    /// the integer product does not read is refused, a preferred one answered `NOT_COMPUTED`, and so is a graph's storage word.
     #[test]
     fn an_encoders_activations_are_the_integer_path_where_the_model_has_one() {
         let integer = ActivationChoice::Encoder { integer: true };
@@ -1222,6 +1227,16 @@ mod tests {
                 .all(|a| a.reason == Role::REASON_NOT_COMPUTED)
         );
         assert_eq!(encoder_activation(&plan, &answers, false), Activation::Half);
+        // a graph's storage word is no decoder's or encoder's: a required binary16 arena is refused, a preferred one answered
+        // native and not computed, never echoed as honoured
+        let stored = |requirement| {
+            [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
+                .map(|which| Role::request(which, requirement, FP16, [0, 1, 0, 0]))
+        };
+        assert!(resolve(&stored(Role::REQUIRED), false, integer).is_err());
+        let (_, answers) = resolve(&stored(Role::PREFERRED), false, integer).expect("preferred");
+        assert!(answers.iter().all(|a| (a.encoding, a.parameters, a.reason)
+            == (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)));
         // half precision is always computed by an encoder; f32 activations are not
         assert!(resolve(&activation_plan(Role::REQUIRED, FP16, FP16), false, affine).is_ok());
         let plan = activation_plan(Role::REQUIRED, PLAN_F32, PLAN_F32);
@@ -1374,10 +1389,13 @@ mod tests {
     /// `parameters[0]` zero) or one `f16` term (one), `f32` and `NATIVE` the exact kernels, the prompt and the decode one format and
     /// one term count, another term count and anything a graph does not read refused if required.
     ///
-    /// The storage word (`parameters[1]`) is not read yet: a preferred half storage is answered storage `0`, a required one refused.
+    /// The storage word (`parameters[1]`, ADR-0050 amendment of 2026-12-02) beside either term count: `1` stores every arena value as
+    /// binary16 and is answered as given, `0` stores `f32`, any other value is not a word; the prompt and the decode share one storage, a
+    /// mismatch refused when required and answered coupled when preferred.
     ///
-    /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt (in format or term count), map
-    /// one operand term to the pairs, honour a non-activation role in a format, or echo a storage word back: a row below fails.
+    /// **Mutation.** Map `f32` to the matrix unit, let the decode role disagree with the prompt (in format, term count or storage), map
+    /// one operand term to the pairs, honour a non-activation role in a format, answer storage `1` as `0` or store half without it, or
+    /// honour a storage of `2`: a row below fails.
     #[test]
     fn a_graph_loads_activation_roles_choose_the_convolution_operands() {
         let both = |requirement, prompt, decode| {
@@ -1387,14 +1405,14 @@ mod tests {
             ]
         };
         // no plan and the native choice are the exact kernels: the half format is asked for by name
-        let (half, answers) = resolve_graph(&[]).expect("no plan");
-        assert_eq!((half, answers.len()), (None, 0));
+        let (half, storage, answers) = resolve_graph(&[]).expect("no plan");
+        assert_eq!((half, storage, answers.len()), (None, Stored::F32, 0));
         let native = both(Role::PREFERRED, Role::NATIVE, Role::NATIVE);
         assert_eq!(resolve_graph(&native).expect("native").0, None);
         for (encoding, want) in [(FP16, Some(ConvMmaOperands::HalfPair)), (PLAN_F32, None)] {
             let plan = both(Role::REQUIRED, encoding, encoding);
-            let (half, answers) = resolve_graph(&plan).expect("a computed format");
-            assert_eq!(half, want);
+            let (half, storage, answers) = resolve_graph(&plan).expect("a computed format");
+            assert_eq!((half, storage), (want, Stored::F32));
             assert!(
                 answers
                     .iter()
@@ -1404,7 +1422,7 @@ mod tests {
         // formats a graph does not read: refused if required, answered native if preferred
         for other in [PLAN_Q8_BLOCKS, PLAN_BF16] {
             assert!(resolve_graph(&both(Role::REQUIRED, other, other)).is_err());
-            let (half, answers) =
+            let (half, _, answers) =
                 resolve_graph(&both(Role::PREFERRED, other, other)).expect("preferred");
             assert_eq!(half, None);
             assert!(answers.iter().all(|a| !a.honoured()));
@@ -1414,7 +1432,7 @@ mod tests {
             [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
                 .map(|which| Role::request(which, requirement, FP16, [count, 0, 0, 0]))
         };
-        let (half, answers) = resolve_graph(&terms(Role::REQUIRED, 1)).expect("one term");
+        let (half, _, answers) = resolve_graph(&terms(Role::REQUIRED, 1)).expect("one term");
         assert_eq!(half, Some(ConvMmaOperands::Half));
         assert!(
             answers
@@ -1422,27 +1440,58 @@ mod tests {
                 .all(|a| a.honoured() && a.encoding == FP16 && a.parameters[0] == 1)
         );
         assert!(resolve_graph(&terms(Role::REQUIRED, 2)).is_err());
-        let (half, answers) = resolve_graph(&terms(Role::PREFERRED, 2)).expect("preferred");
+        let (half, _, answers) = resolve_graph(&terms(Role::PREFERRED, 2)).expect("preferred");
         assert_eq!(half, None);
         assert!(
             answers
                 .iter()
                 .all(|a| !a.honoured() && a.encoding == Role::NATIVE)
         );
-        // the storage word: f32 storage is all this backend computes, so storage 1 is answered 0, or refused when required
-        let stored = |requirement, storage| {
+        // the storage word beside either term count: 1 is binary16 storage, answered as given; 0 is f32
+        let stored = |requirement, terms, storage| {
             [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION]
-                .map(|which| Role::request(which, requirement, FP16, [0, storage, 0, 0]))
+                .map(|which| Role::request(which, requirement, FP16, [terms, storage, 0, 0]))
         };
-        let (half, answers) = resolve_graph(&stored(Role::PREFERRED, 1)).expect("preferred");
-        assert_eq!(half, Some(ConvMmaOperands::HalfPair));
-        assert!(
-            answers
-                .iter()
-                .all(|a| a.honoured() && a.encoding == FP16 && a.parameters[1] == 0)
+        for (terms, operands) in [(0, ConvMmaOperands::HalfPair), (1, ConvMmaOperands::Half)] {
+            for requirement in [Role::PREFERRED, Role::REQUIRED] {
+                for (word, want) in [(0, Stored::F32), (1, Stored::F16)] {
+                    let (half, storage, answers) =
+                        resolve_graph(&stored(requirement, terms, word)).expect("computed");
+                    assert_eq!((half, storage), (Some(operands), want));
+                    assert!(answers.iter().all(|a| a.honoured()
+                        && a.encoding == FP16
+                        && a.parameters[..2] == [terms, word]));
+                }
+            }
+            // a storage of 2 is no word: refused if required, answered native and f32 if preferred
+            assert!(resolve_graph(&stored(Role::REQUIRED, terms, 2)).is_err());
+            let (half, storage, answers) =
+                resolve_graph(&stored(Role::PREFERRED, terms, 2)).expect("preferred");
+            assert_eq!((half, storage), (None, Stored::F32));
+            assert!(answers.iter().all(|a| !a.honoured()));
+        }
+        // the prompt and the decode one storage: a mismatch refused when required, answered coupled when preferred
+        let split = |requirement| {
+            [
+                Role::request(role::PROMPT_ACTIVATION, requirement, FP16, [0, 1, 0, 0]),
+                Role::request(role::DECODE_ACTIVATION, requirement, FP16, [0, 0, 0, 0]),
+            ]
+        };
+        assert!(resolve_graph(&split(Role::REQUIRED)).is_err());
+        let (half, storage, answers) = resolve_graph(&split(Role::PREFERRED)).expect("coupled");
+        assert_eq!(
+            (half, storage),
+            (Some(ConvMmaOperands::HalfPair), Stored::F16)
         );
-        assert!(resolve_graph(&stored(Role::REQUIRED, 1)).is_err());
-        assert!(resolve_graph(&stored(Role::REQUIRED, 0)).is_ok());
+        assert!(answers[0].honoured() && answers[0].parameters[1] == 1);
+        assert!(!answers[1].honoured() && answers[1].reason == Role::REASON_COUPLED);
+        // `f32` stores f32 and ignores a stray storage word
+        let f32_stray = both(Role::REQUIRED, PLAN_F32, PLAN_F32)
+            .map(|entry| Role::request(entry.role, Role::REQUIRED, PLAN_F32, [0, 1, 0, 0]));
+        assert_eq!(
+            resolve_graph(&f32_stray).expect("one format").1,
+            Stored::F32
+        );
         // the prompt and the decode one term count
         let mixed = [
             Role::request(role::PROMPT_ACTIVATION, Role::REQUIRED, FP16, [1, 0, 0, 0]),
@@ -1467,13 +1516,13 @@ mod tests {
         assert_eq!(resolve_graph(&stray).expect("one format").0, None);
         // the two roles are one format
         assert!(resolve_graph(&both(Role::REQUIRED, FP16, PLAN_F32)).is_err());
-        let (half, answers) =
+        let (half, _, answers) =
             resolve_graph(&both(Role::PREFERRED, FP16, PLAN_F32)).expect("coupled");
         assert_eq!(half, Some(ConvMmaOperands::HalfPair));
         assert!(answers[0].honoured() && !answers[1].honoured());
         // a graph has no recurrent state or cache
         assert!(resolve_graph(&[ask(role::RECURRENT_STATE, Role::REQUIRED, FP16)]).is_err());
-        let (_, answers) =
+        let (_, _, answers) =
             resolve_graph(&[ask(role::KV_CACHE_KEY, Role::PREFERRED, FP16)]).expect("preferred");
         assert!(!answers[0].honoured());
     }
