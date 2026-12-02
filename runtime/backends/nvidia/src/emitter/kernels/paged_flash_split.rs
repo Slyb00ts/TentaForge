@@ -321,7 +321,9 @@ pub(super) fn emit_effective_split(
 /// `kv_heads`, `max_blocks`, `per_seat`, `splits` (records a (row, head) of `partial`), `split` (positions a split), `row_base` (added, wrapping, to a
 /// row's index to give its record row: the launch's records start at its first row when this is the negated index of it),
 /// `scale` (`f32`), `tile_first` (the pass's tile the grid's first row of blocks takes), `head_first`, `heads`,
-/// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows).
+/// `first_split` (the split the launch's first block of splits is: 0 for a launch over every split of the rows). Under
+/// single-precision accumulators a visible `-inf` score is NaN, so an infinite key makes its head NaN; half accumulators
+/// saturate an infinite score (`emit_half_to_f32`).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -912,9 +914,9 @@ fn paged_flash_split(
         });
         for (nt, c) in s.iter().enumerate() {
             for (i, reg) in c.iter().enumerate() {
-                // under a window a visible -inf score is NaN first: a non-finite input reaches the output, a masked
-                // key is excluded
-                if windowed {
+                // a visible -inf score is NaN first (half accumulators without a window saturated it already): a
+                // non-finite input reaches the output, a masked key is excluded
+                if windowed || !half {
                     k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
                     k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
                 }
@@ -2785,6 +2787,8 @@ mod flash_order {
         batch: Vec<f32>,
         solo: Vec<f32>,
         tile: Vec<f32>,
+        /// The one-kernel prompt attention's rows (`paged_flash_prompt_f16`), run only without a window.
+        whole: Vec<f32>,
         /// Rows of the prompt pass that ran through the tile kernel.
         tiled: u32,
         lens: Vec<u32>,
@@ -2932,7 +2936,7 @@ mod flash_order {
                 prompt_workspace_floats(head_dim, prompt_tile_splits(head_dim, plan.splits)),
             );
         let work = card.alloc(work_floats * 4).expect("workspace");
-        let outs: Vec<crate::driver::DeviceBuffer> = (0..3)
+        let outs: Vec<crate::driver::DeviceBuffer> = (0..4)
             .map(|_| card.alloc(m as usize * width * 4).expect("out"))
             .collect();
         let scale = 1.0 / (head_dim as f32).sqrt();
@@ -3070,10 +3074,38 @@ mod flash_order {
                 .map(|w| f32::from_le_bytes(*w))
                 .collect::<Vec<f32>>()
         };
+        if window.is_none() {
+            let whole =
+                load(crate::emitter::kernels::paged_flash::paged_flash_prompt_f16(t, head_dim));
+            let fc = crate::emitter::kernels::paged_flash::paged_flash_launch_config(
+                m, per_seat, q_heads,
+            )
+            .unwrap();
+            let args = [
+                Arg::Ptr(&q_buffer),
+                Arg::Ptr(&k_pool),
+                Arg::Ptr(&v_pool),
+                Arg::Ptr(&table),
+                Arg::Ptr(&lens_buffer),
+                Arg::Ptr(&outs[3]),
+                Arg::U32(q_heads),
+                Arg::U32(kv_heads),
+                Arg::U32(max_blocks as u32),
+                Arg::U32(per_seat),
+                Arg::U32(scale.to_bits()),
+            ];
+            whole.launch(fc.grid, fc.block, 0, &args, None).unwrap();
+            card.synchronize().unwrap();
+        }
         Windowed {
             batch: read(&outs[0]),
             solo: read(&outs[1]),
             tile: read(&outs[2]),
+            whole: if window.is_none() {
+                read(&outs[3])
+            } else {
+                Vec::new()
+            },
             tiled,
             lens,
             q,
@@ -3306,6 +3338,74 @@ mod flash_order {
                     "{what}: clean"
                 );
             }
+        }
+    }
+
+    /// **Under single-precision accumulators an infinite key makes every head that sees it NaN, without a window too**
+    /// (ignored: a card): an infinity in element 3 of key head 0 at the third seat's position 2,010, under queries of
+    /// both signs (a `+inf` score and a `-inf` one); every head that does not see it keeps the clean pool's bits, and a
+    /// row's bits are one order (alone, in a batch, in a prompt tile).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn an_infinite_key_makes_its_heads_nan_under_single_precision_accumulators() {
+        for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2), (64, 8, 1)] {
+            let what = format!("d{head_dim} q{q_heads} kv{kv_heads}");
+            let accumulate = Some(AttentionAccumulate::F32);
+            let run = windowed(
+                head_dim,
+                q_heads,
+                kv_heads,
+                None,
+                accumulate,
+                Poison::InfiniteKey,
+            );
+            let clean = windowed(head_dim, q_heads, kv_heads, None, accumulate, Poison::Clean);
+            assert!(run.tiled > 0, "{what}: no row ran through the tile kernel");
+            same_bits(&run.batch, &run.solo, &format!("{what}: alone"));
+            same_bits(&run.tile, &run.batch, &format!("{what}: prompt"));
+            let d = head_dim as usize;
+            let (width, group) = (q_heads as usize * d, (q_heads / kv_heads) as usize);
+            let (mut negative, mut positive) = (0, 0);
+            for (row, &len) in run.lens.iter().enumerate() {
+                for head in 0..q_heads as usize {
+                    let at = row * width + head * d;
+                    if row / 128 == 2 && head / group == 0 && len > 2010 {
+                        if run.q[at + 3] < 0.0 {
+                            negative += 1;
+                        } else {
+                            positive += 1;
+                        }
+                        assert!(
+                            run.batch[at..at + d].iter().all(|v| v.is_nan()),
+                            "{what}: row {row} head {head} sees the infinite key and is not NaN"
+                        );
+                        assert!(
+                            run.whole[at..at + d].iter().all(|v| v.is_nan()),
+                            "{what}: row {row} head {head} of the one-kernel prompt attention is not NaN"
+                        );
+                    } else {
+                        same_bits(
+                            &run.batch[at..at + d],
+                            &clean.batch[at..at + d],
+                            &format!("{what}: row {row} head {head} against the clean pool"),
+                        );
+                        same_bits(
+                            &run.whole[at..at + d],
+                            &clean.whole[at..at + d],
+                            &format!(
+                                "{what}: one-kernel row {row} head {head} against the clean pool"
+                            ),
+                        );
+                    }
+                }
+            }
+            assert!(
+                negative > 0 && positive > 0,
+                "{what}: queries of one sign only"
+            );
+            eprintln!(
+                "INFINITE KEY {what}: {negative} heads under a -inf score and {positive} under +inf, all NaN"
+            );
         }
     }
 }

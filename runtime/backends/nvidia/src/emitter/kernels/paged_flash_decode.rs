@@ -230,7 +230,8 @@ pub fn paged_flash_decode_launch_config(
 /// split), `first_split` (0: the split the launch's first block is, so a row's splits may be launched in spans over
 /// different pools), `scale` (`f32`): the split kernel's, so one workspace and one combine serve both. Then `tier_k`,
 /// `tier_v`, `tier_from`: a table entry at or past `tier_from` names slot `entry - tier_from` of a one-depth tier's
-/// mapped file, read over those bases (`u32::MAX` for none).
+/// mapped file, read over those bases (`u32::MAX` for none). Under single-precision accumulators a visible `-inf` score
+/// is NaN, so an infinite key makes its head NaN; half accumulators saturate an infinite score (`emit_half_to_f32`).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -810,13 +811,14 @@ fn paged_flash_decode_split(
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
         copy_f16(&mut k, next_ts, false);
     }
-    // ---- the mask: a key at or past the row's length, or below its first visible position, scores -inf; under a
-    // window a visible -inf score is NaN first, so a non-finite input reaches the output and a masked key is excluded ----
+    // ---- the mask: a key at or past the row's length, or below its first visible position, scores -inf; a visible
+    // -inf score is NaN first (half accumulators without a window saturated it already), so a non-finite input reaches
+    // the output and a masked key is excluded ----
     {
         let (key, bad) = (r(&mut k), p(&mut k));
         for (nt, c) in s.iter().enumerate() {
             for (i, reg) in c.iter().enumerate() {
-                if windowed {
+                if windowed || !half {
                     k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
                     k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
                 }

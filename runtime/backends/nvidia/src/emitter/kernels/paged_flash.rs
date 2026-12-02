@@ -365,7 +365,7 @@ impl E4m3TileStage {
 }
 
 /// Builds `paged_flash_prompt_f16_d{head_dim}`. Parameters `q, k_pool, v_pool, table, lens, out`, `q_heads`, `kv_heads`,
-/// `max_blocks`, `per_seat`, `scale` (`f32`).
+/// `max_blocks`, `per_seat`, `scale` (`f32`). A visible `-inf` score is NaN, so an infinite key makes its head NaN.
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for a head width other than 64, 128 or 256, or a builder error.
@@ -697,11 +697,14 @@ fn paged_flash_prompt(target: Target, head_dim: u32, e4m3: bool) -> Result<PtxKe
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
         copy_f16(&mut k, next_ts, false);
     }
-    // ---- the mask: a key at or past the row's length scores -inf ----
+    // ---- the mask: a visible -inf score is NaN first, so a non-finite input reaches the output and a masked key is
+    // excluded; a key at or past the row's length scores -inf ----
     {
         let (key, bad) = (r(&mut k), p(&mut k));
         for (nt, c) in s.iter().enumerate() {
             for (i, reg) in c.iter().enumerate() {
+                k.line(format!("setp.eq.f32 {bad}, {reg}, 0fFF800000;"));
+                k.line(format!("@{bad} mov.b32 {reg}, 0f7FFFFFFF;"));
                 k.line(format!("mad.lo.u32 {key}, {t}, 2, {ts};"));
                 k.line(format!(
                     "add.u32 {key}, {key}, {};",
