@@ -118,21 +118,26 @@ fn encoder_primitives_match_independent_arithmetic() {
         let half_values = |i: usize| f32_to_fp16(((i % 101) as f32 - 50.0) / 128.0);
         let k: Vec<u16> = (0..kv_count).map(half_values).collect();
         let v: Vec<u16> = (0..kv_count).map(|i| half_values(i * 7 + 13)).collect();
-        let paging =
-            KvPaging::new((kv_heads * width) as u32, 16, tokens.div_ceil(16) as u32).unwrap();
+        let blocks = tokens.div_ceil(16);
+        let paging = KvPaging::new((kv_heads * width) as u32, 16, blocks as u32).unwrap();
+        // The blocks in reverse order, so a kernel that found a row by its position and not by the table would read
+        // another position's keys.
+        let block_table: Vec<u32> = (0..blocks as u32).rev().collect();
+        let row_elements = kv_heads * width;
         let padded = |values: &[u16]| {
             let mut bytes = vec![0_u8; paging.key_cache_bytes()];
             for (at, value) in values.iter().enumerate() {
-                bytes[at * 2..at * 2 + 2].copy_from_slice(&value.to_le_bytes());
+                let position = at / row_elements;
+                let row = block_table[position / 16] as usize * 16 + position % 16;
+                let to = row * row_elements + at % row_elements;
+                bytes[to * 2..to * 2 + 2].copy_from_slice(&value.to_le_bytes());
             }
             bytes
         };
         let query = uploaded(&device, &floats(&q)).unwrap();
         let keys = uploaded(&device, &padded(&k)).unwrap();
         let values = uploaded(&device, &padded(&v)).unwrap();
-        let table_bytes: Vec<u8> = (0..tokens.div_ceil(16) as u32)
-            .flat_map(u32::to_le_bytes)
-            .collect();
+        let table_bytes: Vec<u8> = block_table.iter().flat_map(|b| b.to_le_bytes()).collect();
         let table = uploaded(&device, &table_bytes).unwrap();
         let mut output = uploaded(&device, &floats(&vec![13.25; query_count])).unwrap();
         let scale = if width == 64 { 0.125 } else { 1.0 };
@@ -789,13 +794,14 @@ fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder
 fn diagnostic_encoder_attention_at_long_inputs() {
     let device = MetalDevice::open_default().expect("designated Metal device");
     // the served library, then probe libraries on the same bytes at 8,192 positions: no key or value read, no
-    // exponent, no P V product, no rescale
+    // exponent, no P V product, no rescale; and the cache read as one block (flat rows)
     let libraries: Vec<(&str, KernelSet)> = [
         ("served", None),
         ("no kv", Some("#define ATTN_PROBE_NO_KV 1\n")),
         ("no exp", Some("#define ATTN_PROBE_NO_EXP 1\n")),
         ("no pv", Some("#define ATTN_PROBE_NO_PV 1\n")),
         ("no rescale", Some("#define ATTN_PROBE_NO_RESCALE 1\n")),
+        ("flat rows", Some("#define ATTN_PROBE_FLAT_ROWS 1\n")),
     ]
     .into_iter()
     .map(|(label, text)| {
@@ -808,7 +814,7 @@ fn diagnostic_encoder_attention_at_long_inputs() {
     for (label, kernels) in &libraries {
         let (query_heads, kv_heads, width) = (32_usize, 8_usize, 128_usize);
         for length in [8_192_usize, 32_768] {
-            if *label != "served" && length > 8_192 {
+            if label.starts_with("no ") && length > 8_192 {
                 continue;
             }
             let blocks = length.div_ceil(16);

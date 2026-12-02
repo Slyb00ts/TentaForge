@@ -2080,6 +2080,47 @@ kernel void dspine_attention_combine_f32(device const float *partials [[buffer(0
 DSPINE_ATTENTION_INSTANCE("dspine_attention_partials_f16_128", 128)
 
 
+// The cache rows of the keys (and values) a lane reads in a step of 32 positions from `first_position`: positions
+// fm and fm + 8 of both 16-key halves, each clamped to the last position. A cache block of a power of two of at least
+// sixteen positions (every served pool's) holds each aligned half whole, so a step away from the input's end finds a
+// half's rows by one table read and a shift: the rows `cache.row` gives, at half the table reads.
+inline void encoder_key_rows(thread ulong (&base)[4], PagedCache cache, uint first_position, uint total_positions,
+                             uint fm, ulong stride, ulong head_offset) {
+#if defined(ATTN_PROBE_FLAT_ROWS)
+    // a timing probe's library reads the cache as one block (`diagnostic_encoder_attention_at_long_inputs`)
+    #pragma unroll
+    for (uint nn = 0; nn < 2; ++nn) {
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
+            base[nn * 2 + ri] = ulong(position) * stride + head_offset;
+        }
+    }
+#else
+    const uint block = cache.block_positions;
+    if (block >= 16 && popcount(block) == 1 && first_position + 32 <= total_positions) {
+        #pragma unroll
+        for (uint nn = 0; nn < 2; ++nn) {
+            const uint start = first_position + nn * 16;
+            const ulong row = ulong(cache.table[start >> ctz(block)]) * block + (start & (block - 1));
+            #pragma unroll
+            for (uint ri = 0; ri < 2; ++ri) {
+                base[nn * 2 + ri] = (row + fm + 8 * ri) * stride + head_offset;
+            }
+        }
+        return;
+    }
+    #pragma unroll
+    for (uint nn = 0; nn < 2; ++nn) {
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
+            base[nn * 2 + ri] = cache.row(position) * stride + head_offset;
+        }
+    }
+#endif
+}
+
 // encoder_attention_nax_f16<D>: the same kernel for a whole-input encoder (bidirectional, an optional
 // sliding radius, or causal), over a window of query rows starting at params.first.
 template <uint D>
@@ -2165,16 +2206,45 @@ kernel void encoder_attention_nax_f16(device const float *shared_query [[buffer(
     float row_sum[2] = {0.0f, 0.0f};
     const float scale2 = params.scale * 1.44269504089f;
 
+    // The table entries of a step's two 16-key halves are read a step ahead, so a step's key rows wait on no
+    // table read (a block of a power of two of at least sixteen positions; any other block reads `encoder_key_rows`).
+    const uint block = params.block_positions;
+#if defined(ATTN_PROBE_FLAT_ROWS)
+    const bool shifted = false;
+#else
+    const bool shifted = block >= 16 && popcount(block) == 1;
+#endif
+    const uint block_shift = ctz(block);
+    const uint last_block = (total_positions - 1) >> block_shift;
+    uint ahead[2] = {0, 0};
+    if (shifted) {
+        const uint at = window_start & ~31u;
+        ahead[0] = table[min(at >> block_shift, last_block)];
+        ahead[1] = table[min((at + 16) >> block_shift, last_block)];
+    }
     for (uint first_position = window_start & ~31u; first_position < own_limit; first_position += 32) {
         // The cache rows of the keys this lane reads: positions fm and fm + 8 of both 16-blocks.
         ulong base[4];
-        #pragma unroll
-        for (uint nn = 0; nn < 2; ++nn) {
+#if !defined(ATTN_PROBE_FLAT_ROWS)
+        if (shifted && first_position + 32 <= total_positions) {
             #pragma unroll
-            for (uint ri = 0; ri < 2; ++ri) {
-                uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
-                base[nn * 2 + ri] = cache.row(position) * stride + ulong(kv_head) * D;
+            for (uint nn = 0; nn < 2; ++nn) {
+                const uint start = first_position + nn * 16;
+                const ulong row = ulong(ahead[nn]) * block + (start & (block - 1));
+                #pragma unroll
+                for (uint ri = 0; ri < 2; ++ri) {
+                    base[nn * 2 + ri] = (row + fm + 8 * ri) * stride + ulong(kv_head) * D;
+                }
             }
+        } else
+#endif
+        {
+            encoder_key_rows(base, cache, first_position, total_positions, fm, stride, ulong(kv_head) * D);
+        }
+        if (shifted) {
+            const uint next = first_position + 32;
+            ahead[0] = table[min(next >> block_shift, last_block)];
+            ahead[1] = table[min((next + 16) >> block_shift, last_block)];
         }
         // S = Q K^T over the head dimension.
         auto ct_a = op_s.get_left_input_cooperative_tensor<half, half, float>();
@@ -2469,14 +2539,7 @@ kernel void encoder_attention_nax_wide_f16(device const float *shared_query [[bu
             const uint first_position = group_position + 32 * simd_group;
             if (first_position < own_limit) {
                 ulong key_base[4];
-                #pragma unroll
-                for (uint nn = 0; nn < 2; ++nn) {
-                    #pragma unroll
-                    for (uint ri = 0; ri < 2; ++ri) {
-                        uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
-                        key_base[nn * 2 + ri] = cache.row(position) * stride + ulong(kv_head) * D;
-                    }
-                }
+                encoder_key_rows(key_base, cache, first_position, total_positions, fm, stride, ulong(kv_head) * D);
                 auto ct_a = op_s.get_left_input_cooperative_tensor<half, half, float>();
                 auto ct_b = op_s.get_right_input_cooperative_tensor<half, half, float>();
                 auto ct_c = op_s.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
@@ -2529,14 +2592,7 @@ kernel void encoder_attention_nax_wide_f16(device const float *shared_query [[bu
                 break;
             }
             ulong base[4];
-            #pragma unroll
-            for (uint nn = 0; nn < 2; ++nn) {
-                #pragma unroll
-                for (uint ri = 0; ri < 2; ++ri) {
-                    uint position = min(first_position + nn * 16 + fm + 8 * ri, total_positions - 1);
-                    base[nn * 2 + ri] = cache.row(position) * stride + ulong(kv_head) * D;
-                }
-            }
+            encoder_key_rows(base, cache, first_position, total_positions, fm, stride, ulong(kv_head) * D);
             float c_hand[16];
             #pragma unroll
             for (uint e = 0; e < 16; ++e) {

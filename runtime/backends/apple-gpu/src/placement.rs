@@ -209,13 +209,10 @@ pub const fn cache_encodings() -> CacheEncodingRowRepr {
 /// **A Gemma 4 text shape has no engine here yet** (ADR-0016 amendment of 2026-12-02): `ModelShapeRepr` carries its
 /// widest figures (35 layers of 512 key/value elements on E2B, 3.9 times what its owning layers hold), never a price, so
 /// no placement word answers them; the engine's slice prices `tenta_pool_runtime::KvRows` of the closed shape. Asked
-/// first by [`kv_block_bytes`] and the working set, as AMD's `shape_of` and NVIDIA's `engine_shape` ask it.
+/// first by [`kv_block_bytes`] and the working set, as AMD's `shape_of` and NVIDIA's `engine_shape` ask it; the shape
+/// is recognised by the one recognition, `tenta_pool_runtime::closed_gemma4`.
 fn refuse_gemma4_text(shape: &ModelShapeRepr) -> AppleResult<()> {
-    if tenta_execution_artifact::gemma4_text_shapes()
-        .unwrap_or_default()
-        .iter()
-        .any(|(known, _)| shape.is_exactly(known))
-    {
+    if tenta_pool_runtime::closed_gemma4(shape).is_some() {
         return Err(AppleRefusal::PlacementUnanswered(
             tenta_execution_artifact::GEMMA4_TEXT_ENGINE_NOT_LANDED,
         ));
