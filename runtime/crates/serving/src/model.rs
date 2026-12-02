@@ -80,8 +80,9 @@ const ADMITTED_PROFILES: &[FrozenModelProfile] = &[
     FrozenModelProfile::JinaRerankerV3MlxQ8,
     FrozenModelProfile::Qwen3Reranker4BQ8,
     // The same 4B release with every weight as released (owner decision of 2026-12-02): admitted by identity and
-    // tokenizer under the dense `qwen3` kind; the producer refuses its BF16 matrices by name until a backend declares
-    // the product (`producer::QWEN3_BF16_ENCODER_NOT_LANDED`).
+    // tokenizer under the dense `qwen3` kind; the producer keeps its BF16 matrices resident where the backend declares
+    // the product (`producer::QWEN3_ENCODER_BF16_BACKENDS`) and refuses them by name elsewhere
+    // (`producer::QWEN3_BF16_ENCODER_NOT_LANDED`).
     FrozenModelProfile::Qwen3Reranker4BBf16,
     // NVIDIA's Llama bidirectional encoders converted to `Q8_0` (TF-P02-079, PM decision C).
     FrozenModelProfile::NemotronEmbed1bQ8,

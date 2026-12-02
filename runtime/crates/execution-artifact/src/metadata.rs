@@ -1329,12 +1329,16 @@ struct ExpectedSource {
 /// 2026-10-07): a file converted from a pinned 16-bit release stores its embedding — and every
 /// matrix — as `Q8_0`; one converted exactly from a pinned MLX release stores them as MLX affine
 /// codes with their scales and biases beside them; a published `Q5_K_M` file stores the embedding
-/// as `Q6_K`. The shape cannot tell them apart (the 0.6B reranker has one shape in two forms), the
-/// embedding's declared encoding can, and every other tensor is then held to that one form.
+/// as `Q6_K`; one converted from a 16-bit release kept as released (`Qwen3Reranker4BBf16`, owner
+/// decision of 2026-12-02) stores its embedding and every matrix as `BF16`. The shape cannot tell
+/// them apart (the 0.6B reranker has one shape in two forms), the embedding's declared encoding
+/// can, and every other tensor is then held to that one form. Which backend loads a `BF16` file is
+/// the producer's declaration, not this description's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Qwen3Form {
     Published,
     Converted,
+    ConvertedBf16,
     Affine,
 }
 
@@ -1363,6 +1367,7 @@ fn qwen3_form(metadata: &ResidentMetadata, profile: ResidentProfileKind) -> Qwen
         .map(|embedding| embedding.source_encoding)
     {
         Some(9) => Qwen3Form::Converted,
+        Some(1) => Qwen3Form::ConvertedBf16,
         Some(MLX_AFFINE_SOURCE) => Qwen3Form::Affine,
         _ => Qwen3Form::Published,
     }
@@ -1554,7 +1559,7 @@ fn expected_source(
     {
         return Ok(expected);
     }
-    let converted = form == Qwen3Form::Converted;
+    let converted = matches!(form, Qwen3Form::Converted | Qwen3Form::ConvertedBf16);
     let (dimensions, source_encoding) =
         expected_source_dimensions(&source.name, &metadata.shape, form, profile)?;
     // **The hybrid's matrices keep the format their file stores them in** (ADR-0016 amendment of
@@ -1699,6 +1704,7 @@ fn expected_source(
             6 => (272, 128, true),
             8 => (210, 128, true),
             Q5_K_RESIDENT => (176, 128, true),
+            BF16_RESIDENT => (super::BF16_STEP_BYTES as u64, 128, true),
             _ => return Err(refusal("qwen3 destination encoding is invalid")),
         },
         ResidentProfileKind::LlamaBidirectional => match destination_encoding {
@@ -1899,13 +1905,15 @@ fn qwen3_source_dimensions(
     let head_dim = as_u64(shape.head_dim)?;
     let query_rows = as_u64(shape.query_heads * shape.head_dim)?;
     let key_value_rows = as_u64(shape.kv_elements)?;
-    // A converted file stores every matrix as `Q8_0` (ADR-0016 amendment of 2026-10-06), an
+    // A converted file stores every matrix as `Q8_0` (ADR-0016 amendment of 2026-10-06), or as
+    // `BF16` where it keeps the release as released (owner decision of 2026-12-02), an
     // MLX-converted one as affine codes (amendment of 2026-10-07; these are the logical
     // `[columns, rows]`, the codes' own dimensions are `expected_affine_source`'s); a published
     // `Q5_K_M` file stores the embedding as `Q6_K` and the rest as `Q5_K`, with the promotions
     // `expected_source` admits.
     let (embedding, matrix) = match form {
         Qwen3Form::Converted => (9, 9),
+        Qwen3Form::ConvertedBf16 => (1, 1),
         Qwen3Form::Affine => (MLX_AFFINE_SOURCE, MLX_AFFINE_SOURCE),
         Qwen3Form::Published => (4, Q5_K_SOURCE),
     };
@@ -2137,6 +2145,7 @@ fn expected_destination_encoding(
             Q5_K_SOURCE => Ok(Q5_K_RESIDENT),
             4 => Ok(8),
             9 => Ok(6),
+            1 => Ok(BF16_RESIDENT),
             _ => Err(refusal("qwen3 source encoding is invalid")),
         };
     }
@@ -3665,6 +3674,24 @@ mod tests {
         dense_down_q4: bool,
         converted_qwen3: Option<ModelShape>,
     ) -> ResidentMetadata {
+        typed_producer_metadata_converted_as(
+            profile_kind,
+            dense_v_q6,
+            dense_down_q4,
+            converted_qwen3,
+            9,
+        )
+    }
+
+    /// The fixture of [`typed_producer_metadata_with_dense_variants`], a converted dense `qwen3` file storing its
+    /// embedding and every matrix as `converted_encoding`: `Q8_0` (9) or the release's `BF16` (1).
+    fn typed_producer_metadata_converted_as(
+        profile_kind: ResidentProfileKind,
+        dense_v_q6: bool,
+        dense_down_q4: bool,
+        converted_qwen3: Option<ModelShape>,
+        converted_encoding: u32,
+    ) -> ResidentMetadata {
         let (architecture_name, shape) = match profile_kind {
             ResidentProfileKind::DenseNative => (
                 "llama".to_owned(),
@@ -3766,7 +3793,9 @@ mod tests {
             }
         };
         let converted = converted_qwen3.is_some();
-        let form = if converted {
+        let form = if converted && converted_encoding == 1 {
+            Qwen3Form::ConvertedBf16
+        } else if converted {
             Qwen3Form::Converted
         } else {
             Qwen3Form::Published
@@ -3852,7 +3881,7 @@ mod tests {
                 // The form is read off the embedding's encoding, so the owner names it.
                 owner.sources.push(ResidentMetadataSource {
                     name: "token_embd.weight".to_owned(),
-                    source_encoding: 9,
+                    source_encoding: converted_encoding,
                     ..source.clone()
                 });
             }
@@ -4446,6 +4475,87 @@ mod tests {
             admitted(&metadata, "amd-qwen3-dense").is_err(),
             "an undeclared shape"
         );
+    }
+
+    /// **A file kept as released stores its embedding and every matrix as `BF16`, one form** (owner decision of
+    /// 2026-12-02): the 4B reranker's all-`BF16` file is read as [`Qwen3Form::ConvertedBf16`] and admitted, each matrix
+    /// 1 → `BF16_RESIDENT` at the 512-byte step; a `BF16` file with one `Q8_0` matrix and a `Q8_0` file with one `BF16`
+    /// matrix, each record laid out honestly for its own encoding, are refused at that record. Which backend loads the
+    /// file is the producer's declaration, not the validator's.
+    ///
+    /// **Mutation caught.** A `BF16` embedding read as the `Q8_0` form.
+    #[test]
+    fn the_qwen3_profile_admits_an_all_bf16_file_and_refuses_a_mixed_one() {
+        let shape = ModelShape {
+            layers: 36,
+            hidden: 2560,
+            feed_forward: 9728,
+            query_heads: 32,
+            context: 40_960,
+            vocabulary: 151_669,
+            rope_base: 1_000_000.0,
+            ..QWEN3_JINA_SHAPE
+        };
+        let of = |encoding: u32| {
+            typed_producer_metadata_converted_as(
+                ResidentProfileKind::Qwen3Dense,
+                false,
+                false,
+                Some(shape),
+                encoding,
+            )
+        };
+        let (bf16, q8) = (of(1), of(9));
+        assert_eq!(
+            qwen3_form(&bf16, ResidentProfileKind::Qwen3Dense),
+            Qwen3Form::ConvertedBf16
+        );
+        admitted(&bf16, "amd-qwen3-dense").expect("an all-BF16 file is admitted");
+        admitted(&q8, "amd-qwen3-dense").expect("an all-Q8_0 file is admitted");
+        for source in bf16
+            .sources
+            .iter()
+            .filter(|source| source.source_encoding != 0)
+        {
+            assert_eq!(
+                (
+                    source.source_encoding,
+                    source.destination_encoding,
+                    source.destination_block_bytes as usize
+                ),
+                (1, BF16_RESIDENT, super::super::BF16_STEP_BYTES),
+                "{}",
+                source.name
+            );
+        }
+        // one record of `into` replaced by `from`'s record of the same name, laid out for its own encoding, at its offset
+        let swapped = |into: &ResidentMetadata, from: &ResidentMetadata, name: &str| {
+            let mut mixed = into.clone();
+            let index = source_index(&mixed, name).expect("the record");
+            let offset = mixed.sources[index].source_byte_offset;
+            mixed.sources[index] =
+                from.sources[source_index(from, name).expect("its twin")].clone();
+            mixed.sources[index].source_byte_offset = offset;
+            mixed
+        };
+        for (mixed, what) in [
+            (
+                swapped(&bf16, &q8, "blk.3.ffn_up.weight"),
+                "a BF16 file with one Q8_0 matrix",
+            ),
+            (
+                swapped(&q8, &bf16, "blk.3.ffn_up.weight"),
+                "a Q8_0 file with one BF16 matrix",
+            ),
+        ] {
+            let refusal = admitted(&mixed, "amd-qwen3-dense").expect_err(what);
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("source encoding or layout is invalid"),
+                "{what}: {refusal}"
+            );
+        }
     }
 
     /// The shape jina's MLX repository declares (and its converted `Q8_0` files): context 32,768.

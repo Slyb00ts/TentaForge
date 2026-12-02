@@ -68,6 +68,8 @@ pub struct OriginalModelProduction {
     routed: crate::moe_artifact::RoutedEngine,
     /// The temporary bridges of the backend the model is produced for ([`WeightBridges`]).
     bridges: WeightBridges,
+    /// The source encodings the backend's encoder computes as released ([`NativeEncodings`]).
+    native: NativeEncodings,
     driver_entered: bool,
     driver_returned: bool,
     schema_digest: Option<[u8; 32]>,
@@ -100,6 +102,7 @@ impl OriginalModelProduction {
             admission: crate::model::ModelAdmissionBody::prepare(),
             routed,
             bridges: WeightBridges::NONE,
+            native: NativeEncodings::NONE,
             driver_entered: false,
             driver_returned: false,
             schema_digest: None,
@@ -120,6 +123,14 @@ impl OriginalModelProduction {
     #[must_use]
     pub const fn bridged(mut self, bridges: WeightBridges) -> Self {
         self.bridges = bridges;
+        self
+    }
+
+    /// This production for a backend whose encoders compute `native` as released; without it a
+    /// release no backend declares is refused by name ([`NativeEncodings::NONE`]).
+    #[must_use]
+    pub const fn computing(mut self, native: NativeEncodings) -> Self {
+        self.native = native;
         self
     }
 
@@ -344,7 +355,13 @@ impl ManifestProducer {
         model: &AdmittedModel,
         binding_schema: &BindingSchema,
     ) -> ServingResult<ProducedManifest> {
-        Self::produce_with(model, binding_schema, None, WeightBridges::NONE)
+        Self::produce_with(
+            model,
+            binding_schema,
+            None,
+            WeightBridges::NONE,
+            NativeEncodings::NONE,
+        )
     }
 
     /// Admits the file at `path` and produces its manifest, with the producer's one pass over the
@@ -383,6 +400,7 @@ impl ManifestProducer {
                 ));
             } else {
                 let bridges = body.bridges;
+                let native = body.native;
                 let admission = &mut body.admission;
                 let reply = overlap_admission(
                     |receiver, directory_body| {
@@ -400,7 +418,7 @@ impl ManifestProducer {
                         }
                     },
                     &move |file, tensors, data_offset, profile, trail| {
-                        early_pass(file, tensors, data_offset, profile, bridges, trail)
+                        early_pass(file, tensors, data_offset, profile, bridges, native, trail)
                     },
                     &mut body.overlap,
                 );
@@ -444,7 +462,13 @@ impl ManifestProducer {
                     Self::produce_routed(model, &schema)
                 })
             } else {
-                Self::produce_with(model, binding_schema, body.early.take(), body.bridges)
+                Self::produce_with(
+                    model,
+                    binding_schema,
+                    body.early.take(),
+                    body.bridges,
+                    body.native,
+                )
             };
             match produced {
                 Ok(produced) => {
@@ -786,6 +810,7 @@ impl ManifestProducer {
         binding_schema: &BindingSchema,
         early: Option<EarlyPass>,
         bridges: WeightBridges,
+        native: NativeEncodings,
     ) -> ServingResult<ProducedManifest> {
         // a post-norm encoder places its tensors by its own table (ADR-0043 amendment of 2026-12-01); it has no
         // overlapped pass and no weight bridge (every tensor is `F32` as released)
@@ -800,7 +825,7 @@ impl ManifestProducer {
         let snapshot = model.snapshot()?;
         let descriptors = sorted_descriptors(model);
         let profile_kind = profile_kind(snapshot.profile())?;
-        let mut sources = source_records(model, &snapshot, &descriptors, profile_kind)?;
+        let mut sources = source_records(model, &snapshot, &descriptors, profile_kind, native)?;
         bridge_sources(&mut sources, profile_kind, bridges)?;
         assign_layout(&mut sources, snapshot.shape().layers, profile_kind)?;
         let profile = lookup_resident_profile(snapshot.profile())
@@ -1431,6 +1456,37 @@ impl WeightBridges {
     };
 }
 
+/// **The backends whose dense `qwen3` encoder computes `BF16` matrices as released** (owner rule of 2026-11-13: a
+/// backend advertises only what it computes). A `BF16` file of the dense `qwen3` profile (`Qwen3Reranker4BBf16`) is
+/// produced with its matrices and embedding resident as the `BF16` step for a backend named here, and refused by name
+/// on every other ([`QWEN3_BF16_ENCODER_NOT_LANDED`]); it never crosses a `Q8_0` bridge. A backend is written in when
+/// its encoder's `BF16` product lands and holds its bits on its device.
+pub const QWEN3_ENCODER_BF16_BACKENDS: [&str; 1] = [crate::graph::APPLE_GPU_REALIZATION_ID];
+
+/// **The source encodings a backend's encoders compute as released**, read from the per-backend tables
+/// ([`QWEN3_ENCODER_BF16_BACKENDS`]) and passed to the producer beside the [`WeightBridges`]: no bridge, the
+/// release's own encoding resident where the backend declares its product, and a refusal by name elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeEncodings {
+    /// The dense `qwen3` encoder's `BF16` matrices and embedding, resident as the `BF16` step.
+    pub qwen3_encoder_bf16: bool,
+}
+
+impl NativeEncodings {
+    /// No declaration: a release no backend declares is refused by name.
+    pub const NONE: Self = Self {
+        qwen3_encoder_bf16: false,
+    };
+
+    /// The declaration of the backend `backend_id` (a realization id, `crate::graph`'s), read from the tables.
+    #[must_use]
+    pub fn of_backend(backend_id: &str) -> Self {
+        Self {
+            qwen3_encoder_bf16: QWEN3_ENCODER_BF16_BACKENDS.contains(&backend_id),
+        }
+    }
+}
+
 /// **The bridges applied to a profile's records**: each FP8 channel or BF16 matrix of the NVFP4
 /// profile a bridge covers is laid out as the resident `Q8_0` step its rows convert to, the rest
 /// stay as [`destination_layout`] laid them out. Run on both passes' records alike.
@@ -1470,6 +1526,7 @@ fn source_records(
     snapshot: &AdmittedModelSnapshot,
     descriptors: &[TensorDescriptor],
     profile: ProducerProfile,
+    native: NativeEncodings,
 ) -> ServingResult<Vec<ResidentMetadataSource>> {
     let mut sources = Vec::with_capacity(descriptors.len());
     for descriptor in manifest_descriptors(descriptors, profile) {
@@ -1481,6 +1538,7 @@ fn source_records(
             model.source_data_offset(),
             snapshot.source().clone(),
             model.tensor_source_hash(&descriptor.name)?,
+            native,
         )?);
     }
     sources.sort_unstable_by(|left, right| left.name.cmp(&right.name));
@@ -1496,8 +1554,9 @@ fn source_record(
     data_offset: u64,
     artifact_hash: ContentHash,
     content_hash: ContentHash,
+    native: NativeEncodings,
 ) -> ServingResult<ResidentMetadataSource> {
-    let source_encoding = source_encoding(descriptor, profile)?;
+    let source_encoding = source_encoding(descriptor, profile, native)?;
     let layout = if reads_affine(profile) && affine_sidecar(&descriptor.name) {
         sidecar_layout()
     } else if source_encoding == MLX_AFFINE_SOURCE {
@@ -1744,7 +1803,11 @@ fn left_out(name: &str, profile: ProducerProfile, prediction: &[usize]) -> bool 
         .is_some_and(|block| prediction.contains(&block))
 }
 
-fn source_encoding(descriptor: &TensorDescriptor, profile: ProducerProfile) -> ServingResult<u32> {
+fn source_encoding(
+    descriptor: &TensorDescriptor,
+    profile: ProducerProfile,
+    native: NativeEncodings,
+) -> ServingResult<u32> {
     match descriptor.quantization {
         crate::QuantizationType::F32 => Ok(0),
         // **An exact MLX file's three tensors a matrix** (ADR-0016 amendment of 2026-10-07, MLX
@@ -1787,12 +1850,20 @@ fn source_encoding(descriptor: &TensorDescriptor, profile: ProducerProfile) -> S
         // The release's 16-bit matrices kept 16-bit (owner rule of 2026-11-13): the embedding and
         // the recurrence gates of the NVFP4 file converted from safetensors.
         crate::QuantizationType::Bf16 if profile == ProducerProfile::Nvfp4 => Ok(1),
-        // **A dense `qwen3` encoder kept as released** (`Qwen3Reranker4BBf16`, owner decision of 2026-12-02): no
-        // backend's dense `qwen3` engine declares a BF16 product yet, and the file exists to compare identical
-        // weights, so it crosses no `Q8_0` bridge: the load is refused by name.
-        crate::QuantizationType::Bf16 if profile == ProducerProfile::Qwen3Dense => Err(refusal(
-            format!("{} {}", descriptor.name, QWEN3_BF16_ENCODER_NOT_LANDED),
-        )),
+        // **A dense `qwen3` encoder kept as released** (`Qwen3Reranker4BBf16`, owner decision of 2026-12-02): its
+        // matrices are the resident `BF16` step where the backend's encoder declares the product
+        // ([`QWEN3_ENCODER_BF16_BACKENDS`]); the file exists to compare identical weights, so it crosses no `Q8_0`
+        // bridge, and elsewhere the load is refused by name.
+        crate::QuantizationType::Bf16 if profile == ProducerProfile::Qwen3Dense => {
+            if native.qwen3_encoder_bf16 {
+                Ok(1)
+            } else {
+                Err(refusal(format!(
+                    "{} {}",
+                    descriptor.name, QWEN3_BF16_ENCODER_NOT_LANDED
+                )))
+            }
+        }
         // A dense `qwen3` file converted from a pinned 16-bit release stores every matrix as
         // `Q8_0` (ADR-0016 amendment of 2026-10-06), and so does a converted Llama bidirectional
         // encoder (amendment of 2026-10-07).
@@ -1814,11 +1885,12 @@ fn source_encoding(descriptor: &TensorDescriptor, profile: ProducerProfile) -> S
     }
 }
 
-/// **Why a dense `qwen3` encoder with `BF16` matrices is admitted and not loaded**: the file keeps every weight as
-/// released, and no backend declares the `BF16` product of the dense `qwen3` encoder yet; a bridge to `Q8_0` would
-/// make it a different model from the one it is compared against.
-pub const QWEN3_BF16_ENCODER_NOT_LANDED: &str = "is BF16 as released, and no backend declares the dense qwen3 \
-     encoder's BF16 product yet: the file is admitted by identity and tokenizer, and its load is refused rather than \
+/// **Why a dense `qwen3` encoder with `BF16` matrices is admitted and not loaded on this backend**: the file keeps
+/// every weight as released, and the backend does not declare the `BF16` product of the dense `qwen3` encoder
+/// ([`QWEN3_ENCODER_BF16_BACKENDS`]); a bridge to `Q8_0` would make it a different model from the one it is compared
+/// against.
+pub const QWEN3_BF16_ENCODER_NOT_LANDED: &str = "is BF16 as released, and this backend does not declare the dense \
+     qwen3 encoder's BF16 product: the file is admitted by identity and tokenizer, and its load is refused rather than \
      bridged to Q8_0 (Qwen3Reranker4BBf16)";
 
 struct DestinationLayout {
@@ -2009,6 +2081,8 @@ fn destination_layout(
             }
             4 => 8,
             9 => 6,
+            // the release's `BF16`, where the backend declares the product ([`NativeEncodings`])
+            1 => tenta_core_types::encoding_code::BF16_RESIDENT,
             _ => return Err(refusal("qwen3 destination encoding is invalid")),
         },
         // Every matrix, the tied embedding included, is the resident `Q8_0` step.
@@ -2099,6 +2173,9 @@ fn destination_layout(
         (ProducerProfile::Qwen3Dense, 8) => (210, 128, true),
         (ProducerProfile::Qwen3Dense, tenta_core_types::encoding_code::Q5_K_RESIDENT) => {
             (176, 128, true)
+        }
+        (ProducerProfile::Qwen3Dense, tenta_core_types::encoding_code::BF16_RESIDENT) => {
+            (tenta_execution_artifact::BF16_STEP_BYTES as u64, 128, true)
         }
         (ProducerProfile::LlamaBidirectional | ProducerProfile::GemmaEmbedding2, 6) => {
             (272, 128, true)
@@ -3472,6 +3549,7 @@ fn early_pass(
     data_offset: u64,
     profile: tenta_model_formats::FrozenModelProfile,
     bridges: WeightBridges,
+    native: NativeEncodings,
     trail: Trail<'_>,
 ) -> ServingResult<EarlyPass> {
     use crate::osfs::FileExt;
@@ -3487,6 +3565,7 @@ fn early_pass(
                 data_offset,
                 placeholder.clone(),
                 placeholder.clone(),
+                native,
             )
         })
         .collect::<ServingResult<Vec<_>>>()?;
@@ -4410,21 +4489,249 @@ mod tests {
         assert_eq!(weights_end(&tensors[2..]), 0, "no weights, no arena");
     }
 
-    /// **The 4B reranker kept as released is admitted, and its load is refused by name on every backend** (ignored: it
-    /// hashes the 8 GB converted file). The file is the `BF16` profile's exact identity, its shape is the `Q8_0`
-    /// twin's (36 layers of width 2560, 32 query heads over 8 key heads), and the manifest is refused at its first
-    /// `BF16` matrix with or without the bridges NVIDIA and the Apple GPU cross for the NVFP4 profile: no backend is
-    /// handed a `BF16` encoder matrix it does not compute, and none reads it as `Q8_0`. Skipped, with a note, where the
-    /// file is absent.
-    #[test]
-    #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file without a device"]
-    fn the_bf16_reranker_is_admitted_and_its_load_refused_by_name() {
+    /// The admitted `BF16` 4B reranker, or `None` with a note where the converted file is absent.
+    fn bf16_reranker(original: &mut crate::model::ModelAdmissionBody) -> Option<&AdmittedModel> {
         let path = Path::new(tenta_test_models::path(
             "hf-embed/converted/Qwen3-Reranker-4B-BF16.gguf",
         ));
         if !path.is_file() {
             eprintln!(
                 "skipped: the converted Qwen3-Reranker 4B BF16 file is absent at {}",
+                path.display()
+            );
+            return None;
+        }
+        assert!(
+            crate::model::AdmittedModel::admit(original, path),
+            "admitted: {:?}",
+            original.refusal().map(|cause| cause.to_string())
+        );
+        let model = original.model().expect("admitted reranker");
+        assert_eq!(model.profile(), FrozenModelProfile::Qwen3Reranker4BBf16);
+        let shape = model.declared_shape().expect("the dense qwen3 shape");
+        assert_eq!(shape.layers, 36);
+        assert_eq!(shape.hidden, 2560);
+        Some(model)
+    }
+
+    /// **The 4B reranker kept as released is admitted, and its load is refused by name where the backend does not
+    /// declare the product** (ignored: it hashes the 8 GB converted file). The file is the `BF16` profile's exact
+    /// identity, its shape is the `Q8_0` twin's (36 layers of width 2560, 32 query heads over 8 key heads), and under
+    /// AMD's, NVIDIA's and the CPU's declarations the manifest is refused at its first `BF16` matrix with or without
+    /// the bridges NVIDIA and the Apple GPU cross for the NVFP4 profile: no backend is handed a `BF16` encoder matrix
+    /// it does not compute, and none reads it as `Q8_0`. Skipped, with a note, where the file is absent.
+    #[test]
+    #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file without a device"]
+    fn the_bf16_reranker_is_admitted_and_its_load_refused_by_name() {
+        let mut original = crate::model::ModelAdmissionBody::prepare();
+        let Some(model) = bf16_reranker(&mut original) else {
+            return;
+        };
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        for backend in [
+            crate::graph::AMD_REALIZATION_ID,
+            crate::graph::NVIDIA_REALIZATION_ID,
+            crate::graph::CPU_REALIZATION_ID,
+        ] {
+            let native = NativeEncodings::of_backend(backend);
+            assert_eq!(native, NativeEncodings::NONE, "{backend}");
+            for bridges in [
+                WeightBridges::NONE,
+                WeightBridges {
+                    fp8_channel_to_q8_0: true,
+                    bf16_to_q8_0: true,
+                },
+            ] {
+                let refusal = ManifestProducer::produce_with(model, &schema, None, bridges, native)
+                    .map(|_| ())
+                    .expect_err("the backend does not compute a BF16 encoder matrix");
+                assert!(
+                    refusal.to_string().contains(QWEN3_BF16_ENCODER_NOT_LANDED),
+                    "{backend}: {refusal}"
+                );
+            }
+        }
+    }
+
+    /// **The Apple GPU's declaration produces the 4B reranker kept as released** (ignored: it hashes and reads the
+    /// 8 GB converted file). Every matrix, the tied embedding included, is the resident `BF16` step (512 bytes a
+    /// 256-value step, interleaved in 32s, rows padded to 128) and every norm `F32`; the manifest decodes against the
+    /// metadata validator; and the uploaded bytes of a layer's key projection and of the embedding's last group (its
+    /// padding rows) are the file's values, each two-byte value copied unchanged to its place in the step. Skipped,
+    /// with a note, where the file is absent.
+    #[test]
+    #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file without a device"]
+    fn the_apple_gpu_produces_the_bf16_reranker_with_the_files_bytes() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut original = crate::model::ModelAdmissionBody::prepare();
+        let Some(model) = bf16_reranker(&mut original) else {
+            return;
+        };
+        let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
+        let native = NativeEncodings::of_backend(crate::graph::APPLE_GPU_REALIZATION_ID);
+        assert!(native.qwen3_encoder_bf16);
+        let produced =
+            ManifestProducer::produce_with(model, &schema, None, WeightBridges::NONE, native)
+                .expect("the BF16 manifest");
+        let sources = &produced.resident_metadata().sources;
+        let matrices = sources
+            .iter()
+            .filter(|source| source.source_encoding != 0)
+            .inspect(|source| {
+                assert_eq!(source.source_encoding, 1, "{}", source.name);
+                assert_eq!(
+                    source.destination_encoding,
+                    tenta_core_types::encoding_code::BF16_RESIDENT,
+                    "{}",
+                    source.name
+                );
+                assert_eq!(
+                    source.destination_block_bytes as usize,
+                    tenta_execution_artifact::BF16_STEP_BYTES,
+                    "{}",
+                    source.name
+                );
+                assert_eq!(
+                    (
+                        source.destination_rows % 128,
+                        source.destination_group_shift
+                    ),
+                    (0, 5),
+                    "{}",
+                    source.name
+                );
+            })
+            .count();
+        assert_eq!(
+            matrices,
+            36 * 7 + 1,
+            "seven matrices a layer and the embedding"
+        );
+        let record = |name: &str| {
+            sources
+                .iter()
+                .find(|source| source.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+                .clone()
+        };
+        let key = record("blk.0.attn_k.weight");
+        let embedding = record("token_embd.weight");
+        assert_eq!(
+            (key.source_dimensions[0], key.source_dimensions[1]),
+            (2560, 1024)
+        );
+        // the compared windows of the weights component: the key projection whole, the embedding's last group
+        let steps = (embedding.destination_columns / 256) as u64;
+        let group_bytes = 32 * steps * tenta_execution_artifact::BF16_STEP_BYTES as u64;
+        let last_group = u64::from(embedding.destination_rows) / 32 - 1;
+        let windows = [
+            (key.destination_offset, key.destination_length),
+            (
+                embedding.destination_offset + last_group * group_bytes,
+                group_bytes,
+            ),
+        ];
+        let mut captured: Vec<Vec<u8>> = windows
+            .iter()
+            .map(|(_, length)| vec![0; *length as usize])
+            .collect();
+        let mut covered = [0_u64; 2];
+        produced
+            .upload(model, |chunk| -> ServingResult<()> {
+                if chunk.component != COMPONENT_WEIGHTS {
+                    return Ok(());
+                }
+                let (start, end) = (chunk.offset, chunk.offset + chunk.bytes.len() as u64);
+                for (index, (offset, length)) in windows.iter().enumerate() {
+                    let (from, to) = (start.max(*offset), end.min(offset + length));
+                    if from < to {
+                        captured[index][(from - offset) as usize..(to - offset) as usize]
+                            .copy_from_slice(
+                                &chunk.bytes[(from - start) as usize..(to - start) as usize],
+                            );
+                        covered[index] += to - from;
+                    }
+                }
+                Ok(())
+            })
+            .expect("uploaded");
+        assert_eq!(
+            covered,
+            [windows[0].1, windows[1].1],
+            "every compared byte uploaded"
+        );
+        let mut file = std::fs::File::open(tenta_test_models::path(
+            "hf-embed/converted/Qwen3-Reranker-4B-BF16.gguf",
+        ))
+        .expect("the file");
+        let step = tenta_execution_artifact::BF16_STEP_BYTES;
+        let mut compare = |source: &ResidentMetadataSource, resident: &[u8], first_row: u64| {
+            let columns = source.source_dimensions[0];
+            let real_rows = source.source_dimensions[1];
+            let row_bytes = columns * 2;
+            let steps = (columns / 256) as usize;
+            let rows = (resident.len() / (steps * step)) as u64;
+            let mut row = vec![0_u8; row_bytes as usize];
+            let mut values = 0_u64;
+            for local in 0..rows {
+                let global = first_row + local;
+                if global >= real_rows {
+                    continue;
+                }
+                file.seek(SeekFrom::Start(
+                    source.source_byte_offset + global * row_bytes,
+                ))
+                .expect("seek");
+                file.read_exact(&mut row).expect("the file's row");
+                let (group, within) = ((local / 32) as usize, (local % 32) as usize);
+                for at in 0..steps {
+                    let base = group * steps * 32 * step + at * 32 * step + within * step;
+                    for element in 0..256 {
+                        let resident_at =
+                            base + tenta_execution_artifact::bf16_resident_offset(element);
+                        let file_at = at * step + 2 * element;
+                        assert_eq!(
+                            resident[resident_at..resident_at + 2],
+                            row[file_at..file_at + 2],
+                            "{} row {global} step {at} value {element}",
+                            source.name
+                        );
+                        values += 1;
+                    }
+                }
+            }
+            values
+        };
+        assert_eq!(compare(&key, &captured[0], 0), 2560 * 1024);
+        let padded = u64::from(embedding.destination_rows) - embedding.source_dimensions[1];
+        assert!(padded > 0, "the embedding's last group holds padding rows");
+        assert_eq!(
+            compare(&embedding, &captured[1], last_group * 32),
+            (32 - padded) * 2560
+        );
+    }
+
+    /// **The 4B reranker's `Q8_0` twin is produced as it always was** (ignored: it hashes the 4 GB converted file).
+    /// Its manifest's content address, which covers every leaf of its resident bytes, and its metadata's address are
+    /// the ones pinned before the `BF16` encoder row was written into [`QWEN3_ENCODER_BF16_BACKENDS`], under no
+    /// native encoding and under every backend's. Skipped, with a note, where the file is absent.
+    #[test]
+    #[ignore = "reads the converted 4 GB Qwen3-Reranker 4B Q8_0 file without a device"]
+    fn the_q8_reranker_manifest_is_unchanged() {
+        const CONTENT: &str = "891be4c7780713f3af345bfc9eb110516f5acd7f82896d97eb28efa236a88dae";
+        const METADATA: &str = "bf6fce5e702221a956de02c3502583dcb9ca04f0154be51a0b5e65809c302c0e";
+        let hex = |digest: &[u8; 32]| {
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let path = Path::new(tenta_test_models::path(
+            "hf-embed/converted/Qwen3-Reranker-4B-Q8_0.gguf",
+        ));
+        if !path.is_file() {
+            eprintln!(
+                "skipped: the converted Qwen3-Reranker 4B Q8_0 file is absent at {}",
                 path.display()
             );
             return;
@@ -4436,24 +4743,34 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted reranker");
-        assert_eq!(model.profile(), FrozenModelProfile::Qwen3Reranker4BBf16);
-        let shape = model.declared_shape().expect("the dense qwen3 shape");
-        assert_eq!(shape.layers, 36);
-        assert_eq!(shape.hidden, 2560);
+        assert_eq!(model.profile(), FrozenModelProfile::Qwen3Reranker4BQ8);
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
-        for bridges in [
-            WeightBridges::NONE,
-            WeightBridges {
-                fp8_channel_to_q8_0: true,
-                bf16_to_q8_0: true,
-            },
+        for backend in [
+            crate::graph::AMD_REALIZATION_ID,
+            crate::graph::NVIDIA_REALIZATION_ID,
+            crate::graph::CPU_REALIZATION_ID,
+            crate::graph::APPLE_GPU_REALIZATION_ID,
         ] {
-            let refusal = ManifestProducer::produce_with(model, &schema, None, bridges)
-                .map(|_| ())
-                .expect_err("no backend computes a BF16 encoder matrix");
-            assert!(
-                refusal.to_string().contains(QWEN3_BF16_ENCODER_NOT_LANDED),
-                "{refusal}"
+            let produced = ManifestProducer::produce_with(
+                model,
+                &schema,
+                None,
+                WeightBridges::NONE,
+                NativeEncodings::of_backend(backend),
+            )
+            .expect("the Q8_0 manifest");
+            assert_eq!(
+                hex(produced.content_address().digest()),
+                CONTENT,
+                "{backend}"
+            );
+            assert_eq!(
+                hex(produced
+                    .metadata_address()
+                    .expect("metadata address")
+                    .digest()),
+                METADATA,
+                "{backend}"
             );
         }
     }
@@ -4776,6 +5093,7 @@ mod tests {
                     model
                         .tensor_source_hash(&descriptor.name)
                         .expect("admitted tensor hash"),
+                    NativeEncodings::NONE,
                 )
             })
             .collect::<ServingResult<Vec<_>>>()
@@ -4805,7 +5123,15 @@ mod tests {
         let ((), early, pass) = overlap_admission(
             admit,
             &|file, tensors, offset, profile, trail| {
-                early_pass(file, tensors, offset, profile, WeightBridges::NONE, trail)
+                early_pass(
+                    file,
+                    tensors,
+                    offset,
+                    profile,
+                    WeightBridges::NONE,
+                    NativeEncodings::NONE,
+                    trail,
+                )
             },
             &mut original_overlap,
         )
@@ -4840,7 +5166,15 @@ mod tests {
         let ((), early, pass) = overlap_admission(
             |_, _| Ok::<(), ServingRefusal>(()),
             &|file, tensors, offset, profile, trail| {
-                early_pass(file, tensors, offset, profile, WeightBridges::NONE, trail)
+                early_pass(
+                    file,
+                    tensors,
+                    offset,
+                    profile,
+                    WeightBridges::NONE,
+                    NativeEncodings::NONE,
+                    trail,
+                )
             },
             &mut unreached_overlap,
         )
@@ -5019,6 +5353,7 @@ mod tests {
                 data_offset,
                 hash("gguf-artifact", 1),
                 hash("tentaforge-model-source", 2),
+                NativeEncodings::NONE,
             )
         })
         .collect::<ServingResult<Vec<_>>>()?;
@@ -5924,10 +6259,21 @@ mod tests {
             byte_len: 0,
         };
         assert_eq!(
-            source_encoding(&descriptor(crate::QuantizationType::Q8_0), profile),
+            source_encoding(
+                &descriptor(crate::QuantizationType::Q8_0),
+                profile,
+                NativeEncodings::NONE
+            ),
             Ok(9)
         );
-        assert!(source_encoding(&descriptor(crate::QuantizationType::Q5K), profile).is_err());
+        assert!(
+            source_encoding(
+                &descriptor(crate::QuantizationType::Q5K),
+                profile,
+                NativeEncodings::NONE
+            )
+            .is_err()
+        );
         let layout =
             destination_layout("blk.0.attn_k.weight", &[2048, 512], 9, profile).expect("Q8_0");
         assert_eq!(
@@ -6020,6 +6366,7 @@ mod tests {
                 0,
                 hash_digest("gguf-artifact", [1; 32]).expect("hash"),
                 hash_digest("tentaforge-model-source", [2; 32]).expect("hash"),
+                NativeEncodings::NONE,
             )
             .expect("record");
             source.source_byte_length = length;
@@ -6132,8 +6479,13 @@ mod tests {
             relative_offset: 0,
             byte_len: 5120 * 17408 / 64 * 36,
         };
-        assert!(source_encoding(&descriptor, ProducerProfile::Mixed).is_err());
-        assert_eq!(source_encoding(&descriptor, ProducerProfile::Nvfp4), Ok(5));
+        assert!(
+            source_encoding(&descriptor, ProducerProfile::Mixed, NativeEncodings::NONE).is_err()
+        );
+        assert_eq!(
+            source_encoding(&descriptor, ProducerProfile::Nvfp4, NativeEncodings::NONE),
+            Ok(5)
+        );
         let layout = destination_layout(
             &descriptor.name,
             &descriptor.dimensions,
@@ -6224,7 +6576,85 @@ mod tests {
             relative_offset: 0,
             byte_len: 36,
         };
-        assert!(source_encoding(&descriptor, ProducerProfile::Dense).is_err());
+        assert!(
+            source_encoding(&descriptor, ProducerProfile::Dense, NativeEncodings::NONE).is_err()
+        );
+    }
+
+    /// **A dense `qwen3` `BF16` matrix is a source only where the backend's row declares the product**: the Apple GPU's
+    /// declaration takes it as source 1, resident as the interleaved `BF16` step (512 bytes, 128-row padding); AMD's,
+    /// NVIDIA's and the CPU's, and no declaration, refuse it by name; no other profile's reading of `BF16` changes.
+    ///
+    /// **Mutation caught.** The Qwen3Dense arm admitting `BF16` without the declaration; the table naming another
+    /// backend.
+    #[test]
+    fn a_qwen3_bf16_matrix_is_a_source_only_where_the_backend_declares_it() {
+        let descriptor = TensorDescriptor {
+            name: "blk.0.attn_q.weight".to_owned(),
+            dimensions: vec![256, 1],
+            quantization: crate::QuantizationType::Bf16,
+            relative_offset: 0,
+            byte_len: 512,
+        };
+        assert_eq!(
+            QWEN3_ENCODER_BF16_BACKENDS,
+            [crate::graph::APPLE_GPU_REALIZATION_ID]
+        );
+        let apple = NativeEncodings::of_backend(crate::graph::APPLE_GPU_REALIZATION_ID);
+        assert_eq!(
+            source_encoding(&descriptor, ProducerProfile::Qwen3Dense, apple),
+            Ok(1)
+        );
+        for backend in [
+            crate::graph::AMD_REALIZATION_ID,
+            crate::graph::NVIDIA_REALIZATION_ID,
+            crate::graph::CPU_REALIZATION_ID,
+            "",
+        ] {
+            let native = NativeEncodings::of_backend(backend);
+            assert_eq!(native, NativeEncodings::NONE, "{backend}");
+            let refusal = source_encoding(&descriptor, ProducerProfile::Qwen3Dense, native)
+                .expect_err("refused by name");
+            assert!(
+                refusal.to_string().contains(QWEN3_BF16_ENCODER_NOT_LANDED),
+                "{backend}: {refusal}"
+            );
+        }
+        // the declaration reaches the dense `qwen3` profile alone
+        for profile in [ProducerProfile::Dense, ProducerProfile::Mixed] {
+            assert!(
+                source_encoding(&descriptor, profile, apple).is_err(),
+                "{profile:?}"
+            );
+        }
+        for profile in [ProducerProfile::Nvfp4, ProducerProfile::Mxfp4] {
+            assert_eq!(
+                source_encoding(&descriptor, profile, NativeEncodings::NONE),
+                Ok(1),
+                "{profile:?}"
+            );
+        }
+        let layout = destination_layout(
+            &descriptor.name,
+            &descriptor.dimensions,
+            1,
+            ProducerProfile::Qwen3Dense,
+        )
+        .expect("qwen3 BF16 layout");
+        assert_eq!(
+            (
+                layout.encoding,
+                layout.block_bytes as usize,
+                layout.rows,
+                layout.group_shift
+            ),
+            (
+                tenta_core_types::encoding_code::BF16_RESIDENT,
+                tenta_execution_artifact::BF16_STEP_BYTES,
+                128,
+                5
+            )
+        );
     }
 
     #[test]
@@ -6242,12 +6672,16 @@ mod tests {
             ProducerProfile::Nvfp4,
         ] {
             assert!(
-                source_encoding(&descriptor, refused).is_err(),
+                source_encoding(&descriptor, refused, NativeEncodings::NONE).is_err(),
                 "{refused:?}"
             );
         }
         assert_eq!(
-            source_encoding(&descriptor, ProducerProfile::Qwen3Dense),
+            source_encoding(
+                &descriptor,
+                ProducerProfile::Qwen3Dense,
+                NativeEncodings::NONE
+            ),
             Ok(tenta_core_types::encoding_code::Q5_K_SOURCE)
         );
         let layout = destination_layout(
@@ -6282,7 +6716,10 @@ mod tests {
             relative_offset: 0,
             byte_len: 272,
         };
-        assert_eq!(source_encoding(&descriptor, ProducerProfile::Mixed), Ok(9));
+        assert_eq!(
+            source_encoding(&descriptor, ProducerProfile::Mixed, NativeEncodings::NONE),
+            Ok(9)
+        );
         let layout = destination_layout(
             &descriptor.name,
             &descriptor.dimensions,

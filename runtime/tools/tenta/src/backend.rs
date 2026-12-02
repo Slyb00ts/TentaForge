@@ -859,6 +859,14 @@ pub(crate) const fn rewinding_seats_take_the_disk_store(
         && (one_memory || !only_as_its_one_depth_store)
 }
 
+/// **The source encodings `backend`'s encoders compute as released** (owner rule of 2026-11-13: a backend advertises
+/// only what it computes): its rows of the producer's per-backend tables
+/// (`tenta_serving::producer::QWEN3_ENCODER_BF16_BACKENDS`), passed to the producer beside [`weight_bridges`]. A
+/// release a backend does not declare is refused by name, never bridged.
+pub(crate) fn native_encodings(backend: Backend) -> tenta_serving::producer::NativeEncodings {
+    tenta_serving::producer::NativeEncodings::of_backend(backend.realization_id())
+}
+
 /// **Whether `backend` runs the routed-experts engine** (schedule class 4, ADR-0066 amendment of
 /// 2026-11-05, Q3): the host refuses a routed identity by name on every backend that does not, so
 /// no routed shape reaches it. AMD alone declares it; a backend that gains the engine changes its
