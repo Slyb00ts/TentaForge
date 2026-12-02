@@ -4,7 +4,7 @@
 //              the exact `f32` linear product of token rows with a weight matrix as released (bias, then an optional residual
 //              or GELU, its outputs optionally split into equal parts), the `f32` attention of one sequence over its own rows
 //              and the embedding sum of a token row and a position row.
-// Example: post_norm_linear_f32(Target::Sm86)?
+// Example: post_norm_linear_f32(Target::Sm86, linear_rows(521))?
 // =============================================================================
 
 //! **The product.** `out[t][o] = act(sum_k x[t][k] * w[o][k] + bias[o] (+ res[t][o]))`: `x` is `n` token rows of `k`
@@ -13,19 +13,26 @@
 //! GELU of [`super::whisper_kernels`]. **An output is a function of its own token row and weight row alone**: no tile,
 //! token count or grid enters its order, so a sequence's rows are the same bits alone and beside another sequence.
 //!
-//! **Layout.** A block of 256 threads computes 128 tokens by 128 outputs ([`post_norm_linear_f32`], each thread 8 tokens
-//! by two quads of outputs 64 apart) or by 64 ([`post_norm_linear_narrow_f32`], 8 tokens by one quad) in stages of 16
-//! columns, or by 64 in stages of 32 ([`post_norm_linear_deep_f32`]). A stage's token and weight values are staged transposed in shared memory (two stages, so one barrier a
-//! stage), the next stage's loads in flight while this one's products run. The outputs of part `p` (columns
-//! `[p part, (p + 1) part)`) are written as their own `n x part` row-major matrix at `p n part`, so one product can write
-//! the query, key and value rows to three planes.
+//! **Layout.** A block of 256 threads computes `16 r` tokens by 128 outputs ([`post_norm_linear_f32`], each thread `r`
+//! tokens by two quads of outputs 64 apart) or by 64 ([`post_norm_linear_narrow_f32`], `r` tokens by one quad) in stages
+//! of 16 columns, or by 64 in stages of 32 ([`post_norm_linear_deep_f32`]). `r`, the tokens a thread, is 5 to 8: the
+//! fewest that keep a pass's row tiles as many as at 128 tokens a tile ([`linear_rows`]), so a pass of 521 rows computes
+//! five tiles of 112 tokens, not of 128. A stage's token and weight values are staged transposed in shared memory (two
+//! stages, so one barrier a stage; a token column holds eight slots a thread row, its own tokens first), the next stage's
+//! loads in flight while this one's products run. The outputs of part `p` (columns `[p part, (p + 1) part)`) are written
+//! as their own `n x part` row-major matrix at `p n part`, so one product can write the query, key and value rows to three
+//! planes.
 
 use super::whisper_kernels::emit_gelu_lockstep;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
-/// Tokens one block of any product computes.
+/// Token slots of a block's tile: a block of any product computes at most this many tokens, eight a thread row.
 pub const LINEAR_TILE_TOKENS: u32 = 128;
+/// The fewest tokens a thread a product is built for ([`linear_rows`]).
+pub const LINEAR_FEWEST_ROWS: u32 = 5;
+/// The most tokens a thread: a tile of [`LINEAR_TILE_TOKENS`].
+pub const LINEAR_MOST_ROWS: u32 = 8;
 /// Outputs one block of the wide product computes ([`post_norm_linear_f32`]): `m` is a multiple of it.
 pub const LINEAR_TILE_OUTPUTS: u32 = 128;
 /// Outputs one block of the narrow product computes ([`post_norm_linear_narrow_f32`]).
@@ -41,7 +48,7 @@ pub const LINEAR_RESIDUAL: u32 = 1;
 /// Flag: apply the GELU last.
 pub const LINEAR_GELU: u32 = 2;
 
-/// A staged token column: 128 tokens and four words against bank conflicts.
+/// A staged token column: 128 token slots (eight a thread row, its tokens first) and four words against bank conflicts.
 const A_ROW: u32 = LINEAR_TILE_TOKENS + 4;
 const fn a_bytes(stage: u32) -> u32 {
     stage * A_ROW * 4
@@ -54,50 +61,97 @@ const fn stage_bytes(outputs: u32, stage: u32) -> u32 {
     a_bytes(stage) + stage * b_row(outputs) * 4
 }
 
-/// Builds `post_norm_linear_f32`, the wide product: 128 tokens by 128 outputs a block, each thread 8 tokens by two quads
-/// of outputs 64 apart. Parameters `x, w, bias, res, out` (`f32`; `res` read only under [`LINEAR_RESIDUAL`], where
-/// `part == m`), `n` (tokens), `k`, `m`, `part` (outputs a part, a multiple of four dividing `m`), `flags`; launch
-/// [`linear_launch_config`]. `k` is a multiple of [`LINEAR_STAGE`] and `m` of [`LINEAR_TILE_OUTPUTS`].
+/// **The tokens a thread of a product over `n` tokens** (`n > 0`): the fewest, at least [`LINEAR_FEWEST_ROWS`], whose tiles
+/// of `16 r` tokens are as many as tiles of [`LINEAR_TILE_TOKENS`] (`ceil(n / 128)`). The last tile of 128 is the one that
+/// runs short; at 112, 96 or 80 tokens a tile each tile computes fewer padding rows in the same grid. Only a pass of at
+/// most 784 rows takes fewer than eight. A thread's tokens change no output's order, so this choice by `n` moves no bit
+/// (`tests/post_norm_kernels` holds every choice to the same bits).
+#[must_use]
+pub const fn linear_rows(n: u32) -> u32 {
+    let tiles = n.div_ceil(LINEAR_TILE_TOKENS);
+    let rows = if tiles == 0 {
+        LINEAR_MOST_ROWS
+    } else {
+        n.div_ceil(16 * tiles)
+    };
+    if rows < LINEAR_FEWEST_ROWS {
+        LINEAR_FEWEST_ROWS
+    } else {
+        rows
+    }
+}
+
+/// Builds `post_norm_linear_f32_r<rows>`, the wide product: `16 rows` tokens by 128 outputs a block, each thread `rows`
+/// tokens ([`LINEAR_FEWEST_ROWS`] to [`LINEAR_MOST_ROWS`]) by two quads of outputs 64 apart. Parameters
+/// `x, w, bias, res, out` (`f32`; `res` read only under [`LINEAR_RESIDUAL`], where `part == m`), `n` (tokens), `k`, `m`,
+/// `part` (outputs a part, a multiple of four dividing `m`), `flags`; launch [`linear_launch_config`] with the same
+/// `rows`. `k` is a multiple of [`LINEAR_STAGE`] and `m` of [`LINEAR_TILE_OUTPUTS`].
 ///
 /// # Errors
 /// Only a builder error.
-pub fn post_norm_linear_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    build_linear(target, "post_norm_linear_f32", 2, LINEAR_STAGE)
+pub fn post_norm_linear_f32(target: Target, rows: u32) -> Result<PtxKernel, EmitError> {
+    build_linear(
+        target,
+        &format!("post_norm_linear_f32_r{rows}"),
+        rows,
+        2,
+        LINEAR_STAGE,
+    )
 }
 
-/// Builds `post_norm_linear_narrow_f32`, the narrow product: 128 tokens by 64 outputs a block, each thread 8 tokens by
-/// one quad. The same parameters and the same bits as [`post_norm_linear_f32`] (an output's sum is the same `fma`s in
-/// the same order on either tile); launch [`linear_narrow_launch_config`], `m` a multiple of [`LINEAR_NARROW_OUTPUTS`].
-///
-/// # Errors
-/// Only a builder error.
-pub fn post_norm_linear_narrow_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    build_linear(target, "post_norm_linear_narrow_f32", 1, LINEAR_STAGE)
-}
-
-/// Builds `post_norm_linear_deep_f32`, the deep product: the narrow tile (128 tokens by 64 outputs, each thread 8 tokens
-/// by one quad) in stages of [`LINEAR_DEEP_STAGE`] columns, twice the products behind each stage's loads where a grid
-/// holds one block a multiprocessor. The same parameters and the same bits as [`post_norm_linear_f32`]; launch
-/// [`linear_deep_launch_config`] (dynamic shared memory), `k` a multiple of [`LINEAR_DEEP_STAGE`] and `m` of
+/// Builds `post_norm_linear_narrow_f32_r<rows>`, the narrow product: `16 rows` tokens by 64 outputs a block, each thread
+/// `rows` tokens by one quad. The same parameters and the same bits as [`post_norm_linear_f32`] (an output's sum is the
+/// same `fma`s in the same order on any tile); launch [`linear_narrow_launch_config`], `m` a multiple of
 /// [`LINEAR_NARROW_OUTPUTS`].
 ///
 /// # Errors
 /// Only a builder error.
-pub fn post_norm_linear_deep_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    build_linear(target, "post_norm_linear_deep_f32", 1, LINEAR_DEEP_STAGE)
+pub fn post_norm_linear_narrow_f32(target: Target, rows: u32) -> Result<PtxKernel, EmitError> {
+    build_linear(
+        target,
+        &format!("post_norm_linear_narrow_f32_r{rows}"),
+        rows,
+        1,
+        LINEAR_STAGE,
+    )
 }
 
-/// The product of 8 tokens by `quads` quads of outputs a thread (a tile of 128 tokens by `64 quads` outputs) in stages of
-/// `stage` columns (16 or 32).
+/// Builds `post_norm_linear_deep_f32_r<rows>`, the deep product: the narrow tile in stages of [`LINEAR_DEEP_STAGE`]
+/// columns, twice the products behind each stage's loads where a grid holds one block a multiprocessor. The same
+/// parameters and the same bits as [`post_norm_linear_f32`]; launch [`linear_deep_launch_config`] (dynamic shared
+/// memory), `k` a multiple of [`LINEAR_DEEP_STAGE`] and `m` of [`LINEAR_NARROW_OUTPUTS`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn post_norm_linear_deep_f32(target: Target, rows: u32) -> Result<PtxKernel, EmitError> {
+    build_linear(
+        target,
+        &format!("post_norm_linear_deep_f32_r{rows}"),
+        rows,
+        1,
+        LINEAR_DEEP_STAGE,
+    )
+}
+
+/// The product of `rows` tokens (5 to 8) by `quads` quads of outputs a thread (a tile of `16 rows` tokens by `64 quads`
+/// outputs) in stages of `stage` columns (16 or 32).
 #[allow(clippy::too_many_lines)]
 fn build_linear(
     target: Target,
     name: &str,
+    rows: u32,
     quads: u32,
     stage: u32,
 ) -> Result<PtxKernel, EmitError> {
     debug_assert!(stage == LINEAR_STAGE || stage == LINEAR_DEEP_STAGE);
-    let (rows, outputs) = (LINEAR_TILE_TOKENS / 16, 64 * quads);
+    if !(LINEAR_FEWEST_ROWS..=LINEAR_MOST_ROWS).contains(&rows) {
+        // a thread row's tokens share eight slots of a column: more would overwrite the next row's
+        return Err(EmitError::UnsupportedOnTarget {
+            target,
+            what: "a product of other than 5 to 8 tokens a thread",
+        });
+    }
+    let (tokens, outputs, a_row) = (16 * rows, 64 * quads, A_ROW);
     let a_bytes = a_bytes(stage);
     let (b_row, stage_bytes) = (b_row(outputs), stage_bytes(outputs, stage));
     let (quads_a_token, stage_shift) = (stage / 4, stage.trailing_zeros());
@@ -149,14 +203,15 @@ fn build_linear(
     k.line(format!("mov.u32 {bn}, %ctaid.x;"));
     k.line(format!("mul.lo.u32 {bn}, {bn}, {outputs};"));
     k.line(format!("mov.u32 {bm}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {bm}, {bm}, {LINEAR_TILE_TOKENS};"));
+    k.line(format!("mul.lo.u32 {bm}, {bm}, {tokens};"));
     let smem = r(&mut k);
     k.line(format!("mov.u32 {smem}, smem;"));
 
-    // the loads of a stage: `stage / 8` quads of token columns (token `q / (stage / 4)`, columns `4 (q % (stage / 4))..`)
+    // the loads of a stage: `16 rows stage / 1024` quads of token columns, rounded up (tile row `q / (stage / 4)`, columns
+    // `4 (q % (stage / 4))..`)
     // and `quads stage / 16` quads of weight columns, the global addresses of column zero kept and advanced a stage at a
     // time
-    let a_quads = rows * stage / 64;
+    let a_quads = (tokens * stage / 4).div_ceil(LINEAR_THREADS);
     let mut a_addr = Vec::new();
     let mut a_ok = Vec::new();
     let mut a_store = Vec::new();
@@ -170,15 +225,25 @@ fn build_linear(
         k.line(format!("and.b32 {quad}, {q}, {};", quads_a_token - 1));
         k.line(format!("shl.b32 {quad}, {quad}, 2;"));
         k.line(format!("add.u32 {t}, {bm}, {row};"));
-        let ok = p(&mut k);
+        let (ok, inside) = (p(&mut k), p(&mut k));
         k.line(format!("setp.lt.u32 {ok}, {t}, {n};"));
+        k.line(format!("setp.lt.u32 {inside}, {row}, {tokens};"));
+        k.line(format!("and.pred {ok}, {ok}, {inside};"));
+        // the token's slot: eight a thread row, its own tokens first; a load past the tile stores into the pad word
+        let (group, slot) = (r(&mut k), r(&mut k));
+        k.line(format!("div.u32 {group}, {row}, {rows};"));
+        k.line(format!("rem.u32 {slot}, {row}, {rows};"));
+        k.line(format!("mad.lo.u32 {slot}, {group}, 8, {slot};"));
+        k.line(format!(
+            "selp.u32 {slot}, {slot}, {LINEAR_TILE_TOKENS}, {inside};"
+        ));
         let addr = rd(&mut k);
         k.line(format!("mad.lo.u32 {tmp}, {t}, {kdim}, {quad};"));
         k.line(format!("mul.wide.u32 {addr}, {tmp}, 4;"));
         k.line(format!("add.u64 {addr}, {addr}, {x};"));
         // shared byte offset of (column quad, token row) in a stage's token plane
         let store = r(&mut k);
-        k.line(format!("mad.lo.u32 {store}, {quad}, {A_ROW}, {row};"));
+        k.line(format!("mad.lo.u32 {store}, {quad}, {a_row}, {slot};"));
         k.line(format!("shl.b32 {store}, {store}, 2;"));
         k.line(format!("add.u32 {store}, {store}, {smem};"));
         a_addr.push(addr);
@@ -243,7 +308,7 @@ fn build_linear(
             for (e, v) in values.iter().enumerate() {
                 k.line(format!(
                     "st.shared.f32 [{at}+{}], {v};",
-                    e as u32 * A_ROW * 4
+                    e as u32 * a_row * 4
                 ));
             }
         }
@@ -257,7 +322,7 @@ fn build_linear(
             }
         }
     };
-    // `acc[i][q][j]`: token `8 ty + i`, output `64 q + 4 tx + j`
+    // `acc[i][q][j]`: token `rows ty + i` of the tile (its slot `8 ty + i`), output `64 q + 4 tx + j`
     let acc: Vec<Vec<[Reg; 4]>> = (0..rows)
         .map(|_| {
             (0..quads)
@@ -268,9 +333,9 @@ fn build_linear(
     for v in acc.iter().flatten().flatten() {
         k.line(format!("mov.b32 {v}, 0f00000000;"));
     }
-    // this thread's fragment reads: tokens `8 ty..`, outputs `64 q + 4 tx..` of a column
+    // this thread's fragment reads: slots `8 ty..`, outputs `64 q + 4 tx..` of a column
     let (a_read, b_read) = (r(&mut k), r(&mut k));
-    k.line(format!("mul.lo.u32 {a_read}, {ty}, {};", rows * 4));
+    k.line(format!("shl.b32 {a_read}, {ty}, 5;"));
     k.line(format!("add.u32 {a_read}, {a_read}, {smem};"));
     k.line(format!("shl.b32 {b_read}, {tx}, 4;"));
     k.line(format!("add.u32 {b_read}, {b_read}, {smem};"));
@@ -290,7 +355,7 @@ fn build_linear(
     emit_loads(&mut k);
     emit_stores(&mut k, buffer);
     k.line("bar.sync 0;");
-    let a: Vec<Reg> = (0..rows).map(|_| f(&mut k)).collect();
+    let a: Vec<Reg> = (0..4 * rows.div_ceil(4)).map(|_| f(&mut k)).collect();
     let b: Vec<[Reg; 4]> = (0..quads)
         .map(|_| std::array::from_fn(|_| f(&mut k)))
         .collect();
@@ -304,7 +369,7 @@ fn build_linear(
     k.line(format!("add.u32 {at_a}, {a_read}, {buffer};"));
     k.line(format!("add.u32 {at_b}, {b_read}, {buffer};"));
     for kk in 0..stage {
-        let (oa, ob) = (kk * A_ROW * 4, kk * b_row * 4);
+        let (oa, ob) = (kk * a_row * 4, kk * b_row * 4);
         for (g, quad) in a.chunks(4).enumerate() {
             k.line(format!(
                 "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{at_a}+{}];",
@@ -342,7 +407,7 @@ fn build_linear(
     k.line(format!("setp.lt.u32 {last}, {s}, {stages};"));
     k.line(format!("@{last} bra STAGE;"));
 
-    // the epilogue: outputs `bn + 64 q + 4 tx..` of tokens `bm + 8 ty + i`, bias, residual, GELU, one quad a token
+    // the epilogue: outputs `bn + 64 q + 4 tx..` of tokens `bm + rows ty + i`, bias, residual, GELU, one quad a token
     let (t, idx) = (r(&mut k), r(&mut k));
     let (residual, gelu, ok) = (p(&mut k), p(&mut k), p(&mut k));
     k.line(format!("and.b32 {tmp}, {flags}, {LINEAR_RESIDUAL};"));
@@ -422,22 +487,25 @@ fn build_linear(
     k.finish()
 }
 
-/// The launch of [`post_norm_linear_f32`] for `n` tokens and `m` outputs, or `None` for a shape it does not take.
+/// The launch of [`post_norm_linear_f32`] built for `rows` tokens a thread, for `n` tokens and `m` outputs, or `None` for
+/// a shape it does not take.
 #[must_use]
-pub fn linear_launch_config(n: u32, m: u32) -> Option<LaunchConfig> {
-    tiled_launch(n, m, LINEAR_TILE_OUTPUTS)
+pub fn linear_launch_config(n: u32, m: u32, rows: u32) -> Option<LaunchConfig> {
+    tiled_launch(n, m, rows, LINEAR_TILE_OUTPUTS)
 }
 
-/// The launch of [`post_norm_linear_narrow_f32`] for `n` tokens and `m` outputs, or `None` for a shape it does not take.
+/// The launch of [`post_norm_linear_narrow_f32`] built for `rows` tokens a thread, for `n` tokens and `m` outputs, or
+/// `None` for a shape it does not take.
 #[must_use]
-pub fn linear_narrow_launch_config(n: u32, m: u32) -> Option<LaunchConfig> {
-    tiled_launch(n, m, LINEAR_NARROW_OUTPUTS)
+pub fn linear_narrow_launch_config(n: u32, m: u32, rows: u32) -> Option<LaunchConfig> {
+    tiled_launch(n, m, rows, LINEAR_NARROW_OUTPUTS)
 }
 
-/// The launch of [`post_norm_linear_deep_f32`] for `n` tokens and `m` outputs, or `None` for a shape it does not take.
+/// The launch of [`post_norm_linear_deep_f32`] built for `rows` tokens a thread, for `n` tokens and `m` outputs, or
+/// `None` for a shape it does not take.
 #[must_use]
-pub fn linear_deep_launch_config(n: u32, m: u32) -> Option<LaunchConfig> {
-    tiled_launch(n, m, LINEAR_NARROW_OUTPUTS).map(|c| LaunchConfig {
+pub fn linear_deep_launch_config(n: u32, m: u32, rows: u32) -> Option<LaunchConfig> {
+    tiled_launch(n, m, rows, LINEAR_NARROW_OUTPUTS).map(|c| LaunchConfig {
         dynamic_shared_bytes: 2 * stage_bytes(LINEAR_NARROW_OUTPUTS, LINEAR_DEEP_STAGE),
         ..c
     })
@@ -475,9 +543,10 @@ pub(crate) const fn linear_tile(n: u32, m: u32, multiprocessors: u32) -> LinearT
     }
 }
 
-fn tiled_launch(n: u32, m: u32, outputs: u32) -> Option<LaunchConfig> {
-    (n > 0 && m > 0 && m.is_multiple_of(outputs)).then_some(LaunchConfig {
-        grid: [m / outputs, n.div_ceil(LINEAR_TILE_TOKENS), 1],
+fn tiled_launch(n: u32, m: u32, rows: u32, outputs: u32) -> Option<LaunchConfig> {
+    let built = (LINEAR_FEWEST_ROWS..=LINEAR_MOST_ROWS).contains(&rows);
+    (built && n > 0 && m > 0 && m.is_multiple_of(outputs)).then_some(LaunchConfig {
+        grid: [m / outputs, n.div_ceil(16 * rows), 1],
         block: [LINEAR_THREADS, 1, 1],
         dynamic_shared_bytes: 0,
     })
@@ -931,68 +1000,84 @@ pub fn embed_launch_config(n: u32, h: u32) -> Option<LaunchConfig> {
 mod tests {
     use super::*;
 
-    /// **A stage is 16 columns of 64 `fma` a thread on the wide tile and 32 on the narrow, 32 columns of 32 on the deep,
-    /// staged transposed in two buffers, and the epilogue adds the bias, the residual and the GELU in that order.**
+    /// **A stage is 16 columns of `8 r` `fma` a thread on the wide tile and `4 r` on the narrow, 32 columns of `4 r` on the
+    /// deep (`r` tokens a thread), staged transposed in two buffers, and the epilogue adds the bias, the residual and the
+    /// GELU in that order.**
     ///
     /// **Mutation caught.** A product that rounds between its multiply and add, a missing stage buffer, a bias added before
-    /// the sum or a store that is not one quad a token.
+    /// the sum, a store that is not one quad a token or a thread that computes another count of tokens.
     #[test]
     fn the_product_is_one_fma_a_column_and_its_epilogue_in_order() {
-        for (kernel, quads, stage) in [
-            (post_norm_linear_f32(Target::Sm86).expect("wide"), 2, 16),
-            (
-                post_norm_linear_narrow_f32(Target::Sm86).expect("narrow"),
-                1,
-                16,
-            ),
-            (
-                post_norm_linear_deep_f32(Target::Sm86).expect("deep"),
-                1,
-                32,
-            ),
-        ] {
-            let text = kernel.image.text();
-            // a stage's columns of 8 tokens by `4 quads` outputs, then the GELU's polynomial (six fma a value)
-            assert_eq!(
-                text.matches("fma.rn.f32").count(),
-                (stage * 8 * 4 * quads + 8 * 4 * quads * 6) as usize
-            );
-            // the deep stage's two buffers pass 48 KiB: dynamic shared memory, its bytes the launch's
-            if stage == 16 {
-                assert!(text.contains(&format!("smem[{}]", 2 * stage_bytes(64 * quads, 16))));
-            } else {
+        for rows in LINEAR_FEWEST_ROWS..=LINEAR_MOST_ROWS {
+            for (kernel, quads, stage) in [
+                (
+                    post_norm_linear_f32(Target::Sm86, rows).expect("wide"),
+                    2,
+                    16,
+                ),
+                (
+                    post_norm_linear_narrow_f32(Target::Sm86, rows).expect("narrow"),
+                    1,
+                    16,
+                ),
+                (
+                    post_norm_linear_deep_f32(Target::Sm86, rows).expect("deep"),
+                    1,
+                    32,
+                ),
+            ] {
+                let text = kernel.image.text();
+                // a stage's columns of `rows` tokens by `4 quads` outputs, then the GELU's polynomial (six fma a value)
                 assert_eq!(
-                    linear_deep_launch_config(521, 1024).map(|c| (c.grid, c.dynamic_shared_bytes)),
-                    Some(([16, 5, 1], 2 * stage_bytes(64, 32)))
+                    text.matches("fma.rn.f32").count(),
+                    (stage * rows * 4 * quads + rows * 4 * quads * 6) as usize
                 );
-                assert!(2 * stage_bytes(64, 32) > 48 << 10);
+                // the deep stage's two buffers pass 48 KiB: dynamic shared memory, its bytes the launch's
+                if stage == 16 {
+                    assert!(text.contains(&format!("smem[{}]", 2 * stage_bytes(64 * quads, 16))));
+                } else {
+                    assert_eq!(
+                        linear_deep_launch_config(521, 1024, rows)
+                            .map(|c| (c.grid, c.dynamic_shared_bytes)),
+                        Some((
+                            [16, 521_u32.div_ceil(16 * rows), 1],
+                            2 * stage_bytes(64, 32)
+                        ))
+                    );
+                    assert!(2 * stage_bytes(64, 32) > 48 << 10);
+                }
+                assert_eq!(
+                    text.matches("st.global.v4.f32").count(),
+                    (rows * quads) as usize
+                );
+                assert_eq!(text.matches("bar.sync 0;").count(), 2);
+                // the products round once, in their fma: no multiply before the epilogue
+                let stage_end = text.rfind("bra STAGE;").expect("the stage loop");
+                assert!(!text[..stage_end].contains("mul.rn.f32"));
+                // the epilogue: the bias, then the residual, then the GELU
+                let epilogue = &text[stage_end..];
+                let (bias, residual, gelu) = (
+                    epilogue.find("add.rn.f32").expect("the bias"),
+                    epilogue.find("ld.global.v4.f32").expect("the residual"),
+                    epilogue.find("abs.f32").expect("the GELU"),
+                );
+                assert!(bias < residual && residual < gelu);
             }
-            assert_eq!(text.matches("st.global.v4.f32").count(), 8 * quads as usize);
-            assert_eq!(text.matches("bar.sync 0;").count(), 2);
-            // the products round once, in their fma: no multiply before the epilogue
-            let stage_end = text.rfind("bra STAGE;").expect("the stage loop");
-            assert!(!text[..stage_end].contains("mul.rn.f32"));
-            // the epilogue: the bias, then the residual, then the GELU
-            let epilogue = &text[stage_end..];
-            let (bias, residual, gelu) = (
-                epilogue.find("add.rn.f32").expect("the bias"),
-                epilogue.find("ld.global.v4.f32").expect("the residual"),
-                epilogue.find("abs.f32").expect("the GELU"),
-            );
-            assert!(bias < residual && residual < gelu);
         }
         assert_eq!(
-            linear_launch_config(66, 3072).map(|c| c.grid),
+            linear_launch_config(66, 3072, 5).map(|c| c.grid),
             Some([24, 1, 1])
         );
         assert_eq!(
-            linear_launch_config(129, 1024).map(|c| c.grid),
+            linear_launch_config(129, 1024, 5).map(|c| c.grid),
             Some([8, 2, 1])
         );
         assert_eq!(
-            linear_narrow_launch_config(129, 1024).map(|c| c.grid),
+            linear_narrow_launch_config(129, 1024, 8).map(|c| c.grid),
             Some([16, 2, 1])
         );
+        assert_eq!(linear_launch_config(129, 1024, 4), None);
+        assert_eq!(linear_launch_config(129, 1024, 9), None);
         // the reranker's passes on 82 multiprocessors: one pair of 521 rows runs the narrow tile for its query, key and
         // value, the wide for its 4096 outputs and the deep for its 1024; fifteen pairs of 7981 rows the wide everywhere
         assert_eq!(linear_tile(521, 3072, 82), LinearTile::Narrow);
@@ -1004,9 +1089,39 @@ mod tests {
         // 82 blocks of 64 outputs are deep on 82 multiprocessors, 83 narrow
         assert_eq!(linear_tile(41 * 128, 128, 82), LinearTile::Deep);
         assert_eq!(linear_tile(41 * 128 + 1, 128, 82), LinearTile::Narrow);
-        assert!(linear_launch_config(10, 64).is_none());
-        assert!(linear_narrow_launch_config(10, 100).is_none());
-        assert!(linear_launch_config(0, 128).is_none());
+    }
+
+    /// **A pass's tokens a thread keep its row tiles as many as at 128 tokens a tile, the fewest that do (but five).**
+    ///
+    /// **Mutation caught.** A rule that pads a tile past what the pass needs, takes more tiles than 128 tokens a tile would,
+    /// or chooses fewer than five or more than eight tokens.
+    #[test]
+    fn a_pass_takes_the_fewest_tokens_a_thread_its_tiles_hold() {
+        assert_eq!(linear_rows(521), 7);
+        assert_eq!(linear_rows(1), 5);
+        assert_eq!(linear_rows(128), 8);
+        assert_eq!(linear_rows(129), 5);
+        assert_eq!(linear_rows(200), 7);
+        assert_eq!(linear_rows(784), 7);
+        assert_eq!(linear_rows(785), 8);
+        assert_eq!(linear_rows(7981), 8);
+        for n in 1..20_000_u32 {
+            let (rows, tiles) = (linear_rows(n), n.div_ceil(LINEAR_TILE_TOKENS));
+            assert!(
+                (LINEAR_FEWEST_ROWS..=LINEAR_MOST_ROWS).contains(&rows),
+                "{n}"
+            );
+            assert_eq!(n.div_ceil(16 * rows), tiles, "{n}");
+            assert!(
+                rows == LINEAR_FEWEST_ROWS || n.div_ceil(16 * (rows - 1)) > tiles,
+                "{n}"
+            );
+        }
+        assert!(post_norm_linear_f32(Target::Sm86, 4).is_err());
+        assert!(post_norm_linear_deep_f32(Target::Sm86, 9).is_err());
+        assert!(linear_launch_config(10, 64, 8).is_none());
+        assert!(linear_narrow_launch_config(10, 100, 8).is_none());
+        assert!(linear_launch_config(0, 128, 8).is_none());
     }
 
     /// **A tile is 64 `fma` a score and 64 a value sum, in that order, and the softmax state moves by its definition**:

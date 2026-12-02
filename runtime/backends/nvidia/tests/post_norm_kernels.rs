@@ -1,9 +1,10 @@
 // =============================================================================
 // File: post_norm_kernels.rs
-// Description: The post-norm encoder's kernels on a card: the three product tiles (`post_norm_linear_f32`, 128 tokens by
-//              128 outputs, `post_norm_linear_narrow_f32`, 128 by 64, and `post_norm_linear_deep_f32`, 128 by 64 in stages
-//              of 32 columns) give every output the same bits, so the engine's choice of tile by a pass's rows
-//              (`linear_tile`) moves no bit; the attention (`post_norm_attention_f32`)
+// Description: The post-norm encoder's kernels on a card: the three product tiles (`post_norm_linear_f32`, 16 r tokens by
+//              128 outputs, `post_norm_linear_narrow_f32`, 16 r by 64, and `post_norm_linear_deep_f32`, 16 r by 64 in
+//              stages of 32 columns), each built for 5 to 8 tokens a thread (r), give every output the same bits, so the
+//              engine's choice of tile and of tokens a thread by a pass's rows (`linear_tile`, `linear_rows`) moves no bit;
+//              the attention (`post_norm_attention_f32`)
 //              answers an f64 definition of softmax attention and a sequence's rows are the same bits alone and packed
 //              beside others.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test post_norm_kernels -- --ignored --test-threads=1
@@ -13,41 +14,48 @@
 
 use tenta_backend_nvidia::driver::{Arg, Driver};
 use tenta_backend_nvidia::emitter::kernels::post_norm_kernels::{
-    LINEAR_GELU, LINEAR_RESIDUAL, attention_launch_config, linear_deep_launch_config,
-    linear_launch_config, linear_narrow_launch_config, post_norm_attention_f32,
-    post_norm_linear_deep_f32, post_norm_linear_f32, post_norm_linear_narrow_f32,
+    LINEAR_FEWEST_ROWS, LINEAR_GELU, LINEAR_MOST_ROWS, LINEAR_RESIDUAL, attention_launch_config,
+    linear_deep_launch_config, linear_launch_config, linear_narrow_launch_config,
+    post_norm_attention_f32, post_norm_linear_deep_f32, post_norm_linear_f32,
+    post_norm_linear_narrow_f32,
 };
+use tenta_backend_nvidia::kernel::LaunchConfig;
 use tenta_backend_nvidia::kernel::Target;
 
-/// **Every tile answers the same bits** on ragged token counts, every epilogue (plain, residual, GELU) and outputs split
-/// into three parts, with values of mixed signs and scales (ignored: a card).
+/// **Every tile at every count of tokens a thread answers the same bits** on ragged token counts, every epilogue (plain,
+/// residual, GELU) and outputs split into three parts, with values of mixed signs and scales (ignored: a card).
 ///
 /// **Mutation caught.** A tile whose sum runs in another order (columns split across threads, a second accumulator), an
-/// epilogue that adds the residual before the bias, or a quad written to the wrong part differs in some output.
+/// epilogue that adds the residual before the bias, a quad written to the wrong part, or a token staged into another
+/// thread's slot (a tile of fewer than eight tokens a thread) differs in some output.
 #[test]
 #[ignore = "a card"]
 fn every_product_tile_answers_the_same_bits() {
     let card = Driver::load().expect("driver").open(0).expect("card");
     let target = Target::of_capability(card.info().compute_capability).expect("a known card");
-    let (wide_ptx, narrow_ptx, deep_ptx) = (
-        post_norm_linear_f32(target).expect("wide"),
-        post_norm_linear_narrow_f32(target).expect("narrow"),
-        post_norm_linear_deep_f32(target).expect("deep"),
-    );
-    let wide_module = card.load_ptx(wide_ptx.image.text()).expect("wide module");
-    let narrow_module = card
-        .load_ptx(narrow_ptx.image.text())
-        .expect("narrow module");
-    let wide = wide_module
-        .function(&wide_ptx.descriptor.name)
-        .expect("wide");
-    let narrow = narrow_module
-        .function(&narrow_ptx.descriptor.name)
-        .expect("narrow");
-    let deep_module = card.load_ptx(deep_ptx.image.text()).expect("deep module");
-    let deep = deep_module
-        .function(&deep_ptx.descriptor.name)
-        .expect("deep");
+    // every tile at every count of tokens a thread: its module, its function and its launch for `(n, m)`
+    type Launch = fn(u32, u32, u32) -> Option<LaunchConfig>;
+    let mut tiles = Vec::new();
+    for rows in LINEAR_FEWEST_ROWS..=LINEAR_MOST_ROWS {
+        for (ptx, launch) in [
+            (
+                post_norm_linear_f32(target, rows).expect("wide"),
+                linear_launch_config as Launch,
+            ),
+            (
+                post_norm_linear_narrow_f32(target, rows).expect("narrow"),
+                linear_narrow_launch_config as Launch,
+            ),
+            (
+                post_norm_linear_deep_f32(target, rows).expect("deep"),
+                linear_deep_launch_config as Launch,
+            ),
+        ] {
+            let module = card.load_ptx(ptx.image.text()).expect("module");
+            let function = module.function(&ptx.descriptor.name).expect("function");
+            tiles.push((ptx.descriptor.name.clone(), rows, launch, module, function));
+        }
+    }
     let mut seed = 0x9e37_79b9_u32;
     let mut value = || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -75,14 +83,8 @@ fn every_product_tile_answers_the_same_bits() {
         };
         let (xb, wb, bb) = (alloc(&x), alloc(&w), alloc(&bias));
         let mut answers = Vec::new();
-        for (function, config) in [
-            (&wide, linear_launch_config(n, m).expect("wide launch")),
-            (
-                &narrow,
-                linear_narrow_launch_config(n, m).expect("narrow launch"),
-            ),
-            (&deep, linear_deep_launch_config(n, m).expect("deep launch")),
-        ] {
+        for (_, rows, launch, _, function) in &tiles {
+            let config = launch(n, m, *rows).expect("launch");
             // the residual is read from and written to the same buffer, as the engine does
             let out = alloc(&res);
             function
@@ -111,11 +113,17 @@ fn every_product_tile_answers_the_same_bits() {
             answers.push(got);
         }
         assert_ne!(answers[0], res, "{n}x{k}x{m}: the product wrote nothing");
-        assert!(
-            answers[0] == answers[1] && answers[0] == answers[2],
-            "{n}x{k}x{m} part {part} flags {flags}: the tiles differ"
+        for ((name, ..), answer) in tiles.iter().zip(&answers) {
+            assert!(
+                *answer == answers[0],
+                "{n}x{k}x{m} part {part} flags {flags}: {name} differs from {}",
+                tiles[0].0
+            );
+        }
+        println!(
+            "{n} tokens, {k} to {m} (parts of {part}, flags {flags}): the same bits on {} tiles",
+            tiles.len()
         );
-        println!("{n} tokens, {k} to {m} (parts of {part}, flags {flags}): the same bits");
     }
 }
 

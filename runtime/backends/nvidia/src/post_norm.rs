@@ -209,11 +209,18 @@ struct Layer {
     output_norm: Norm,
 }
 
+/// The three product tiles built for one count of tokens a thread.
+struct ProductTiles {
+    wide: Function,
+    narrow: Function,
+    deep: Function,
+}
+
 struct Kernels {
     _modules: Vec<Arc<LoadedModule>>,
-    linear: Function,
-    linear_narrow: Function,
-    linear_deep: Function,
+    /// The product tiles for each count of tokens a thread, from [`post_norm_kernels::LINEAR_FEWEST_ROWS`] up
+    /// ([`post_norm_kernels::linear_rows`] chooses one by a pass's rows).
+    products: Vec<ProductTiles>,
     /// The card's multiprocessors, which choose a product's tile ([`post_norm_kernels::linear_tile`]).
     multiprocessors: u32,
     embed: Function,
@@ -340,22 +347,28 @@ impl NvidiaPostNormEngine {
         }
         let t: Target = crate::engine::target_of(card)?;
         let mut keep = Vec::new();
+        let mut products = Vec::new();
+        for rows in post_norm_kernels::LINEAR_FEWEST_ROWS..=post_norm_kernels::LINEAR_MOST_ROWS {
+            products.push(ProductTiles {
+                wide: load_kernel(
+                    card,
+                    e(post_norm_kernels::post_norm_linear_f32(t, rows))?,
+                    &mut keep,
+                )?,
+                narrow: load_kernel(
+                    card,
+                    e(post_norm_kernels::post_norm_linear_narrow_f32(t, rows))?,
+                    &mut keep,
+                )?,
+                deep: load_kernel(
+                    card,
+                    e(post_norm_kernels::post_norm_linear_deep_f32(t, rows))?,
+                    &mut keep,
+                )?,
+            });
+        }
         let kernels = Kernels {
-            linear: load_kernel(
-                card,
-                e(post_norm_kernels::post_norm_linear_f32(t))?,
-                &mut keep,
-            )?,
-            linear_narrow: load_kernel(
-                card,
-                e(post_norm_kernels::post_norm_linear_narrow_f32(t))?,
-                &mut keep,
-            )?,
-            linear_deep: load_kernel(
-                card,
-                e(post_norm_kernels::post_norm_linear_deep_f32(t))?,
-                &mut keep,
-            )?,
+            products,
             multiprocessors: card.info().multiprocessors,
             embed: load_kernel(
                 card,
@@ -524,19 +537,22 @@ impl NvidiaPostNormEngine {
         part: u32,
         flags: u32,
     ) -> R<()> {
+        let per_thread = post_norm_kernels::linear_rows(rows);
+        let tiles =
+            &self.kernels.products[(per_thread - post_norm_kernels::LINEAR_FEWEST_ROWS) as usize];
         let (c, function) =
             match post_norm_kernels::linear_tile(rows, w.m, self.kernels.multiprocessors) {
                 LinearTile::Wide => (
-                    post_norm_kernels::linear_launch_config(rows, w.m),
-                    &self.kernels.linear,
+                    post_norm_kernels::linear_launch_config(rows, w.m, per_thread),
+                    &tiles.wide,
                 ),
                 LinearTile::Narrow => (
-                    post_norm_kernels::linear_narrow_launch_config(rows, w.m),
-                    &self.kernels.linear_narrow,
+                    post_norm_kernels::linear_narrow_launch_config(rows, w.m, per_thread),
+                    &tiles.narrow,
                 ),
                 LinearTile::Deep => (
-                    post_norm_kernels::linear_deep_launch_config(rows, w.m),
-                    &self.kernels.linear_deep,
+                    post_norm_kernels::linear_deep_launch_config(rows, w.m, per_thread),
+                    &tiles.deep,
                 ),
             };
         let c = c.ok_or("product launch")?;
