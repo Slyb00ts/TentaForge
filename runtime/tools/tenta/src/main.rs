@@ -286,16 +286,18 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      exchange (on NVIDIA about 10 % slower at 32 clients on four PCIe cards; answers differently). Not with
                      `--decode-precision fp8-exchange`
   --activation-storage <s>  `half` or `f32`: what a graph model's activations rest in between two of its steps (`serve`,
-                     `run`, `bench` and `gate`; every graph model of the process, no effect on a decoder). Unwritten, a
-                     graph is stored in binary16 only where its profile's accuracy guard held (no profile yet), `f32`
-                     elsewhere. `half` (lossy, the operator's word, never a default) stores every graph whose products
-                     already run in 16 bits (the yolox, PP-OCR detection, pose and face profiles, the Supertonic
-                     estimator and vocoder) in binary16, required, so a backend that does not compute it refuses the
-                     load by name (the nvidia backend computes it); a graph whose products are `f32` is left as it is, and
-                     `tenta activation_storage load=<model>` says which graphs it reached. Against `--precision exact` on
-                     the GB10 the guards missed: PP-OCR detection's OCR CER 0.0112 % against a 0.01 % bar, YOLOX's worst
-                     box 7.6 px and pose's worst keypoint 9.2 px against 2 px. `f32` keeps every graph in `f32`. Not with
-                     `--precision exact`
+                     `run`, `bench` and `gate`; every graph model of the process, no effect on a decoder). Unwritten, the
+                     default is the table's rows: a graph is stored in binary16 only where its profile's accuracy guard and a
+                     served A/B held on the card's target (the face profile on NVIDIA's sm_121a, the GB10), `f32` elsewhere.
+                     `half` (lossy, the operator's word, never a default) stores every graph whose products already run in
+                     16 bits (the yolox, PP-OCR detection, pose and face profiles, the Supertonic estimator and vocoder) in
+                     binary16, required, so a backend that does not compute it refuses the load by name (the nvidia backend
+                     computes it); a graph whose products are `f32` is left as it is. `tenta activation_storage
+                     load=<model>` says, from the backend's answer, which graphs a written word reached and which a row
+                     stored in half with nothing written (`written=none stored=half`). Against `--precision exact` on the
+                     GB10 the guards of PP-OCR detection, YOLOX and pose missed: PP-OCR detection's OCR CER 0.0112 % against
+                     a 0.01 % bar, YOLOX's worst box 7.6 px and pose's worst keypoint 9.2 px against 2 px. `f32` keeps every
+                     graph in `f32`. Not with `--precision exact`
   --state-precision <s>  `exact` (the default: the backend's own; on NVIDIA the recurrent state of a hybrid model is
                      stored in sixteen bits, f16, rounded every token, halving its bytes and traffic), `fp16` / `bf16`
                      (that, asked for) or `f32` (the opt-out: single precision, required). The 16-bit state keeps the f32 state's top-1 in about
@@ -19945,8 +19947,15 @@ fn load_graph_at<'d, 'l>(
         seats
     };
     // the NVIDIA backend reads every graph load's plan, the Apple GPU a speech graph's (the others compute their one path, and
-    // a written `--activation-storage half` that reaches such a graph is refused here by name)
-    let plan = precision::graph_plan_sent(&bytes, speech, realization, precision)
+    // a written `--activation-storage half` that reaches such a graph is refused here by name); a half-stored default is a row
+    // of a profile on the card's target, the kernel profile the backend builds this load for
+    // (a speech graph's plan reads no target, so a voice's graphs never ask the driver for one)
+    let target = if speech {
+        None
+    } else {
+        crate::backend::graph_target(realization, device.card())
+    };
+    let plan = precision::graph_plan_sent(&bytes, speech, realization, target, precision)
         .map_err(|why| io::Error::other(format!("graph model `{}`: {why}", declared.name)))?;
     if let Some(plan) = plan {
         session.set_precision_plan(plan);

@@ -1,9 +1,9 @@
 // =============================================================================
 // File: graph_storage_word.rs
 // Description: The storage word of a graph's activation roles on the card (ADR-0050 amendment of 2026-12-02): PP-OCRv5
-//              detection and YOLOX-tiny loaded through the plugin with every float arena value stored as binary16 answer
-//              storage 1, answer each image the same bits alone and inside a call of several, stay close to the f32-stored
-//              load, and hold less of the card.
+//              detection, YOLOX-tiny and YOLO11n-face loaded through the plugin with every float arena value stored as
+//              binary16 answer storage 1, answer each image the same bits alone and inside a call of several, stay close
+//              to the f32-stored load, and hold less of the card.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test graph_storage_word
 //          -- --ignored --nocapture --test-threads=1
 // =============================================================================
@@ -390,6 +390,24 @@ fn yolox_half_stored_answers_alone_and_together() {
         "onnx/yolox-tiny/yolox_tiny.onnx",
         &[],
         &[1, 3, 416, 416],
+        0.05,
+    );
+}
+
+/// **YOLO11n-face under the storage word `1`** (the profile `yolo-face-v1`, half-stored by default on sm_121a: item 6 of the
+/// ADR-0050 amendment of 2026-12-02, a listed family's permanent solo-versus-batch test on the half road): as PP-OCRv5
+/// detection, its output (the head's raw boxes and scores) differing from the `f32`-stored load's by at most 5 % of its
+/// largest value.
+///
+/// **Mutation.** As [`ppocr_detection_half_stored_answers_alone_and_together`].
+#[test]
+#[ignore = "opens card 0"]
+fn yolo_face_half_stored_answers_alone_and_together() {
+    holds(
+        "YOLO11n-face",
+        "onnx/yolov11n-face/model.onnx",
+        &[],
+        &[1, 3, 640, 640],
         0.05,
     );
 }

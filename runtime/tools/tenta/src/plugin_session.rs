@@ -3708,10 +3708,17 @@ pub(crate) struct GraphDevice {
     port: Rc<ModelPort>,
     parent: tenta_serving::plugin::OriginalSourceParent<()>,
     opened: Option<(BackendFront, DeviceFront)>,
+    /// The physical device the graph device was opened on (`open_device`'s ordinal).
+    card: u64,
     admitted: bool,
 }
 
 impl GraphDevice {
+    /// The physical device the graph device was opened on, the card its graph loads run on.
+    pub(crate) const fn card(&self) -> u64 {
+        self.card
+    }
+
     /// The execution front the graph sessions borrow.
     pub(crate) const fn execution(&self) -> &ExecutionFront {
         &self.execution
@@ -7643,10 +7650,8 @@ impl PluginHost {
                 security: SECURITY,
             })
             .map_err(|refusal| refused("creating the backend", &refusal))?;
-        let device = match self
-            .execution
-            .open_device(&backend, self.ordinal.get(), SECURITY)
-        {
+        let card = self.ordinal.get();
+        let device = match self.execution.open_device(&backend, card, SECURITY) {
             Ok(device) => device,
             Err(refusal) => {
                 if let Err(destroyed) = self.execution.destroy(&backend) {
@@ -7664,6 +7669,7 @@ impl PluginHost {
             port: Rc::clone(&self.port),
             parent,
             opened: Some((backend, device)),
+            card,
             admitted: false,
         };
         let device = graph.device()?;

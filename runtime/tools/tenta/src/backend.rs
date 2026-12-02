@@ -1568,6 +1568,40 @@ pub(crate) fn nvidia_compute_capability() -> Option<(u32, u32)> {
     None
 }
 
+/// **The target a graph load under `realization` runs on `card`, as the host's per-target graph tables key it**
+/// (`precision::HALF_ACTIVATION_PROFILES`): on the NVIDIA backend the profile its kernels are built for, the driver's compute
+/// capability of the card the graph device opened on (`card`, its physical id, CUDA ordinal `card - 1`,
+/// [`nvidia_driver_ordinal`]) mapped by the backend's own [`tenta_backend_nvidia::kernel::Target::of_capability`] (the one
+/// function the plugin's graph load keys every kernel table by, `plugin::graph::card_target`), named by `Target::key` as the
+/// golden files name it. `None` on every other backend (no row keys them yet), where the capability cannot be read, and on a
+/// card the backend has no kernels for. The opened device's identity (group 14) is descriptive and never read for it.
+pub(crate) fn graph_target(realization: &str, card: u64) -> Option<&'static str> {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if realization == tenta_serving::graph::NVIDIA_REALIZATION_ID {
+        let ordinal = nvidia_driver_ordinal(card)?;
+        return tenta_backend_nvidia::driver::Driver::load()
+            .and_then(|driver| driver.compute_capability(ordinal))
+            .ok()
+            .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
+            .map(tenta_backend_nvidia::kernel::Target::key);
+    }
+    let _ = (realization, card);
+    None
+}
+
+/// **Every NVIDIA kernel profile's key** (`Target::key` of `Target::ALL`), the keys a row of a per-target graph table may name.
+#[cfg(all(
+    test,
+    feature = "nvidia",
+    any(target_os = "linux", target_os = "windows")
+))]
+pub(crate) fn nvidia_target_keys() -> Vec<&'static str> {
+    tenta_backend_nvidia::kernel::Target::ALL
+        .iter()
+        .map(|target| target.key())
+        .collect()
+}
+
 /// **Whether what this server holds in host memory beyond its named parts is read from the PROCESS's own resident
 /// figure on `backend`'s unified device, and not from the fall of the machine's available memory** (design B of
 /// 2026-11-20). The machine's fall carries everything else that moved on the machine in those seconds: on the GB10
@@ -3973,6 +4007,26 @@ mod tests {
         assert!(!target_row(&apple, "aarch64", "linux"));
         assert!(!target_row(&apple, "x86_64", "macos"));
         assert!(target_row(&apple, "aarch64", "macos"));
+    }
+
+    /// **A graph's target is NVIDIA's alone**: no other realization reads a target (nor the driver), whatever card it names.
+    /// The keys themselves are `Target::key`'s, held by the NVIDIA crate's own test.
+    ///
+    /// **Mutation.** Answer a target for the AMD, CPU or Apple realization: a row fails.
+    #[test]
+    fn a_graph_target_is_the_nvidia_cards_alone() {
+        use tenta_serving::graph::{
+            AMD_REALIZATION_ID, APPLE_GPU_REALIZATION_ID, CPU_REALIZATION_ID,
+        };
+        for other in [
+            AMD_REALIZATION_ID,
+            APPLE_GPU_REALIZATION_ID,
+            CPU_REALIZATION_ID,
+        ] {
+            for card in [0, 1, 2] {
+                assert_eq!(super::graph_target(other, card), None, "{other} {card}");
+            }
+        }
     }
 
     /// **A shape whose seats rewind takes the stores below its device on AMD's routed engine and on the dense engines
